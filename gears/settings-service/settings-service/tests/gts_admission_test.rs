@@ -199,10 +199,10 @@ async fn the_real_registry_admits_the_whole_manifest_and_a_repeat_is_a_no_op() {
     let published = report
         .expect("the publisher ran")
         .expect("every document is admitted");
-    // The base, the resource-type stubs, the value-type catalogue and one
-    // permission per enforced pair.
+    // The base, the resource-type stubs, the activation subject type, the
+    // value-type catalogue and one permission per enforced pair.
     assert_eq!(
         published,
-        1 + 3 + settings_service_sdk::catalogue::CATALOGUE.len() + 12
+        1 + 3 + 1 + settings_service_sdk::catalogue::CATALOGUE.len() + 12
     );
 }

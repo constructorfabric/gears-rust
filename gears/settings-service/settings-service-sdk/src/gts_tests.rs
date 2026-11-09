@@ -202,6 +202,7 @@ fn the_crate_collector_holds_every_declaration() {
         DECLARATION_SCHEMA,
         VALUE_SCHEMA,
         CATEGORY_SCHEMA,
+        super::ACTIVATION_SUBJECT_TYPE,
     ] {
         assert!(ids.iter().any(|id| id == wanted), "`{wanted}` is published");
     }
@@ -216,11 +217,12 @@ fn the_crate_collector_holds_every_declaration() {
 
 #[test]
 fn the_crate_collector_holds_nothing_else() {
-    // The setting base, the resource types and the value-type catalogue:
-    // a stray entry would be published under this gear's name.
+    // The setting base, the resource types, the activation subject type and
+    // the value-type catalogue: a stray entry would be published under this
+    // gear's name.
     assert_eq!(
         collector_ids().len(),
-        4 + crate::catalogue::CATALOGUE.len(),
+        5 + crate::catalogue::CATALOGUE.len(),
         "{:?}",
         collector_ids()
     );

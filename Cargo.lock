@@ -4418,7 +4418,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-settings-service"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4429,6 +4429,7 @@ dependencies = [
  "cf-gears-authz-resolver-sdk",
  "cf-gears-credstore",
  "cf-gears-credstore-sdk",
+ "cf-gears-event-broker-sdk",
  "cf-gears-settings-service-sdk",
  "cf-gears-tenant-resolver-sdk",
  "cf-gears-test-containers",
@@ -4440,8 +4441,10 @@ dependencies = [
  "cf-gears-toolkit-macros",
  "cf-gears-toolkit-odata",
  "cf-gears-toolkit-security",
+ "cf-gears-toolkit-trace-context",
  "cf-gears-types-registry",
  "cf-gears-types-registry-sdk",
+ "chrono",
  "figment",
  "fnv",
  "futures-util",
@@ -4465,6 +4468,8 @@ dependencies = [
  "tokio-util",
  "tower",
  "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
  "tracing-test",
  "utoipa",
  "uuid",
@@ -4472,7 +4477,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-settings-service-sdk"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "async-trait",
  "cf-gears-toolkit-canonical-errors",

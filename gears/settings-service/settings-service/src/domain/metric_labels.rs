@@ -226,6 +226,19 @@ label_set! {
     }
 }
 
+label_set! {
+    /// How one `cache_invalidate` broadcast ended:
+    /// `settings_cache_broadcast_total`.
+    BroadcastResult {
+        /// The broker accepted it.
+        Sent => "sent",
+        /// It was never attempted.
+        Skipped => "skipped",
+        /// It was refused or not accepted in time.
+        Failed => "failed",
+    }
+}
+
 impl From<&StepUpRefusal> for StepUpResult {
     fn from(refusal: &StepUpRefusal) -> Self {
         match refusal {

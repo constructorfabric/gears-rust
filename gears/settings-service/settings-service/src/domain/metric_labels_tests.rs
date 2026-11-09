@@ -2,9 +2,9 @@
 //! text each is exported as: renaming one is a change to a published series.
 
 use super::{
-    AuditKind, AuthzReason, ChangeType, DeclarationSource, LookupResult, Operation, Outcome,
-    ReadSource, ResolveFailure, RetentionResult, ScopeClass, ScopeKind, SecretUseResult,
-    StepUpResult,
+    AuditKind, AuthzReason, BroadcastResult, ChangeType, DeclarationSource, LookupResult,
+    Operation, Outcome, ReadSource, ResolveFailure, RetentionResult, ScopeClass, ScopeKind,
+    SecretUseResult, StepUpResult,
 };
 use crate::domain::declaration::DeclarationStatus;
 use crate::domain::resolution::{scope_class, scope_kind};
@@ -56,6 +56,10 @@ fn the_label_sets_are_the_designs_finite_sets() {
     assert_eq!(
         texts(RetentionResult::ALL, RetentionResult::as_str),
         ["ok", "failed"]
+    );
+    assert_eq!(
+        texts(BroadcastResult::ALL, BroadcastResult::as_str),
+        ["sent", "skipped", "failed"]
     );
 }
 
