@@ -29,7 +29,9 @@
 //! policy decision point is one of the rows of [`Permission`]. Its two probes,
 //! [`PermissionEnforcer::optional_scope`] and
 //! [`PermissionEnforcer::may_read_unmasked`], ask the same rows and differ only
-//! in what a refusal means to the request.
+//! in what a refusal means to the request. A fourth method,
+//! [`PermissionEnforcer::retriable_scope`], asks the same rows for the one
+//! caller that retries an answer that could not be had.
 
 use std::sync::Arc;
 
@@ -93,9 +95,9 @@ macro_rules! permissions {
         /// in `crate::gts::permissions`, and, for a resource type not yet
         /// listed, the type's stub in the SDK (`settings_service_sdk::gts`),
         /// which the types registry needs to resolve a role's target type. The
-        /// read of a change set's activation status, which the events and
-        /// activation change adds, has to be added as a variant after that
-        /// change merges.
+        /// activation read and a subscription's registration read report on a
+        /// key's value at a tenant and ask [`Permission::ValueRead`], so they
+        /// add no variant.
         ///
         /// A policy is written against the spellings [`Permission::action`] and
         /// [`Permission::resource`] return: renaming one revokes every grant that
@@ -158,9 +160,10 @@ permissions! {
     /// Everything that reads values at a scope: resolve, browse, search and the
     /// history, the source side of a clone, validate and impact, the tenant
     /// access read and listing, the value side of the revival report, the
-    /// category tallies, and the machine-only `resolve_secret` path, which
-    /// hands a calling service the plaintext of a secret. Whoever is granted
-    /// this on a service principal is granted that plaintext too.
+    /// category tallies, the activation read, the registration read of a
+    /// consumer's subscription, and the machine-only `resolve_secret` path,
+    /// which hands a calling service the plaintext of a secret. Whoever is
+    /// granted this on a service principal is granted that plaintext too.
     ValueRead => (VALUE, "read"),
     /// Read a value the classification would otherwise mask (`pii`).
     ValueReadUnmasked => (VALUE, "read_unmasked"),
@@ -227,6 +230,28 @@ fn deny(permission: Permission, err: &EnforcerError) -> DomainError {
     }
 }
 
+/// [`deny`] for a caller that retries what could not be decided: a
+/// subscription's registration read. The denial is the same
+/// [`DomainError::Unauthorized`] and is terminal. An unreachable decision point
+/// and a set of constraints that could not be compiled are
+/// [`DomainError::Unavailable`] instead: no decision was had, so there is none
+/// to refuse on, and the caller asks again. Neither yields a scope, so the
+/// request still cannot proceed on an unknown verdict. An unknown outcome
+/// class stays the internal failure [`deny`] makes of it.
+#[must_use]
+fn deny_or_retry(permission: Permission, err: &EnforcerError) -> DomainError {
+    match err {
+        EnforcerError::EvaluationFailed { .. } | EnforcerError::CompileFailed { .. } => {
+            DomainError::dependency_unavailable(
+                "authorization service",
+                "decide the registration read",
+                err,
+            )
+        }
+        other => deny(permission, other),
+    }
+}
+
 /// Why the enforcement point refused, as the `reason` label spells it; `None`
 /// for an outcome class this gear does not know. `EnforcerError` is
 /// `#[non_exhaustive]`, and an unknown outcome is an internal failure
@@ -289,7 +314,28 @@ impl PermissionEnforcer {
         permission: Permission,
         resource_id: Option<uuid::Uuid>,
     ) -> Result<AccessScope, DomainError> {
-        self.enforce(ctx, permission, Some(metrics), resource_id)
+        self.enforce(ctx, permission, Some(metrics), resource_id, deny)
+            .await
+    }
+
+    /// The same decision as [`access_scope`](Self::access_scope), for a caller
+    /// that retries a decision that could not be had: the registration read of
+    /// a consumer's subscription. A refusal is counted on `metrics` as
+    /// `access_scope` counts it.
+    ///
+    /// # Errors
+    ///
+    /// [`DomainError::Unauthorized`] when the decision point denies, which is
+    /// terminal; [`DomainError::Unavailable`] when it could not be reached or
+    /// its constraints could not be used, which the caller retries — see
+    /// [`deny_or_retry`].
+    pub async fn retriable_scope(
+        &self,
+        metrics: &dyn SecurityMetrics,
+        ctx: &toolkit_security::SecurityContext,
+        permission: Permission,
+    ) -> Result<AccessScope, DomainError> {
+        self.enforce(ctx, permission, Some(metrics), None, deny_or_retry)
             .await
     }
 
@@ -308,7 +354,7 @@ impl PermissionEnforcer {
         ctx: &toolkit_security::SecurityContext,
         permission: Permission,
     ) -> Result<Option<AccessScope>, DomainError> {
-        optional(self.enforce(ctx, permission, None, None).await)
+        optional(self.enforce(ctx, permission, None, None, deny).await)
     }
 
     /// Whether the caller may see `pii` values unmasked: a separate decision
@@ -324,24 +370,27 @@ impl PermissionEnforcer {
         ctx: &toolkit_security::SecurityContext,
     ) -> Result<bool, DomainError> {
         Ok(optional(
-            self.enforce(ctx, Permission::ValueReadUnmasked, None, None)
+            self.enforce(ctx, Permission::ValueReadUnmasked, None, None, deny)
                 .await,
         )?
         .is_some())
     }
 
     /// The one decision behind [`access_scope`](Self::access_scope),
+    /// [`retriable_scope`](Self::retriable_scope),
     /// [`optional_scope`](Self::optional_scope) and
     /// [`may_read_unmasked`](Self::may_read_unmasked): `counted` is the metrics
     /// port a refusal is counted on, and is `None` for a probe. The label is
     /// the permission's [`Permission::operation`], so a permission without one
-    /// is never a label.
+    /// is never a label. `refuse` projects the failure: [`deny`], or
+    /// [`deny_or_retry`] for the one caller that retries an undecided answer.
     async fn enforce(
         &self,
         ctx: &toolkit_security::SecurityContext,
         permission: Permission,
         counted: Option<&dyn SecurityMetrics>,
         resource_id: Option<uuid::Uuid>,
+        refuse: fn(Permission, &EnforcerError) -> DomainError,
     ) -> Result<AccessScope, DomainError> {
         let resource = &permission.resource();
         // @cpt-begin:cpt-cf-settings-service-algo-gear-foundation-authz-stepup:p1:inst-gf-authz-3
@@ -395,7 +444,7 @@ impl PermissionEnforcer {
                     metrics.authz_denial(operation, reason);
                 }
                 // @cpt-end:cpt-cf-settings-service-algo-gear-foundation-authz-stepup:p1:inst-gf-authz-10
-                deny(permission, &err)
+                refuse(permission, &err)
             })?;
         // @cpt-end:cpt-cf-settings-service-algo-gear-foundation-authz-stepup:p1:inst-gf-authz-5
         // @cpt-end:cpt-cf-settings-service-algo-gear-foundation-authz-stepup:p1:inst-gf-authz-4

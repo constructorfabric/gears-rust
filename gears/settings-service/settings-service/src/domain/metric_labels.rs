@@ -239,6 +239,45 @@ label_set! {
     }
 }
 
+label_set! {
+    /// The signal a delivery latency is observed for:
+    /// `settings_notify_publish_to_deliver_seconds`.
+    SignalEvent {
+        /// The replicas' cache broadcast.
+        CacheInvalidate => "cache_invalidate",
+        /// The filtered notification of consumer activation.
+        ChangeNotification => "change_notification",
+    }
+}
+
+label_set! {
+    /// How a consumer's report was answered: `settings_notify_reports_total`.
+    /// An error is counted under none.
+    ReportOutcome {
+        /// The report settled the instance's state.
+        Applied => "applied",
+        /// The instance holds no subscription of the key at the tenant.
+        NotSubscribed => "not_subscribed",
+        /// The instance holds no state: it was not expected for the change.
+        IgnoredNoRow => "ignored_no_row",
+        /// The report answers an expectation that is no longer current.
+        IgnoredStale => "ignored_stale",
+        /// The state was already settled when the report was read.
+        IgnoredRepeat => "ignored_repeat",
+    }
+}
+
+label_set! {
+    /// What a registration past the cap came to:
+    /// `settings_activation_evictions_total`.
+    EvictionResult {
+        /// The oldest evictable registration made room.
+        Evicted => "evicted",
+        /// No registration could be evicted: the new one was refused.
+        Refused => "refused",
+    }
+}
+
 impl From<&StepUpRefusal> for StepUpResult {
     fn from(refusal: &StepUpRefusal) -> Self {
         match refusal {

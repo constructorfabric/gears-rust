@@ -28,6 +28,8 @@ mod m20260925_000003_audit_retention_policy_seed;
 mod m20261014_000001_declaration_display_name;
 mod m20261015_000001_setter_tenant;
 mod m20261114_000001_audit_records_subtree_history_index;
+mod m20261128_000001_activation_state;
+mod m20261128_000002_audit_change_ref_index;
 
 /// The gear's migrations, oldest first.
 pub struct Migrator;
@@ -52,6 +54,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261014_000001_declaration_display_name::Migration),
             Box::new(m20261015_000001_setter_tenant::Migration),
             Box::new(m20261114_000001_audit_records_subtree_history_index::Migration),
+            Box::new(m20261128_000001_activation_state::Migration),
+            Box::new(m20261128_000002_audit_change_ref_index::Migration),
         ]
     }
 }

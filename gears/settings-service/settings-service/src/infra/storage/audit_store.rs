@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use sea_orm::sea_query::{Alias, Expr, ExprTrait as _, Query};
 use sea_orm::{ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use time::{Duration, OffsetDateTime};
 use toolkit_db::odata::{
@@ -122,6 +123,10 @@ fn to_domain(model: audit_record::Model) -> Result<StoredAuditRecord, DomainErro
         change_set_id: model.change_set_id,
         occurred_at: model.occurred_at,
         retain_until: model.retain_until,
+        change_ref: model.change_ref,
+        detail: model.detail,
+        instance_id: model.instance_id,
+        instance_label: model.instance_label,
     })
 }
 
@@ -135,12 +140,15 @@ const SUBTREE_STATEMENT_HEADROOM: usize = 64;
 /// wire protocol counts them in sixteen bits and takes 65 535.
 const BIND_PARAMETER_FLOOR: usize = 32_766;
 
-// The subtree history names every tenant of the walk in one `IN` list: the
-// target and at most the subtree budget of descendants. That list fits one
-// statement on both backends, so it is never chunked — chunks would each need
-// their own page and a merge to stay newest first. A budget raised past the
-// floor fails the build here instead of a statement at run time.
-const _: () = assert!(SUBTREE_BUDGET + 1 + SUBTREE_STATEMENT_HEADROOM <= BIND_PARAMETER_FLOOR);
+// The subtree history names every tenant of the walk in an `IN` list: the
+// target and at most the subtree budget of descendants. The statement carries
+// the list twice — once for the records it lists, once for the change records
+// a report is tested against (`reports_listed_apart`) — and both fit one
+// statement on both backends, so the list is never chunked — chunks would each
+// need their own page and a merge to stay newest first. A budget raised past
+// the floor fails the build here instead of a statement at run time.
+const _: () =
+    assert!(2 * (SUBTREE_BUDGET + 1) + SUBTREE_STATEMENT_HEADROOM <= BIND_PARAMETER_FLOOR);
 
 /// Which result set a history cursor pages: one scope's records, or the
 /// records of a tenant and of the tenants below it.
@@ -292,7 +300,7 @@ impl AuditSink for AuditStore {
             AuditKind::Mutation
         };
         let active = audit_record::ActiveModel {
-            id: Set(Uuid::new_v4()),
+            id: Set(record.record_id.unwrap_or_else(Uuid::new_v4)),
             resource: Set(record.resource),
             declaration_key: Set(record.declaration_key),
             tenant_id: Set(record.tenant_id),
@@ -309,6 +317,10 @@ impl AuditSink for AuditStore {
             outcome: Set(record.outcome.as_str().to_owned()),
             request_id: Set(record.request_id),
             change_set_id: Set(record.change_set_id),
+            change_ref: Set(record.change_ref),
+            detail: Set(record.detail),
+            instance_id: Set(record.instance_id),
+            instance_label: Set(record.instance_label),
             // The shared clock, aligned to what Postgres keeps: both backends
             // then hold the same instant, as for every other timestamp column,
             // and the history cursor minted from it means the same on either.
@@ -338,6 +350,58 @@ impl AuditSink for AuditStore {
         Ok(())
         // @cpt-end:cpt-cf-settings-service-algo-audit-store-append:p1:inst-as-append-9
     }
+}
+
+/// The statement `reports_for` runs, before the scope: the `activation`
+/// records of `declaration_key` answering any of `change_refs`. Public so the
+/// PostgreSQL suite plans the statement the gear emits, not a copy of it.
+#[doc(hidden)]
+#[must_use]
+pub fn reports_select(declaration_key: &str, change_refs: &[Uuid]) -> sea_orm::Select<AuditEntity> {
+    AuditEntity::find()
+        .filter(audit_record::Column::Operation.eq(AuditOperation::Activation.as_str()))
+        .filter(audit_record::Column::DeclarationKey.eq(declaration_key))
+        .filter(audit_record::Column::ChangeRef.is_in(change_refs.iter().copied()))
+}
+
+/// Which records a history lists as rows of their own: every record but a
+/// report whose change record is among the history's records, which is attached
+/// under that change instead. `in_history` says, of the change record's tenant
+/// column, whether that tenant is one the history lists; a change record with
+/// no tenant is in every history of its setting.
+///
+/// The test is part of the page query — so the page is cut, and a total
+/// counted, after it, and no page is ever shortened — and it is an existence
+/// test on the change record itself: a report whose change retention has
+/// removed finds none, and so stays in the listing.
+fn reports_listed_apart(
+    declaration_key: &str,
+    in_history: impl FnOnce(Expr) -> sea_orm::sea_query::SimpleExpr,
+) -> sea_orm::Condition {
+    // @cpt-begin:cpt-cf-settings-service-flow-activation-read-history:p1:inst-ar-history-3
+    // @cpt-begin:cpt-cf-settings-service-flow-activation-read-history:p1:inst-ar-history-4
+    let change = Alias::new("change_record");
+    let written_here = Query::select()
+        .expr(Expr::val(1))
+        .from_as(AuditEntity, change.clone())
+        .and_where(
+            Expr::col((change.clone(), audit_record::Column::Id))
+                .equals((AuditEntity, audit_record::Column::ChangeRef)),
+        )
+        .and_where(
+            Expr::col((change.clone(), audit_record::Column::DeclarationKey)).eq(declaration_key),
+        )
+        .and_where(
+            in_history(Expr::col((change.clone(), audit_record::Column::TenantId)))
+                .or(Expr::col((change, audit_record::Column::TenantId)).is_null()),
+        )
+        .to_owned();
+    sea_orm::Condition::any()
+        .add(audit_record::Column::Operation.ne(AuditOperation::Activation.as_str()))
+        .add(audit_record::Column::ChangeRef.is_null())
+        .add(Expr::exists(written_here).not())
+    // @cpt-end:cpt-cf-settings-service-flow-activation-read-history:p1:inst-ar-history-4
+    // @cpt-end:cpt-cf-settings-service-flow-activation-read-history:p1:inst-ar-history-3
 }
 
 impl AuditStore {
@@ -373,6 +437,13 @@ impl AuditStore {
                     .add(audit_record::Column::TenantId.eq(tenant_id))
                     .add(audit_record::Column::TenantId.is_null()),
             );
+        // @cpt-begin:cpt-cf-settings-service-flow-activation-read-history:p1:inst-ar-history-2
+        // A report whose change record is among this history's records is
+        // attached under that change, never listed beside it.
+        let base = base.filter(reports_listed_apart(declaration_key, |change_tenant| {
+            change_tenant.eq(tenant_id)
+        }));
+        // @cpt-end:cpt-cf-settings-service-flow-activation-read-history:p1:inst-ar-history-2
         // Bound to the pair this history pages: a cursor minted for another
         // setting's or another scope's history, or for the subtree history of
         // the same pair, carries another binding and is refused, instead of
@@ -441,14 +512,22 @@ impl AuditStore {
         // The target is always one of the tenants read, whatever the walk
         // found below it; the definition records ride along through the
         // explicit `IS NULL` branch, as in the single-scope read.
-        let tenants = std::iter::once(target).chain(descendants.iter().copied());
+        let tenants: Vec<Uuid> = std::iter::once(target)
+            .chain(descendants.iter().copied())
+            .collect();
         let mut base = AuditEntity::find()
             .filter(audit_record::Column::DeclarationKey.eq(declaration_key))
             .filter(
                 sea_orm::Condition::any()
-                    .add(audit_record::Column::TenantId.is_in(tenants))
+                    .add(audit_record::Column::TenantId.is_in(tenants.iter().copied()))
                     .add(audit_record::Column::TenantId.is_null()),
-            );
+            )
+            // As in the single-scope read, over every tenant this list holds: a
+            // report whose change record is in the list is attached under that
+            // change, never listed beside it.
+            .filter(reports_listed_apart(declaration_key, |change_tenant| {
+                change_tenant.is_in(tenants.iter().copied())
+            }));
         // The pager spells the keyset as `occurred_at < c OR (occurred_at = c
         // AND id < i)`, a disjunction an index range cannot start from, so a
         // deep page would walk the setting's newer records again to reach its
@@ -492,6 +571,41 @@ impl AuditStore {
             items,
             page_info: page.page_info,
         })
+    }
+
+    /// The `activation` records of `declaration_key` answering any of the
+    /// `change_refs`, whatever their tenant, in one statement through the
+    /// partial `idx_audit_change_ref`, on the caller's scope.
+    ///
+    /// Unordered: the caller groups and orders them. A record whose stored
+    /// outcome is unknown fails the read as an integrity error rather than
+    /// being dropped or shown with a guessed outcome.
+    ///
+    /// # Errors
+    /// [`DomainError::Unavailable`] when the read fails; [`DomainError::Internal`]
+    /// on a record that does not decode.
+    pub async fn reports_for<C: DBRunner>(
+        conn: &C,
+        scope: &AccessScope,
+        declaration_key: &str,
+        change_refs: &[Uuid],
+    ) -> Result<Vec<StoredAuditRecord>, DomainError> {
+        // The page's own caller short-circuits an empty page; the guard here
+        // keeps the statement from ever being built for no ids.
+        if change_refs.is_empty() {
+            return Ok(Vec::new());
+        }
+        // @cpt-begin:cpt-cf-settings-service-algo-activation-read-attach:p1:inst-ar-attach-2
+        // @cpt-begin:cpt-cf-settings-service-algo-activation-read-attach:p1:inst-ar-attach-3
+        let rows = reports_select(declaration_key, change_refs)
+            .secure()
+            .scope_with(scope)
+            .all(conn)
+            .await
+            .map_err(unavailable)?;
+        rows.into_iter().map(to_domain).collect()
+        // @cpt-end:cpt-cf-settings-service-algo-activation-read-attach:p1:inst-ar-attach-3
+        // @cpt-end:cpt-cf-settings-service-algo-activation-read-attach:p1:inst-ar-attach-2
     }
 
     /// Delete at most `limit` of the records past their retention horizon,

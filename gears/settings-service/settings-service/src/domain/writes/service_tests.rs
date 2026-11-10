@@ -297,7 +297,10 @@ impl WriteHarness {
                 return Err(err);
             }
         };
-        self.writer.after_commit(&committed, actor, None).await;
+        self.writer.evict(&committed);
+        self.writer
+            .publish_and_release(&committed, actor, None)
+            .await;
         Ok(committed)
     }
 

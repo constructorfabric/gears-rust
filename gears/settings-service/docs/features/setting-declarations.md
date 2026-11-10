@@ -292,16 +292,17 @@ The hardest constraint here is not any single field but the rule connecting them
 11. [x] - `p2` - Evaluate the `If-Match` precondition; **IF** absent → **RETURN** `428`; **IF** stale → **RETURN** `412` - `inst-decl-purge-11`
 12. [x] - `p2` - DB: SELECT the `(tenant_id, secret_ref)` pairs of every `setting_values` row of the declaration that holds a `secret_ref` — at any scope and with or without a subject, whatever the caller's scope, because the cascade removes them all — and of every `pending_secrets` row of the declaration, keeping out every reference a row of another declaration still holds (an evolution copies its predecessor's references into the successor) - `inst-decl-purge-12`
 13. [x] - `p2` - DB: DELETE FROM setting_declarations WHERE id = {id} AND `updated_at` = {the version the tag was compared against}; `setting_values`, `tenant_permissions` and `pending_secrets` go by `ON DELETE CASCADE`; **IF** no row matched → **RETURN** `412` - `inst-decl-purge-13`
-14. [x] - `p2` - Emit the declaration-purged audit record, attributed to the authenticated caller: operation `remove` on the definition resource, the definition as pre-image, no post-image and no stored value - `inst-decl-purge-14`
-15. [x] - `p2` - Invalidate the local cache for the key inside the transaction - `inst-decl-purge-15`
-16. [x] - `p2` - Commit the transaction - `inst-decl-purge-16`
-17. [x] - `p2` - Evict the key from the effective cache again, and check the references kept for another declaration again: one no declaration holds any more joins the release - `inst-decl-purge-17`
-18. [x] - `p2` - Start the release task, detached from the request, with the key and the collected pairs; log one `info` line with the key, the number of entries, the number kept for another declaration and the request id - `inst-decl-purge-18`
-19. [x] - `p2` - **FOR EACH** collected pair, at most 4 at a time → ask the Secret Manager to release the entry - `inst-decl-purge-19`
-20. [x] - `p2` - **IF** the entry is released, or is already absent → count `ok` in `settings_declaration_purge_secret_releases_total` - `inst-decl-purge-20`
-21. [x] - `p2` - **ELSE** → log at `error` with the key, the tenant and the error's log-safe text — never the secret — count `failed`, and keep the purge - `inst-decl-purge-21`
-22. [x] - `p2` - When every pair is done, log one `info` line with the released and failed counts and the request id - `inst-decl-purge-22`
-23. [x] - `p2` - Wait for the release task and **RETURN** `204`; a dropped request does not stop the task - `inst-decl-purge-23`
+14. [x] - `p2` - DB: DELETE every `activation_state` row and every `subscriptions` row of the key, in the same transaction — every subscriber's, at every tenant, whatever the state's status, since the key is unique to this declaration; nothing is reported for the deleted states, a consumer learns of the purge from its next fresh read, and a registration of the key in flight waits on the declaration row it shares and finds no declaration (`cpt-cf-settings-service-flow-consumer-activation-subscribe`); log at `info` with the key and the two counts when any row went - `inst-decl-purge-24`
+15. [x] - `p2` - Emit the declaration-purged audit record, attributed to the authenticated caller: operation `remove` on the definition resource, the definition as pre-image, no post-image and no stored value - `inst-decl-purge-14`
+16. [x] - `p2` - Invalidate the local cache for the key inside the transaction - `inst-decl-purge-15`
+17. [x] - `p2` - Commit the transaction - `inst-decl-purge-16`
+18. [x] - `p2` - Evict the key from the effective cache again, and check the references kept for another declaration again: one no declaration holds any more joins the release - `inst-decl-purge-17`
+19. [x] - `p2` - Start the release task, detached from the request, with the key and the collected pairs; log one `info` line with the key, the number of entries, the number kept for another declaration and the request id - `inst-decl-purge-18`
+20. [x] - `p2` - **FOR EACH** collected pair, at most 4 at a time → ask the Secret Manager to release the entry - `inst-decl-purge-19`
+21. [x] - `p2` - **IF** the entry is released, or is already absent → count `ok` in `settings_declaration_purge_secret_releases_total` - `inst-decl-purge-20`
+22. [x] - `p2` - **ELSE** → log at `error` with the key, the tenant and the error's log-safe text — never the secret — count `failed`, and keep the purge - `inst-decl-purge-21`
+23. [x] - `p2` - When every pair is done, log one `info` line with the released and failed counts and the request id - `inst-decl-purge-22`
+24. [x] - `p2` - Wait for the release task and **RETURN** `204`; a dropped request does not stop the task - `inst-decl-purge-23`
 
 A start line without an end line shows a release cut short by a process stop: nothing retries it, the purge stands, and the entries it did not reach are orphans an operator finds in the Credential Store under the reference prefix the gear derives from the key and the tenant the log names.
 
@@ -584,7 +585,7 @@ The system **MUST** serve `POST /settings-service/v1/declarations/revival-previe
 
 Purge **MUST** refuse a declaration that is `module_contributed` (`409 ContributedDeclarationImmutable`, judged first) or not `retired` (`409 DeclarationNotRetired`), and one that is absent or outside the caller's administrative domain (`404`); it **MUST** require `If-Match`. `delete` authorization and credential step-up **MUST** be judged before any row is read. Every declaration action that requires credential step-up — retire, reactivate, evolve, a metadata update that loosens the classification or clears a step-up flag, and purge — **MUST** count its step-up outcome in `settings_step_up_total` under its own operation (`retire`, `reactivate`, `evolve`, `update`, `purge`).
 
-Purge **MUST** run as one transaction that first takes the declaration row for update, judges the refusals on the locked row, collects the `(tenant, secret_ref)` pairs of every value row of the declaration — whatever its scope or subject — and of every staged secret, except a reference another declaration still holds, hard-deletes the row guarded on the compared `updated_at` (cascading its values, tenant permissions and staged secrets) and writes one audit record, attributed to the authenticated caller (`remove` on the definition resource, the definition as pre-image, no post-image, no stored value).
+Purge **MUST** run as one transaction that first takes the declaration row for update, judges the refusals on the locked row, collects the `(tenant, secret_ref)` pairs of every value row of the declaration — whatever its scope or subject — and of every staged secret, except a reference another declaration still holds, hard-deletes the row guarded on the compared `updated_at` (cascading its values, tenant permissions and staged secrets), deletes every subscription and activation state of the key — every subscriber's, at every tenant — and writes one audit record, attributed to the authenticated caller (`remove` on the definition resource, the definition as pre-image, no post-image, no stored value).
 
 After the commit it **MUST** check the references it kept for another declaration again and add every one no declaration holds any more, then release every collected entry through the Secret Manager in a task detached from the request, at most 4 at a time, counting each outcome in `settings_declaration_purge_secret_releases_total{result}`, logging a refusal at `error` with the key, the tenant and the error's log-safe text, never the secret, and one line when the task starts and one when it ends, both carrying the request id. A refusal **MUST NOT** undo the purge; the request **MUST** wait for the task before answering `204`, and a dropped request **MUST NOT** stop the task.
 
@@ -601,6 +602,8 @@ Purge **MUST** publish no domain event and **MUST NOT** remove or alter existing
 - DB Table: `setting_values`
 - DB Table: `tenant_permissions`
 - DB Table: `pending_secrets`
+- DB Table: `subscriptions`
+- DB Table: `activation_state`
 - DB Table: `audit_records`
 - Entities: `SettingDeclaration`, `DeclarationStatus`
 - Port: the Credential Store through the Secret Manager (`delete_secret`)
@@ -749,6 +752,8 @@ The system **MUST** emit an audit record through the Audit Emitter for every dec
 - [x] Purge without `delete` authorization returns `403` and removes nothing
 - [x] The gates are judged before any row is read: purge of a non-existent id or of an `active` declaration answers `403` without `delete` authorization and `401`/`403` without a fresh step-up — never `404` or `409`
 - [x] After a purge, a declaration at the key is accepted under the same value type and refused `409` under a different one
+- [x] Purging a retired declaration deletes every `subscriptions` and `activation_state` row of the key — every subscriber's, at every tenant, whatever the state's status — in its transaction and leaves another key's rows untouched (unit, integration)
+- [x] A registration of the key that races the purge leaves no row behind: its transaction shares the declaration row the purge holds for update, so it waits and finds no declaration, or commits first and its row goes with the purge (integration, PostgreSQL)
 - [x] A purge racing a revive of the same declaration lets exactly one win and never deletes an active declaration
 - [x] A revive that loses the race to a purge answers `404`, never `500`
 - [x] A purge racing a value write that stores a secret leaves no Credential Store entry unreleased

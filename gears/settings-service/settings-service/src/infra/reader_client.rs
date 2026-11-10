@@ -12,7 +12,9 @@ use async_trait::async_trait;
 use secrecy::SecretString;
 use serde_json::Value;
 use settings_service_sdk::api::{BULK_LIMIT, BulkOutcome, BulkSelector, SettingsReaderClient};
-use settings_service_sdk::models::{EffectiveValueResponse, GetEffectiveRequest, TrailEntry};
+use settings_service_sdk::models::{
+    EffectiveValueResponse, Freshness, GetEffectiveRequest, TrailEntry,
+};
 use settings_service_sdk::{SecretHandle, SettingKey};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::{DBProvider, DbError};
@@ -144,12 +146,14 @@ impl<D, V, A, S> ReaderClient<D, V, A, S> {
     }
 
     /// Project a resolved read and, once it projects, record it — one lookup
-    /// and one duration. A projection failure is the service's own and counts
+    /// and one duration; a fresh read never asks the cache, so it records its
+    /// duration alone. A projection failure is the service's own and counts
     /// only the `internal` failure: no lookup and no duration.
     fn deliver(
         &self,
         scope: String,
         read: &ReaderRead,
+        freshness: Freshness,
     ) -> Result<EffectiveValueResponse, CanonicalError> {
         let response = project(scope, &read.value).inspect_err(|_| {
             // @cpt-begin:cpt-cf-settings-service-flow-value-resolution-resolve:p1:inst-vr-resolve-14
@@ -158,11 +162,13 @@ impl<D, V, A, S> ReaderClient<D, V, A, S> {
         })?;
         // @cpt-begin:cpt-cf-settings-service-flow-value-resolution-resolve:p1:inst-vr-resolve-13
         let class = read.value.scope_class;
-        let result = match read.source {
-            ReadSource::Cache => LookupResult::Hit,
-            ReadSource::Resolve => LookupResult::Miss,
-        };
-        self.metrics.lookup(result, class);
+        if freshness == Freshness::Cached {
+            let result = match read.source {
+                ReadSource::Cache => LookupResult::Hit,
+                ReadSource::Resolve => LookupResult::Miss,
+            };
+            self.metrics.lookup(result, class);
+        }
         self.metrics
             .read(read.source, class, read.elapsed.as_secs_f64());
         // @cpt-end:cpt-cf-settings-service-flow-value-resolution-resolve:p1:inst-vr-resolve-13
@@ -189,12 +195,27 @@ where
             self.record_failure(&err);
             CanonicalError::from(err)
         })?;
-        let read = self
-            .resolver
-            .resolve_for_reader(&conn, &req.key, target)
-            .await
-            .inspect_err(|err| self.record_failure(err))?;
-        self.deliver(req.scope, &read)
+        // @cpt-begin:cpt-cf-settings-service-algo-consumer-activation-fresh-read:p1:inst-ca-fresh-1
+        // The freshness option changes where the value comes from and nothing
+        // else: the same target parse, the same projection — a `SecretHandle`
+        // for a `secret`-trait value — and the same errors as an ordinary read.
+        // @cpt-end:cpt-cf-settings-service-algo-consumer-activation-fresh-read:p1:inst-ca-fresh-1
+        let read = match req.freshness {
+            Freshness::Cached => {
+                self.resolver
+                    .resolve_for_reader(&conn, &req.key, target)
+                    .await
+            }
+            Freshness::Fresh => {
+                self.resolver
+                    .resolve_fresh_for_reader(&conn, &req.key, target)
+                    .await
+            }
+        }
+        .inspect_err(|err| self.record_failure(err))?;
+        // @cpt-begin:cpt-cf-settings-service-algo-consumer-activation-fresh-read:p1:inst-ca-fresh-6
+        self.deliver(req.scope, &read, req.freshness)
+        // @cpt-end:cpt-cf-settings-service-algo-consumer-activation-fresh-read:p1:inst-ca-fresh-6
     }
 
     async fn get_effective_bulk(
@@ -245,7 +266,7 @@ where
             .map(|(key, outcome)| BulkOutcome {
                 key,
                 result: match outcome {
-                    Ok(read) => self.deliver(scope.clone(), &read),
+                    Ok(read) => self.deliver(scope.clone(), &read, Freshness::Cached),
                     Err(err) => {
                         self.record_failure(&err);
                         Err(CanonicalError::from(err))
