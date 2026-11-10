@@ -29,13 +29,15 @@ use super::handler::{
 use super::prioritizer::SharedPrioritizer;
 use super::record::{Record, Records};
 use super::store::OutboxStore;
-use super::strategy::{LeasedStrategy, ProcessContext, ProcessingStrategy, TransactionalStrategy};
+use super::strategy::{
+    LeasedStrategy, Pass, ProcessContext, ProcessResult, ProcessingStrategy, TransactionalStrategy,
+};
 use super::subscription::TraceMailbox;
 use super::tables::OutboxTables;
 use super::trace::TraceState;
 use super::types::{LeaseConfig, OutboxConfig, SequencerConfig, WorkerTuning};
 use super::workers::sequencer::Sequencer;
-use super::{Outbox, OutboxError, Partitions};
+use super::{ContentionRetry, Outbox, OutboxError, Partitions};
 use crate::migration_runner::run_migrations_for_testing;
 use crate::outbox::{OutboxMessageId, Wake};
 use crate::{ConnectOpts, Db, connect_db};
@@ -2733,7 +2735,7 @@ async fn run_transactional(
     partition_id: i64,
     handler: impl TransactionalHandler + 'static,
     msg_batch_size: u32,
-) -> Option<super::strategy::ProcessResult> {
+) -> Pass {
     let conn = db.sea_internal();
     let backend = conn.get_database_backend();
     drop(conn);
@@ -2860,7 +2862,7 @@ async fn run_leased(
     handler: impl LeasedHandler + 'static,
     lease_duration: Duration,
     msg_batch_size: u32,
-) -> Option<super::strategy::ProcessResult> {
+) -> Pass {
     let conn = db.sea_internal();
     let backend = conn.get_database_backend();
     drop(conn);
@@ -2890,6 +2892,181 @@ async fn run_leased(
     strategy.process(&ctx, msg_batch_size).await.unwrap()
 }
 
+#[tokio::test]
+async fn a_leased_pass_reports_contention_while_another_processor_holds_the_lease() {
+    let db = setup_db("ch5_contended_lease").await;
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 1).await.unwrap();
+    let pid = t.outbox.all_partition_ids()[0];
+    enqueue_and_sequence(&t, &db, "q", 0, &["a"]).await;
+    // Another instance holds the partition for the next 30 s.
+    simulate_crash(&db, pid, 30).await;
+    let count = Arc::new(AtomicU32::new(0));
+    let handler = || CountingSuccessHandler {
+        count: Arc::clone(&count),
+    };
+
+    let pass = run_leased(&db, pid, handler(), Duration::from_secs(30), 10).await;
+    assert!(matches!(pass, Pass::Contended), "{pass:?}");
+    assert_eq!(
+        count.load(Ordering::Relaxed),
+        0,
+        "nothing is read under a foreign lease"
+    );
+
+    // The holder is gone: the next pass takes the lease and the message.
+    expire_lease(&db, pid).await;
+    let pass = run_leased(&db, pid, handler(), Duration::from_secs(30), 10).await;
+    assert!(
+        matches!(pass, Pass::Processed(ProcessResult { count: 1, .. })),
+        "{pass:?}"
+    );
+    let pass = run_leased(&db, pid, handler(), Duration::from_secs(30), 10).await;
+    assert!(matches!(pass, Pass::Empty), "{pass:?}");
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn empty_batch_with_a_replaced_lease_is_contended() {
+    let db = setup_db("ch5_empty_lease_replaced").await;
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 1).await.unwrap();
+    let pid = t.outbox.all_partition_ids()[0];
+
+    // Replace the owner deterministically so the empty-batch release matches no row.
+    db.sea_internal()
+        .execute_unprepared(
+            "CREATE TRIGGER replace_lease AFTER UPDATE OF locked_by ON toolkit_outbox_processor
+             WHEN OLD.locked_by IS NULL AND NEW.locked_by IS NOT NULL
+             BEGIN
+                 UPDATE toolkit_outbox_processor SET locked_by = 'successor'
+                 WHERE partition_id = NEW.partition_id;
+             END",
+        )
+        .await
+        .unwrap();
+    let pass = run_leased(&db, pid, AckAllHandler, Duration::from_secs(30), 10).await;
+    assert!(matches!(pass, Pass::Contended), "{pass:?}");
+    let state = read_processor_state(&db, pid).await;
+    assert_eq!(state.locked_by.as_deref(), Some("successor"));
+    assert_eq!(state.processed_seq, 0);
+}
+
+#[tokio::test]
+async fn contention_retry_defaults_to_idle_and_bounds_consecutive_misses() {
+    use super::workers::processor::{PartitionProcessor, ProcessorReport};
+
+    let db = setup_db("ch5_contended_processor").await;
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 1).await.unwrap();
+    let pid = t.outbox.all_partition_ids()[0];
+    enqueue_and_sequence(&t, &db, "q", 0, &["a"]).await;
+    simulate_crash(&db, pid, 30).await;
+    let count = Arc::new(AtomicU32::new(0));
+    let processor = |policy| {
+        PartitionProcessor::new(
+            LeasedStrategy::new(
+                Arc::new(CountingSuccessHandler {
+                    count: Arc::clone(&count),
+                }),
+                "test-BBBBBB".to_owned(),
+                LeaseConfig::default(),
+            ),
+            pid,
+            WorkerTuning::processor_low_latency(),
+            policy,
+            db.clone(),
+            &t.outbox,
+        )
+    };
+    let cancel = CancellationToken::new();
+    let directive = processor(None).execute(&cancel).await.unwrap();
+    assert!(
+        matches!(
+            directive,
+            Directive::Idle(ProcessorReport {
+                messages_processed: 0,
+                ..
+            })
+        ),
+        "{directive:?}"
+    );
+
+    let policy =
+        ContentionRetry::new(Duration::from_millis(20), Duration::from_millis(70), 4).unwrap();
+    let mut worker = processor(Some(policy));
+    for (min, max) in [(10, 20), (20, 40), (35, 70), (35, 70)] {
+        let directive = worker.execute(&cancel).await.unwrap();
+        assert!(
+            matches!(directive, Directive::Sleep(delay, ProcessorReport { messages_processed: 0, .. })
+            if (Duration::from_millis(min)..=Duration::from_millis(max)).contains(&delay)),
+            "{directive:?}"
+        );
+    }
+    let directive = worker.execute(&cancel).await.unwrap();
+    assert!(matches!(directive, Directive::Idle(_)), "{directive:?}");
+    let directive = worker.execute(&cancel).await.unwrap();
+    assert!(
+        matches!(directive, Directive::Sleep(d, _) if d <= Duration::from_millis(20)),
+        "first wake from idle: {directive:?}"
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+
+    // A real database error interrupts the new series of contended passes.
+    let conn = db.sea_internal();
+    conn.execute_unprepared("ALTER TABLE toolkit_outbox_processor RENAME TO unavailable_processor")
+        .await
+        .unwrap();
+    assert!(matches!(
+        worker.execute(&cancel).await,
+        Err(OutboxError::Database(_))
+    ));
+    conn.execute_unprepared("ALTER TABLE unavailable_processor RENAME TO toolkit_outbox_processor")
+        .await
+        .unwrap();
+    let directive = worker.execute(&cancel).await.unwrap();
+    assert!(
+        matches!(directive, Directive::Sleep(d, _) if d <= Duration::from_millis(20)),
+        "{directive:?}"
+    );
+
+    expire_lease(&db, pid).await;
+    let directive = worker.execute(&cancel).await.unwrap();
+    assert!(
+        matches!(
+            directive,
+            Directive::Idle(ProcessorReport {
+                messages_processed: 1,
+                ..
+            })
+        ),
+        "{directive:?}"
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+
+    // A successful delivery and an empty pass each restart the retry budget.
+    for _ in 0..2 {
+        simulate_crash(&db, pid, 30).await;
+        let directive = worker.execute(&cancel).await.unwrap();
+        assert!(
+            matches!(directive, Directive::Sleep(d, _) if d <= Duration::from_millis(20)),
+            "{directive:?}"
+        );
+        expire_lease(&db, pid).await;
+        let directive = worker.execute(&cancel).await.unwrap();
+        assert!(
+            matches!(
+                directive,
+                Directive::Idle(ProcessorReport {
+                    messages_processed: 0,
+                    ..
+                })
+            ),
+            "{directive:?}"
+        );
+    }
+}
+
 /// Like `run_leased`, but drives the ack against a caller-supplied trace mailbox so a
 /// test can subscribe to a trace before the ack runs and observe whether it is
 /// resolved.
@@ -2900,7 +3077,7 @@ async fn run_leased_sharing_trace_mailbox(
     lease_duration: Duration,
     msg_batch_size: u32,
     trace_mailbox: &TraceMailbox,
-) -> Option<super::strategy::ProcessResult> {
+) -> Pass {
     let conn = db.sea_internal();
     let backend = conn.get_database_backend();
     drop(conn);
@@ -2934,7 +3111,7 @@ async fn run_leased_under(
     handler: impl LeasedHandler + 'static,
     msg_batch_size: u32,
     cancel: &CancellationToken,
-) -> Option<super::strategy::ProcessResult> {
+) -> Pass {
     let conn = db.sea_internal();
     let backend = conn.get_database_backend();
     drop(conn);
@@ -2971,11 +3148,12 @@ async fn run_leased_under(
 struct LeaseStealingHandler {
     db: Db,
     partition_id: i64,
+    acknowledge: bool,
 }
 
 #[async_trait::async_trait]
-impl LeasedMessageHandler for LeaseStealingHandler {
-    async fn handle(&self, _msg: &OutboxMessage) -> MessageResult {
+impl LeasedHandler for LeaseStealingHandler {
+    async fn handle(&self, batch: &mut Batch<'_>) -> HandlerResult {
         let conn = self.db.sea_internal();
         conn.execute_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
@@ -2987,8 +3165,40 @@ impl LeasedMessageHandler for LeaseStealingHandler {
         ))
         .await
         .expect("steal lease");
-        MessageResult::Ok
+        if self.acknowledge {
+            while batch.next_msg().is_some() {
+                batch.ack();
+            }
+        }
+        HandlerResult::Success
     }
+}
+
+#[tokio::test]
+async fn a_lost_lease_before_any_message_is_acknowledged_is_contended() {
+    let db = setup_db("ch5_lease_lost_no_progress").await;
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 1).await.unwrap();
+    let pid = t.outbox.all_partition_ids()[0];
+    enqueue_and_sequence(&t, &db, "q", 0, &["a"]).await;
+
+    let pass = run_leased(
+        &db,
+        pid,
+        LeaseStealingHandler {
+            db: db.clone(),
+            partition_id: pid,
+            acknowledge: false,
+        },
+        Duration::from_secs(30),
+        10,
+    )
+    .await;
+
+    assert!(matches!(pass, Pass::Contended), "{pass:?}");
+    let row = read_processor_state(&db, pid).await;
+    assert_eq!(row.processed_seq, 0);
+    assert_eq!(row.locked_by.as_deref(), Some("thief"));
 }
 
 /// A completion becomes true only when the ack that produced it commits. If the
@@ -3038,6 +3248,7 @@ async fn a_lost_lease_before_ack_delivers_no_completion() {
         LeaseStealingHandler {
             db: db.clone(),
             partition_id: pid,
+            acknowledge: true,
         },
         Duration::from_secs(30),
         10,
@@ -3046,8 +3257,8 @@ async fn a_lost_lease_before_ack_delivers_no_completion() {
     .await;
 
     assert!(
-        result.is_none(),
-        "the ack must roll back when the lease was lost"
+        matches!(result, Pass::Contended),
+        "the ack must roll back and report contention when the lease was lost: {result:?}"
     );
 
     let sea = db.sea_internal();
@@ -3122,7 +3333,7 @@ async fn a_batch_whose_trace_was_swept_still_processes_cleanly() {
     .await;
 
     assert!(
-        result.is_some(),
+        matches!(result, Pass::Processed(_)),
         "a swept-trace batch must process without error"
     );
     assert_eq!(
@@ -3295,7 +3506,7 @@ async fn decoupled_empty_partition_releases_lease() {
     )
     .await;
 
-    assert!(result.is_none(), "no work done");
+    assert!(matches!(result, Pass::Empty), "{result:?}");
     assert_eq!(count.load(Ordering::Relaxed), 0);
     let snap = read_processor_state(&db, pid).await;
     assert!(snap.locked_by.is_none(), "lease released after empty");
@@ -3492,7 +3703,7 @@ async fn adaptive_batch_isolates_poison_message() {
     // with batch_size=1 (the degraded size):
 
     // Process msg 1 (ok1) — success
-    let r = run_leased(
+    let pass = run_leased(
         &db,
         pid,
         PoisonMessageHandler {
@@ -3502,10 +3713,19 @@ async fn adaptive_batch_isolates_poison_message() {
         1,
     )
     .await;
-    assert!(matches!(r.unwrap().handler_result, HandlerResult::Success));
+    assert!(
+        matches!(
+            pass,
+            Pass::Processed(ProcessResult {
+                handler_result: HandlerResult::Success,
+                ..
+            })
+        ),
+        "{pass:?}"
+    );
 
     // Process msg 2 (poison) — rejected via batch.reject(), dead-lettered in ack phase
-    let r = run_leased(
+    let pass = run_leased(
         &db,
         pid,
         PoisonMessageHandler {
@@ -3516,10 +3736,19 @@ async fn adaptive_batch_isolates_poison_message() {
     )
     .await;
     // Leased blanket impl returns Success with rejections tracked in the batch
-    assert!(matches!(r.unwrap().handler_result, HandlerResult::Success));
+    assert!(
+        matches!(
+            pass,
+            Pass::Processed(ProcessResult {
+                handler_result: HandlerResult::Success,
+                ..
+            })
+        ),
+        "{pass:?}"
+    );
 
     // Process msg 3 (ok3) — success
-    let r = run_leased(
+    let pass = run_leased(
         &db,
         pid,
         PoisonMessageHandler {
@@ -3529,10 +3758,19 @@ async fn adaptive_batch_isolates_poison_message() {
         1,
     )
     .await;
-    assert!(matches!(r.unwrap().handler_result, HandlerResult::Success));
+    assert!(
+        matches!(
+            pass,
+            Pass::Processed(ProcessResult {
+                handler_result: HandlerResult::Success,
+                ..
+            })
+        ),
+        "{pass:?}"
+    );
 
     // Process msg 4 (ok4) — success
-    let r = run_leased(
+    let pass = run_leased(
         &db,
         pid,
         PoisonMessageHandler {
@@ -3542,7 +3780,16 @@ async fn adaptive_batch_isolates_poison_message() {
         1,
     )
     .await;
-    assert!(matches!(r.unwrap().handler_result, HandlerResult::Success));
+    assert!(
+        matches!(
+            pass,
+            Pass::Processed(ProcessResult {
+                handler_result: HandlerResult::Success,
+                ..
+            })
+        ),
+        "{pass:?}"
+    );
 
     let snap = read_processor_state(&db, pid).await;
     assert_eq!(snap.processed_seq, 4, "all 4 messages processed");
@@ -4488,9 +4735,10 @@ async fn a_leased_handler_past_its_budget_is_dropped_and_retried() {
     enqueue_and_sequence(&t, &db, "q", 0, &["a"]).await;
 
     // 3s lease - 2s headroom = 1s handler budget.
-    let result = run_leased(&db, pid, NeverReturns, Duration::from_secs(3), 10)
-        .await
-        .expect("the pass took a lease and read the batch");
+    let pass = run_leased(&db, pid, NeverReturns, Duration::from_secs(3), 10).await;
+    let Pass::Processed(result) = pass else {
+        panic!("expected a processed batch, got {pass:?}")
+    };
 
     assert_eq!(result.count, 1);
     assert!(
@@ -4530,7 +4778,7 @@ async fn a_leased_pass_after_shutdown_takes_no_lease() {
     )
     .await;
 
-    assert!(result.is_none(), "a cancelled pass must report no work");
+    assert!(matches!(result, Pass::Empty), "{result:?}");
     assert_eq!(count.load(Ordering::SeqCst), 0);
     let state = read_processor_state(&db, pid).await;
     assert_eq!(state.processed_seq, 0);
@@ -4568,7 +4816,7 @@ async fn a_leased_handler_honouring_should_stop_keeps_its_acked_work() {
 
     let cancel = CancellationToken::new();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let result = run_leased_under(
+    let pass = run_leased_under(
         &db,
         pid,
         CancelsOnFirst {
@@ -4578,8 +4826,10 @@ async fn a_leased_handler_honouring_should_stop_keeps_its_acked_work() {
         10,
         &cancel,
     )
-    .await
-    .expect("the pass took a lease and read the batch");
+    .await;
+    let Pass::Processed(result) = pass else {
+        panic!("expected a processed batch, got {pass:?}")
+    };
 
     assert_eq!(result.count, 3);
     assert!(matches!(result.handler_result, HandlerResult::Success));
@@ -5193,6 +5443,188 @@ async fn builder_multiple_queues() {
 // ======================================================================
 
 #[tokio::test]
+async fn e2e_idle_wake_rearms_timed_delivery_under_the_same_lease() {
+    use super::workers::processor::{PartitionProcessor, ProcessorReport};
+    use toolkit_taskward::{WorkerBuilder, WorkerListener};
+
+    struct Passes(tokio::sync::mpsc::UnboundedSender<Directive<ProcessorReport>>);
+    impl WorkerListener<ProcessorReport> for Passes {
+        fn on_complete(&self, _: Duration, directive: &Directive<ProcessorReport>) {
+            self.0.send(directive.clone()).unwrap();
+        }
+    }
+
+    let db = setup_db("ch11_rearm").await;
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 1).await.unwrap();
+    let pid = t.outbox.all_partition_ids()[0];
+    enqueue_and_sequence(&t, &db, "q", 0, &["queued"]).await;
+    simulate_crash(&db, pid, 30).await;
+
+    let delay = Duration::from_secs(1);
+    let processor = PartitionProcessor::new(
+        LeasedStrategy::new(
+            Arc::new(AckAllHandler),
+            "waiting".into(),
+            LeaseConfig::default(),
+        ),
+        pid,
+        WorkerTuning::processor(),
+        Some(ContentionRetry::new(delay, delay, 1).unwrap()),
+        db.clone(),
+        &t.outbox,
+    );
+    let cancel = CancellationToken::new();
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let (tx, mut passes) = tokio::sync::mpsc::unbounded_channel();
+    let worker = WorkerBuilder::new("waiting", cancel.clone())
+        .notifier(Arc::clone(&notify))
+        .listener(Passes(tx))
+        .build(processor);
+    let mut run = std::pin::pin!(worker.run());
+    let timeout = Duration::from_secs(5);
+    notify.notify_one();
+    tokio::select! {
+        biased;
+        observed = tokio::time::timeout(timeout, async {
+            assert!(matches!(passes.recv().await, Some(Directive::Sleep(..))));
+            // A notification during Sleep consumes the only scheduled recheck.
+            notify.notify_one();
+            assert!(matches!(passes.recv().await, Some(Directive::Idle(_))));
+            assert!(tokio::time::timeout(delay, passes.recv()).await.is_err());
+            notify.notify_one();
+            let rearmed = passes.recv().await.unwrap();
+            assert!(matches!(rearmed, Directive::Sleep(..)), "{rearmed:?}");
+        }) => observed.unwrap(),
+        () = &mut run => panic!("worker stopped before release"),
+    }
+    // Keep the worker suspended until the foreign lease clears. Only its
+    // rearmed timer can deliver the queued message from this point.
+    expire_lease(&db, pid).await;
+    tokio::select! {
+        () = &mut run => panic!("worker stopped before delivery"),
+        pass = tokio::time::timeout(timeout, passes.recv()) => {
+            assert_eq!(pass.unwrap().unwrap().payload().messages_processed, 1);
+        }
+    }
+    cancel.cancel();
+    run.await;
+    assert_eq!(read_processor_state(&db, pid).await.processed_seq, 1);
+}
+
+#[tokio::test]
+async fn e2e_contended_worker_delivers_without_another_notification() {
+    check_contended_worker("ch11_fast_recheck", Some(ContentionRetry::default())).await;
+}
+
+#[tokio::test]
+async fn e2e_contended_worker_waits_for_a_wake_by_default() {
+    check_contended_worker("ch11_idle_recheck", None).await;
+}
+
+async fn check_contended_worker(name: &str, policy: Option<ContentionRetry>) {
+    // Observe real acquisition attempts. Releasing the foreign lease sends no
+    // notification, so the running outbox must schedule another pass itself.
+    let (observed, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    let tables = OutboxTables::default();
+    let catalog = super::statements::OutboxStatements::new(sea_orm::DbBackend::Sqlite, &tables);
+    let acquire = catalog.processor().lease_acquire().to_owned();
+    let db = crate::connect_db_with_metric_callback(
+        &format!("sqlite:file:{name}?mode=memory&cache=shared"),
+        ConnectOpts {
+            max_conns: Some(1),
+            ..Default::default()
+        },
+        move |info| {
+            if info.statement.sql == acquire {
+                observed.send(()).expect("lease observer remains active");
+            }
+        },
+    )
+    .await
+    .unwrap();
+    run_migrations_for_testing(&db, super::outbox_migrations())
+        .await
+        .unwrap();
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 1).await.unwrap();
+    let pid = t.outbox.all_partition_ids()[0];
+    simulate_crash(&db, pid, 30).await;
+    let count = Arc::new(AtomicU32::new(0));
+    let builder = Outbox::builder(db.clone());
+    let builder = match policy {
+        Some(retry) => builder.contention_retry(retry),
+        None => builder,
+    };
+    let handle = builder
+        .processor_tuning(WorkerTuning::processor().idle_interval(Duration::from_mins(10)))
+        .queue("q", Partitions::of(1))
+        .leased(CountingSuccessHandler {
+            count: Arc::clone(&count),
+        })
+        .start()
+        .await
+        .unwrap();
+
+    let outbox = handle.outbox();
+    let completion = outbox.subscribe("contention").unwrap();
+    let batch = Records::to("q")
+        .payload_type("text/plain")
+        .trace("contention")
+        .push(0, b"a".to_vec())
+        .build()
+        .unwrap();
+    outbox
+        .enqueue_batch(&db.conn().unwrap(), batch)
+        .await
+        .unwrap()
+        .fire();
+
+    let delivered = tokio::time::timeout(Duration::from_secs(8), async {
+        // Wait until the sequencer has published the message, then observe
+        // repeated misses under the same lease before releasing it.
+        while read_partition_sequence(&db, pid).await == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        attempts
+            .recv()
+            .await
+            .expect("worker encountered the foreign lease");
+        while attempts.try_recv().is_ok() {}
+        let timed_misses = async {
+            for _ in 0..2 {
+                attempts.recv().await.expect("lease acquisition");
+            }
+        };
+        if policy.is_some() {
+            timed_misses.await;
+        } else {
+            // Startup and the enqueue can each wake the worker. Two more
+            // acquisitions before the idle poll would require an extra timer.
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3), timed_misses)
+                    .await
+                    .is_err(),
+                "default contention policy scheduled extra probes"
+            );
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        expire_lease(&db, pid).await;
+        if policy.is_none() {
+            outbox.notify_partition(pid);
+        }
+        let outcome = completion.completion().await.expect("trace completed");
+        assert_eq!(outcome.entities, 1);
+        assert!(outcome.is_clean());
+    })
+    .await;
+    handle.stop().await;
+    delivered.expect("the worker delivers on the configured wake");
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    assert_eq!(read_processor_state(&db, pid).await.processed_seq, 1);
+}
+
+#[tokio::test]
 async fn e2e_happy_path_enqueue_through_reap() {
     let db = setup_db("ch11_happy").await;
     let t = make_default_test_outbox().await;
@@ -5412,10 +5844,15 @@ async fn tx_partial_reject_processed_count_in_result() {
     });
     let result = run_transactional(&db, pid, handler, 5).await;
 
-    let pr = result.expect("should have a result");
-    assert!(matches!(pr.handler_result, HandlerResult::Reject { .. }));
+    let Pass::Processed(process_result) = result else {
+        panic!("expected a processed batch, got {result:?}")
+    };
+    assert!(matches!(
+        process_result.handler_result,
+        HandlerResult::Reject { .. }
+    ));
     // PerMessageAdapter processed seqs 1, 2 successfully before poison at seq 3
-    assert_eq!(pr.processed_count, Some(2));
+    assert_eq!(process_result.processed_count, Some(2));
 
     // Transactional mode: all messages dead-lettered (tx is atomic)
     let dls = read_dead_letters(&db).await;
@@ -5443,9 +5880,14 @@ async fn tx_partial_retry_rolls_back_all() {
     });
     let result = run_transactional(&db, pid, handler, 3).await;
 
-    let pr = result.expect("should have a result");
-    assert!(matches!(pr.handler_result, HandlerResult::Retry { .. }));
-    assert_eq!(pr.processed_count, Some(1)); // seq 1 succeeded before retry at seq 2
+    let Pass::Processed(process_result) = result else {
+        panic!("expected a processed batch, got {result:?}")
+    };
+    assert!(matches!(
+        process_result.handler_result,
+        HandlerResult::Retry { .. }
+    ));
+    assert_eq!(process_result.processed_count, Some(1)); // seq 1 succeeded before retry at seq 2
 
     // Cursor not advanced on retry
     let snap = read_processor_state(&db, pid).await;
@@ -5473,8 +5915,10 @@ async fn tx_reject_at_first_msg_processed_count_zero() {
     });
     let result = run_transactional(&db, pid, handler, 2).await;
 
-    let pr = result.expect("should have a result");
-    assert_eq!(pr.processed_count, Some(0));
+    let Pass::Processed(process_result) = result else {
+        panic!("expected a processed batch, got {result:?}")
+    };
+    assert_eq!(process_result.processed_count, Some(0));
 }
 
 #[tokio::test]
@@ -5488,8 +5932,13 @@ async fn tx_batch_handler_reject_deadletters_all() {
 
     let result = run_transactional(&db, pid, AlwaysRejectTxHandler, 3).await;
 
-    let pr = result.expect("should have a result");
-    assert_eq!(pr.processed_count, None, "batch handler returns None");
+    let Pass::Processed(process_result) = result else {
+        panic!("expected a processed batch, got {result:?}")
+    };
+    assert_eq!(
+        process_result.processed_count, None,
+        "batch handler returns None"
+    );
 
     let dls = read_dead_letters(&db).await;
     assert_eq!(dls.len(), 3, "all dead-lettered");
@@ -5514,9 +5963,14 @@ async fn decoupled_partial_reject_deadletters_only_remaining() {
     };
     let result = run_leased(&db, pid, handler, Duration::from_secs(30), 5).await;
 
-    let pr = result.expect("should have a result");
+    let Pass::Processed(process_result) = result else {
+        panic!("expected a processed batch, got {result:?}")
+    };
     // Leased blanket impl: reject calls batch.reject() and continues, returns Success
-    assert!(matches!(pr.handler_result, HandlerResult::Success));
+    assert!(matches!(
+        process_result.handler_result,
+        HandlerResult::Success
+    ));
 
     // Only the poison message (seq=3) is dead-lettered; others processed normally
     let dls = read_dead_letters(&db).await;
@@ -5545,9 +5999,14 @@ async fn leased_reject_at_first_deadletters_only_poison() {
     };
     let result = run_leased(&db, pid, handler, Duration::from_secs(30), 3).await;
 
-    let pr = result.expect("should have a result");
+    let Pass::Processed(process_result) = result else {
+        panic!("expected a processed batch, got {result:?}")
+    };
     // Leased blanket impl: reject at first, continue with rest, return Success
-    assert!(matches!(pr.handler_result, HandlerResult::Success));
+    assert!(matches!(
+        process_result.handler_result,
+        HandlerResult::Success
+    ));
 
     // Only the poison message (seq=1) is dead-lettered; seqs 2,3 processed normally
     let dls = read_dead_letters(&db).await;
@@ -5576,8 +6035,13 @@ async fn decoupled_retry_does_not_advance_cursor() {
     };
     let result = run_leased(&db, pid, handler, Duration::from_secs(30), 3).await;
 
-    let pr = result.expect("should have a result");
-    assert!(matches!(pr.handler_result, HandlerResult::Retry { .. }));
+    let Pass::Processed(process_result) = result else {
+        panic!("expected a processed batch, got {result:?}")
+    };
+    assert!(matches!(
+        process_result.handler_result,
+        HandlerResult::Retry { .. }
+    ));
 
     let snap = read_processor_state(&db, pid).await;
     // With the leased blanket impl, msg 1 (seq 1) was acked before msg 2
@@ -5603,9 +6067,11 @@ async fn decoupled_batch_handler_reject_deadletters_all() {
 
     let result = run_leased(&db, pid, BatchRejectHandler, Duration::from_secs(30), 3).await;
 
-    let pr = result.expect("should have a result");
+    let Pass::Processed(process_result) = result else {
+        panic!("expected a processed batch, got {result:?}")
+    };
     assert_eq!(
-        pr.processed_count,
+        process_result.processed_count,
         Some(0),
         "batch handler processed nothing"
     );
@@ -5698,9 +6164,14 @@ async fn batch_size_one_partial_failure_is_noop() {
     };
     let result = run_leased(&db, pid, handler, Duration::from_secs(30), 1).await;
 
-    let pr = result.expect("should have a result");
+    let Pass::Processed(process_result) = result else {
+        panic!("expected a processed batch, got {result:?}")
+    };
     // Leased blanket impl: reject calls batch.reject(), returns Success
-    assert!(matches!(pr.handler_result, HandlerResult::Success));
+    assert!(matches!(
+        process_result.handler_result,
+        HandlerResult::Success
+    ));
 
     let dls = read_dead_letters(&db).await;
     assert_eq!(dls.len(), 1, "single message dead-lettered");

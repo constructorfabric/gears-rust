@@ -8,9 +8,9 @@ use super::super::core::Outbox;
 use super::super::handler::HandlerResult;
 use super::super::statements::OutboxStatements;
 use super::super::store::OutboxStore;
-use super::super::strategy::{ProcessContext, ProcessingStrategy};
+use super::super::strategy::{Pass, ProcessContext, ProcessingStrategy};
 use super::super::subscription::TraceMailbox;
-use super::super::types::OutboxError;
+use super::super::types::{ContentionRetry, OutboxError, WorkerTuning};
 use crate::Db;
 use toolkit_taskward::{Directive, WorkerAction};
 
@@ -158,7 +158,9 @@ impl PartitionMode {
 pub struct PartitionProcessor<S: ProcessingStrategy> {
     strategy: S,
     partition_id: i64,
-    tuning: super::super::types::WorkerTuning,
+    tuning: WorkerTuning,
+    contention_retry: Option<ContentionRetry>,
+    contention_rechecks: u8,
     db: Db,
     statements: Arc<OutboxStatements>,
     trace_mailbox: Arc<TraceMailbox>,
@@ -169,7 +171,8 @@ impl<S: ProcessingStrategy> PartitionProcessor<S> {
     pub fn new(
         strategy: S,
         partition_id: i64,
-        tuning: super::super::types::WorkerTuning,
+        tuning: WorkerTuning,
+        contention_retry: Option<ContentionRetry>,
         db: Db,
         // Both the statements and the trace mailbox hang off the outbox, so it is
         // one argument in place of two.
@@ -181,6 +184,8 @@ impl<S: ProcessingStrategy> PartitionProcessor<S> {
             strategy,
             partition_id,
             tuning,
+            contention_retry,
+            contention_rechecks: 0,
             db,
             statements,
             trace_mailbox,
@@ -217,56 +222,79 @@ impl<S: ProcessingStrategy> WorkerAction for PartitionProcessor<S> {
             stop_grace: self.tuning.stop_grace,
         };
 
-        let result = self.strategy.process(&ctx, effective_size).await?;
-
-        if let Some(pr) = result {
-            let has_more = pr.count >= effective_size;
-            let clamped_pc = pr.processed_count.map(|pc| pc.min(pr.count));
-            self.partition_mode.transition(
-                &pr.handler_result,
-                self.tuning.batch_size,
-                clamped_pc,
-                self.tuning.degradation_threshold,
-            );
-            if pr.count > 0 {
+        let empty_report = ProcessorReport {
+            partition_id: self.partition_id,
+            messages_processed: 0,
+            handler_result: HandlerResult::Success,
+        };
+        // A notification can use a scheduled recheck before its timer expires.
+        // Once idle, the next wake starts a fresh series even under the same lease.
+        let rechecks = std::mem::take(&mut self.contention_rechecks);
+        let process_result = match self.strategy.process(&ctx, effective_size).await? {
+            Pass::Processed(result) => result,
+            Pass::Empty => return Ok(Directive::Idle(empty_report)),
+            Pass::Contended => {
+                let delay = self
+                    .contention_retry
+                    .and_then(|policy| policy.delay_after(rechecks));
                 debug!(
                     partition_id = self.partition_id,
-                    count = pr.count,
-                    mode = ?self.partition_mode,
-                    "partition batch complete"
+                    rechecks,
+                    ?delay,
+                    "partition held by another processor"
                 );
-            }
-            let report = ProcessorReport {
-                partition_id: self.partition_id,
-                messages_processed: pr.count,
-                handler_result: pr.handler_result.clone(),
-            };
-            match pr.handler_result {
-                HandlerResult::Success => {
-                    if has_more {
-                        Ok(Directive::Proceed(report))
-                    } else {
-                        Ok(Directive::Idle(report))
+                return Ok(match delay {
+                    Some(delay) => {
+                        self.contention_rechecks = rechecks.saturating_add(1);
+                        Directive::Sleep(delay, empty_report)
                     }
-                }
-                HandlerResult::Retry { .. } => {
-                    let backoff = self
-                        .partition_mode
-                        .current_backoff(self.tuning.retry_base, self.tuning.retry_max);
-                    Ok(Directive::Sleep(backoff, report))
-                }
-                HandlerResult::Reject { .. } => {
-                    // Cursor advanced past the poison message — proceed
-                    // immediately to process the next batch without backoff.
+                    None => Directive::Idle(empty_report),
+                });
+            }
+        };
+
+        let has_more = process_result.count >= effective_size;
+        let clamped_pc = process_result
+            .processed_count
+            .map(|pc| pc.min(process_result.count));
+        self.partition_mode.transition(
+            &process_result.handler_result,
+            self.tuning.batch_size,
+            clamped_pc,
+            self.tuning.degradation_threshold,
+        );
+        if process_result.count > 0 {
+            debug!(
+                partition_id = self.partition_id,
+                count = process_result.count,
+                mode = ?self.partition_mode,
+                "partition batch complete"
+            );
+        }
+        let report = ProcessorReport {
+            partition_id: self.partition_id,
+            messages_processed: process_result.count,
+            handler_result: process_result.handler_result.clone(),
+        };
+        match process_result.handler_result {
+            HandlerResult::Success => {
+                if has_more {
                     Ok(Directive::Proceed(report))
+                } else {
+                    Ok(Directive::Idle(report))
                 }
             }
-        } else {
-            Ok(Directive::Idle(ProcessorReport {
-                partition_id: self.partition_id,
-                messages_processed: 0,
-                handler_result: HandlerResult::Success,
-            }))
+            HandlerResult::Retry { .. } => {
+                let backoff = self
+                    .partition_mode
+                    .current_backoff(self.tuning.retry_base, self.tuning.retry_max);
+                Ok(Directive::Sleep(backoff, report))
+            }
+            HandlerResult::Reject { .. } => {
+                // Cursor advanced past the poison message — proceed
+                // immediately to process the next batch without backoff.
+                Ok(Directive::Proceed(report))
+            }
         }
     }
 }

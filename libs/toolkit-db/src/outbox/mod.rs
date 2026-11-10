@@ -237,6 +237,9 @@ mod workers;
 mod integration_tests;
 
 #[cfg(all(test, feature = "integration", any(feature = "mysql", feature = "pg")))]
+mod contention_tests;
+
+#[cfg(all(test, feature = "integration", any(feature = "mysql", feature = "pg")))]
 mod registration_tests;
 
 pub use batch::Batch;
@@ -254,7 +257,8 @@ pub use subscription::{TraceSubscription, TraceWatch};
 pub use trace::{TraceOutcome, TraceState, TraceStatus};
 pub use transaction::in_transaction;
 pub use types::{
-    LeaseConfig, OutboxError, OutboxMessageId, OutboxProfile, Partitions, WorkerTuning,
+    ContentionRetry, LeaseConfig, OutboxError, OutboxMessageId, OutboxProfile, Partitions,
+    WorkerTuning,
 };
 pub use wake::Wake;
 

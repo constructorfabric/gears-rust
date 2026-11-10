@@ -13,8 +13,7 @@ use super::handler::{
 use super::manager::{OutboxBuilder, QueueDeclaration};
 use super::stats::StatsRegistry;
 use super::strategy::{LeasedStrategy, TransactionalStrategy, generate_worker_id};
-use super::types::LeaseConfig;
-use super::types::{Partitions, WorkerTuning};
+use super::types::{ContentionRetry, LeaseConfig, Partitions, WorkerTuning};
 use super::workers::processor::{PartitionProcessor, ProcessorReport};
 use crate::Db;
 use toolkit_taskward::{
@@ -37,6 +36,7 @@ pub struct SpawnContext {
     pub stats_registry: Option<Arc<std::sync::Mutex<StatsRegistry>>>,
     /// Processor worker tuning (batch size, pacing, retry backoff).
     pub tuning: WorkerTuning,
+    pub contention_retry: Option<ContentionRetry>,
 }
 
 /// Trait for creating processor workers. One impl per processing mode.
@@ -56,6 +56,7 @@ fn build_processor_worker<S: super::strategy::ProcessingStrategy + 'static>(
         strategy,
         ctx.pid,
         ctx.tuning.clone(),
+        ctx.contention_retry,
         ctx.db.clone(),
         &ctx.outbox,
     );
