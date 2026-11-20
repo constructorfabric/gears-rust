@@ -161,6 +161,7 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-538 | M | A field violation names the refused decimal's path | DECIDED 2026-10-21 · Owner, 2026-10-21 (a client parsed the prose); extends D-528 |
 | D-539 | M | Snapshot prices carry their currency spec | DECIDED 2026-10-21 · Owner, 2026-10-21 (a review rendered money without its scale); extends D-531 |
 | D-540 | M | The read contract lists the plans a catalog sells | DECIDED 2026-12-01 · Orders, 2026-12-01 (a buyer authors a line from the seller's offer); extends D-501, D-484, D-523 |
+| D-541 | M | The tenant settings are declared in the Settings Service | DECIDED 2026-11-20 · Owner, 2026-11-20 (the tenant settings move to the Settings Service); relates to D-438, D-457, D-529 |
 
 ## Entries
 
@@ -2516,3 +2517,29 @@ Pricing rates the actual quantity. No tariff field says "per started hour" or "w
 - **Other implementations.** The trait's default answers `UNIMPLEMENTED`, so an implementation written before this method (test doubles) keeps compiling and its caller learns it has no list.
 
 **Source:** Orders, 2026-12-01 (the buyer's line dialog read the seller's plans and got an empty list). Extends D-501, D-484, D-523.
+
+#### D-541 [M] The tenant settings are declared in the Settings Service
+
+**Status:** DECIDED 2026-11-20; restated 2026-12-02 (the settings are declared by published types, not by a call).
+
+- **What is declared.** The gear declares one setting in the Settings Service for each field of the tenant settings (D-438): `default_timing`, `default_gl`, `default_tax_category`, `invoice_line_template_recurring`, `invoice_line_template_usage`, `invoice_line_template_one_time`, `invoice_line_template_bundle` and `offered_currencies`. A setting's key is `gts.cf.core.settings.setting_type.v2~cf.bss.pricing.<name>.v1~`: vendor `cf`, package `bss`, category `pricing`, major version 1. The Settings Service files the settings under the owner `cf.bss`, which it reads from the key. The templates are four settings, one per SKU type, and not one object: resolve looks a template up by SKU type, and each then has its own cap and its own history.
+- **One JSON document per setting.** Each setting is a file under `pricing/schemas/settings/`, named `<name>.v1.schema.json`. The file is the setting's own GTS type, derived from the Settings Service's base `gts.cf.core.settings.setting_type.v2~`. Its `$id` is the key. `properties.payload` is the shape of a value and carries the default as `default`. `title` and `description` are what an administrator reads. `x-gts-traits` carries the scope and the protection. No Rust code describes a setting.
+- **Frozen.** A stored value is filed under its setting's key and judged by the `payload` of its type. A renamed key is a new setting that reads its default, so the keys do not change. A value of another shape is a setting of a new major version: a new file with `.v2~` in its `$id`, to which the Settings Service carries the stored values.
+- **Scope and protection.** Every file states the same three traits. `scope_class` is `local`: a value belongs to one tenant and no tenant inherits it, as a settings row belongs to one tenant. `data_classification` is `public`, and no setting is served without authentication. `requires_step_up` is `true`: a write needs a fresh re-authentication, so a service principal cannot write one.
+- **What a value is.** The Settings Service's catalogue has no closed set, no bounded string and no list, so each `payload` states its own rules and refers to no other type:
+
+| Settings | A value is |
+| --- | --- |
+| `default_timing` | `advance` or `arrears` |
+| `default_gl`, `default_tax_category` | A string of at most 64 characters (D-457) |
+| The four templates | A string of at most 2000 characters (D-457): text and the placeholders `{sku}`, `{sku_code}`, `{unit}`, `{plan}`, `{period}` and `{dimension}`. A brace outside a placeholder and any other name in braces are refused, as `domain::price_book_entry::validate_template` refuses them in an entry's own template |
+| `offered_currencies` | A list of codes of three uppercase letters, each once |
+
+- **Currency codes.** The `payload` of `offered_currencies` judges a code's form only. It does not ask the currency table (D-529): a deployment's non-ISO code is a value, and so is a code the table does not resolve. `PUT /settings` refuses such a code with `CURRENCY_INVALID` (D-528); the Settings Service does not.
+- **Defaults.** `default_timing` is `advance`, `offered_currencies` is `[]` (any currency), and each code and each template is the empty string. The empty string means "not set", where the settings row holds null or no template for the SKU type: every setting carries a default its own `payload` admits, and these admit no null. `PUT /settings` refuses an empty or blank template (`LINE_TEMPLATE_EMPTY`); here the empty string is a value, and so is a template made only of spaces. The defaults are what a tenant without a settings row has (D-438).
+- **Publication.** The gear publishes the files with its GTS manifest (`gts_publication(entities = …)`), and calls nothing. The runtime admits every gear's manifest before any gear's `init`. The types registry checks each file's traits against the base's vocabulary and refuses a file that breaks it. The Settings Service then declares each setting from its admitted type at its own `init`, so the settings are declared before pricing's `init` runs. A start over the same files changes nothing. The gear has no `post_init`, and registers no value type.
+- **A hard dependency.** The gear names `settings_service` in its `deps`: the Settings Service publishes the base the files derive from and starts first, and a server that links pricing links it (the example server's `bss-pricing` feature enables `settings-service`). The server does not start when the types registry refuses a file. The Settings Service does not start when a file states no default or a default its own `payload` refuses. A deployment that does not configure the gear publishes no file.
+- **Not yet.** Nothing in pricing reads these settings. Resolve, the plan checks and the offered-currency check of a new book read the `pricing_settings` row, and `GET` and `PUT /bss-pricing/v1/settings` read and write it (D-438, D-518, D-519). A value written through the Settings Service changes nothing in pricing, and a value written through `PUT /settings` does not reach the Settings Service. Later changes move the reads to the Settings Service and remove the two doors, and amend D-438 then.
+- **The tests.** `src/infra/settings_declarations_tests.rs` writes each key and each default out, holds every file to the base's trait vocabulary, and judges values by each `payload`; one test holds the template pattern to `validate_template`, and one fails when a file in the folder is not published. `tests/settings_declarations.rs` publishes the manifest to the real types registry, starts the real Settings Service, reads each default as a tenant that stored nothing, and judges values with the Settings Service's own validator.
+
+**Source:** Owner, 2026-11-20 (the tenant settings move to the Settings Service). Relates to D-438, D-457 and D-529; amends none of them yet.

@@ -18,7 +18,13 @@ struct PricingRuntime {
     state: Arc<crate::api::rest::authoring::AuthoringState>,
 }
 
-#[toolkit::gear(name = "bss-pricing", capabilities = [db, rest, stateful], deps = [types_registry, authz_resolver], lifecycle(entry = "serve", stop_timeout = "30s"))]
+#[toolkit::gear(
+    name = "bss-pricing",
+    capabilities = [db, rest, stateful],
+    deps = [types_registry, authz_resolver, settings_service],
+    lifecycle(entry = "serve", stop_timeout = "30s"),
+    gts_publication(entities = Self::setting_types)
+)]
 pub struct BssPricingGear {
     runtime: ArcSwapOption<PricingRuntime>,
 }
@@ -32,6 +38,20 @@ impl Default for BssPricingGear {
 }
 
 impl BssPricingGear {
+    /// The publication's documents: the types of the tenant pricing settings. A deployment
+    /// that does not configure the gear publishes none, as it starts none of it.
+    fn setting_types(
+        inputs: &toolkit::gts_publication::GtsPublicationInputs<'_>,
+    ) -> Result<Vec<(gts::GtsId, serde_json::Value)>> {
+        if matches!(
+            inputs.config::<BssPricingConfig>(),
+            Err(ConfigError::GearNotFound { .. })
+        ) {
+            return Ok(Vec::new());
+        }
+        crate::infra::settings_declarations::setting_types()
+    }
+
     /// Spawn the reference recovery task and cancel in-flight work on shutdown. Its ticker runs
     /// every second: the plan switch duty first, on the first tick and every
     /// `reference_ticker::SWITCH_EVERY` (60) after it (D-450), then at most 100 due reference ops,

@@ -1,0 +1,26 @@
+{
+  "$id": "gts://gts.cf.core.settings.setting_type.v2~cf.bss.pricing.default_gl.v1~",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Default GL code",
+  "description": "The general ledger code of an invoice line whose SKU names none. Empty means no default.",
+  "allOf": [
+    {
+      "$ref": "gts://gts.cf.core.settings.setting_type.v2~"
+    }
+  ],
+  "properties": {
+    "payload": {
+      "type": "string",
+      "maxLength": 64,
+      "default": ""
+    }
+  },
+  "required": [
+    "payload"
+  ],
+  "x-gts-traits": {
+    "scope_class": "local",
+    "data_classification": "public",
+    "requires_step_up": true
+  }
+}
