@@ -603,6 +603,15 @@ bound to the receipt and object. Products versions?as_of provides descriptor his
 SkuChanged listener/local SKU read model in phase 2 (D-399). Subscriptions migration execution and Rating
 adaptation are independent programmes; approval here cannot claim a subscription moved.
 
+The Settings Service is a hard start dependency (D-556): the gear names it in its `deps`. Each tenant setting is
+one JSON document under `pricing/schemas/settings/`, the setting's own GTS type, which the gear publishes with its
+GTS manifest; the gear calls nothing. A value is always an object: a setting of one text is an object of one field,
+and the four invoice line templates are one setting with a field for each SKU type. How a published document
+becomes a declared setting, and everything about a declared setting after that (its catalogue, value validation,
+stored values with their history, its REST surface), is the Settings Service's and is described in its documents.
+Pricing does not read them yet: resolve, the
+plan checks and the new-book currency check read the gear's own settings row, and `/settings` serves it.
+
 ### 3.6 Interactions & Sequences
 
 #### Publish changes
