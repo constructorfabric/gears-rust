@@ -35,7 +35,7 @@ file-parser reads untrusted uploads of up to 100 MiB (`max_file_size_mb`) on a b
 ## Decision Drivers
 
 * Parse time stays linear in the input size for any input.
-* `ParseLimits` are charged while parsing, not after a full tree is built.
+* `ParseLimits` are charged as the input is read: the node limit while the tree is built, the text and table budgets while it is converted, and no stage holds more than those limits allow.
 * No recursion over input structure, so the parser works on a 2 MiB thread stack.
 * Output structure is good enough for language models and search. Exact browser behaviour is not required.
 
@@ -71,7 +71,8 @@ Measured on an Apple M5 Pro with release builds, one run per input and a 30 s ca
 ### Consequences
 
 * The HTML parser is ours to maintain: about 2,900 lines in `src/infra/parsers/html/`.
-* It follows the WHATWG algorithm only as far as text and structure need it: implied end tags, table scope, foster parenting, raw text and script states, `<template>` and `<select>`. Rare cases may give a different tree than a browser. The result is slightly worse Markdown, never a crash or unbounded work.
+* It works in two stages. The tokenizer and tree builder build a compact tree (`Dom`: nodes in one vector, at most `max_html_nodes`); elements nested deeper than 512 are left out of it, their text going to the deepest element kept. The converter then turns the tree into blocks, recursing up to a depth of 256 and reading deeper content iteratively, as one paragraph.
+* It follows the WHATWG algorithm only as far as text and structure need it: implied end tags, table scope, raw text and script states, `<template>` and `<select>`. The tree builder does not foster-parent: text and tables misplaced in a table stay where they are in the tree, and the converter puts them out before the table, where browsers show them. Rare cases may give a different tree than a browser. The result is slightly worse Markdown, never a crash or unbounded work.
 * Very large real pages may hit `max_html_nodes` (500,000 by default) before they are fully read. The single-page HTML standard (16 MB) is one such page.
 
 ### Confirmation
@@ -101,7 +102,7 @@ Measured on an Apple M5 Pro with release builds, one run per input and a 30 s ca
 ### Own tokenizer and tree builder
 
 * Good, because every step is linear, and `ParseLimits` are checked while tokens are read.
-* Good, because it builds the output directly with no intermediate DOM.
+* Good, because its tree is compact and bounded (one vector of nodes, `max_html_nodes`, a depth cap), and holds only what the output needs: the attributes kept are a short fixed list.
 * Bad, because it covers only part of the WHATWG algorithm and must be maintained.
 
 ## More Information

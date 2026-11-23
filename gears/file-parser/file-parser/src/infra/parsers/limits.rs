@@ -122,7 +122,9 @@ pub(crate) fn is_limit(error: &DomainError) -> bool {
 pub const BLOCK_COST: usize = 64;
 
 /// The document-wide text allowance ([`ParseLimits::max_text_bytes`]).
-#[derive(Debug)]
+/// A copy taken before reading an optional part is a checkpoint to go back
+/// to when that part is dropped as malformed.
+#[derive(Debug, Clone)]
 pub(crate) struct TextBudget {
     left: usize,
     max: usize,
@@ -138,13 +140,19 @@ impl TextBudget {
 
     /// Takes `bytes` of text from the allowance, or fails once it is spent.
     pub(crate) fn charge(&mut self, bytes: usize) -> Result<(), DomainError> {
-        self.left = self.left.checked_sub(bytes).ok_or_else(|| {
-            limit_exceeded(
-                ParseLimit::MaxTextBytes,
-                format!("document text exceeds {} bytes", self.max),
-            )
-        })?;
+        self.left = self
+            .left
+            .checked_sub(bytes)
+            .ok_or_else(|| self.exceeded())?;
         Ok(())
+    }
+
+    /// The error [`Self::charge`] gives once the allowance is spent.
+    pub(crate) fn exceeded(&self) -> DomainError {
+        limit_exceeded(
+            ParseLimit::MaxTextBytes,
+            format!("document text exceeds {} bytes", self.max),
+        )
     }
 
     /// Charges one block, inline run or PDF line ([`BLOCK_COST`]).
@@ -321,6 +329,14 @@ impl DepthGuard {
 
     pub(crate) fn leave(&mut self) {
         self.depth = self.depth.saturating_sub(1);
+    }
+
+    /// A self-closing element: as deep as a start tag, but nothing to leave
+    /// open for the next sibling.
+    pub(crate) fn empty(&mut self) -> Result<(), DomainError> {
+        let entered = self.enter();
+        self.leave();
+        entered
     }
 }
 

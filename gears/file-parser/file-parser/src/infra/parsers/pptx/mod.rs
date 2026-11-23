@@ -72,7 +72,7 @@ fn read_deck(bytes: Bytes, limits: &ParseLimits) -> Result<Deck, DomainError> {
     let slide_ids = tolerate(slide_ids(&presentation_xml, limits), "presentation")?;
     drop(presentation_xml);
     let rels = archive.read_rels(&presentation)?;
-    let slides = slide_parts(&rels, &slide_ids);
+    let slides = slide_parts(&rels, &slide_ids, |part| archive.contains(part));
     if slides.len() > limits.max_sheets {
         return Err(limit_exceeded(
             ParseLimit::MaxSheets,
@@ -94,7 +94,16 @@ fn read_deck(bytes: Bytes, limits: &ParseLimits) -> Result<Deck, DomainError> {
             rels: &slide_rels,
             limits,
         };
-        let mut slide = tolerate(read_slide(&text, &ctx, &mut budgets), "slide")?;
+        // A malformed slide is dropped, and so is the text it had charged.
+        let checkpoint = budgets.text.clone();
+        let mut slide = match read_slide(&text, &ctx, &mut budgets) {
+            Ok(slide) => slide,
+            Err(e) => {
+                let slide = tolerate(Err(e), "slide")?;
+                budgets.text = checkpoint;
+                slide
+            }
+        };
         drop(text);
         diagram::splice(&mut archive, &mut slide, &mut budgets)?;
 
@@ -155,14 +164,20 @@ fn slide_ids(text: &str, limits: &ParseLimits) -> Result<Vec<String>, DomainErro
 /// case-insensitively, as the archive looks them up. A presentation without
 /// a usable slide list falls back to its slide relationships in document
 /// order.
-fn slide_parts(rels: &Relationships, ids: &[String]) -> Vec<(usize, String)> {
+fn slide_parts(
+    rels: &Relationships,
+    ids: &[String],
+    exists: impl Fn(&str) -> bool,
+) -> Vec<(usize, String)> {
     let mut seen = HashSet::new();
     let mut fresh = |target: &str| seen.insert(target.to_ascii_lowercase());
+    // A listed slide whose part is missing does not count: a list of only
+    // such slides is no usable list.
     let listed: Vec<(usize, String)> = ids
         .iter()
         .enumerate()
         .filter_map(|(position, id)| rels.get(id).map(|rel| (position, rel)))
-        .filter(|(_, rel)| !rel.external && rel.is_type("slide"))
+        .filter(|(_, rel)| !rel.external && rel.is_type("slide") && exists(&rel.target))
         .filter(|(_, rel)| fresh(&rel.target))
         .map(|(position, rel)| (position, rel.target.clone()))
         .collect();

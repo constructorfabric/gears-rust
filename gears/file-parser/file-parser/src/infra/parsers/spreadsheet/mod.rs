@@ -146,17 +146,18 @@ impl Sink {
         SheetCells::new(self.budget.remaining())
     }
 
-    /// Adds a cell to `sheet`; `Ok(false)` once the sheet can no longer fit,
-    /// an error once the document's text limit is spent. The charge is
-    /// returned if the sheet is skipped in the end.
+    /// Adds a cell to `sheet`; `Ok(false)` once the sheet can no longer fit.
+    /// The charge is returned if the sheet is skipped in the end. A cell over
+    /// the document's text limit marks the sheet instead of failing at once:
+    /// a sheet skipped for its size puts out none of its text, so only a
+    /// sheet that is kept fails with that limit (see [`Self::finish_sheet`]).
     fn push(
         &mut self,
         sheet: &mut SheetCells,
         row: u32,
         col: u32,
-        text: String,
+        mut text: String,
     ) -> Result<bool, DomainError> {
-        self.text.charge(text.len())?;
         self.copied = self.copied.saturating_add(text.len());
         if self.copied > self.max_copied {
             return Err(limit_exceeded(
@@ -167,7 +168,14 @@ impl Sink {
                 ),
             ));
         }
-        sheet.text_bytes += text.len();
+        if !sheet.text_over && self.text.charge(text.len()).is_ok() {
+            sheet.text_bytes += text.len();
+        } else {
+            // The sheet can only be skipped or fail now: its text is not
+            // needed, only where its cells are.
+            sheet.text_over = true;
+            text = String::new();
+        }
         Ok(sheet.push(row, col, text))
     }
 
@@ -179,13 +187,23 @@ impl Sink {
         sheet: SheetCells,
     ) -> Result<(), DomainError> {
         let heading = format!("{name}{}", visibility.suffix());
+        // The cells' text is given back first and charged again only if the
+        // table is kept, so a skipped sheet pays for its heading and note
+        // alone, however little allowance its cells left.
+        let text_bytes = sheet.text_bytes;
+        let text_over = sheet.text_over;
+        self.text.refund(text_bytes);
         // The heading costs text too, and it and the table (or the skip note)
         // are a block each.
         self.text
             .charge(heading.len().saturating_add(2 * BLOCK_COST))?;
-        let text_bytes = sheet.text_bytes;
-        if !emit_sheet(&heading, sheet, &mut self.budget, &mut self.blocks) {
-            self.text.refund(text_bytes);
+        let kept = emit_sheet(&heading, sheet, &mut self.budget, &mut self.blocks);
+        if kept {
+            if text_over {
+                return Err(self.text.exceeded());
+            }
+            self.text.charge(text_bytes)?;
+        } else {
             let note = skipped_note_text(name, self.budget.remaining());
             self.text.charge(note.len())?;
             self.blocks.push(ParsedBlock::Paragraph {
@@ -217,7 +235,8 @@ fn read_workbook(bytes: Bytes, limits: &ParseLimits) -> Result<Workbook, DomainE
     let workbook_part = ooxml::main_part(&archive, &root, &["xl/workbook.bin", "xl/workbook.xml"])
         .ok_or_else(|| DomainError::parse_error("Failed to parse spreadsheet: no workbook part"))?;
     let title = ooxml::package_title(&mut archive, &root)?;
-    if is_binary(&workbook_part) {
+    let content_type = xlsx::workbook_content_type(&mut archive, &workbook_part)?;
+    if is_binary(&workbook_part, content_type.as_deref()) {
         xlsb::read(archive, &workbook_part, limits, &mut sink)?;
         return Ok(Workbook {
             format: Format::Xlsb,
@@ -237,18 +256,32 @@ fn read_workbook(bytes: Bytes, limits: &ParseLimits) -> Result<Workbook, DomainE
     })
 }
 
-/// Whether the workbook part is binary (XLSB).
-fn is_binary(workbook_part: &str) -> bool {
-    Path::new(workbook_part)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+/// Whether the workbook part is binary (XLSB): by its content type, or by
+/// its `.bin` name when the package gives it none.
+fn is_binary(workbook_part: &str, content_type: Option<&str>) -> bool {
+    match content_type {
+        Some(ct) => {
+            let ct = ct.trim();
+            ct.eq_ignore_ascii_case(XLSB_MAIN)
+                || ct.eq_ignore_ascii_case("application/vnd.ms-excel.main")
+        }
+        None => Path::new(workbook_part)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("bin")),
+    }
 }
+
+/// Content type of an XLSB workbook part.
+const XLSB_MAIN: &str = "application/vnd.ms-excel.sheet.binary.macroEnabled.main";
 
 /// The non-empty cells of one sheet, collected sparsely.
 pub(super) struct SheetCells {
     cells: Vec<(u32, u32, String)>,
     /// Text charged to the document for these cells, returned on skip.
     text_bytes: usize,
+    /// A cell did not fit the document's text limit; it and the cells after
+    /// it are held without their text.
+    text_over: bool,
     /// Cells beyond this many cannot fit the remaining budget anyway.
     max_cells: usize,
     overflow: bool,
@@ -261,6 +294,7 @@ impl SheetCells {
         Self {
             cells: Vec::new(),
             text_bytes: 0,
+            text_over: false,
             max_cells,
             overflow: false,
             rows: None,

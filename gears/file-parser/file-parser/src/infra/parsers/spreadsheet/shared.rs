@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use crate::domain::error::DomainError;
 
 use super::cells::{format_float, serial_text};
-use super::numfmt::{self, Kind};
+use super::numfmt::{self, Format, Kind};
 
 /// A shared string table stored as one buffer plus end offsets: an empty
 /// string costs four bytes of index, not a whole `String`.
@@ -40,11 +40,12 @@ impl SharedStrings {
     }
 }
 
-/// Display kind per cell format (XF) index, from the workbook's number formats.
+/// Number format per cell format (XF) index, from the workbook's number
+/// formats.
 #[derive(Debug, Default)]
 pub(super) struct CellFormats {
-    custom: HashMap<u32, Kind>,
-    xf: Vec<Kind>,
+    custom: HashMap<u32, Format>,
+    xf: Vec<Format>,
 }
 
 impl CellFormats {
@@ -56,16 +57,17 @@ impl CellFormats {
     /// Registers the next cell format, which uses number format `id`.
     /// Formats are resolved when the XF is seen; Excel writes them first.
     pub(super) fn add_xf(&mut self, id: u32) {
-        let kind = self
+        let format = self
             .custom
             .get(&id)
             .copied()
             .unwrap_or_else(|| numfmt::builtin(id));
-        self.xf.push(kind);
+        self.xf.push(format);
     }
 
-    pub(super) fn kind(&self, xf: usize) -> Kind {
-        self.xf.get(xf).copied().unwrap_or(Kind::Number)
+    /// How `value` is shown in a cell with format `xf`.
+    pub(super) fn kind(&self, xf: usize, value: f64) -> Kind {
+        self.xf.get(xf).map_or(Kind::Number, |f| f.kind(value))
     }
 }
 
@@ -138,10 +140,10 @@ mod tests {
         formats.add_xf(0);
         formats.add_xf(164);
         formats.add_xf(22);
-        assert_eq!(formats.kind(0), Kind::Number);
-        assert_eq!(formats.kind(1), Kind::Date);
-        assert_eq!(formats.kind(2), Kind::DateTime);
-        assert_eq!(formats.kind(99), Kind::Number);
+        assert_eq!(formats.kind(0, 1.0), Kind::Number);
+        assert_eq!(formats.kind(1, 1.0), Kind::Date);
+        assert_eq!(formats.kind(2, 1.0), Kind::DateTime);
+        assert_eq!(formats.kind(99, 1.0), Kind::Number);
     }
 
     #[test]

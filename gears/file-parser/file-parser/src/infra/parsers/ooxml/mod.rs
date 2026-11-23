@@ -9,7 +9,10 @@
 //! `r:id`), using the prefixes ECMA-376 declares. This keeps `<p:sldId id=".."
 //! r:id="..">` and `w:t` / `m:t` apart, which local-name matching does not.
 
+mod names;
 pub mod xml;
+
+pub use names::UNSUPPORTED_CHOICE;
 
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
@@ -41,9 +44,10 @@ const MAX_COMMENT_LEN: usize = 0xFFFF;
 /// other choice: a plain (not ZIP64) single-disk record whose directory ends
 /// right where the record starts and begins with a header. zip reads such a
 /// directory, or fails, without trying another end record, and every header it
-/// decodes lies between that start and the end of the file. `None` for
-/// anything else, which is then scanned whole.
-fn central_directory_start(bytes: &[u8]) -> Option<usize> {
+/// decodes lies between that start and the end record. Returns the
+/// directory's start and end; `None` for anything else, which is then
+/// scanned whole.
+fn central_directory(bytes: &[u8]) -> Option<(usize, usize)> {
     let window = bytes.len().saturating_sub(END_LEN + MAX_COMMENT_LEN);
     let end = window
         + bytes
@@ -64,7 +68,33 @@ fn central_directory_start(bytes: &[u8]) -> Option<usize> {
     let abuts = start.checked_add(usize::try_from(size).ok()?) == Some(end);
     let fits = end + END_LEN + comment <= bytes.len();
     let header_at_start = bytes.get(start..start + 4) == Some(&CENTRAL_HEADER_SIGNATURE[..]);
-    (plain && single_disk && entries > 0 && abuts && fits && header_at_start).then_some(start)
+    (plain && single_disk && entries > 0 && abuts && fits && header_at_start)
+        .then_some((start, end))
+}
+
+/// The number of headers in the central directory `dir`, walked header by
+/// header (each is 46 bytes plus its name, extra field and comment), up to
+/// one past `limit`. `None` when the headers do not tile `dir` exactly.
+/// Unlike a signature scan, this counts entries, not signature bytes inside
+/// extra fields or comments.
+fn walk_headers(dir: &[u8], limit: usize) -> Option<usize> {
+    const FIXED: usize = 46;
+    let mut pos = 0;
+    let mut count = 0_usize;
+    while pos < dir.len() {
+        if dir.get(pos..pos + 4)? != CENTRAL_HEADER_SIGNATURE {
+            return None;
+        }
+        let name = usize::from(u16_at(dir, pos + 28)?);
+        let extra = usize::from(u16_at(dir, pos + 30)?);
+        let comment = usize::from(u16_at(dir, pos + 32)?);
+        pos = pos.checked_add(FIXED + name + extra + comment)?;
+        count += 1;
+        if count > limit {
+            return Some(count);
+        }
+    }
+    (pos == dir.len()).then_some(count)
 }
 
 /// `Some(count)` once `bytes` holds more than `limit` central directory header
@@ -110,10 +140,23 @@ impl Archive {
     ) -> Result<Self, DomainError> {
         // zip decodes every central directory entry, with no cap, before it
         // returns; each takes several times its 46-byte header in memory.
-        // Only the directory is scanned when its place is certain, so a
-        // stored embedded ZIP does not count against the package.
-        let directory = central_directory_start(&bytes).map_or(&bytes[..], |start| &bytes[start..]);
-        if let Some(found) = too_many_headers(directory, limits.max_zip_entries) {
+        // When the directory's place is certain, its headers are walked and
+        // counted, so neither a stored embedded ZIP nor a signature inside an
+        // extra field or the archive comment counts. Otherwise the bytes are
+        // scanned for header signatures, which bounds the count whichever
+        // end record zip trusts.
+        let max = limits.max_zip_entries;
+        let found = match central_directory(&bytes) {
+            Some((start, end)) => {
+                let dir = &bytes[start..end];
+                match walk_headers(dir, max) {
+                    Some(count) => (count > max).then_some(count),
+                    None => too_many_headers(dir, max),
+                }
+            }
+            None => too_many_headers(&bytes, max),
+        };
+        if let Some(found) = found {
             return Err(limit_exceeded(
                 ParseLimit::MaxZipEntries,
                 format!(
@@ -277,10 +320,14 @@ impl Archive {
 }
 
 /// XML events of one part, with element depth held to
-/// [`ParseLimits::max_nesting_depth`].
+/// [`ParseLimits::max_nesting_depth`]. Element and attribute names in the
+/// namespaces the walkers know come under their usual prefixes whatever
+/// prefix the part binds them to, and an `mc:Choice` that requires a
+/// namespace the walkers do not understand comes as [`UNSUPPORTED_CHOICE`].
 pub struct Events<'a> {
-    reader: quick_xml::Reader<&'a [u8]>,
+    reader: quick_xml::NsReader<&'a [u8]>,
     depth: DepthGuard,
+    names: names::Renamer,
     format: &'static str,
 }
 
@@ -288,8 +335,9 @@ impl<'a> Events<'a> {
     /// `format` (`"PPTX"`) only labels error messages.
     pub fn new(text: &'a str, limits: &ParseLimits, format: &'static str) -> Self {
         Self {
-            reader: xml::reader(text),
+            reader: quick_xml::NsReader::from_str(text),
             depth: DepthGuard::new(limits),
+            names: names::Renamer::default(),
             format,
         }
     }
@@ -298,12 +346,21 @@ impl<'a> Events<'a> {
         let event = self.reader.read_event().map_err(|e| {
             DomainError::parse_error(format!("Failed to parse {}: {e}", self.format))
         })?;
-        match &event {
-            Event::Start(_) => self.depth.enter()?,
-            Event::End(_) => self.depth.leave(),
-            _ => {}
-        }
-        Ok(event)
+        Ok(match event {
+            Event::Start(e) => {
+                self.depth.enter()?;
+                Event::Start(self.names.start(&self.reader, e, true))
+            }
+            Event::Empty(e) => {
+                self.depth.empty()?;
+                Event::Empty(self.names.start(&self.reader, e, false))
+            }
+            Event::End(e) => {
+                self.depth.leave();
+                Event::End(self.names.end(&self.reader, e))
+            }
+            other => other,
+        })
     }
 }
 
@@ -355,13 +412,18 @@ pub fn core_title(archive: &mut Archive, part: &str) -> Result<Option<String>, D
     let mut in_title = false;
     let mut title = String::new();
     loop {
-        let Ok(event) = events.next() else {
-            return Ok(None);
+        // A malformed part has no title; a limit still fails the document.
+        let event = match events.next() {
+            Ok(event) => event,
+            Err(e) if is_limit(&e) => return Err(e),
+            Err(_) => return Ok(None),
         };
         match event {
             Event::Start(e) if xml::local_name(&e) == "title" => in_title = true,
             Event::End(e) if in_title && e.local_name().as_ref() == "title" => break,
             Event::Text(t) if in_title => push_title_text(&mut title, &t.xml10_content()),
+            // Taken as written: references are not read inside CDATA.
+            Event::CData(t) if in_title => push_title_text(&mut title, &t.xml10_content()),
             Event::GeneralRef(r) if in_title => {
                 push_title_text(&mut title, &xml::resolve_ref(&r).unwrap_or_default());
             }
@@ -372,8 +434,9 @@ pub fn core_title(archive: &mut Archive, part: &str) -> Result<Option<String>, D
     Ok(finish_title(&title))
 }
 
-/// Open `mc:AlternateContent` elements. The first branch of each is read;
-/// the others repeat it for older readers and are skipped.
+/// Open `mc:AlternateContent` elements. The first branch of each that the
+/// walkers understand is read (see [`Events`]); the others repeat it for
+/// other readers and are skipped.
 #[derive(Debug, Default)]
 pub struct Alternates {
     taken: Vec<bool>,
@@ -399,6 +462,15 @@ impl Alternates {
                     self.taken.push(false);
                 }
                 AltAction::Consumed
+            }
+            // Requires a namespace the walkers do not understand: skipped
+            // without taking the branch, so a later one is read.
+            UNSUPPORTED_CHOICE => {
+                if is_start {
+                    AltAction::SkipElement
+                } else {
+                    AltAction::Consumed
+                }
             }
             "mc:Choice" | "mc:Fallback" => {
                 if is_start {
@@ -466,7 +538,8 @@ fn check_ratio(
     compressed: u64,
     limits: &ParseLimits,
 ) -> Result<(), DomainError> {
-    if declared < limits.ratio_check_floor_bytes {
+    // An empty part inflates nothing, whatever the floor.
+    if declared == 0 || declared < limits.ratio_check_floor_bytes {
         return Ok(());
     }
     // No compressor turns zero bytes into data; an entry claiming so is forged.
@@ -526,7 +599,7 @@ impl Relationships {
         format: &str,
         limits: &ParseLimits,
     ) -> Result<Self, DomainError> {
-        let mut reader = xml::reader(text);
+        let mut reader = quick_xml::NsReader::from_str(text);
         let mut depth = DepthGuard::new(limits);
         let mut rels = Self::default();
         loop {
@@ -539,9 +612,12 @@ impl Relationships {
             match event {
                 Event::Start(e) => {
                     depth.enter()?;
-                    rels.push(relationship(&e, source_part));
+                    rels.push(relationship(&reader, &e, source_part));
                 }
-                Event::Empty(e) => rels.push(relationship(&e, source_part)),
+                Event::Empty(e) => {
+                    depth.empty()?;
+                    rels.push(relationship(&reader, &e, source_part));
+                }
                 Event::End(_) => depth.leave(),
                 Event::Eof => break,
                 _ => {}
@@ -582,8 +658,26 @@ impl Relationships {
     }
 }
 
-fn relationship(e: &quick_xml::events::BytesStart<'_>, source_part: &str) -> Option<Relationship> {
-    if xml::qname(e) != "Relationship" {
+/// Namespace of the elements of a relationships part.
+const RELATIONSHIPS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+
+/// A `Relationship` element: unprefixed, as packages write it, or under a
+/// prefix bound to the relationships namespace. Its `Id` and `Target`
+/// attributes are unqualified.
+fn relationship(
+    reader: &quick_xml::NsReader<&[u8]>,
+    e: &quick_xml::events::BytesStart<'_>,
+    source_part: &str,
+) -> Option<Relationship> {
+    use quick_xml::name::ResolveResult;
+    let (namespace, local) = reader.resolver().resolve_element(e.name());
+    let in_namespace = e.name().prefix().is_none()
+        || match namespace {
+            ResolveResult::Bound(ns) => ns.0 == RELATIONSHIPS_NS,
+            // A prefix no declaration binds names no namespace at all.
+            ResolveResult::Unbound | ResolveResult::Unknown(_) => false,
+        };
+    if !in_namespace || local.into_inner() != "Relationship" {
         return None;
     }
     let (Some(id), Some(raw_target)) = (xml::attr(e, "Id"), xml::attr(e, "Target")) else {
@@ -773,6 +867,34 @@ mod tests {
             .expect("must fail");
         assert!(err.to_string().contains("max_zip_entries"), "{err}");
         assert!(too_many_headers(&b"PK\x01\x02".repeat(3), 3).is_none());
+    }
+
+    #[test]
+    fn signatures_in_the_archive_comment_are_not_entries() {
+        let names: Vec<String> = (0..3).map(|i| format!("p{i}.xml")).collect();
+        let parts: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"x"[..])).collect();
+        let mut bytes = test_zip::build(&parts).to_vec();
+        // Give the end record a comment full of header signatures.
+        let comment = b"PK\x01\x02".repeat(10);
+        let len = bytes.len();
+        bytes[len - 2..].copy_from_slice(&u16::try_from(comment.len()).unwrap().to_le_bytes());
+        bytes.extend_from_slice(&comment);
+        let limits = ParseLimits {
+            max_zip_entries: 3,
+            ..limits()
+        };
+        assert!(Archive::open(Bytes::from(bytes), "DOCX", &limits).is_ok());
+    }
+
+    #[test]
+    fn an_empty_part_passes_the_ratio_check_at_any_floor() {
+        let bytes = test_zip::build_with(&[("empty.xml", b"")], CompressionMethod::Stored);
+        let limits = ParseLimits {
+            ratio_check_floor_bytes: 0,
+            ..limits()
+        };
+        let mut archive = Archive::open(bytes, "DOCX", &limits).unwrap();
+        assert_eq!(archive.read("empty.xml").unwrap(), Some(Vec::new()));
     }
 
     #[test]
@@ -1007,6 +1129,33 @@ mod tests {
     }
 
     #[test]
+    fn title_cdata_is_read_and_depth_limits_fail() {
+        let core = b"<cp:coreProperties xmlns:cp=\"c\" xmlns:dc=\"d\"><dc:title><![CDATA[R&D <plan>]]></dc:title></cp:coreProperties>";
+        let bytes = test_zip::build(&[("docProps/core.xml", core)]);
+        let mut archive = Archive::open(bytes, "DOCX", &limits()).unwrap();
+        assert_eq!(
+            package_title(&mut archive, &Relationships::default())
+                .unwrap()
+                .as_deref(),
+            Some("R&D <plan>")
+        );
+
+        let deep = format!(
+            "<cp:coreProperties>{}<dc:title>x</dc:title></cp:coreProperties>",
+            "<a/>"
+        );
+        let bytes = test_zip::build(&[("docProps/core.xml", deep.as_bytes())]);
+        let shallow = ParseLimits {
+            max_nesting_depth: 1,
+            ..limits()
+        };
+        let mut archive = Archive::open(bytes, "DOCX", &shallow).unwrap();
+        let err = package_title(&mut archive, &Relationships::default())
+            .expect_err("a self-closing child is as deep as any other");
+        assert!(err.to_string().contains("max_nesting_depth"), "{err}");
+    }
+
+    #[test]
     fn an_unreadable_core_part_gives_no_title() {
         let core = b"<cp:coreProperties xmlns:cp=\"c\" xmlns:dc=\"d\"><dc:title>Quarterly</dc:title></cp:coreProperties>";
         let honest =
@@ -1159,6 +1308,29 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["rId1"]
         );
+    }
+
+    #[test]
+    fn rels_are_matched_by_namespace_not_prefix() {
+        let rels = br#"<pr:Relationships xmlns:pr="http://schemas.openxmlformats.org/package/2006/relationships" xmlns:o="urn:example:other">
+  <pr:Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <o:Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="other.xml"/>
+</pr:Relationships>"#;
+        let bytes = test_zip::build(&[("word/_rels/document.xml.rels", rels)]);
+        let mut archive = Archive::open(bytes, "DOCX", &limits()).unwrap();
+        let rels = archive.read_rels("word/document.xml").unwrap();
+        assert_eq!(rels.get("rId1").unwrap().target, "word/styles.xml");
+        assert!(rels.get("rId2").is_none(), "another namespace is not read");
+
+        let undeclared = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><x:Relationship Id="rId1" Type="t" Target="a.xml"/><Relationship Id="rId2" Type="t" Target="b.xml"/></Relationships>"#;
+        let bytes = test_zip::build(&[("word/_rels/document.xml.rels", undeclared)]);
+        let mut archive = Archive::open(bytes, "DOCX", &limits()).unwrap();
+        let rels = archive.read_rels("word/document.xml").unwrap();
+        assert!(
+            rels.get("rId1").is_none(),
+            "an undeclared prefix is no namespace"
+        );
+        assert_eq!(rels.get("rId2").unwrap().target, "word/b.xml");
     }
 
     #[test]

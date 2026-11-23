@@ -165,19 +165,43 @@ impl Inlines {
     }
 
     /// Removes a hyphen that ends the text right after a letter (a word
-    /// broken across lines); returns whether it did.
+    /// broken across lines); returns whether it did. The letter may end the
+    /// run before: a hyphen styled apart from its word is a run of its own,
+    /// which then goes away whole.
     pub fn drop_trailing_hyphen(&mut self) -> bool {
         let Some(last) = self.runs.last_mut() else {
             return false;
         };
         let text = run_text(last);
         let mut tail = text.chars().rev();
-        let broken = tail.next().is_some_and(|c| matches!(c, '-' | '\u{2010}'))
-            && tail.next().is_some_and(char::is_alphabetic);
-        if broken {
-            text.pop();
+        if !tail.next().is_some_and(|c| matches!(c, '-' | '\u{2010}')) {
+            return false;
         }
-        broken
+        match tail.next() {
+            Some(c) if c.is_alphabetic() => {
+                text.pop();
+                true
+            }
+            Some(_) => false,
+            // The hyphen is the whole run: the letter is in the run before.
+            None => {
+                let letter_before = self
+                    .runs
+                    .len()
+                    .checked_sub(2)
+                    .and_then(|i| self.runs.get_mut(i))
+                    .is_some_and(|run| {
+                        run_text(run)
+                            .chars()
+                            .next_back()
+                            .is_some_and(char::is_alphabetic)
+                    });
+                if letter_before {
+                    self.runs.pop();
+                }
+                letter_before
+            }
+        }
     }
 
     /// The runs with leading and trailing whitespace removed; empty if
@@ -240,6 +264,38 @@ mod tests {
         assert_eq!(inlines.take().len(), 3);
         let err = inlines.push("e", &bold, None, &mut budget).unwrap_err();
         assert!(err.to_string().contains("max_text_bytes"), "{err}");
+    }
+
+    #[test]
+    fn a_hyphen_in_a_run_of_its_own_still_joins_the_word() {
+        let mut budget = TextBudget::new(&crate::infra::parsers::limits::ParseLimits::default());
+        let bold = InlineStyle {
+            bold: true,
+            ..InlineStyle::default()
+        };
+        let mut inlines = Inlines::default();
+        inlines
+            .push("inter", &InlineStyle::default(), None, &mut budget)
+            .unwrap();
+        inlines.push("-", &bold, None, &mut budget).unwrap();
+        assert!(inlines.drop_trailing_hyphen());
+        assert_eq!(inlines.text(), "inter");
+        assert_eq!(inlines.take().len(), 1, "no empty run is left");
+
+        // After a digit or a space, the hyphen stays.
+        let mut inlines = Inlines::default();
+        inlines
+            .push("2 ", &InlineStyle::default(), None, &mut budget)
+            .unwrap();
+        inlines.push("-", &bold, None, &mut budget).unwrap();
+        assert!(!inlines.drop_trailing_hyphen());
+        // One run: unchanged.
+        let mut inlines = Inlines::default();
+        inlines
+            .push("inter-", &InlineStyle::default(), None, &mut budget)
+            .unwrap();
+        assert!(inlines.drop_trailing_hyphen());
+        assert_eq!(inlines.text(), "inter");
     }
 
     #[test]

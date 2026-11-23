@@ -212,6 +212,29 @@ fn malformed_styles_and_numbering_are_ignored() {
 }
 
 #[test]
+fn a_malformed_numbering_part_is_dropped_whole() {
+    let body = p(&num("9", "0"), &["Item"]);
+    let definition = r#"<w:abstractNum w:abstractNumId="9"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/></w:lvl></w:abstractNum><w:num w:numId="9"><w:abstractNumId w:val="9"/></w:num>"#;
+    let mut pkg = Package::new(&body);
+    pkg.set(
+        "word/numbering.xml",
+        &format!(r#"<w:numbering xmlns:w="w">{definition}</w:numbering>"#),
+    );
+    assert_eq!(
+        pkg.read().blocks,
+        [item(0, false, "Item")],
+        "the valid part"
+    );
+    // The same definition, then a mismatched end tag: the part goes, and
+    // the paragraph is plain.
+    pkg.set(
+        "word/numbering.xml",
+        &format!(r#"<w:numbering xmlns:w="w">{definition}</w:wrong>"#),
+    );
+    assert_eq!(pkg.read().blocks, [para("Item")]);
+}
+
+#[test]
 fn title_comes_from_core_properties() {
     let mut pkg = Package::new("");
     pkg.set(
@@ -785,6 +808,18 @@ fn pictures_with_descriptions_become_images() {
 }
 
 #[test]
+fn unusual_prefixes_and_unknown_choices() {
+    // `x` is bound to WordprocessingML; the choice needs a namespace the
+    // parser does not know, so the fallback text is read.
+    let body = concat!(
+        r#"<x:p xmlns:x="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><x:r><x:t>Odd prefix</x:t></x:r></x:p>"#,
+        r#"<w:p><w:r><mc:AlternateContent xmlns:zz="urn:example:unknown"><mc:Choice Requires="zz"><w:t>CHOICE</w:t></mc:Choice>"#,
+        r"<mc:Fallback><w:t>Fallback</w:t></mc:Fallback></mc:AlternateContent></w:r></w:p>",
+    );
+    assert_eq!(blocks(body), [para("Odd prefix"), para("Fallback")]);
+}
+
+#[test]
 fn alternate_content_reads_one_branch() {
     let body = format!(
         "<w:p><w:r><mc:AlternateContent><mc:Choice Requires=\"wps\">{}</mc:Choice><mc:Fallback>{}</mc:Fallback></mc:AlternateContent></w:r></w:p>",
@@ -798,6 +833,29 @@ fn alternate_content_reads_one_branch() {
             title: None,
             src: None
         }]
+    );
+}
+
+#[test]
+fn a_text_box_inside_a_hyperlink_field_keeps_the_link_apart() {
+    let body = format!(
+        "<w:p>{}{}{}{}<w:r><w:drawing><wps:txbx xmlns:wps=\"s\"><w:txbxContent>{}</w:txbxContent></wps:txbx></w:drawing></w:r>{}{}</w:p>",
+        fld("begin"),
+        instr(r#" HYPERLINK "https://example.com/a" "#),
+        fld("separate"),
+        run("", &t("Exam")),
+        p("", &["boxed"]),
+        run("", &t("ple")),
+        fld("end"),
+    );
+    assert_eq!(
+        linked(&body),
+        [
+            ParsedBlock::Paragraph {
+                inlines: vec![Inline::link("Example", "https://example.com/a")]
+            },
+            para("boxed"),
+        ]
     );
 }
 
@@ -1173,6 +1231,68 @@ fn hidden_styles_boxes_and_pictures_stay_hidden() {
 }
 
 #[test]
+fn body_paragraph_styles_format_their_runs() {
+    let body = format!(
+        "{}<w:p><w:pPr>{}</w:pPr>{}</w:p>{}",
+        p(&style("Loud"), &["all bold"]),
+        style("Loud"),
+        run(r#"<w:b w:val="false"/>"#, &t("not bold")),
+        p(&style("LoudHeading"), &["Heading"]),
+    );
+    let mut pkg = Package::new(&body);
+    pkg.set(
+        "word/styles.xml",
+        r#"<w:styles xmlns:w="w"><w:style w:type="paragraph" w:styleId="Loud"><w:name w:val="Loud"/><w:rPr><w:b/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="LoudHeading"><w:name w:val="heading 1"/><w:rPr><w:b/></w:rPr></w:style></w:styles>"#,
+    );
+    assert_eq!(
+        pkg.read().blocks,
+        [
+            ParsedBlock::Paragraph {
+                inlines: vec![styled("all bold", |s| s.bold = true)]
+            },
+            para("not bold"),
+            ParsedBlock::Heading {
+                level: 1,
+                inlines: vec![Inline::plain("Heading")]
+            },
+        ]
+    );
+}
+
+#[test]
+fn hidden_document_defaults_hide_unstyled_runs() {
+    // An explicit run setting still wins over the defaults.
+    let body = format!(
+        "{}<w:p>{}</w:p>",
+        p("", &["SECRET"]),
+        run(r#"<w:vanish w:val="0"/>"#, &t("shown"))
+    );
+    let mut pkg = Package::new(&body);
+    pkg.set(
+        "word/styles.xml",
+        r#"<w:styles xmlns:w="w"><w:docDefaults><w:rPrDefault><w:rPr><w:vanish/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr/></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:styleId="N"><w:name w:val="Normal"/></w:style></w:styles>"#,
+    );
+    assert_eq!(pkg.read().blocks, [para("shown")]);
+}
+
+#[test]
+fn overlong_style_ids_are_dropped() {
+    let long = "L".repeat(1_000);
+    let mut pkg = Package::new(&format!(
+        "{}{}",
+        p("", &["plain"]),
+        p(&style(&long), &["also plain"])
+    ));
+    pkg.set(
+        "word/styles.xml",
+        &format!(
+            r#"<w:styles xmlns:w="w"><w:style w:type="paragraph" w:default="1" w:styleId="N"><w:name w:val="Normal"/><w:basedOn w:val="{long}"/></w:style><w:style w:type="paragraph" w:styleId="{long}"><w:name w:val="heading 1"/></w:style></w:styles>"#
+        ),
+    );
+    assert_eq!(pkg.read().blocks, [para("plain"), para("also plain")]);
+}
+
+#[test]
 fn list_styles_link_numbering() {
     let mut pkg = Package::new(&p(&num("5", "0"), &["linked item"]));
     pkg.set(
@@ -1189,6 +1309,38 @@ fn list_styles_link_numbering() {
         r#"<w:styles xmlns:w="w"><w:style w:type="numbering" w:styleId="MyList"><w:name w:val="My List"/><w:pPr><w:numPr><w:numId w:val="6"/></w:numPr></w:pPr></w:style></w:styles>"#,
     );
     assert_eq!(pkg.read().blocks, [item(0, true, "linked item")]);
+}
+
+#[test]
+fn a_style_named_by_a_level_numbers_at_that_level() {
+    let mut pkg = Package::new(&format!(
+        "{}{}",
+        p(&style("Top"), &["top"]),
+        p(&style("Sub"), &["nested"])
+    ));
+    pkg.set(
+        "word/numbering.xml",
+        r#"<w:numbering xmlns:w="w">
+<w:abstractNum w:abstractNumId="3"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/></w:lvl><w:lvl w:ilvl="1"><w:pStyle w:val="Sub"/><w:numFmt w:val="bullet"/></w:lvl></w:abstractNum>
+<w:num w:numId="7"><w:abstractNumId w:val="3"/></w:num>
+</w:numbering>"#,
+    );
+    pkg.set(
+        "word/styles.xml",
+        r#"<w:styles xmlns:w="w"><w:style w:type="paragraph" w:styleId="Top"><w:name w:val="Top"/><w:pPr><w:numPr><w:numId w:val="7"/></w:numPr></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Sub"><w:name w:val="Sub"/><w:pPr><w:numPr><w:numId w:val="7"/></w:numPr></w:pPr></w:style></w:styles>"#,
+    );
+    assert_eq!(
+        pkg.read().blocks,
+        [item(0, true, "top"), item(1, false, "nested")]
+    );
+}
+
+#[test]
+fn not_a_document_root_is_an_error() {
+    let mut pkg = Package::new("");
+    pkg.set("word/document.xml", "<w:styles xmlns:w=\"w\"/>");
+    let err = pkg.error(&ParseLimits::default());
+    assert!(err.contains("not a WordprocessingML document"), "{err}");
 }
 
 #[test]
@@ -1266,6 +1418,29 @@ fn deleted_rows_and_cells_are_dropped() {
         blocks(&tbl(&rows)),
         [ParsedBlock::Table(TableBlock {
             rows: vec![row(true, &["keep"]), row(false, &["last"])]
+        })]
+    );
+}
+
+#[test]
+fn deleted_rows_and_cells_use_no_budget() {
+    let big = "x".repeat(5_000);
+    let rows = format!(
+        "<w:tr><w:trPr><w:del w:id=\"1\"/></w:trPr>{}{}</w:tr><w:tr>{}{}</w:tr>",
+        tc("", &big),
+        tc("", &big),
+        tc("", "kept"),
+        tc("<w:cellDel/>", &big)
+    );
+    let limits = ParseLimits {
+        max_table_cells: 1,
+        max_text_bytes: 1_000,
+        ..ParseLimits::default()
+    };
+    assert_eq!(
+        Package::new(&tbl(&rows)).read_with(&limits).blocks,
+        [ParsedBlock::Table(TableBlock {
+            rows: vec![row(true, &["kept"])]
         })]
     );
 }
@@ -1421,6 +1596,33 @@ fn legacy_vml_pictures_come_out_once_per_shape() {
                 src: None
             },
         ]
+    );
+}
+
+#[test]
+fn a_shape_past_the_depth_cap_does_not_change_the_shape_tracked_last() {
+    // 32 tracked groups, the last with alt text; inside it an untracked
+    // shape with an image of its own.
+    let depth = 32;
+    let inner = r#"<v:shape><v:imagedata o:title="inner"/></v:shape>"#;
+    let mut shapes = String::from(inner);
+    for i in (0..depth).rev() {
+        let alt = if i == depth - 1 { r#" alt="Deep""# } else { "" };
+        shapes = format!("<v:rect{alt}>{shapes}</v:rect>");
+    }
+    let body = format!(
+        r#"<w:p><w:r><w:pict><v:group xmlns:v="v" xmlns:o="o">{shapes}</v:group></w:pict></w:r></w:p>"#
+    );
+    let images: Vec<ParsedBlock> = blocks(&body)
+        .into_iter()
+        .filter(|b| matches!(b, ParsedBlock::Image { .. }))
+        .collect();
+    assert!(
+        images.iter().all(|b| !matches!(
+            b,
+            ParsedBlock::Image { title: Some(t), .. } if t == "inner"
+        )),
+        "{images:?}"
     );
 }
 

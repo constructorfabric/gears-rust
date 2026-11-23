@@ -153,16 +153,25 @@ async fn test_xlsx_parser_parse_bytes_unrecognized_format() {
 #[tokio::test]
 async fn test_xlsx_parser_parse_bytes_with_ole_magic_but_invalid() {
     let parser = SpreadsheetParser::new();
-    // OLE magic bytes (D0 CF 11 E0) but invalid content after
-    let mut invalid_bytes = vec![0xD0, 0xCF, 0x11, 0xE0];
-    invalid_bytes.extend_from_slice(b"invalid content after magic");
+    // The full compound-file signature, then a header cut short: the input
+    // gets past format detection and fails in the compound-file reader.
+    let mut invalid_bytes = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    invalid_bytes.extend_from_slice(b"truncated header");
     let invalid_bytes = bytes::Bytes::from(invalid_bytes);
 
     let result = parser
         .parse_bytes(Some("test.xls"), None, invalid_bytes)
         .await;
 
-    // Should fail since the content is invalid despite matching OLE magic bytes
+    // Should fail since the content is invalid despite matching OLE magic bytes,
+    // and not as an unrecognized format.
+    let err = result
+        .as_ref()
+        .expect_err("a truncated compound file fails");
+    assert!(
+        !err.to_string().contains("not an Excel workbook"),
+        "the compound-file reader rejects it: {err}"
+    );
     assert!(result.is_err(), "Should fail for invalid XLS content");
 }
 

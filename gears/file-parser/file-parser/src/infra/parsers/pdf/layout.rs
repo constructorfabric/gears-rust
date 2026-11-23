@@ -481,7 +481,8 @@ fn number_spans(tokens: &[Token]) -> Vec<(usize, usize)> {
     let separator = |i: usize| {
         tokens
             .get(i)
-            .is_some_and(|t| matches!(t.ch, '.' | ',' | ':' | '/'))
+            // U+066B / U+066C: the Arabic decimal and thousands separators.
+            .is_some_and(|t| matches!(t.ch, '.' | ',' | ':' | '/' | '\u{66b}' | '\u{66c}'))
     };
     let mut out = Vec::new();
     let mut i = 0;

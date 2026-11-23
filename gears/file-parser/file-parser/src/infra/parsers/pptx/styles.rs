@@ -14,7 +14,7 @@ use quick_xml::events::{BytesStart, Event};
 
 use crate::domain::error::DomainError;
 use crate::infra::parsers::limits::ParseLimits;
-use crate::infra::parsers::ooxml::{Events, xml};
+use crate::infra::parsers::ooxml::{AltAction, Alternates, Events, xml};
 
 /// Paragraph levels a list style can describe (`a:lvl1pPr` .. `a:lvl9pPr`).
 pub(super) const LEVELS: usize = 9;
@@ -107,7 +107,8 @@ impl Kind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Placeholder {
     pub(super) kind: Kind,
-    /// `idx`; absent (or 0) on title placeholders.
+    /// `idx` as written; title placeholders usually leave it out. An
+    /// explicit `idx="0"` is an index like any other.
     pub(super) idx: Option<u32>,
     /// Whether `type` was written. A placeholder with only an `idx` matches
     /// its layout counterpart by index alone.
@@ -120,9 +121,7 @@ impl Placeholder {
         let kind_attr = xml::attr(e, "type");
         Self {
             kind: Kind::from_type(kind_attr.as_deref()),
-            idx: xml::attr(e, "idx")
-                .and_then(|v| v.trim().parse().ok())
-                .filter(|&idx| idx != 0),
+            idx: xml::attr(e, "idx").and_then(|v| v.trim().parse().ok()),
             typed: kind_attr.is_some(),
         }
     }
@@ -242,13 +241,24 @@ pub(super) fn read_part_styles(
     // The list style being filled and the level element it is inside.
     let mut target: Option<Target> = None;
     let mut level: Option<usize> = None;
+    // Only the alternate-content branch that is read counts, as on slides.
+    let mut alternates = Alternates::default();
+    let mut skip = 0_usize;
     loop {
         let event = events.next()?;
         let (e, is_start) = match &event {
             Event::Start(e) => (e, true),
             Event::Empty(e) => (e, false),
             Event::End(e) => {
-                match e.name().into_inner() {
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                let name = e.name().into_inner();
+                if alternates.end(name) {
+                    continue;
+                }
+                match name {
                     "p:sp" => {
                         if let Some(Some(ph)) = shape.take() {
                             out.placeholders.insert(ph, shape_style);
@@ -266,7 +276,19 @@ pub(super) fn read_part_styles(
             Event::Eof => return Ok(out),
             _ => continue,
         };
+        if skip > 0 {
+            skip += usize::from(is_start);
+            continue;
+        }
         let name = xml::qname(e);
+        match alternates.start(name, is_start) {
+            AltAction::Other => {}
+            AltAction::Consumed => continue,
+            AltAction::SkipElement => {
+                skip = usize::from(is_start);
+                continue;
+            }
+        }
         match name {
             "p:sp" if is_start => {
                 shape = Some(None);

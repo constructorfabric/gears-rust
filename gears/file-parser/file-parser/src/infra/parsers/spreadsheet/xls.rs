@@ -30,6 +30,7 @@ const XF: u16 = 0x00E0;
 const SST: u16 = 0x00FC;
 const CONTINUE: u16 = 0x003C;
 const BOUNDSHEET: u16 = 0x0085;
+const WSBOOL: u16 = 0x0081;
 const NUMBER: u16 = 0x0203;
 const RK: u16 = 0x027E;
 const MULRK: u16 = 0x00BD;
@@ -60,8 +61,12 @@ pub(super) fn read(bytes: &[u8], limits: &ParseLimits, sink: &mut Sink) -> Resul
             continue;
         }
         let mut cells = sink.new_sheet();
-        read_sheet(&stream, sheet.offset, end, &globals, sink, &mut cells)?;
-        sink.finish_sheet(&sheet.name, sheet.visibility, cells)?;
+        let dialog = read_sheet(&stream, sheet.offset, end, &globals, sink, &mut cells)?;
+        // A dialog sheet is written as a worksheet; only its WSBOOL says
+        // otherwise. It holds no cells of its own.
+        if !dialog {
+            sink.finish_sheet(&sheet.name, sheet.visibility, cells)?;
+        }
     }
     Ok(())
 }
@@ -141,7 +146,8 @@ fn code_page(number: u16) -> &'static encoding_rs::Encoding {
         1256 => e::WINDOWS_1256,
         1257 => e::WINDOWS_1257,
         1258 => e::WINDOWS_1258,
-        10000 => e::MACINTOSH,
+        // BIFF writes Apple Roman as either id.
+        10000 | 32768 => e::MACINTOSH,
         10007 => e::X_MAC_CYRILLIC,
         _ => e::WINDOWS_1252,
     }
@@ -423,7 +429,7 @@ fn read_sheet(
     globals: &Globals,
     sink: &mut Sink,
     cells: &mut SheetCells,
-) -> Result<(), DomainError> {
+) -> Result<bool, DomainError> {
     let mut seen_bof = false;
     let mut nested = 0_usize;
     // Position of the last formula whose string result follows.
@@ -445,10 +451,14 @@ fn read_sheet(
             BOF if seen_bof => nested += 1,
             BOF => seen_bof = true,
             EOF => break,
+            // `fDialog`: the sheet is a dialog, unless cells came first.
+            WSBOOL if body.first().is_some_and(|b| b & 0x10 != 0) && cells.cells.is_empty() => {
+                return Ok(true);
+            }
             MULRK => {
                 for (row, col, text) in mulrk_cells(body, globals) {
                     if !sink.push(cells, row, col, text)? {
-                        return Ok(());
+                        return Ok(false);
                     }
                 }
             }
@@ -458,17 +468,17 @@ fn read_sheet(
                     && !text.is_empty()
                     && !sink.push(cells, row, col, text)?
                 {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Text of a number shown through cell format `xf`.
 fn number(globals: &Globals, xf: Option<u16>, value: f64) -> String {
-    let kind = globals.formats.kind(xf.map_or(0, usize::from));
+    let kind = globals.formats.kind(xf.map_or(0, usize::from), value);
     number_text(value, kind, globals.date1904)
 }
 

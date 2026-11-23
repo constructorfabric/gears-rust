@@ -15,6 +15,10 @@ use crate::infra::parsers::ooxml::{Events, xml};
 
 /// Style chain hops followed at most.
 const MAX_CHAIN: usize = 20;
+/// Longest style id kept, in bytes. Real ids are short names; a style with a
+/// longer id, or a `w:basedOn` naming one, is dropped, so following a chain
+/// hashes at most `MAX_CHAIN` short ids however long the ids in the part.
+const MAX_STYLE_ID: usize = 256;
 /// Paragraph and list levels (`w:ilvl` 0..=8).
 pub(super) const LEVELS: usize = 9;
 
@@ -162,6 +166,9 @@ struct Style {
 pub(super) struct Styles {
     by_id: HashMap<String, Style>,
     default_paragraph: Option<String>,
+    /// Run properties of `w:docDefaults/w:rPrDefault`: the base under every
+    /// style and run.
+    default_run: Toggles,
 }
 
 /// The kind of block a paragraph style makes.
@@ -235,13 +242,25 @@ impl Styles {
             .map_or(Role::Body, Role::Heading)
     }
 
-    /// Whether a paragraph style hides its text (`w:vanish` in its run
-    /// properties).
-    pub(super) fn hidden(&self, id: Option<&str>) -> bool {
-        let id = self.paragraph_style(id);
-        self.chain(id)
-            .find_map(|s| s.toggles.hidden)
-            .unwrap_or(false)
+    /// The run toggles a body paragraph's style chain gives its runs, over
+    /// the document defaults. Headings, code and quotes are marked by their
+    /// block, so their styles' bold or italic is not repeated on each run;
+    /// only whether the style hides its text counts for them.
+    pub(super) fn paragraph_run(&self, id: Option<&str>, outline: Option<u8>) -> Toggles {
+        let style = self.paragraph_style(id);
+        let mut toggles = Toggles::default();
+        for s in self.chain(style) {
+            toggles = toggles.over(s.toggles);
+        }
+        let toggles = toggles.over(self.default_run);
+        if self.role(id, outline) == Role::Body {
+            toggles
+        } else {
+            Toggles {
+                hidden: toggles.hidden,
+                ..Toggles::default()
+            }
+        }
     }
 
     /// The numbering a numbering style (`w:numStyleLink`) stands for.
@@ -297,6 +316,8 @@ pub(super) fn read_styles(text: &str, limits: &ParseLimits) -> Result<Styles, Do
     let mut current: Option<(String, Style)> = None;
     let mut part = In::Other;
     let mut skip = 0_usize;
+    // Inside `w:rPrDefault`.
+    let mut run_defaults = false;
     loop {
         let event = events.next()?;
         let (e, is_start) = match &event {
@@ -314,6 +335,7 @@ pub(super) fn read_styles(text: &str, limits: &ParseLimits) -> Result<Styles, Do
                         }
                     }
                     "w:pPr" | "w:rPr" => part = In::Other,
+                    "w:rPrDefault" => run_defaults = false,
                     _ => {}
                 }
                 continue;
@@ -332,11 +354,16 @@ pub(super) fn read_styles(text: &str, limits: &ParseLimits) -> Result<Styles, Do
         }
         if name == "w:style" {
             let id = xml::attr(e, "w:styleId").unwrap_or_default();
+            // A style with an overlong id is dropped whole.
+            let kept = id.len() <= MAX_STYLE_ID;
             let paragraph = xml::attr(e, "w:type").is_none_or(|t| t == "paragraph");
-            if paragraph && xml::attr(e, "w:default").is_some_and(|d| d == "1" || d == "true") {
+            if kept
+                && paragraph
+                && xml::attr(e, "w:default").is_some_and(|d| d == "1" || d == "true")
+            {
                 styles.default_paragraph.get_or_insert_with(|| id.clone());
             }
-            current = is_start.then(|| {
+            current = (is_start && kept).then(|| {
                 (
                     id,
                     Style {
@@ -348,11 +375,20 @@ pub(super) fn read_styles(text: &str, limits: &ParseLimits) -> Result<Styles, Do
             continue;
         }
         let Some((_, style)) = current.as_mut() else {
+            match name {
+                "w:rPrDefault" => run_defaults = is_start,
+                _ if run_defaults => {
+                    styles.default_run.read(e);
+                }
+                _ => {}
+            }
             continue;
         };
         match name {
             "w:name" => style.named = named(&xml::attr(e, "w:val").unwrap_or_default()),
-            "w:basedOn" => style.based_on = xml::attr(e, "w:val"),
+            "w:basedOn" => {
+                style.based_on = xml::attr(e, "w:val").filter(|id| id.len() <= MAX_STYLE_ID);
+            }
             "w:pPr" if is_start => part = In::Para,
             "w:rPr" if is_start => part = In::Run,
             "w:outlineLvl" if part == In::Para => style.outline = level_attr(e),
@@ -406,6 +442,9 @@ pub(super) struct Numbering {
     style_links: HashMap<u32, String>,
     /// numId -> (abstractNumId, level overrides).
     nums: HashMap<u32, (u32, Levels)>,
+    /// (abstractNumId, paragraph style) -> the level that names the style
+    /// (`w:lvl/w:pStyle`).
+    style_levels: HashMap<(u32, String), u8>,
 }
 
 impl Numbering {
@@ -420,6 +459,16 @@ impl Numbering {
             return None;
         }
         self.style_links.get(abstract_id).map(String::as_str)
+    }
+
+    /// The level of numbering `num_id` that names paragraph style `style`
+    /// (`w:pStyle` in a level): the level of a paragraph that gets its
+    /// numbering from that style.
+    pub(super) fn style_level(&self, num_id: u32, style: &str) -> Option<u8> {
+        let (abstract_id, _) = self.nums.get(&num_id)?;
+        self.style_levels
+            .get(&(*abstract_id, style.to_owned()))
+            .copied()
     }
 
     pub(super) fn kind(&self, num_id: u32, level: u8) -> Option<ListKind> {
@@ -504,6 +553,17 @@ pub(super) fn read_numbering(text: &str, limits: &ParseLimits) -> Result<Numberi
                 // Inside an override, the override's level wins.
                 let slot = override_level.or_else(|| level_attr_named(e, "w:ilvl"));
                 level = slot.map(|s| (s, LevelDef::default()));
+            }
+            "w:pStyle" if num.is_none() => {
+                if let (Some((abstract_id, _)), Some((slot, _)), Some(style)) =
+                    (abstract_def.as_ref(), level.as_ref(), xml::attr(e, "w:val"))
+                    && let Ok(slot) = u8::try_from(*slot)
+                {
+                    numbering
+                        .style_levels
+                        .entry((*abstract_id, style))
+                        .or_insert(slot);
+                }
             }
             "w:numStyleLink" => {
                 if let (Some((id, _)), Some(link)) = (abstract_def.as_ref(), xml::attr(e, "w:val"))

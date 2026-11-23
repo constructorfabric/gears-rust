@@ -144,6 +144,7 @@ impl Builder {
             selects: 0,
             head_at: None,
             drop_next_text: false,
+            skipped_overflow: Vec::new(),
             max_nodes,
             #[cfg(test)]
             work: 0,
@@ -290,6 +291,11 @@ struct Builder {
     /// The next text token is the content of a raw-text element left out of
     /// the tree (too deep) and is not document text.
     drop_next_text: bool,
+    /// Elements left out of the tree (too deep) whose content is not
+    /// document text (`template`, `svg`, `select`, ...), innermost last: their
+    /// text is dropped until they end, rather than given to the deepest
+    /// element kept.
+    skipped_overflow: Vec<String>,
     max_nodes: usize,
     /// Stack entries looked at, for tests of the cost.
     #[cfg(test)]
@@ -402,7 +408,10 @@ impl Builder {
     }
 
     fn text(&mut self, text: String) -> Result<(), DomainError> {
-        if std::mem::take(&mut self.drop_next_text) || text.is_empty() {
+        if std::mem::take(&mut self.drop_next_text)
+            || text.is_empty()
+            || !self.skipped_overflow.is_empty()
+        {
             return Ok(());
         }
         // Text directly in `head` (not in its title or script) closes it.
@@ -581,13 +590,17 @@ impl Builder {
                 self.text(" ".to_owned())?;
             }
             self.drop_next_text = is_skipped_raw(&name);
+            if !self.drop_next_text && super::is_skipped(&name) {
+                self.skipped_overflow.push(name);
+            }
             return Ok(());
         }
         let id = self.append(Node::Element(Element {
             name: name.clone(),
             attrs,
         }))?;
-        if name == "title" && self.foreign == 0 && self.dom.title.is_none() {
+        // The document's title, not one in template content.
+        if name == "title" && self.foreign == 0 && self.templates == 0 && self.dom.title.is_none() {
             self.dom.title = Some(id);
         }
         if !void {
@@ -619,6 +632,14 @@ impl Builder {
 
     fn end(&mut self, name: &str) -> Result<(), DomainError> {
         self.drop_next_text = false;
+        if self
+            .skipped_overflow
+            .last()
+            .is_some_and(|open| open == name)
+        {
+            self.skipped_overflow.pop();
+            return Ok(());
+        }
         // `</br>` is a line break, as in browsers.
         if name == "br" {
             return self.start("br".to_owned(), Vec::new(), false);

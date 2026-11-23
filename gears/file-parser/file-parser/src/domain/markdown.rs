@@ -178,7 +178,9 @@ fn push_text(text: &str, in_brackets: bool, output: &mut String) {
                 i += run;
                 continue;
             }
-            '&' if rest.is_empty() || starts_reference(rest) => output.push_str("&amp;"),
+            '&' if rest.is_empty() || starts_reference(rest) || could_end_in_next_run(rest) => {
+                output.push_str("&amp;");
+            }
             c => output.push(c),
         }
         i += c.len_utf8();
@@ -329,6 +331,16 @@ fn fence_language(language: &str) -> Option<&str> {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '.' | '#' | '-'));
     valid.then_some(language)
 }
+
+/// Whether `rest`, the text after a `&`, is the start of a reference name
+/// that runs to the end of the text, so that the next run could finish it
+/// (`&co` then `py;`).
+fn could_end_in_next_run(rest: &str) -> bool {
+    rest.len() <= MAX_REFERENCE_NAME && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'#')
+}
+
+/// Longest entity name, `&CounterClockwiseContourIntegral;`, plus margin.
+const MAX_REFERENCE_NAME: usize = 40;
 
 /// Whether `rest`, the text after a `&`, would make a character reference:
 /// `name;`, `#digits;` or `#xhex;`.
@@ -533,7 +545,10 @@ impl MarkdownRenderer {
         let mut started = false;
         let mut blank_before = false;
         let mut previous: Option<&ParsedBlock> = None;
-        for block in blocks {
+        // The child items share their own columns, so a deeper child nests
+        // under the one before it.
+        let mut child_lists = ListColumns::default();
+        for (i, block) in blocks.iter().enumerate() {
             // Lines of two paragraphs in a row would join into one; the
             // blank line between them makes the list loose.
             if started && previous.is_some_and(Self::is_paragraph) && Self::is_paragraph(block) {
@@ -546,7 +561,7 @@ impl MarkdownRenderer {
                 // paragraph line makes it a heading.
                 block_output.push_str("***");
             } else {
-                Self::render_block(block, &mut block_output);
+                Self::render_block_in(block, &mut child_lists, &mut block_output);
             }
             for line in split_lines(block_output.trim_end()) {
                 if started {
@@ -565,17 +580,16 @@ impl MarkdownRenderer {
                 }
                 output.push_str(line);
             }
-            // A table takes the lines after it as rows, and a nested item
+            // A table takes the lines after it as rows, and a nested list
             // or quote takes a paragraph after it as its continuation, up
-            // to a blank line.
+            // to a blank line. Items of one nested list follow each other
+            // directly.
+            let child_list_ends = matches!(block, ParsedBlock::ListItem { .. })
+                && !matches!(blocks.get(i + 1), Some(ParsedBlock::ListItem { .. }));
             blank_before = started
                 && (blank_before
-                    || matches!(
-                        block,
-                        ParsedBlock::Table(_)
-                            | ParsedBlock::ListItem { .. }
-                            | ParsedBlock::Quote { .. }
-                    ));
+                    || child_list_ends
+                    || matches!(block, ParsedBlock::Table(_) | ParsedBlock::Quote { .. }));
         }
 
         output.push('\n');
@@ -646,16 +660,11 @@ impl MarkdownRenderer {
                     output.push(')');
                 }
                 Inline::Code { text, style } => {
-                    // Code inline takes precedence, then apply other styles
-                    let mut styled = String::new();
-                    Self::render_styled_text(
-                        text,
-                        style,
-                        Escape::Code,
-                        &mut String::new(),
-                        &mut styled,
-                    );
-                    code.push_str(&styled);
+                    let style = crate::domain::ir::InlineStyle {
+                        code: true,
+                        ..style.clone()
+                    };
+                    Self::render_styled_text(text, &style, Escape::Code, &mut code, output);
                 }
             }
         }
@@ -719,6 +728,10 @@ impl MarkdownRenderer {
         pending_code: &mut String,
         output: &mut String,
     ) {
+        if escape == Escape::Code || style.code {
+            Self::render_code(text, style, pending_code, output);
+            return;
+        }
         // Emphasis markers must touch the text: leading and trailing
         // whitespace goes outside them ("**a **" is not bold in Markdown).
         let core = text.trim();
@@ -730,12 +743,7 @@ impl MarkdownRenderer {
         let end = start + core.len();
         push_after_code(&text[..start], pending_code, output);
         let mut wrapped = String::with_capacity(core.len());
-        let in_code = escape == Escape::Code;
-        if in_code || style.code {
-            wrapped.push_str(core);
-        } else {
-            push_text(core, escape == Escape::LinkText, &mut wrapped);
-        }
+        push_text(core, escape == Escape::LinkText, &mut wrapped);
 
         // Apply styles in order: code, bold, italic, underline, strike
         // Note: code is handled by Inline::Code variant, not here
@@ -748,7 +756,7 @@ impl MarkdownRenderer {
         if style.underline {
             // `></u>` alone on a line (after a quote marker) would start an
             // HTML block, where escapes are not read.
-            if !in_code && !style.code && wrapped.ends_with('>') {
+            if wrapped.ends_with('>') {
                 wrapped.pop();
                 wrapped.push_str("\\>");
             }
@@ -763,12 +771,43 @@ impl MarkdownRenderer {
             wrapped = format!("**{wrapped}**");
         }
 
-        if style.code && !in_code {
-            pending_code.push_str(&wrapped);
-        } else {
-            push_after_code(&wrapped, pending_code, output);
-        }
+        push_after_code(&wrapped, pending_code, output);
         push_after_code(&text[end..], pending_code, output);
+    }
+
+    /// Literal code: kept whole, spaces included. Plain code joins the code
+    /// pending before it in one span; code with emphasis is a span of its
+    /// own with the emphasis around it, as markers inside a span would show
+    /// as code.
+    fn render_code(
+        text: &str,
+        style: &crate::domain::ir::InlineStyle,
+        pending_code: &mut String,
+        output: &mut String,
+    ) {
+        if !(style.bold || style.italic || style.underline || style.strike) {
+            pending_code.push_str(text);
+            return;
+        }
+        flush_code(pending_code, output);
+        let mut wrapped = String::new();
+        push_code_span(text, &mut wrapped);
+        if wrapped.is_empty() {
+            return;
+        }
+        if style.strike {
+            wrapped = format!("~~{wrapped}~~");
+        }
+        if style.underline {
+            wrapped = format!("<u>{wrapped}</u>");
+        }
+        if style.italic {
+            wrapped = format!("*{wrapped}*");
+        }
+        if style.bold {
+            wrapped = format!("**{wrapped}**");
+        }
+        output.push_str(&wrapped);
     }
 
     fn render_table(table: &crate::domain::ir::TableBlock, output: &mut String) {
@@ -829,6 +868,18 @@ impl MarkdownRenderer {
         for (idx, block) in blocks.iter().enumerate() {
             if idx > 0 {
                 content.push_str("<br/>");
+            }
+
+            // A table cell holds one line of inlines: a fence would show
+            // as text, so each line of code is a code span of its own.
+            if let ParsedBlock::CodeBlock { code, .. } = block {
+                for (n, line) in split_lines(code.trim_end_matches(['\n', '\r'])).enumerate() {
+                    if n > 0 {
+                        content.push_str("<br/>");
+                    }
+                    push_code_span(line, &mut content);
+                }
+                continue;
             }
 
             let mut block_output = String::new();
@@ -1853,7 +1904,7 @@ mod tests {
         ]);
         assert_eq!(
             MarkdownRenderer::render(&doc_of(vec![table(vec![inner])])),
-            "| \\| ![a](ok \"[b](e)\\|\")<br/>```<br/>x\\|y<br/>``` \\|<br/>\\| --- \\| |\n| --- |\n\n\n"
+            "| \\| ![a](ok \"[b](e)\\|\")<br/>`x\\|y` \\|<br/>\\| --- \\| |\n| --- |\n\n\n"
         );
     }
 
@@ -1965,7 +2016,8 @@ mod tests {
                 code: "C:\\x|y".to_owned(),
             },
             "```\nC:\\x|y\n```",
-            "```<br/>C:\\x\\|y<br/>```",
+            // In a cell, each line of code is a code span.
+            "`C:\\x\\|y`",
         );
     }
 
@@ -2282,8 +2334,8 @@ mod tests {
                 Inline::styled("  x  y", code),
                 Inline::plain("\r    d"),
             ]),
-            "a\n\nb \nc   `x  y`\rd",
-            "a<br/><br/>b <br/>c   `x  y`<br/>d",
+            "a\n\nb \nc `  x  y`\rd",
+            "a<br/><br/>b <br/>c `  x  y`<br/>d",
         );
         let item = ParsedBlock::ListItem {
             level: 0,
@@ -2310,6 +2362,77 @@ mod tests {
             para(vec![Inline::plain("AT&"), Inline::plain("lt;T")]),
             "AT&amp;lt;T",
             "AT&amp;lt;T",
+        );
+        // The reference name split across the runs.
+        assert_renders(
+            para(vec![Inline::plain("&co"), Inline::plain("py;")]),
+            "&amp;copy;",
+            "&amp;copy;",
+        );
+        assert_renders(
+            para(vec![Inline::plain("AT&T and more")]),
+            "AT&T and more",
+            "AT&T and more",
+        );
+    }
+
+    #[test]
+    fn code_keeps_its_spaces_and_emphasis_goes_around_the_span() {
+        let bold = InlineStyle {
+            bold: true,
+            ..InlineStyle::default()
+        };
+        assert_renders(
+            para(vec![
+                Inline::plain("a "),
+                Inline::Code {
+                    text: "  x  ".to_owned(),
+                    style: InlineStyle::default(),
+                },
+                Inline::plain(" "),
+                Inline::Code {
+                    text: "y".to_owned(),
+                    style: bold.clone(),
+                },
+                Inline::plain(" "),
+                Inline::styled("z", InlineStyle { code: true, ..bold }),
+            ]),
+            // A span that starts and ends with a space loses one on each
+            // side when read, so one more goes on each side.
+            "a `   x   ` **`y`** **`z`**",
+            "a `   x   ` **`y`** **`z`**",
+        );
+    }
+
+    #[test]
+    fn a_code_block_in_a_cell_is_a_code_span_per_line() {
+        let cell = ParsedBlock::CodeBlock {
+            language: Some("rust".to_owned()),
+            code: "let x = 1;\nlet y = 2;\n".to_owned(),
+        };
+        let (_, in_cell) = plain_and_in_cell(cell);
+        assert_eq!(in_cell, "| `let x = 1;`<br/>`let y = 2;` |\n| --- |\n\n\n");
+    }
+
+    #[test]
+    fn nested_child_items_nest_under_each_other() {
+        let item = |level: u8, ordered: bool, blocks: Vec<ParsedBlock>| ParsedBlock::ListItem {
+            level,
+            ordered,
+            blocks,
+        };
+        let outer = item(
+            0,
+            false,
+            vec![
+                para(vec![Inline::plain("outer")]),
+                item(1, true, vec![para(vec![Inline::plain("one")])]),
+                item(2, false, vec![para(vec![Inline::plain("two")])]),
+            ],
+        );
+        assert_eq!(
+            eager_and_streamed(vec![outer]),
+            "- outer\n  1. one\n     - two\n"
         );
     }
 

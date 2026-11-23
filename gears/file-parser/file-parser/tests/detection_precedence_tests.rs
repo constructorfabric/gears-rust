@@ -447,6 +447,37 @@ async fn detected_html_overrides_a_wrong_extension_and_still_parses() {
 }
 
 #[tokio::test]
+async fn detected_html_keeps_the_callers_charset() {
+    let parsers: Vec<Arc<dyn FileParserBackend>> = vec![Arc::new(HtmlParser::new())];
+    let config = ServiceConfig {
+        max_file_size_bytes: 10 * 1024 * 1024,
+        allowed_local_base_dir: std::env::temp_dir(),
+    };
+    let svc = FileParserService::new(parsers, config)
+        .with_detector(Arc::new(FixedDetector(Some(detected("html", 0.99)))));
+
+    // 0xE4 is "д" in Windows-1251 and "ä" in Windows-1252.
+    let doc = svc
+        .parse_bytes(
+            Some("report.doc"),
+            Some("text/html; charset=windows-1251"),
+            Bytes::from_static(b"<html><body><p>\xE4</p></body></html>"),
+            Detection::Auto,
+        )
+        .await
+        .expect("detection routes to HtmlParser");
+    assert!(
+        matches!(
+            doc.blocks.as_slice(),
+            [ParsedBlock::Paragraph { inlines }]
+                if matches!(inlines.as_slice(), [Inline::Text { text, .. }] if text == "\u{434}")
+        ),
+        "the caller's charset decodes the text: {:?}",
+        doc.blocks
+    );
+}
+
+#[tokio::test]
 async fn detected_extension_override_replaces_the_stale_caller_content_type() {
     // Regression test: when a confident detection overrides the caller's
     // hint extension, the caller's `Content-Type` describes the *old*

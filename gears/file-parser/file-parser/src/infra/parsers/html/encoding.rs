@@ -61,15 +61,73 @@ fn decode_text(bytes: &[u8], content_type: Option<&str>) -> String {
     text.into_owned()
 }
 
-/// The `charset` parameter of a `Content-Type` value.
+/// The `charset` parameter of a `Content-Type` value. Parameters are split
+/// at `;` outside quoted strings, so a `charset=` inside another parameter's
+/// quoted value is not taken; a quoted value loses its quotes and escapes.
 fn charset_param(content_type: &str) -> Option<String> {
-    content_type.split(';').skip(1).find_map(|param| {
-        let (name, value) = param.split_once('=')?;
-        name.trim()
-            .eq_ignore_ascii_case("charset")
-            .then(|| value.trim().trim_matches(['"', '\'']).to_owned())
-            .filter(|v| !v.is_empty())
-    })
+    mime_params(content_type)
+        .into_iter()
+        .find_map(|(name, value)| {
+            name.eq_ignore_ascii_case("charset")
+                .then_some(value)
+                .filter(|v| !v.is_empty())
+        })
+}
+
+/// The `name=value` parameters after the type, values unquoted.
+fn mime_params(content_type: &str) -> Vec<(String, String)> {
+    let mut params = Vec::new();
+    let mut chars = content_type.chars().peekable();
+    // Skip the type itself.
+    for c in chars.by_ref() {
+        if c == ';' {
+            break;
+        }
+    }
+    while chars.peek().is_some() {
+        let mut name = String::new();
+        while let Some(&c) = chars.peek() {
+            if c == '=' || c == ';' {
+                break;
+            }
+            name.push(c);
+            chars.next();
+        }
+        let mut value = String::new();
+        if chars.peek() == Some(&'=') {
+            chars.next();
+            while chars.peek().is_some_and(char::is_ascii_whitespace) {
+                chars.next();
+            }
+            if chars.peek() == Some(&'"') {
+                chars.next();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => value.extend(chars.next()),
+                        c => value.push(c),
+                    }
+                }
+                // Anything after the closing quote, up to `;`, is dropped.
+                while chars.peek().is_some_and(|&c| c != ';') {
+                    chars.next();
+                }
+            } else {
+                let mut raw = String::new();
+                while let Some(&c) = chars.peek() {
+                    if c == ';' {
+                        break;
+                    }
+                    raw.push(c);
+                    chars.next();
+                }
+                raw.trim().trim_matches('\'').clone_into(&mut value);
+            }
+        }
+        chars.next(); // the `;`
+        params.push((name.trim().to_owned(), value));
+    }
+    params
 }
 
 /// The encoding a `<meta charset>` or `<meta http-equiv="content-type"
@@ -236,6 +294,24 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn charset_is_not_taken_from_inside_a_quoted_parameter() {
+        assert_eq!(
+            charset_param(r#"text/html; note="a; charset=windows-1252; b"; charset=windows-1251"#)
+                .as_deref(),
+            Some("windows-1251")
+        );
+        assert_eq!(
+            charset_param(r#"text/html; charset="utf-8""#).as_deref(),
+            Some("utf-8")
+        );
+        assert_eq!(
+            charset_param("text/html;charset=koi8-r").as_deref(),
+            Some("koi8-r")
+        );
+        assert_eq!(charset_param("text/html"), None);
+    }
 
     #[test]
     fn bom_wins() {

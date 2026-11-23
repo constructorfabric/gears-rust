@@ -136,6 +136,7 @@ async fn tables_have_a_header_row_and_no_empty_cells() {
         assert!(table.rows[0].is_header, "{name}");
         assert!(table.rows[1..].iter().all(|r| !r.is_header), "{name}");
         let width = table.rows[0].cells.len();
+        assert!(width > 0, "the table keeps its cells: {name}");
         for row in &table.rows {
             assert_eq!(row.cells.len(), width, "{name}");
             assert!(row.cells.iter().all(|c| !c.blocks.is_empty()), "{name}");

@@ -336,6 +336,25 @@ fn image_sources_and_blocks_are_charged() {
 }
 
 #[test]
+fn line_breaks_in_code_are_charged() {
+    let with = |max_text_bytes| ParseLimits {
+        max_text_bytes,
+        ..ParseLimits::default()
+    };
+    let html = format!("<pre>a{}b</pre>", "<br>".repeat(1_000));
+    let cost = 2 + 1_000 + BLOCK_COST;
+    let b = convert(html.as_bytes(), None, &with(cost)).unwrap().blocks;
+    let [ParsedBlock::CodeBlock { code, .. }] = b.as_slice() else {
+        panic!("one code block: {b:?}");
+    };
+    assert_eq!(code.matches('\n').count(), 1_000, "line breaks are kept");
+    let err = convert(html.as_bytes(), None, &with(cost - 1))
+        .err()
+        .expect("every line break is charged");
+    assert!(err.to_string().contains("max_text_bytes"), "{err}");
+}
+
+#[test]
 fn blockquote_br_hr_and_images() {
     let b = blocks(
         r#"<blockquote><p>Quoted</p></blockquote><p>Line one<br>Line two</p><hr>
@@ -599,6 +618,54 @@ fn a_huge_title_is_cut() {
         p.title,
         Some("\u{e9}".repeat(crate::infra::parsers::limits::MAX_TITLE_CHARS))
     );
+}
+
+#[test]
+fn a_title_in_a_template_is_not_the_page_title() {
+    let p = page("<template><title>Draft</title></template><title>Report</title><p>x</p>");
+    assert_eq!(p.title.as_deref(), Some("Report"));
+}
+
+#[test]
+fn only_whole_css_declarations_hide_text() {
+    let b = blocks(
+        r#"<p style="--display:none">Total</p><p style="color:red; display : none !important">Gone</p><p style="visibility:hidden">Also</p>"#,
+    );
+    assert_eq!(texts(&b), ["Total"]);
+}
+
+#[test]
+fn a_tag_cut_off_by_the_end_of_the_input_is_dropped() {
+    let b = blocks(r#"<p>before</p><a href="x" title="unterminated"#);
+    assert_eq!(texts(&b), ["before"]);
+}
+
+#[test]
+fn a_template_past_the_depth_cap_keeps_its_text_out() {
+    let deep = "<div>".repeat(600);
+    let html = format!("{deep}<template>SECRET</template>after");
+    let b = blocks(&html);
+    let all = texts(&b).join(" ");
+    assert!(!all.contains("SECRET"), "{all}");
+    assert!(all.contains("after"), "{all}");
+}
+
+#[test]
+fn rowspan_zero_spans_the_rest_of_its_row_group() {
+    let b = blocks(
+        r#"<table><tbody><tr><td rowspan="0">A</td><td>B</td></tr><tr><td>C</td></tr></tbody><tbody><tr><td>D</td></tr></tbody></table>"#,
+    );
+    let [ParsedBlock::Table(table)] = b.as_slice() else {
+        panic!("{b:?}");
+    };
+    let row_texts: Vec<Vec<String>> = table
+        .rows
+        .iter()
+        .map(|r| r.cells.iter().map(|c| texts(&c.blocks).join("")).collect())
+        .collect();
+    // C goes under B; the next group starts afresh, so D is in column one.
+    assert_eq!(row_texts[1][1], "C", "{row_texts:?}");
+    assert_eq!(row_texts[2][0], "D", "{row_texts:?}");
 }
 
 #[test]

@@ -93,12 +93,23 @@ async fn test_pptx_parser_with_multislide_file() {
             "Slide 3: More Content"
         ]
     );
-    let page_breaks = document
+    // Slide headings and page breaks alternate: one break between each pair
+    // of slides, none before the first or after the last.
+    let skeleton: Vec<bool> = document
         .blocks
         .iter()
-        .filter(|b| matches!(b, ParsedBlock::PageBreak))
-        .count();
-    assert_eq!(page_breaks, 2, "one page break between consecutive slides");
+        .filter_map(|b| match b {
+            ParsedBlock::Heading { level: 2, .. } => Some(true),
+            ParsedBlock::PageBreak => Some(false),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        skeleton,
+        [true, false, true, false, true],
+        "{:?}",
+        document.blocks
+    );
     assert!(
         !matches!(document.blocks.last(), Some(ParsedBlock::PageBreak)),
         "no page break after the last slide"
@@ -158,7 +169,19 @@ async fn test_pptx_parser_respects_max_bytes() {
 
     let result = parser.parse_local_path(&test_file, None).await;
 
-    assert!(result.is_err(), "a file over max_bytes must be rejected");
+    let err = result.expect_err("a file over max_bytes must be rejected");
+    assert!(
+        matches!(
+            err,
+            file_parser::domain::error::DomainError::InvalidRequest { .. }
+        ),
+        "the size limit rejects it: {err:?}"
+    );
+    // The same file reads with the default cap.
+    PptxParser::new()
+        .parse_local_path(&test_file, None)
+        .await
+        .expect("the fixture itself is readable");
 }
 
 #[tokio::test]

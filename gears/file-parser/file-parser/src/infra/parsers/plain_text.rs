@@ -148,13 +148,15 @@ fn text_to_blocks(
     };
     let mut budget = TextBudget::new(limits);
     let mut blocks = Vec::new();
+    // A blank file gives no blocks; otherwise every chunk is kept, blank
+    // ones too, so the blocks put together give the text back.
+    if text.trim().is_empty() {
+        return Ok(blocks);
+    }
     let mut rest = &*text;
     while !rest.is_empty() {
         let (code, next) = next_block(rest);
         rest = next;
-        if code.trim().is_empty() {
-            continue;
-        }
         budget.charge(code.len().saturating_add(BLOCK_COST))?;
         blocks.push(ParsedBlock::CodeBlock {
             language: language.map(str::to_owned),
@@ -210,13 +212,20 @@ fn next_block(text: &str) -> (&str, &str) {
 }
 
 /// Length of the whitespace-only lines at the start of `text`, or of all of
-/// it when it is whitespace only.
+/// it when it is whitespace only. Only the first [`MAX_LINE_BYTES`] are
+/// looked at, so a long run of whitespace is not scanned again at every cut;
+/// what lies past them goes to the next block.
 fn blank_lines_len(text: &str) -> usize {
-    let blank = text.len() - text.trim_start().len();
+    let mut end = text.len().min(MAX_LINE_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let window = &text[..end];
+    let blank = window.len() - window.trim_start().len();
     if blank == text.len() {
         blank
     } else {
-        text[..blank].rfind('\n').map_or(0, |i| i + 1)
+        window[..blank].rfind('\n').map_or(0, |i| i + 1)
     }
 }
 
@@ -335,6 +344,25 @@ mod tests {
         let out = codes(&huge);
         assert_eq!(out[0].len(), MAX_LINE_BYTES - 1);
         assert_eq!(out.concat(), huge);
+    }
+
+    #[test]
+    fn blank_lines_are_looked_at_within_the_hard_cap_only() {
+        let run = format!("{}\n", " ".repeat(99)).repeat(MAX_LINE_BYTES.div_ceil(50));
+        // Past the window, blank lines go to the next blocks.
+        assert_eq!(blank_lines_len(&run), MAX_LINE_BYTES - MAX_LINE_BYTES % 100);
+        assert_eq!(blank_lines_len("  \n \nx"), 5);
+        assert_eq!(blank_lines_len("  \t "), 4);
+
+        let text = format!("x\n{}y", " ".repeat(8 * MAX_LINE_BYTES));
+        let out = codes(&text);
+        assert!(out.iter().all(|b| b.len() <= MAX_LINE_BYTES), "bounded");
+        assert_eq!(out.first().map(String::as_str), Some("x\n"));
+        assert_eq!(out.concat(), text, "blank chunks are kept");
+
+        // Leading blanks longer than a block stay too.
+        let text = format!("{}x", " ".repeat(MAX_LINE_BYTES));
+        assert_eq!(codes(&text).concat(), text);
     }
 
     #[test]
