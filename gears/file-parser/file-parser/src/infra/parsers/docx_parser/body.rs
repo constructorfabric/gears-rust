@@ -53,6 +53,11 @@ pub(super) fn read_body(
         let event = events.next()?;
         if !root_seen && let Event::Start(e) | Event::Empty(e) = &event {
             root_seen = true;
+            if xml::local_name(e) != "document" {
+                return Err(DomainError::parse_error(
+                    "Failed to parse DOCX: the main part is not a WordprocessingML document",
+                ));
+            }
             if xml::qname(e) != "w:document" {
                 // Elements are matched by the conventional `w:` prefix.
                 tracing::warn!(
@@ -180,6 +185,11 @@ struct Suspended {
     para: Option<Para>,
     run: Option<Run>,
     nested_p: usize,
+    /// The host's fields and links: a text box is a story of its own, so
+    /// it neither takes a host hyperlink nor closes the host's fields.
+    fields: Vec<Field>,
+    field_overflow: usize,
+    links: Vec<Option<String>>,
 }
 
 struct Walker<'a, 'b> {
@@ -291,6 +301,20 @@ impl<'a, 'b> Walker<'a, 'b> {
                 _ => {}
             }
         }
+        // The content of a deleted row or cell is skipped as soon as its
+        // properties say so: it is gone in the accepted document, so its text
+        // must not use up the budgets. The row and cell ends still clean up.
+        if self.props == Props::None
+            && self.flat_tables == 0
+            && self
+                .tables
+                .last()
+                .is_some_and(|t| t.row_deleted || t.cell_deleted)
+            && !matches!(name, "w:trPr" | "w:tcPr")
+        {
+            self.skip = usize::from(is_start);
+            return Ok(());
+        }
         // A deleted paragraph mark (in its run properties).
         if self.props == Props::Mark
             && matches!(name, "w:del" | "w:moveFrom")
@@ -340,11 +364,10 @@ impl<'a, 'b> Walker<'a, 'b> {
             "w:pBdr" if is_start && self.props == Props::Paragraph => self.props = Props::Borders,
             "w:rPr" if is_start && self.props == Props::Paragraph => self.props = Props::Mark,
             "w:r" if is_start => {
-                let hidden = self.paragraph_hidden();
-                self.run = Some(Run {
-                    hidden,
-                    ..Run::default()
-                });
+                // Resolved now for a run without `w:rPr`, which then takes its
+                // paragraph's formatting; again once its own properties end.
+                self.run = Some(Run::default());
+                self.resolve_run();
             }
             "w:rPr" if is_start && self.run.is_some() => self.props = Props::Run,
             "w:txbxContent" if is_start => self.box_start()?,
@@ -434,6 +457,10 @@ impl<'a, 'b> Walker<'a, 'b> {
                     self.vml_overflow += 1;
                 }
             }
+            // Inside a shape past the depth cap: its image and text box are
+            // its own, not those of the shape tracked last. Its text is
+            // still read.
+            "v:imagedata" | "v:textbox" if self.vml_overflow > 0 => {}
             "v:imagedata" => {
                 let title = xml::attr(e, "o:title");
                 match self.vml.last_mut() {
@@ -662,8 +689,18 @@ impl<'a, 'b> Walker<'a, 'b> {
         let role = if self.in_table() { Role::Body } else { role };
         let (style_num, style_ilvl) = styles.numbering(para.style.as_deref());
         let num_id = para.num_id.or(style_num).filter(|&n| n != 0);
-        let level = para.ilvl.or(style_ilvl).unwrap_or(0).min(MAX_LEVEL);
         let numbering = self.ctx.numbering;
+        // Without a level of its own, a paragraph numbered through its style
+        // sits at the level that names that style.
+        let level = para
+            .ilvl
+            .or(style_ilvl)
+            .or_else(|| {
+                let style = styles.paragraph_style(para.style.as_deref())?;
+                numbering.style_level(num_id?, style)
+            })
+            .unwrap_or(0)
+            .min(MAX_LEVEL);
         // A definition that only links to a numbering style (`numStyleLink`)
         // takes its levels from that style's numbering, followed once.
         let list = num_id
@@ -812,7 +849,10 @@ impl<'a, 'b> Walker<'a, 'b> {
             return;
         };
         let (style_toggles, style_code) = self.ctx.styles.character(run.style_id.as_deref());
-        let t = run.direct.over(style_toggles);
+        let para = self.para.as_ref().map_or(Toggles::default(), |p| {
+            self.ctx.styles.paragraph_run(p.style.as_deref(), p.outline)
+        });
+        let t = run.direct.over(style_toggles).over(para);
         run.style = InlineStyle {
             bold: t.bold.unwrap_or(false),
             italic: t.italic.unwrap_or(false),
@@ -820,18 +860,7 @@ impl<'a, 'b> Walker<'a, 'b> {
             strike: t.strike.unwrap_or(false),
             code: style_code || t.mono.unwrap_or(false),
         };
-        run.hidden = t.hidden.unwrap_or_else(|| {
-            self.ctx
-                .styles
-                .hidden(self.para.as_ref().and_then(|p| p.style.as_deref()))
-        });
-    }
-
-    /// Whether the open paragraph's style hides its text.
-    fn paragraph_hidden(&self) -> bool {
-        self.ctx
-            .styles
-            .hidden(self.para.as_ref().and_then(|p| p.style.as_deref()))
+        run.hidden = t.hidden.unwrap_or(false);
     }
 
     fn text(&mut self, text: &str) -> Result<(), DomainError> {
@@ -1021,6 +1050,9 @@ impl<'a, 'b> Walker<'a, 'b> {
             para: self.para.take(),
             run: self.run.take(),
             nested_p: std::mem::take(&mut self.nested_p),
+            fields: std::mem::take(&mut self.fields),
+            field_overflow: std::mem::take(&mut self.field_overflow),
+            links: std::mem::take(&mut self.links),
         });
         self.sinks.push(Vec::new());
         Ok(())
@@ -1042,6 +1074,9 @@ impl<'a, 'b> Walker<'a, 'b> {
         self.para = saved.para;
         self.run = saved.run;
         self.nested_p = saved.nested_p;
+        self.fields = saved.fields;
+        self.field_overflow = saved.field_overflow;
+        self.links = saved.links;
         match self.para.as_mut() {
             Some(host) => host.pending.extend(blocks),
             None => self.sink().extend(blocks),
@@ -1122,6 +1157,7 @@ impl<'a, 'b> Walker<'a, 'b> {
         };
         if table.cell_deleted {
             // A tracked deletion: the cell is gone in the accepted document.
+            table.cell_deleted = false;
             return Ok(());
         }
         if table.continuation {
@@ -1140,6 +1176,7 @@ impl<'a, 'b> Walker<'a, 'b> {
         }
         if let Some(table) = self.tables.last_mut() {
             if table.row_deleted {
+                table.row_deleted = false;
                 if !table.overflow {
                     table.rows.pop();
                 }

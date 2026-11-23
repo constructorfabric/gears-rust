@@ -144,8 +144,9 @@ impl<'a> Tokenizer<'a> {
         self.pos = bytes.len();
     }
 
-    /// Reads a tag whose name starts at `name_start`.
-    fn tag(&mut self, name_start: usize, end_tag: bool) -> Token {
+    /// Reads a tag whose name starts at `name_start`; `None` when the input
+    /// ends before its `>`, which drops the tag, as in the standard.
+    fn tag(&mut self, name_start: usize, end_tag: bool) -> Option<Token> {
         let bytes = self.bytes();
         let mut i = name_start;
         while i < bytes.len()
@@ -159,6 +160,7 @@ impl<'a> Tokenizer<'a> {
         let name = self.input[name_start..i].to_ascii_lowercase();
         let mut attrs: Vec<(&'static str, String)> = Vec::new();
         let mut self_closing = false;
+        let mut closed = false;
         // Attributes, up to the closing `>`.
         loop {
             // Whether the last byte skipped is a `/`: `/>` closes the tag.
@@ -172,6 +174,7 @@ impl<'a> Tokenizer<'a> {
             }
             if bytes[i] == b'>' {
                 self_closing = slash;
+                closed = true;
                 i += 1;
                 break;
             }
@@ -230,7 +233,11 @@ impl<'a> Tokenizer<'a> {
             }
         }
         self.pos = i;
-        if end_tag {
+        if !closed {
+            self.pos = bytes.len();
+            return None;
+        }
+        Some(if end_tag {
             Token::End { name }
         } else {
             let kind = content_kind(&name);
@@ -242,7 +249,7 @@ impl<'a> Tokenizer<'a> {
                 attrs,
                 self_closing,
             }
-        }
+        })
     }
 }
 
@@ -280,13 +287,13 @@ impl Iterator for Tokenizer<'_> {
                     self.pos = find_from(bytes, start, b">").map_or(bytes.len(), |at| at + 1);
                 }
                 Some(b'/') => match bytes.get(start + 2) {
-                    Some(b) if b.is_ascii_alphabetic() => return Some(self.tag(start + 2, true)),
+                    Some(b) if b.is_ascii_alphabetic() => return self.tag(start + 2, true),
                     Some(b'>') => self.pos = start + 3,
                     _ => {
                         self.pos = find_from(bytes, start, b">").map_or(bytes.len(), |at| at + 1);
                     }
                 },
-                Some(b) if b.is_ascii_alphabetic() => return Some(self.tag(start + 1, false)),
+                Some(b) if b.is_ascii_alphabetic() => return self.tag(start + 1, false),
                 // A `<` that starts no tag is text.
                 _ => {
                     self.pos = start + 1;

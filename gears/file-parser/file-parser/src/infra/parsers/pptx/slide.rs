@@ -107,9 +107,12 @@ struct Table {
     cell: Option<Vec<ParsedBlock>>,
     /// Cells read, whether kept or not.
     cells: usize,
-    /// Set once the table has more cells than the budget has left; the rest
-    /// of its cells are counted but not read.
+    /// Set once the table has more cells than the budget has left, or a row
+    /// more columns than a table may have; the rest of its cells are counted
+    /// but not read.
     overflow: bool,
+    /// `a:tblPr/@firstRow`: the first row is a header row. Off when absent.
+    first_row: bool,
 }
 
 /// A picture (`p:pic`) whose `p:cNvPr` is being read.
@@ -167,6 +170,8 @@ impl<'a, 'b> Walker<'a, 'b> {
             Event::Empty(e) => self.start(&e, false),
             Event::End(e) => self.end(e.name().into_inner()),
             Event::Text(t) => self.text(&t.xml10_content()),
+            // As written: references are not read inside CDATA.
+            Event::CData(t) => self.text(&t.xml10_content()),
             Event::GeneralRef(r) => match xml::resolve_ref(&r) {
                 Some(text) => self.text(&text),
                 None => Ok(()),
@@ -265,6 +270,12 @@ impl<'a, 'b> Walker<'a, 'b> {
                 }
             }
             "a:tc" => self.cell_start(is_start),
+            "a:tblPr" => {
+                if let Some(table) = self.table.as_mut() {
+                    table.first_row =
+                        xml::attr(e, "firstRow").is_some_and(|v| v == "1" || v == "true");
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -390,7 +401,12 @@ impl<'a, 'b> Walker<'a, 'b> {
             return;
         };
         table.cells += 1;
-        if table.cells > self.budgets.tables.remaining() {
+        // A cell past the column limit makes the table one that is skipped:
+        // its body is not read, so its text cannot use up the allowance.
+        let column = table.rows.last().map_or(0, Vec::len) + 1;
+        if table.cells > self.budgets.tables.remaining()
+            || column > self.budgets.tables.max_columns()
+        {
             table.overflow = true;
         }
         if table.overflow {
@@ -614,9 +630,10 @@ impl<'a, 'b> Walker<'a, 'b> {
             .map(|(i, mut cells)| {
                 cells.resize_with(width, || TableCell { blocks: Vec::new() });
                 TableRow {
-                    // The first row is the header: Markdown tables need one,
-                    // and PowerPoint tables have one by default (`firstRow`).
-                    is_header: i == 0,
+                    // The header row only when the table has one turned on
+                    // (`firstRow`, which PowerPoint sets on new tables); the
+                    // Markdown renderer adds an empty header otherwise.
+                    is_header: i == 0 && table.first_row,
                     cells,
                 }
             })

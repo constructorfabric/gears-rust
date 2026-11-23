@@ -7,11 +7,15 @@ from bblanchon/pdfium-binaries. `build.rs` embeds it for the targets listed in
 the [README](README.md#bundled-libpdfium). Builds without a bundled library
 (musl, other targets, docs.rs) do not contain it.
 
-libpdfium contains the components below. The full licence texts are in the
-`licenses/` directory of each release archive, available at
-<https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium/7961>.
+libpdfium contains the components below. Their full licence texts, copied
+unchanged from the `licenses/` directory of the release archive (line endings
+and the FreeType file's encoding aside), are in
+[`licenses/pdfium/`](licenses/pdfium/) next to this file. A distributed binary
+that embeds libpdfium must carry this file **and** that directory: several of
+the licences (MIT, Apache-2.0, BSD, Zlib, FTL, Unicode) require their full
+text, not a link, to accompany every copy.
 
-| Component | Licence | Copyright | File in `licenses/` |
+| Component | Licence | Copyright | File in `licenses/pdfium/` |
 |---|---|---|---|
 | PDFium | BSD-3-Clause (full text below; the file also carries the Apache License 2.0 text) | 2014 The PDFium Authors | `pdfium.txt` |
 | Abseil | Apache-2.0 | not stated in the file | `abseil.txt` |
@@ -29,7 +33,8 @@ libpdfium contains the components below. The full licence texts are in the
 | zlib | Zlib | 1995-2026 Jean-loup Gailly and Mark Adler | `zlib.txt` |
 
 The packaging scripts of pdfium-binaries are MIT-licensed (Copyright 2014-2025
-Benoit Blanchon); see `LICENSE` at the top of the release archive.
+Benoit Blanchon); the archive's top-level `LICENSE` is
+`licenses/pdfium/pdfium-binaries-LICENSE.txt`.
 
 ## Required acknowledgements
 

@@ -56,10 +56,11 @@ Chosen option: "Own parsers on low-level crates, libpdfium for PDF". It is the o
 
 ### Consequences
 
-* New parsers, one per format, ids `spreadsheet`, `html`, `pptx`, `pdf`, `docx`. `KreuzbergParser` and the `kreuzberg_parser`/`ir_convert` modules are removed (a breaking change of the implementation crate's public API; `file-parser-sdk` is unchanged).
+* New parsers, one per format, ids `spreadsheet`, `html`, `pptx`, `pdf`, `docx`. `KreuzbergParser` and the `kreuzberg_parser`/`ir_convert` modules are removed (a breaking change of the implementation crate's public API).
+* `file-parser-sdk`: `FileParserClientError` gains a `Busy` variant (a shared engine is busy; retry) and becomes `#[non_exhaustive]`. Code that matches it exhaustively needs a wildcard arm. Over REST the same condition is a `429 Too Many Requests` with `Retry-After`; the SDK variant is what in-process callers see.
 * Shared modules: `ooxml` (ZIP package reader with entry-count, size, compression-ratio and path checks; relationship resolution; XML depth guard; no DTD entity expansion), `limits` (`ParseLimits`, text and table budgets), `inlines`.
 * libpdfium (bblanchon pdfium-binaries, chromium/7961) is downloaded by `build.rs`, checked against a pinned SHA-256 per target, and embedded. pdfium-render 0.9.5 binds it at runtime. Targets without a pinned archive (musl included) build without it and need `FILE_PARSER_PDFIUM_RUNTIME_LIB`.
-* pdfium runs on one dedicated thread, one document at a time; callers wait asynchronously and at most 64 documents queue. A single pdfium call cannot be interrupted, so one hostile PDF can keep the engine busy past `pdf_timeout`: the engine answers its caller within twice `pdf_timeout` plus 2 s (structure then runs off the engine thread, bounded by the page and text limits), later documents get busy, and shutdown does not wait for the thread. Only a separate process would bound the engine itself; that is left for later.
+* pdfium runs on one dedicated thread, one document at a time; callers wait asynchronously and at most 64 documents queue (configurable as `pdf.max_queued`). A single pdfium call cannot be interrupted, so one hostile PDF can keep the engine busy past `pdf_timeout`: the engine answers its caller within twice `pdf_timeout` plus 2 s (structure then runs off the engine thread, bounded by the page and text limits), later documents get busy, and shutdown does not wait for the thread. Only a separate process would bound the engine itself; that is left for later.
 * Output changes for every format; the e2e goldens are regenerated. Headings, lists, tables, links and code blocks now appear where the source has them.
 * We now own the format code: about 18k lines including tests. Format edge cases that kreuzberg handled are ours to handle. The edge-case checklists used for this work are kept with the review notes.
 * `deny.toml` loses the nine exceptions. `cargo deny` licenses, bans and sources pass with no new exception.
@@ -69,7 +70,7 @@ Chosen option: "Own parsers on low-level crates, libpdfium for PDF". It is the o
 * Unit tests per parser, built from small in-memory packages and synthetic PDFs, cover each checklist item and each limit (ZIP bombs, deep nesting, huge spans, long link targets, oversized tables, text budget).
 * Integration tests on the fixtures in `testing/e2e/testdata/`; e2e goldens compared byte for byte.
 * A local corpus check (22 decks, 60 PDFs, 42 XLS workbooks compared cell by cell with calamine) showed no lost text and no parse errors.
-* `cargo deny check` passes without the nine exceptions.
+* The nine parser-related `deny.toml` exceptions are removed, and `cargo deny check` raises no advisory for the crates they covered. Bans, licenses and sources pass. Advisories still fail on RUSTSEC-2026-0592 (url 2.5.8), which is also on `main` and is not touched by this change.
 
 ## Pros and Cons of the Options
 
@@ -95,7 +96,7 @@ Chosen option: "Own parsers on low-level crates, libpdfium for PDF". It is the o
 
 ### Own parsers on low-level crates, libpdfium for PDF
 
-* Good, because zip 9, quick-xml 0.42, cfb 0.16 and encoding_rs are mature and maintained, and none sizes anything from file input.
+* Good, because zip 9, quick-xml 0.42, cfb 0.16 and encoding_rs are mature and maintained. Where one would size work from file input, a check of ours runs first: `Archive::open` walks or scans the ZIP central directory and enforces `max_zip_entries` before `ZipArchive::new` decodes it, entry sizes and the total are checked before and while each part inflates, `cfb` opens a compound file only after `check_fat_sectors` has walked its FAT-sector chain in time linear in the file size, and quick-xml reads under the nesting-depth guard with no DTD entity expansion.
 * Good, because every parser uses the same limits and streams its XML without recursion.
 * Good, because the output can be built directly as IR, with the structure the source has.
 * Bad, because the format logic is ours to maintain.

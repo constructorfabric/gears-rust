@@ -189,12 +189,14 @@ fn archive_bytes(asset: &Asset, out_dir: &Path) -> Result<Vec<u8>, String> {
         .join(format!("pdfium-{PDFIUM_BUILD}"))
         .join(asset.sha256);
     let cached = cache.join(asset.name);
-    if let Ok(bytes) = fs::read(&cached) {
-        if verify(asset, &bytes).is_ok() {
-            return Ok(bytes);
-        }
-        // A partial or tampered file: fetch it again.
-        let _removed = fs::remove_file(&cached);
+    // A partial or tampered file is fetched again below. It is not removed
+    // first: another build sharing the cache may have replaced it with a
+    // verified copy since it was read. The verified download replaces it in
+    // one rename.
+    if let Ok(bytes) = fs::read(&cached)
+        && verify(asset, &bytes).is_ok()
+    {
+        return Ok(bytes);
     }
 
     if env::var("CARGO_NET_OFFLINE").is_ok_and(|v| v == "true") {

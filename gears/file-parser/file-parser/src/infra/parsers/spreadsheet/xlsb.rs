@@ -82,13 +82,18 @@ pub(super) fn read(
             continue;
         };
         let mut cells = sink.new_sheet();
-        let mut row: u32 = 0;
+        // `None` after a row header too short to hold its row: its cells are
+        // dropped rather than put into the row before.
+        let mut row: Option<u32> = Some(0);
         for record in records(&part, &target) {
             let (typ, body) = record?;
             if typ == BRT_ROW_HDR {
-                row = u32_at(body, 0).unwrap_or(row);
+                row = u32_at(body, 0);
                 continue;
             }
+            let Some(row) = row else {
+                continue;
+            };
             let Some((col, text)) = cell(typ, body, &shared, &formats, date1904) else {
                 continue;
             };
@@ -189,11 +194,20 @@ fn parse_workbook(
 ) -> Result<(bool, SheetList), DomainError> {
     let mut date1904 = false;
     let mut sheets = Vec::new();
+    // Every sheet bundle counts against the limit, module sheets included.
+    let mut bundles = 0_usize;
     for record in records(data, part) {
         let (typ, body) = record?;
         match typ {
             BRT_WB_PROP => date1904 = u32_at(body, 0).is_some_and(|f| f & 0x01 != 0),
             BRT_BUNDLE_SH => {
+                bundles += 1;
+                if bundles > limits.max_sheets {
+                    return Err(limit_exceeded(
+                        ParseLimit::MaxSheets,
+                        format!("more than {} sheets", limits.max_sheets),
+                    ));
+                }
                 // state (4), tab id (4), relationship id (nullable), name.
                 let visibility = u32_at(body, 0)
                     .and_then(|state| u8::try_from(state).ok())
@@ -215,12 +229,6 @@ fn parse_workbook(
                 };
                 let name = wide_string(body, name_at).unwrap_or_default();
                 sheets.push((name, rel_id, visibility));
-                if sheets.len() > limits.max_sheets {
-                    return Err(limit_exceeded(
-                        ParseLimit::MaxSheets,
-                        format!("more than {} sheets", limits.max_sheets),
-                    ));
-                }
             }
             _ => {}
         }
@@ -278,7 +286,7 @@ fn cell(
 ) -> Option<(u32, String)> {
     let col = u32_at(body, 0)?;
     let xf = usize::try_from(u32_at(body, 4)? & 0x00FF_FFFF).ok()?;
-    let number = |value: f64| number_text(value, formats.kind(xf), date1904);
+    let number = |value: f64| number_text(value, formats.kind(xf, value), date1904);
     let text = match typ {
         BRT_CELL_RK => number(rk_value(u32_at(body, 8)?)),
         BRT_CELL_REAL | BRT_FMLA_NUM => number(f64_at(body, 8)?),
@@ -432,14 +440,33 @@ pub(super) mod build {
         sst: Option<Vec<u8>>,
         styles: Option<Vec<u8>>,
     ) -> bytes::Bytes {
+        package_at("workbook.bin", None, workbook, sheets, sst, styles)
+    }
+
+    /// [`package`] with the workbook at `xl/{name}`, and with
+    /// `content_type` declared for it in `[Content_Types].xml`.
+    pub fn package_at(
+        name: &str,
+        content_type: Option<&str>,
+        workbook: &[u8],
+        sheets: &[(&str, &str, Vec<u8>)],
+        sst: Option<Vec<u8>>,
+        styles: Option<Vec<u8>>,
+    ) -> bytes::Bytes {
         let rel = |id: &str, kind: &str, target: &str| {
             format!(
                 r#"<Relationship Id="{id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/>"#
             )
         };
         let mut rels = String::new();
-        let mut parts: Vec<(String, Vec<u8>)> =
-            vec![("xl/workbook.bin".to_owned(), workbook.to_vec())];
+        let mut parts: Vec<(String, Vec<u8>)> = vec![(format!("xl/{name}"), workbook.to_vec())];
+        if let Some(content_type) = content_type {
+            parts.push((
+                "[Content_Types].xml".to_owned(),
+                format!(r#"<Types xmlns="t"><Override PartName="/xl/{name}" ContentType="{content_type}"/></Types>"#)
+                    .into_bytes(),
+            ));
+        }
         for (id, target, data) in sheets {
             rels.push_str(&rel(id, "worksheet", target));
             parts.push((format!("xl/{target}"), data.clone()));
@@ -453,12 +480,12 @@ pub(super) mod build {
             parts.push(("xl/styles.bin".to_owned(), styles));
         }
         parts.push((
-            "xl/_rels/workbook.bin.rels".to_owned(),
+            format!("xl/_rels/{name}.rels"),
             format!(r#"<Relationships xmlns="r">{rels}</Relationships>"#).into_bytes(),
         ));
         parts.push((
             "_rels/.rels".to_owned(),
-            br#"<Relationships xmlns="r"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.bin"/></Relationships>"#.to_vec(),
+            format!(r#"<Relationships xmlns="r"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/{name}"/></Relationships>"#).into_bytes(),
         ));
         let entries: Vec<(&str, &[u8])> = parts
             .iter()

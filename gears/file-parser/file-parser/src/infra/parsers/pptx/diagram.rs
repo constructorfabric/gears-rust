@@ -38,7 +38,16 @@ pub(super) fn splice(
             continue;
         };
         let limits = archive.limits().clone();
-        let blocks = tolerate(read_data(&text, &limits, budgets), "SmartArt")?;
+        // A malformed part is dropped, and so is the text it had charged.
+        let checkpoint = budgets.text.clone();
+        let blocks = match read_data(&text, &limits, budgets) {
+            Ok(blocks) => blocks,
+            Err(e) => {
+                let blocks = tolerate(Err(e), "SmartArt")?;
+                budgets.text = checkpoint;
+                blocks
+            }
+        };
         if !blocks.is_empty() {
             inserts.push((at, blocks));
         }

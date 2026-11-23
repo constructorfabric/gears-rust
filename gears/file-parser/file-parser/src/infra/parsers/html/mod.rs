@@ -211,13 +211,21 @@ fn is_hidden(node: NodeRef<'_>) -> bool {
     if e.attr("hidden").is_some() || e.attr("aria-hidden") == Some("true") {
         return true;
     }
+    // Whole declarations: `--display: none` is a custom property, not
+    // `display`.
     e.attr("style").is_some_and(|style| {
-        let compact: String = style
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        compact.contains("display:none") || compact.contains("visibility:hidden")
+        style.split(';').any(|declaration| {
+            let Some((property, value)) = declaration.split_once(':') else {
+                return false;
+            };
+            let property = property.trim();
+            let value = value.trim().to_ascii_lowercase();
+            let value = value
+                .strip_suffix("!important")
+                .map_or(value.as_str(), str::trim_end);
+            (property.eq_ignore_ascii_case("display") && value == "none")
+                || (property.eq_ignore_ascii_case("visibility") && value == "hidden")
+        })
     })
 }
 
@@ -642,6 +650,7 @@ impl Converter {
                         continue;
                     }
                     if e.name() == "br" {
+                        self.charge(1)?;
                         code.push('\n');
                         continue;
                     }
@@ -690,7 +699,12 @@ impl Converter {
             width > max_columns || rows.saturating_mul(width) > remaining
         };
         let mut skipped = false;
-        'rows: for (in_head, row) in rows {
+        let mut current_group = None;
+        'rows: for (in_head, group, row) in rows {
+            // A rowspan ends with its row group (`thead`, `tbody`, `tfoot`).
+            if current_group.replace(group).is_some_and(|g| g != group) {
+                covered.fill(0);
+            }
             rows_seen += 1;
             if over(rows_seen, width.max(covered.len()), remaining) {
                 skipped = true;
@@ -714,7 +728,12 @@ impl Converter {
                         .clamp(1, max)
                 };
                 let colspan = span("colspan", MAX_COLSPAN);
-                let rowspan = span("rowspan", MAX_ROWSPAN);
+                // `rowspan="0"` spans the rest of the row group.
+                let rowspan =
+                    match attr(*cell, "rowspan").and_then(|v| v.trim().parse::<usize>().ok()) {
+                        Some(0) => MAX_ROWSPAN,
+                        _ => span("rowspan", MAX_ROWSPAN),
+                    };
                 if over(rows_seen, (col + colspan).max(width), remaining) {
                     built += cells.len();
                     skipped = true;
@@ -814,15 +833,17 @@ impl Converter {
     }
 }
 
-/// The rows of a table (with whether they are in `thead`) and the content
-/// outside any row, found by an iterative walk in document order that looks
-/// through wrapper elements.
-fn table_parts(node: NodeRef<'_>) -> (Vec<(bool, NodeRef<'_>)>, Vec<NodeRef<'_>>) {
+/// The rows of a table (with whether they are in `thead`, and the row group
+/// they are in) and the content outside any row, found by an iterative walk
+/// in document order that looks through wrapper elements.
+#[expect(clippy::type_complexity, reason = "a private helper's tuple")]
+fn table_parts(node: NodeRef<'_>) -> (Vec<(bool, usize, NodeRef<'_>)>, Vec<NodeRef<'_>>) {
     let mut rows = Vec::new();
     let mut outside = Vec::new();
-    let mut stack: Vec<(NodeRef<'_>, bool)> = Vec::new();
-    push_reversed(node, false, &mut stack);
-    while let Some((child, in_head)) = stack.pop() {
+    let mut groups = 0_usize;
+    let mut stack: Vec<(NodeRef<'_>, bool, usize)> = Vec::new();
+    push_reversed(node, false, 0, &mut stack);
+    while let Some((child, in_head, group)) = stack.pop() {
         match child.value() {
             Node::Text(t) => {
                 if !t.bytes().all(|b| b.is_ascii_whitespace()) {
@@ -836,10 +857,11 @@ fn table_parts(node: NodeRef<'_>) -> (Vec<(bool, NodeRef<'_>)>, Vec<NodeRef<'_>>
                 "col" => {}
                 "caption" | "table" => outside.push(child),
                 section @ ("thead" | "tbody" | "tfoot") => {
-                    push_reversed(child, section == "thead", &mut stack);
+                    groups += 1;
+                    push_reversed(child, section == "thead", groups, &mut stack);
                 }
-                "tr" | "td" | "th" => rows.push((in_head, child)),
-                _ => push_reversed(child, in_head, &mut stack),
+                "tr" | "td" | "th" => rows.push((in_head, group, child)),
+                _ => push_reversed(child, in_head, group, &mut stack),
             },
         }
     }
@@ -847,9 +869,14 @@ fn table_parts(node: NodeRef<'_>) -> (Vec<(bool, NodeRef<'_>)>, Vec<NodeRef<'_>>
 }
 
 /// Pushes `node`'s children onto `stack` so they pop in document order.
-fn push_reversed<'a>(node: NodeRef<'a>, in_head: bool, stack: &mut Vec<(NodeRef<'a>, bool)>) {
+fn push_reversed<'a>(
+    node: NodeRef<'a>,
+    in_head: bool,
+    group: usize,
+    stack: &mut Vec<(NodeRef<'a>, bool, usize)>,
+) {
     let start = stack.len();
-    stack.extend(node.children().map(|c| (c, in_head)));
+    stack.extend(node.children().map(|c| (c, in_head, group)));
     stack[start..].reverse();
 }
 

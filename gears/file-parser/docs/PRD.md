@@ -161,9 +161,15 @@ Currently registered plugins (in priority order):
 - No OCR: image-only (scanned) PDFs produce no text. Invisible OCR text layers in a PDF are read.
 - PDF structure (headings, lists, paragraphs, reading order of columns) is inferred from glyph size and position and can be wrong.
 - Tables are not reconstructed from PDFs; their text comes out as lines.
-- DOCX and PPTX notes and comments, and DOCX headers and footers, are not extracted.
-- PDF parsing is serialised through one in-process engine. `pdf_timeout` (default 60 s) is checked between pdfium calls, so one hostile PDF can hold the engine longer; at most 64 PDFs wait, and further ones are rejected as busy.
-- musl targets get no bundled libpdfium; PDF parsing there needs `FILE_PARSER_PDFIUM_RUNTIME_LIB`.
+- PDF superscripts (footnote markers, exponents) split their paragraph: the raised text becomes a paragraph of its own between the two halves.
+- PDF running headers and footers are only recognised on upright text; on pages whose text is drawn rotated they are kept on every page.
+- PDF text tilted about 3-10° from the rest of its page (a stamp, say) may break into fragments that mix with the lines around it.
+- PPTX SmartArt text comes out in the order of the diagram's data part, which can differ from the order the diagram shows it in.
+- Hidden and very hidden spreadsheet sheets are extracted; their heading marks them `(hidden)` or `(very hidden)`.
+- `.md`, `.log` and `.txt` files come out as verbatim code blocks of up to about 16 KiB each: Markdown syntax in a `.md` file shows as source, not as formatting.
+- DOCX and PPTX notes and comments, DOCX headers and footers, and PPTX footer, date and slide-number placeholders are not extracted.
+- PDF parsing is serialised through one in-process engine. `pdf_timeout` (default 60 s) is checked between pdfium calls, so one hostile PDF can hold the engine longer; at most `pdf.max_queued` PDFs (default 64) wait, and further ones are rejected as busy.
+- musl targets get no bundled libpdfium. A default musl build is linked statically and cannot load a shared library, so it has no PDF parsing; `FILE_PARSER_PDFIUM_RUNTIME_LIB` only helps a build that can load shared libraries.
 
 **Actors**: `fdd-file-parser-actor-api-user`
 
@@ -181,7 +187,7 @@ The system SHALL support registration of additional parser plugins without requi
 
 System SHALL extract text content and preserve document structure (headings, paragraphs, lists, tables, code blocks, quotes, page breaks). Inline text annotations (bold, italic, underline, strikethrough, code, hyperlinks) SHALL be preserved in the parsed output.
 
-System SHALL bound the work one document can cause. The spreadsheet, HTML, PPTX, PDF and DOCX parsers enforce `ParseLimits` (ZIP entry count, per-entry and total inflated size, compression ratio, XML nesting depth, table cells and columns, sheets or slides, HTML nodes, PDF pages, characters per PDF page, PDF time, extracted text); a document over a limit SHALL fail with an error naming the limit. Defaults are listed in DESIGN (`cpt-cf-file-parser-constraint-parse-limits`).
+System SHALL bound the work one document can cause. The spreadsheet, HTML, PPTX, PDF and DOCX parsers enforce `ParseLimits` (ZIP entry count, per-entry and total inflated size, compression ratio, XML nesting depth, table cells and columns, sheets or slides, HTML nodes, PDF pages, characters per PDF page, PDF time, extracted text); a document over a limit SHALL fail with an error naming the limit. The one exception is the table-cell budget: a table or sheet that does not fit the remaining cells SHALL be replaced by a note paragraph saying so, and the rest of the document is still read. Defaults are listed in DESIGN (`cpt-cf-file-parser-constraint-parse-limits`).
 
 **Actors**: `fdd-file-parser-actor-api-user`
 
@@ -272,7 +278,7 @@ Consumer gear requests parsing of a file already present on the server filesyste
 | Criterion | Condition |
 |---|---|
 | Supported formats parsed | PDF, HTML, XLSX, PPTX, DOCX upload returns non-empty structured blocks |
-| Plain text parsed | TXT/MD upload returns non-empty paragraph blocks |
+| Plain text parsed | TXT/MD upload returns its text verbatim in code blocks |
 | Image parsed | PNG/JPG upload returns a document with an `Image` block or base64 content |
 | Markdown rendering | Upload-markdown endpoint returns valid Markdown preserving headings and tables |
 | Path traversal rejection | Requests with `..` components return HTTP 403 |
@@ -303,11 +309,11 @@ Consumer gear requests parsing of a file already present on the server filesyste
 
 | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|
-| One hostile PDF holds the single in-process PDF engine past `pdf_timeout` (a pdfium call cannot be interrupted) | Low | Medium | Deadline checked between pdfium calls; at most 64 PDFs wait and further ones are rejected as busy, so the blocking thread pool is not exhausted. Running pdfium in a separate process would bound it fully (follow-up). |
+| One hostile PDF holds the single in-process PDF engine past `pdf_timeout` (a pdfium call cannot be interrupted) | Low | Medium | Deadline checked between pdfium calls; at most `pdf.max_queued` PDFs (default 64) wait and further ones are rejected as busy, so the blocking thread pool is not exhausted. Running pdfium in a separate process would bound it fully (follow-up). |
 | Bundled libpdfium lags security patches | Low | Medium | Track pdfium-binaries releases. To bump: change `PDFIUM_BUILD` and the digest table in `build.rs`, the `pdfium-render` `pdfium_NNNN` feature, and regenerate the e2e goldens with `testing/e2e/suites/file_parser/generate_file_parser_golden.py` in the same commit |
 | PDF structure heuristics misread a layout (headings, columns, lists) | Medium | Low | Rules are few and each has a test; e2e goldens catch regressions |
 | Image-only PDFs yield no text (no OCR) | Medium | Medium | Out of scope for this version; OCR text layers already in the PDF are read |
-| musl builds have no bundled libpdfium | Low | Low | Set `FILE_PARSER_PDFIUM_RUNTIME_LIB` to a libpdfium at runtime; the gear logs at startup when PDF parsing is unavailable |
+| musl builds have no bundled libpdfium | Low | Low | A default (static) musl build cannot load libpdfium and has no PDF parsing; deploy a glibc build where PDFs matter. The gear logs at startup when PDF parsing is unavailable |
 | Large document OOM under concurrency | Low | Medium | Configurable size limit enforced before any plugin is invoked; monitor memory usage in production |
 | Plugin registration order conflict (two plugins claim same extension) | Low | Low | First-match semantics are deterministic; document registration order in `gear.rs` |
 | Own OOXML, spreadsheet and HTML parsers miss features of real-world files | Medium | Low | Each parser reads only what reaches the output; extend the parser and its tests when a gap is found |

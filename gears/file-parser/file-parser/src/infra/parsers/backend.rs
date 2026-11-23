@@ -4,9 +4,11 @@
 use std::future::Future;
 use std::marker::PhantomData;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use tokio::sync::Semaphore;
 
 use crate::domain::error::DomainError;
 use crate::domain::ir::{DocumentBuilder, ParsedBlock, ParsedDocument, ParsedSource};
@@ -158,24 +160,88 @@ pub const DEFAULT_MAX_MB: u64 = 100;
 /// `Gear::init` passes the configured value.
 pub const DEFAULT_MAX_BYTES: u64 = DEFAULT_MAX_MB * MIB;
 
+/// Default of `FileParserConfig::max_concurrent_reads`.
+pub const DEFAULT_MAX_CONCURRENT_READS: usize = 64;
+
+/// Slots for document reads on the blocking pool, shared by all parsers,
+/// with the number they were created with.
+static READ_SLOTS: OnceLock<(usize, Arc<Semaphore>)> = OnceLock::new();
+
+/// Sets how many document reads may be queued or running on the blocking
+/// pool at once, before the first read. The slots are process-wide and keep
+/// the number they started with, so a second, different value is refused
+/// (and logged) rather than applied halfway.
+pub fn configure_concurrent_reads(max: usize) {
+    let (current, _) = READ_SLOTS.get_or_init(|| (max, Arc::new(Semaphore::new(max))));
+    if *current != max {
+        tracing::warn!(
+            requested = max,
+            current,
+            "document read slots are already set for this process; keeping them"
+        );
+    }
+}
+
+fn read_slots() -> &'static Arc<Semaphore> {
+    let (_, slots) = READ_SLOTS.get_or_init(|| {
+        (
+            DEFAULT_MAX_CONCURRENT_READS,
+            Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_READS)),
+        )
+    });
+    slots
+}
+
 /// Runs `read` on the blocking pool inside the caller's tracing span. A
 /// panic in `read` is our bug, not the document's: it is logged and reported
 /// as an internal error without the panic text.
+///
+/// Each read holds one of the process-wide read slots until `read` returns,
+/// also after the request that started it has gone; with every slot taken,
+/// the read is refused as busy. Tokio cannot stop a blocking task, so a
+/// timed-out request otherwise leaves its read, and the bytes it holds,
+/// behind on the pool with nothing to count it.
 // cancel-safe: dropping the future discards the result, but the read runs to
-// the end on the blocking pool; `ParseLimits` bounds the work it can do, not
-// the time it takes.
+// the end on the blocking pool, holding its slot; `ParseLimits` bounds the
+// work it can do, not the time it takes.
 pub async fn run_blocking<T, F>(format: &'static str, read: F) -> Result<T, DomainError>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, DomainError> + Send + 'static,
 {
+    run_blocking_in(read_slots(), format, read).await
+}
+
+async fn run_blocking_in<T, F>(
+    slots: &Arc<Semaphore>,
+    format: &'static str,
+    read: F,
+) -> Result<T, DomainError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, DomainError> + Send + 'static,
+{
+    let slot = Arc::clone(slots).try_acquire_owned().map_err(|_| {
+        tracing::warn!(format, "every document read slot is taken; refusing");
+        DomainError::busy("too many documents are being read; retry later")
+    })?;
     let span = tracing::Span::current();
-    tokio::task::spawn_blocking(move || span.in_scope(read))
-        .await
-        .map_err(|e| {
-            tracing::error!(format, error = %e, "parser task failed");
-            DomainError::internal(format!("{format} parser task failed"))
-        })?
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        span.in_scope(read)
+    })
+    .await
+    .map_err(|e| {
+        // Not the error itself: its text carries the panic message, which can
+        // quote the document.
+        tracing::error!(
+            format,
+            panicked = e.is_panic(),
+            cancelled = e.is_cancelled(),
+            "parser task failed"
+        );
+        DomainError::internal(format!("{format} parser task failed"))
+    })?
 }
 
 /// Source and file name of a local file.
@@ -218,6 +284,42 @@ fn document(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_abandoned_read_keeps_its_slot_until_it_returns() {
+        let slots = Arc::new(Semaphore::new(1));
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started) = tokio::sync::oneshot::channel::<()>();
+        let first = run_blocking_in(&slots, "TEST", move || {
+            started_tx.send(()).expect("the test waits for the start");
+            wait.recv().expect("the test releases the read");
+            Ok(())
+        });
+        // The request gives up once the read has started; the read goes on.
+        let abandoned = tokio::time::timeout(std::time::Duration::from_millis(50), async {
+            tokio::join!(first, started).0
+        })
+        .await;
+        assert!(abandoned.is_err(), "the read is still running");
+
+        let refused = run_blocking_in(&slots, "TEST", || Ok(()))
+            .await
+            .expect_err("no slot is free");
+        assert!(matches!(refused, DomainError::Busy { .. }), "{refused:?}");
+
+        release.send(()).unwrap();
+        let free = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if slots.available_permits() == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(free.is_ok(), "the slot comes back when the read returns");
+        assert!(run_blocking_in(&slots, "TEST", || Ok(())).await.is_ok());
+    }
 
     #[tokio::test]
     async fn a_panicking_parser_is_an_internal_error_without_the_panic_text() {

@@ -25,7 +25,13 @@ pub(super) fn format_float(value: f64) -> String {
     if !value.is_finite() {
         return value.to_string();
     }
-    let rounded = format!("{value:.14e}").parse::<f64>().unwrap_or(value);
+    // Rounding can carry the largest finite values over to infinity: those
+    // keep their own value.
+    let rounded = format!("{value:.14e}")
+        .parse::<f64>()
+        .ok()
+        .filter(|r| r.is_finite())
+        .unwrap_or(value);
     if rounded == 0.0 {
         // Covers -0.0 too.
         return "0".to_owned();
@@ -52,6 +58,13 @@ pub(super) fn serial_text(serial: f64, kind: Kind, date1904: bool) -> String {
         Kind::Duration => format_duration(serial),
         Kind::Time => time_of_day(serial).unwrap_or_else(|| format_float(serial)),
         Kind::Date | Kind::DateTime => {
+            // A date shows the serial's own day: rounding its time to the
+            // second must not carry it into the next one.
+            let serial = if kind == Kind::Date {
+                serial.trunc()
+            } else {
+                serial
+            };
             let Some((date, seconds)) = split_serial(serial, date1904) else {
                 return format_float(serial);
             };
@@ -191,10 +204,15 @@ mod tests {
         assert_eq!(serial_text(61.0, Kind::Date, false), "1900-03-01");
         assert_eq!(serial_text(0.0, Kind::Date, true), "1904-01-01");
         assert_eq!(serial_text(1.0, Kind::Date, true), "1904-01-02");
-        // Rounding up to midnight moves to the next day.
+        // Rounding up to midnight moves to the next day; a date alone
+        // keeps its own day.
         assert_eq!(
             serial_text(45_352.999_999_9, Kind::DateTime, false),
             "2024-03-02"
+        );
+        assert_eq!(
+            serial_text(45_352.999_999_9, Kind::Date, false),
+            "2024-03-01"
         );
     }
 
@@ -216,6 +234,7 @@ mod tests {
             "2958465.9999999"
         );
         assert_eq!(serial_text(f64::INFINITY, Kind::Time, false), "inf");
+        assert!(format_float(f64::MAX).starts_with("1.79769313486"));
         assert_eq!(serial_text(1e300, Kind::Duration, false), "1E+300");
     }
 

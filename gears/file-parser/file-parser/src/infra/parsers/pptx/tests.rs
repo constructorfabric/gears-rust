@@ -267,6 +267,41 @@ fn slides_follow_the_slide_list_not_file_names() {
 }
 
 #[test]
+fn names_are_matched_by_namespace_not_prefix() {
+    // The presentation, its relationships and the slide text all use
+    // unusual prefixes for the usual namespaces.
+    let odd_ns = r#"xmlns:d="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pres="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:rel="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
+    let slide = |title: &str, body: &str| {
+        format!(
+            r#"<pres:sld {odd_ns}><pres:cSld><pres:spTree><pres:sp><pres:nvSpPr><pres:cNvPr id="2" name="t"/><pres:cNvSpPr/><pres:nvPr><pres:ph type="title"/></pres:nvPr></pres:nvSpPr><pres:txBody><d:p><d:r><d:t>{title}</d:t></d:r></d:p></pres:txBody></pres:sp><pres:sp><pres:nvSpPr><pres:cNvPr id="3" name="b"/><pres:cNvSpPr/><pres:nvPr/></pres:nvSpPr><pres:txBody><d:p><d:r><d:t>{body}</d:t></d:r></d:p></pres:txBody></pres:sp></pres:spTree></pres:cSld></pres:sld>"#
+        )
+    };
+    let mut pkg = Package::new(&[slide("B", "second"), slide("A", "first")]);
+    pkg.set(
+        "ppt/presentation.xml",
+        &format!(
+            r#"<pres:presentation {odd_ns}><pres:sldIdLst><pres:sldId id="300" rel:id="rId2"/><pres:sldId id="301" rel:id="rId1"/></pres:sldIdLst></pres:presentation>"#
+        ),
+    );
+    pkg.set(
+        "ppt/_rels/presentation.xml.rels",
+        &format!(
+            r#"<pr:Relationships xmlns:pr="http://schemas.openxmlformats.org/package/2006/relationships"><pr:Relationship Id="rId1" Type="{REL}/slide" Target="slides/slide1.xml"/><pr:Relationship Id="rId2" Type="{REL}/slide" Target="slides/slide2.xml"/></pr:Relationships>"#
+        ),
+    );
+    assert_eq!(
+        pkg.read().blocks,
+        [
+            h2("A"),
+            p("first"),
+            ParsedBlock::PageBreak,
+            h2("B"),
+            p("second"),
+        ]
+    );
+}
+
+#[test]
 fn too_many_slides_are_rejected() {
     let pkg = Package::new(&[slide_xml(&title_sp("A")), slide_xml(&title_sp("B"))]);
     let limits = ParseLimits {
@@ -521,7 +556,16 @@ fn bullet_choice_on_the_paragraph_wins() {
 #[test]
 fn shape_list_style_overrides_the_layout() {
     let shape = r#"<p:sp><p:nvSpPr><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:lstStyle><a:lvl1pPr><a:buAutoNum type="romanUcPeriod"/></a:lvl1pPr></a:lstStyle><a:p><a:r><a:t>I</a:t></a:r></a:p></p:txBody></p:sp>"#;
-    assert_eq!(one_slide(shape), [h2("Slide 1"), li(0, true, "I")]);
+    // The layout's idx 1 turns bullets off: only the shape's own style
+    // coming first gives a numbered item.
+    let mut pkg = Package::new(&[slide_xml(shape)]);
+    pkg.set(
+        "ppt/slideLayouts/slideLayout1.xml",
+        r#"<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree>
+<p:sp><p:nvSpPr><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:lstStyle><a:lvl1pPr><a:buNone/></a:lvl1pPr></a:lstStyle></p:txBody></p:sp>
+</p:spTree></p:cSld></p:sldLayout>"#,
+    );
+    assert_eq!(pkg.read().blocks, [h2("Slide 1"), li(0, true, "I")]);
 }
 
 #[test]
@@ -697,6 +741,21 @@ fn alternate_content_reads_one_branch() {
         text_box(&para("Fallback"))
     );
     assert_eq!(one_slide(&shapes), [h2("Slide 1"), p("Choice")]);
+}
+
+#[test]
+fn a_choice_needing_an_unknown_namespace_gives_way_to_the_fallback() {
+    let shapes = format!(
+        r#"<mc:AlternateContent xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main" xmlns:zz="urn:example:unknown"><mc:Choice Requires="zz">{}</mc:Choice><mc:Choice Requires="p14">{}</mc:Choice><mc:Fallback>{}</mc:Fallback></mc:AlternateContent><mc:AlternateContent xmlns:zz="urn:example:unknown"><mc:Choice Requires="p14 zz"/><mc:Fallback>{}</mc:Fallback></mc:AlternateContent>"#,
+        text_box(&para("Unknown")),
+        text_box(&para("Known")),
+        text_box(&para("Fallback")),
+        text_box(&para("Second fallback")),
+    );
+    assert_eq!(
+        one_slide(&shapes),
+        [h2("Slide 1"), p("Known"), p("Second fallback")]
+    );
 }
 
 #[test]
@@ -1015,6 +1074,148 @@ fn smartart_node_text_is_placed_where_the_frame_is() {
 }
 
 #[test]
+fn a_dropped_smartart_part_gives_its_text_allowance_back() {
+    let deck = |data: &str| {
+        let mut pkg = Package::new(&[
+            slide_xml(&diagram_frame("rIdD")),
+            slide_xml(&body_sp(&para("x"))),
+        ]);
+        pkg.set(
+            "ppt/slides/_rels/slide1.xml.rels",
+            &rels(&[
+                ("rIdL", "slideLayout", "../slideLayouts/slideLayout1.xml"),
+                ("rIdD", "diagramData", "../diagrams/data1.xml"),
+            ]),
+        );
+        pkg.set("ppt/diagrams/data1.xml", data);
+        pkg
+    };
+    let broken = |text: &str| {
+        format!(
+            r#"<dgm:dataModel xmlns:dgm="d" xmlns:a="a"><dgm:ptLst><dgm:pt modelId="1"><dgm:t><a:p><a:r><a:t>{text}</a:t></a:r></a:p></dgm:t></dgm:pt></dgm:wrong>"#
+        )
+    };
+    let with = |max_text_bytes| ParseLimits {
+        max_text_bytes,
+        ..ParseLimits::default()
+    };
+    let empty = deck(&broken(""));
+    let needed = (0..10_000)
+        .find(|&n| read_deck(empty.bytes(), &with(n)).is_ok())
+        .expect("a small deck fits");
+    let long = deck(&broken(&"y".repeat(100)));
+    assert_eq!(long.read_with(&with(needed)).blocks, empty.read().blocks);
+}
+
+#[test]
+fn smartart_names_are_matched_by_namespace() {
+    let mut pkg = Package::new(&[slide_xml(&diagram_frame("rIdD"))]);
+    pkg.set(
+        "ppt/slides/_rels/slide1.xml.rels",
+        &rels(&[("rIdD", "diagramData", "../diagrams/data1.xml")]),
+    );
+    pkg.set(
+        "ppt/diagrams/data1.xml",
+        r#"<d:dataModel xmlns:d="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:x="http://schemas.openxmlformats.org/drawingml/2006/main"><d:ptLst><d:pt modelId="1"><d:t><x:p><x:r><x:t>Plan</x:t></x:r></x:p></d:t></d:pt></d:ptLst></d:dataModel>"#,
+    );
+    assert_eq!(pkg.read().blocks, [h2("Slide 1"), p("Plan")]);
+}
+
+#[test]
+fn a_slide_list_of_missing_parts_falls_back_to_the_relationships() {
+    let mut pkg = Package::new(&[slide_xml(&title_sp("A")), slide_xml(&title_sp("B"))]);
+    pkg.set(
+        "ppt/presentation.xml",
+        &format!(
+            r#"<p:presentation {NS}><p:sldIdLst><p:sldId id="300" r:id="rIdX"/></p:sldIdLst></p:presentation>"#
+        ),
+    );
+    pkg.set(
+        "ppt/_rels/presentation.xml.rels",
+        &rels(&[
+            ("rIdM", "slideMaster", "slideMasters/slideMaster1.xml"),
+            ("rIdX", "slide", "slides/missing.xml"),
+            ("rId1", "slide", "slides/slide1.xml"),
+            ("rId2", "slide", "slides/slide2.xml"),
+        ]),
+    );
+    assert_eq!(headings(&pkg.read().blocks), ["A", "B"]);
+}
+
+#[test]
+fn an_explicit_placeholder_index_zero_is_matched_by_index() {
+    let mut pkg = Package::new(&[slide_xml(&sp(
+        r#"<p:ph type="body" idx="0"/>"#,
+        &para("Zero"),
+    ))]);
+    pkg.set(
+        "ppt/slideLayouts/slideLayout1.xml",
+        r#"<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree>
+<p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="4"/></p:nvPr></p:nvSpPr><p:txBody><a:lstStyle><a:lvl1pPr><a:buAutoNum type="arabicPeriod"/></a:lvl1pPr></a:lstStyle></p:txBody></p:sp>
+<p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="0"/></p:nvPr></p:nvSpPr><p:txBody><a:lstStyle><a:lvl1pPr><a:buNone/></a:lvl1pPr></a:lstStyle></p:txBody></p:sp>
+</p:spTree></p:cSld></p:sldLayout>"#,
+    );
+    assert_eq!(pkg.read().blocks, [h2("Slide 1"), p("Zero")]);
+}
+
+#[test]
+fn layout_styles_read_only_the_chosen_alternate_branch() {
+    let mut pkg = Package::new(&[slide_xml(&body_sp(&para("Item")))]);
+    pkg.set(
+        "ppt/slideLayouts/slideLayout1.xml",
+        r#"<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><p:cSld><p:spTree>
+<p:sp><p:nvSpPr><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:lstStyle><mc:AlternateContent><mc:Choice><a:lvl1pPr><a:buNone/></a:lvl1pPr></mc:Choice><mc:Fallback><a:lvl1pPr><a:buAutoNum type="arabicPeriod"/></a:lvl1pPr></mc:Fallback></mc:AlternateContent></a:lstStyle></p:txBody></p:sp>
+</p:spTree></p:cSld></p:sldLayout>"#,
+    );
+    assert_eq!(pkg.read().blocks, [h2("Slide 1"), p("Item")]);
+}
+
+#[test]
+fn a_cell_past_the_column_limit_is_not_read() {
+    let big = "z".repeat(5_000);
+    let shapes = table_frame(&format!("<a:tr>{}{}{}</a:tr>", tc("a"), tc("b"), tc(&big)));
+    let limits = ParseLimits {
+        max_table_columns: 2,
+        max_text_bytes: 2_000,
+        ..ParseLimits::default()
+    };
+    let blocks = Package::new(&[slide_xml(&shapes)])
+        .read_with(&limits)
+        .blocks;
+    assert!(
+        matches!(blocks.as_slice(), [_, ParsedBlock::Paragraph { .. }]),
+        "the table is skipped with a note: {blocks:?}"
+    );
+}
+
+#[test]
+fn the_first_row_is_a_header_only_when_the_table_says_so() {
+    let rows = format!("<a:tr>{}</a:tr><a:tr>{}</a:tr>", tc("a"), tc("b"));
+    let without = table_frame(&rows).replace(r#"<a:tblPr firstRow="1"/>"#, "<a:tblPr/>");
+    let blocks = Package::new(&[slide_xml(&without)]).read().blocks;
+    let [_, ParsedBlock::Table(table)] = blocks.as_slice() else {
+        panic!("{blocks:?}");
+    };
+    assert!(table.rows.iter().all(|r| !r.is_header), "{table:?}");
+    let blocks = Package::new(&[slide_xml(&table_frame(&rows))])
+        .read()
+        .blocks;
+    let [_, ParsedBlock::Table(table)] = blocks.as_slice() else {
+        panic!("{blocks:?}");
+    };
+    assert!(table.rows[0].is_header);
+}
+
+#[test]
+fn cdata_in_a_run_is_text() {
+    let paras = r"<a:p><a:r><a:t>A<![CDATA[ & B]]> C</a:t></a:r></a:p>";
+    assert_eq!(
+        one_slide(&body_sp(paras)),
+        [h2("Slide 1"), li(0, false, "A & B C")]
+    );
+}
+
+#[test]
 fn smartart_with_a_dangling_or_escaping_target_adds_nothing() {
     let mut pkg = Package::new(&[slide_xml(&format!(
         "{}{}",
@@ -1172,7 +1373,7 @@ fn placeholder_lookup_prefers_the_first_index_then_kind() {
     let mut off = ListStyle::default();
     off.set(0, Bullet::None);
     let ph = |xml: &str| {
-        let mut reader = crate::infra::parsers::ooxml::xml::reader(xml);
+        let mut reader = quick_xml::Reader::from_str(xml);
         match reader.read_event().unwrap() {
             Event::Empty(e) => Placeholder::from_element(&e),
             other => panic!("unexpected {other:?}"),
@@ -1217,15 +1418,24 @@ fn case_aliases_of_a_slide_are_read_once() {
     assert_eq!(pkg.read().blocks, [h2("Same")]);
 }
 
+/// The least text allowance `pkg` reads with.
+fn least_allowance(pkg: &Package) -> usize {
+    (0..100_000)
+        .find(|&n| {
+            let limits = ParseLimits {
+                max_text_bytes: n,
+                ..ParseLimits::default()
+            };
+            read_deck(pkg.bytes(), &limits).is_ok()
+        })
+        .expect("a small deck fits")
+}
+
 #[test]
 fn slide_headings_count_as_text() {
-    let limits = ParseLimits {
-        max_text_bytes: 20,
-        ..ParseLimits::default()
-    };
-    let slides: Vec<String> = (0..5).map(|_| slide_xml("")).collect();
-    let err = Package::new(&slides).error(&limits);
-    assert!(err.contains("max_text_bytes"), "{err}");
+    // One empty slide: its heading text and its block, nothing else.
+    let pkg = Package::new(&[slide_xml("")]);
+    assert_eq!(least_allowance(&pkg), "Slide 1".len() + BLOCK_COST);
 }
 
 #[test]
@@ -1247,15 +1457,19 @@ fn smartart_breaks_count_as_text() {
         "ppt/slides/_rels/slide1.xml.rels",
         &rels(&[("rIdD", "diagramData", "../diagrams/data1.xml")]),
     );
-    pkg.set(
-        "ppt/diagrams/data1.xml",
-        &format!(
-            r#"<dgm:dataModel xmlns:dgm="d" xmlns:a="a"><dgm:ptLst><dgm:pt><dgm:t><a:p><a:r><a:t>x</a:t></a:r>{}<a:br></a:br><a:r><a:t>y</a:t></a:r></a:p></dgm:t></dgm:pt></dgm:ptLst></dgm:dataModel>"#,
-            "<a:br/>".repeat(200)
-        ),
-    );
+    let data = |breaks: usize| {
+        format!(
+            r#"<dgm:dataModel xmlns:dgm="d" xmlns:a="a"><dgm:ptLst><dgm:pt><dgm:t><a:p><a:r><a:t>x</a:t></a:r>{}<a:r><a:t>y</a:t></a:r></a:p></dgm:t></dgm:pt></dgm:ptLst></dgm:dataModel>"#,
+            "<a:br/>".repeat(breaks)
+        )
+    };
+    // The control, with one break, fits its least allowance; 200 breaks do
+    // not fit it, so the breaks are what is charged.
+    pkg.set("ppt/diagrams/data1.xml", &data(1));
+    let least = least_allowance(&pkg);
+    pkg.set("ppt/diagrams/data1.xml", &data(200));
     let limits = ParseLimits {
-        max_text_bytes: 100,
+        max_text_bytes: least,
         ..ParseLimits::default()
     };
     let err = pkg.error(&limits);
@@ -1299,6 +1513,28 @@ fn malformed_optional_parts_cost_only_their_content() {
             h2("Last"),
         ]
     );
+}
+
+#[test]
+fn a_dropped_slide_gives_its_text_allowance_back() {
+    let broken = |paras: &str| {
+        format!(
+            r"<p:sld {NS}><p:cSld><p:spTree>{}</p:wrong>",
+            body_sp(paras)
+        )
+    };
+    let deck = |paras: &str| Package::new(&[broken(paras), slide_xml(&body_sp(&para("x")))]);
+    let with = |max_text_bytes| ParseLimits {
+        max_text_bytes,
+        ..ParseLimits::default()
+    };
+    // The least allowance the deck needs when the broken slide has no text.
+    let empty = deck("");
+    let needed = (0..10_000)
+        .find(|&n| read_deck(empty.bytes(), &with(n)).is_ok())
+        .expect("a small deck fits");
+    let long = deck(&para(&"y".repeat(100)));
+    assert_eq!(long.read_with(&with(needed)).blocks, empty.read().blocks);
 }
 
 #[test]
@@ -1399,15 +1635,18 @@ fn subtitle_inherits_from_the_master_body_placeholder() {
 
 #[test]
 fn image_descriptions_count_as_text() {
-    let limits = ParseLimits {
-        max_text_bytes: 10,
-        ..ParseLimits::default()
+    // The same deck with a description 17 bytes longer needs 17 bytes more:
+    // the description is charged byte for byte, on top of the blocks.
+    let deck = |descr: &str| {
+        Package::new(&[slide_xml(&pic(&format!(
+            r#"<p:cNvPr id="4" descr="{descr}"/>"#
+        )))])
     };
-    let err = Package::new(&[slide_xml(&pic(
-        r#"<p:cNvPr id="4" descr="a long description"/>"#,
-    ))])
-    .error(&limits);
-    assert!(err.contains("max_text_bytes"), "{err}");
+    let short = least_allowance(&deck("a"));
+    let long = least_allowance(&deck("a long description"));
+    assert_eq!(long - short, "a long description".len() - 1);
+    // Heading and image: two blocks and the heading text at least.
+    assert!(short > 2 * BLOCK_COST + "Slide 1".len(), "{short}");
 }
 
 #[test]

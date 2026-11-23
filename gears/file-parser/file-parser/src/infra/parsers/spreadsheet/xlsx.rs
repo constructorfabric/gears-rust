@@ -63,12 +63,6 @@ pub(super) fn read(
         limits,
     };
 
-    if workbook.sheets.len() > limits.max_sheets {
-        return Err(limit_exceeded(
-            ParseLimit::MaxSheets,
-            format!("more than {} sheets", limits.max_sheets),
-        ));
-    }
     for (name, rel_id, visibility) in &workbook.sheets {
         // Chart, dialog and macro sheets hold no cells.
         let Some(rel) = rels
@@ -90,7 +84,7 @@ pub(super) fn read(
 }
 
 /// The content type `[Content_Types].xml` gives the workbook part.
-fn workbook_content_type(
+pub(super) fn workbook_content_type(
     archive: &mut Archive,
     workbook_part: &str,
 ) -> Result<Option<String>, DomainError> {
@@ -134,6 +128,14 @@ fn parse_workbook(text: &str, limits: &ParseLimits) -> Result<WorkbookXml, Domai
                     if let (Some(name), Some(id)) =
                         (xml::attr(&e, "name"), xml::prefixed_attr(&e, "id"))
                     {
+                        // Refused here, before the shared strings and styles
+                        // are read for a workbook that will not be.
+                        if sheets.len() >= limits.max_sheets {
+                            return Err(limit_exceeded(
+                                ParseLimit::MaxSheets,
+                                format!("more than {} sheets", limits.max_sheets),
+                            ));
+                        }
                         let visibility = match xml::attr(&e, "state").as_deref() {
                             Some("hidden") => Visibility::Hidden,
                             Some("veryHidden") => Visibility::VeryHidden,
@@ -155,6 +157,9 @@ fn parse_workbook(text: &str, limits: &ParseLimits) -> Result<WorkbookXml, Domai
 /// phonetic runs (`<rPh>`), until the element named `end` closes.
 fn rich_text(events: &mut Events<'_>, end: &str) -> Result<String, DomainError> {
     let mut text = String::new();
+    // The text of the `<t>` being read: each is decoded on its own, so an
+    // escape cannot be made from the ends of two runs.
+    let mut run = String::new();
     let mut in_t = false;
     let mut phonetic = 0_usize;
     loop {
@@ -165,23 +170,27 @@ fn rich_text(events: &mut Events<'_>, end: &str) -> Result<String, DomainError> 
                 _ => {}
             },
             Event::End(e) => match e.local_name().as_ref() {
-                "t" => in_t = false,
+                "t" => {
+                    in_t = false;
+                    text.push_str(&decode_xstring(&run));
+                    run.clear();
+                }
                 "rPh" => phonetic = phonetic.saturating_sub(1),
                 name if name == end => break,
                 _ => {}
             },
-            Event::Text(t) if in_t && phonetic == 0 => text.push_str(&t.xml10_content()),
+            Event::Text(t) if in_t && phonetic == 0 => run.push_str(&t.xml10_content()),
             Event::CData(t) if in_t && phonetic == 0 => {
-                text.push_str(&t.xml10_content());
+                run.push_str(&t.xml10_content());
             }
             Event::GeneralRef(r) if in_t && phonetic == 0 => {
-                text.push_str(&xml::resolve_ref(&r).unwrap_or_default());
+                run.push_str(&xml::resolve_ref(&r).unwrap_or_default());
             }
             Event::Eof => return Err(parse_error(format!("unterminated <{end}>"))),
             _ => {}
         }
     }
-    Ok(decode_xstring(&text))
+    Ok(text)
 }
 
 /// The shared string table. Its size follows the part, not `uniqueCount`.
@@ -310,6 +319,10 @@ fn read_cell(start: &BytesStart<'_>, events: &mut Events<'_>) -> Result<RawCell,
                 .value
                 .get_or_insert_default()
                 .push_str(&t.xml10_content()),
+            Event::CData(t) if in_v => raw
+                .value
+                .get_or_insert_default()
+                .push_str(&t.xml10_content()),
             Event::GeneralRef(r) if in_v => raw
                 .value
                 .get_or_insert_default()
@@ -339,7 +352,7 @@ fn display_text(raw: RawCell, ctx: &SheetContext<'_>) -> Option<String> {
                 // A cell without `s` uses the first cell format, as in Excel.
                 Ok(number) => number_text(
                     number,
-                    ctx.styles.kind(raw.style.unwrap_or(0)),
+                    ctx.styles.kind(raw.style.unwrap_or(0), number),
                     ctx.date1904,
                 ),
                 Err(_) => value,
@@ -464,7 +477,7 @@ mod tests {
 <cellXfs><xf numFmtId="0"/><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="22"/></cellXfs>
 </styleSheet>"#;
         let formats = parse_styles(xml, &ParseLimits::default()).unwrap();
-        let kinds: Vec<Kind> = (0..5).map(|xf| formats.kind(xf)).collect();
+        let kinds: Vec<Kind> = (0..5).map(|xf| formats.kind(xf, 1.0)).collect();
         assert_eq!(
             kinds,
             [

@@ -27,7 +27,13 @@ gears:
     config:
       max_file_size_mb: 100
       allowed_local_base_dir: /data/documents
+      # Optional: tighter limits for untrusted uploads.
+      limits:
+        max_pdf_pages: 500
+        pdf_timeout: 30s
 ```
+
+Every key under `limits` is optional; the defaults and the full list are in the crate README.
 
 Only files under this directory (after symlink resolution) are accessible via the `parse-local` endpoints. Paths containing `..` are always rejected regardless of where they point.
 
@@ -55,7 +61,7 @@ curl -s http://127.0.0.1:8087/cf/file-parser/v1/info | python3 -m json.tool
 }
 ```
 
-The keys are parser ids; their order in the response is not fixed. When two parsers list the same extension, the one registered first handles it, so `xls`, `xlsx` and `pptx` go to `spreadsheet` and `pptx`, not to `generic_stub`.
+The keys are parser ids; their order in the response is not fixed. A file is routed by its extension (from the file name, else the `Content-Type`). When a content detector is enabled and reports a type with a registered parser at or above `detection_confidence_threshold`, the detected type routes the file instead, even when the name says otherwise: a PDF uploaded as `report.xlsx` goes to the PDF parser. When two parsers list the extension used for routing, the one registered first handles it, so `xls`, `xlsx` and `pptx` go to `spreadsheet` and `pptx`, not to `generic_stub`.
 
 ### Upload and Parse a File
 

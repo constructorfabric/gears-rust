@@ -399,6 +399,30 @@ fn every_block_is_charged() {
 }
 
 #[test]
+fn a_list_item_is_charged_for_its_paragraph_too() {
+    let page = || Page {
+        lines: lines_of(word_glyphs("\u{2022} task", 72.0, 700.0, 0)),
+        area: None,
+    };
+    let with = |max_text_bytes| ParseLimits {
+        max_text_bytes,
+        ..ParseLimits::default()
+    };
+    let blocks =
+        structure::blocks(vec![page()], &mut TextBudget::new(&with(2 * BLOCK_COST))).expect("fits");
+    assert!(
+        matches!(blocks.as_slice(), [ParsedBlock::ListItem { .. }]),
+        "{blocks:?}"
+    );
+    let err = structure::blocks(
+        vec![page()],
+        &mut TextBudget::new(&with(2 * BLOCK_COST - 1)),
+    )
+    .expect_err("both blocks charged");
+    assert!(err.to_string().contains("max_text_bytes"), "{err}");
+}
+
+#[test]
 fn degenerate_geometry_does_not_panic() {
     let mut glyphs = word_glyphs("abc", 72.0, 700.0, 0);
     glyphs[1].x = f32::MAX;
@@ -816,6 +840,27 @@ fn arabic_indic_digits_keep_their_order() {
     assert_eq!(
         texts(&lines_of(glyphs)).join(""),
         "\u{644} \u{661}\u{662}\u{663}"
+    );
+}
+
+#[test]
+fn arabic_separators_keep_the_number_whole() {
+    // "\u{5d0} 12\u{66b}34" drawn right to left: the decimal stays one number.
+    let decimal = visual_line(
+        "\u{661}\u{662}\u{66b}\u{663}\u{664} \u{5d0}",
+        &[1, 2, 3, 4, 5, 99, 0],
+    );
+    assert_eq!(
+        texts(&lines_of(decimal)).join(""),
+        "\u{5d0} \u{661}\u{662}\u{66b}\u{663}\u{664}"
+    );
+    let thousands = visual_line(
+        "\u{661}\u{66c}\u{662}\u{663}\u{664} \u{5d0}",
+        &[1, 2, 3, 4, 5, 99, 0],
+    );
+    assert_eq!(
+        texts(&lines_of(thousands)).join(""),
+        "\u{5d0} \u{661}\u{66c}\u{662}\u{663}\u{664}"
     );
 }
 
@@ -1366,6 +1411,25 @@ fn running_headers_and_page_numbers_are_dropped() {
     assert_eq!(count(&blocks, "Body of page 2 with 12 in it."), 1);
 }
 
+#[test]
+fn a_margin_number_off_the_page_sequence_stays() {
+    // `Page 1` to `Page 5`, then `Page 99` where page 6 would be.
+    let pages: Vec<Page> = (1..=6)
+        .map(|n| {
+            let label = if n == 6 {
+                "Page 99".to_owned()
+            } else {
+                format!("Page {n}")
+            };
+            let body = format!("Body of page {n}.");
+            area_page(&[(body.as_str(), 400.0), (label.as_str(), 30.0)], 1000 * n)
+        })
+        .collect();
+    let blocks = structure_blocks(pages);
+    assert_eq!(count(&blocks, "Page 3"), 0, "{blocks:?}");
+    assert_eq!(count(&blocks, "Page 99"), 1, "{blocks:?}");
+}
+
 /// How many paragraphs read exactly `text`.
 fn count(blocks: &[ParsedBlock], text: &str) -> usize {
     block_texts(blocks).iter().filter(|t| *t == text).count()
@@ -1382,23 +1446,18 @@ fn short_documents_keep_their_margins() {
 
 #[test]
 fn two_columns_are_read_column_by_column() {
-    let mut glyphs = Vec::new();
-    for i in 0..6_u32 {
-        let y = 700.0 - 40.0 * f32::from(u16::try_from(i).unwrap());
-        glyphs.extend(word_glyphs(&format!("left {i}"), 72.0, y, 100 * i));
-        glyphs.extend(word_glyphs(&format!("right {i}"), 340.0, y, 100 * i + 50));
-    }
-    let page = Page {
-        lines: lines_of(glyphs),
-        area: Some([0.0, 0.0, 612.0, 792.0].into()),
-    };
-    let blocks = structure_blocks(vec![page]);
-    let order: Vec<String> = block_texts(&blocks);
-    let first_right = order.iter().position(|t| t.starts_with("right")).unwrap();
-    assert!(
-        order[..first_right].iter().all(|t| t.starts_with("left")),
-        "{order:?}"
+    // Prose wide enough on both sides for the gutter rule to apply.
+    let blocks = structure_blocks(vec![page_of_rows(&two_columns(8, 700.0, 0))]);
+    let text = block_texts(&blocks).join(
+        "
+",
     );
+    let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+    let expected: Vec<String> = (0..8)
+        .map(|i| format!("left column prose line {i}"))
+        .chain((0..8).map(|i| format!("right column prose line {i}")))
+        .collect();
+    assert_eq!(lines, expected, "{blocks:?}");
 }
 
 #[test]
@@ -1654,16 +1713,20 @@ fn label_and_amount_tables_stay_row_by_row() {
         rows.push((format!("{}.00", 1000 + i), 450.0, y));
     }
     let blocks = structure_blocks(vec![page_of_rows(&rows)]);
-    let texts = block_texts(&blocks);
-    let first_amount = texts.iter().position(|t| t.contains("1000.00")).unwrap();
-    assert!(
-        texts[..first_amount]
-            .iter()
-            .filter(|t| t.starts_with("Line item"))
-            .count()
-            <= 1,
-        "rows stay paired: {texts:?}"
+    let text = block_texts(&blocks).join(
+        "
+",
     );
+    // Each label, then its own amount, then the next label.
+    let mut at = 0;
+    for i in 0..12_u16 {
+        for piece in [format!("Line item {i}"), format!("{}.00", 1000 + i)] {
+            let found = text[at..]
+                .find(&piece)
+                .unwrap_or_else(|| panic!("{piece} out of order: {text}"));
+            at += found + piece.len();
+        }
+    }
 }
 
 #[test]
@@ -1691,6 +1754,30 @@ fn a_list_in_the_right_column_starts_at_level_zero() {
         ("\u{2022} second", 330.0, 12.0),
     ]));
     assert_eq!(blocks[1], item(0, false, "first"));
+}
+
+#[test]
+fn a_list_at_the_top_of_the_right_column_starts_at_level_zero() {
+    let mut rows = two_columns(10, 700.0, 0);
+    for (text, x, _) in &mut rows {
+        let n: u32 = text.rsplit(' ').next().unwrap().parse().unwrap();
+        if *x < 100.0 && n == 6 {
+            *text = "the left column ends with a list:".to_owned();
+        } else if *x < 100.0 && n >= 7 {
+            *text = format!("\u{2022} left column item {n}");
+        } else if *x > 100.0 && n <= 2 {
+            *text = format!("\u{2022} right column item {n}");
+        }
+    }
+    let blocks = structure_blocks(vec![page_of_rows(&rows)]);
+    let levels: Vec<u8> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            ParsedBlock::ListItem { level, .. } => Some(*level),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(levels, [0; 6], "{blocks:?}");
 }
 
 #[test]

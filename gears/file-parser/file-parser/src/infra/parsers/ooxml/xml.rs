@@ -1,7 +1,7 @@
 //! Small helpers over `quick-xml` shared by the OOXML parsers.
 
+use quick_xml::XmlVersion;
 use quick_xml::events::{BytesRef, BytesStart};
-use quick_xml::{Reader, XmlVersion};
 
 /// Decodes an XML part: UTF-16 when it starts with a UTF-16 BOM, otherwise
 /// UTF-8 (BOM stripped). Valid UTF-8 is reused without a copy; invalid
@@ -50,12 +50,6 @@ fn utf16_chars(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> impl Iterator<Item = c
         .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
 }
 
-/// A reader over a decoded part. Text is not trimmed: whitespace inside runs
-/// (`<w:t xml:space="preserve"> </w:t>`) is content.
-pub fn reader(text: &str) -> Reader<&[u8]> {
-    Reader::from_str(text)
-}
-
 /// The qualified element name as written (`w:p`, `Relationship`).
 pub fn qname<'a>(e: &'a BytesStart<'_>) -> &'a str {
     e.name().into_inner()
@@ -76,12 +70,17 @@ pub fn local_name<'a>(e: &'a BytesStart<'_>) -> &'a str {
     name.rsplit_once(':').map_or(name, |(_, local)| local)
 }
 
-/// The value of a *prefixed* attribute with local name `local`, whatever the
-/// prefix (`r:id`, `ns1:id`). Unprefixed attributes never match, so the
+/// The value of the relationships-namespace attribute with local name
+/// `local`. [`Events`](super::Events) puts that namespace under `r:` whatever
+/// prefix the part binds it to, so `r:{local}` is looked for first; only when
+/// there is none does another prefixed attribute stand in for it (`ns1:id`
+/// with `ns1` left undeclared). Unprefixed attributes never match, so the
 /// relationship id stays apart from a plain `id`.
 pub fn prefixed_attr(e: &BytesStart<'_>, local: &str) -> Option<String> {
-    find_attr(e, |key| {
-        key.rsplit_once(':').is_some_and(|(_, l)| l == local)
+    find_attr(e, |key| key.strip_prefix("r:").is_some_and(|l| l == local)).or_else(|| {
+        find_attr(e, |key| {
+            key.rsplit_once(':').is_some_and(|(_, l)| l == local)
+        })
     })
 }
 
@@ -112,7 +111,12 @@ pub fn resolve_ref(r: &BytesRef<'_>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quick_xml::Reader;
     use quick_xml::events::Event;
+
+    fn reader(text: &str) -> Reader<&[u8]> {
+        Reader::from_str(text)
+    }
 
     /// Concatenated text of a document, the way the parsers assemble it.
     fn text_of(xml: &str) -> String {
@@ -216,5 +220,19 @@ mod tests {
         assert_eq!(attr(&e, "id").as_deref(), Some("256"));
         assert_eq!(prefixed_attr(&e, "id").as_deref(), Some("rId2"));
         assert_eq!(local_name(&e), "sldId");
+    }
+
+    #[test]
+    fn the_relationship_prefix_wins_over_an_earlier_one() {
+        let mut first = reader(r#"<sheet ext:id="unrelated" r:id="rId3" id="7"/>"#);
+        let Event::Empty(e) = first.read_event().unwrap() else {
+            panic!("expected empty element");
+        };
+        assert_eq!(prefixed_attr(&e, "id").as_deref(), Some("rId3"));
+        let mut second = reader(r#"<sheet ns1:id="rId4"/>"#);
+        let Event::Empty(e) = second.read_event().unwrap() else {
+            panic!("expected empty element");
+        };
+        assert_eq!(prefixed_attr(&e, "id").as_deref(), Some("rId4"));
     }
 }

@@ -271,24 +271,33 @@ fn remove_running_text(pages: &mut [Page]) {
         .filter(|(_, on)| repeats(on, pages.len()))
         .map(|(k, _)| *k)
         .collect();
-    let numbered: HashSet<&Key> = masked
+    // Margin lines with a page number: which of their numbers it is, and its
+    // offset from the page index.
+    let numbered: HashMap<&Key, (usize, i64)> = masked
         .iter()
-        .filter(|(_, occ)| {
+        .filter_map(|(k, occ)| {
             let on: Vec<usize> = occ.iter().map(|(p, _)| *p).collect();
-            repeats(&on, pages.len()) && tracks_page(occ)
+            if !repeats(&on, pages.len()) {
+                return None;
+            }
+            tracks_page(occ).map(|found| (*k, found))
         })
-        .map(|(k, _)| *k)
         .collect();
 
     let mut kept_once: HashSet<Key> = HashSet::new();
     let mut remove: Vec<Vec<bool>> = Vec::with_capacity(pages.len());
-    for lines in &margins {
+    for (page, lines) in margins.iter().enumerate() {
         remove.push(
             lines
                 .iter()
                 .map(|m| {
                     let Some(m) = m else { return false };
-                    if numbered.contains(&m.masked) {
+                    // Only the lines whose number follows the sequence: a
+                    // `Page 99` cross-reference in the same place stays.
+                    if let Some(&(j, offset)) = numbered.get(&m.masked)
+                        && let (Some(n), Ok(page)) = (m.numbers.get(j), i64::try_from(page))
+                        && i64::from(*n) - page == offset
+                    {
                         return true;
                     }
                     // Repeated numbers alone (a figure in a table cell) are
@@ -307,19 +316,24 @@ fn remove_running_text(pages: &mut [Page]) {
     }
 }
 
-/// Whether one of the numbers of a repeated margin line grows with the page
-/// (a page number), on nearly all of its occurrences.
-fn tracks_page(occurrences: &[(usize, &[u32])]) -> bool {
+/// Which of the numbers of a repeated margin line grows with the page (a
+/// page number) on nearly all of its occurrences, and its offset from the
+/// page index.
+fn tracks_page(occurrences: &[(usize, &[u32])]) -> Option<(usize, i64)> {
     let width = occurrences.iter().map(|(_, n)| n.len()).max().unwrap_or(0);
-    (0..width).any(|j| {
+    (0..width).find_map(|j| {
         let mut offsets: HashMap<i64, usize> = HashMap::new();
         for (page, numbers) in occurrences {
             if let (Some(n), Ok(page)) = (numbers.get(j), i64::try_from(*page)) {
                 *offsets.entry(i64::from(*n) - page).or_insert(0) += 1;
             }
         }
-        let best = offsets.values().copied().max().unwrap_or(0);
-        best >= 2 && best * 5 >= occurrences.len() * 4
+        // Ties go to the smaller offset, so the choice does not depend on
+        // the map's order.
+        let (offset, best) = offsets
+            .into_iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))?;
+        (best >= 2 && best * 5 >= occurrences.len() * 4).then_some((j, offset))
     })
 }
 
@@ -803,6 +817,12 @@ fn assemble(
         let prev_text = i.checked_sub(1).and_then(|p| sheet.texts.get(p));
         let next = lines.get(i + 1);
         let em = line.size.max(1.0);
+        // A new column starts afresh: a list there does not nest under the
+        // indents of the column before it.
+        if i > 0 && sheet.columns.get(i) != sheet.columns.get(i - 1) {
+            close(&mut open, budget, out)?;
+            list_lefts.clear();
+        }
         let breaks_before = prev.is_none_or(|p| starts_paragraph(p, line, pitch));
 
         let standalone = breaks_before && next.is_none_or(|n| starts_paragraph(line, n, pitch));
@@ -977,6 +997,10 @@ fn close(
     };
     if let Some(block) = block {
         budget.charge_block()?;
+        // A list item holds its paragraph: a block of its own.
+        if matches!(block, ParsedBlock::ListItem { .. }) {
+            budget.charge_block()?;
+        }
         out.push(block);
     }
     Ok(())

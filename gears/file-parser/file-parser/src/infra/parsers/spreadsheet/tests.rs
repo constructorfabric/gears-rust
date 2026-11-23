@@ -18,6 +18,10 @@ struct Book {
     styles: Option<String>,
     macro_enabled: bool,
     extra: Vec<(String, Vec<u8>)>,
+    /// Attributes put on every `sheet` element before its `r:id`.
+    sheet_attrs: &'static str,
+    /// The name of the relationship id attribute of every `sheet`.
+    sheet_rel_attr: &'static str,
 }
 
 impl Book {
@@ -31,6 +35,8 @@ impl Book {
             styles: None,
             macro_enabled: false,
             extra: Vec::new(),
+            sheet_attrs: "",
+            sheet_rel_attr: "r:id",
         }
     }
 
@@ -69,7 +75,8 @@ impl Book {
                 .unwrap_or_default();
             write!(
                 sheets_xml,
-                r#"<sheet name="{name}" sheetId="{n}"{state} r:id="rId{n}"/>"#
+                r#"<sheet name="{name}" sheetId="{n}"{state} {} {}="rId{n}"/>"#,
+                self.sheet_attrs, self.sheet_rel_attr
             )
             .unwrap();
             write!(
@@ -571,6 +578,52 @@ fn legacy_xls_workbook_stream_is_held_to_the_entry_limit() {
 }
 
 #[test]
+fn xlsb_is_known_by_its_content_type_not_its_name() {
+    use super::xlsb::build;
+
+    let workbook = build::workbook(&[("rId1", "Data")], false);
+    let mut sheet = build::row(0);
+    sheet.extend(build::real(0, 0, 7.0));
+    let package = build::package_at(
+        "data.dat",
+        Some("application/vnd.ms-excel.sheet.binary.macroEnabled.main"),
+        &workbook,
+        &[("rId1", "worksheets/sheet1.bin", sheet)],
+        None,
+        None,
+    );
+    let wb = read(package, &ParseLimits::default());
+    assert_eq!(wb.format, Format::Xlsb);
+    assert_eq!(table_texts(tables(&wb.blocks)[0]), [vec!["7"]]);
+}
+
+#[test]
+fn xlsb_module_sheets_count_against_the_sheet_limit() {
+    use super::xlsb::build;
+
+    // One worksheet, and a very hidden bundle with a NULL relationship id
+    // (a module sheet).
+    let mut workbook = build::workbook(&[("rId1", "A")], false);
+    let mut module = 2_u32.to_le_bytes().to_vec();
+    module.extend_from_slice(&2_u32.to_le_bytes());
+    module.extend_from_slice(&u32::MAX.to_le_bytes());
+    module.extend_from_slice(&1_u32.to_le_bytes());
+    module.extend_from_slice(&u16::from(b'M').to_le_bytes());
+    workbook.extend(build::record(0x009C, &module));
+    let package = build::package(
+        &workbook,
+        &[("rId1", "worksheets/sheet1.bin", build::row(0))],
+        None,
+        None,
+    );
+    let limits = ParseLimits {
+        max_sheets: 1,
+        ..ParseLimits::default()
+    };
+    assert!(read_err(package, &limits).contains("max_sheets"));
+}
+
+#[test]
 fn xlsb_too_many_sheets() {
     use super::xlsb::build;
 
@@ -644,6 +697,88 @@ fn xlsb_oversized_record_is_rejected() {
         None,
     );
     assert!(read_err(package, &ParseLimits::default()).contains("runs past the part"));
+}
+
+#[test]
+fn the_sheet_relationship_id_is_the_one_in_its_namespace() {
+    // An extension attribute with the same local name comes first.
+    let mut book = Book::new().sheet("S", &row(1, &[number_cell("A1", "7")]));
+    book.sheet_attrs = r#"xmlns:ext="urn:example:ext" ext:id="unrelated""#;
+    let wb = read(book.bytes(), &ParseLimits::default());
+    assert_eq!(headings(&wb.blocks), ["S"]);
+    assert_eq!(table_texts(tables(&wb.blocks)[0]), [vec!["7"]]);
+}
+
+#[test]
+fn a_usual_prefix_bound_elsewhere_does_not_pass_for_the_relationship_id() {
+    // `r` names an extension; the relationships namespace is under `rel`.
+    let mut book = Book::new().sheet("S", &row(1, &[number_cell("A1", "7")]));
+    book.sheet_attrs = r#"xmlns:r="urn:example:ext" r:id="unrelated" xmlns:rel="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
+    book.sheet_rel_attr = "rel:id";
+    let wb = read(book.bytes(), &ParseLimits::default());
+    assert_eq!(headings(&wb.blocks), ["S"]);
+    assert_eq!(table_texts(tables(&wb.blocks)[0]), [vec!["7"]]);
+}
+
+#[test]
+fn a_skipped_sheet_gives_its_text_back_before_its_heading_is_charged() {
+    // The first cell leaves almost no allowance; the second cell does not
+    // fit the cell budget, so the sheet is skipped and its note fits.
+    let big = row(
+        1,
+        &[
+            inline_cell("A1", &"x".repeat(49_900)),
+            inline_cell("B1", &"y".repeat(30_000)),
+        ],
+    );
+    let limits = ParseLimits {
+        max_table_cells: 1,
+        max_text_bytes: 50_000,
+        ..ParseLimits::default()
+    };
+    let wb = read(Book::new().sheet("Big", &big).bytes(), &limits);
+    assert_eq!(headings(&wb.blocks), ["Big"]);
+    assert!(
+        paragraphs(&wb.blocks)
+            .iter()
+            .any(|p| p.contains("\"Big\" skipped"))
+    );
+}
+
+#[test]
+fn a_sheet_skipped_for_its_cells_is_not_failed_for_its_text() {
+    // The second cell is over both the cell budget and the text budget: the
+    // sheet is skipped, and the sheets after it are still read.
+    let big = row(
+        1,
+        &[
+            inline_cell("A1", &"x".repeat(30_000)),
+            inline_cell("B1", &"y".repeat(30_000)),
+        ],
+    );
+    let limits = ParseLimits {
+        max_table_cells: 1,
+        max_text_bytes: 50_000,
+        ..ParseLimits::default()
+    };
+    let wb = read(
+        Book::new().sheet("Big", &big).sheet("Next", "").bytes(),
+        &limits,
+    );
+    assert_eq!(headings(&wb.blocks), ["Big", "Next"]);
+    assert!(
+        paragraphs(&wb.blocks)
+            .iter()
+            .any(|p| p.contains("\"Big\" skipped"))
+    );
+
+    // A sheet that would be kept still fails with the text limit.
+    let kept = ParseLimits {
+        max_table_cells: 10,
+        ..limits
+    };
+    let err = read_err(Book::new().sheet("Big", &big).bytes(), &kept);
+    assert!(err.contains("max_text_bytes"), "{err}");
 }
 
 #[test]
@@ -762,6 +897,72 @@ fn biff5_workbook_uses_its_code_page() {
     );
     assert_eq!(headings(&wb.blocks), ["\u{41b}\u{438}\u{441}\u{442}"]);
     assert_eq!(table_texts(tables(&wb.blocks)[0]), [vec!["\u{414}\u{430}"]]);
+}
+
+#[test]
+fn both_apple_roman_code_page_ids_are_read() {
+    for id in [10_000_u16, 32_768] {
+        let rec = biff::record;
+        let bof5 = |dt: u16| {
+            let mut body = 0x0500_u16.to_le_bytes().to_vec();
+            body.extend_from_slice(&dt.to_le_bytes());
+            body.extend_from_slice(&[0; 4]);
+            rec(0x0809, &body)
+        };
+        let codepage = rec(0x0042, &id.to_le_bytes());
+        let name = *b"S";
+        let globals_len = bof5(5).len() + codepage.len() + (4 + 4 + 2 + 1 + name.len()) + 4;
+        let mut boundsheet = u32::try_from(globals_len).unwrap().to_le_bytes().to_vec();
+        boundsheet.extend_from_slice(&[0, 0, 1]);
+        boundsheet.extend_from_slice(&name);
+        let mut label = vec![0, 0, 0, 0, 0, 0];
+        label.extend_from_slice(&1_u16.to_le_bytes());
+        label.push(0x8A); // "a" with diaeresis in Apple Roman
+
+        let mut stream = bof5(5);
+        stream.extend(codepage);
+        stream.extend(rec(0x0085, &boundsheet));
+        stream.extend(rec(0x000A, &[]));
+        stream.extend(bof5(0x10));
+        stream.extend(rec(0x0204, &label));
+        stream.extend(rec(0x000A, &[]));
+        let wb = read(
+            Bytes::from(biff::xls_at("/Book", &stream)),
+            &ParseLimits::default(),
+        );
+        assert_eq!(table_texts(tables(&wb.blocks)[0]), [vec!["\u{e4}"]], "{id}");
+    }
+}
+
+#[test]
+fn xls_dialog_sheets_are_not_put_out() {
+    let wsbool_dialog = biff::record(0x0081, &[0x10, 0x04]);
+    let stream = biff::workbook_with(
+        &[],
+        &[
+            ("Dialog", vec![wsbool_dialog]),
+            ("Data", vec![biff::number(0, 0, 3.0)]),
+        ],
+    );
+    let wb = read(Bytes::from(biff::xls(&stream)), &ParseLimits::default());
+    assert_eq!(headings(&wb.blocks), ["Data"]);
+}
+
+#[test]
+fn xlsx_cdata_values_and_split_escapes() {
+    let cells = format!(
+        "{}{}",
+        r#"<c r="A1"><v><![CDATA[42]]></v></c>"#,
+        r#"<c r="B1" t="inlineStr"><is><r><t>a_x00</t></r><r><t>0D_b</t></r></is></c>"#
+    );
+    let wb = read(
+        Book::new().sheet("S", &row(1, &[cells])).bytes(),
+        &ParseLimits::default(),
+    );
+    assert_eq!(
+        table_texts(tables(&wb.blocks)[0]),
+        [vec!["42", "a_x000D_b"]]
+    );
 }
 
 #[test]
@@ -1150,23 +1351,25 @@ fn truncated_and_mangled_xlsx_parts_never_panic() {
     };
     let sheet =
         format!(r#"<worksheet xmlns="m"><sheetData>{sheet}</sheetData></worksheet>"#).into_bytes();
-    let (sst, styles) = (sst.as_bytes(), styles.as_bytes());
+    let parts = [sheet, sst.as_bytes().to_vec(), styles.as_bytes().to_vec()];
     let limits = ParseLimits::default();
+    read_workbook(book(&parts[0], &parts[1], &parts[2]), &limits).expect("the intact book reads");
     let mut seed: u32 = 0x1F12_3BB5;
-    for cut in 0..sheet.len().max(sst.len()).max(styles.len()) {
-        let cut_of = |data: &[u8]| data[..cut.min(data.len())].to_vec();
-        drop(read_workbook(
-            book(&cut_of(&sheet), &cut_of(sst), &cut_of(styles)),
-            &limits,
-        ));
-        drop(read_workbook(
-            book(
-                &mangled(&sheet, &mut seed),
-                &mangled(sst, &mut seed),
-                &mangled(styles, &mut seed),
-            ),
-            &limits,
-        ));
+    // One part broken at a time, the others intact, so a part that fails
+    // first cannot keep the reader from the broken one.
+    for broken in 0..parts.len() {
+        let with = |data: Vec<u8>| {
+            let mut parts = parts.clone();
+            parts[broken] = data;
+            book(&parts[0], &parts[1], &parts[2])
+        };
+        for cut in 0..parts[broken].len() {
+            drop(read_workbook(with(parts[broken][..cut].to_vec()), &limits));
+            drop(read_workbook(
+                with(mangled(&parts[broken], &mut seed)),
+                &limits,
+            ));
+        }
     }
 }
 
@@ -1193,31 +1396,31 @@ fn truncated_and_mangled_xlsb_parts_never_panic() {
         )
     };
     let limits = ParseLimits::default();
+    let parts = [workbook, sheet, sst, styles];
+    let build_from = |parts: &[Vec<u8>; 4]| {
+        package(
+            &parts[0],
+            parts[1].clone(),
+            parts[2].clone(),
+            parts[3].clone(),
+        )
+    };
+    read_workbook(build_from(&parts), &limits).expect("the intact workbook reads");
     let mut seed: u32 = 0x2545_F491;
-    for cut in 0..sheet
-        .len()
-        .max(sst.len())
-        .max(styles.len())
-        .max(workbook.len())
-    {
-        let cut_of = |data: &[u8]| data[..cut.min(data.len())].to_vec();
-        drop(read_workbook(
-            package(
-                &cut_of(&workbook),
-                cut_of(&sheet),
-                cut_of(&sst),
-                cut_of(&styles),
-            ),
-            &limits,
-        ));
-        drop(read_workbook(
-            package(
-                &mangled(&workbook, &mut seed),
-                mangled(&sheet, &mut seed),
-                mangled(&sst, &mut seed),
-                mangled(&styles, &mut seed),
-            ),
-            &limits,
-        ));
+    // One part broken at a time: the workbook is read before any sheet, so
+    // breaking both at once would never reach the broken sheet.
+    for broken in 0..parts.len() {
+        let with = |data: Vec<u8>| {
+            let mut parts = parts.clone();
+            parts[broken] = data;
+            build_from(&parts)
+        };
+        for cut in 0..parts[broken].len() {
+            drop(read_workbook(with(parts[broken][..cut].to_vec()), &limits));
+            drop(read_workbook(
+                with(mangled(&parts[broken], &mut seed)),
+                &limits,
+            ));
+        }
     }
 }
