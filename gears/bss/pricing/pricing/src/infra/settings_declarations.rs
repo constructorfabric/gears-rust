@@ -9,8 +9,11 @@
 //! admits the manifest before any gear's `init`, and the Settings Service declares each
 //! setting from the admitted type at its own `init`.
 
+use std::sync::LazyLock;
+
 use anyhow::Context as _;
 use serde_json::Value;
+use settings_service_sdk::SettingKey;
 
 /// The setting type documents, one per declared setting.
 const DOCUMENTS: [(&str, &str); 8] = [
@@ -76,6 +79,45 @@ pub fn setting_types() -> anyhow::Result<Vec<(gts::GtsId, Value)>> {
             Ok((id, document))
         })
         .collect()
+}
+
+/// Each declared setting as a read names it: its key, and the default a tenant that stored
+/// nothing reads, both taken from the setting's document.
+///
+/// # Errors
+///
+/// When a document does not parse, its `$id` is not a setting key, or it states no default: a
+/// defect in this gear.
+pub fn declared_settings() -> anyhow::Result<Vec<(SettingKey, Value)>> {
+    setting_types()?
+        .into_iter()
+        .map(|(id, document)| {
+            let key = SettingKey::parse(id.as_ref())
+                .with_context(|| format!("bss-pricing: `{id}` is not a setting key"))?;
+            let default = document
+                .pointer("/properties/payload/default")
+                .cloned()
+                .with_context(|| format!("bss-pricing: `{id}` states no default"))?;
+            Ok((key, default))
+        })
+        .collect()
+}
+
+/// The keys of the declared settings, built once: every read of a tenant's settings asks for them.
+///
+/// # Errors
+///
+/// When a document's `$id` is not a setting key, which is a defect in this gear.
+pub fn setting_keys() -> Result<&'static [SettingKey], &'static str> {
+    static KEYS: LazyLock<Result<Vec<SettingKey>, String>> = LazyLock::new(|| {
+        declared_settings()
+            .map(|declared| declared.into_iter().map(|(key, _)| key).collect())
+            .map_err(|error| format!("{error:#}"))
+    });
+    match &*KEYS {
+        Ok(keys) => Ok(keys),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]
