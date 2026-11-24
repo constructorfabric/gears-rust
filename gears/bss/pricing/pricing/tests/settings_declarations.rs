@@ -4,13 +4,17 @@
 //! and the real Settings Service: the registry admits every setting type, the Settings Service
 //! declares each setting at its own `init` from the manifest of the gear linked into its
 //! process, a tenant that stored nothing reads each declared default before pricing has
-//! started.
+//! started, and the gear's settings source reads the declared defaults.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use bss_pricing::domain::resolve::TenantDefaults;
+use bss_pricing::domain::tenant_settings::{TenantSettings, TenantSettingsSource};
 use bss_pricing::infra::reference_ticker::system_actor;
+use bss_pricing::infra::tenant_settings::SettingsServiceSource;
 use bss_pricing::module::BssPricingGear;
 use serde_json::{Value, json};
 use settings_service::SettingsService;
@@ -414,4 +418,29 @@ async fn the_settings_are_declared_before_the_gear_starts() {
     )
     .with_gts_publication_manifest_for_test(Arc::new(manifest));
     pricing.init(&ctx).await.expect("pricing init");
+}
+
+/// The read every pricing decision makes, against the real Settings Service: its bulk read knows
+/// every key the gear asks for and answers the declared defaults in the shape the gear reads.
+#[tokio::test]
+async fn the_settings_source_reads_the_declared_defaults_from_the_real_settings_service() {
+    let tenant = Uuid::new_v4();
+    let platform = Platform::started_with(tenant).await;
+    let source = SettingsServiceSource::new(Arc::clone(&platform.hub));
+
+    assert_eq!(
+        source
+            .effective(tenant)
+            .await
+            .expect("the declared defaults are read"),
+        TenantSettings {
+            defaults: TenantDefaults {
+                default_timing: "advance".to_owned(),
+                default_gl: None,
+                default_tax_category: None,
+                invoice_line_templates: BTreeMap::new(),
+            },
+            offered_currencies: Vec::new(),
+        }
+    );
 }

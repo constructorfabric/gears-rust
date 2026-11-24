@@ -132,6 +132,7 @@ impl Harness {
         // The runtime admits the gear's publication before `init`; the harness
         // stands in for that with the manifest it would have published.
         let manifest = Arc::new(gear.descriptor().build_gts_manifest(provider.as_ref())?);
+        bss_pricing::infra::tenant_settings::doubles::FakeSettingsReader::new().install(&hub);
         let ctx = GearCtx::new(
             "bss-pricing",
             Uuid::new_v4(),
