@@ -59,6 +59,9 @@ authz-resolver = { workspace = true }
 authz-resolver-sdk = { workspace = true }
 types-registry = { workspace = true }
 types-registry-sdk = { workspace = true }
+# The tenant pricing settings are read through the Settings Service's reader
+# (`infra::tenant_settings`), under the keys of the gear's setting types.
+settings-service-sdk = { workspace = true }
 # Named in the gear's `deps`: the Settings Service publishes the base the gear's setting types
 # derive from (`infra::settings_declarations`) and declares the settings from them at its init.
 settings-service = { workspace = true }
@@ -98,9 +101,6 @@ tempfile = { workspace = true }
 # The `value` of each setting type is compiled as the Settings Service compiles a type's
 # schema: this crate, formats asserted, the draft read from the schema's `$schema`.
 jsonschema = { workspace = true }
-# The setting keys and the trait vocabulary the tests hold the setting type documents to, and
-# the reader the declared settings are read through.
-settings-service-sdk = { workspace = true }
 # The Settings Service resolves a credential store client at its init; the test hands it a double.
 credstore-sdk = { workspace = true, features = ["test-util"] }
 # The Settings Service walks a tenant's chain through the tenant resolver on every read; the
