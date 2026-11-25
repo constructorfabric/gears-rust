@@ -159,6 +159,7 @@ behind the `integration` Cargo feature so that `cargo test --workspace` (without
 | `cf-gears-event-broker` | `integration` | Gear database on SQLite, PostgreSQL and MySQL (testcontainers, or `EB_TEST_POSTGRES_URL` / `EB_TEST_MYSQL_URL`; `make test-integration LANE=eb-gear-db`) |
 | `cf-gears-event-broker-sdk` | `db,integration` | Consumer offset store on SQLite and PostgreSQL (Docker; `make test-integration LANE=eb-sdk-db`) |
 | `cf-gears-vault-credstore-plugin-v2` | ignored tests, run with `--run-ignored ignored-only` | credstore v2 Vault plugin against a `hashicorp/vault` dev server (Docker; `make test-integration LANE=credstore-vault`) |
+| `cf-gears-service-discovery` | `integration` | Shared directory storage on PostgreSQL and Redis (testcontainers; `make test-integration LANE=service-discovery-storage`, including a two-gear PostgreSQL feed/outage recovery check) and k3s (privileged testcontainers; `make test-service-discovery-k8s`) |
 
 ### 4.2 Running
 
@@ -213,7 +214,11 @@ let container = test_containers::postgres_tagged("16-alpine").start().await?;
 ```
 
 Helpers: `postgres()`, `postgres_named()`, `postgres_tagged()`, `postgres_graph()`, `mysql()`,
-`kafka()`, `redis()`, `timescaledb()`, `mariadb()`, `clickhouse()`, `vault()`.
+`kafka()`, `redis()`, `k3s()`, `timescaledb()`, `mariadb()`, `clickhouse()`, `vault()`.
+
+`k3s(conf_dir)` returns an unstarted `ContainerRequest` for a privileged single-node Kubernetes
+API server; call `.start().await` on it first. Once started it writes its kubeconfig into
+`conf_dir`; read it back with `container.image().read_kube_config()`.
 
 `timescaledb()`, `mariadb()` and `clickhouse()` return a `GenericImage` rather than a
 `ContainerRequest`: there is no `testcontainers-modules` image module for them, so the caller
@@ -239,6 +244,7 @@ An unset *or empty* variable means "use the pinned constant".
 | `GEARS_TEST_NETSHOOT_TAG` | `NETSHOOT_TAG` |
 | `GEARS_TEST_VAULT_TAG` | `VAULT_TAG` |
 | `GEARS_TEST_VAULT_IMAGE` | `VAULT_IMAGE` (the repository, not the tag) |
+| `GEARS_TEST_K3S_TAG` | `K3S_TAG` (the deprecated `K8S_PLUGIN_K3S_TAG` is still honored when this is unset, with a warning) |
 
 ```bash
 GEARS_TEST_PG_TAG=16-alpine cargo nextest run -p cf-gears-toolkit-db --features pg,integration
