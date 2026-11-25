@@ -434,6 +434,7 @@ impl Gear for OutboundApiGatewayGear {
             // Shared with the Control Plane (see above).
             rate_limiter,
             circuit_breakers,
+            ssrf_guard.clone(),
         )
         .with_request_timeout(Duration::from_secs(cfg.proxy_timeout_secs))
         .with_max_body_size(cfg.max_body_size_bytes)

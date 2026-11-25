@@ -6,8 +6,10 @@ use credstore_sdk::CredStoreClientV2;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use toolkit_http_proxy::balance::{DnsResolver, Resolver as _};
 
 use crate::infra::plugin::read_credential;
+use crate::infra::proxy::engine::{NoPermittedAddr, first_permitted_addr};
 use crate::infra::ttl_cache::TtlCache;
 use toolkit_auth::oauth2::types::SecretString;
 use toolkit_auth::oauth2::{
@@ -20,6 +22,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::domain::plugin::{AuthContext, AuthPlugin, PluginError};
+use crate::domain::ssrf::SsrfGuard;
 
 /// Safety margin subtracted from the IdP-reported `expires_in` when computing
 /// cache TTL.  Prevents serving a token that is about to expire while the
@@ -259,16 +262,25 @@ pub struct OAuth2ClientCredAuthPlugin {
     http_config: Option<toolkit_http::HttpClientConfig>,
     cache: TtlCache<String, CachedToken>,
     cache_ttl: Duration,
+    ssrf_guard: Arc<SsrfGuard>,
 }
 
 impl OAuth2ClientCredAuthPlugin {
     /// Create the plugin with a token cache of the given TTL and capacity.
+    ///
+    /// `ssrf_guard` is the same guard the data plane uses for upstream
+    /// endpoints: `token_endpoint`/`issuer_url` come from tenant-supplied
+    /// upstream config, so they get the same deny-list check before this
+    /// plugin ever dials them (CWE-918 — a tenant could otherwise point the
+    /// token endpoint at an internal host or the cloud metadata address and
+    /// have OAGW POST the configured client credentials there).
     #[must_use]
     pub fn new(
         credstore: Arc<dyn CredStoreClientV2>,
         auth_method: ClientAuthMethod,
         cache_ttl: Duration,
         cache_capacity: usize,
+        ssrf_guard: Arc<SsrfGuard>,
     ) -> Self {
         Self {
             credstore,
@@ -276,6 +288,7 @@ impl OAuth2ClientCredAuthPlugin {
             http_config: None,
             cache: TtlCache::new(cache_capacity),
             cache_ttl,
+            ssrf_guard,
         }
     }
 
@@ -284,6 +297,115 @@ impl OAuth2ClientCredAuthPlugin {
     pub(crate) fn with_http_config(mut self, config: toolkit_http::HttpClientConfig) -> Self {
         self.http_config = Some(config);
         self
+    }
+
+    /// Reject `url` if it resolves to an address the SSRF policy blocks.
+    ///
+    /// Mirrors [`crate::infra::proxy::engine::ProxyEngine::target`]'s
+    /// fallback path: resolve DNS fresh on every call (no caching) so a
+    /// rebind is caught on the next token fetch, and accept the first
+    /// resolved address the guard permits, consistent with how the data
+    /// plane picks an upstream address.
+    ///
+    /// `discovered` marks the `token_endpoint` of a discovery document: the
+    /// identity provider chose that URL, so messages do not quote its host,
+    /// and a name that does not resolve is the identity provider's invalid
+    /// response, not a misconfiguration.
+    async fn ensure_endpoint_allowed(
+        &self,
+        url: &Url,
+        discovered: bool,
+    ) -> Result<(), PluginError> {
+        if !self.ssrf_guard.is_enabled() {
+            return Ok(());
+        }
+        let host = url
+            .host_str()
+            .ok_or_else(|| PluginError::InvalidConfig("endpoint URL has no host".into()))?;
+        let port = url.port_or_known_default().unwrap_or(443);
+        let what = if discovered {
+            "the discovered token_endpoint".to_owned()
+        } else {
+            format!("endpoint '{host}'")
+        };
+
+        let addrs = DnsResolver::default()
+            .resolve(host, port)
+            .await
+            .map_err(|e| {
+                if discovered {
+                    token_error(TokenError::InvalidResponse(
+                        "token_endpoint in the discovery document does not resolve".into(),
+                    ))
+                } else {
+                    PluginError::InvalidConfig(format!("failed to resolve {what}: {e}"))
+                }
+            })?;
+
+        first_permitted_addr(&self.ssrf_guard, host, addrs)
+            .map(|_| ())
+            .map_err(|e| {
+                let reason = match e {
+                    NoPermittedAddr::NoneResolved => "no address resolved".to_owned(),
+                    NoPermittedAddr::Refused(reason) => reason,
+                };
+                PluginError::InvalidConfig(format!("{what} blocked by SSRF protection: {reason}"))
+            })
+    }
+
+    /// Validate `endpoint` and return a [`TokenEndpoint::Direct`] equivalent
+    /// ready to hand to [`fetch_token`].
+    ///
+    /// For [`TokenEndpoint::Issuer`] this runs discovery itself — exactly
+    /// once — and validates the *discovered* `token_endpoint`, not just the
+    /// issuer host. [`fetch_token`] does not validate a discovered endpoint,
+    /// and a second, independent discovery call inside it would let a
+    /// malicious issuer answer the validation call safely and the real call
+    /// with an internal address (the two calls are not guaranteed to see the
+    /// same response). Returning `Direct` here makes `fetch_token` skip its
+    /// own discovery, so only this one, validated, response is ever used.
+    async fn resolve_and_validate_endpoint(
+        &self,
+        endpoint: TokenEndpoint,
+    ) -> Result<TokenEndpoint, PluginError> {
+        match endpoint {
+            TokenEndpoint::Direct(url) => {
+                self.ensure_endpoint_allowed(&url, false).await?;
+                Ok(TokenEndpoint::Direct(url))
+            }
+            TokenEndpoint::Issuer(issuer) => {
+                self.ensure_endpoint_allowed(&issuer, false).await?;
+
+                let http_config = self
+                    .http_config
+                    .clone()
+                    .unwrap_or_else(toolkit_http::HttpClientConfig::token_endpoint);
+                let client = toolkit_http::HttpClientBuilder::with_config(http_config)
+                    .build()
+                    .map_err(|e| {
+                        PluginError::Internal(format!(
+                            "failed to build the OIDC discovery HTTP client: {e}"
+                        ))
+                    })?;
+                // Discovery answers keep the stage-aware mapping of the
+                // token request (`token_error`).
+                let token_endpoint =
+                    toolkit_auth::oauth2::discover_token_endpoint(&client, &issuer)
+                        .await
+                        .map_err(token_error)?;
+                // A discovered endpoint the client cannot use is the identity
+                // provider's invalid response, as in `fetch_token`'s own
+                // discovery (`toolkit-auth` `source.rs`).
+                if !matches!(token_endpoint.scheme(), "http" | "https") {
+                    return Err(token_error(TokenError::InvalidResponse(
+                        "token_endpoint in the discovery document cannot be used".into(),
+                    )));
+                }
+                self.ensure_endpoint_allowed(&token_endpoint, true).await?;
+
+                Ok(TokenEndpoint::Direct(token_endpoint))
+            }
+        }
     }
 
     /// Resolve a `cred://` reference to its plaintext UTF-8 value. Errors
@@ -327,7 +449,13 @@ impl AuthPlugin for OAuth2ClientCredAuthPlugin {
             return Ok(());
         }
 
-        // Cache miss — resolve credentials and fetch token.
+        // Cache miss — resolve and validate the endpoint before touching
+        // credstore or the network: a blocked target must not get as far as
+        // resolving secrets, and `fetch_token` must only ever see the
+        // endpoint this validated (see `resolve_and_validate_endpoint`).
+        let discovered = matches!(config.endpoint, TokenEndpoint::Issuer(_));
+        let endpoint = self.resolve_and_validate_endpoint(config.endpoint).await?;
+
         let client_id_str = self
             .resolve_secret(
                 &ctx.security_context,
@@ -364,10 +492,25 @@ impl AuthPlugin for OAuth2ClientCredAuthPlugin {
         let oauth_config = OAuthClientConfig {
             scopes: config.scopes,
             http_config: self.http_config.clone(),
-            ..OAuthClientConfig::new(config.endpoint, client_id_str, credentials)
+            ..OAuthClientConfig::new(endpoint, client_id_str, credentials)
         };
 
-        let fetched = fetch_token(oauth_config).await.map_err(token_error)?;
+        // The config's own errors (an empty client id or secret) stay
+        // configuration errors whatever the endpoint form.
+        oauth_config.validate().map_err(token_error)?;
+        // `endpoint` is always `Direct` here, so `fetch_token` would report a
+        // discovered URL it cannot use (a scheme the transport forbids) as a
+        // configuration error; it is the identity provider's answer. After
+        // `validate` above, that is the only `ConfigError` left.
+        let fetched = fetch_token(oauth_config)
+            .await
+            .map_err(|e| match e {
+                TokenError::ConfigError(_) if discovered => TokenError::InvalidResponse(
+                    "token_endpoint in the discovery document cannot be used".into(),
+                ),
+                e => e,
+            })
+            .map_err(token_error)?;
 
         // A token the upstream cannot use is never cached or sent: one
         // already expired, or one a header cannot carry.
@@ -538,11 +681,22 @@ mod tests {
     }
 
     fn make_plugin(credstore: Arc<dyn CredStoreClientV2>) -> OAuth2ClientCredAuthPlugin {
+        // Disabled: these tests exercise the OAuth2 flow against an httpmock
+        // server on 127.0.0.1, which the SSRF guard would otherwise refuse.
+        // The guard itself is covered separately below.
+        make_plugin_with_guard(credstore, Arc::new(SsrfGuard::disabled()))
+    }
+
+    fn make_plugin_with_guard(
+        credstore: Arc<dyn CredStoreClientV2>,
+        ssrf_guard: Arc<SsrfGuard>,
+    ) -> OAuth2ClientCredAuthPlugin {
         OAuth2ClientCredAuthPlugin::new(
             credstore,
             ClientAuthMethod::Form,
             Duration::from_secs(3600),
             100,
+            ssrf_guard,
         )
         .with_http_config(toolkit_http::HttpClientConfig::for_testing())
     }
@@ -1055,6 +1209,52 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn issuer_url_discovers_and_fetches_from_the_discovered_endpoint() {
+        // The `TokenEndpoint::Issuer` happy path, now that discovery runs
+        // inside the plugin (`resolve_and_validate_endpoint`) instead of
+        // inside `fetch_token`: the discovery document's `token_endpoint`
+        // must still be the one actually dialed for the token.
+        let credstore = Arc::new(MockCredStoreClient::with_secrets(default_creds()));
+        let server = MockServer::start();
+        let discovery_mock = server.mock(|when, then| {
+            when.method(GET).path("/.well-known/openid-configuration");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(format!(
+                    r#"{{"token_endpoint":"{}/discovered-token"}}"#,
+                    server.base_url()
+                ));
+        });
+        let token_mock = server.mock(|when, then| {
+            when.method(POST).path("/discovered-token");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(mock_token_response("from-discovery", 3600));
+        });
+
+        let plugin = make_plugin(credstore);
+        let mut ctx = make_auth_ctx(HashMap::from([
+            ("issuer_url".into(), server.base_url()),
+            ("client_id_ref".into(), "cred://test-client-id".into()),
+            (
+                "client_secret_ref".into(),
+                "cred://test-client-secret".into(),
+            ),
+        ]));
+
+        plugin.authenticate(&mut ctx).await.unwrap();
+        discovery_mock.assert();
+        token_mock.assert();
+        assert_eq!(
+            ctx.set_headers,
+            vec![(
+                "authorization".to_owned(),
+                "Bearer from-discovery".to_owned()
+            )]
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Group 4: cred:// prefix handling
     // -----------------------------------------------------------------------
@@ -1183,6 +1383,7 @@ mod tests {
             ClientAuthMethod::Basic,
             Duration::from_secs(3600),
             100,
+            Arc::new(SsrfGuard::disabled()),
         )
         .with_http_config(toolkit_http::HttpClientConfig::for_testing());
         let mut ctx = make_auth_ctx(make_config(&server));
@@ -1636,6 +1837,7 @@ mod tests {
             ClientAuthMethod::PrivateKeyJwt,
             Duration::from_secs(3600),
             100,
+            Arc::new(SsrfGuard::disabled()),
         )
         .with_http_config(toolkit_http::HttpClientConfig::for_testing())
     }
@@ -1827,6 +2029,224 @@ mod tests {
                 Some("key-b".into()),
                 Some("key-a".into())
             ]
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Group 11: SSRF protection
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn loopback_token_endpoint_is_blocked_before_any_secret_lookup() {
+        let plugin = make_plugin_with_guard(
+            Arc::new(MockCredStoreClient::empty()),
+            Arc::new(default_guard()),
+        );
+        let mut ctx = make_auth_ctx(HashMap::from([
+            ("token_endpoint".into(), "http://127.0.0.1:1/token".into()),
+            ("client_id_ref".into(), "cred://test-client-id".into()),
+            (
+                "client_secret_ref".into(),
+                "cred://test-client-secret".into(),
+            ),
+        ]));
+
+        let err = plugin.authenticate(&mut ctx).await.unwrap_err();
+        assert!(
+            matches!(err, PluginError::InvalidConfig(ref m) if m.contains("SSRF")),
+            "expected an SSRF-blocked InvalidConfig, got {err:?}"
+        );
+        // Credentials must never be looked up for a blocked endpoint: an
+        // empty credstore would surface as SecretNotFound if they were.
+    }
+
+    /// An empty client secret is a configuration error with either endpoint
+    /// form: the endpoint validation must not turn it into the identity
+    /// provider's invalid response.
+    async fn empty_client_secret_error(issuer: bool) -> PluginError {
+        let credstore = Arc::new(MockCredStoreClient::with_secrets(vec![
+            ("test-client-id".into(), "my-client-id".into()),
+            ("test-client-secret".into(), String::new()),
+        ]));
+        let server = MockServer::start();
+        let _discovery = server.mock(|when, then| {
+            when.method(GET).path("/.well-known/openid-configuration");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(format!(
+                    r#"{{"token_endpoint":"{}/tok"}}"#,
+                    server.base_url()
+                ));
+        });
+        let plugin = make_plugin(credstore);
+        let (key, value) = if issuer {
+            ("issuer_url", server.base_url())
+        } else {
+            ("token_endpoint", format!("{}/tok", server.base_url()))
+        };
+        let mut ctx = make_auth_ctx(HashMap::from([
+            (key.into(), value),
+            ("client_id_ref".into(), "cred://test-client-id".into()),
+            (
+                "client_secret_ref".into(),
+                "cred://test-client-secret".into(),
+            ),
+        ]));
+        plugin.authenticate(&mut ctx).await.unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn empty_client_secret_with_token_endpoint_is_invalid_config() {
+        let err = empty_client_secret_error(false).await;
+        assert!(matches!(err, PluginError::InvalidConfig(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn empty_client_secret_with_issuer_url_is_invalid_config() {
+        let err = empty_client_secret_error(true).await;
+        assert!(matches!(err, PluginError::InvalidConfig(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn every_client_auth_method_is_blocked_before_any_secret_lookup() {
+        // The guard sits in front of the one token fetch all three methods
+        // share, so `basic` and `private_key_jwt` are refused the same way.
+        let secret = [(
+            "client_secret_ref".to_owned(),
+            "cred://test-client-secret".to_owned(),
+        )];
+        let private_key = [
+            (
+                "private_key_ref".to_owned(),
+                "cred://test-signing-key".to_owned(),
+            ),
+            ("signing_alg".to_owned(), "ES256".to_owned()),
+        ];
+        for (method, extra) in [
+            (ClientAuthMethod::Form, &secret[..]),
+            (ClientAuthMethod::Basic, &secret[..]),
+            (ClientAuthMethod::PrivateKeyJwt, &private_key[..]),
+        ] {
+            for (field, url) in [
+                ("token_endpoint", "http://127.0.0.1:1/token"),
+                ("issuer_url", "http://127.0.0.1:1"),
+            ] {
+                let plugin = OAuth2ClientCredAuthPlugin::new(
+                    Arc::new(MockCredStoreClient::empty()),
+                    method,
+                    Duration::from_secs(3600),
+                    100,
+                    Arc::new(default_guard()),
+                )
+                .with_http_config(toolkit_http::HttpClientConfig::for_testing());
+                let mut config = HashMap::from([
+                    (field.to_owned(), url.to_owned()),
+                    (
+                        "client_id_ref".to_owned(),
+                        "cred://test-client-id".to_owned(),
+                    ),
+                ]);
+                config.extend(extra.iter().cloned());
+                let mut ctx = make_auth_ctx(config);
+
+                let err = plugin.authenticate(&mut ctx).await.unwrap_err();
+                assert!(
+                    matches!(err, PluginError::InvalidConfig(ref m) if m.contains("SSRF")),
+                    "{method:?} {field}: expected an SSRF-blocked InvalidConfig, got {err:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_issuer_url_is_blocked_before_any_secret_lookup() {
+        let plugin = make_plugin_with_guard(
+            Arc::new(MockCredStoreClient::empty()),
+            Arc::new(default_guard()),
+        );
+        let mut ctx = make_auth_ctx(HashMap::from([
+            ("issuer_url".into(), "http://127.0.0.1:1".into()),
+            ("client_id_ref".into(), "cred://test-client-id".into()),
+            (
+                "client_secret_ref".into(),
+                "cred://test-client-secret".into(),
+            ),
+        ]));
+
+        let err = plugin.authenticate(&mut ctx).await.unwrap_err();
+        assert!(
+            matches!(err, PluginError::InvalidConfig(ref m) if m.contains("SSRF")),
+            "expected an SSRF-blocked InvalidConfig, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_guard_still_allows_loopback() {
+        // Control: the guard, not some unrelated change, is what blocks the
+        // above — with it disabled the same loopback endpoint reaches the
+        // (empty) credstore and fails there instead.
+        let plugin = make_plugin(Arc::new(MockCredStoreClient::empty()));
+        let mut ctx = make_auth_ctx(HashMap::from([
+            ("token_endpoint".into(), "http://127.0.0.1:1/token".into()),
+            ("client_id_ref".into(), "cred://test-client-id".into()),
+            (
+                "client_secret_ref".into(),
+                "cred://test-client-secret".into(),
+            ),
+        ]));
+
+        let err = plugin.authenticate(&mut ctx).await.unwrap_err();
+        assert!(
+            matches!(err, PluginError::SecretNotFound { .. }),
+            "expected the check to be skipped and fail at secret lookup instead, got {err:?}"
+        );
+    }
+
+    fn default_guard() -> SsrfGuard {
+        SsrfGuard::from_config(&crate::domain::ssrf::SsrfPolicy::default())
+            .expect("default SSRF policy is valid")
+    }
+
+    #[tokio::test]
+    async fn discovered_token_endpoint_is_blocked_even_from_an_allowed_issuer() {
+        // Second-order SSRF: a validated, allow-listed issuer's own discovery
+        // document points `token_endpoint` at an address the guard would
+        // otherwise block. `resolve_and_validate_endpoint` must check that
+        // discovered URL too, not just the issuer host.
+        let guard = SsrfGuard::from_config(&crate::domain::ssrf::SsrfPolicy {
+            // Allow-list the mock server's own loopback address so only the
+            // *issuer* leg passes; the discovered endpoint below targets a
+            // different, non-allow-listed private address and must still be
+            // refused by the built-in deny-list.
+            allow_cidrs: vec!["127.0.0.1/32".into()],
+            ..Default::default()
+        })
+        .expect("valid SSRF policy");
+
+        let credstore = Arc::new(MockCredStoreClient::with_secrets(default_creds()));
+        let server = MockServer::start();
+        let discovery_mock = server.mock(|when, then| {
+            when.method(GET).path("/.well-known/openid-configuration");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(r#"{"token_endpoint":"https://10.1.2.3/evil-internal-admin"}"#);
+        });
+
+        let plugin = make_plugin_with_guard(credstore, Arc::new(guard));
+        let mut ctx = make_auth_ctx(HashMap::from([
+            ("issuer_url".into(), server.base_url()),
+            ("client_id_ref".into(), "cred://test-client-id".into()),
+            (
+                "client_secret_ref".into(),
+                "cred://test-client-secret".into(),
+            ),
+        ]));
+
+        let err = plugin.authenticate(&mut ctx).await.unwrap_err();
+        discovery_mock.assert();
+        assert!(
+            matches!(err, PluginError::InvalidConfig(ref m) if m.contains("SSRF")),
+            "expected the discovered endpoint to be SSRF-blocked, got {err:?}"
         );
     }
 }
