@@ -1,5 +1,6 @@
 //! Operator-facing configuration schema for the service-discovery gear.
 
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -107,6 +108,9 @@ impl LeaseConfig {
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceDiscoveryConfig {
+    /// Persistent directory storage. Defaults to process-local memory.
+    #[serde(default)]
+    pub storage: StorageConfig,
     /// Peer identities permitted to act on any gear's registration (see
     /// [`crate::server::make_directory_service`]). Empty by default.
     #[serde(default)]
@@ -140,10 +144,114 @@ pub struct ServiceDiscoveryConfig {
     pub lease: LeaseConfig,
 }
 
+/// Shared cache plugin selection for service-discovery.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageConfig {
+    /// Backend to use. `memory` keeps the existing single-process behavior.
+    ///
+    /// Required once a `storage` section is present: a section that supplies a
+    /// plugin block (e.g. `storage.postgres`) but omits `backend` would
+    /// otherwise silently select `memory` and ignore that block, leaving
+    /// replicas on separate local directories. An omitted `storage` section
+    /// still defaults to `memory` via [`StorageConfig::default`], which does not
+    /// go through this field.
+    pub backend: StorageBackend,
+    /// The selected plugin's own configuration.
+    #[serde(default)]
+    #[cfg_attr(
+        not(feature = "storage-k8s"),
+        allow(
+            dead_code,
+            reason = "the field is read only when the k8s backend is compiled in"
+        )
+    )]
+    pub k8s: Option<serde_json::Value>,
+    /// The selected plugin's own configuration.
+    #[serde(default)]
+    #[cfg_attr(
+        not(feature = "storage-postgres"),
+        allow(
+            dead_code,
+            reason = "the field is read only when the postgres backend is compiled in"
+        )
+    )]
+    pub postgres: Option<serde_json::Value>,
+    /// The selected plugin's own configuration.
+    #[serde(default)]
+    #[cfg_attr(
+        not(feature = "storage-redis"),
+        allow(
+            dead_code,
+            reason = "the field is read only when the redis backend is compiled in"
+        )
+    )]
+    pub redis: Option<serde_json::Value>,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            backend: StorageBackend::Memory,
+            k8s: None,
+            postgres: None,
+            redis: None,
+        }
+    }
+}
+
+/// Storage mode selected at startup.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StorageBackend {
+    /// Local in-memory directory.
+    #[default]
+    Memory,
+    /// Kubernetes-backed shared directory.
+    K8s,
+    /// PostgreSQL-backed shared directory.
+    Postgres,
+    /// Redis-backed shared directory.
+    Redis,
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{LeaseConfig, MAX_LEASE_GRACE, MAX_LEASE_TTL, MIN_LEASE_TTL};
+    use super::{
+        LeaseConfig, MAX_LEASE_GRACE, MAX_LEASE_TTL, MIN_LEASE_TTL, ServiceDiscoveryConfig,
+        StorageBackend, StorageConfig,
+    };
     use std::time::Duration;
+
+    #[test]
+    fn omitted_storage_section_defaults_to_memory() {
+        let cfg: ServiceDiscoveryConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(cfg.storage.backend, StorageBackend::Memory);
+    }
+
+    #[test]
+    fn storage_section_requires_an_explicit_backend() {
+        // A plugin block without `backend` must not silently fall back to
+        // `memory` and ignore the block.
+        let err = serde_json::from_value::<StorageConfig>(serde_json::json!({
+            "postgres": { "connection_string": "postgres://db/gears" }
+        }))
+        .expect_err("a storage section without `backend` must be rejected");
+        assert!(
+            err.to_string().contains("backend"),
+            "the error should name the missing field, got: {err}"
+        );
+    }
+
+    #[test]
+    fn storage_section_accepts_an_explicit_backend() {
+        let cfg: StorageConfig = serde_json::from_value(serde_json::json!({
+            "backend": "postgres",
+            "postgres": { "connection_string": "postgres://db/gears" }
+        }))
+        .unwrap();
+        assert_eq!(cfg.backend, StorageBackend::Postgres);
+    }
 
     #[test]
     fn lease_default_is_valid() {
