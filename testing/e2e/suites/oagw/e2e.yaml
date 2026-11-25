@@ -44,3 +44,19 @@ profiles:
       OAGW_E2E_PROFILE: "sqlite"
       # Where 19.1 reads the stored rows; set it when `home_dir` moves.
       OAGW_E2E_DB: "{root}/target/e2e-home-{suite_key}/oagw/oagw.db"
+  # Production default: SSRF guard on with no loopback exemption (the base e2e
+  # config allows 127.0.0.0/8 for its mocks). test_sec_token_endpoint_ssrf.py
+  # only runs here, keyed on OAGW_E2E_PROFILE, same as the sqlite profile above.
+  # Run: .venv/bin/python tools/scripts/run_e2e.py --suite oagw --profile ssrf
+  ssrf:
+    config_overrides:
+      gears:
+        oagw:
+          config:
+            allow_http_upstream: false
+            ssrf_policy:
+              enabled: true
+              allow_cidrs: []
+              allow_hostnames: []
+    env:
+      OAGW_E2E_PROFILE: "ssrf"
