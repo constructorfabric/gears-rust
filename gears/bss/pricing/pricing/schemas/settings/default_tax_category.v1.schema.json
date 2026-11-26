@@ -12,6 +12,7 @@
     "payload": {
       "type": "string",
       "maxLength": 64,
+      "pattern": "^[^\\x00]*$",
       "default": ""
     }
   },

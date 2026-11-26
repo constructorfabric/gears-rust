@@ -12,7 +12,7 @@
     "payload": {
       "type": "string",
       "maxLength": 2000,
-      "pattern": "^(?:[^{}]|\\{(?:sku|sku_code|unit|plan|period|dimension)\\})*$",
+      "pattern": "^(?:[^{}\\x00]|\\{(?:sku|sku_code|unit|plan|period|dimension)\\})*$",
       "default": ""
     }
   },
