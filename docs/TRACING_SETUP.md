@@ -249,10 +249,48 @@ export APP__OPENTELEMETRY__EXPORTER__KIND=otlp_grpc
 export APP__OPENTELEMETRY__EXPORTER__ENDPOINT=http://collector:4317
 ```
 
-The only standard OpenTelemetry variable honoured is
-**`OTEL_EXPORTER_OTLP_HEADERS`** (`k=v,k2=v2`), merged over any headers from the
-config file. `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME`, and
-`OTEL_RESOURCE_ATTRIBUTES` are **not** read.
+Two standard OpenTelemetry variables are read:
+
+- **`OTEL_EXPORTER_OTLP_HEADERS`** (`k=v,k2=v2`), merged over any headers from
+  the config file.
+- **`OTEL_RESOURCE_ATTRIBUTES`** (`k=v,k2=v2`), merged under
+  `resource.attributes`: on a key set in both, the config file wins.
+  `service.name` always comes from `resource.service_name`, so a `service.name`
+  in this variable is ignored.
+
+`OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_SERVICE_NAME` are **not** read.
+
+### Running more than one replica
+
+Replicas share one config file, so nothing in it tells them apart. Without a
+per-replica `service.instance.id`, every replica writes into the same metric
+series: their cumulative counters interleave, the backend reads each switch
+between replicas as a counter reset, and `increase()` / `rate()` come out
+inflated by orders of magnitude. Give each pod its own id through the downward
+API (`POD_NAME` must come first so `$(POD_NAME)` expands):
+
+```yaml
+env:
+  - name: POD_NAME
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.name
+  - name: OTEL_RESOURCE_ATTRIBUTES
+    value: "service.instance.id=$(POD_NAME)"
+```
+
+The OpenTelemetry-to-Prometheus translation (for example the collector's
+`prometheusremotewrite` exporter) turns `service.instance.id` into the
+`instance` label. Two consequences for queries:
+
+- A gauge that every replica reports with the same global value (an inventory
+  count, say) becomes one series per replica. Aggregate it with `max`, not
+  `sum`.
+- Series identity follows the pod name. A new pod name (a rollout, or a
+  Deployment pod rescheduled elsewhere) starts new series. A container restart
+  inside the same Pod keeps the name, so the series continue and show a
+  counter reset, which `rate()` and `increase()` handle. Either way, counters
+  aggregated as `sum(increase(...))` are unaffected.
 
 ---
 
