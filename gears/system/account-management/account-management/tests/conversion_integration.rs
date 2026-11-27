@@ -1271,3 +1271,183 @@ async fn soft_delete_does_not_touch_other_tenants_conversions() {
         "sibling's pending conversion MUST survive"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Tenant erasure: the name copy on conversion requests
+// ---------------------------------------------------------------------------
+
+/// Read the raw `conversion_requests` row, including one the retention
+/// job has soft-deleted (`ConversionRepo::find_by_id` skips those).
+async fn raw_conversion_row(
+    provider: &Arc<AmDbProvider>,
+    request_id: Uuid,
+) -> account_management::infra::storage::entity::conversion_requests::Model {
+    use account_management::infra::storage::entity::conversion_requests;
+    let conn = provider.conn().expect("conn");
+    conversion_requests::Entity::find()
+        .secure()
+        .scope_with(&AccessScope::allow_all())
+        .filter(Condition::all().add(conversion_requests::Column::Id.eq(request_id)))
+        .one(&conn)
+        .await
+        .expect("read conversion row")
+        .expect("conversion row exists")
+}
+
+/// An erasure replaces a deleted tenant's name with its id in every
+/// later read. Once the child is soft-deleted, the parent-side
+/// conversion reads can no longer resolve its live name and fall back
+/// to the name stamped on the request, so the erasure has to rewrite
+/// that copy too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erased_tenant_name_is_not_served_by_parent_conversion_reads() {
+    let h = setup_sqlite().await.expect("harness");
+    let root = Uuid::from_u128(0x9E00);
+    let child = Uuid::from_u128(0x9E01);
+    seed_root(&h, root).await;
+    create_active_child(&h, child, root, "Jane Example", false, 1).await;
+
+    let now = fixed_now();
+    let (svc, _conv_repo) = build_service(&h, now);
+    let request = svc
+        .request_conversion(
+            &ctx_for(root),
+            RequestConversionInput {
+                tenant_id: child,
+                caller: ConversionCaller::parent(root),
+                target_mode: TargetMode::SelfManaged,
+                comment: None,
+            },
+        )
+        .await
+        .expect("request conversion");
+    assert_eq!(request.child_tenant_name, "Jane Example");
+
+    h.repo
+        .schedule_deletion(&allow_all(), child, Uuid::from_u128(0xDE1), now, None)
+        .await
+        .expect("soft delete");
+    let erased = h
+        .repo
+        .erase_tenant_name(&allow_all(), child, now)
+        .await
+        .expect("erase");
+    let erased_name = child.hyphenated().to_string();
+    assert_eq!(erased.name, erased_name);
+
+    let inbound = svc
+        .list_inbound_for_parent(&ctx_for(root), root, &ODataQuery::default().with_limit(50))
+        .await
+        .expect("list inbound root");
+    let listed = inbound
+        .items
+        .iter()
+        .find(|p| p.tenant_id == child)
+        .expect("the cancelled request is still listed for the parent");
+    assert_eq!(
+        listed.child_tenant_name, erased_name,
+        "the parent listing must not serve the erased name"
+    );
+
+    let point = svc
+        .get_inbound_for_parent(&ctx_for(root), root, request.id)
+        .await
+        .expect("get inbound");
+    assert_eq!(
+        point.child_tenant_name, erased_name,
+        "the parent point read must not serve the erased name"
+    );
+}
+
+/// The erasure rewrites every conversion row of the erased tenant,
+/// including one the retention job has soft-deleted, and only those:
+/// a sibling's row and a row where the erased tenant is the parent
+/// carry other tenants' names and stay as they are. A repeated erasure
+/// changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erasure_rewrites_only_the_erased_tenants_conversion_rows() {
+    use account_management::infra::storage::entity::conversion_requests;
+    use sea_orm::sea_query::Expr;
+    use toolkit_db::secure::SecureUpdateExt;
+
+    let h = setup_sqlite().await.expect("harness");
+    let conv_repo = Arc::new(ConversionRepoImpl::new(Arc::clone(&h.provider)));
+    let root = Uuid::from_u128(0x9F00);
+    let doomed = Uuid::from_u128(0x9F01);
+    let sibling = Uuid::from_u128(0x9F02);
+    let grandchild = Uuid::from_u128(0x9F03);
+    seed_root(&h, root).await;
+    create_active_child(&h, doomed, root, "erase-d", false, 1).await;
+    create_active_child(&h, sibling, root, "erase-s", false, 1).await;
+    create_active_child(&h, grandchild, doomed, "erase-g", false, 2).await;
+
+    let now = fixed_now();
+    let own_request = seed_pending_conversion(&conv_repo, doomed, root, now).await;
+    let sibling_request = seed_pending_conversion(&conv_repo, sibling, root, now).await;
+    let as_parent_request = seed_pending_conversion(&conv_repo, grandchild, doomed, now).await;
+
+    // Leaf first: the grandchild, then the tenant to erase. Each delete
+    // cancels that tenant's pending request.
+    h.repo
+        .schedule_deletion(&allow_all(), grandchild, Uuid::nil(), now, None)
+        .await
+        .expect("delete grandchild");
+    h.repo
+        .schedule_deletion(&allow_all(), doomed, Uuid::nil(), now, None)
+        .await
+        .expect("delete doomed");
+
+    // The retention job soft-deletes resolved rows; the row stays in
+    // the table until the tenant's hard delete.
+    let conn = h.provider.conn().expect("conn");
+    conversion_requests::Entity::update_many()
+        .col_expr(
+            conversion_requests::Column::DeletedAt,
+            Expr::value(Some(now)),
+        )
+        .filter(Condition::all().add(conversion_requests::Column::Id.eq(own_request)))
+        .secure()
+        .scope_with(&AccessScope::allow_all())
+        .exec(&conn)
+        .await
+        .expect("stamp retention soft-delete");
+
+    h.repo
+        .erase_tenant_name(&allow_all(), doomed, now)
+        .await
+        .expect("erase");
+
+    let erased_name = doomed.hyphenated().to_string();
+    assert_eq!(
+        raw_conversion_row(&h.provider, own_request)
+            .await
+            .child_tenant_name,
+        erased_name,
+        "the erased tenant's own request must carry the erased name"
+    );
+    assert_eq!(
+        raw_conversion_row(&h.provider, sibling_request)
+            .await
+            .child_tenant_name,
+        "c",
+        "a sibling's request must keep its name"
+    );
+    assert_eq!(
+        raw_conversion_row(&h.provider, as_parent_request)
+            .await
+            .child_tenant_name,
+        "c",
+        "a request where the erased tenant is the parent carries the child's name"
+    );
+
+    let before_retry = raw_conversion_row(&h.provider, own_request).await;
+    h.repo
+        .erase_tenant_name(&allow_all(), doomed, now + TimeDuration::hours(1))
+        .await
+        .expect("repeated erase");
+    assert_eq!(
+        raw_conversion_row(&h.provider, own_request).await,
+        before_retry,
+        "a repeated erasure must leave the row as it was"
+    );
+}
