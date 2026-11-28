@@ -992,7 +992,7 @@ A Quota without metadata has the empty object. Quota Metadata holds the Quota's 
 the request's metric object (Request Metadata):
 
 - each key names a property of the metric type's `metadata` whose type is a string, an integer, or a boolean;
-- each value is a value of that type, or a non-empty array of such values;
+- each value is a value that the property's schema admits, or a non-empty array of such values;
 - a condition holds when the Request Metadata has the property and its value equals the condition's value or one of
   its values. A condition on a property the request lacks does not hold.
 

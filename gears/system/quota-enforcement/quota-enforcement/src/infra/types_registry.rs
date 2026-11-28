@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use gts::{GtsId, GtsTypeId};
+use parking_lot::Mutex;
 use serde_json::Value;
 use toolkit_security::PlatformSecurityContext;
 use types_registry_sdk::models::MAX_BATCH_GET_KEYS;
@@ -23,13 +24,20 @@ use crate::domain::ports::type_registry::{RegisteredType, TypeEtag, TypeRead, Ty
 pub struct PlatformTypeRegistry {
     registry: Arc<dyn PlatformTypesRegistryApi>,
     deadline: Duration,
+    /// The last answer the registry gave for each type: the registry
+    /// revalidates a read against the answer itself, not its etag alone.
+    found: Mutex<HashMap<GtsTypeId, EntityLookup>>,
 }
 
 impl PlatformTypeRegistry {
     /// Bind to `registry`, bounding each read by `deadline`.
     #[must_use]
     pub fn new(registry: Arc<dyn PlatformTypesRegistryApi>, deadline: Duration) -> Self {
-        Self { registry, deadline }
+        Self {
+            registry,
+            deadline,
+            found: Mutex::new(HashMap::new()),
+        }
     }
 
     /// One batch read of at most [`MAX_BATCH_GET_KEYS`] keys.
@@ -47,8 +55,11 @@ impl PlatformTypeRegistry {
             };
             let key = EntityKey::GtsId(gts_id);
             let mut item = BatchGetItem::new(key.clone());
-            if let Some(etag) = etag {
-                item = item.with_if_none_match(Validator::from_bytes(etag.0.clone()));
+            if let Some(etag) = etag
+                && let Some(previous) = self.found.lock().get(id)
+                && matches!(previous, EntityLookup::Found { etag: held, .. } if held.as_bytes() == etag.0)
+            {
+                item = item.revalidate(previous);
             }
             keys.push((id.clone(), key));
             items.push(item);
@@ -83,12 +94,18 @@ impl PlatformTypeRegistry {
         };
         for (id, key) in keys {
             let read = match answers.remove(&key) {
-                Some(EntityLookup::Found { entity, etag }) => match TypeSchema::try_from(*entity) {
-                    Ok(schema) if schema.lifecycle_status != LifecycleStatus::Deleted => {
-                        TypeRead::Found(Box::new(registered(schema, &etag)))
+                Some(EntityLookup::Found { entity, etag }) => {
+                    match TypeSchema::try_from((*entity).clone()) {
+                        Ok(schema) if schema.lifecycle_status != LifecycleStatus::Deleted => {
+                            let read = TypeRead::Found(Box::new(registered(schema, &etag)));
+                            self.found
+                                .lock()
+                                .insert(id.clone(), EntityLookup::Found { entity, etag });
+                            read
+                        }
+                        _ => TypeRead::Absent,
                     }
-                    _ => TypeRead::Absent,
-                },
+                }
                 Some(EntityLookup::Unchanged { .. }) => TypeRead::Unchanged,
                 Some(EntityLookup::NotFound) => TypeRead::Absent,
                 Some(other) => {
@@ -102,6 +119,9 @@ impl PlatformTypeRegistry {
                     )));
                 }
             };
+            if matches!(read, TypeRead::Absent) {
+                self.found.lock().remove(&id);
+            }
             out.insert(id, read);
         }
         Ok(())

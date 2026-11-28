@@ -2,6 +2,8 @@
 //! ADR-0013): the metadata of a Quota holds its conditions over the `metadata`
 //! of the request's metric object, checked against the metric type.
 
+use std::collections::BTreeMap;
+
 use quota_enforcement_sdk::QuotaMetadataViolation;
 use serde_json::{Map, Value};
 
@@ -82,14 +84,14 @@ pub(super) fn violations(
     schema: &Value,
     metadata: &Map<String, Value>,
 ) -> Vec<QuotaMetadataViolation> {
-    let mut declared = Map::new();
+    let mut declared = BTreeMap::new();
     metadata_properties(schema, &mut declared);
     let mut conditions: Vec<_> = metadata.iter().collect();
     conditions.sort_unstable_by_key(|(name, _)| *name);
     conditions
         .into_iter()
         .filter_map(|(name, condition)| {
-            let reason = reason(declared.get(name), condition)?;
+            let reason = reason(declared.get(name.as_str()).map(Vec::as_slice), condition)?;
             Some(QuotaMetadataViolation {
                 path: format!("/{}", name.replace('~', "~0").replace('/', "~1")),
                 reason: reason.to_owned(),
@@ -98,29 +100,36 @@ pub(super) fn violations(
         .collect()
 }
 
-/// Why `condition` does not fit the declared `property`, if it does not.
-fn reason(property: Option<&Value>, condition: &Value) -> Option<&'static str> {
-    let Some(property) = property else {
+/// Why `condition` does not fit the property, if it does not. `declarations`
+/// are the schemas the metric type gives the property, one per `allOf` part
+/// that declares it; a value fits when every one of them admits it.
+fn reason(declarations: Option<&[&Value]>, condition: &Value) -> Option<&'static str> {
+    let Some(declarations) = declarations else {
         return Some("the metric type declares no such metadata property");
     };
-    let Some(kind) = property
-        .get("type")
+    let Some(kind) = declarations
+        .iter()
+        .find_map(|declared| declared.get("type"))
         .and_then(Value::as_str)
         .filter(|kind| SCALARS.contains(kind))
     else {
         return Some("a condition names only a string, integer, or boolean property");
     };
+    let Ok(validators) = declarations
+        .iter()
+        .map(|declared| jsonschema::validator_for(declared))
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return Some("the property's schema cannot be checked on its own");
+    };
     let fits = |value: &Value| {
+        // JSON Schema takes `5.0` for an integer; a condition does not.
         let typed = match kind {
             "string" => value.is_string(),
             "integer" => value.is_i64() || value.is_u64(),
             _ => value.is_boolean(),
         };
-        typed
-            && property
-                .get("enum")
-                .and_then(Value::as_array)
-                .is_none_or(|admitted| admitted.contains(value))
+        typed && validators.iter().all(|validator| validator.is_valid(value))
     };
     match condition {
         Value::Array(values) if values.is_empty() => Some("a list of values is empty"),
@@ -131,9 +140,12 @@ fn reason(property: Option<&Value>, condition: &Value) -> Option<&'static str> {
     }
 }
 
+/// Every declaration of a property, by property name.
+type Declared<'a> = BTreeMap<&'a str, Vec<&'a Value>>;
+
 /// Collect the properties of `metadata` that `schema` declares, through every
 /// `allOf` part, at the root and inside `metadata` alike.
-fn metadata_properties(schema: &Value, into: &mut Map<String, Value>) {
+fn metadata_properties<'a>(schema: &'a Value, into: &mut Declared<'a>) {
     if let Some(metadata) = schema.pointer("/properties/metadata") {
         object_properties(metadata, into);
     }
@@ -147,9 +159,11 @@ fn metadata_properties(schema: &Value, into: &mut Map<String, Value>) {
     }
 }
 
-fn object_properties(schema: &Value, into: &mut Map<String, Value>) {
+fn object_properties<'a>(schema: &'a Value, into: &mut Declared<'a>) {
     if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
-        into.extend(properties.iter().map(|(k, v)| (k.clone(), v.clone())));
+        for (name, declared) in properties {
+            into.entry(name).or_default().push(declared);
+        }
     }
     for part in schema
         .get("allOf")

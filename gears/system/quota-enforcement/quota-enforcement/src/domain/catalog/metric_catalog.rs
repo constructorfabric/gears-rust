@@ -324,6 +324,9 @@ impl MetricCatalog {
                 .map(|(id, registered)| (id.clone(), Some(registered.etag.clone()))),
         );
         if !reads.is_empty() {
+            // The read runs outside any lock: a reread may store a newer
+            // revision meanwhile, which this answer must not overwrite.
+            let asked: HashMap<_, _> = reads.iter().cloned().collect();
             let answers = self.registry.read_types(reads).await.inspect_err(|err| {
                 self.metrics
                     .record_catalog_read_failure(CatalogReadPhase::Scheduled);
@@ -334,12 +337,17 @@ impl MetricCatalog {
                 );
             })?;
             for (id, read) in answers {
+                let Some(Some(etag)) = asked.get(&id) else {
+                    continue;
+                };
                 match read {
                     // @cpt-begin:cpt-cf-quota-enforcement-state-projection-catalog:p1:inst-catst-revised
-                    TypeRead::Found(registered) => self.hold(id, *registered, &Hold::Replace),
+                    TypeRead::Found(registered) => {
+                        self.hold(id, *registered, &Hold::IfUnchangedFrom(etag.clone()));
+                    }
                     // @cpt-end:cpt-cf-quota-enforcement-state-projection-catalog:p1:inst-catst-revised
                     // @cpt-begin:cpt-cf-quota-enforcement-state-projection-catalog:p1:inst-catst-deleted
-                    TypeRead::Absent => self.forget(&id),
+                    TypeRead::Absent => self.forget(&id, etag),
                     // @cpt-end:cpt-cf-quota-enforcement-state-projection-catalog:p1:inst-catst-deleted
                     TypeRead::Unchanged => {}
                 }
@@ -591,7 +599,13 @@ impl MetricCatalog {
     fn hold(&self, id: GtsTypeId, registered: RegisteredType, hold: &Hold) {
         if !is_metric_type(&id) {
             let mut subjects = self.subjects.write();
-            if !matches!(hold, Hold::IfAbsent) || !subjects.contains_key(&id) {
+            let store = match hold {
+                Hold::IfAbsent => !subjects.contains_key(&id),
+                Hold::IfUnchangedFrom(read) => subjects
+                    .get(&id)
+                    .is_some_and(|current| current.etag == *read),
+            };
+            if store {
                 subjects.insert(id, Arc::new(registered));
             }
             return;
@@ -608,7 +622,6 @@ impl MetricCatalog {
         // @cpt-end:cpt-cf-quota-enforcement-algo-catalog-bootstrap:p1:inst-cat-unavail-if
         let mut entries = self.entries.write();
         let store = match hold {
-            Hold::Replace => true,
             Hold::IfAbsent => !entries.contains_key(&metric),
             Hold::IfUnchangedFrom(read) => entries
                 .get(&metric)
@@ -653,17 +666,25 @@ impl MetricCatalog {
         );
     }
 
-    /// Remove a deleted type.
-    fn forget(&self, id: &GtsTypeId) {
+    /// Remove a deleted type, while the one held is still the one with the
+    /// etag `read`, which the read was based on.
+    fn forget(&self, id: &GtsTypeId, read: &TypeEtag) {
         if is_metric_type(id) {
-            self.entries.write().remove(&MetricId::new(id.clone()));
-            tracing::info!(
-                target: LOG_TARGET,
-                metric = %id,
-                "the metric type was deleted; its entry is removed"
-            );
+            let metric = MetricId::new(id.clone());
+            let mut entries = self.entries.write();
+            if entries.get(&metric).is_some_and(|(_, etag)| etag == read) {
+                entries.remove(&metric);
+                tracing::info!(
+                    target: LOG_TARGET,
+                    metric = %id,
+                    "the metric type was deleted; its entry is removed"
+                );
+            }
         } else {
-            self.subjects.write().remove(id);
+            let mut subjects = self.subjects.write();
+            if subjects.get(id).is_some_and(|held| held.etag == *read) {
+                subjects.remove(id);
+            }
         }
     }
 
@@ -685,8 +706,6 @@ fn is_metric_type(id: &GtsTypeId) -> bool {
 
 /// When [`MetricCatalog::hold`] stores what a read returned.
 enum Hold {
-    /// Always: a scheduled read, the newest answer.
-    Replace,
     /// Only when nothing is held: a first-use read.
     IfAbsent,
     /// Only while the held entry is still the one with this etag, which the

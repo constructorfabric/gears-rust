@@ -135,3 +135,33 @@ fn a_condition_takes_a_scalar_property_and_values_of_its_type_and_enum() {
         ["/a~1b", "/gpus", "/rate", "/spot", "/tags", "/tier"]
     );
 }
+
+#[test]
+fn a_condition_value_fits_every_constraint_of_the_property() {
+    let schema = json!({ "properties": { "metadata": { "allOf": [
+        { "properties": {
+            "replicas": { "type": "integer", "minimum": 1 },
+            "zone": { "type": "string", "pattern": "^[a-z]+-[0-9]$" },
+            "plan": { "type": "string", "const": "pro" },
+            "gpus": { "type": "integer", "minimum": 1 },
+        } },
+        // A second declaration narrows the first; it does not replace it.
+        { "properties": { "gpus": { "maximum": 8 } } },
+    ] } } });
+    assert!(
+        paths(
+            &schema,
+            &json!({ "replicas": [1, 3], "zone": "eu-1", "plan": "pro", "gpus": 8 })
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        paths(
+            &schema,
+            &json!({ "replicas": [1, -1], "zone": "EU", "plan": "free", "gpus": 0 })
+        ),
+        ["/gpus", "/plan", "/replicas", "/zone"]
+    );
+    assert_eq!(paths(&schema, &json!({ "gpus": 9 })), ["/gpus"]);
+    assert_eq!(paths(&schema, &json!({ "replicas": 2.0 })), ["/replicas"]);
+}

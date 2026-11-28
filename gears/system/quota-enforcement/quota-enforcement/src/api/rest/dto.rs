@@ -144,7 +144,8 @@ pub struct CreateQuotaDto {
     pub fail_open_hint: bool,
     /// The Quota's conditions over the `metadata` of a request's metric object:
     /// each key is a string, integer or boolean property of the metric type's
-    /// `metadata`, each value a value of that type or a non-empty list of them.
+    /// `metadata`, each value a value that the property's schema admits or a
+    /// non-empty list of them.
     /// The Quota applies to a request only when all of them hold.
     #[serde(default)]
     #[schema(value_type = Option<Object>)]

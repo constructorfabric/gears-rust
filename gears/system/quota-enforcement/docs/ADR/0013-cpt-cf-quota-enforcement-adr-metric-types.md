@@ -107,8 +107,8 @@ Chosen option: (a).
 * There is no constraint contract. The metadata of a Quota is a set of **conditions** over the `metadata` of the
   request's metric object. The metric type defines the attributes, so a Quota and a request use one schema.
 * The metadata is a JSON object of at most 4 KB. Each key names a property of the metric type's `metadata` whose type
-  is a string, an integer, or a boolean. Its value is a value of that type, or a non-empty array of such values. The
-  empty object has no conditions.
+  is a string, an integer, or a boolean. Its value is a value that the property's schema admits, or a non-empty array
+  of such values. The empty object has no conditions.
 * QE core supports only these conditions: equality, and membership in a list. Selecting the Quotas that apply is the
   same kind of step as matching the subject and the metric, so it is the same for every Engine and runs on the locked
   rows. A selection that needs more, for example a range, a negation, or a priority among Quotas, belongs to a Policy:

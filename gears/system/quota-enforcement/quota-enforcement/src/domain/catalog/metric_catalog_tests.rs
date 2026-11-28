@@ -879,6 +879,50 @@ async fn a_reread_does_not_overwrite_a_newer_revision_stored_meanwhile() {
     assert!(served.validate(&regional).is_err(), "revision 2 is dropped");
 }
 
+#[tokio::test]
+async fn a_scheduled_read_does_not_overwrite_a_newer_revision_stored_meanwhile() {
+    let registry = platform_registry();
+    registry.seed(LATE_METRIC, counter(LATE_METRIC));
+    let held = HeldRead::idle(&registry, LATE_METRIC);
+    let catalog = catalog_on(Arc::clone(&held));
+    catalog
+        .served(&metric(LATE_METRIC), SURFACE)
+        .await
+        .expect("served");
+
+    // The scheduled read's registry read answers with revision 2, and the
+    // answer is held back...
+    revise(&registry, LATE_METRIC, with_region(LATE_METRIC), 2);
+    held.hold_next_answer();
+    let refresh = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        async move { catalog.refresh().await }
+    });
+    held.entered.notified().await;
+    // ...while a reread stores revision 3.
+    let zone = metric_type_document(
+        LATE_METRIC,
+        json!({ "kind": "counter" }),
+        json!({ "zone": { "type": "string" } }),
+    );
+    revise(&registry, LATE_METRIC, zone, 3);
+    catalog
+        .reread(&metric(LATE_METRIC))
+        .await
+        .expect("revision 3");
+    held.release.notify_one();
+    refresh.await.expect("joined").expect("scheduled read");
+
+    let served = catalog
+        .served(&metric(LATE_METRIC), SURFACE)
+        .await
+        .expect("served");
+    let zoned = json!({ "type": LATE_METRIC, "metadata": { "zone": "a" } });
+    let regional = json!({ "type": LATE_METRIC, "metadata": { "region": "eu" } });
+    assert!(served.validate(&zoned).is_ok(), "revision 3 stays");
+    assert!(served.validate(&regional).is_err(), "revision 2 is dropped");
+}
+
 /// A registry whose first read naming `held` waits until released, and that
 /// counts the reads of each type. It can instead hold back the answer of one
 /// read: the read is made, and its answer waits until released.
