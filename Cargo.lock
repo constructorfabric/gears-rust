@@ -4174,7 +4174,6 @@ dependencies = [
  "futures",
  "gts",
  "inventory",
- "jsonschema 0.60.2",
  "lru",
  "opentelemetry",
  "opentelemetry_sdk",

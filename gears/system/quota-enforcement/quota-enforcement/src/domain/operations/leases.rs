@@ -134,7 +134,6 @@ impl Operations<'_> {
         })?;
         // @cpt-end:cpt-cf-quota-enforcement-flow-lease-acquire:p1:inst-lac-request
         // @cpt-begin:cpt-cf-quota-enforcement-flow-lease-acquire:p1:inst-lac-pipeline
-        ensure_quota_gated(&admitted.metric)?;
         let scope = Self::scope_of(
             &admitted.attribution,
             OperationType::Reserve,
@@ -143,6 +142,7 @@ impl Operations<'_> {
         if let Some(outcome) = self.lease_replay(&scope, payload_hash).await? {
             return Ok(outcome);
         }
+        ensure_quota_gated(&admitted.metric)?;
         // @cpt-end:cpt-cf-quota-enforcement-flow-lease-acquire:p1:inst-lac-pipeline
 
         let applicable = applicable_of(&admitted);

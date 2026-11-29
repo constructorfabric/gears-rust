@@ -133,6 +133,13 @@ fn registered(schema: TypeSchema, etag: &Validator) -> RegisteredType {
     let payload = schema
         .compile_payload_validator()
         .map_err(|error| error.to_string());
+    let mut without_id = schema.clone();
+    if let Some(resolved) = &mut without_id.resolved_schema {
+        leave_id_optional(resolved);
+    }
+    let payload_without_id = without_id
+        .compile_payload_validator()
+        .map_err(|error| error.to_string());
     let is_abstract = schema
         .content
         .as_ref()
@@ -144,7 +151,18 @@ fn registered(schema: TypeSchema, etag: &Validator) -> RegisteredType {
         effective_traits: schema.effective_traits.unwrap_or(Value::Null),
         schema: schema.resolved_schema.unwrap_or(Value::Null),
         payload,
+        payload_without_id,
         etag: TypeEtag(etag.as_bytes().to_vec()),
+    }
+}
+
+/// Drop `id` from `required`, at the root and in every `allOf` part.
+fn leave_id_optional(schema: &mut Value) {
+    if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
+        required.retain(|name| name != "id");
+    }
+    if let Some(parts) = schema.get_mut("allOf").and_then(Value::as_array_mut) {
+        parts.iter_mut().for_each(leave_id_optional);
     }
 }
 

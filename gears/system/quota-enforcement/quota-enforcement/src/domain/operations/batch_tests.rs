@@ -496,6 +496,53 @@ async fn an_item_on_a_directly_recorded_metric_fails_the_envelope() {
     );
 }
 
+#[tokio::test]
+async fn one_item_on_a_directly_recorded_metric_fails_a_batch_of_gated_items() {
+    let pdp = Arc::new(PermitTenantsPdp::new(vec![tenant().as_uuid()]));
+    let h = Harness::over(pdp, MetricMode::Direct).await;
+    let mut gated = item(1, "i1");
+    crate::test_support::METRIC_REQUESTS.clone_into(&mut gated.attribution.metric.metric_type);
+    gated.attribution.metric.metadata = Some(serde_json::Map::new());
+
+    let error = h
+        .operations()
+        .batch_debit(batch(vec![gated, item(5, "i2")], "b1"))
+        .await
+        .expect_err("not gated");
+
+    assert!(
+        matches!(error, DomainError::MetricNotQuotaGated { .. }),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_repeated_batch_gets_its_stored_decisions_after_the_metric_becomes_direct() {
+    let h = Harness::new().await;
+    let id = h.quota(Some(100)).await;
+    let first = h
+        .operations()
+        .batch_debit(batch(vec![item(5, "i1")], "b1"))
+        .await
+        .expect("charged");
+    h.make_direct().await;
+
+    let repeat = h
+        .operations()
+        .batch_debit(batch(vec![item(5, "i1")], "b1"))
+        .await
+        .expect("the stored decisions");
+    let fresh = h
+        .operations()
+        .batch_debit(batch(vec![item(5, "i2")], "b2"))
+        .await
+        .expect_err("a new batch on a direct metric");
+
+    assert_eq!(repeat, first);
+    assert!(matches!(fresh, DomainError::MetricNotQuotaGated { .. }));
+    assert_eq!(h.consumed(id), 5);
+}
+
 // --- replay ahead of mode and size --------------------------------------------
 
 #[tokio::test]

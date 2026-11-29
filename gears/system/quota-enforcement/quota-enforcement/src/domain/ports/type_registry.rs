@@ -32,6 +32,9 @@ pub struct RegisteredType {
     /// The payload validator compiled from the resolved schema, or why there
     /// is none (an abstract type, a schema that does not compile).
     pub payload: Result<PayloadValidator, String>,
+    /// The same validator with the metric object's `id` left optional: a
+    /// snapshot target carries `metadata` and cannot name an `id`.
+    pub payload_without_id: Result<PayloadValidator, String>,
     /// The token of this content.
     pub etag: TypeEtag,
 }

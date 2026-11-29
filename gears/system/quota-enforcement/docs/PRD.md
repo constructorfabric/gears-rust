@@ -419,9 +419,12 @@ path** by which usage records reach the Usage Collector, not whether Quota Enfor
   `evaluate-preview`) targeting such a Quota **MUST** be rejected with `METRIC_NOT_QUOTA_GATED` — no counter
   mutation, no idempotency / operation-log / lease record. An operation that gives capacity back or names an existing
   Quota, lease, or charge (`credit`, `rollback`, `return`, `commit`, `release`) **MUST NOT** be rejected for this
-  reason: a metric type can change to `Direct` while leases and charges exist (ADR-0012). Quota Snapshot reads
-  still succeed so operators can clean up. Create is permitted (the Quota stays inert); while such a Quota stays
-  active it is counted by the `quota_for_direct_metric_total` gauge.
+  reason: a metric type can change to `Direct` while leases and charges exist (ADR-0012). For the same reason an
+  exact replay of an operation whose outcome is still stored **MUST NOT** be rejected for this reason and returns
+  that outcome (`cpt-cf-quota-enforcement-fr-idempotency`): the rejection applies to an operation that would take or check
+  capacity now, and a replay does neither. Quota Snapshot reads still succeed so operators can clean up. Create is
+  permitted (the Quota stays inert); while such a Quota stays active it is counted by the
+  `quota_for_direct_metric_total` gauge.
 - **A `QuotaGated` metric with no matching Quota for the operation's subject is rejected.** Quota Enforcement returns
   `Denied(violated_quota_ids=[], reason="NO_APPLICABLE_QUOTA")` — `QuotaGated` means every consumption requires explicit
   quota authorization, so absence of an applicable Quota is treated as absence of permission, not as unconstrained
@@ -789,7 +792,9 @@ log entry and in telemetry.
 
 Every subject-based consumer evaluation request **MUST** carry `tenant_id`, `subjects: [{type, id}]` with at least one
 entry, and one metric object. A subject `id` is an opaque non-empty string. A tenant subject **MUST** name
-`tenant_id`; it is the same subject as the implicit tenant, which QE adds to every request. On QE's own API, QE
+`tenant_id`; it is the same subject as the implicit tenant, which QE adds to every request. Its `id` is compared as
+text with `tenant_id` in the canonical UUID form (lowercase, with hyphens), so another spelling of the same UUID is
+a tenant subject of another tenant. On QE's own API, QE
 **MUST** first reject malformed public request shape: missing required fields, wrong public container types, empty
 ids, an empty subject list, two subjects of one type, or a tenant subject of another tenant. It **MUST** then ask PDP
 to authorize the complete caller-supplied attribution — the tenant, the subjects, and the metric with its type and
@@ -1772,8 +1777,10 @@ Within a single `(tenant_id, operation_type, key)` scope, a submitted key falls 
 1. **Exact replay** — same scope and identical payload as the original request. The system **MUST** return the original
    outcome (Decision — including `result`, `debit_plan`, `diagnostics`, and the originally returned identifiers and
    amounts) without re-evaluating, without modifying counters, and without re-binding the non-deterministic
-   EvaluationContext fields (notably `time`). A replay run at a different wall-clock time **MUST** still produce the
-   original verdict; this is required for time-gated Policies (e.g., an Engine config that blocks during a maintenance
+   EvaluationContext fields (notably `time`). The key is looked up after the request passes authorization and the
+   checks of its metric type and subjects: a repeat that no longer passes them gets their error, not the stored
+   outcome. A metric that became `Direct` is not such a case (§3.2). A replay run at a different wall-clock time
+   **MUST** still produce the original verdict; this is required for time-gated Policies (e.g., an Engine config that blocks during a maintenance
    window) to remain replay-safe. The persisted idempotency record **MUST** capture the full Decision blob plus the
    `engine_id`, `policy_id`, and `policy_version` under which the original Decision was produced; replay diagnostics
    surface those attribution fields verbatim for audit and forensics.
@@ -3538,7 +3545,8 @@ on behalf of a tenant administrator)
   `METRIC_NOT_QUOTA_GATED` for every entry-point that takes or checks capacity (`debit`, `reserve`, batch-debit,
   `evaluate-preview`), and `credit`, `rollback`, `return`, `commit`, and `release` of an existing Quota, lease, or
   charge still run — for a rejected operation counters are not mutated, no idempotency record / operation
-  log entry / lease row is created; Quota Snapshot reads still succeed. Creating a Quota for a `Direct`-mode metric is
+  log entry / lease row is created; an exact replay of an operation whose outcome was stored before the metric became
+  `Direct` returns that outcome; Quota Snapshot reads still succeed. Creating a Quota for a `Direct`-mode metric is
   permitted, and the Quota is counted by the `quota_for_direct_metric_total` gauge while it stays active
 - [ ] Operations against a `QuotaGated` metric for which subject resolution produces zero applicable Quotas are denied
   with `Denied(violated_quota_ids=[], reason="NO_APPLICABLE_QUOTA")` per §3.2 default-deny semantics; counters are not

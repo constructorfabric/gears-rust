@@ -213,7 +213,7 @@ async fn a_no_applicable_quota_denial_is_not_cached_and_re_evaluates() {
 }
 
 #[tokio::test]
-async fn a_metric_that_is_not_quota_gated_is_refused_before_storage() {
+async fn a_metric_that_is_not_quota_gated_is_refused_and_nothing_is_charged() {
     let h = Harness::over(
         Arc::new(PermitTenantsPdp::new(vec![tenant().as_uuid()])),
         MetricMode::Direct,
@@ -229,6 +229,32 @@ async fn a_metric_that_is_not_quota_gated_is_refused_before_storage() {
 
     assert!(matches!(error, DomainError::MetricNotQuotaGated { .. }));
     assert_eq!(h.consumed(id), 0);
+}
+
+#[tokio::test]
+async fn a_repeat_gets_its_stored_decision_after_the_metric_becomes_direct() {
+    let h = Harness::new().await;
+    let id = h.quota(Some(100)).await;
+    let first = h.operations().debit(debit(25, "k1")).await.expect("debit");
+    h.make_direct().await;
+
+    // A second replica: the answer comes from the record, not from memory.
+    let replica = Harness::new_over(&h).await;
+    replica.make_direct().await;
+    let repeat = replica
+        .operations()
+        .debit(debit(25, "k1"))
+        .await
+        .expect("the stored decision");
+    let fresh = replica
+        .operations()
+        .debit(debit(25, "k2"))
+        .await
+        .expect_err("a new debit on a direct metric");
+
+    assert_eq!(repeat, first);
+    assert!(matches!(fresh, DomainError::MetricNotQuotaGated { .. }));
+    assert_eq!(h.consumed(id), 25);
 }
 
 #[tokio::test]

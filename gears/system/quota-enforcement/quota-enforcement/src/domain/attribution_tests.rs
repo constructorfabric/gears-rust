@@ -312,6 +312,18 @@ async fn malformed_shape_is_rejected_before_the_pdp_with_a_stable_token() {
             invalid("subjects", tokens::TENANT_SUBJECT_MISMATCH),
         ),
         (
+            // A subject id is an opaque string: it is compared, never parsed.
+            "tenant subject in another form of the tenant's id",
+            EvaluationAttribution {
+                subjects: vec![claim(
+                    TENANT_SUBJECT_TYPE,
+                    &tenant().to_string().to_uppercase(),
+                )],
+                ..request()
+            },
+            invalid("subjects", tokens::TENANT_SUBJECT_MISMATCH),
+        ),
+        (
             "metadata absent",
             EvaluationAttribution {
                 metric: MetricRef {

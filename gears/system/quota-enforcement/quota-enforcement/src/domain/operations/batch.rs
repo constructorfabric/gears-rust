@@ -148,6 +148,15 @@ impl Operations<'_> {
         if let Some(decisions) = self.batch_replay(&scope, payload_hash).await? {
             return Ok(BatchDecision::of(keys, decisions));
         }
+        // After the replay: a repeat of a batch charged before the owner made
+        // a metric `direct` gets its stored decisions.
+        // @cpt-begin:cpt-cf-quota-enforcement-flow-batch-debit:p1:inst-bde-gated-if
+        // @cpt-begin:cpt-cf-quota-enforcement-flow-batch-debit:p1:inst-bde-gated
+        for one in &admitted {
+            ensure_quota_gated(&one.metric)?;
+        }
+        // @cpt-end:cpt-cf-quota-enforcement-flow-batch-debit:p1:inst-bde-gated
+        // @cpt-end:cpt-cf-quota-enforcement-flow-batch-debit:p1:inst-bde-gated-if
         let items = batch_items(&request, &admitted, &amounts)?;
         // @cpt-end:cpt-cf-quota-enforcement-flow-batch-debit:p1:inst-bde-idem
         // @cpt-begin:cpt-cf-quota-enforcement-flow-batch-debit:p1:inst-bde-mode-if
@@ -246,8 +255,7 @@ impl Operations<'_> {
         Ok((tenant, amounts))
     }
 
-    /// Admit every item on its own attribution and refuse a metric whose
-    /// usage does not flow through Quota Enforcement. The items are admitted
+    /// Admit every item on its own attribution. The items are admitted
     /// [`ADMISSION_CONCURRENCY`] at a time, each with its own PDP call; the
     /// error returned is that of the first item that fails, in request order.
     async fn admit_items(
@@ -267,18 +275,13 @@ impl Operations<'_> {
         &self,
         item: &quota_enforcement_sdk::BatchItemRequest,
     ) -> Result<AdmittedEvaluation, DomainError> {
-        let one = self
-            .attribution()
+        self.attribution()
             .admit_evaluation(
                 &resources::OPERATION,
                 actions::BATCH_DEBIT,
                 item.attribution.clone(),
             )
-            .await?;
-        // @cpt-begin:cpt-cf-quota-enforcement-algo-batch-envelope-evaluation:p1:inst-bev-gated
-        ensure_quota_gated(&one.metric)?;
-        // @cpt-end:cpt-cf-quota-enforcement-algo-batch-envelope-evaluation:p1:inst-bev-gated
-        Ok(one)
+            .await
     }
 
     /// A stored envelope under `scope`: its decisions, or the payload

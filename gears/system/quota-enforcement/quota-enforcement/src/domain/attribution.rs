@@ -19,7 +19,6 @@ use quota_enforcement_sdk::{
 use serde_json::{Map, Value, json};
 use toolkit_macros::domain_model;
 use toolkit_security::AccessScope;
-use uuid::Uuid;
 
 use super::admission::{AdmissionTarget, Gate};
 use super::catalog::{MetricCatalog, ServedMetric};
@@ -420,7 +419,7 @@ impl<'a> Attribution<'a> {
                 subject_id: claim.id.clone(),
             };
             if subject.is_tenant() {
-                if Uuid::parse_str(&claim.id).ok() != Some(tenant_id.as_uuid()) {
+                if claim.id != tenant_id.to_string() {
                     return Err(self.reject_shape(
                         site,
                         "subjects",

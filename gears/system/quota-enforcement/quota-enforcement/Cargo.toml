@@ -47,8 +47,6 @@ toolkit-canonical-errors = { workspace = true, features = ["axum"] }
 # `api_dto` DTOs derive `utoipa::ToSchema` for the OpenAPI registry.
 utoipa = { workspace = true }
 gts = { workspace = true }
-# A Quota condition is checked against the schema of the property it names.
-jsonschema = { workspace = true }
 
 axum = { workspace = true }
 # `$filter`, `$top` and `CursorV1` on the REST lists, and the `Page<T>` envelope.

@@ -337,7 +337,8 @@ It turns the two planes and the two subject forms into one plugin call.
 ##### Responsibility scope
 
 * **Subject check**: a debit or lease acquisition request names at least one subject and a quota state request
-  exactly one, and a tenant subject names the request's tenant.
+  exactly one, and a tenant subject names the request's tenant: its id equals, as text, the tenant id in the
+  canonical UUID form (lowercase, with hyphens).
 * **Tenant plane**: for `quota_state`, builds the principal subject from `subject_type` and `subject_id`, and the
   tenant from `subject_tenant_id`, then runs the platform-plane quota state path.
 * **Principal mapper**: looks up `principal_subject_types` (principal type → quota subject type):

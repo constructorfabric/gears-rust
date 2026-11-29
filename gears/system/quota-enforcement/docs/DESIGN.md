@@ -680,7 +680,9 @@ the metric type admits it (`InvalidArgument` otherwise).
 `metadata` of the request's metric (ADR-0013). On create, and on an update that changes `metadata`, the service
 checks each condition against the metric type's `metadata` schema from the `MetricCatalog` entry it already holds:
 the property is declared, its type is a string, an integer, or a boolean, and the value, or each value of an array,
-has that type. The check runs outside the storage transaction. On a violation nothing is written, and
+is a value that every declaration of the property in the schema admits, by the rules that check a request, except
+that an integer property takes no number with a fractional part such as `5.0`. The check runs outside the storage
+transaction. On a violation nothing is written, and
 the answer is `InvalidArgument` with the token `QUOTA_METADATA_REJECTED` and one field violation per item, each with
 the place in the metadata and the reason. A Policy does not read Quota metadata.
 
@@ -875,10 +877,14 @@ answers from the charge, which outlives the replay window (ADR-0011).
 
 The lookup runs after the request is admitted: its fingerprint covers the admitted subjects and the canonical
 metadata, and the PDP must authorize the caller before a stored decision is returned. So a repeat is answered with
-the admission error, not with the stored decision, when the request is no longer admitted: the owner made the metric
-`direct`, removed the subject type from `admitted_subjects`, or removed the metric type, or the catalogue cannot be
-read (`ServiceUnavailable`, and a later repeat gets the stored decision). The charge of the first attempt stays and
-can be returned by its key.
+the admission error, not with the stored decision, when the request is no longer admitted: the owner removed the
+subject type from `admitted_subjects` or removed the metric type, or the catalogue cannot be read
+(`ServiceUnavailable`, and a later repeat gets the stored decision). The charge of the first attempt stays and can
+be returned by its key.
+
+The lookup runs before the `MetricNotQuotaGated` check. So a repeat of a request that was accepted before the owner
+made the metric `direct` gets the stored decision, and only a request without a stored decision is rejected
+(PRD §3.2).
 
 ##### Responsibility scope
 
@@ -1138,7 +1144,7 @@ own Quotas (ADR-0013).
 | Field | Rust type | Rule |
 |-------|-----------|------|
 | `tenant_id` | `TenantId` | Required caller-supplied target tenant. Untrusted until PDP authorizes it for the authenticated service principal. |
-| `subjects` | `Vec<SubjectRef>` | At least one `{type, id}` subject: `type` a QR subject type, `id` an opaque non-empty string, both as text so a malformed value is a canonical `InvalidArgument`. Two subjects of one type are `InvalidArgument`, and so is a tenant-type subject whose `id` is not `tenant_id`. QE adds the tenant subject of `tenant_id` when the request does not name it; a request that charges only the tenant names it. Every type must be admitted by the metric type (`InvalidArgument` otherwise). |
+| `subjects` | `Vec<SubjectRef>` | At least one `{type, id}` subject: `type` a QR subject type, `id` an opaque non-empty string, both as text so a malformed value is a canonical `InvalidArgument`. Two subjects of one type are `InvalidArgument`, and so is a tenant-type subject whose `id` is not `tenant_id` as text in the canonical UUID form (lowercase, with hyphens). QE adds the tenant subject of `tenant_id` when the request does not name it; a request that charges only the tenant names it. Every type must be admitted by the metric type (`InvalidArgument` otherwise). |
 | `metric` | `MetricRef` | The metric object `{type, id?, metadata}`. `type` is the metric type id. `id` is optional, a non-empty string of at most 256 characters when present, and names the one thing the amount is counted for, for example a model or a virtual machine; it is not part of the counter key in P1; the PDP and the Engine receive it, and the attribution of a charge includes it. `metadata` holds the attributes of the operation that policies read; it is required on the wire, including `{}` when empty. QE validates the whole object against the resolved schema of the metric type. |
 
 No consumer DTO carries `caller_type`, a field that names the kind of the caller. `SecurityContext` supplies only the
@@ -1334,7 +1340,7 @@ read likewise receives the `AccessScope` — no scoped operation executes withou
 `VersionRolledBack`); Quota lifecycle (`CapBelowConsumed`, `QuotaNotFound`, `QuotaDeactivated`,
 `ThresholdsRequireBoundedCap` per I14, `PeriodClosed`); metric and subject types (`MetricNotRegistered`,
 `MetricNotQuotaGated`, `ProjectionNotRegistered`; the plugin does not decide the metric mode: the service raises
-`MetricNotQuotaGated` from the metric's `MetricCatalog` entry before it calls the plugin); post-PDP
+`MetricNotQuotaGated` from the metric's `MetricCatalog` entry before it calls a primitive that writes); post-PDP
 defense-in-depth (`SubjectOutOfScope`); caller input
 (`InvalidCursor`: a continuation cursor the plugin did not issue, lifted to `InvalidArgument` / 400 `CURSOR_INVALID`,
 never to a 500); in-transaction evaluation (`PreparationRequired`: the compiled artifact the transaction needs is
@@ -2641,9 +2647,13 @@ snapshot on write, and the interval becomes a fallback.
    A scheduled read runs on a bounded schedule. For each entry and for each cached subject type it makes a
    conditional `batch_get_entities` read, with the validator that the registry returned when QE read the type, which
    returns a document only when it changed. The read builds an entry again when its type changed, removes the entry
-   of a deleted metric type, and drops a deleted subject type; it reads nothing from storage. A scheduled read that fails or reaches its time
+   of a deleted metric type, and drops a deleted subject type; it reads nothing from storage. It applies an answer
+   only while the catalogue still holds the revision it asked about; when a request has replaced that revision
+   meanwhile, it reads the type once more from the revision now held. The read a request makes follows the same
+   rule. A scheduled read that fails or reaches its time
    limit changes no entry and is counted in `catalog_read_failures_total`; a read that succeeds sets
-   `catalog_last_scheduled_read_timestamp_seconds`. An entry is built only
+   `catalog_last_scheduled_read_timestamp_seconds`, and a scheduled read whose second read failed is counted as
+   failed and does not set it. An entry is built only
    from the current registry content, so a running and a restarted replica build the same entry.
    QE does not resolve a metric type itself: it asks the registry for the resolved schema and the effective traits
    of the type, and the resolved body
@@ -2734,7 +2744,7 @@ The complete QE-specific metric catalogue exposed alongside the framework baseli
 | `policy_version_conflict_rejections_total` | Counter   | —                        | Policy versioning concurrency rejections                                                                                                                                                                                    |
 | `contract_validation_failures_total`       | Counter   | `surface`, `reason`      | `surface` ∈ `{request_subject, request_metric, caller_attribution, quota_write, policy, bootstrap}`: a subject of a request, the metric object of a request, the caller attribution, a Quota write, a Policy write, and a read of `MetricCatalog`. `reason` ∈ `{shape_invalid, metadata_missing, schema_violation, schema_invalid, unregistered, abstract, not_derived, metric_unregistered, major_version_zero, trait_invalid, projection_not_resolvable}`. A metric type that makes its metric unavailable is counted under `bootstrap`, the surface of every read of `MetricCatalog`; a log entry names the metric and the reason |
 | `catalog_read_failures_total`              | Counter   | `phase`                  | Reads of `types-registry` that fail or reach their time limit; `phase` ∈ `{start, first_use, scheduled}` |
-| `catalog_last_scheduled_read_timestamp_seconds` | Gauge | —                 | Time of the last scheduled read of `MetricCatalog` that got an answer from the registry on this replica; a scheduled read with nothing to read does not set it; it stops growing when the registry does not answer and when the scheduled task stops |
+| `catalog_last_scheduled_read_timestamp_seconds` | Gauge | —                 | Time of the last scheduled read of `MetricCatalog` that got an answer from the registry on this replica; a scheduled read with nothing to read does not set it, and neither does one whose second read of a type failed; it stops growing when the registry does not answer and when the scheduled task stops |
 | `catalog_unavailable_metrics`              | Gauge     | —                        | Unavailable `MetricCatalog` entries that this replica holds now; process-local, read with no I/O; a log entry names each metric and its reason |
 | `admitted_metric_violations_total`         | Counter   | `surface`                | Subject type not admitted by the metric at request or Quota write; no metric label                                                                                                                              |
 

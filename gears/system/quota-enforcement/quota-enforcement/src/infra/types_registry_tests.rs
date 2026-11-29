@@ -112,6 +112,30 @@ async fn a_read_with_the_current_token_is_unchanged_until_the_type_changes() {
     assert_eq!(revised.effective_traits["kind"], json!("gauge"));
 }
 
+/// The caller holds revision 1 and the adapter has since read revision 2:
+/// the answer the adapter keeps is not the one the caller asks about.
+#[tokio::test]
+async fn a_read_with_a_token_older_than_the_last_answer_gets_the_document() {
+    let registry = platform_registry();
+    let adapter = PlatformTypeRegistry::new(registry.clone(), DEADLINE);
+    let held = found(read_one(&adapter, METRIC_TOKENS, None).await.expect("read")).etag;
+    registry.seed_entity(
+        Seed::new(
+            METRIC_TOKENS,
+            metric_type_document(METRIC_TOKENS, json!({ "kind": "gauge" }), json!({})),
+        )
+        .version(2),
+    );
+    read_one(&adapter, METRIC_TOKENS, None).await.expect("read");
+
+    let revised = found(
+        read_one(&adapter, METRIC_TOKENS, Some(held))
+            .await
+            .expect("read"),
+    );
+    assert_eq!(revised.effective_traits["kind"], json!("gauge"));
+}
+
 #[tokio::test]
 async fn several_types_are_read_with_one_batch_read() {
     let registry = platform_registry();

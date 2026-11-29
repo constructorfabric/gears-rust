@@ -471,6 +471,32 @@ async fn an_unknown_token_or_another_tenants_lease_is_not_found() {
 // --- metric types (ADR-0012, ADR-0013) ----------------------------------------
 
 #[tokio::test]
+async fn a_repeated_acquisition_gets_its_lease_after_the_metric_becomes_direct() {
+    let h = Harness::new().await;
+    let id = h.quota(Some(100)).await;
+    let first = acquired(&h, 25, "a1").await;
+    h.make_direct().await;
+
+    let repeat = h
+        .operations()
+        .acquire_lease(acquire(25, Some(60), "a1"))
+        .await
+        .expect("the stored outcome");
+    let fresh = h
+        .operations()
+        .acquire_lease(acquire(25, Some(60), "a2"))
+        .await
+        .expect_err("a new acquisition on a direct metric");
+
+    assert!(
+        matches!(repeat, AcquireLeaseOutcome::Acquired { token, .. } if token == first),
+        "got {repeat:?}"
+    );
+    assert!(matches!(fresh, DomainError::MetricNotQuotaGated { .. }));
+    assert_eq!(h.consumed(id), 25, "held once");
+}
+
+#[tokio::test]
 async fn a_direct_metric_refuses_an_acquisition() {
     let h = Harness::over(
         Arc::new(PermitTenantsPdp::new(vec![tenant().as_uuid()])),

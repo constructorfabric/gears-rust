@@ -135,6 +135,8 @@ Realises `cpt-cf-quota-enforcement-seq-batch-debit`.
    1. [x] - `p1` - **RETURN** `BULK_TOO_LARGE` (`DomainError::BulkTooLarge`, canonical `InvalidArgument`) before any PDP call, idempotency lookup, or item evaluation, because admission costs one PDP call per item (the items are admitted several at a time, and the first item that fails in request order gives the error); a replay is checked too, so after an operator lowers the maximum, a retry of a larger committed batch gets `BULK_TOO_LARGE` instead of its stored outcome (section 7) - `inst-bde-size`
 4. [x] - `p1` - Consume each item's admitted subject set via `cpt-cf-quota-enforcement-algo-subject-resolution` (projection-contracts feature; consumed, never re-specified), mirroring the canonical pipeline (`cpt-cf-quota-enforcement-algo-evaluation-pipeline`), which maps subjects before its idempotency lookup - `inst-bde-resolve`
 5. [x] - `p1` - DB: `lookup_idempotency(scope)` with the envelope's `IdempotencyScope` `(tenant, batch_debit, key)`; on an exact replay **RETURN** the stored `BatchDecision` verbatim per `cpt-cf-quota-enforcement-algo-idempotency-replay` (consumption-operations feature), which this feature consumes unchanged for its operation type; this replay short-circuit takes precedence over the `mode` check, while the size check has already run before admission; a divergent payload returns `IDEMPOTENCY_PAYLOAD_MISMATCH` (409); each item key belongs to the key space of single debits, `(tenant, debit, key)`: an item key that already names a record of a single debit, which is a `debit` charge or the idempotency record of a denied debit, fails the envelope with `IDEMPOTENCY_PAYLOAD_MISMATCH` naming the item, and nothing changes: a batch is replayed only as a whole, by its envelope key, so a batch repeated after its replay window, while the charge of one of its items still lives, fails the same way; the item keys are checked only inside the transaction, under their key locks (`inst-bev-apply`), so a batch makes one idempotency lookup before its transaction, whatever its size - `inst-bde-idem`
+   1. [x] - `p1` - **IF** the lookup found no stored result and an item's metric is classified `Direct` - `inst-bde-gated-if`
+      1. [x] - `p1` - **RETURN** `METRIC_NOT_QUOTA_GATED` for the envelope, as on the single-item pipeline (PRD §3.2); the check runs once for all items, after every item is admitted and before the `mode` check, so an exact replay of an envelope stored before the metric became `Direct` returns its stored decisions, and an admission error of any item, for example a PDP denial, is returned in place of this one whatever the order of the items - `inst-bde-gated`
 6. [x] - `p1` - **IF** `mode = independent` - `inst-bde-mode-if`
    1. [x] - `p1` - **RETURN** `NOT_YET_IMPLEMENTED` (`DomainError::NotYetImplemented`, canonical `Unimplemented`, 501); partial-success bulk semantics are deferred to P2 per PRD §5.7 - `inst-bde-mode`
 7. [x] - `p1` - Run `cpt-cf-quota-enforcement-algo-batch-envelope-evaluation` under the batch-level evaluation timeout - `inst-bde-envelope`
@@ -164,8 +166,7 @@ mutation
 4. [x] - `p1` - **FOR EACH** item in submission order - `inst-bev-loop`
    1. [x] - `p1` - Compare the current instant against the armed deadline; **IF** the deadline is exceeded, stop the loop and take the timeout branch (step 5) with `DomainError::BatchTimeout` - `inst-bev-deadline`
    2. [x] - `p1` - Invoke the Engine boundary (`cpt-cf-quota-enforcement-algo-engine-boundary`, resolution-policy-engine feature) unchanged against the item's own applicable-Quotas set, with the item's evaluation observing counter state that reflects the application of every previously-evaluated item in the same batch (PRD §5.7 normative; otherwise the Engine cannot produce a correct Debit Plan) - `inst-bev-evaluate`
-   3. [x] - `p1` - **IF** the item targets a Quota whose metric is classified `Direct`, the item fails with `METRIC_NOT_QUOTA_GATED` exactly as on the single-item pipeline, and the envelope fails with that canonical error (PRD §3.2) - `inst-bev-gated`
-   4. [x] - `p1` - Record the item's `Decision` or canonical error at the item's submission index in the per-item array - `inst-bev-record`
+   3. [x] - `p1` - Record the item's `Decision` or canonical error at the item's submission index in the per-item array - `inst-bev-record`
 5. [x] - `p1` - **IF** the armed deadline is exceeded before evaluation completes (the cooperative check trips between items, or the tokio timeout fires at an await-bearing stage) - `inst-bev-fire-if`
    1. [x] - `p1` - Roll back the entire transaction and **RETURN** a canonical `DeadlineExceeded` error with `reason = "BATCH_TIMEOUT"` carried in the envelope, with no counter mutations and no idempotency record; the caller retries with the same envelope key (replay-safe) or, if persistent, with a smaller batch under a new envelope key - `inst-bev-fire`
 6. [x] - `p1` - **IF** every item evaluates to `Allowed` - `inst-bev-apply-if`
@@ -315,7 +316,8 @@ replay-safe.
   `reason = "BATCH_TIMEOUT"` in the envelope, mutating nothing; a retry with the same envelope key is re-evaluated
   (replay-safe)
 - [ ] An item targeting a Quota on a `Direct`-classified metric fails the envelope with `METRIC_NOT_QUOTA_GATED` and
-  persists nothing
+  persists nothing; an exact replay of an envelope stored before the metric became `Direct` returns the stored
+  decisions
 - [ ] Decision-shaped fields injected into a batch request or any of its items are silently ignored on both fresh and
   replay paths (adversarial integration test of the PRD §3.4 trust boundary)
 - [ ] The feature reuses the existing pipeline instruments and stage spans unchanged: no new metric instrument, label

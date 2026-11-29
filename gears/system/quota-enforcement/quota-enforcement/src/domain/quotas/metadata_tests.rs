@@ -29,7 +29,8 @@ async fn tokens() -> Arc<ServedMetric> {
 }
 
 fn paths(schema: &Value, metadata: &Value) -> Vec<String> {
-    violations(schema, &object(metadata))
+    let metric = MetricId::parse(METRIC_TOKENS).expect("metric");
+    violations(metric.as_gts(), schema, &object(metadata))
         .into_iter()
         .map(|v| v.path)
         .collect()
@@ -164,4 +165,38 @@ fn a_condition_value_fits_every_constraint_of_the_property() {
     );
     assert_eq!(paths(&schema, &json!({ "gpus": 9 })), ["/gpus"]);
     assert_eq!(paths(&schema, &json!({ "replicas": 2.0 })), ["/replicas"]);
+}
+
+/// The rules a request is checked by apply to a condition: a format, a GTS
+/// reference, and a schema the type keeps under `$defs`.
+#[test]
+fn a_condition_value_fits_the_format_and_references_of_the_property() {
+    let schema = json!({
+        "$defs": { "Zone": { "enum": ["eu-1", "us-1"] } },
+        "properties": { "metadata": { "properties": {
+            "project": { "type": "string", "format": "uuid" },
+            "day": { "type": "string", "format": "date" },
+            "model": { "type": "string", "x-gts-type-ref": "gts.cf.core.quota.metric.v1~*" },
+            "zone": { "type": "string", "$ref": "#/$defs/Zone" },
+        } } },
+    });
+    assert!(
+        paths(
+            &schema,
+            &json!({
+                "project": "0190a5c2-7d1e-7c7a-9f3b-2a4c6e8f0b1d",
+                "day": ["2026-01-31"],
+                "model": METRIC_TOKENS,
+                "zone": "eu-1",
+            })
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        paths(
+            &schema,
+            &json!({ "project": "nope", "day": "31.01.2026", "model": "tokens", "zone": "mars" })
+        ),
+        ["/day", "/model", "/project", "/zone"]
+    );
 }

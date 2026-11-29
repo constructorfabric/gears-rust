@@ -923,6 +923,167 @@ async fn a_scheduled_read_does_not_overwrite_a_newer_revision_stored_meanwhile()
     assert!(served.validate(&regional).is_err(), "revision 2 is dropped");
 }
 
+/// A reread that stores first makes the scheduled read drop its answer,
+/// whichever of the two is newer: the scheduled read then reads once more.
+#[tokio::test]
+async fn a_scheduled_read_whose_answer_is_dropped_reads_the_type_again() {
+    let registry = platform_registry();
+    registry.seed(LATE_METRIC, counter(LATE_METRIC));
+    let held = HeldRead::idle(&registry, LATE_METRIC);
+    let catalog = catalog_on(Arc::clone(&held));
+    catalog
+        .served(&metric(LATE_METRIC), SURFACE)
+        .await
+        .expect("served");
+
+    revise(&registry, LATE_METRIC, with_region(LATE_METRIC), 2);
+    held.hold_next_answer();
+    let refresh = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        async move { catalog.refresh().await }
+    });
+    held.entered.notified().await;
+    // A reread stores revision 3, and the owner publishes revision 4.
+    revise(&registry, LATE_METRIC, counter(LATE_METRIC), 3);
+    catalog
+        .reread(&metric(LATE_METRIC))
+        .await
+        .expect("revision 3");
+    let zone = metric_type_document(
+        LATE_METRIC,
+        json!({ "kind": "counter" }),
+        json!({ "zone": { "type": "string" } }),
+    );
+    revise(&registry, LATE_METRIC, zone, 4);
+    held.release.notify_one();
+    refresh.await.expect("joined").expect("scheduled read");
+
+    let served = catalog
+        .served(&metric(LATE_METRIC), SURFACE)
+        .await
+        .expect("served");
+    let zoned = json!({ "type": LATE_METRIC, "metadata": { "zone": "a" } });
+    assert!(served.validate(&zoned).is_ok(), "revision 4 is held");
+}
+
+/// The second read of a scheduled read fails: the failure is counted and the
+/// scheduled read is not recorded as one that succeeded.
+#[tokio::test]
+async fn a_scheduled_read_whose_second_read_fails_is_not_recorded_as_succeeded() {
+    let registry = platform_registry();
+    registry.seed(LATE_METRIC, counter(LATE_METRIC));
+    let held = HeldRead::idle(&registry, LATE_METRIC);
+    let metrics = Arc::new(RecordingMetrics::default());
+    let catalog = Arc::new(MetricCatalog::new(
+        Arc::clone(&held) as _,
+        metrics.clone(),
+        UnknownMemory {
+            ttl: Duration::from_secs(10),
+            capacity: NonZeroUsize::MIN,
+        },
+    ));
+    catalog
+        .served(&metric(LATE_METRIC), SURFACE)
+        .await
+        .expect("served");
+
+    revise(&registry, LATE_METRIC, with_region(LATE_METRIC), 2);
+    held.hold_next_answer();
+    let refresh = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        async move { catalog.refresh().await }
+    });
+    held.entered.notified().await;
+    revise(&registry, LATE_METRIC, counter(LATE_METRIC), 3);
+    catalog
+        .reread(&metric(LATE_METRIC))
+        .await
+        .expect("revision 3");
+    fail_registry_reads(&registry);
+    held.release.notify_one();
+    refresh.await.expect("joined").expect("scheduled read");
+
+    assert_eq!(
+        metrics.catalog_read_failures(),
+        [CatalogReadPhase::Scheduled]
+    );
+    assert_eq!(metrics.catalog_scheduled_reads(), 0);
+}
+
+/// The scheduled read learns that the type was deleted, and meanwhile the
+/// type is registered again and a reread stores it: the entry stays.
+#[tokio::test]
+async fn a_scheduled_read_does_not_remove_a_revision_stored_after_the_deletion() {
+    let registry = platform_registry();
+    registry.seed(LATE_METRIC, counter(LATE_METRIC));
+    let held = HeldRead::idle(&registry, LATE_METRIC);
+    let catalog = catalog_on(Arc::clone(&held));
+    catalog
+        .served(&metric(LATE_METRIC), SURFACE)
+        .await
+        .expect("served");
+
+    registry.seed_entity(
+        Seed::new(LATE_METRIC, counter(LATE_METRIC))
+            .version(2)
+            .deleted(),
+    );
+    held.hold_next_answer();
+    let refresh = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        async move { catalog.refresh().await }
+    });
+    held.entered.notified().await;
+    revise(&registry, LATE_METRIC, with_region(LATE_METRIC), 3);
+    catalog
+        .reread(&metric(LATE_METRIC))
+        .await
+        .expect("revision 3");
+    held.release.notify_one();
+    refresh.await.expect("joined").expect("scheduled read");
+
+    assert!(matches!(
+        catalog.peek(&metric(LATE_METRIC)),
+        Some(CatalogEntry::Served(_))
+    ));
+}
+
+/// A scheduled read that stores first makes the reread drop its answer,
+/// whichever of the two is newer: the reread then reads once more.
+#[tokio::test]
+async fn a_reread_whose_answer_is_dropped_reads_the_type_again() {
+    let registry = platform_registry();
+    registry.seed(LATE_METRIC, counter(LATE_METRIC));
+    let held = HeldRead::idle(&registry, LATE_METRIC);
+    let catalog = catalog_on(Arc::clone(&held));
+    catalog
+        .served(&metric(LATE_METRIC), SURFACE)
+        .await
+        .expect("served");
+
+    revise(&registry, LATE_METRIC, counter(LATE_METRIC), 2);
+    held.hold_next_answer();
+    let reread = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        async move { catalog.reread(&metric(LATE_METRIC)).await }
+    });
+    held.entered.notified().await;
+    // A scheduled read stores revision 3, and the owner publishes revision 4.
+    let zone = metric_type_document(
+        LATE_METRIC,
+        json!({ "kind": "counter" }),
+        json!({ "zone": { "type": "string" } }),
+    );
+    revise(&registry, LATE_METRIC, zone, 3);
+    catalog.refresh().await.expect("scheduled read");
+    revise(&registry, LATE_METRIC, with_region(LATE_METRIC), 4);
+    held.release.notify_one();
+
+    let served = reread.await.expect("joined").expect("revision 4");
+    let regional = json!({ "type": LATE_METRIC, "metadata": { "region": "eu" } });
+    assert!(served.validate(&regional).is_ok(), "revision 4 is held");
+}
+
 /// A registry whose first read naming `held` waits until released, and that
 /// counts the reads of each type. It can instead hold back the answer of one
 /// read: the read is made, and its answer waits until released.

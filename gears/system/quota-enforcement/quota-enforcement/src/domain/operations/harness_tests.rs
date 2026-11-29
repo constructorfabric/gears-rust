@@ -11,7 +11,7 @@ use quota_enforcement_sdk::{
 };
 use serde_json::json;
 use toolkit_security::{AccessScope, PlatformIdentity};
-use types_registry_sdk::testing_platform::MockTypesRegistry;
+use types_registry_sdk::testing_platform::{MockTypesRegistry, Seed};
 
 use super::{IdempotencyCache, Operations};
 use crate::domain::admission::{Admission, Gate};
@@ -80,18 +80,7 @@ impl Harness {
         let metrics = Arc::new(RecordingMetrics::default());
         let registry = platform_registry();
         if mode == MetricMode::Direct {
-            registry.seed(
-                METRIC_TOKENS,
-                metric_type_document(
-                    METRIC_TOKENS,
-                    json!({
-                        "kind": "counter",
-                        "admitted_subjects": [USER_SUBJECT_TYPE],
-                        "enforcement": "direct",
-                    }),
-                    json!({ "region": { "type": "string" }, "model": { "type": "string" } }),
-                ),
-            );
+            registry.seed(METRIC_TOKENS, direct_tokens());
         }
         let catalog = catalog_over(&registry, metrics.clone());
         let storage = Arc::new(InMemoryStorage::new());
@@ -181,9 +170,28 @@ impl Harness {
             .expect("quota")
     }
 
+    /// The owner revises the metric type to `direct`, and the catalogue reads it.
+    pub(super) async fn make_direct(&self) {
+        self.registry
+            .seed_entity(Seed::new(METRIC_TOKENS, direct_tokens()).version(2));
+        self.catalog.refresh().await.expect("refresh");
+    }
+
     pub(super) fn consumed(&self, id: QuotaId) -> u64 {
         self.storage.consumed(id)
     }
+}
+
+fn direct_tokens() -> serde_json::Value {
+    metric_type_document(
+        METRIC_TOKENS,
+        json!({
+            "kind": "counter",
+            "admitted_subjects": [USER_SUBJECT_TYPE],
+            "enforcement": "direct",
+        }),
+        json!({ "region": { "type": "string" }, "model": { "type": "string" } }),
+    )
 }
 
 pub(super) fn attribution() -> EvaluationAttribution {

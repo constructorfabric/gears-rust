@@ -80,7 +80,6 @@ async fn a_wrong_trait_makes_the_metric_unavailable() {
         json!({ "kind": "counter", "enforcement": "sometimes" }),
         json!({ "kind": "counter", "admitted_subjects": ["gts.cf.core.qe.other.v1~"] }),
         json!({ "kind": "counter", "admitted_subjects": ["not a type id"] }),
-        json!({ "kind": "counter", "extra": true }),
         Value::Null,
     ] {
         let entry = build_entry(with(registered(METRIC_TOKENS).await, |t| {
@@ -92,6 +91,14 @@ async fn a_wrong_trait_makes_the_metric_unavailable() {
             "{traits}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_trait_this_version_does_not_know_is_ignored() {
+    let entry = build_entry(with(registered(METRIC_TOKENS).await, |t| {
+        t.effective_traits = json!({ "kind": "counter", "added_later": true });
+    }));
+    assert!(matches!(entry, CatalogEntry::Served(_)));
 }
 
 #[tokio::test]

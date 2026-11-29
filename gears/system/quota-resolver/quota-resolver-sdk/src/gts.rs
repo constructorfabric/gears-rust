@@ -77,7 +77,8 @@ fn tenant_subject_schema() -> String {
                         "type": "string",
                         "minLength": 1,
                         "format": "uuid",
-                        "description": "The tenant id."
+                        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                        "description": "The tenant id in its canonical text form: lowercase, with hyphens."
                     }
                 }
             }

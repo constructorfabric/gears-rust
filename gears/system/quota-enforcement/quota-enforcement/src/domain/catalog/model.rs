@@ -30,9 +30,10 @@ pub enum MetricMode {
     Direct,
 }
 
-/// The traits of the metric base, as the registry merges them.
+/// The traits of the metric base, as the registry merges them. A trait this
+/// version does not know is ignored: the registry checks the keys against
+/// the base, and a newer base may add one while replicas of this version run.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct MetricTraits {
     kind: MetricKind,
     #[serde(default)]
@@ -54,6 +55,7 @@ pub struct ServedMetric {
     admitted_subjects: Vec<GtsTypeId>,
     schema: Arc<Value>,
     validator: PayloadValidator,
+    validator_without_id: PayloadValidator,
     label: MetricLabel,
 }
 
@@ -107,6 +109,16 @@ impl ServedMetric {
     pub fn validate(&self, document: &Value) -> Result<(), Vec<String>> {
         validate(&self.validator, document)
     }
+
+    /// Validate a metric object that cannot name an `id`, a snapshot target:
+    /// as [`Self::validate`], except that the type cannot require the `id`.
+    ///
+    /// # Errors
+    ///
+    /// The violations, for the log.
+    pub fn validate_without_id(&self, document: &Value) -> Result<(), Vec<String>> {
+        validate(&self.validator_without_id, document)
+    }
 }
 
 impl fmt::Debug for ServedMetric {
@@ -158,7 +170,9 @@ pub fn build_entry(registered: RegisteredType) -> CatalogEntry {
             _ => return unavailable(ValidationReason::TraitInvalid),
         }
     }
-    let Ok(validator) = registered.payload else {
+    let (Ok(validator), Ok(validator_without_id)) =
+        (registered.payload, registered.payload_without_id)
+    else {
         return unavailable(ValidationReason::SchemaInvalid);
     };
     // @cpt-begin:cpt-cf-quota-enforcement-algo-catalog-bootstrap:p1:inst-cat-index
@@ -171,6 +185,7 @@ pub fn build_entry(registered: RegisteredType) -> CatalogEntry {
         admitted_subjects,
         schema: Arc::new(registered.schema),
         validator,
+        validator_without_id,
         label,
     }))
     // @cpt-end:cpt-cf-quota-enforcement-algo-catalog-bootstrap:p1:inst-cat-index

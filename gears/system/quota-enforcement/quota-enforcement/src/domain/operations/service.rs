@@ -186,12 +186,6 @@ impl Operations<'_> {
         let payload_hash = digest(&DebitPayload::of(&admitted, request.amount))?;
         // @cpt-end:cpt-cf-quota-enforcement-flow-debit:p1:inst-deb-trust
         // @cpt-end:cpt-cf-quota-enforcement-flow-debit:p1:inst-deb-request
-        // @cpt-begin:cpt-cf-quota-enforcement-algo-evaluation-pipeline:p1:inst-pipe-gated-if
-        // @cpt-begin:cpt-cf-quota-enforcement-algo-evaluation-pipeline:p1:inst-pipe-gated
-        ensure_quota_gated(&admitted.metric)?;
-        // @cpt-end:cpt-cf-quota-enforcement-algo-evaluation-pipeline:p1:inst-pipe-gated
-        // @cpt-end:cpt-cf-quota-enforcement-algo-evaluation-pipeline:p1:inst-pipe-gated-if
-
         // @cpt-begin:cpt-cf-quota-enforcement-algo-idempotency-replay:p1:inst-idem-scope
         // @cpt-begin:cpt-cf-quota-enforcement-algo-idempotency-replay:p1:inst-idem-independent
         let scope = Self::scope_of(
@@ -213,6 +207,13 @@ impl Operations<'_> {
         }
         // @cpt-end:cpt-cf-quota-enforcement-algo-idempotency-replay:p1:inst-idem-replay-if
         // @cpt-end:cpt-cf-quota-enforcement-algo-evaluation-pipeline:p1:inst-pipe-idem
+        // @cpt-begin:cpt-cf-quota-enforcement-algo-evaluation-pipeline:p1:inst-pipe-gated-if
+        // @cpt-begin:cpt-cf-quota-enforcement-algo-evaluation-pipeline:p1:inst-pipe-gated
+        // After the replay: a repeat of a request charged before the owner made
+        // the metric `direct` gets its stored decision.
+        ensure_quota_gated(&admitted.metric)?;
+        // @cpt-end:cpt-cf-quota-enforcement-algo-evaluation-pipeline:p1:inst-pipe-gated
+        // @cpt-end:cpt-cf-quota-enforcement-algo-evaluation-pipeline:p1:inst-pipe-gated-if
 
         let applicable = applicable_of(&admitted);
         let request_value = Value::Object(admitted.request.clone());

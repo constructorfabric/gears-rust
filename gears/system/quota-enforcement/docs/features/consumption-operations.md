@@ -312,9 +312,9 @@ counter mutation
 
 **Steps**:
 1. [x] - `p1` - Consume the complete admitted subject set from `cpt-cf-quota-enforcement-algo-subject-resolution`; `EvaluationOrchestrator` never re-admits it - `inst-pipe-resolve`
-2. [x] - `p1` - **IF** the operation targets a Quota whose metric is classified `Direct` - `inst-pipe-gated-if`
-   1. [x] - `p1` - **RETURN** `METRIC_NOT_QUOTA_GATED` (canonical `FailedPrecondition`; the service decides it from the `enforcement` trait in the metric's `MetricCatalog` entry, the storage plugin does not decide the mode) with no counter mutation and no idempotency, operation-log, or lease record; this admission-time rejection applies to every entry point that takes or checks capacity (debit, reserve, batch debit, preview) and to no other: credit, rollback, return, commit, and release never make this check (PRD §3.2); this check and the catalogue check of admission run before the idempotency lookup, so a repeated request for a metric whose type was revised to `direct`, or became unavailable, after its charge gets this error or `FailedPrecondition` and not the stored result - `inst-pipe-gated`
-3. [x] - `p1` - Construct the typed `IdempotencyScope { tenant_id, operation_type, idem_key }`; the admitted subject set is part of the request fingerprint, not of the scope, so neither the order of the subjects nor naming the tenant changes it; then DB: `lookup_idempotency(scope)`; **IF** a record exists, short-circuit to `cpt-cf-quota-enforcement-algo-idempotency-replay` without opening the evaluation transaction - `inst-pipe-idem`
+2. [x] - `p1` - Construct the typed `IdempotencyScope { tenant_id, operation_type, idem_key }`; the admitted subject set is part of the request fingerprint, not of the scope, so neither the order of the subjects nor naming the tenant changes it; then DB: `lookup_idempotency(scope)`; **IF** a record exists, short-circuit to `cpt-cf-quota-enforcement-algo-idempotency-replay` without opening the evaluation transaction - `inst-pipe-idem`
+3. [x] - `p1` - **IF** the operation targets a Quota whose metric is classified `Direct` - `inst-pipe-gated-if`
+   1. [x] - `p1` - **RETURN** `METRIC_NOT_QUOTA_GATED` (canonical `FailedPrecondition`; the service decides it from the `enforcement` trait in the metric's `MetricCatalog` entry, the storage plugin does not decide the mode) with no counter mutation and no idempotency, operation-log, or lease record; this admission-time rejection applies to every entry point that takes or checks capacity (debit, reserve, batch debit, preview) and to no other: credit, rollback, return, commit, and release never make this check (PRD §3.2); this check runs after the idempotency lookup, so a repeated request for a metric whose type was revised to `direct` after its charge gets the stored result, and only a request without a stored result gets this error; the catalogue check of admission runs before the lookup, so a repeated request for a metric that became unavailable gets `FailedPrecondition` and not the stored result - `inst-pipe-gated`
 4. [x] - `p1` - DB: begin the single backend transaction and run the applicable-Quotas locked read (`read_quota_snapshot` with lock), keeping only the Quotas whose conditions hold on the request's metadata, judged on the locked rows (I15); `EvaluationContext` metadata is captured at this locked-read step per ADR-0003, and lazy period-row materialization runs here when a boundary was crossed (`cpt-cf-quota-enforcement-algo-period-rollover`) - `inst-pipe-lockread`
 5. [x] - `p1` - DB: `read_policy(scope = metric, else global)`, then invoke the Engine boundary (`cpt-cf-quota-enforcement-algo-engine-boundary`, resolution-policy-engine feature): Policy selection, the synchronous no-I/O `evaluate` call, the per-Policy timeout, `EngineError` lifting, and the closed Debit-Plan invariant set are all specified there and invoked here unchanged - `inst-pipe-engine`
 6. [x] - `p1` - **IF** the boundary surfaces a canonical error (timeout, cost cap, invariant violation, internal) - `inst-pipe-fail-if`
@@ -448,8 +448,9 @@ resolver plugin. Debit and credit requests with
 `amount <= 0` **MUST** be rejected with `INVALID_AMOUNT` before idempotency lookup (and, for debit, subject resolution)
 or any other pipeline step, persisting nothing. A debit or a preview targeting a Quota on a `Direct`-classified metric **MUST** be rejected with
 `METRIC_NOT_QUOTA_GATED` with no counter mutation and no idempotency, operation-log, or lease record; a credit, a
-rollback, and a return **MUST NOT** be rejected for this reason. Every evaluation
-operation returns either a `Decision` (HTTP 200, including `Denied` verdicts) or a `Problem`, never both;
+rollback, a return, and an exact replay of a debit whose outcome is still stored **MUST NOT** be rejected for this
+reason. Every evaluation operation returns either a `Decision` (HTTP 200, including `Denied` verdicts) or a
+`Problem`, never both;
 Decision-shaped request fields are silently ignored; `denial_total` increments by closed `reason` kind on every
 denial.
 
@@ -694,7 +695,8 @@ retry storm at 10x normal RPS with a 5% retry rate showing zero double-count eve
   `period-rollover` event carries the closing consumed amount, closing cap, and new boundary, and is observed
   strictly after the last commit attributed to the closing period
 - [ ] A debit or a preview against a Quota on a `Direct`-classified metric fails with `METRIC_NOT_QUOTA_GATED` and
-  persists nothing; a credit, a rollback, and a return against such a metric run
+  persists nothing; a credit, a rollback, and a return against such a metric run, and an exact replay of a debit
+  stored before the metric became `Direct` returns the stored outcome
 - [ ] One `RetentionSweeper` leader runs at a time in steady state; killing the leader makes a survivor the leader
   of `SingletonScope::RetentionSweeper` within one election TTL plus observation lag; expired idempotency and
   operation-log rows are physically reclaimed per their configured windows, and sweeper downtime changes no counter

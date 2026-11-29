@@ -108,8 +108,8 @@ checks that the metric admits the Quota's subject type.
 
 Quota metadata is a JSON object of at most 4 KB that holds the Quota's conditions over the `metadata` of the request.
 On create and on a change of the metadata, QE checks each condition against the `metadata` schema of the metric type
-in the catalogue entry: the property is declared and is a string, an integer, or a boolean, and the value has its
-type. When a condition does not fit, QE writes nothing and answers `InvalidArgument` with the token
+in the catalogue entry: the property is declared and is a string, an integer, or a boolean, and the value is one
+that the property's schema admits. When a condition does not fit, QE writes nothing and answers `InvalidArgument` with the token
 `QUOTA_METADATA_REJECTED` and the list of what is wrong.
 
 A Policy write takes the catalogue entry of its metric in the same way. QE does not check existing Quotas when a

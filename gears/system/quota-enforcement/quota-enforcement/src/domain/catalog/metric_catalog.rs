@@ -222,7 +222,7 @@ impl MetricCatalog {
 
     /// Read a served metric type again outside the schedule, for a request
     /// its entry rejects: the owner may have revised the type since the last
-    /// scheduled read. Returns the entry built from the revision, and `None`
+    /// scheduled read. Returns the entry the catalogue then holds, and `None`
     /// when the type did not change, is no longer served, the read fails, or
     /// the metric was read this way within the time an unknown id is
     /// remembered, so rejected requests cannot turn into a stream of registry
@@ -241,26 +241,38 @@ impl MetricCatalog {
             rereads.insert(metric.clone(), now + self.unknown_ttl);
         }
         let id = metric.as_gts().clone();
-        let mut answers = self
-            .registry
+        let TypeRead::Found(registered) = self.read_changed(&id, &etag).await? else {
+            return None;
+        };
+        // The read ran outside any lock: a scheduled read may have stored
+        // another revision meanwhile, newer or older than this answer. The
+        // answer is then dropped and the type read once more, from the
+        // revision held now.
+        if !self.hold(id.clone(), *registered, &Hold::IfUnchangedFrom(etag))
+            && let Some(held) = self.held_etag(&id)
+            && let Some(TypeRead::Found(registered)) = self.read_changed(&id, &held).await
+        {
+            self.hold(id, *registered, &Hold::IfUnchangedFrom(held));
+        }
+        self.publish_unavailable();
+        match self.peek(metric) {
+            Some(CatalogEntry::Served(served)) => Some(served),
+            _ => None,
+        }
+    }
+
+    /// One conditional read of a held type outside the schedule; `None` when
+    /// it fails.
+    async fn read_changed(&self, id: &GtsTypeId, etag: &TypeEtag) -> Option<TypeRead> {
+        self.registry
             .read_types(vec![(id.clone(), Some(etag.clone()))])
             .await
             .inspect_err(|_| {
                 self.metrics
                     .record_catalog_read_failure(CatalogReadPhase::FirstUse);
             })
-            .ok()?;
-        let TypeRead::Found(registered) = answers.remove(&id)? else {
-            return None;
-        };
-        // The read ran outside any lock: a scheduled read may have stored a
-        // newer revision meanwhile, which this one must not overwrite.
-        self.hold(id, *registered, &Hold::IfUnchangedFrom(etag));
-        self.publish_unavailable();
-        match self.peek(metric) {
-            Some(CatalogEntry::Served(served)) => Some(served),
-            _ => None,
-        }
+            .ok()?
+            .remove(id)
     }
 
     /// Read, with one batch read, every type of `ids` the catalogue neither
@@ -336,26 +348,86 @@ impl MetricCatalog {
                     "the scheduled catalogue read failed; every entry stays as it is"
                 );
             })?;
-            for (id, read) in answers {
-                let Some(Some(etag)) = asked.get(&id) else {
-                    continue;
-                };
-                match read {
-                    // @cpt-begin:cpt-cf-quota-enforcement-state-projection-catalog:p1:inst-catst-revised
-                    TypeRead::Found(registered) => {
-                        self.hold(id, *registered, &Hold::IfUnchangedFrom(etag.clone()));
+            // An answer is dropped when a reread stored another revision
+            // meanwhile, and that one may be the older of the two: such a
+            // type is read once more, from the revision held now.
+            let again: Vec<_> = self
+                .store_scheduled(&asked, answers)
+                .into_iter()
+                .filter_map(|id| Some((id.clone(), Some(self.held_etag(&id)?))))
+                .collect();
+            let mut complete = true;
+            if !again.is_empty() {
+                let asked: HashMap<_, _> = again.iter().cloned().collect();
+                // A failure leaves these entries to the next scheduled read,
+                // and this one is not recorded as a read that succeeded.
+                let second = self.registry.read_types(again).await.inspect_err(|err| {
+                    self.metrics
+                        .record_catalog_read_failure(CatalogReadPhase::Scheduled);
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        error = %err,
+                        "the second read of the scheduled catalogue read failed"
+                    );
+                });
+                match second {
+                    Ok(answers) => {
+                        self.store_scheduled(&asked, answers);
                     }
-                    // @cpt-end:cpt-cf-quota-enforcement-state-projection-catalog:p1:inst-catst-revised
-                    // @cpt-begin:cpt-cf-quota-enforcement-state-projection-catalog:p1:inst-catst-deleted
-                    TypeRead::Absent => self.forget(&id, etag),
-                    // @cpt-end:cpt-cf-quota-enforcement-state-projection-catalog:p1:inst-catst-deleted
-                    TypeRead::Unchanged => {}
+                    Err(_) => complete = false,
                 }
             }
             self.publish_unavailable();
-            self.metrics.record_catalog_scheduled_read();
+            if complete {
+                self.metrics.record_catalog_scheduled_read();
+            }
         }
         Ok(())
+    }
+
+    /// Store the answers of a scheduled read that `asked` with these etags.
+    /// Returns the types whose answer was dropped because the catalogue no
+    /// longer holds the revision the read was based on.
+    fn store_scheduled(
+        &self,
+        asked: &HashMap<GtsTypeId, Option<TypeEtag>>,
+        answers: HashMap<GtsTypeId, TypeRead>,
+    ) -> Vec<GtsTypeId> {
+        let mut dropped = Vec::new();
+        for (id, read) in answers {
+            let Some(Some(etag)) = asked.get(&id) else {
+                continue;
+            };
+            let stored = match read {
+                // @cpt-begin:cpt-cf-quota-enforcement-state-projection-catalog:p1:inst-catst-revised
+                TypeRead::Found(registered) => self.hold(
+                    id.clone(),
+                    *registered,
+                    &Hold::IfUnchangedFrom(etag.clone()),
+                ),
+                // @cpt-end:cpt-cf-quota-enforcement-state-projection-catalog:p1:inst-catst-revised
+                // @cpt-begin:cpt-cf-quota-enforcement-state-projection-catalog:p1:inst-catst-deleted
+                TypeRead::Absent => self.forget(&id, etag),
+                // @cpt-end:cpt-cf-quota-enforcement-state-projection-catalog:p1:inst-catst-deleted
+                TypeRead::Unchanged => true,
+            };
+            if !stored {
+                dropped.push(id);
+            }
+        }
+        dropped
+    }
+
+    /// The etag of the revision held for `id`, a metric or a subject type.
+    fn held_etag(&self, id: &GtsTypeId) -> Option<TypeEtag> {
+        if is_metric_type(id) {
+            let entries = self.entries.read();
+            entries
+                .get(&MetricId::new(id.clone()))
+                .map(|(_, etag)| etag.clone())
+        } else {
+            self.subjects.read().get(id).map(|held| held.etag.clone())
+        }
     }
 
     /// Run [`Self::refresh`] every `interval` until `cancel` fires. Every
@@ -594,9 +666,9 @@ impl MetricCatalog {
     }
 
     /// Hold the entry built from `registered`, in place of the one held or not,
-    /// as `hold` says.
+    /// as `hold` says. Returns whether it was stored.
     // @cpt-begin:cpt-cf-quota-enforcement-algo-catalog-bootstrap:p1:inst-cat-source
-    fn hold(&self, id: GtsTypeId, registered: RegisteredType, hold: &Hold) {
+    fn hold(&self, id: GtsTypeId, registered: RegisteredType, hold: &Hold) -> bool {
         if !is_metric_type(&id) {
             let mut subjects = self.subjects.write();
             let store = match hold {
@@ -608,7 +680,7 @@ impl MetricCatalog {
             if store {
                 subjects.insert(id, Arc::new(registered));
             }
-            return;
+            return store;
         }
         let metric = MetricId::new(id);
         let etag = registered.etag.clone();
@@ -630,6 +702,7 @@ impl MetricCatalog {
         if store {
             entries.insert(metric, (entry, etag));
         }
+        store
     }
     // @cpt-end:cpt-cf-quota-enforcement-algo-catalog-bootstrap:p1:inst-cat-source
 
@@ -667,12 +740,13 @@ impl MetricCatalog {
     }
 
     /// Remove a deleted type, while the one held is still the one with the
-    /// etag `read`, which the read was based on.
-    fn forget(&self, id: &GtsTypeId, read: &TypeEtag) {
+    /// etag `read`, which the read was based on. Returns whether it was.
+    fn forget(&self, id: &GtsTypeId, read: &TypeEtag) -> bool {
         if is_metric_type(id) {
             let metric = MetricId::new(id.clone());
             let mut entries = self.entries.write();
-            if entries.get(&metric).is_some_and(|(_, etag)| etag == read) {
+            let same = entries.get(&metric).is_some_and(|(_, etag)| etag == read);
+            if same {
                 entries.remove(&metric);
                 tracing::info!(
                     target: LOG_TARGET,
@@ -680,11 +754,14 @@ impl MetricCatalog {
                     "the metric type was deleted; its entry is removed"
                 );
             }
+            same
         } else {
             let mut subjects = self.subjects.write();
-            if subjects.get(id).is_some_and(|held| held.etag == *read) {
+            let same = subjects.get(id).is_some_and(|held| held.etag == *read);
+            if same {
                 subjects.remove(id);
             }
+            same
         }
     }
 

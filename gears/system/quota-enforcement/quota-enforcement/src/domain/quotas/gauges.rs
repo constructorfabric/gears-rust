@@ -160,7 +160,11 @@ impl LifecycleGaugeRefresher {
         let mut conditions_unfit = 0u64;
         for set in &counts.conditions {
             if let Some(CatalogEntry::Served(served)) = self.catalog.peek(&set.metric) {
-                let unfit = super::metadata::violations(served.schema(), &set.metadata);
+                let unfit = super::metadata::violations(
+                    served.id().as_gts(),
+                    served.schema(),
+                    &set.metadata,
+                );
                 if let Some(first) = unfit.first() {
                     conditions_unfit = conditions_unfit.saturating_add(set.quotas);
                     warn_unfit(&set.metric, set.quotas, first);

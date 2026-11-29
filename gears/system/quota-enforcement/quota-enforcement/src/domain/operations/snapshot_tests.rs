@@ -195,6 +195,42 @@ async fn a_target_with_metadata_reads_only_the_quotas_that_apply_to_it() {
 }
 
 #[tokio::test]
+async fn a_metric_type_that_requires_an_id_still_takes_a_target_with_metadata() {
+    let h = Harness::new().await;
+    let mut requires_id = metric_type_document(
+        METRIC_TOKENS,
+        json!({ "kind": "counter", "admitted_subjects": [USER_SUBJECT_TYPE] }),
+        json!({ "region": { "type": "string" } }),
+    );
+    requires_id["allOf"]
+        .as_array_mut()
+        .expect("allOf")
+        .push(json!({ "required": ["id"] }));
+    h.registry.seed(METRIC_TOKENS, requires_id);
+    let quota = create(&h, draft(user_ref("u-1"))).await;
+
+    // A target cannot name an id, so the type's `required` does not apply to it.
+    let page = h
+        .operations()
+        .snapshot(request(vec![
+            user("u-1").metadata(&json!({ "region": "eu" })),
+        ]))
+        .await
+        .expect("snapshot");
+    assert_eq!(ids(&page), [quota]);
+
+    let error = h
+        .operations()
+        .snapshot(request(vec![user("u-1").metadata(&json!({ "region": 7 }))]))
+        .await
+        .expect_err("metadata that does not fit the metric type");
+    assert!(
+        refused(&error, Some(0), "metadata", tokens::CONTRACT_VIOLATION),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_tenant_target_reads_the_tenants_own_quotas_only() {
     let h = Harness::new().await;
     create(&h, draft(user_ref("u-1"))).await;
@@ -227,6 +263,22 @@ async fn a_tenant_target_naming_another_tenant_is_refused_before_the_pdp() {
         refused(&error, Some(1), "id", tokens::SNAPSHOT_TENANT_MISMATCH),
         "{error:?}"
     );
+
+    // A subject id is an opaque string: it is compared, never parsed.
+    for form in [
+        tenant().to_string().to_uppercase(),
+        format!(" {} ", tenant()),
+    ] {
+        let error = h
+            .operations()
+            .snapshot(request(vec![tenant_target(&form)]))
+            .await
+            .expect_err("another form of the tenant's id");
+        assert!(
+            refused(&error, Some(0), "id", tokens::SNAPSHOT_TENANT_MISMATCH),
+            "{form}: {error:?}"
+        );
+    }
     assert_eq!(pdp.calls(), 0);
 }
 

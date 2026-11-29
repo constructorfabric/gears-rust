@@ -29,7 +29,6 @@ use quota_enforcement_sdk::{
 use serde_json::{Map, Value, json};
 use toolkit_macros::domain_model;
 use tracing::Instrument as _;
-use uuid::Uuid;
 
 use super::service::Operations;
 use crate::domain::admission::AdmissionTarget;
@@ -219,7 +218,7 @@ impl Operations<'_> {
                 subject_id: subject.id.clone(),
             };
             if subject.is_tenant() {
-                if Uuid::parse_str(subject.subject_id.trim()).ok() != Some(tenant_id.as_uuid()) {
+                if subject.subject_id != tenant_id.to_string() {
                     return Err(self.refuse(Some(index), "id", tokens::SNAPSHOT_TENANT_MISMATCH));
                 }
                 subject = SubjectRef::tenant(tenant_id);
@@ -262,12 +261,12 @@ impl Operations<'_> {
         for (index, (target, served)) in targets.iter().zip(&served).enumerate() {
             if let Some(metadata) = &target.metadata {
                 let document = metric_document(&target.metric, None, Some(metadata));
-                let mut fit = served.validate(&document);
+                let mut fit = served.validate_without_id(&document);
                 // The owner may have revised the type since the last scheduled read.
                 if fit.is_err()
                     && let Some(revised) = self.catalog.reread(&target.metric).await
                 {
-                    fit = revised.validate(&document);
+                    fit = revised.validate_without_id(&document);
                 }
                 if fit.is_err() {
                     return Err(self.refuse(Some(index), "metadata", tokens::CONTRACT_VIOLATION));
