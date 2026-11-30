@@ -1804,6 +1804,21 @@ async fn a_second_scripted_message_naming_the_same_person_and_project_adds_to_th
         nodes_of(&first, "project").remove(0),
         nodes_of(&first, "commitment").remove(0),
     );
+    // What the story's message gives, and where each node came from: the connector that sent it, and the message.
+    let tool = run.connector.subject_id().to_string();
+    assert_eq!(priya.value["name"], "Priya Shah");
+    assert_eq!(project.value["name"], "Construct Browser onboarding");
+    assert_eq!(promise.value["kind"], "promise");
+    assert_eq!(promise.value["text"], "send the interview script");
+    assert_eq!(promise.value["due"], "2026-09-11");
+    assert_eq!(promise.owner.as_ref(), Some(&project.node_key));
+    for held in [&priya, &project, &promise] {
+        let [learned] = held.learned.as_slice() else {
+            panic!("one source, got {held:?}");
+        };
+        assert_eq!(learned.tool, tool, "the connector that sent the message");
+        assert_eq!(learned.message.as_deref(), Some("chat/t/1"));
+    }
 
     // The second message names Priya and the project again: no second node of either, one more promise.
     run.submit("chat/t/2").await;
@@ -1830,7 +1845,7 @@ async fn a_second_scripted_message_naming_the_same_person_and_project_adds_to_th
         Some("chat/t/1"),
         "the first promise still comes from the first message"
     );
-    assert_eq!(newer.learned[0].tool, promise.learned[0].tool);
+    assert_eq!(newer.learned[0].tool, tool);
 
     // Priya works on the one project, and owns both promises: each link points the way the schema says.
     let details = pipeline
