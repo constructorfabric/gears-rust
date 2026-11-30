@@ -18,7 +18,7 @@ use crate::infra::http::HttpTransport;
 /// Validates `cfg` and builds the service over the `toolkit-http` transport.
 ///
 /// Returns the service and the name of the configuration key the token comes
-/// from (`token`, `token_file` or `token_env`), for the gear's startup log.
+/// from (`token` or `token_file`), for the gear's startup log.
 ///
 /// # Errors
 /// The configuration is invalid (see
@@ -57,7 +57,7 @@ pub fn build_service(
 ///
 /// # Errors
 /// An error naming the offending key when the configuration is invalid, or
-/// when an inline or `token_env` token is missing or malformed. It never
+/// when an inline token is empty or malformed. It never
 /// contains the token. A `token_file` is read on the first request, not here.
 ///
 /// # Panics

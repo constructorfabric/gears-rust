@@ -1,14 +1,15 @@
 // Created: 2026-10-03 by Constructor Tech
 // Updated: 2026-10-06 by Constructor Tech
 use httpmock::prelude::*;
+use secrecy::SecretString;
 
 use super::*;
-use crate::config::{RetryConfig, VaultTlsConfig, VaultToken};
+use crate::config::{RetryConfig, VaultTlsConfig};
 
 fn transport_for(server: &MockServer) -> HttpTransport {
     let cfg = VaultCredStorePluginConfig {
         address: format!("http://127.0.0.1:{}", server.port()),
-        token: Some(VaultToken::from("test-token")),
+        token: Some(SecretString::from("test-token")),
         ..VaultCredStorePluginConfig::default()
     };
     HttpTransport::from_config(&cfg).expect("builds")
@@ -19,7 +20,7 @@ fn transport_for(server: &MockServer) -> HttpTransport {
 fn transport_without_retries(server: &MockServer) -> HttpTransport {
     let cfg = VaultCredStorePluginConfig {
         address: format!("http://127.0.0.1:{}", server.port()),
-        token: Some(VaultToken::from("test-token")),
+        token: Some(SecretString::from("test-token")),
         retry: RetryConfig {
             max_attempts: 1,
             base_delay_ms: 1,
@@ -66,7 +67,7 @@ async fn sends_namespace_header_only_when_configured() {
     });
 
     let cfg = VaultCredStorePluginConfig {
-        token: Some(VaultToken::from("test-token")),
+        token: Some(SecretString::from("test-token")),
         namespace: Some("team-a".to_owned()),
         ..VaultCredStorePluginConfig::default()
     };
@@ -122,7 +123,7 @@ async fn delete_verb_is_used_for_delete_requests() {
 async fn connection_refused_is_a_connect_error() {
     // Nothing listening on this port - connect must fail.
     let cfg = VaultCredStorePluginConfig {
-        token: Some(VaultToken::from("test-token")),
+        token: Some(SecretString::from("test-token")),
         // Windows retries a refused TCP connect for ~2 s, so a shorter request timeout fires
         // first and reports `Timeout` instead of `Connect`.
         timeout_secs: 10,
@@ -387,9 +388,32 @@ fn from_config_requires_exactly_one_token_source() {
 }
 
 #[tokio::test]
+async fn plain_http_to_a_non_loopback_host_is_refused_without_validate() {
+    // `validate` is not called: the transport itself refuses to send over
+    // `http://` to a host that is not loopback. The check is made before any
+    // connection or name lookup, so nothing reaches a server.
+    let cfg = VaultCredStorePluginConfig {
+        address: "http://vault.example:8200".to_owned(),
+        token: Some(SecretString::from("t")),
+        ..VaultCredStorePluginConfig::default()
+    };
+    let transport = HttpTransport::from_config(&cfg).expect("builds");
+    let err = transport
+        .send(VaultRequest {
+            method: HttpMethod::Get,
+            url: "http://vault.example:8200/v1/secret/data/credstore/t/r".to_owned(),
+            json_body: None,
+            idempotent: true,
+        })
+        .await
+        .expect_err("must not be sent");
+    assert_eq!(err, TransportError::Other);
+}
+
+#[tokio::test]
 async fn token_source_is_reported_for_logging() {
     let cfg = VaultCredStorePluginConfig {
-        token: Some(VaultToken::from("t")),
+        token: Some(SecretString::from("t")),
         ..VaultCredStorePluginConfig::default()
     };
     assert_eq!(
@@ -492,7 +516,7 @@ async fn does_not_follow_redirects_with_token_or_body() {
 fn transport_with_limit(server: &MockServer, limit: usize) -> HttpTransport {
     let cfg = VaultCredStorePluginConfig {
         address: format!("http://127.0.0.1:{}", server.port()),
-        token: Some(VaultToken::from("test-token")),
+        token: Some(SecretString::from("test-token")),
         ..VaultCredStorePluginConfig::default()
     };
     HttpTransport::with_body_limit(&cfg, limit).expect("builds")
@@ -534,7 +558,7 @@ fn the_default_body_limit_is_ten_mebibytes() {
 fn https_config(tls: VaultTlsConfig) -> VaultCredStorePluginConfig {
     VaultCredStorePluginConfig {
         address: "https://vault.prod:8200".to_owned(),
-        token: Some(VaultToken::from("test-token")),
+        token: Some(SecretString::from("test-token")),
         tls: Some(tls),
         ..VaultCredStorePluginConfig::default()
     }
@@ -631,7 +655,7 @@ fn backoff_doubles_from_the_base_up_to_the_cap_with_jitter() {
 }
 
 #[test]
-fn too_many_requests_retries_only_idempotent_calls_and_retry_after_is_not_waited_for() {
+fn too_many_requests_retries_only_idempotent_calls_and_retry_after_is_honoured() {
     let cfg = retry_for(3, 100);
     assert!(cfg.always_retry.is_empty());
     for trigger in [
@@ -646,5 +670,8 @@ fn too_many_requests_retries_only_idempotent_calls_and_retry_after_is_not_waited
     ] {
         assert!(cfg.idempotent_retry.contains(&trigger), "{trigger:?}");
     }
-    assert!(cfg.ignore_retry_after);
+    // `Retry-After` sets the pause (capped by `toolkit-http` at the backoff
+    // ceiling); a retried response body is not drained.
+    assert!(!cfg.ignore_retry_after);
+    assert!(cfg.skip_drain_on_retry);
 }

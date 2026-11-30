@@ -98,6 +98,29 @@ impl FilterField for CredentialFilterField {
     }
 }
 
+/// The collection read's `$orderby` vocabulary (ADR-0005): `reference` only.
+/// A separate enum from [`CredentialFilterField`] so the published contract
+/// (`x-odata-orderby`) offers exactly what [`validate_orderby`] accepts.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CredentialOrderField {
+    Reference,
+}
+
+impl FilterField for CredentialOrderField {
+    const FIELDS: &'static [Self] = &[Self::Reference];
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Reference => "reference",
+        }
+    }
+
+    fn kind(&self) -> FieldKind {
+        FieldKind::String
+    }
+}
+
 /// `$select` allowlist (ADR-0004): the `Credential` field names plus
 /// `secret`.
 const SELECT_ALLOWLIST: &[&str] = &[
@@ -179,6 +202,19 @@ pub(crate) fn validate_secret_select(fields: &[String]) -> Result<(), DomainErro
                      expires_at, secret"
                 .to_owned(),
         });
+    }
+    Ok(())
+}
+
+/// The secret collection read's `$filter` rule: only `reference`, `type` and
+/// `expires_at`, the fields its `$select` may name. A predicate on `sharing`
+/// or `fallback` would disclose an administrative field to a caller holding
+/// `read_secret` alone, so it is `INVALID_FILTER`.
+pub(crate) fn validate_secret_filter(filter: &ParsedFilter) -> Result<(), DomainError> {
+    if filter.sharing_eq.is_some() || filter.fallback_eq.is_some() {
+        return Err(invalid_filter(
+            "on the secret collection, $filter may name only reference, type, expires_at",
+        ));
     }
     Ok(())
 }

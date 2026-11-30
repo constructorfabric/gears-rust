@@ -61,8 +61,8 @@ pub fn make_ctx(subject_id: Uuid, tenant_id: Uuid) -> SecurityContext {
 /// Permissive PDP fake: emits one `Eq` permit on the caller's
 /// `subject_tenant_id` (the slot the PEP populates) — the flat, pre-expanded
 /// shape a capability-less PEP receives (`AUTHZ_USAGE_SCENARIOS` S09–S11).
-/// The repo fakes ignore scope contents, so this only has to compile to a
-/// valid scope under `require_constraints(true)`.
+/// The repo fake applies this scope like the real repository: the
+/// own-tenant gate, and the row filter of writes and verifications.
 struct MockAuthZResolver;
 
 #[async_trait]
@@ -213,6 +213,39 @@ impl AuthZResolverApi for TypeAwareAuthZResolver {
             .push(request.resource.resource_type.clone());
         Ok(type_restricted_response(&request, &self.denied_types))
     }
+}
+
+/// PDP fake that permits every action, but only for a tenant that is not the
+/// caller's: the decision admits another tenant's rows, never the caller's
+/// own, so the own-tenant gate must refuse it.
+struct OtherTenantAuthZResolver;
+
+#[async_trait]
+impl AuthZResolverApi for OtherTenantAuthZResolver {
+    async fn evaluate(
+        &self,
+        _ctx: PlatformSecurityContext,
+        _request: EvaluationRequest,
+    ) -> Result<EvaluationResponse, CanonicalError> {
+        Ok(EvaluationResponse {
+            decision: true,
+            context: EvaluationResponseContext {
+                constraints: vec![Constraint {
+                    predicates: vec![Predicate::Eq(EqPredicate::new(
+                        pep_properties::OWNER_TENANT_ID,
+                        Uuid::new_v4(),
+                    ))],
+                }],
+                ..Default::default()
+            },
+        })
+    }
+}
+
+/// Enforcer whose permit covers only a tenant other than the caller's.
+#[must_use]
+pub fn other_tenant_enforcer() -> PolicyEnforcer {
+    PolicyEnforcer::new(Arc::new(OtherTenantAuthZResolver))
 }
 
 /// Enforcer excluding exactly the given credential-type ids; returns the
@@ -662,6 +695,9 @@ pub struct FakePlugin {
     put_persist_then_fail: Mutex<usize>,
     /// Number of upcoming `destroy` calls that fail.
     destroy_failures: Mutex<usize>,
+    /// Number of upcoming `destroy` calls that fail with a plain internal
+    /// error (not a refusal of the store).
+    destroy_internal_failures: Mutex<usize>,
     /// Number of upcoming `delete_key` calls that fail.
     delete_key_failures: Mutex<usize>,
     /// Number of upcoming `get` calls that report `Ok(None)` regardless of
@@ -702,6 +738,7 @@ impl FakePlugin {
             put_failures: Mutex::new(0),
             put_persist_then_fail: Mutex::new(0),
             destroy_failures: Mutex::new(0),
+            destroy_internal_failures: Mutex::new(0),
             delete_key_failures: Mutex::new(0),
             not_found_gets: Mutex::new(0),
             get_rejected,
@@ -798,6 +835,17 @@ impl FakePlugin {
     /// Panics if the internal mutex is poisoned.
     pub fn fail_next_destroys(&self, n: usize) {
         *self.destroy_failures.lock().expect("lock") += n;
+    }
+
+    /// Arrange for the next `n` `destroy` calls to fail with an internal
+    /// error, which is not a refusal of the store (`Unavailable`,
+    /// `CredentialsRejected`) and so does not stop a cleanup pass.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub fn fail_next_destroys_internal(&self, n: usize) {
+        *self.destroy_internal_failures.lock().expect("lock") += n;
     }
 
     /// Arrange for the next `n` `delete_key` calls to fail.
@@ -1115,6 +1163,11 @@ impl CredStorePluginDestroyerV2 for FakePlugin {
                 "destroy called on a plugin that does not support it",
             ));
         }
+        if Self::take_one(&self.destroy_internal_failures) {
+            return Err(CredStorePluginError::internal(
+                "simulated backend destroy internal failure",
+            ));
+        }
         if Self::take_one(&self.destroy_failures) {
             return Err(CredStorePluginError::unavailable(
                 "simulated backend destroy failure",
@@ -1193,7 +1246,12 @@ struct FakeIntent {
 /// In-memory [`SecretRepo`] replicating the real (transactional) semantics of
 /// each method, for domain-service unit tests.
 ///
-/// `scope_allows` controls the result of [`SecretRepo::scope_includes_tenant`].
+/// Scope handling follows the real repository: `scope_allows` is a switch
+/// on top of the scope's own tenant test in
+/// [`SecretRepo::scope_includes_tenant`]; own-row lookups, writes and
+/// verifications admit only the rows the scope admits; the reads of the
+/// resolution queries are unscoped by design (the service applies the scope
+/// to the record it serves).
 pub struct FakeSecretRepo {
     rows: Mutex<Vec<SecretRow>>,
     /// Every cleanup task a repo "transaction" ever recorded as a debt, in
@@ -1241,26 +1299,21 @@ pub struct FakeSecretRepo {
     /// sequential test cannot otherwise reproduce.
     force_switch_value_none: Mutex<usize>,
     /// One-shot hook for the read-races-a-switch scenario: after the *next*
-    /// `resolve_for_get` call whose result matches `row_id` returns (with the
-    /// pre-switch snapshot), atomically flips the stored row to
-    /// `new_value_version` (bumping its version) — so a second,
-    /// subsequently-issued `resolve_for_get` observes the post-switch row,
-    /// exactly like a concurrent writer's pointer switch landing between two
-    /// reads, without needing real concurrency.
+    /// `resolve_candidates` or `resolve_for_get` call whose result includes
+    /// `row_id` returns (with the pre-switch snapshot), atomically flips the
+    /// stored row to `new_value_version` (bumping its version) — so the
+    /// re-read after a store miss observes the post-switch row, exactly like
+    /// a concurrent writer's pointer switch landing between the two reads,
+    /// without needing real concurrency.
     pending_switch: Mutex<Option<PendingSwitch>>,
-    /// One-shot: after the next `resolve_for_get` that resolves to this row
-    /// id returns, the stored row is removed — a concurrent delete landing
-    /// before the read's re-read.
+    /// One-shot: after the next `resolve_candidates` or `resolve_for_get` that
+    /// returns this row id, the stored row is removed — a concurrent delete
+    /// landing before the read's re-read.
     pending_vanish: Mutex<Option<Uuid>>,
     /// One-shot: the next `resolve_for_get` returns the stored row with this
     /// id instead of its own answer — a concurrent change making the
     /// re-resolution land on another row than `resolve_candidates` saw.
     pending_redirect: Mutex<Option<Uuid>>,
-    /// One-shot: just before the next `resolve_for_get`, the stored row with
-    /// this id receives the value version and becomes `active` - a concurrent
-    /// write into an existing `declared` row landing after the read's first
-    /// resolution.
-    pending_activate: Mutex<Option<(Uuid, ValueVersion)>>,
     /// The `MetadataWrite` of the last `update_metadata` / `remove_value`
     /// call, for asserting which columns a service call names.
     last_metadata_write: Mutex<Option<MetadataWrite>>,
@@ -1300,6 +1353,14 @@ pub struct FakeSecretRepo {
     /// clamp, and that step 1 was skipped entirely (an empty vec here) when
     /// nothing was permitted.
     list_candidate_references_calls: Mutex<Vec<Option<Vec<Uuid>>>>,
+    /// How many `resolve_candidates` calls were made.
+    resolve_candidates_calls: AtomicUsize,
+    /// How many `resolve_for_get` calls were made.
+    resolve_for_get_calls: AtomicUsize,
+    /// How many `heal_failed_creates` calls were made (failed ones included).
+    heal_failed_creates_calls: AtomicUsize,
+    /// The `limit` of every `pending_debts` call, in call order.
+    pending_debts_limits: Mutex<Vec<u64>>,
 }
 
 /// Applies the columns `meta` names to `row`, leaving the others as stored.
@@ -1337,6 +1398,30 @@ impl FakeSecretRepo {
         *self.pending_sharing_change.lock().expect("lock") = Some((row_id, sharing));
     }
 
+    /// The one-shot hooks that land right after a read resolved the row
+    /// `row_id` (the pre-change snapshot is already returned to the caller):
+    /// a pointer switch (read-races-a-switch test support), then a delete.
+    fn apply_after_resolve_hooks(&self, row_id: Uuid) {
+        let mut pending = self.pending_switch.lock().expect("lock");
+        if pending.as_ref().is_some_and(|(id, ..)| *id == row_id) {
+            let (_, new_value_version) = pending.take().expect("checked Some above");
+            drop(pending);
+            let mut rows = self.rows.lock().expect("lock");
+            if let Some(stored) = rows.iter_mut().find(|x| x.id == row_id) {
+                stored.value_version = Some(new_value_version);
+                stored.version += 1;
+            }
+        } else {
+            drop(pending);
+        }
+        let mut pending = self.pending_vanish.lock().expect("lock");
+        if *pending == Some(row_id) {
+            pending.take();
+            drop(pending);
+            self.rows.lock().expect("lock").retain(|x| x.id != row_id);
+        }
+    }
+
     fn apply_pending_sharing_change(&self) {
         let pending = self.pending_sharing_change.lock().expect("lock").take();
         if let Some((id, sharing)) = pending
@@ -1371,7 +1456,6 @@ impl FakeSecretRepo {
             pending_switch: Mutex::new(None),
             pending_vanish: Mutex::new(None),
             pending_redirect: Mutex::new(None),
-            pending_activate: Mutex::new(None),
             last_metadata_write: Mutex::new(None),
             pending_sharing_change: Mutex::new(None),
             insert_active_fail_after_commit: Mutex::new(0),
@@ -1384,7 +1468,39 @@ impl FakeSecretRepo {
             force_delete_by_id_not_found: Mutex::new(0),
             force_verify_delete_not_found: Mutex::new(0),
             list_candidate_references_calls: Mutex::new(Vec::new()),
+            resolve_candidates_calls: AtomicUsize::new(0),
+            resolve_for_get_calls: AtomicUsize::new(0),
+            heal_failed_creates_calls: AtomicUsize::new(0),
+            pending_debts_limits: Mutex::new(Vec::new()),
         }
+    }
+
+    /// How many `resolve_candidates` calls were made.
+    #[must_use]
+    pub fn resolve_candidates_calls(&self) -> usize {
+        self.resolve_candidates_calls.load(Ordering::SeqCst)
+    }
+
+    /// How many `resolve_for_get` calls were made.
+    #[must_use]
+    pub fn resolve_for_get_calls(&self) -> usize {
+        self.resolve_for_get_calls.load(Ordering::SeqCst)
+    }
+
+    /// How many `heal_failed_creates` calls were made.
+    #[must_use]
+    pub fn heal_failed_creates_calls(&self) -> usize {
+        self.heal_failed_creates_calls.load(Ordering::SeqCst)
+    }
+
+    /// The `limit` of every `pending_debts` call, in call order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    #[must_use]
+    pub fn pending_debts_limits(&self) -> Vec<u64> {
+        self.pending_debts_limits.lock().expect("lock").clone()
     }
 
     #[must_use]
@@ -1515,10 +1631,10 @@ impl FakeSecretRepo {
         *self.force_switch_value_none.lock().expect("lock") += n;
     }
 
-    /// One-shot: once a `resolve_for_get` call resolves to `row_id`, flip
-    /// that stored row to `new_value_version` (row version bumped) right
-    /// after computing *that* call's (pre-switch) result — so the next
-    /// `resolve_for_get` call sees the post-switch row. See the field docs
+    /// One-shot: once a `resolve_candidates` or `resolve_for_get` call
+    /// returns `row_id`, flip that stored row to `new_value_version` (row
+    /// version bumped) right after computing *that* call's (pre-switch)
+    /// result — so the re-read sees the post-switch row. See the field docs
     /// on `pending_switch`.
     ///
     /// # Panics
@@ -1528,9 +1644,9 @@ impl FakeSecretRepo {
         *self.pending_switch.lock().expect("lock") = Some((row_id, new_value_version));
     }
 
-    /// One-shot: once a `resolve_for_get` call resolves to `row_id`, delete
-    /// that stored row right after computing that call's result, so the next
-    /// `resolve_for_get` finds the reference gone.
+    /// One-shot: once a `resolve_candidates` or `resolve_for_get` call
+    /// returns `row_id`, delete that stored row right after computing that
+    /// call's result, so the re-read finds the reference gone.
     ///
     /// # Panics
     ///
@@ -1547,18 +1663,6 @@ impl FakeSecretRepo {
     /// Panics if the internal mutex is poisoned.
     pub fn redirect_next_resolve_for_get(&self, row_id: Uuid) {
         *self.pending_redirect.lock().expect("lock") = Some(row_id);
-    }
-
-    /// One-shot: just before the next `resolve_for_get`, write `value_version`
-    /// into the stored row `row_id` in place (same `id`, status `active`), as
-    /// a concurrent write into a `declared` row would, after the read's first
-    /// resolution (`resolve_candidates`) already saw it value-less.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal mutex is poisoned.
-    pub fn activate_before_next_resolve_for_get(&self, row_id: Uuid, value_version: ValueVersion) {
-        *self.pending_activate.lock().expect("lock") = Some((row_id, value_version));
     }
 
     /// Arrange for the next `n` `delete_by_id` calls to report `NotFound`
@@ -1913,6 +2017,7 @@ impl FakeSecretRepo {
     )]
     fn apply_switch_value(
         &self,
+        scope: &AccessScope,
         id: Uuid,
         expected_version: i64,
         sharing: SharingMode,
@@ -1933,6 +2038,7 @@ impl FakeSecretRepo {
                 .find(|r| {
                     r.id == id
                         && matches!(r.status, SecretStatus::Active | SecretStatus::Declared)
+                        && Self::scope_admits_row(scope, r)
                         && r.version == expected_version
                 })
                 .map(|row| {
@@ -1981,13 +2087,16 @@ impl FakeSecretRepo {
     /// The state change of `delete_by_id`'s transaction.
     fn apply_delete(
         &self,
+        scope: &AccessScope,
         key: &StoreKey,
         expected_version: Option<i64>,
     ) -> Result<Vec<CleanupDebt>, DomainError> {
         let mut rows = self.rows.lock().expect("lock");
-        let idx = rows
-            .iter()
-            .position(|r| r.id == key.record_id && expected_version.is_none_or(|v| r.version == v));
+        let idx = rows.iter().position(|r| {
+            r.id == key.record_id
+                && Self::scope_admits_row(scope, r)
+                && expected_version.is_none_or(|v| r.version == v)
+        });
         let Some(idx) = idx else {
             return Err(DomainError::NotFound);
         };
@@ -2067,6 +2176,16 @@ impl FakeSecretRepo {
     /// type and reference). A constraint admits a row when every filter does;
     /// constraints are OR-ed; an unknown property admits nothing.
     fn scope_admits_row(scope: &AccessScope, row: &SecretRow) -> bool {
+        Self::scope_admits_parts(scope, row.tenant_id, row.secret_type_uuid, &row.reference)
+    }
+
+    /// [`Self::scope_admits_row`] for the three properties a row is judged by.
+    fn scope_admits_parts(
+        scope: &AccessScope,
+        tenant: TenantId,
+        secret_type_uuid: Uuid,
+        reference: &str,
+    ) -> bool {
         if scope.is_unconstrained() {
             return true;
         }
@@ -2074,17 +2193,35 @@ impl FakeSecretRepo {
             c.filters().iter().all(|f| {
                 if f.property() == crate::domain::authz::REFERENCE_PROP {
                     return f.values().iter().any(
-                        |v| matches!(v, toolkit_security::ScopeValue::String(s) if *s == row.reference),
+                        |v| matches!(v, toolkit_security::ScopeValue::String(s) if s == reference),
                     );
                 }
                 let wanted = match f.property() {
-                    p if p == pep_properties::OWNER_TENANT_ID => row.tenant_id.0,
-                    p if p == crate::domain::authz::SECRET_TYPE_PROP => row.secret_type_uuid,
+                    p if p == pep_properties::OWNER_TENANT_ID => tenant.0,
+                    p if p == crate::domain::authz::SECRET_TYPE_PROP => secret_type_uuid,
                     _ => return false,
                 };
                 f.values().iter().any(|v| v.as_uuid() == Some(wanted))
             })
         })
+    }
+
+    /// The in-memory scope check of an insert (`scope_with_model` in the real
+    /// repository): a refusal is an internal error, a caller bug, since only
+    /// the PDP decision in the service yields 403.
+    fn check_insert_scope(
+        scope: &AccessScope,
+        tenant: TenantId,
+        secret_type_uuid: Uuid,
+        reference: &SecretRef,
+    ) -> Result<(), DomainError> {
+        if Self::scope_admits_parts(scope, tenant, secret_type_uuid, reference.as_ref()) {
+            Ok(())
+        } else {
+            Err(DomainError::internal(
+                "unexpected access denied in credstore repo: the scope does not admit the new row",
+            ))
+        }
     }
 
     /// Resolution-eligible (ADR-0008, Resolution): `active` (expired or not —
@@ -2137,14 +2274,8 @@ impl SecretRepo for FakeSecretRepo {
         key: &SecretRef,
         chain: &[Uuid],
     ) -> Result<Option<SecretRow>, DomainError> {
-        let activate = self.pending_activate.lock().expect("lock").take();
-        let mut rows = self.rows.lock().expect("lock");
-        if let Some((id, value_version)) = activate
-            && let Some(stored) = rows.iter_mut().find(|r| r.id == id)
-        {
-            stored.value_version = Some(value_version);
-            stored.status = SecretStatus::Active;
-        }
+        self.resolve_for_get_calls.fetch_add(1, Ordering::SeqCst);
+        let rows = self.rows.lock().expect("lock");
         let key_str = key.as_ref();
 
         let pos = |t: Uuid| chain.iter().position(|c| *c == t).unwrap_or(usize::MAX);
@@ -2155,7 +2286,9 @@ impl SecretRepo for FakeSecretRepo {
                     && r.reference == key_str
                     && chain.contains(&r.tenant_id.0)
                     && match r.sharing {
-                        SharingMode::Private => r.owner_id.0 == subject.0,
+                        SharingMode::Private => {
+                            r.tenant_id == req_tenant && r.owner_id.0 == subject.0
+                        }
                         SharingMode::Tenant => r.tenant_id == req_tenant,
                         SharingMode::Shared => true,
                     }
@@ -2173,28 +2306,8 @@ impl SecretRepo for FakeSecretRepo {
         .map(|r| self.with_flags(r));
         drop(rows);
 
-        // Apply a one-shot pending switch (read-races-a-switch test support):
-        // this call's result stays the pre-switch snapshot, but the stored
-        // row is mutated now, so the *next* resolve_for_get sees the switch.
         if let Some(r) = &result {
-            let mut pending = self.pending_switch.lock().expect("lock");
-            if pending.as_ref().is_some_and(|(row_id, ..)| *row_id == r.id) {
-                let (_, new_value_version) = pending.take().expect("checked Some above");
-                drop(pending);
-                let mut rows = self.rows.lock().expect("lock");
-                if let Some(stored) = rows.iter_mut().find(|x| x.id == r.id) {
-                    stored.value_version = Some(new_value_version);
-                    stored.version += 1;
-                }
-            }
-        }
-        if let Some(r) = &result {
-            let mut pending = self.pending_vanish.lock().expect("lock");
-            if *pending == Some(r.id) {
-                pending.take();
-                drop(pending);
-                self.rows.lock().expect("lock").retain(|x| x.id != r.id);
-            }
+            self.apply_after_resolve_hooks(r.id);
         }
         Ok(result)
     }
@@ -2230,9 +2343,10 @@ impl SecretRepo for FakeSecretRepo {
         key: &SecretRef,
         chain: &[Uuid],
     ) -> Result<Vec<SecretRow>, DomainError> {
+        self.resolve_candidates_calls.fetch_add(1, Ordering::SeqCst);
         let rows = self.rows.lock().expect("lock");
         let key_str = key.as_ref();
-        let candidates = rows
+        let candidates: Vec<SecretRow> = rows
             .iter()
             .filter(|r| {
                 r.reference == key_str
@@ -2247,7 +2361,15 @@ impl SecretRepo for FakeSecretRepo {
                     }
             })
             .cloned()
+            .map(|r| self.with_flags(r))
             .collect();
+        drop(rows);
+        // The first resolution of a read: the one-shot hooks of a concurrent
+        // change that lands right after it (the real read has no second
+        // resolution unless the store misses).
+        for row in &candidates {
+            self.apply_after_resolve_hooks(row.id);
+        }
         Ok(candidates)
     }
 
@@ -2303,10 +2425,10 @@ impl SecretRepo for FakeSecretRepo {
 
     async fn scope_includes_tenant(
         &self,
-        _scope: &AccessScope,
-        _tenant: Uuid,
+        scope: &AccessScope,
+        tenant: Uuid,
     ) -> Result<bool, DomainError> {
-        Ok(self.scope_allows)
+        Ok(self.scope_allows && crate::domain::authz::scope_admits_tenant(scope, tenant))
     }
 
     async fn list_tenants_with_other_type(
@@ -2412,10 +2534,11 @@ impl SecretRepo for FakeSecretRepo {
 
     async fn insert_active(
         &self,
-        _scope: &AccessScope,
+        scope: &AccessScope,
         new: &NewSecret,
         attempt: &WriteAttempt,
     ) -> Result<IntentCommit<()>, DomainError> {
+        Self::check_insert_scope(scope, new.tenant_id, new.secret_type_uuid, &new.reference)?;
         // A failure models an ambiguous tx1: nothing is applied here, the
         // intent stays.
         self.before_commit();
@@ -2432,9 +2555,10 @@ impl SecretRepo for FakeSecretRepo {
     }
     async fn insert_declared(
         &self,
-        _scope: &AccessScope,
+        scope: &AccessScope,
         new: &NewDeclaredSecret,
     ) -> Result<(), DomainError> {
+        Self::check_insert_scope(scope, new.tenant_id, new.secret_type_uuid, &new.reference)?;
         let mut rows = self.rows.lock().expect("lock");
         let conflict = rows.iter().any(|r| {
             r.tenant_id == new.tenant_id
@@ -2473,7 +2597,7 @@ impl SecretRepo for FakeSecretRepo {
     )]
     async fn switch_value(
         &self,
-        _scope: &AccessScope,
+        scope: &AccessScope,
         id: Uuid,
         expected_version: i64,
         sharing: SharingMode,
@@ -2489,6 +2613,7 @@ impl SecretRepo for FakeSecretRepo {
             return Err(DomainError::internal("simulated switch_value failure"));
         }
         let out = self.apply_switch_value(
+            scope,
             id,
             expected_version,
             sharing,
@@ -2510,6 +2635,8 @@ impl SecretRepo for FakeSecretRepo {
         tenant: TenantId,
         reference: &SecretRef,
     ) -> Result<HealedCreates, DomainError> {
+        self.heal_failed_creates_calls
+            .fetch_add(1, Ordering::SeqCst);
         if Self::take_failure(&self.heal_failures) {
             return Err(DomainError::internal(
                 "simulated heal_failed_creates failure",
@@ -2551,13 +2678,19 @@ impl SecretRepo for FakeSecretRepo {
         })
     }
 
-    async fn pending_debts(&self, key: &StoreKey) -> Result<Vec<CleanupDebt>, DomainError> {
+    async fn pending_debts(
+        &self,
+        key: &StoreKey,
+        limit: u64,
+    ) -> Result<Vec<CleanupDebt>, DomainError> {
+        self.pending_debts_limits.lock().expect("lock").push(limit);
         Ok(self
             .debts
             .lock()
             .expect("lock")
             .iter()
             .filter(|d| d.task.key() == key)
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
             .cloned()
             .collect())
     }
@@ -2569,7 +2702,7 @@ impl SecretRepo for FakeSecretRepo {
 
     async fn update_metadata(
         &self,
-        _scope: &AccessScope,
+        scope: &AccessScope,
         id: Uuid,
         expected_version: Option<i64>,
         meta: MetadataWrite,
@@ -2577,9 +2710,11 @@ impl SecretRepo for FakeSecretRepo {
         *self.last_metadata_write.lock().expect("lock") = Some(meta);
         self.apply_pending_sharing_change();
         let mut rows = self.rows.lock().expect("lock");
-        let row = rows
-            .iter_mut()
-            .find(|r| r.id == id && expected_version.is_none_or(|v| r.version == v));
+        let row = rows.iter_mut().find(|r| {
+            r.id == id
+                && Self::scope_admits_row(scope, r)
+                && expected_version.is_none_or(|v| r.version == v)
+        });
         let Some(row) = row else {
             return Ok(None);
         };
@@ -2591,7 +2726,7 @@ impl SecretRepo for FakeSecretRepo {
 
     async fn remove_value(
         &self,
-        _scope: &AccessScope,
+        scope: &AccessScope,
         id: Uuid,
         expected_version: Option<i64>,
         meta: MetadataWrite,
@@ -2600,9 +2735,11 @@ impl SecretRepo for FakeSecretRepo {
         *self.last_metadata_write.lock().expect("lock") = Some(meta);
         self.apply_pending_sharing_change();
         let mut rows = self.rows.lock().expect("lock");
-        let row = rows
-            .iter_mut()
-            .find(|r| r.id == id && expected_version.is_none_or(|v| r.version == v));
+        let row = rows.iter_mut().find(|r| {
+            r.id == id
+                && Self::scope_admits_row(scope, r)
+                && expected_version.is_none_or(|v| r.version == v)
+        });
         let Some(row) = row else {
             return Ok(None);
         };
@@ -2625,7 +2762,7 @@ impl SecretRepo for FakeSecretRepo {
 
     async fn delete_by_id(
         &self,
-        _scope: &AccessScope,
+        scope: &AccessScope,
         key: &StoreKey,
         expected_version: Option<i64>,
     ) -> Result<Vec<CleanupDebt>, DomainError> {
@@ -2642,7 +2779,7 @@ impl SecretRepo for FakeSecretRepo {
         if Self::take_failure(&self.delete_failures) {
             return Err(DomainError::internal("simulated delete failure"));
         }
-        let debts = self.apply_delete(key, expected_version)?;
+        let debts = self.apply_delete(scope, key, expected_version)?;
         if Self::take_failure(&self.delete_fail_after_commit) {
             return Err(DomainError::internal(
                 "simulated delete failure after the commit",
@@ -2653,7 +2790,7 @@ impl SecretRepo for FakeSecretRepo {
 
     async fn verify_insert_active(
         &self,
-        _scope: &AccessScope,
+        scope: &AccessScope,
         new: &NewSecret,
         attempt: &WriteAttempt,
     ) -> Result<WriteVerification<()>, DomainError> {
@@ -2666,6 +2803,7 @@ impl SecretRepo for FakeSecretRepo {
             .iter()
             .any(|i| i.attempt_id == attempt.attempt_id);
         if intent_present {
+            Self::check_insert_scope(scope, new.tenant_id, new.secret_type_uuid, &new.reference)?;
             return Ok(WriteVerification::Retried(
                 self.apply_insert_active(new, attempt),
             ));
@@ -2693,7 +2831,7 @@ impl SecretRepo for FakeSecretRepo {
     )]
     async fn verify_switch_value(
         &self,
-        _scope: &AccessScope,
+        scope: &AccessScope,
         id: Uuid,
         expected_version: i64,
         sharing: SharingMode,
@@ -2711,6 +2849,7 @@ impl SecretRepo for FakeSecretRepo {
             .any(|i| i.attempt_id == attempt.attempt_id);
         if intent_present {
             return Ok(WriteVerification::Retried(self.apply_switch_value(
+                scope,
                 id,
                 expected_version,
                 sharing,
@@ -2739,7 +2878,7 @@ impl SecretRepo for FakeSecretRepo {
 
     async fn verify_delete(
         &self,
-        _scope: &AccessScope,
+        scope: &AccessScope,
         key: &StoreKey,
         expected_version: Option<i64>,
     ) -> Result<DeleteVerification, DomainError> {
@@ -2754,14 +2893,16 @@ impl SecretRepo for FakeSecretRepo {
         let Some(row) = row else {
             return Ok(DeleteVerification::Committed);
         };
-        if Self::take_failure(&self.force_verify_delete_not_found) {
+        if Self::take_failure(&self.force_verify_delete_not_found)
+            || !Self::scope_admits_row(scope, &row)
+        {
             return Ok(DeleteVerification::NotFound);
         }
         if expected_version.is_some_and(|v| row.version != v) {
             return Ok(DeleteVerification::PreconditionFailed);
         }
         Ok(DeleteVerification::Retried {
-            debts: self.apply_delete(key, expected_version)?,
+            debts: self.apply_delete(scope, key, expected_version)?,
         })
     }
 }

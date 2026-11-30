@@ -1,11 +1,13 @@
 // Created: 2026-09-23 by Constructor Tech
 // Updated: 2026-10-06 by Constructor Tech
+use secrecy::{ExposeSecret, SecretString};
+
 use super::*;
 
 /// A configuration that passes `validate`: the defaults plus an inline token.
 fn valid() -> VaultCredStorePluginConfig {
     VaultCredStorePluginConfig {
-        token: Some(VaultToken::from("s.token")),
+        token: Some(SecretString::from("s.token")),
         ..VaultCredStorePluginConfig::default()
     }
 }
@@ -27,7 +29,6 @@ fn config_defaults_are_applied() {
     assert_eq!(cfg.address, "http://127.0.0.1:8200");
     assert!(cfg.token.is_none());
     assert!(cfg.token_file.is_none());
-    assert!(cfg.token_env.is_none());
     assert_eq!(cfg.mount, "secret");
     assert_eq!(cfg.path_prefix, "credstore");
     assert_eq!(cfg.namespace, None);
@@ -55,7 +56,10 @@ retry:
     assert_eq!(cfg.vendor, "acme");
     assert_eq!(cfg.priority, 5);
     assert_eq!(cfg.address, "https://vault.internal:8200");
-    assert_eq!(cfg.token.as_ref().map(VaultToken::expose), Some("s.abc123"));
+    assert_eq!(
+        cfg.token.as_ref().map(ExposeSecret::expose_secret),
+        Some("s.abc123")
+    );
     assert_eq!(cfg.mount, "kv");
     assert_eq!(cfg.path_prefix, "cred");
     assert_eq!(cfg.namespace.as_deref(), Some("team-a"));
@@ -100,7 +104,7 @@ fn expand_vars_expands_token_placeholder() {
             let mut cfg = parse(r#"token: "${VAULT_CREDSTORE_PLUGIN_TEST_TOKEN}""#);
             cfg.expand_vars().expect("expand_vars should resolve");
             assert_eq!(
-                cfg.token.as_ref().map(VaultToken::expose),
+                cfg.token.as_ref().map(ExposeSecret::expose_secret),
                 Some("s.expanded-token")
             );
         },
@@ -122,11 +126,10 @@ fn expand_vars_expands_token_file_placeholder() {
 }
 
 #[test]
-fn token_env_is_a_name_and_is_not_expanded() {
-    use toolkit::var_expand::ExpandVars;
-    let mut cfg = parse(r#"token_env: "VAULT_TOKEN""#);
-    cfg.expand_vars().expect("nothing to expand");
-    assert_eq!(cfg.token_env.as_deref(), Some("VAULT_TOKEN"));
+fn token_env_key_is_rejected() {
+    let parsed: Result<VaultCredStorePluginConfig, _> =
+        serde_saphyr::from_str("token_env: \"VAULT_TOKEN\"\n");
+    assert!(parsed.is_err());
 }
 
 #[test]
@@ -134,7 +137,7 @@ fn debug_does_not_leak_token() {
     let cfg = parse(r#"token: "s.super-secret-token""#);
     let dbg = format!("{cfg:?}");
     assert!(!dbg.contains("s.super-secret-token"));
-    assert!(dbg.contains("<redacted>"));
+    assert!(dbg.contains("REDACTED"));
 }
 
 // -- validation: token source ------------------------------------------------
@@ -148,12 +151,6 @@ fn each_single_token_source_is_valid() {
         ..VaultCredStorePluginConfig::default()
     };
     file.validate().expect("token_file");
-
-    let env = VaultCredStorePluginConfig {
-        token_env: Some("VAULT_TOKEN".to_owned()),
-        ..VaultCredStorePluginConfig::default()
-    };
-    env.validate().expect("token_env");
 }
 
 #[test]
@@ -172,19 +169,12 @@ fn more_than_one_token_source_is_rejected() {
     let msg = rejection(&both);
     assert!(msg.contains("exactly one of"), "{msg}");
     assert!(msg.contains("token, token_file"), "{msg}");
-
-    let all = VaultCredStorePluginConfig {
-        token_file: Some("/t".to_owned()),
-        token_env: Some("X".to_owned()),
-        ..valid()
-    };
-    assert!(rejection(&all).contains("token, token_file, token_env"));
 }
 
 #[test]
 fn empty_token_sources_are_rejected() {
     let token = VaultCredStorePluginConfig {
-        token: Some(VaultToken::from("  ")),
+        token: Some(SecretString::from("  ")),
         ..VaultCredStorePluginConfig::default()
     };
     assert!(rejection(&token).contains("`token` is empty"));
@@ -194,18 +184,12 @@ fn empty_token_sources_are_rejected() {
         ..VaultCredStorePluginConfig::default()
     };
     assert!(rejection(&file).contains("`token_file` is empty"));
-
-    let env = VaultCredStorePluginConfig {
-        token_env: Some(" ".to_owned()),
-        ..VaultCredStorePluginConfig::default()
-    };
-    assert!(rejection(&env).contains("`token_env` is empty"));
 }
 
 #[test]
 fn validation_errors_never_contain_the_token() {
     let cfg = VaultCredStorePluginConfig {
-        token: Some(VaultToken::from("s.super-secret-token")),
+        token: Some(SecretString::from("s.super-secret-token")),
         token_file: Some("/t".to_owned()),
         mount: "/bad/".to_owned(),
         ..VaultCredStorePluginConfig::default()
@@ -236,6 +220,22 @@ fn address_must_be_an_http_url() {
             ..valid()
         };
         cfg.validate().expect(good);
+    }
+}
+
+#[test]
+fn address_with_user_info_is_rejected() {
+    for bad in ["https://user:pw@vault:8200", "http://user@127.0.0.1:8200"] {
+        let cfg = VaultCredStorePluginConfig {
+            address: bad.to_owned(),
+            ..valid()
+        };
+        let msg = rejection(&cfg);
+        assert!(
+            msg.contains("must not carry user info"),
+            "address {bad:?}: {msg}"
+        );
+        assert!(!msg.contains("pw"), "{msg}");
     }
 }
 

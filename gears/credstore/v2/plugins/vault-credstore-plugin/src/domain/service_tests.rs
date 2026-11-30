@@ -6,10 +6,11 @@ use credstore_sdk::{
     CredStorePluginError, DestroySelector, SecretValue, StoreKey, TenantId, ValueVersion,
 };
 use httpmock::prelude::*;
+use secrecy::SecretString;
 use uuid::Uuid;
 
 use super::*;
-use crate::config::{RetryConfig, VaultCredStorePluginConfig, VaultToken};
+use crate::config::{RetryConfig, VaultCredStorePluginConfig};
 use crate::domain::test_ext::PluginErrorExt as _;
 use crate::infra::http::HttpTransport;
 
@@ -24,7 +25,7 @@ fn service_from(cfg: &VaultCredStorePluginConfig) -> Service {
 fn config_for(server: &MockServer) -> VaultCredStorePluginConfig {
     VaultCredStorePluginConfig {
         address: format!("http://127.0.0.1:{}", server.port()),
-        token: Some(VaultToken::from("test-token")),
+        token: Some(SecretString::from("test-token")),
         mount: "secret".to_owned(),
         path_prefix: "credstore".to_owned(),
         // Real backoff, but short: retries are exercised without slowing the suite.
@@ -357,7 +358,7 @@ async fn connection_failure_maps_to_service_unavailable() {
     // Nothing listening on this port - connect must fail.
     let cfg = VaultCredStorePluginConfig {
         address: "http://127.0.0.1:1".to_owned(),
-        token: Some(VaultToken::from("test-token")),
+        token: Some(SecretString::from("test-token")),
         timeout_secs: 2,
         retry: RetryConfig {
             max_attempts: 2,
@@ -480,7 +481,15 @@ async fn retry_after_header_reaches_the_error() {
             .path_includes("/v1/secret/metadata/credstore/");
         then.status(429).header("Retry-After", "9");
     });
-    let svc = service_from(&config_for(&server));
+    // One attempt: nothing is repeated, so there is no pause to wait for.
+    let cfg = VaultCredStorePluginConfig {
+        retry: RetryConfig {
+            max_attempts: 1,
+            base_delay_ms: 1,
+        },
+        ..config_for(&server)
+    };
+    let svc = service_from(&cfg);
     let err = svc.delete_key_value(&key()).await.unwrap_err();
     assert!(err.is_unavailable());
     assert_eq!(err.retry_after().map(|d| d.as_secs()), Some(9));

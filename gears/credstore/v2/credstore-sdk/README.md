@@ -70,7 +70,8 @@ and its optional secret (ADR-0004, ADR-0007):
   `cursor`) over credential records and returns metadata only (`Credential`),
   under `list`; `select` naming `secret` is `INVALID_SELECT`
 - `list_secrets`: the secret collection read, same query, paginated the same
-  way (ADR-0005), under `read_secret` alone; each item (`SecretListItem`)
+  way (ADR-0005), under `read_secret` alone; `filter` may name only `reference`,
+  `type` and `expires_at` (`sharing` or `fallback` is `INVALID_FILTER`); each item (`SecretListItem`)
   carries `reference`, `secret_type`, `expires_at` and `secret` and nothing
   administrative; `select` is optional and may name only `reference`, `type`,
   `expires_at` and `secret`; records of a type the caller may not `read_secret`

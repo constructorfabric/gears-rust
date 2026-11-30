@@ -35,14 +35,15 @@ All versions of a record live under one KV v2 path:
 `get`, `delete_key` and `destroy` are retried by `toolkit-http` with bounded
 exponential backoff on transient failures (a `destroy` `POST` carries an
 `Idempotency-Key` header for this); `put` (both of its calls) is sent at most
-once. The `Retry-After` of the last response is passed on in the error, not
-waited for.
+once. A `Retry-After` from Vault sets the pause between attempts, but never
+above 2 s; the one of the last response is also passed on in the error (capped
+at 5 minutes).
 
 ## Authentication
 
-A Vault token, from exactly one of: `token` (inline, `${VAR}` is expanded),
-`token_file` (for example the sink of a Vault Agent sidecar) or `token_env`
-(the name of an environment variable). When Vault answers `403` the token
+A Vault token, from exactly one of: `token` (inline, `${VAR}` is expanded, so
+a token held in an environment variable is `token: "${VAULT_TOKEN}"`) or
+`token_file` (for example the sink of a Vault Agent sidecar). When Vault answers `403` the token
 source is re-read once and the request is retried once with the new token, so
 a rotated `token_file` is picked up without a restart. There is no login
 method, no renewal loop and no background task. The token is never logged and
@@ -90,10 +91,9 @@ gears:
       vendor: "openbao"           # default; selects this plugin as the credstore backend
       priority: 100               # default
       address: "https://vault.internal:8200"
-      # Exactly one of the three token sources:
+      # Exactly one of the two token sources:
       token_file: "/vault/secrets/token"   # re-read after a 403
       # token: "${VAULT_TOKEN}"            # inline; ${VAR} is expanded from the environment
-      # token_env: "VAULT_TOKEN"           # name of the variable, read at startup
       mount: "secret"             # default; a KV v2 mount
       path_prefix: "credstore"    # default
       namespace: null             # optional; sent as X-Vault-Namespace when set
@@ -107,10 +107,16 @@ gears:
         base_delay_ms: 100        # default; 1..=2000, doubles per attempt, capped at 2 s
 ```
 
+The `retry` block applies to `get`, `delete_key` and `destroy`. A failed
+attempt is repeated on a dropped or refused connection, a timeout, and the
+statuses `408`, `429`, `500`, `502`, `503` and `504`; any other status
+(`501`, `507`, `4xx`) is final. A `Retry-After` header sets the pause, capped
+at 2 s.
+
 Unknown keys are rejected. `https://` is accepted for any host; `http://` only
 for a loopback host (`localhost`, `127.0.0.0/8`, `::1`), for example a Vault
 Agent on the same machine or a dev server, and any other `http://` address is a
-configuration error. The `tls` section is for an `https://` address: `ca_file`
+configuration error. The address must not carry user info (`user:password@`). The `tls` section is for an `https://` address: `ca_file`
 adds a CA bundle (PEM) to the platform's trust roots, and `client_cert_file`
 with `client_key_file` (both or neither) enables mutual TLS. The files are
 read when the plugin starts, and an unreadable one stops the start. Redirects

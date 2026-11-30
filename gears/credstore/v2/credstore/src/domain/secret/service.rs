@@ -55,6 +55,27 @@ use crate::domain::secret::typing;
 /// tenants holding a reference with another type.
 const DESCENDANT_CHECK_PAGE: u64 = 100;
 
+/// The most pending debts of one record a single heal-on-access pass
+/// executes, oldest first. Every debt is one store call made while the
+/// request waits (a plugin's own timeout is seconds), so the pass is bounded
+/// instead of draining a record that piled up debts in one request; a record
+/// with more keeps the rest for its next access. Ten covers the debts one
+/// write or removal records (at most a few) several times over.
+pub(crate) const HEAL_DEBTS_PER_PASS: u64 = 10;
+
+/// How executing one cleanup debt ended, for the pass that runs several.
+#[domain_model]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DebtOutcome {
+    /// Executed and its row deleted (or nothing to execute).
+    Done,
+    /// This debt failed (an error that is not a refusal); the next may work.
+    Failed,
+    /// The store refused (unavailable, or it rejected the plugin's
+    /// credentials): the rest of the pass would meet the same.
+    StoreRefused,
+}
+
 /// Collection-read settings (`Service::list`, ADR-0005/ADR-0004), from
 /// `ListCfg`: the page-size cap (`limit`/`$top`).
 #[domain_model]
@@ -401,16 +422,13 @@ impl Service {
         fields: Option<&[String]>,
         bound: Option<TenantId>,
     ) -> Result<Option<CredentialItem>, DomainError> {
-        let result = self.read_item(ctx, key, fields, bound).await;
-        // Heal on access: a point read of a reference also heals the failed
-        // creates of that reference (expired intents whose record has no
-        // row), best effort and after the answer is known.
-        self.heal_failed_creates(TenantId(ctx.subject_tenant_id()), key)
-            .await;
-        result
+        self.read_item(ctx, key, fields, bound).await
     }
 
-    /// The body of [`Self::get_item`], before the failed-create heal.
+    /// The body of [`Self::get_item`]. Heal on access: a read that finds no
+    /// row for the reference heals the failed creates of that reference
+    /// (expired intents whose record has no row), and a read that serves a
+    /// secret executes the pending debts of the rows it read from.
     async fn read_item(
         &self,
         ctx: &SecurityContext,
@@ -473,7 +491,11 @@ impl Service {
         // Choose the decisive row unclamped, then the record the caller sees
         // (own row, else the decisive one) - shared with the collection read.
         let Some(reduced) = reduce::reduce_reference(&candidates, req, subject, &chain) else {
-            // Nothing resolves and the caller holds no row at all.
+            // Nothing resolves and the caller holds no row at all. A miss
+            // is also where a failed create of the reference shows: heal it
+            // (a read that found the record needs no such lookup, and a
+            // write heals failed creates on its own path).
+            self.heal_failed_creates(req, key).await;
             if need_read_secret {
                 self.metrics.read_outcome(ReadOutcome::Miss);
             }
@@ -520,14 +542,21 @@ impl Service {
         };
 
         // Read the value only when it was asked for and the decisive row
-        // (of the effective record's type) actually has one. This
-        // re-resolves the row through `resolve_for_get` — the same single
-        // targeted query `get_secret`'s classic implementation issued — and
-        // carries this read's retry-once protocol (ADR-0006 §6.2); the
-        // re-resolved row must be the expected one (same id), else the read
-        // is a miss, so a concurrent switch can never serve a row the
-        // authorization and the type rule were not evaluated on.
+        // (of the effective record's type) actually has one. The row is the
+        // one the single candidate query returned, the very row the
+        // authorization and the type rule were evaluated on; the read carries
+        // the retry-once protocol (ADR-0006 §6.2), whose re-read must find
+        // the same row (same id), else the read is a miss, so a concurrent
+        // switch can never serve a row they were not evaluated on.
         let secret = if need_read_secret {
+            // Heal on access: the caller's own row (a `declared` one has no
+            // value, so no value read heals it) may carry pending debts too.
+            if let Some(own_row) = own
+                && own_row.heal.debts
+                && value_row.is_none_or(|v| v.id != own_row.id)
+            {
+                self.heal_record_debts(&own_row.store_key()).await;
+            }
             if let Some(row) = value_row {
                 // The bound is judged on the row the value comes from (not the
                 // caller's own `effective` row), on the full chain, before the
@@ -561,7 +590,7 @@ impl Service {
                         key,
                         &chain,
                         &credential.secret_type,
-                        row.id,
+                        row,
                     )
                     .await?
                 }
@@ -599,17 +628,16 @@ impl Service {
             .unwrap_or(usize::MAX)
     }
 
-    /// The authorized value read of a point read: re-resolve the winning
-    /// row, read its value, and report the result to the audit sink. A
-    /// secret actually returned is audited as a success; an error after
-    /// authorization that follows a resolved record as a failure. A miss
-    /// (nothing, a value-less winner, or a re-read that finds the row gone or
-    /// a row other than `expected_id`, the decisive row of the effective
-    /// record's type the caller authorized - 404) discloses nothing and is
-    /// not audited.
+    /// The authorized value read of a point read: read the value of the
+    /// decisive row the candidate query returned, and report the result to
+    /// the audit sink. A secret actually returned is audited as a success;
+    /// an error after authorization that follows a resolved record as a
+    /// failure. A miss (a re-read, after the store reported the version
+    /// gone, that finds the row gone or a row other than the decisive one the
+    /// caller authorized - 404) discloses nothing and is not audited.
     #[allow(
         clippy::too_many_arguments,
-        reason = "the resolve_for_get key, the audit type and the expected decisive row id"
+        reason = "the identity and chain of the re-read, the audit type and the decisive row"
     )]
     async fn read_secret_audited(
         &self,
@@ -619,54 +647,36 @@ impl Service {
         key: &SecretRef,
         chain: &[Uuid],
         secret_type: &str,
-        expected_id: Uuid,
+        row: &SecretRow,
     ) -> Result<Option<SecretValue>, DomainError> {
-        let mut debts_of = None;
         let read = async {
-            let value_row = self.repo.resolve_for_get(req, subject, key, chain).await?;
-            // Re-resolution guard: the row served must be the very row the
-            // authorization and the type rule were evaluated on. A type and a
-            // reference are immutable, so the same id implies the same type;
-            // anything else (a concurrent switch) is a miss, nothing audited.
-            if value_row.as_ref().is_none_or(|row| row.id != expected_id) {
-                self.metrics.read_outcome(ReadOutcome::Miss);
-                return Ok(None);
-            }
-            if let Some(row) = value_row.as_ref().filter(|row| row.heal.debts) {
-                debts_of = Some(row.store_key());
-            }
             // Expiry applies to the secret: the decisive record is expired,
             // so its secret is never served and resolution does not continue
             // to an ancestor's value. The caller is already authorized, so
             // this is safe to disclose (and is audited as a failed read).
-            if value_row
-                .as_ref()
-                .is_some_and(|row| row.is_expired(OffsetDateTime::now_utc()))
-            {
+            if row.is_expired(OffsetDateTime::now_utc()) {
                 self.metrics.read_outcome(ReadOutcome::Expired);
                 return Err(DomainError::SecretExpired);
             }
-            match &value_row {
-                Some(row) if row.value_version.is_some() => {
-                    let plugin = self.plugins.resolve().await?;
-                    self.read_value_for_row(&plugin, ctx, req, subject, key, chain, row)
-                        .await
-                }
-                _ => {
-                    // No winning row, or a value-less (declared/suppressed)
-                    // one: nothing to read, and `read_value_for_row` was
-                    // never called, so the miss is not yet recorded.
-                    self.metrics.read_outcome(ReadOutcome::Miss);
-                    Ok(None)
-                }
+            if row.value_version.is_some() {
+                let plugin = self.plugins.resolve().await?;
+                self.read_value_for_row(&plugin, ctx, req, subject, key, chain, row)
+                    .await
+            } else {
+                // A value-less (declared/suppressed) row: nothing to read,
+                // and `read_value_for_row` was never called, so the miss is
+                // not yet recorded.
+                self.metrics.read_outcome(ReadOutcome::Miss);
+                Ok(None)
             }
         }
         .await;
-        // Heal on access: the record has pending debts; execute them best
-        // effort now that the read is done, so a debt never delays or alters
-        // the reply.
-        if let Some(record) = debts_of {
-            self.heal_record_debts(&record).await;
+        // Heal on access: the record has pending debts; the read has its
+        // answer, and the heal (bounded by `HEAL_DEBTS_PER_PASS`, stopped by
+        // the first refusal of the store) is awaited before the reply but
+        // never changes it.
+        if row.heal.debts {
+            self.heal_record_debts(&row.store_key()).await;
         }
         let outcome = match &read {
             Ok(Some(_)) => Some(AuditOutcome::Success),
@@ -1269,8 +1279,12 @@ impl Service {
                 typing::validate_value(&resolved.gts_id, &resolved.traits, v)?;
             }
             let expected_version = Self::precheck_put_version(precondition, &existing)?;
-            // Heal on access: execute the record's pending debts, best effort.
-            if existing.heal.debts {
+            // Heal on access: execute the record's pending debts, best
+            // effort, but only when this write calls the store (a value to
+            // put, or a value to remove). Replacing a value-less record with
+            // `null` is metadata-only and makes no store call (ADR-0006,
+            // J5); the debts are cleanup only, no write depends on them.
+            if existing.heal.debts && (value.is_some() || existing.status == SecretStatus::Active) {
                 self.heal_record_debts(&existing.store_key()).await;
             }
 
@@ -1644,8 +1658,17 @@ impl Service {
             });
         }
         let expected_version = Self::precheck_version(Some(precondition), &existing)?;
-        // Heal on access: execute the record's pending debts, best effort.
-        if existing.heal.debts {
+        // Heal on access: execute the record's pending debts, best effort,
+        // but only when this patch calls the store (a value to put, or a
+        // value to remove). A metadata-only patch makes no store call
+        // (ADR-0006, J5); the debts are cleanup only, no write depends on
+        // them.
+        let calls_store = match &patch.secret {
+            PatchField::Set(_) => true,
+            PatchField::Null => existing.status == SecretStatus::Active,
+            PatchField::Absent => false,
+        };
+        if existing.heal.debts && calls_store {
             self.heal_record_debts(&existing.store_key()).await;
         }
 
@@ -2246,7 +2269,11 @@ impl Service {
     /// (`store_cleanup_failed`), the debt row stays for a later request that
     /// touches the record, and the caller's answer never changes. Debts are
     /// idempotent, so a row deleted by another instance in the meantime
-    /// matters not.
+    /// matters not. The pass stops at the first debt the store refuses
+    /// (`Unavailable`, `CredentialsRejected`): the next calls would meet the
+    /// same refusal, so the rest stay recorded for a later request instead of
+    /// each costing a timeout. Any other failure of one debt leaves that debt
+    /// and goes on.
     async fn execute_debts(&self, debts: &[CleanupDebt]) {
         if debts.is_empty() {
             return;
@@ -2273,7 +2300,9 @@ impl Service {
             }
         };
         for debt in debts {
-            self.execute_debt(&plugin, &ctx, debt).await;
+            if self.execute_debt(&plugin, &ctx, debt).await == DebtOutcome::StoreRefused {
+                break;
+            }
         }
     }
 
@@ -2283,7 +2312,7 @@ impl Service {
         plugin: &Arc<dyn CredStorePluginClientV2>,
         ctx: &SecurityContext,
         debt: &CleanupDebt,
-    ) {
+    ) -> DebtOutcome {
         let op = debt.task.op();
         let t0 = Instant::now();
         let (dep_op, result) = match &debt.task {
@@ -2294,7 +2323,7 @@ impl Service {
                 // without a destroyer has nothing to destroy.
                 let Some(destroyer) = plugin.destroyer() else {
                     self.delete_executed_debt(debt).await;
-                    return;
+                    return DebtOutcome::Done;
                 };
                 (
                     DepOp::PluginDestroy,
@@ -2311,8 +2340,16 @@ impl Service {
             t0.elapsed().as_secs_f64(),
         );
         match result {
-            Ok(()) => self.delete_executed_debt(debt).await,
+            Ok(()) => {
+                self.delete_executed_debt(debt).await;
+                DebtOutcome::Done
+            }
             Err(e) => {
+                let refused = matches!(
+                    e,
+                    credstore_sdk::CredStorePluginError::Unavailable { .. }
+                        | credstore_sdk::CredStorePluginError::CredentialsRejected { .. }
+                );
                 tracing::warn!(
                     op = op.as_str(),
                     kind = match e {
@@ -2324,6 +2361,11 @@ impl Service {
                     "credstore: store cleanup failed; the debt stays for a later request"
                 );
                 self.metrics.store_cleanup_failed(op);
+                if refused {
+                    DebtOutcome::StoreRefused
+                } else {
+                    DebtOutcome::Failed
+                }
             }
         }
     }
@@ -2341,10 +2383,11 @@ impl Service {
         }
     }
 
-    /// Heal on access: executes the pending debts of the record `key`, best
-    /// effort. A failure to read them is logged and changes nothing.
+    /// Heal on access: executes the oldest pending debts of the record `key`
+    /// (at most [`HEAL_DEBTS_PER_PASS`]; the rest wait for the next access),
+    /// best effort. A failure to read them is logged and changes nothing.
     async fn heal_record_debts(&self, key: &StoreKey) {
-        match self.repo.pending_debts(key).await {
+        match self.repo.pending_debts(key, HEAL_DEBTS_PER_PASS).await {
             Ok(debts) => self.execute_debts(&debts).await,
             Err(e) => tracing::warn!(
                 record = %key.record_id,

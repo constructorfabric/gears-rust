@@ -33,12 +33,15 @@ The `cf-gears-credstore-v2` module provides:
 - **PDP authorization** — six actions on the credential type (`list`,
   `read`, `write`, `delete` on the record; `read_secret`, `write_secret` on
   the secret, [ADR-0010](https://github.com/constructorfabric/gears-rust/blob/main/gears/credstore/docs/ADR/0010-cpt-cf-credstore-adr-type-scoped-authorization.md)),
-  `AccessScope` enforced in SQL via `SecureORM` clamps; out-of-scope access
-  is fail-closed (canonical 404, anti-enumeration)
+  `AccessScope` enforced in SQL via `SecureORM` clamps; a full denial by the
+  PDP is 403, taken before any lookup, and a record the constraints exclude is
+  the canonical 404 (anti-enumeration)
 - **Hierarchical resolution** — a single indexed query over the ancestor chain
   (barriers ignored — `shared` inherits through them); the backend is read once for the winner's value
-- **Versioning** — strong generation-bound `ETag` (`"<id>.<version>"`) on `GET`,
-  mandatory `If-Match` on `PUT`/`DELETE` (a validator, or `*` for explicit
+- **Versioning** — strong generation-bound `ETag` (`"<id>.<version>"`) on `GET`
+  (weak when the caller has no row of its own); `PUT` takes exactly one of
+  `If-Match` (replace) or `If-None-Match: *` (create-only), `PATCH` and
+  `DELETE` require `If-Match` (a validator, or `*` for explicit
   last-writer-wins; no ABA across recreation)
 - **Crash-safe writes** — a secret write first announces itself in the
   gear's `credstore_write_intents` table (one row per attempt, with a lease on

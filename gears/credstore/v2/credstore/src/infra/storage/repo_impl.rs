@@ -199,8 +199,12 @@ impl SecretRepo for SecretRepoImpl {
         intents::heal_failed_creates(self, tenant, reference).await
     }
 
-    async fn pending_debts(&self, key: &StoreKey) -> Result<Vec<CleanupDebt>, DomainError> {
-        intents::pending_debts(self, key).await
+    async fn pending_debts(
+        &self,
+        key: &StoreKey,
+        limit: u64,
+    ) -> Result<Vec<CleanupDebt>, DomainError> {
+        intents::pending_debts(self, key, limit).await
     }
 
     async fn delete_debt(&self, id: Uuid) -> Result<(), DomainError> {

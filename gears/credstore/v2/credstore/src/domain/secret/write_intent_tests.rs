@@ -940,15 +940,19 @@ async fn failed_create_heal_leaves_an_intent_whose_record_has_a_row_and_unexpire
 async fn a_failing_failed_create_heal_does_not_change_the_reply() {
     let f = Fixture::new();
     f.create_k().await;
+    let before = f.repo.heal_failed_creates_calls();
     f.repo.fail_next_heal_failed_creates(2);
 
+    // The read of a reference nobody holds is where the heal runs; its
+    // failure leaves the answer a plain miss.
     assert!(
         f.svc
-            .get_record(&f.ctx, &key("k"))
+            .get_record(&f.ctx, &key("absent"))
             .await
             .expect("read")
-            .is_some()
+            .is_none()
     );
+    assert_eq!(f.repo.heal_failed_creates_calls(), before + 1);
     f.svc
         .put(
             &f.ctx,
@@ -958,6 +962,221 @@ async fn a_failing_failed_create_heal_does_not_change_the_reply() {
         )
         .await
         .expect("create");
+}
+
+#[tokio::test]
+async fn a_read_that_finds_the_record_does_not_look_for_failed_creates_and_a_miss_does() {
+    let f = Fixture::new();
+    f.create_k().await;
+    // The create healed on its own path; count from here.
+    let before = f.repo.heal_failed_creates_calls();
+
+    f.svc.get_record(&f.ctx, &key("k")).await.expect("read");
+    f.svc.get_secret(&f.ctx, &key("k")).await.expect("read");
+    assert_eq!(
+        f.repo.heal_failed_creates_calls(),
+        before,
+        "the record is found"
+    );
+
+    assert!(
+        f.svc
+            .get_secret(&f.ctx, &key("absent"))
+            .await
+            .expect("read")
+            .is_none()
+    );
+    assert_eq!(
+        f.repo.heal_failed_creates_calls(),
+        before + 1,
+        "a miss heals"
+    );
+}
+
+#[tokio::test]
+async fn a_point_read_with_a_secret_is_one_candidate_query_and_no_second_resolution() {
+    let f = Fixture::new();
+    f.create_k().await;
+
+    let secret = f
+        .svc
+        .get_secret(&f.ctx, &key("k"))
+        .await
+        .expect("read")
+        .expect("value");
+    assert_eq!(secret.secret.as_bytes(), b"v1");
+    assert_eq!(f.repo.resolve_candidates_calls(), 1);
+    assert_eq!(f.repo.resolve_for_get_calls(), 0);
+    assert_eq!(f.plugin.get_calls(), 1, "one backend read");
+}
+
+#[tokio::test]
+async fn a_pending_debt_of_the_callers_own_declared_row_is_executed_by_a_secret_read() {
+    let f = Fixture::new();
+    f.svc
+        .put(
+            &f.ctx,
+            &key("k"),
+            CredentialWrite {
+                secret: SecretWrite::Null,
+                ..write_create("unused")
+            },
+            PutPrecondition::CreateOnly,
+        )
+        .await
+        .expect("declare");
+    let row = f.repo.rows()[0].clone();
+    let dead = destroy(&row.store_key(), below("5"));
+    f.repo.seed_debt(dead);
+
+    let got = f.svc.get_secret(&f.ctx, &key("k")).await.expect("read");
+    assert!(got.is_none(), "a declared record has no value");
+    assert!(f.repo.pending_tasks().is_empty(), "its debt was executed");
+    assert_eq!(f.plugin.destroy_calls().len(), 1);
+}
+
+// ── heal on access is bounded and stops at a refusing store ────────────────
+
+#[tokio::test]
+async fn a_pass_executes_at_most_the_limit_and_the_rest_wait_for_the_next_access() {
+    use crate::domain::secret::service::HEAL_DEBTS_PER_PASS;
+
+    let f = Fixture::new();
+    let row = f.create_k().await;
+    let store_key = row.store_key();
+    let total = HEAL_DEBTS_PER_PASS + 3;
+    for n in 0..total {
+        f.repo
+            .seed_debt(destroy(&store_key, exactly(&format!("{}", 100 + n))));
+    }
+
+    f.svc
+        .get_secret(&f.ctx, &key("k"))
+        .await
+        .expect("read")
+        .expect("value");
+    assert_eq!(
+        f.plugin.destroy_calls().len() as u64,
+        HEAL_DEBTS_PER_PASS,
+        "no more than the limit per pass"
+    );
+    assert_eq!(
+        f.repo.pending_tasks().len() as u64,
+        total - HEAL_DEBTS_PER_PASS
+    );
+    assert_eq!(f.repo.pending_debts_limits(), [HEAL_DEBTS_PER_PASS]);
+
+    f.svc
+        .get_secret(&f.ctx, &key("k"))
+        .await
+        .expect("read")
+        .expect("value");
+    assert!(f.repo.pending_tasks().is_empty(), "the next access drains");
+}
+
+#[tokio::test]
+async fn the_first_refusal_of_the_store_stops_the_pass_and_the_rest_stay() {
+    let f = Fixture::new();
+    let row = f.create_k().await;
+    let store_key = row.store_key();
+    for n in 0..4 {
+        f.repo
+            .seed_debt(destroy(&store_key, exactly(&format!("{}", 100 + n))));
+    }
+    f.plugin.fail_next_destroys(1);
+
+    let secret = f
+        .svc
+        .get_secret(&f.ctx, &key("k"))
+        .await
+        .expect("read")
+        .expect("value");
+    assert_eq!(secret.secret.as_bytes(), b"v1", "the answer is unchanged");
+    assert_eq!(
+        f.plugin.destroy_calls().len(),
+        1,
+        "the later debts are not called"
+    );
+    assert_eq!(f.repo.pending_tasks().len(), 4, "all of them stay recorded");
+    assert_eq!(f.metrics.store_cleanup_failed(), [CleanupOp::Destroy]);
+}
+
+#[tokio::test]
+async fn another_failure_of_one_debt_does_not_stop_the_pass() {
+    let f = Fixture::new();
+    let row = f.create_k().await;
+    let store_key = row.store_key();
+    for n in 0..3 {
+        f.repo
+            .seed_debt(destroy(&store_key, exactly(&format!("{}", 100 + n))));
+    }
+    f.plugin.fail_next_destroys_internal(1);
+
+    f.svc
+        .get_secret(&f.ctx, &key("k"))
+        .await
+        .expect("read")
+        .expect("value");
+    assert_eq!(f.plugin.destroy_calls().len(), 3, "the pass went on");
+    assert_eq!(f.repo.pending_tasks().len(), 1, "only the failed one stays");
+}
+
+#[tokio::test]
+async fn metadata_only_paths_do_not_heal_and_make_no_store_call() {
+    let f = Fixture::new();
+    let row = f.create_k().await;
+    f.repo.seed_debt(destroy(&row.store_key(), exactly("100")));
+
+    // A metadata-only read of the record.
+    f.svc.get_record(&f.ctx, &key("k")).await.expect("read");
+    // A metadata-only patch.
+    f.svc
+        .patch(
+            &f.ctx,
+            &key("k"),
+            CredentialPatch {
+                sharing: Some(SharingMode::Shared),
+                ..patch_secret(PatchField::Absent)
+            },
+            WritePrecondition::Exists,
+        )
+        .await
+        .expect("patch");
+    assert!(f.plugin.destroy_calls().is_empty());
+    assert!(f.plugin.delete_key_calls().is_empty());
+    assert_eq!(f.plugin.get_calls(), 0);
+    assert!(f.repo.pending_debts_limits().is_empty(), "no heal read");
+    assert_eq!(f.repo.pending_tasks().len(), 1, "the debt waits");
+
+    // A replace with `null` over a value-less record is metadata-only too.
+    f.svc
+        .patch(
+            &f.ctx,
+            &key("k"),
+            patch_secret(PatchField::Null),
+            WritePrecondition::Exists,
+        )
+        .await
+        .expect("remove the value");
+    let before = f.plugin.destroy_calls().len();
+    f.repo.seed_debt(destroy(&row.store_key(), exactly("101")));
+    f.svc
+        .put(
+            &f.ctx,
+            &key("k"),
+            CredentialWrite {
+                secret: SecretWrite::Null,
+                ..write_replace("unused")
+            },
+            PutPrecondition::Exists,
+        )
+        .await
+        .expect("replace with null");
+    assert_eq!(
+        f.plugin.destroy_calls().len(),
+        before,
+        "the value-less replace calls no store"
+    );
 }
 
 // ── delete ──────────────────────────────────────────────────────────────────

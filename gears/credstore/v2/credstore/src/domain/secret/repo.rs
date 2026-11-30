@@ -72,7 +72,9 @@ pub trait SecretRepo: Send + Sync {
     /// `declared`/`inherit` and its validator even though such a row never
     /// resolves), plus every ancestor's `shared` row that passes the
     /// resolution predicate above (an ancestor's `declared`/`inherit` row is
-    /// invisible here, exactly as it is to a value read). One SQL query;
+    /// invisible here, exactly as it is to a value read). One SQL query, and
+    /// every row carries the heal flags ([`SecretRow::heal`]) computed by
+    /// it, so a point read needs no second lookup of the decisive row;
     /// `Service` reduces the hierarchy in
     /// memory (ADR-0005 "Reducing a reference to one item": nearest
     /// resolvable row wins; a `declared`/`none` winner blocks). Unclamped by
@@ -296,9 +298,14 @@ pub trait SecretRepo: Send + Sync {
         reference: &SecretRef,
     ) -> Result<HealedCreates, DomainError>;
 
-    /// The pending cleanup debts of the record `key` (a point lookup on
-    /// `(tenant_id, record_id)`), for heal on access.
-    async fn pending_debts(&self, key: &StoreKey) -> Result<Vec<CleanupDebt>, DomainError>;
+    /// At most `limit` pending cleanup debts of the record `key`, oldest
+    /// first (a point lookup on `(tenant_id, record_id)`), for heal on
+    /// access. The rest stay for the next access to the record.
+    async fn pending_debts(
+        &self,
+        key: &StoreKey,
+        limit: u64,
+    ) -> Result<Vec<CleanupDebt>, DomainError>;
 
     /// Deletes the debt row `id` after its execution succeeded. Deleting an
     /// already-deleted row affects nothing and is not an error.

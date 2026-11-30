@@ -173,9 +173,10 @@ impl Service {
     }
 
     /// The secret collection read (ADR-0005/ADR-0004): one [`SecretListItem`]
-    /// per reference, same walk, filter, order and pagination as
-    /// [`Self::list`], each carrying the reference, type, expiry and value
-    /// and nothing administrative. Requires `read_secret` alone; no
+    /// per reference, same walk, order and pagination as [`Self::list`] and a
+    /// `$filter` limited to `reference`, `type` and `expires_at`, each
+    /// carrying the reference, type, expiry and value and nothing
+    /// administrative. Requires `read_secret` alone; no
     /// [`Credential`] is built. `$select` is optional and may name only
     /// `reference`, `type`, `expires_at` and `secret`.
     ///
@@ -220,6 +221,9 @@ impl Service {
             None => ParsedFilter::default(),
         };
         let with_secrets = mode == ListMode::Secrets;
+        if with_secrets {
+            list_filter::validate_secret_filter(parsed_filter)?;
+        }
 
         let limit = match query.limit {
             Some(l) if l > self.list.max_limit => {

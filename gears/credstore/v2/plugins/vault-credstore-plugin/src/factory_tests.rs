@@ -5,16 +5,16 @@
 //! `domain/service_tests.rs` and `infra/http_tests.rs`).
 use credstore_sdk::{SecretValue, StoreKey, TenantId, ValueVersion};
 use httpmock::prelude::*;
+use secrecy::SecretString;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 use super::*;
-use crate::config::VaultToken;
 
 fn config_for(server: &MockServer) -> VaultCredStorePluginConfig {
     VaultCredStorePluginConfig {
         address: format!("http://127.0.0.1:{}", server.port()),
-        token: Some(VaultToken::from("s.test-token")),
+        token: Some(SecretString::from("s.test-token")),
         ..VaultCredStorePluginConfig::default()
     }
 }
@@ -46,12 +46,12 @@ async fn a_token_file_is_not_read_while_building() {
 fn an_invalid_configuration_is_rejected_as_the_gear_rejects_it() {
     let no_token = VaultCredStorePluginConfig::default();
     let two_tokens = VaultCredStorePluginConfig {
-        token: Some(VaultToken::from("s.secret-value")),
-        token_env: Some("VAULT_TOKEN".to_owned()),
+        token: Some(SecretString::from("s.secret-value")),
+        token_file: Some("/vault/secrets/token".to_owned()),
         ..VaultCredStorePluginConfig::default()
     };
     let bad_mount = VaultCredStorePluginConfig {
-        token: Some(VaultToken::from("s.secret-value")),
+        token: Some(SecretString::from("s.secret-value")),
         mount: "/secret/".to_owned(),
         ..VaultCredStorePluginConfig::default()
     };

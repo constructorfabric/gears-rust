@@ -918,33 +918,41 @@ async fn secret_selected_paginates_with_values_and_honours_orderby() {
 }
 
 #[tokio::test]
-async fn secret_selected_accepts_a_sharing_filter_and_applies_limit_validation() {
+async fn secret_selected_rejects_sharing_and_fallback_filters_before_any_pdp_call() {
     let tenant = Uuid::new_v4();
     let repo = Arc::new(FakeSecretRepo::new());
     let dir = Arc::new(FakeDir::single(tenant));
-    let svc = service_with(repo, FakePlugin::new(), dir, mock_enforcer(), 3);
+    let (enforcer, resolver) = type_recording_enforcer();
+    let svc = service_with(repo, FakePlugin::new(), dir, enforcer, 3);
     let ctx = make_ctx(Uuid::new_v4(), tenant);
 
-    for (name, sharing) in [
-        ("r1", SharingMode::Tenant),
-        ("r2", SharingMode::Shared),
-        ("r3", SharingMode::Tenant),
+    // A predicate on an administrative field would disclose it to a caller
+    // holding `read_secret` alone.
+    for raw in [
+        "sharing eq 'tenant'",
+        "fallback eq 'none'",
+        "reference eq 'r1' and sharing eq 'tenant'",
     ] {
-        svc.put(&ctx, &key(name), write_generic(sharing, "v"), create_only())
+        let err = svc
+            .list_secrets(&ctx, &secret_select().with_filter(filter_expr(raw)))
             .await
-            .expect("create");
+            .expect_err("administrative filter must be rejected");
+        assert!(
+            matches!(
+                err,
+                DomainError::InvalidRequest {
+                    field: "$filter",
+                    reason: "INVALID_FILTER",
+                    ..
+                }
+            ),
+            "{raw}: {err:?}"
+        );
     }
-
-    // A filter the secret read rejected before: now an ordinary filter.
-    let page = svc
-        .list_secrets(
-            &ctx,
-            &secret_select().with_filter(filter_expr("sharing eq 'tenant'")),
-        )
-        .await
-        .expect("sharing filter with secret selected");
-    assert_eq!(references_of(&page), vec!["r1", "r3"]);
-    assert!(page.items.iter().all(|i| i.secret.is_some()));
+    assert!(
+        resolver.seen_actions().is_empty(),
+        "validation must precede every PDP call"
+    );
 
     // The same `list.max_limit` and reason code as the plain read.
     let err = svc
@@ -952,6 +960,57 @@ async fn secret_selected_accepts_a_sharing_filter_and_applies_limit_validation()
         .await
         .expect_err("limit above max_limit");
     assert_eq!(reason_of(&err), "INVALID_LIMIT");
+}
+
+#[tokio::test]
+async fn secret_selected_accepts_type_and_expires_at_filters() {
+    let tenant = Uuid::new_v4();
+    let repo = Arc::new(FakeSecretRepo::new());
+    let dir = Arc::new(FakeDir::single(tenant));
+    let svc = service_with(repo, FakePlugin::new(), dir, mock_enforcer(), 200);
+    let ctx = make_ctx(Uuid::new_v4(), tenant);
+    let soon = OffsetDateTime::now_utc() + time::Duration::hours(1);
+    let later = OffsetDateTime::now_utc() + time::Duration::hours(48);
+
+    let mut early = write_typed(SharingMode::Private, "v1", "personal-token");
+    early.expires_at = Some(soon);
+    let mut late = write_typed(SharingMode::Private, "v2", "personal-token");
+    late.expires_at = Some(later);
+    for (name, write) in [
+        ("r1", early),
+        ("r2", late),
+        ("r3", write_generic(SharingMode::Tenant, "v3")),
+    ] {
+        svc.put(&ctx, &key(name), write, create_only())
+            .await
+            .expect("create");
+    }
+
+    let token_gts = SecretType::from_name("personal-token")
+        .expect("known")
+        .gts_id()
+        .to_owned();
+    let page = svc
+        .list_secrets(
+            &ctx,
+            &secret_select().with_filter(filter_expr(&format!("type eq '{token_gts}'"))),
+        )
+        .await
+        .expect("type filter");
+    assert_eq!(references_of(&page), vec!["r1", "r2"]);
+    assert!(page.items.iter().all(|i| i.secret.is_some()));
+
+    let cutoff = (OffsetDateTime::now_utc() + time::Duration::hours(24))
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("rfc3339");
+    let page = svc
+        .list_secrets(
+            &ctx,
+            &secret_select().with_filter(filter_expr(&format!("expires_at le {cutoff}"))),
+        )
+        .await
+        .expect("expires_at filter");
+    assert_eq!(references_of(&page), vec!["r1"]);
 }
 
 #[tokio::test]

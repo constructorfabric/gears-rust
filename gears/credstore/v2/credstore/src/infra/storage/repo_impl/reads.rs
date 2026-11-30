@@ -312,17 +312,15 @@ pub(super) async fn resolve_candidates(
     let ancestors: Vec<Uuid> = chain.iter().copied().filter(|t| *t != req).collect();
     let visibility = chain_visibility_condition(req, subject.0, &ancestors);
 
-    let rows = entity::secrets::Entity::find()
+    let select = entity::secrets::Entity::find()
         .secure()
         .scope_with(&AccessScope::allow_all())
         .filter(Condition::all().add(entity::secrets::Column::Reference.eq(key.as_ref())))
         .filter(Condition::all().add(entity::secrets::Column::TenantId.is_in(chain.to_vec())))
-        .filter(visibility)
-        .all(&conn)
-        .await
-        .map_err(map_scope_err)?;
+        .filter(visibility);
+    let rows = rows_with_flags(select, &conn, repo.db.db().backend()).await?;
 
-    Ok(rows.into_iter().map(entity_to_model).collect())
+    Ok(rows.into_iter().map(RowWithFlags::into_row).collect())
 }
 
 /// Row-shape helper for a `SELECT DISTINCT reference` projection.

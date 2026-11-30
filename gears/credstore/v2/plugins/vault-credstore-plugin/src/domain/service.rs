@@ -46,8 +46,7 @@ pub const KEY_MAX_VERSIONS: u32 = 100;
 /// Holds the injected [`VaultTransport`] and the resolved addressing settings
 /// (address, mount, path prefix). Authentication (`X-Vault-Token`, optional
 /// `X-Vault-Namespace`) is the transport's concern: the token never reaches
-/// this layer (see [`crate::config::VaultToken`] for the config-side
-/// redaction).
+/// this layer (the config holds it as a redacting `SecretString`).
 #[domain_model]
 pub struct Service {
     transport: Arc<dyn VaultTransport>,

@@ -51,6 +51,7 @@ struct TestHarness {
     router: Router,
     svc: Arc<Service>,
     repo: Arc<FakeSecretRepo>,
+    openapi: OpenApiRegistryImpl,
 }
 
 fn build_harness() -> TestHarness {
@@ -98,7 +99,12 @@ fn build_harness_with(dir: FakeDir, enforcer: authz_resolver_sdk::PolicyEnforcer
     ));
     let openapi = OpenApiRegistryImpl::new();
     let router = register_routes(Router::new(), &openapi, Arc::clone(&svc));
-    TestHarness { router, svc, repo }
+    TestHarness {
+        router,
+        svc,
+        repo,
+        openapi,
+    }
 }
 
 /// Build a JSON request (`Content-Type: application/json`) with the
@@ -2134,6 +2140,70 @@ async fn list_credentials_unsupported_orderby_field_returns_400() {
     let req = json_request("GET", &list_uri("%24orderby=updated_at"), None, test_ctx());
     let resp = h.router.oneshot(req).await.expect("router");
     assert_problem(resp, StatusCode::BAD_REQUEST, None).await;
+}
+
+#[tokio::test]
+async fn list_credentials_secret_select_with_a_sharing_filter_returns_400_invalid_filter() {
+    let h = build_harness();
+    seed_credential(&h, "r1", "v").await;
+    let req = json_request(
+        "GET",
+        &list_uri("%24select=secret&%24filter=sharing%20eq%20%27tenant%27"),
+        None,
+        test_ctx(),
+    );
+    let resp = h.router.clone().oneshot(req).await.expect("router");
+    assert_problem(resp, StatusCode::BAD_REQUEST, Some("INVALID_FILTER")).await;
+
+    // The metadata read keeps the filter.
+    let req = json_request(
+        "GET",
+        &list_uri("%24filter=sharing%20eq%20%27tenant%27"),
+        None,
+        test_ctx(),
+    );
+    let resp = h.router.oneshot(req).await.expect("router");
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+// ── published contract (OpenAPI) ────────────────────────────────────────────
+
+fn spec_of(h: &TestHarness) -> serde_json::Value {
+    let doc = h
+        .openapi
+        .build_openapi(&toolkit::api::OpenApiInfo::default())
+        .expect("build OpenAPI");
+    serde_json::to_value(doc).expect("serialize OpenAPI")
+}
+
+#[test]
+fn spec_declares_put_201_and_204_with_etag_and_location() {
+    let spec = spec_of(&build_harness());
+    let put = &spec["paths"]["/credstore/v1/credentials/{ref}"]["put"]["responses"];
+    assert!(put["201"].is_object(), "201 declared: {put}");
+    assert!(put["204"].is_object(), "204 declared: {put}");
+    assert!(put["201"]["headers"]["ETag"].is_object(), "{put}");
+    assert!(put["201"]["headers"]["Location"].is_object(), "{put}");
+    assert!(put["204"]["headers"]["ETag"].is_object(), "{put}");
+    assert!(
+        put["204"]["headers"].get("Location").is_none(),
+        "replace sets no Location: {put}"
+    );
+    let get = &spec["paths"]["/credstore/v1/credentials/{ref}"]["get"]["responses"];
+    assert!(get["200"]["headers"]["ETag"].is_object(), "{get}");
+    let patch = &spec["paths"]["/credstore/v1/credentials/{ref}"]["patch"]["responses"];
+    assert!(patch["204"]["headers"]["ETag"].is_object(), "{patch}");
+}
+
+#[test]
+fn spec_orders_the_collection_by_reference_only() {
+    let spec = spec_of(&build_harness());
+    let op = &spec["paths"]["/credstore/v1/credentials"]["get"];
+    let allowed = op["x-odata-orderby"]["allowedFields"]
+        .as_array()
+        .unwrap_or_else(|| panic!("x-odata-orderby allowedFields: {op}"));
+    let allowed: Vec<&str> = allowed.iter().filter_map(|v| v.as_str()).collect();
+    assert_eq!(allowed, ["reference asc", "reference desc"]);
 }
 
 // ── expiry applies to the secret, not to the record ─────────────────────────

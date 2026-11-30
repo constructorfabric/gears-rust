@@ -3,14 +3,12 @@
 //! Configuration for the Vault / `OpenBao` credential backend.
 //!
 //! The plugin authenticates with a Vault token only. The token comes from
-//! exactly one of three sources (`token`, `token_file`, `token_env`); see
+//! exactly one of two sources (`token`, `token_file`); see
 //! [`VaultCredStorePluginConfig::validate`] for the rules enforced before the
 //! plugin starts.
-use std::fmt;
-
 use anyhow::{bail, ensure};
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
-use toolkit::var_expand::{ExpandVars as ExpandVarsTrait, ExpandVarsError};
 
 /// Default for [`RetryConfig::max_attempts`].
 pub const DEFAULT_RETRY_MAX_ATTEMPTS: u32 = 3;
@@ -23,47 +21,10 @@ pub const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 100;
 /// [`RetryConfig::base_delay_ms`].
 pub const MAX_RETRY_DELAY_MS: u64 = 2_000;
 
-/// Wrapper around the Vault token so it never leaks through `Debug`,
-/// `Display`, logging, or panic-formatter dumps, while still supporting
-/// `${VAR}` env-var substitution via the `#[expand_vars]` derive (which only
-/// substitutes into plain `String` fields — see `toolkit::var_expand`).
-#[derive(Clone, Default, Deserialize)]
-#[serde(transparent)]
-pub struct VaultToken(String);
-
-impl VaultToken {
-    /// Read the resolved token. Use only at the request boundary (setting
-    /// the `X-Vault-Token` header); never log the returned value.
-    #[must_use]
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-}
-
-impl From<&str> for VaultToken {
-    /// Wraps a literal token. Mainly useful for tests that need a
-    /// `VaultCredStorePluginConfig` without going through YAML/`Deserialize`.
-    fn from(value: &str) -> Self {
-        Self(value.to_owned())
-    }
-}
-
-impl fmt::Debug for VaultToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("<redacted>")
-    }
-}
-
-impl ExpandVarsTrait for VaultToken {
-    fn expand_vars(&mut self) -> Result<(), ExpandVarsError> {
-        self.0.expand_vars()
-    }
-}
-
 /// Retry settings for idempotent operations (`get`, `delete_key`, `destroy`).
 /// `put` is never retried, whatever these values are. The retries are made by
-/// `toolkit-http` (see `crate::infra::http`); the jitter it adds (0 to 25 %)
-/// comes on top of the pauses below.
+/// `toolkit-http` (see `crate::infra::http`); it adds a jitter of 0 to 25 %
+/// to a pause, and the result never exceeds the cap of two seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RetryConfig {
@@ -139,20 +100,17 @@ pub struct VaultCredStorePluginConfig {
     pub address: String,
 
     /// Vault token, inline. Supports `${VAR}` expansion from the process
-    /// environment; never logged. One of `token`, `token_file`, `token_env`.
+    /// environment; never logged (its `Debug` is redacted). One of `token`,
+    /// `token_file`.
     #[expand_vars]
-    pub token: Option<VaultToken>,
+    pub token: Option<SecretString>,
 
     /// Path of a file holding the Vault token (for example the sink of a
     /// Vault Agent sidecar). Read on first use and again when Vault answers
     /// `403`, so a rotated token is picked up without a restart. Supports
-    /// `${VAR}` expansion. One of `token`, `token_file`, `token_env`.
+    /// `${VAR}` expansion. One of `token`, `token_file`.
     #[expand_vars]
     pub token_file: Option<String>,
-
-    /// Name of an environment variable holding the Vault token, read when the
-    /// plugin starts. One of `token`, `token_file`, `token_env`.
-    pub token_env: Option<String>,
 
     /// KV v2 secrets-engine mount point.
     pub mount: String,
@@ -185,7 +143,6 @@ impl Default for VaultCredStorePluginConfig {
             address: "http://127.0.0.1:8200".to_owned(),
             token: None,
             token_file: None,
-            token_env: None,
             mount: "secret".to_owned(),
             path_prefix: "credstore".to_owned(),
             namespace: None,
@@ -200,10 +157,9 @@ impl VaultCredStorePluginConfig {
     /// Checks the configuration without touching the network or the token
     /// source.
     ///
-    /// * exactly one of `token`, `token_file`, `token_env` is set, and it is
-    ///   not empty;
+    /// * exactly one of `token`, `token_file` is set, and it is not empty;
     /// * `address` is a non-empty `https://` URL, or an `http://` URL of a
-    ///   loopback host;
+    ///   loopback host, with no user info (`user:password@`);
     /// * `tls`, when set, is used with an `https://` address only; its
     ///   `client_cert_file` and `client_key_file` are set together and the
     ///   paths are not blank;
@@ -241,30 +197,26 @@ impl VaultCredStorePluginConfig {
         let set: Vec<&str> = [
             ("token", self.token.is_some()),
             ("token_file", self.token_file.is_some()),
-            ("token_env", self.token_env.is_some()),
         ]
         .into_iter()
         .filter_map(|(name, is_set)| is_set.then_some(name))
         .collect();
         match set.as_slice() {
-            [] => bail!("exactly one of `token`, `token_file`, `token_env` must be set (none is)"),
+            [] => bail!("exactly one of `token`, `token_file` must be set (none is)"),
             [_] => {}
             many => bail!(
-                "exactly one of `token`, `token_file`, `token_env` must be set (found {})",
+                "exactly one of `token`, `token_file` must be set (found {})",
                 many.join(", ")
             ),
         }
         if let Some(token) = &self.token {
             ensure!(
-                !token.expose().trim().is_empty(),
+                !token.expose_secret().trim().is_empty(),
                 "`token` is empty (is the variable it expands from empty?)"
             );
         }
         if let Some(path) = &self.token_file {
             ensure!(!path.trim().is_empty(), "`token_file` is empty");
-        }
-        if let Some(name) = &self.token_env {
-            ensure!(!name.trim().is_empty(), "`token_env` is empty");
         }
         Ok(())
     }
@@ -281,6 +233,10 @@ impl VaultCredStorePluginConfig {
             .parse()
             .map_err(|_| anyhow::anyhow!("`address` is not a valid URL"))?;
         ensure!(uri.host().is_some(), "`address` must contain a host");
+        ensure!(
+            !uri.authority().is_some_and(|a| a.as_str().contains('@')),
+            "`address` must not carry user info; the plugin authenticates with the Vault token"
+        );
         ensure!(
             https || is_loopback_address(address),
             "`address`: http:// is allowed only for a loopback address; use https://"

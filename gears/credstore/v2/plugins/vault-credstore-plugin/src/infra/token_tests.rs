@@ -2,6 +2,8 @@
 // Updated: 2026-10-06 by Constructor Tech
 use std::path::Path;
 
+use secrecy::SecretString;
+
 use super::*;
 
 fn write(path: &Path, content: &str) {
@@ -13,7 +15,7 @@ fn file_store(path: &Path) -> TokenStore {
 }
 
 fn inline(token: &str) -> anyhow::Result<TokenStore> {
-    TokenStore::new(TokenSource::Inline(VaultToken::from(token)))
+    TokenStore::new(TokenSource::Inline(SecretString::from(token)))
 }
 
 // -- source selection ----------------------------------------------------------
@@ -21,7 +23,7 @@ fn inline(token: &str) -> anyhow::Result<TokenStore> {
 #[test]
 fn from_config_picks_the_single_configured_source() {
     let inline = VaultCredStorePluginConfig {
-        token: Some(VaultToken::from("t")),
+        token: Some(SecretString::from("t")),
         ..VaultCredStorePluginConfig::default()
     };
     assert_eq!(
@@ -36,23 +38,14 @@ fn from_config_picks_the_single_configured_source() {
     let source = TokenSource::from_config(&file).expect("ok");
     assert_eq!(source.kind(), "token_file");
     assert!(matches!(&source, TokenSource::File(p) if p == Path::new("/vault/secrets/token")));
-
-    let env = VaultCredStorePluginConfig {
-        token_env: Some("VAULT_TOKEN".to_owned()),
-        ..VaultCredStorePluginConfig::default()
-    };
-    assert_eq!(
-        TokenSource::from_config(&env).expect("ok").kind(),
-        "token_env"
-    );
 }
 
 #[test]
 fn from_config_rejects_zero_or_several_sources() {
     assert!(TokenSource::from_config(&VaultCredStorePluginConfig::default()).is_err());
     let two = VaultCredStorePluginConfig {
-        token: Some(VaultToken::from("t")),
-        token_env: Some("X".to_owned()),
+        token: Some(SecretString::from("t")),
+        token_file: Some("/vault/secrets/token".to_owned()),
         ..VaultCredStorePluginConfig::default()
     };
     assert!(TokenSource::from_config(&two).is_err());
@@ -60,7 +53,7 @@ fn from_config_rejects_zero_or_several_sources() {
 
 #[test]
 fn debug_output_never_shows_the_token() {
-    let source = TokenSource::Inline(VaultToken::from("s.super-secret"));
+    let source = TokenSource::Inline(SecretString::from("s.super-secret"));
     assert!(!format!("{source:?}").contains("s.super-secret"));
 }
 
@@ -91,59 +84,6 @@ fn startup_errors_never_contain_the_token() {
 async fn inline_token_is_never_refreshed() {
     let store = inline("s.abc").expect("ok");
     assert!(store.refreshed_after_rejection("s.abc").await.is_none());
-}
-
-// -- environment ---------------------------------------------------------------
-
-#[tokio::test]
-async fn env_token_is_read_at_startup_and_trimmed() {
-    temp_env::async_with_vars(
-        [("VAULT_CREDSTORE_TEST_TOKEN_ENV", Some("s.from-env\n"))],
-        async {
-            let store = TokenStore::new(TokenSource::Env(
-                "VAULT_CREDSTORE_TEST_TOKEN_ENV".to_owned(),
-            ))
-            .expect("variable is set");
-            assert_eq!(&*store.current().await.expect("token"), "s.from-env");
-        },
-    )
-    .await;
-}
-
-#[test]
-fn missing_or_empty_env_token_fails_startup_naming_the_variable() {
-    temp_env::with_vars(
-        [
-            ("VAULT_CREDSTORE_TEST_UNSET_ENV", None::<&str>),
-            ("VAULT_CREDSTORE_TEST_EMPTY_ENV", Some("")),
-        ],
-        || {
-            for name in [
-                "VAULT_CREDSTORE_TEST_UNSET_ENV",
-                "VAULT_CREDSTORE_TEST_EMPTY_ENV",
-            ] {
-                let err = TokenStore::new(TokenSource::Env(name.to_owned()))
-                    .err()
-                    .expect("rejected");
-                assert!(format!("{err:#}").contains(name), "{err:#}");
-            }
-        },
-    );
-}
-
-#[tokio::test]
-async fn env_token_is_not_changed_by_a_rejection() {
-    temp_env::async_with_vars(
-        [("VAULT_CREDSTORE_TEST_TOKEN_ENV2", Some("s.same"))],
-        async {
-            let store = TokenStore::new(TokenSource::Env(
-                "VAULT_CREDSTORE_TEST_TOKEN_ENV2".to_owned(),
-            ))
-            .expect("ok");
-            assert!(store.refreshed_after_rejection("s.same").await.is_none());
-        },
-    )
-    .await;
 }
 
 // -- file ----------------------------------------------------------------------
@@ -246,7 +186,6 @@ async fn a_concurrently_refreshed_cache_still_yields_the_newer_token() {
 #[test]
 fn token_errors_describe_the_cause_without_a_token() {
     for err in [
-        TokenError::NotSet,
         TokenError::Unreadable(std::io::ErrorKind::PermissionDenied),
         TokenError::Empty,
         TokenError::Malformed,

@@ -22,13 +22,14 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use secrecy::SecretString;
 use serde_json::{Value, json};
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, Image, ImageExt};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
-use vault_credstore_plugin_v2::config::{RetryConfig, VaultCredStorePluginConfig, VaultToken};
+use vault_credstore_plugin_v2::config::{RetryConfig, VaultCredStorePluginConfig};
 use vault_credstore_plugin_v2::domain::Service;
 use vault_credstore_plugin_v2::infra::http::HttpTransport;
 
@@ -337,7 +338,7 @@ impl VaultFixture {
     pub fn config(&self) -> VaultCredStorePluginConfig {
         VaultCredStorePluginConfig {
             address: self.address.clone(),
-            token: Some(VaultToken::from(self.token.as_str())),
+            token: Some(SecretString::from(self.token.as_str())),
             mount: MOUNT.to_owned(),
             path_prefix: self.prefix.clone(),
             timeout_secs: 10,

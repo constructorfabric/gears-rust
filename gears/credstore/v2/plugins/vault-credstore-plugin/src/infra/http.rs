@@ -6,8 +6,8 @@
 //! the HTTP client (timeout, response-size limit, TLS settings, no redirects)
 //! and attaches the `X-Vault-Token` header, and `X-Vault-Namespace` when
 //! configured, to every outbound request. The token lives in a [`TokenStore`]
-//! (never `Debug` printed or logged; see [`crate::config::VaultToken`] for the
-//! config-side redaction). The transport hands it to a small tower layer
+//! (never `Debug` printed or logged; the config holds it as a
+//! `SecretString`). The transport hands it to a small tower layer
 //! through a request extension, and the layer sets the header with the
 //! sensitive flag, which `toolkit-http` itself offers only for `Authorization`.
 //!
@@ -22,14 +22,13 @@
 //! `429` is moved from the always-retry triggers to the idempotent ones, so
 //! that it does not repeat a write either.
 //!
-//! `Retry-After` is deliberately not waited for (`ignore_retry_after`):
-//! `toolkit-http` waits for it without an upper bound, and Vault's rate-limit
-//! quota can answer with a large value, which would carry one call far past
-//! the time bounds of the plugin. The backoff is waited instead; the hint is
-//! not lost, because the last response carries `Retry-After` and the domain
-//! hands it (capped at five minutes) to the gear in the `Unavailable` error.
-//! The token layer sits inside the retry layer, so every attempt carries the
-//! token.
+//! `Retry-After` is honoured between attempts, but `toolkit-http` caps it at
+//! the backoff ceiling (two seconds, [`MAX_RETRY_DELAY_MS`]), so a large value
+//! from Vault's rate-limit quota cannot carry one call past the time bounds of
+//! the plugin. The last response's `Retry-After` is also passed on: the
+//! domain hands it (capped at five minutes) to the gear in the `Unavailable`
+//! error. The token layer sits inside the retry layer, so every attempt
+//! carries the token.
 //!
 //! Known limit: `toolkit-http` repeats only up to the response headers. The
 //! body is read after the last attempt, so a failure while reading it (a
@@ -140,13 +139,13 @@ pub struct HttpTransport {
 impl HttpTransport {
     /// Builds a transport from plugin configuration.
     ///
-    /// Performs no network I/O. An inline token and a `token_env` variable
-    /// are resolved here; a `token_file` is read on the first request. The
-    /// PEM files of the `tls` section are read here.
+    /// Performs no network I/O. An inline token is resolved here; a
+    /// `token_file` is read on the first request. The PEM files of the `tls`
+    /// section are read here.
     ///
     /// # Errors
-    /// The token source is not unique, or an inline / environment token is
-    /// missing or malformed, or a `tls` file cannot be read or parsed, or the
+    /// The token source is not unique, or an inline token is empty or
+    /// malformed, or a `tls` file cannot be read or parsed, or the
     /// underlying HTTP client fails to build.
     pub fn from_config(cfg: &VaultCredStorePluginConfig) -> anyhow::Result<Self> {
         Self::with_body_limit(cfg, MAX_RESPONSE_BYTES)
@@ -167,10 +166,11 @@ impl HttpTransport {
             // Retries by `toolkit-http`, see the module docs.
             .retry(Some(retry_config(&cfg.retry)))
             .max_body_size(max_body_bytes)
-            // No cap on concurrent requests here: `toolkit-http` sheds the
-            // call over the cap at once (`Overloaded`, no retry), which would
-            // turn a burst into `Unavailable` even for idempotent calls. The
-            // gear bounds the parallelism.
+            // The plugin does not bound the number of concurrent calls, as
+            // its previous client did not. The `toolkit-http` cap is off
+            // because it sheds a call over the cap at once (`Overloaded`, no
+            // retry), which would turn a burst into `Unavailable` even for
+            // idempotent calls.
             .concurrency_limit(None)
             // The platform trust roots, as the plugin always used.
             .tls_roots(TlsRootConfig::Native)
@@ -311,11 +311,16 @@ fn new_idempotency_key() -> String {
 /// `max_attempts` counts the first attempt, `toolkit-http` counts retries, so
 /// `max_attempts = 1` means no retries at all. The backoff doubles from
 /// `base_delay_ms` up to [`MAX_RETRY_DELAY_MS`], with the jitter of
-/// `toolkit-http` (0 to 25 % on top, still within the cap). No trigger repeats
-/// every method: `429` joins the idempotent triggers, so a `POST` without an
-/// `Idempotency-Key` (a write) is never repeated. `Retry-After` is not waited
-/// for, see the module docs. No `total_timeout`: the call is bounded by the
-/// attempts times `timeout_secs` plus the backoff.
+/// `toolkit-http` (0 to 25 % added to a pause, the result still capped). No
+/// trigger repeats every method: `429` joins the idempotent triggers, so a
+/// `POST` without an `Idempotency-Key` (a write) is never repeated. A
+/// `Retry-After` from Vault sets the pause instead of the backoff, up to the
+/// same two-second cap (see the module docs). The body of a response that is
+/// about to be repeated is not read (`skip_drain_on_retry`): the per-attempt
+/// timeout covers the response headers only, so draining a body that the
+/// server never finishes would hang the call, and a connection that just
+/// answered with an error is not worth an unbounded wait. No `total_timeout`:
+/// the call is bounded by the attempts times `timeout_secs` plus the pauses.
 fn retry_config(retry: &RetryConfig) -> toolkit_http::RetryConfig {
     let defaults = toolkit_http::RetryConfig::default();
     let mut idempotent_retry = defaults.idempotent_retry;
@@ -332,7 +337,7 @@ fn retry_config(retry: &RetryConfig) -> toolkit_http::RetryConfig {
         },
         always_retry: std::collections::HashSet::new(),
         idempotent_retry,
-        ignore_retry_after: true,
+        skip_drain_on_retry: true,
         ..defaults
     }
 }
@@ -346,8 +351,9 @@ fn classify_error(err: &HttpError) -> TransportError {
     match err {
         HttpError::Timeout(_) | HttpError::DeadlineExceeded(_) => TransportError::Timeout,
         HttpError::Transport(_) | HttpError::Tls(_) => TransportError::Connect,
-        // `HttpError::Overloaded` is `Other` as well; it cannot occur while
-        // the concurrency limit is off (see the client build).
+        // `HttpError::Overloaded` is `Other` as well. It is not a concurrency
+        // cap here (that is off, see the client build), but `toolkit-http`
+        // also returns it when its request buffer (1024 requests) is full.
         _ => TransportError::Other,
     }
 }

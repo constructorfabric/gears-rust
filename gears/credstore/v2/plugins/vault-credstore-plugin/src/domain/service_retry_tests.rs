@@ -8,7 +8,7 @@
 //! A failure that is followed by a success is scripted by the attempt
 //! counter that `toolkit-http` puts on every repeated request
 //! (`X-Retry-Attempt`, absent on the first attempt).
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,11 +18,12 @@ use std::time::Duration;
 use credstore_sdk::{DestroySelector, SecretValue, StoreKey, TenantId, ValueVersion};
 use httpmock::Mock;
 use httpmock::prelude::*;
+use secrecy::SecretString;
 use toolkit_http::RETRY_ATTEMPT_HEADER;
 use uuid::Uuid;
 
 use super::*;
-use crate::config::{RetryConfig, VaultCredStorePluginConfig, VaultToken};
+use crate::config::{RetryConfig, VaultCredStorePluginConfig};
 use crate::domain::test_ext::PluginErrorExt as _;
 use crate::infra::http::HttpTransport;
 
@@ -34,7 +35,7 @@ const META: &str = r#"{"data":{"versions":{"1":{"destroyed":false},"2":{"destroy
 fn config(address: String, max_attempts: u32) -> VaultCredStorePluginConfig {
     VaultCredStorePluginConfig {
         address,
-        token: Some(VaultToken::from("t")),
+        token: Some(SecretString::from("t")),
         mount: "secret".to_owned(),
         path_prefix: "credstore".to_owned(),
         retry: RetryConfig {
@@ -88,7 +89,10 @@ fn script_failures_then_ok(
     for attempt in 0..failures {
         let path = path.clone();
         server.mock(move |when, then| {
-            let when = when.method(method).path_includes(path);
+            let when = when
+                .method(method)
+                .path_includes(path)
+                .header("X-Vault-Token", "t");
             if attempt == 0 {
                 when.header_missing(RETRY_ATTEMPT_HEADER);
             } else {
@@ -101,6 +105,7 @@ fn script_failures_then_ok(
     server.mock(move |when, then| {
         when.method(method)
             .path_includes(path)
+            .header("X-Vault-Token", "t")
             .header(RETRY_ATTEMPT_HEADER, failures.to_string());
         then.status(ok_status).body(body);
     });
@@ -157,6 +162,66 @@ impl DroppingServer {
         drop(TcpStream::connect(("127.0.0.1", self.port)));
         self.handle.join().expect("server thread");
         self.seen.lock().expect("lock").clone()
+    }
+}
+
+/// A server whose first connection gets the head of a `503` with a chunked
+/// body and then silence: the body never ends and the socket stays open until
+/// [`StallingServer::finish`]. Every later connection gets a `200` with the
+/// body of a successful read (`READ_OK`).
+struct StallingServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+impl StallingServer {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = std::thread::spawn({
+            let stop = Arc::clone(&stop);
+            move || {
+                // The stalled sockets are kept here, open, until the thread ends.
+                let mut stalled = Vec::new();
+                for (n, conn) in listener.incoming().enumerate() {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let mut conn = conn.expect("accept");
+                    let mut buf = [0_u8; 8192];
+                    let _ = conn.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        conn.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nTransfer-Encoding: chunked\r\n\r\n",
+                        )
+                        .expect("write head");
+                        conn.flush().expect("flush");
+                        stalled.push(conn);
+                    } else {
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{READ_OK}",
+                            READ_OK.len()
+                        );
+                        conn.write_all(response.as_bytes()).expect("write response");
+                    }
+                }
+            }
+        });
+        Self { port, stop, handle }
+    }
+
+    fn address(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// Stops the server and closes the stalled sockets.
+    fn finish(self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Wakes the accept loop up; the connection itself is not served.
+        drop(TcpStream::connect(("127.0.0.1", self.port)));
+        self.handle.join().expect("server thread");
     }
 }
 
@@ -257,6 +322,36 @@ async fn get_does_not_retry_definite_answers() {
 }
 
 #[tokio::test]
+async fn get_does_not_retry_not_implemented_or_insufficient_storage() {
+    for status in [501, 507] {
+        let server = MockServer::start();
+        let mock = mock_status(&server, "data", status);
+        let err = service(&server, 3)
+            .get_value(&key(), &vv("1"))
+            .await
+            .unwrap_err();
+        assert!(err.is_unavailable(), "status {status}");
+        mock.assert_calls(1);
+    }
+}
+
+#[tokio::test]
+async fn a_retried_response_whose_body_never_ends_does_not_hang_the_call() {
+    // The first answer is the head of a `503` and then nothing. The retry
+    // layer must not wait for that body (`skip_drain_on_retry`): the second
+    // attempt, on a new connection, gets the value. There is no timer here: if
+    // the body were drained, the call would hang and the test run would time
+    // out.
+    let server = StallingServer::start();
+    let got = service_at(server.address(), 2)
+        .get_value(&key(), &vv("1"))
+        .await;
+    server.finish();
+    let value = got.expect("second attempt succeeds").expect("value");
+    assert_eq!(value.as_bytes(), b"hi");
+}
+
+#[tokio::test]
 async fn forbidden_is_not_retried_and_is_credentials_rejected() {
     let server = MockServer::start();
     let mock = server.mock(|when, then| {
@@ -274,21 +369,20 @@ async fn forbidden_is_not_retried_and_is_credentials_rejected() {
 // -- Retry-After ------------------------------------------------------------------
 
 #[tokio::test]
-async fn retry_after_of_the_last_response_reaches_the_error_without_being_waited_for() {
+async fn retry_after_of_the_last_response_reaches_the_error() {
     let server = MockServer::start();
     let mock = server.mock(|when, then| {
         when.method(GET);
         then.status(429).header("Retry-After", "120");
     });
-    // `toolkit-http` is told to ignore the hint: the call ends after three
-    // attempts a millisecond apart instead of waiting for 120 s.
-    let err = service(&server, 3)
+    // One attempt: nothing is repeated, so there is no pause to wait for.
+    let err = service(&server, 1)
         .get_value(&key(), &vv("1"))
         .await
         .unwrap_err();
     assert!(err.is_unavailable());
     assert_eq!(err.retry_after(), Some(Duration::from_secs(120)));
-    mock.assert_calls(3);
+    mock.assert_calls(1);
 }
 
 #[tokio::test]
@@ -298,7 +392,7 @@ async fn retry_after_is_capped_at_five_minutes() {
         when.method(GET);
         then.status(503).header("Retry-After", "86400");
     });
-    let err = service(&server, 2)
+    let err = service(&server, 1)
         .get_value(&key(), &vv("1"))
         .await
         .unwrap_err();
@@ -496,18 +590,17 @@ async fn destroy_exactly_retries_only_the_destroy_call() {
 }
 
 #[tokio::test]
-async fn destroy_gives_up_after_max_attempts_with_the_retry_after_of_the_last_response() {
+async fn destroy_gives_up_after_max_attempts() {
     let server = MockServer::start();
     let mock = server.mock(|when, then| {
         when.method(POST).path_includes("/v1/secret/destroy/");
-        then.status(503).header("Retry-After", "12");
+        then.status(503);
     });
     let err = service(&server, 3)
         .destroy_value(&key(), &DestroySelector::Exactly(vv("2")))
         .await
         .unwrap_err();
     assert!(err.is_unavailable());
-    assert_eq!(err.retry_after(), Some(Duration::from_secs(12)));
     mock.assert_calls(3);
 }
 

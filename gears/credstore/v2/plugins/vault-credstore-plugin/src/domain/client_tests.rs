@@ -9,10 +9,11 @@ use credstore_sdk::{
     CredStorePluginClientV2, DestroySelector, SecretValue, StoreKey, TenantId, ValueVersion,
 };
 use httpmock::prelude::*;
+use secrecy::SecretString;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
-use crate::config::{VaultCredStorePluginConfig, VaultToken};
+use crate::config::VaultCredStorePluginConfig;
 use crate::domain::service::Service;
 use crate::infra::http::HttpTransport;
 
@@ -31,7 +32,7 @@ fn key() -> StoreKey {
 fn service_for(server: &MockServer) -> Service {
     let cfg = VaultCredStorePluginConfig {
         address: format!("http://127.0.0.1:{}", server.port()),
-        token: Some(VaultToken::from("test-token")),
+        token: Some(SecretString::from("test-token")),
         ..VaultCredStorePluginConfig::default()
     };
     let transport = HttpTransport::from_config(&cfg).expect("builds");

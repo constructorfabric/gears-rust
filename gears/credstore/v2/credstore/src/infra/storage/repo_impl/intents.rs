@@ -330,10 +330,11 @@ pub(super) async fn heal_failed_creates(
     .await
 }
 
-/// The pending debts of the record `key`.
+/// At most `limit` pending debts of the record `key`, oldest first.
 pub(super) async fn pending_debts(
     repo: &SecretRepoImpl,
     key: &StoreKey,
+    limit: u64,
 ) -> Result<Vec<CleanupDebt>, DomainError> {
     let conn = repo.db.conn()?;
     entity::store_cleanup::Entity::find()
@@ -344,6 +345,9 @@ pub(super) async fn pending_debts(
                 .add(entity::store_cleanup::Column::TenantId.eq(key.tenant_id.0))
                 .add(entity::store_cleanup::Column::RecordId.eq(key.record_id)),
         )
+        .order_by(entity::store_cleanup::Column::CreatedAt, Order::Asc)
+        .order_by(entity::store_cleanup::Column::Id, Order::Asc)
+        .limit(limit)
         .all(&conn)
         .await
         .map_err(map_scope_err)?

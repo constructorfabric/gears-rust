@@ -648,7 +648,7 @@ async fn pending_debts_are_the_records_own_rows_and_delete_debt_is_idempotent() 
     let mine_debts = record_tasks(&repo, vec![CleanupTask::Purge(mine.clone())]).await;
     record_tasks(&repo, vec![CleanupTask::Purge(other.clone())]).await;
 
-    let pending = repo.pending_debts(&mine).await.expect("pending");
+    let pending = repo.pending_debts(&mine, 10).await.expect("pending");
     assert_eq!(
         pending, mine_debts,
         "only the record's own debt, with its id"
@@ -656,15 +656,45 @@ async fn pending_debts_are_the_records_own_rows_and_delete_debt_is_idempotent() 
     assert_eq!(pending[0].task, CleanupTask::Purge(mine.clone()));
 
     repo.delete_debt(pending[0].id).await.expect("delete");
-    assert!(repo.pending_debts(&mine).await.expect("pending").is_empty());
+    assert!(
+        repo.pending_debts(&mine, 10)
+            .await
+            .expect("pending")
+            .is_empty()
+    );
     assert_eq!(
-        repo.pending_debts(&other).await.expect("pending").len(),
+        repo.pending_debts(&other, 10).await.expect("pending").len(),
         1,
         "the other record's debt is untouched"
     );
     repo.delete_debt(pending[0].id)
         .await
         .expect("deleting an already-deleted debt row is not an error");
+}
+
+#[tokio::test]
+async fn pending_debts_return_at_most_the_limit_and_the_rest_wait() {
+    let repo = setup().await;
+    let tenant = Uuid::new_v4();
+    let key = some_key(tenant);
+    let mut all = Vec::new();
+    for n in 1..=3 {
+        let task = CleanupTask::Destroy {
+            key: key.clone(),
+            selector: DestroySelector::Exactly(vv(&n.to_string())),
+        };
+        all.extend(record_tasks(&repo, vec![task]).await);
+    }
+
+    let first = repo.pending_debts(&key, 2).await.expect("pending");
+    assert_eq!(first.len(), 2, "no more than the limit");
+    for debt in &first {
+        assert!(all.contains(debt));
+        repo.delete_debt(debt.id).await.expect("delete");
+    }
+    let rest = repo.pending_debts(&key, 2).await.expect("pending");
+    assert_eq!(rest.len(), 1, "the remainder is left for the next pass");
+    assert!(all.contains(&rest[0]) && !first.contains(&rest[0]));
 }
 
 // ── heal on access ──────────────────────────────────────────────────────────
@@ -698,7 +728,12 @@ async fn row_reads_return_the_heal_flags_from_the_same_query() {
             )
             .await
             .expect("find_for_write");
-        [flags(get), flags(own), flags(write)]
+        let candidates = repo
+            .resolve_candidates(TenantId(tenant), OwnerId(owner), &sref("k"), &[tenant])
+            .await
+            .expect("resolve_candidates");
+        assert_eq!(candidates.len(), 1);
+        [flags(get), flags(own), flags(write), candidates[0].heal]
     };
 
     // Nothing pending.

@@ -36,6 +36,9 @@ tokio = { workspace = true, features = ["rt", "time", "fs"] }
 # Random Idempotency-Key values
 rand = { workspace = true }
 
+# Secret-holding config fields (token)
+secrecy = { workspace = true }
+
 # Error handling
 anyhow = { workspace = true }
 

@@ -5348,7 +5348,7 @@ async fn an_expired_winner_of_another_type_is_a_miss_not_secret_expired() {
 }
 
 #[tokio::test]
-async fn a_re_resolution_landing_on_another_row_is_a_miss() {
+async fn a_re_read_after_a_store_miss_landing_on_another_row_is_not_found() {
     let child = Uuid::new_v4();
     let parent = Uuid::new_v4();
     let repo = Arc::new(FakeSecretRepo::new());
@@ -5372,12 +5372,16 @@ async fn a_re_resolution_landing_on_another_row_is_a_miss() {
     .with_audit(audit.clone());
     let ctx = make_ctx(Uuid::new_v4(), child);
 
+    // The version of `r` is gone from the store; the one re-read of the row
+    // (the only second resolution a read makes) lands on another record.
+    plugin.fail_next_gets_with_not_found(1);
     repo.redirect_next_resolve_for_get(z_id);
     let got = svc.get_secret(&ctx, &key("r")).await;
-    assert!(matches!(got, Ok(None)), "{got:?}");
-    assert_eq!(metrics.last_read_outcome(), Some(ReadOutcome::Miss));
+    assert!(matches!(got, Err(DomainError::NotFound)), "{got:?}");
     assert!(audit.events().is_empty());
-    assert_eq!(plugin.get_calls(), 0);
+    assert_eq!(plugin.get_calls(), 1, "nothing is read for the other row");
+    assert_eq!(repo.resolve_candidates_calls(), 1);
+    assert_eq!(repo.resolve_for_get_calls(), 1, "the re-read only");
 
     // Without the race the value is served.
     let got = svc
@@ -5560,4 +5564,137 @@ async fn constraints_excluding_the_record_answer_a_miss_and_omit_it_from_the_col
         .map(|i| i.reference.as_ref().to_owned())
         .collect();
     assert_eq!(refs, vec!["a".to_owned()]);
+}
+
+// ── the repo fake applies the scope like the real repository ────────────────
+
+#[tokio::test]
+async fn a_pdp_permit_for_another_tenant_only_is_access_denied_and_counted_on_every_operation() {
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        Put,
+        Patch,
+        Delete,
+        List,
+        ListSecrets,
+        GetSecret,
+        GetRecord,
+    }
+
+    for op in [
+        Op::Put,
+        Op::Patch,
+        Op::Delete,
+        Op::List,
+        Op::ListSecrets,
+        Op::GetSecret,
+        Op::GetRecord,
+    ] {
+        let tenant = Uuid::new_v4();
+        let repo = Arc::new(FakeSecretRepo::new());
+        let plugin = FakePlugin::new();
+        let metrics = FakeMetrics::new();
+        let svc = make_service(
+            repo.clone(),
+            plugin.clone(),
+            Arc::new(FakeDir::single(tenant)),
+            other_tenant_enforcer(),
+            metrics.clone(),
+        );
+        let ctx = make_ctx(Uuid::new_v4(), tenant);
+        let secret_select =
+            toolkit_odata::ODataQuery::new().with_select(vec!["reference".into(), "secret".into()]);
+
+        let denied = match op {
+            Op::Put => svc
+                .put(
+                    &ctx,
+                    &key("k"),
+                    write_create(SharingMode::Tenant, "v"),
+                    create_only(),
+                )
+                .await
+                .err(),
+            Op::Patch => svc
+                .patch(&ctx, &key("k"), patch_value("v"), exists())
+                .await
+                .err(),
+            Op::Delete => svc.delete(&ctx, &key("k"), exists()).await.err(),
+            Op::List => svc
+                .list(&ctx, &toolkit_odata::ODataQuery::new())
+                .await
+                .err(),
+            Op::ListSecrets => svc.list_secrets(&ctx, &secret_select).await.err(),
+            Op::GetSecret => svc.get_secret(&ctx, &key("k")).await.err(),
+            Op::GetRecord => svc.get_record(&ctx, &key("k")).await.err(),
+        };
+        assert!(
+            matches!(denied, Some(DomainError::AccessDenied { .. })),
+            "{op:?}: {denied:?}"
+        );
+        assert_eq!(metrics.cross_tenant_denied_count(), 1, "{op:?}");
+        assert!(repo.rows().is_empty(), "{op:?}: nothing was written");
+        assert_eq!(plugin.get_calls(), 0, "{op:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_repo_fake_refuses_writes_the_scope_does_not_admit() {
+    use crate::domain::secret::repo::SecretRepo;
+    use toolkit_security::AccessScope;
+
+    let tenant = Uuid::new_v4();
+    let other = AccessScope::for_tenant(Uuid::new_v4());
+    let own = AccessScope::for_tenant(tenant);
+    let repo = Arc::new(FakeSecretRepo::new());
+    let plugin = FakePlugin::new();
+    let svc = make_service_noop(
+        repo.clone(),
+        plugin.clone(),
+        Arc::new(FakeDir::single(tenant)),
+    );
+    let ctx = make_ctx(Uuid::new_v4(), tenant);
+    let row = create_k(&svc, &repo, &ctx, "v1").await;
+
+    assert!(
+        !repo
+            .scope_includes_tenant(&other, tenant)
+            .await
+            .expect("gate")
+    );
+    assert!(
+        repo.scope_includes_tenant(&own, tenant)
+            .await
+            .expect("gate")
+    );
+
+    let meta = crate::domain::secret::model::MetadataWrite::all(
+        SharingMode::Shared,
+        crate::domain::secret::model::Fallback::Inherit,
+        None,
+    );
+    assert!(
+        repo.update_metadata(&other, row.id, None, meta)
+            .await
+            .expect("update")
+            .is_none(),
+        "a row outside the scope matches nothing"
+    );
+    assert!(
+        repo.remove_value(&other, row.id, None, meta, true)
+            .await
+            .expect("remove")
+            .is_none()
+    );
+    assert!(matches!(
+        repo.delete_by_id(&other, &row.store_key(), None).await,
+        Err(DomainError::NotFound)
+    ));
+    assert_eq!(repo.rows().len(), 1, "nothing changed");
+    assert!(
+        repo.update_metadata(&own, row.id, None, meta)
+            .await
+            .expect("update")
+            .is_some()
+    );
 }

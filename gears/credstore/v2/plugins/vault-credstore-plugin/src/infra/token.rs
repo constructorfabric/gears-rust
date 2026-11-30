@@ -6,9 +6,8 @@
 //! method, no renewal, no background task. The token is configured through
 //! exactly one source:
 //!
-//! * `token`: inline in the configuration (after `${VAR}` expansion);
-//! * `token_env`: the name of an environment variable, read when the plugin
-//!   starts;
+//! * `token`: inline in the configuration (after `${VAR}` expansion, which is
+//!   how a token held in an environment variable is given);
 //! * `token_file`: a file, for example the sink of a Vault Agent sidecar that
 //!   keeps it fresh. It is read on first use (so the plugin can start before
 //!   the sidecar has written it) and again whenever Vault answers `403`.
@@ -21,15 +20,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context as _, bail};
+use secrecy::{ExposeSecret, SecretString};
 use tracing::{info, warn};
 
-use crate::config::{VaultCredStorePluginConfig, VaultToken};
+use crate::config::VaultCredStorePluginConfig;
 
 /// Why a token could not be obtained. Carries no part of the token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenError {
-    /// The environment variable is not set (or not valid Unicode).
-    NotSet,
     /// The file could not be read.
     Unreadable(std::io::ErrorKind),
     /// The source is empty (or only whitespace).
@@ -41,7 +39,6 @@ pub enum TokenError {
 impl std::fmt::Display for TokenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotSet => f.write_str("the environment variable is not set"),
             Self::Unreadable(kind) => write!(f, "the token file could not be read ({kind})"),
             Self::Empty => f.write_str("the token is empty"),
             Self::Malformed => f.write_str("the token contains characters not allowed in a header"),
@@ -55,9 +52,7 @@ impl std::error::Error for TokenError {}
 #[derive(Debug, Clone)]
 pub enum TokenSource {
     /// `token`: the value itself.
-    Inline(VaultToken),
-    /// `token_env`: the name of the variable.
-    Env(String),
+    Inline(SecretString),
     /// `token_file`: the path of the file.
     File(PathBuf),
 }
@@ -66,13 +61,12 @@ impl TokenSource {
     /// Picks the source out of `cfg`.
     ///
     /// # Errors
-    /// Fails unless exactly one of `token`, `token_file`, `token_env` is set.
+    /// Fails unless exactly one of `token`, `token_file` is set.
     pub fn from_config(cfg: &VaultCredStorePluginConfig) -> anyhow::Result<Self> {
-        match (&cfg.token, &cfg.token_file, &cfg.token_env) {
-            (Some(token), None, None) => Ok(Self::Inline(token.clone())),
-            (None, Some(path), None) => Ok(Self::File(PathBuf::from(path))),
-            (None, None, Some(name)) => Ok(Self::Env(name.clone())),
-            _ => bail!("exactly one of `token`, `token_file`, `token_env` must be set"),
+        match (&cfg.token, &cfg.token_file) {
+            (Some(token), None) => Ok(Self::Inline(token.clone())),
+            (None, Some(path)) => Ok(Self::File(PathBuf::from(path))),
+            _ => bail!("exactly one of `token`, `token_file` must be set"),
         }
     }
 
@@ -81,7 +75,6 @@ impl TokenSource {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Inline(_) => "token",
-            Self::Env(_) => "token_env",
             Self::File(_) => "token_file",
         }
     }
@@ -89,8 +82,7 @@ impl TokenSource {
     /// Reads the token from the source, right now.
     async fn read(&self) -> Result<Arc<str>, TokenError> {
         match self {
-            Self::Inline(token) => normalize(token.expose()),
-            Self::Env(name) => read_env(name),
+            Self::Inline(token) => normalize(token.expose_secret()),
             Self::File(path) => {
                 let raw = tokio::fs::read_to_string(path)
                     .await
@@ -99,10 +91,6 @@ impl TokenSource {
             }
         }
     }
-}
-
-fn read_env(name: &str) -> Result<Arc<str>, TokenError> {
-    normalize(&std::env::var(name).map_err(|_| TokenError::NotSet)?)
 }
 
 /// Trims surrounding whitespace (a token file usually ends with a newline)
@@ -125,22 +113,16 @@ pub struct TokenStore {
 }
 
 impl TokenStore {
-    /// Creates the store. An inline token and a `token_env` variable are
-    /// resolved now, so a missing or malformed one fails startup; a
-    /// `token_file` is only read on first use, because a Vault Agent sidecar
+    /// Creates the store. An inline token is resolved now, so a missing or
+    /// malformed one fails startup; a `token_file` is only read on first use, because a Vault Agent sidecar
     /// may not have written it yet when the plugin starts.
     ///
     /// # Errors
-    /// The inline token or the environment variable is missing, empty or
-    /// malformed. The message never contains the token.
+    /// The inline token is empty or malformed. The message never contains the token.
     pub fn new(source: TokenSource) -> anyhow::Result<Self> {
         let initial = match &source {
-            TokenSource::Inline(token) => {
-                Some(normalize(token.expose()).context("`token` is not a usable Vault token")?)
-            }
-            TokenSource::Env(name) => Some(
-                read_env(name)
-                    .with_context(|| format!("`token_env` ({name}) is not a usable Vault token"))?,
+            TokenSource::Inline(token) => Some(
+                normalize(token.expose_secret()).context("`token` is not a usable Vault token")?,
             ),
             TokenSource::File(_) => None,
         };

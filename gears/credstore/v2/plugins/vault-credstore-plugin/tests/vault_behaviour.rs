@@ -536,7 +536,7 @@ docker_test! {
 
         // The root token, so the answer is the routing error, not a 403.
         let mut cfg = vault.config();
-        cfg.token = Some(vault_credstore_plugin_v2::config::VaultToken::from(common::ROOT_TOKEN));
+        cfg.token = Some(secrecy::SecretString::from(common::ROOT_TOKEN));
         cfg.mount = "no-such-mount".to_owned();
         let svc = plugin_from(&cfg);
         let key = fresh_key();
@@ -561,7 +561,7 @@ docker_test! {
 docker_test! {
     async fn a_token_without_the_policy_is_credentials_rejected(vault) {
         let mut cfg = vault.config();
-        cfg.token = Some(vault_credstore_plugin_v2::config::VaultToken::from("hvs.not-a-token"));
+        cfg.token = Some(secrecy::SecretString::from("hvs.not-a-token"));
         let svc = plugin_from(&cfg);
         let key = fresh_key();
 
