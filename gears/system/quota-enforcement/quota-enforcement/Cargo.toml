@@ -79,6 +79,7 @@ opentelemetry = { workspace = true }
 inventory = { workspace = true }
 
 [dev-dependencies]
+authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 criterion.workspace = true
 toolkit = { workspace = true, features = ["test-support"] }
 quota-resolver = { package = "cf-gears-quota-resolver", path = "../../quota-resolver/quota-resolver" }

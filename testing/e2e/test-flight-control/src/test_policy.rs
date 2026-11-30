@@ -2,9 +2,11 @@ use std::sync::{Arc, LazyLock};
 
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
+use authz_resolver_sdk::plugin_api::{BatchConcurrency, evaluate_batch_concurrently};
 use authz_resolver_sdk::{
     AuthZResolverError, AuthZResolverPluginClient, AuthZResolverPluginSpecV1, Constraint,
-    EvaluationRequest, EvaluationResponse, EvaluationResponseContext, InPredicate, Predicate,
+    DenyReason, EvaluationBatchRequest, EvaluationRequest, EvaluationResponse, InPredicate,
+    Predicate,
 };
 use gts::{GtsId, GtsIdPattern, GtsTypeId};
 use serde::{Deserialize, Deserializer};
@@ -122,8 +124,11 @@ impl Gear for TestPolicy {
         let hierarchy = hub
             .try_get_scoped::<dyn AuthZResolverPluginClient>(&ClientScope::gts_id(SHIPPED_POLICY))
             .ok_or_else(|| anyhow::anyhow!("eb-test-policy requires the bound tr-authz plugin"))?;
-        let api: Arc<dyn AuthZResolverPluginClient> =
-            Arc::new(NarrowingPolicy { hierarchy, config });
+        let api: Arc<dyn AuthZResolverPluginClient> = Arc::new(NarrowingPolicy {
+            hierarchy,
+            config,
+            batch_concurrency: BatchConcurrency::default(),
+        });
         bind_plugin_instances::<AuthZResolverPluginSpecV1, _>(
             &hub,
             ctx.gts_publication_manifest()?.documents(),
@@ -135,6 +140,8 @@ impl Gear for TestPolicy {
 struct NarrowingPolicy {
     hierarchy: Arc<dyn AuthZResolverPluginClient>,
     config: TestPolicyConfig,
+    /// Bounds of batch fan-out (the SDK defaults).
+    batch_concurrency: BatchConcurrency,
 }
 
 #[async_trait]
@@ -145,6 +152,19 @@ impl AuthZResolverPluginClient for NarrowingPolicy {
     ) -> Result<EvaluationResponse, AuthZResolverError> {
         let hierarchy = self.hierarchy.evaluate(request.clone()).await?;
         Ok(intersect(&request, hierarchy, &self.config))
+    }
+
+    async fn evaluate_batch(
+        &self,
+        batch: &EvaluationBatchRequest,
+    ) -> Result<Vec<EvaluationResponse>, AuthZResolverError> {
+        // Narrowing can turn a hierarchy permit into a denial, so each item is
+        // evaluated and narrowed on its own: a `deny_on_first_deny` batch then
+        // stops at the first narrowed denial, as single evaluations would.
+        evaluate_batch_concurrently(batch, &self.batch_concurrency, |request| {
+            AuthZResolverPluginClient::evaluate(self, request)
+        })
+        .await
     }
 }
 
@@ -157,7 +177,7 @@ fn intersect(
         return hierarchy;
     }
     let Ok(resource) = GtsId::try_new(&request.resource.resource_type) else {
-        return deny();
+        return deny(DenyReason::INVALID_REQUEST);
     };
     let topic_consume = request.action.name == "consume"
         && TOPIC_FAMILY
@@ -172,7 +192,7 @@ fn intersect(
         .filter_map(|grant| grant.predicates(request, topic_consume))
         .collect();
     if alternatives.is_empty() {
-        return deny();
+        return deny(DenyReason::INSUFFICIENT_PERMISSIONS);
     }
     if hierarchy.context.constraints.is_empty() && decision_only_create(request) {
         return hierarchy;
@@ -180,7 +200,7 @@ fn intersect(
     if hierarchy.context.constraints.is_empty()
         || !hierarchy.context.constraints.iter().all(has_tenant_fence)
     {
-        return deny();
+        return deny(DenyReason::INSUFFICIENT_PERMISSIONS);
     }
 
     // Each alternative must retain its tenant fence and its own grant's type pair.
@@ -261,11 +281,9 @@ fn has_tenant_fence(branch: &Constraint) -> bool {
     })
 }
 
-fn deny() -> EvaluationResponse {
-    EvaluationResponse {
-        decision: false,
-        context: EvaluationResponseContext::default(),
-    }
+/// A denial with `error_code`, as the batch contract requires of every denial.
+fn deny(error_code: &str) -> EvaluationResponse {
+    EvaluationResponse::deny(DenyReason::new(error_code))
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use authz_resolver_sdk::plugin_api::BatchConcurrency;
 use authz_resolver_sdk::{AuthZResolverPluginClient, AuthZResolverPluginSpecV1};
 use toolkit::Gear;
 use toolkit::context::GearCtx;
@@ -56,7 +57,9 @@ impl Gear for StaticAuthZPlugin {
             priority = cfg.priority,
             "Loaded plugin configuration"
         );
-        let service: Arc<dyn AuthZResolverPluginClient> = Arc::new(Service::new());
+        let batch_concurrency = BatchConcurrency::from_config(&cfg.batch)?;
+        let service: Arc<dyn AuthZResolverPluginClient> =
+            Arc::new(Service::new().with_batch_concurrency(batch_concurrency));
         self.service
             .set(Arc::clone(&service))
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;

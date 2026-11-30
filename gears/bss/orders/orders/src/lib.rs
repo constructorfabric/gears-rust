@@ -5,6 +5,7 @@
 //! the three draft reads (`get`, `list`, `list_lines`); see [`api::rest::DELIVERED_OPERATIONS`].
 //! Every other catalog operation stays registered but undelivered: REST does not mount it and the
 //! local SDK answers unavailable. The Orders-owned maintenance workers run when configured.
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 #![forbid(unsafe_code)]
 // D-184: `AccessScope::allow_all` is a disallowed method (crate-local clippy.toml); the only
 // permitted use is the read-only maintenance `DiscoveryScope` constructor.

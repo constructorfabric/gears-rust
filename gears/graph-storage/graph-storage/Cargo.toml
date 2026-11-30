@@ -84,6 +84,7 @@ toolkit-db = { workspace = true, features = ["pg"] }
 toolkit-db-macros = { workspace = true }
 
 [dev-dependencies]
+authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 # Re-imports this crate with `test-support` on, so the in-memory double is
 # available to `tests/`. Cargo unifies the lib-under-test edge with this one
 # into a single compilation, exactly as bss-pricing does for its own harness.

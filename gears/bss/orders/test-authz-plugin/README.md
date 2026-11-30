@@ -50,6 +50,9 @@ gears:
       vendor: "constructorfabric"     # default
       priority: 10                    # default; lower wins
       policy_revision: "suite-r1"     # free text, logged at init
+      batch:                          # batch fan-out bounds (optional)
+        max_concurrency: 8            # items of one batch at once, 1..=64
+        max_in_flight: 64             # items in flight across all batches, max_concurrency..=4096
       rules:
         # Two paths, OR-ed: the seller operator sees orders it sells, and orders it buys.
         - id: "seller-operator-read"

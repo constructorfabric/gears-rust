@@ -50,3 +50,4 @@ inventory = { workspace = true }
 
 [dev-dependencies]
 serde-saphyr = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt"] }

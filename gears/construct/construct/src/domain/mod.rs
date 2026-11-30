@@ -49,6 +49,7 @@ mod pagination_test;
 #[cfg(test)]
 mod plan_test;
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod profile_read_test;
 #[cfg(test)]
 mod profile_test;
@@ -59,8 +60,10 @@ mod review_queue_test;
 #[cfg(test)]
 mod sensitive_data_test;
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod subject_control_test;
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod subject_settings_test;
 #[cfg(test)]
 mod tenant_exit_test;

@@ -7,6 +7,7 @@ pub mod ports;
 pub mod query;
 pub mod service;
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub mod test_support;
 pub mod validation;
 

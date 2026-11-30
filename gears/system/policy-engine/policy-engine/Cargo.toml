@@ -76,6 +76,7 @@ parking_lot = { workspace = true }
 lru = { workspace = true }
 
 [dev-dependencies]
+authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 toolkit = { workspace = true, features = ["test-support"] }
 tokio-util = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

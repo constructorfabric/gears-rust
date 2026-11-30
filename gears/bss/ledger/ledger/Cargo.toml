@@ -116,6 +116,7 @@ utoipa = { workspace = true, features = ["time"] }
 arc-swap = { workspace = true }
 
 [dev-dependencies]
+authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 # Re-imports the crate under test with `test-support` enabled so the in-file
 # metrics-harness tests (and any integration test) can use
 # `infra::metrics::test_harness`. Cargo unifies the lib-under-test edge with

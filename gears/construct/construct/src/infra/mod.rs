@@ -13,6 +13,7 @@ pub mod model;
 pub(crate) mod panics;
 pub mod pipeline;
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod pipeline_test;
 pub mod planner_stub;
 pub mod processing_contexts;
