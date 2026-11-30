@@ -231,59 +231,73 @@ pub fn apply(doc: &SchemaDoc, changes: &[SchemaChange]) -> Result<SchemaDoc, Sch
     Ok(next)
 }
 
-/// Refuses a change that carries more than a schema may hold, before it is applied.
+/// Refuses names longer than [`MAX_NAME`].
+fn check_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<(), SchemaRefusal> {
+    if names.into_iter().any(|name| name.len() > MAX_NAME) {
+        return refuse(format!("a name takes at most {MAX_NAME} characters"));
+    }
+    Ok(())
+}
+
+/// Refuses a change that carries more than a schema may hold, before it is applied: a list longer than its limit and
+/// a name longer than [`MAX_NAME`], whichever name of the change it is. What a property's JSON schema holds is not
+/// measured here; the result is checked as a whole once the changes are applied.
 fn check_shape(change: &SchemaChange) -> Result<(), SchemaRefusal> {
-    let too_long = |name: &str| name.len() > MAX_NAME;
     match change {
         SchemaChange::AddNodeKind { kind } => {
-            if too_long(&kind.name) || kind.key.len() > MAX_NAME {
-                return refuse(format!(
-                    "a node kind name takes at most {MAX_NAME} characters"
-                ));
-            }
             if kind.properties.len() > MAX_PROPERTIES {
                 return refuse(format!(
                     "node kind `{}` takes at most {MAX_PROPERTIES} properties",
-                    kind.name
+                    kind.name.chars().take(MAX_NAME).collect::<String>()
                 ));
             }
-            if let OwnerDoc::Kinds(owners) = &kind.owner
-                && owners.len() > MAX_NODE_KINDS
-            {
-                return refuse(format!(
-                    "node kind `{}` takes at most {MAX_NODE_KINDS} owners",
-                    kind.name
-                ));
+            let owners: &[String] = match &kind.owner {
+                OwnerDoc::Kinds(owners) => owners,
+                OwnerDoc::Root => &[],
+            };
+            if owners.len() > MAX_NODE_KINDS {
+                return refuse(format!("a node kind takes at most {MAX_NODE_KINDS} owners"));
             }
+            check_names(
+                [kind.name.as_str(), kind.key.as_str()]
+                    .into_iter()
+                    .chain(owners.iter().map(String::as_str))
+                    .chain(
+                        kind.properties
+                            .iter()
+                            .map(|property| property.name.as_str()),
+                    ),
+            )?;
         }
         SchemaChange::AddLinkKind { kind } => {
-            if too_long(&kind.name) {
-                return refuse(format!(
-                    "a link kind name takes at most {MAX_NAME} characters"
-                ));
-            }
             if kind.from.len() > MAX_NODE_KINDS || kind.to.len() > MAX_NODE_KINDS {
                 return refuse(format!(
-                    "link kind `{}` takes at most {MAX_NODE_KINDS} kinds at an end",
-                    kind.name
+                    "a link kind takes at most {MAX_NODE_KINDS} kinds at an end"
                 ));
             }
             if kind.fields.len() > MAX_PROPERTIES {
-                return refuse(format!(
-                    "link kind `{}` takes at most {MAX_PROPERTIES} fields",
-                    kind.name
-                ));
+                return refuse(format!("a link kind takes at most {MAX_PROPERTIES} fields"));
             }
+            check_names(
+                std::iter::once(kind.name.as_str())
+                    .chain(kind.from.iter().map(String::as_str))
+                    .chain(kind.to.iter().map(String::as_str))
+                    .chain(kind.fields.iter().map(|field| field.name.as_str())),
+            )?;
         }
-        SchemaChange::RemoveNodeKind { name }
-        | SchemaChange::RemoveLinkKind { name }
-        | SchemaChange::RemoveProperty { name, .. }
-        | SchemaChange::RemoveLinkField { name, .. } => {
-            if too_long(name) {
-                return refuse(format!("a name takes at most {MAX_NAME} characters"));
-            }
+        SchemaChange::RemoveNodeKind { name } | SchemaChange::RemoveLinkKind { name } => {
+            check_names(std::iter::once(name.as_str()))?;
         }
-        SchemaChange::AddProperty { .. } | SchemaChange::AddLinkField { .. } => {}
+        SchemaChange::AddProperty { kind, property } => {
+            check_names([kind.as_str(), property.name.as_str()])?;
+        }
+        SchemaChange::AddLinkField { kind, field } => {
+            check_names([kind.as_str(), field.name.as_str()])?;
+        }
+        SchemaChange::RemoveProperty { kind, name }
+        | SchemaChange::RemoveLinkField { kind, name } => {
+            check_names([kind.as_str(), name.as_str()])?;
+        }
     }
     Ok(())
 }

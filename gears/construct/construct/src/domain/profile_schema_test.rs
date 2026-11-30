@@ -569,3 +569,29 @@ fn kinds_that_only_own_each_other_are_refused_as_they_could_never_have_a_node() 
         .is_ok()
     );
 }
+
+#[test]
+fn a_name_past_the_limit_is_refused_before_anything_is_applied_wherever_it_stands() {
+    let long = "x".repeat(41);
+    let property = |name: &str| PropertyDoc {
+        name: name.to_owned(),
+        required: false,
+        schema: json!({ "type": "string" }),
+    };
+    let mut owned = pets();
+    owned.owner = OwnerDoc::Kinds(vec![long.clone()]);
+    for change in [
+        SchemaChange::AddProperty {
+            kind: "person".to_owned(),
+            property: property(&long),
+        },
+        SchemaChange::AddProperty {
+            kind: long.clone(),
+            property: property("p"),
+        },
+        SchemaChange::AddNodeKind { kind: owned },
+    ] {
+        let reason = refusal(&[change]);
+        assert!(reason.contains("at most 40"), "{reason}");
+    }
+}
