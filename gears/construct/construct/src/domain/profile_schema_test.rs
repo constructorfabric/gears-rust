@@ -4,7 +4,9 @@ use construct_sdk::linked_schema::default_schema;
 use construct_sdk::schema_doc::{LinkKindDoc, NodeKindDoc, OwnerDoc, PropertyDoc, SchemaDoc};
 use serde_json::json;
 
-use super::profile_schema::{SchemaChange, apply, removed_node_kinds, validate};
+use super::profile_schema::{
+    MAX_CHANGES, MAX_PROPERTIES, SchemaChange, apply, removed_node_kinds, validate,
+};
 
 fn default_doc() -> SchemaDoc {
     SchemaDoc::of(&default_schema())
@@ -410,53 +412,126 @@ fn a_property_that_compiles_alone_but_not_as_a_member_of_the_node_is_refused() {
     assert!(reason.contains("together"), "{reason}");
 }
 
+fn tiny_kind(name: &str, owner: OwnerDoc) -> NodeKindDoc {
+    NodeKindDoc {
+        name: name.to_owned(),
+        description: String::new(),
+        owner,
+        reference: false,
+        single: false,
+        key: "n".to_owned(),
+        properties: Vec::new(),
+    }
+}
+
+/// `pairs` additions of a kind, then the removals of them: a valid result, the work of a removal over every kind.
+fn add_then_remove(pairs: usize) -> Vec<SchemaChange> {
+    let mut changes: Vec<SchemaChange> = (0..pairs)
+        .map(|i| SchemaChange::AddNodeKind {
+            kind: tiny_kind(&format!("k{i}"), OwnerDoc::Root),
+        })
+        .collect();
+    changes.extend((0..pairs).map(|i| SchemaChange::RemoveNodeKind {
+        name: format!("k{i}"),
+    }));
+    changes
+}
+
 #[test]
-fn a_change_list_the_gateway_admits_is_applied_or_refused_in_bounded_time() {
+fn exactly_the_most_changes_are_applied_and_one_more_is_refused() {
+    let changes = add_then_remove(MAX_CHANGES.div_euclid(2));
+    assert_eq!(changes.len(), MAX_CHANGES);
+    let applied = apply(&default_doc(), &changes).expect("a list at the limit is applied");
+    assert_eq!(applied, default_doc(), "every addition was removed again");
+
+    let mut over = changes;
+    over.push(SchemaChange::RemoveLinkKind {
+        name: "works_on".to_owned(),
+    });
+    let reason = refusal(&over);
+    assert!(reason.contains("at most"), "{reason}");
+}
+
+#[test]
+fn a_change_list_the_gateway_admits_is_refused_in_bounded_time() {
     // As many add/remove pairs as the api-gateway's default body limit (16 MiB) admits in one PATCH.
     const BODY_LIMIT: usize = 16 * 1024 * 1024;
-    let pair = |i: usize| {
-        let name = format!("k{i}");
-        [
-            SchemaChange::AddNodeKind {
-                kind: NodeKindDoc {
-                    name: name.clone(),
-                    description: String::new(),
-                    owner: OwnerDoc::Root,
-                    reference: false,
-                    single: false,
-                    key: "n".to_owned(),
-                    properties: Vec::new(),
-                },
-            },
-            SchemaChange::RemoveNodeKind { name },
-        ]
-    };
-    let per_pair = serde_json::to_vec(&pair(1_000_000)).unwrap().len() + 2;
-    let pairs = (BODY_LIMIT - 64).div_euclid(per_pair);
-    let (mut adds, mut removes) = (Vec::new(), Vec::new());
-    for i in 0..pairs {
-        let [add, remove] = pair(i);
-        adds.push(add);
-        removes.push(remove);
-    }
-    adds.extend(removes);
-    let changes = adds;
-    let body = serde_json::to_vec(&json!({ "changes": changes }))
-        .unwrap()
-        .len();
+    let per_pair = serde_json::to_vec(&[
+        SchemaChange::AddNodeKind {
+            kind: tiny_kind("k1000000", OwnerDoc::Root),
+        },
+        SchemaChange::RemoveNodeKind {
+            name: "k1000000".to_owned(),
+        },
+    ])
+    .unwrap()
+    .len()
+        + 2;
+    let changes = add_then_remove((BODY_LIMIT - 64).div_euclid(per_pair));
     let started = std::time::Instant::now();
-    let outcome = apply(&default_doc(), &changes);
+    let reason = refusal(&changes);
     let took = started.elapsed();
-    eprintln!(
-        "changes {} body {body} bytes took {:.3}s ok {}",
-        changes.len(),
-        took.as_secs_f64(),
-        outcome.is_ok()
-    );
-    assert!(body <= BODY_LIMIT);
+    assert!(reason.contains("at most"), "{reason}");
     assert!(
         took < std::time::Duration::from_secs(1),
-        "a {body}-byte change list held the caller's thread for {:.3}s",
+        "a {}-change list held the caller's thread for {:.3}s",
+        changes.len(),
         took.as_secs_f64()
+    );
+}
+
+#[test]
+fn a_change_that_carries_more_than_a_schema_may_hold_is_refused_before_anything_is_applied() {
+    // One kind owned by millions of names, and a removal for each of a thousand kinds: each removal would walk
+    // every owner list.
+    let owners = vec!["zz".to_owned(); 3_300_000];
+    let mut changes = vec![SchemaChange::AddNodeKind {
+        kind: tiny_kind("big", OwnerDoc::Kinds(owners)),
+    }];
+    changes.extend(add_then_remove(500));
+    let started = std::time::Instant::now();
+    let reason = refusal(&changes);
+    let took = started.elapsed();
+    assert!(reason.contains("owners"), "{reason}");
+    assert!(
+        took < std::time::Duration::from_secs(1),
+        "refusing it took {:.3}s",
+        took.as_secs_f64()
+    );
+}
+
+#[test]
+fn a_kind_cannot_grow_past_its_limits_in_the_middle_of_a_request() {
+    let property = |n: usize| PropertyDoc {
+        name: format!("p{n}"),
+        required: false,
+        schema: json!({ "type": "string" }),
+    };
+    let changes: Vec<SchemaChange> = (0..=MAX_PROPERTIES)
+        .map(|n| SchemaChange::AddProperty {
+            kind: "person".to_owned(),
+            property: property(n),
+        })
+        .collect();
+    // The kind ends in a valid state only if the additions were removed again; the limit is kept all the way.
+    let reason = refusal(&changes);
+    assert!(reason.contains("at most"), "{reason}");
+}
+
+#[test]
+fn a_pattern_past_the_size_limit_is_refused_quickly() {
+    let mut kind = pets();
+    kind.properties.push(PropertyDoc {
+        name: "code".to_owned(),
+        required: false,
+        schema: json!({ "type": "string", "pattern": r"^(\w{1,200}){1,20}$" }),
+    });
+    let started = std::time::Instant::now();
+    let reason = refusal(&[SchemaChange::AddNodeKind { kind }]);
+    assert!(reason.contains("not a valid JSON schema"), "{reason}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "{:.3}s",
+        started.elapsed().as_secs_f64()
     );
 }

@@ -12,8 +12,10 @@ use uuid::Uuid;
 use super::pipeline::{Pipeline, assemble_with};
 use super::storage::subject_schema_repo::SeaOrmSubjectSchemaRepository;
 use crate::config::{CategoryCheckConfig, ConstructConfig};
+use crate::domain::error::DomainError;
 use crate::domain::model_client::{ModelOutput, ModelResponse, ToolCall};
 use crate::domain::profile_schema::SchemaChange;
+use crate::domain::review_queue::{ReviewOutcome, ReviewStatus};
 use crate::domain::schema_service::{SchemaService, StoredSchemas};
 use crate::domain::subject_settings::SubjectKey;
 use crate::test_support::{
@@ -45,6 +47,7 @@ struct Gear {
     pipeline: Pipeline,
     schemas: Schemas,
     reviews: Arc<MemoryReviews>,
+    schema_events: Arc<crate::test_support::RecordingSchemaEvents>,
     intake: crate::api::rest::types::ConcreteIntake,
     cancel: CancellationToken,
     running: tokio::task::JoinHandle<()>,
@@ -79,11 +82,12 @@ async fn gear(model: Arc<Scripted>) -> Gear {
         Arc::new(StoredSchemas::new(Arc::clone(&provider), Arc::clone(&repo))),
     )
     .expect("the pipeline assembles");
+    let schema_events = Arc::new(crate::test_support::RecordingSchemaEvents::default());
     let schemas = SchemaService::new(
         provider,
         repo,
         Arc::clone(&pipeline.schema_effects),
-        Arc::new(crate::test_support::RecordingSchemaEvents::default()),
+        Arc::clone(&schema_events) as _,
         PolicyEnforcer::new(Arc::new(AllowResolver)),
     );
     let worker = pipeline.worker.take().expect("processing is wired");
@@ -99,6 +103,7 @@ async fn gear(model: Arc<Scripted>) -> Gear {
         pipeline,
         schemas,
         reviews,
+        schema_events,
         intake,
         cancel,
         running,
@@ -106,6 +111,29 @@ async fn gear(model: Arc<Scripted>) -> Gear {
 }
 
 impl Gear {
+    /// The status of the review request `id`.
+    fn request_status(&self, id: Uuid) -> ReviewStatus {
+        self.reviews
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(request, _)| request.id == id)
+            .map(|(request, _)| request.status.clone())
+            .expect("the request is held")
+    }
+
+    /// How many nodes the schema service has recorded as forgotten.
+    fn forgotten_nodes(&self) -> usize {
+        self.schema_events
+            .forgotten
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| event.nodes)
+            .sum()
+    }
+
     async fn send(&self, tenant: Uuid, subject: Uuid, provenance: &str) {
         self.intake
             .submit(
@@ -429,7 +457,8 @@ async fn removing_a_kind_closes_the_review_requests_of_the_nodes_it_forgets() {
     .await;
 
     // The person flags the project, then removes the project kind from their schema.
-    gear.pipeline
+    let flagged = gear
+        .pipeline
         .review_queue
         .flag(&owner, subject, &project.node_key, None)
         .await
@@ -445,19 +474,77 @@ async fn removing_a_kind_closes_the_review_requests_of_the_nodes_it_forgets() {
         .await
         .expect("the person removes the kind");
 
-    // The node is forgotten: its request is closed, and reviewers no longer see the flagged value.
-    let open: Vec<_> = gear
-        .reviews
-        .requests
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(request, _)| request.fact_id == project.node_key && request.is_open())
-        .map(|(request, _)| request.status.clone())
-        .collect();
+    // The node is forgotten: its request is closed as deleted, and reviewers no longer see the flagged value.
+    let status = gear.request_status(flagged.id);
     assert!(
-        open.is_empty(),
-        "a forgotten node's review request is still open with its flagged value: {open:?}"
+        matches!(&status, ReviewStatus::Closed(closed) if closed.outcome == ReviewOutcome::Deleted),
+        "a forgotten node's review request is {status:?}"
+    );
+    gear.stop().await;
+}
+
+#[tokio::test]
+async fn a_failed_close_keeps_the_nodes_and_the_next_change_closes_and_forgets_them() {
+    let model = model(vec![
+        adds("project", &json!({ "name": "Rust" })),
+        complete(),
+    ]);
+    let gear = gear(Arc::clone(&model)).await;
+    let (tenant, subject) = (Uuid::new_v4(), Uuid::new_v4());
+    let owner = context_of(subject, tenant);
+    gear.send(tenant, subject, "chat/t/1").await;
+    let project = until("the project", async || {
+        let reader = context_of(subject, tenant);
+        let view = gear
+            .pipeline
+            .profile
+            .read(&reader, None, subject)
+            .await
+            .unwrap();
+        view.categories
+            .into_iter()
+            .find(|group| group.category.name() == "project")
+            .and_then(|group| group.facts.into_iter().next())
+    })
+    .await;
+    let flagged = gear
+        .pipeline
+        .review_queue
+        .flag(&owner, subject, &project.node_key, None)
+        .await
+        .expect("the person flags the project");
+
+    gear.reviews
+        .down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let removal = [SchemaChange::RemoveNodeKind {
+        name: "project".to_owned(),
+    }];
+    let answer = gear.schemas.change(&owner, subject, &removal).await;
+    assert!(
+        matches!(answer, Err(DomainError::Unavailable(_))),
+        "{answer:?}"
+    );
+    assert!(
+        matches!(gear.request_status(flagged.id), ReviewStatus::Open { .. }),
+        "the request stays open while its store is down"
+    );
+
+    gear.reviews
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    gear.schemas
+        .change(&owner, subject, &[])
+        .await
+        .expect("an empty change finishes the removal");
+    assert!(matches!(
+        gear.request_status(flagged.id),
+        ReviewStatus::Closed(_)
+    ));
+    assert_eq!(
+        gear.forgotten_nodes(),
+        1,
+        "the node and its count are recorded once the removal is finished"
     );
     gear.stop().await;
 }

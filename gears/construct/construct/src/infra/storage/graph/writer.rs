@@ -20,7 +20,7 @@ use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
-use super::fact::{fact_node, fact_of, learned_of, link_payload};
+use super::fact::{fact_node, fact_of, learned_of, link_payload, of_removed_kind};
 use super::reader::{MAX_FACTS, Stored, read_generation, read_stored};
 use super::root::{MAX_MARKS, ProfileVersion, Root};
 use super::types::GraphTypes;
@@ -508,7 +508,9 @@ fn changes(
             }
             Change::AddLink { kind, from, to, .. } => {
                 if schema.link(kind).is_none() {
-                    return Err(DomainError::internal(format!("unknown link kind `{kind}`")));
+                    return Err(DomainError::internal(format!(
+                        "{UNKNOWN_LINK_KIND} `{kind}`"
+                    )));
                 }
                 changes.edges.push(EdgeSpec {
                     type_id: Schema::link_type_id(prefix, kind),
@@ -564,6 +566,26 @@ fn link_stays(why: &str) {
 }
 
 /// `node` and the nodes it owns, however deep.
+/// Whether `plan` removes, as an orphan (a step that names no kind), a node of a kind that `schema`, the schema of
+/// the write, has: the kind was added back, so the node is a live fact and is not removed.
+fn removes_a_live_orphan(plan: &Plan, stored: &Stored, schema: &Schema) -> bool {
+    plan.steps.iter().any(|step| {
+        step.entity_kind.is_empty()
+            && matches!(
+                &step.change,
+                Change::RemoveEntity { entity }
+                    if stored
+                        .facts
+                        .iter()
+                        .any(|node| node.node_key == entity.0 && !of_removed_kind(schema, node))
+            )
+    })
+}
+
+/// What the error of a plan that adds a link of a kind the schema lacks starts with. The planner offers only the
+/// kinds of its catalog, so the plan was built on a schema in which the person's host has removed the kind since.
+const UNKNOWN_LINK_KIND: &str = "unknown link kind";
+
 fn with_owned(stored: &Stored, node: &NodeKey) -> Vec<NodeKey> {
     let mut gone = vec![node.clone()];
     let mut at = 0;
@@ -841,6 +863,12 @@ impl PlanWriter for GraphPlanWriter {
             );
             return Ok(Written::Conflict);
         }
+        if removes_a_live_orphan(plan, &stored, &schema) {
+            tracing::debug!(
+                "a node the plan removes as an orphan is live again: its kind was added back"
+            );
+            return Ok(Written::Conflict);
+        }
         // @cpt-end:cpt-cf-construct-algo-profile-writer-write:p1:inst-write-read-root
         // A profile may be the tenant's only data: every write notes the
         // tenant before it stores, so retention sweeps whatever any caller
@@ -882,6 +910,11 @@ impl PlanWriter for GraphPlanWriter {
                 build(&stored)?
             }
             // @cpt-end:cpt-cf-construct-algo-profile-writer-write:p1:inst-write-full
+            // A link of a kind the schema has lost since the plan was built: the caller plans again on it.
+            Err(DomainError::Internal(reason)) if reason.starts_with(UNKNOWN_LINK_KIND) => {
+                tracing::debug!(%reason, "the plan was built on a schema that had the link kind");
+                return Ok(Written::Conflict);
+            }
             built => built?,
         };
         // The schema the write was built on must still be the person's: a change that stored its schema meanwhile

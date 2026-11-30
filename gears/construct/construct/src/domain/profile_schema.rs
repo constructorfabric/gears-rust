@@ -8,7 +8,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use construct_sdk::linked_schema::{LEARNED, ORIGIN, OWNER, RECORD, Schema, default_schema};
 use construct_sdk::schema_doc::{LinkKindDoc, NodeKindDoc, OwnerDoc, PropertyDoc, SchemaDoc};
-use jsonschema::Draft;
+use jsonschema::{Draft, PatternOptions, ValidationOptions};
 use serde::{Deserialize, Serialize};
 use toolkit_macros::domain_model;
 
@@ -143,6 +143,11 @@ pub fn apply(doc: &SchemaDoc, changes: &[SchemaChange]) -> Result<SchemaDoc, Sch
             changes.len()
         ));
     }
+    // Every change is measured against the schema's limits before any is applied: the work of a removal grows with
+    // what the kinds hold, and `validate`, which checks the limits of the result, runs last.
+    for change in changes {
+        check_shape(change)?;
+    }
     let mut next = doc.clone();
     for change in changes {
         match change {
@@ -181,6 +186,11 @@ pub fn apply(doc: &SchemaDoc, changes: &[SchemaChange]) -> Result<SchemaDoc, Sch
                     return refuse(format!("there is no node kind `{kind}`"));
                 };
                 found.properties.push(property.clone());
+                if found.properties.len() > MAX_PROPERTIES {
+                    return refuse(format!(
+                        "kind `{kind}` takes at most {MAX_PROPERTIES} properties"
+                    ));
+                }
             }
             SchemaChange::RemoveProperty { kind, name } => {
                 let Some(found) = next.nodes.iter_mut().find(|node| &node.name == kind) else {
@@ -197,6 +207,11 @@ pub fn apply(doc: &SchemaDoc, changes: &[SchemaChange]) -> Result<SchemaDoc, Sch
                     return refuse(format!("there is no link kind `{kind}`"));
                 };
                 found.fields.push(field.clone());
+                if found.fields.len() > MAX_PROPERTIES {
+                    return refuse(format!(
+                        "link kind `{kind}` takes at most {MAX_PROPERTIES} fields"
+                    ));
+                }
             }
             SchemaChange::RemoveLinkField { kind, name } => {
                 let Some(found) = next.links.iter_mut().find(|link| &link.name == kind) else {
@@ -214,6 +229,63 @@ pub fn apply(doc: &SchemaDoc, changes: &[SchemaChange]) -> Result<SchemaDoc, Sch
     }
     validate(&next)?;
     Ok(next)
+}
+
+/// Refuses a change that carries more than a schema may hold, before it is applied.
+fn check_shape(change: &SchemaChange) -> Result<(), SchemaRefusal> {
+    let too_long = |name: &str| name.len() > MAX_NAME;
+    match change {
+        SchemaChange::AddNodeKind { kind } => {
+            if too_long(&kind.name) || kind.key.len() > MAX_NAME {
+                return refuse(format!(
+                    "a node kind name takes at most {MAX_NAME} characters"
+                ));
+            }
+            if kind.properties.len() > MAX_PROPERTIES {
+                return refuse(format!(
+                    "node kind `{}` takes at most {MAX_PROPERTIES} properties",
+                    kind.name
+                ));
+            }
+            if let OwnerDoc::Kinds(owners) = &kind.owner
+                && owners.len() > MAX_NODE_KINDS
+            {
+                return refuse(format!(
+                    "node kind `{}` takes at most {MAX_NODE_KINDS} owners",
+                    kind.name
+                ));
+            }
+        }
+        SchemaChange::AddLinkKind { kind } => {
+            if too_long(&kind.name) {
+                return refuse(format!(
+                    "a link kind name takes at most {MAX_NAME} characters"
+                ));
+            }
+            if kind.from.len() > MAX_NODE_KINDS || kind.to.len() > MAX_NODE_KINDS {
+                return refuse(format!(
+                    "link kind `{}` takes at most {MAX_NODE_KINDS} kinds at an end",
+                    kind.name
+                ));
+            }
+            if kind.fields.len() > MAX_PROPERTIES {
+                return refuse(format!(
+                    "link kind `{}` takes at most {MAX_PROPERTIES} fields",
+                    kind.name
+                ));
+            }
+        }
+        SchemaChange::RemoveNodeKind { name }
+        | SchemaChange::RemoveLinkKind { name }
+        | SchemaChange::RemoveProperty { name, .. }
+        | SchemaChange::RemoveLinkField { name, .. } => {
+            if too_long(name) {
+                return refuse(format!("a name takes at most {MAX_NAME} characters"));
+            }
+        }
+        SchemaChange::AddProperty { .. } | SchemaChange::AddLinkField { .. } => {}
+    }
+    Ok(())
 }
 
 /// The names of the node kinds `old` has and `new` does not.
@@ -253,6 +325,21 @@ fn check_text(what: &str, text: &str) -> Result<(), SchemaRefusal> {
     Ok(())
 }
 
+/// The most a compiled `pattern` may take, in bytes. The cost of compiling a regex grows with its program, not with
+/// its text, so a schema of a few thousand bytes could hold seconds of work: past this a pattern is refused.
+const PATTERN_SIZE_LIMIT: usize = 64 * 1024;
+
+/// How a property schema is compiled when a schema is checked: draft 7, with the patterns bounded.
+fn compiler() -> ValidationOptions<'static> {
+    jsonschema::options()
+        .with_draft(Draft::Draft7)
+        .with_pattern_options(
+            PatternOptions::fancy_regex()
+                .size_limit(PATTERN_SIZE_LIMIT)
+                .dfa_size_limit(PATTERN_SIZE_LIMIT),
+        )
+}
+
 fn check_properties(what: &str, properties: &[PropertyDoc]) -> Result<(), SchemaRefusal> {
     if properties.len() > MAX_PROPERTIES {
         return refuse(format!("{what} takes at most {MAX_PROPERTIES} properties"));
@@ -281,15 +368,12 @@ fn check_properties(what: &str, properties: &[PropertyDoc]) -> Result<(), Schema
                 property.name
             ));
         }
-        jsonschema::options()
-            .with_draft(Draft::Draft7)
-            .build(&property.schema)
-            .map_err(|error| {
-                SchemaRefusal(format!(
-                    "the schema of property `{}` of {what} is not a valid JSON schema: {error}",
-                    property.name
-                ))
-            })?;
+        compiler().build(&property.schema).map_err(|error| {
+            SchemaRefusal(format!(
+                "the schema of property `{}` of {what} is not a valid JSON schema: {error}",
+                property.name
+            ))
+        })?;
     }
     // A schema that compiles alone can fail once it is a member of the object a node holds, as one that names its
     // own dialect and `$id` does: the whole is what every message of the person is checked against, and graph
@@ -298,8 +382,7 @@ fn check_properties(what: &str, properties: &[PropertyDoc]) -> Result<(), Schema
         .iter()
         .map(|property| (property.name.clone(), property.schema.clone()))
         .collect();
-    jsonschema::options()
-        .with_draft(Draft::Draft7)
+    compiler()
         .build(&serde_json::json!({ "type": "object", "properties": members }))
         .map_err(|error| {
             SchemaRefusal(format!(
@@ -511,15 +594,16 @@ pub trait SchemaEffects: Send + Sync {
     /// again with a schema graph storage holds as incompatible; the reason is graph storage's.
     async fn register(&self, key: SubjectKey, schema: &Schema) -> Result<(), DomainError>;
 
-    /// Forgets every node of the person's that is of a kind the stored schema does not have, with the nodes they
-    /// own, in one write; answers how many it forgot. Run after the schema without the kinds is stored, and again by every change, so a removal
-    /// that failed is finished by sending an empty change or any other change that does not add the kind back. Safe
-    /// to repeat.
+    /// Closes the open review requests on the nodes of the person's that are of a kind the stored schema does not
+    /// have, then forgets those nodes, with the nodes they own, in one write; answers how many it forgot. Run after
+    /// the schema without the kinds is stored, and again by every change, so a removal that failed is finished by
+    /// sending an empty change or any other change that does not add the kind back. Safe to repeat.
     ///
     /// # Errors
     ///
-    /// When the profile cannot be read or the removal cannot be written. The nodes then stay in graph storage,
-    /// hidden from every read, as nodes of a kind the schema does not have.
+    /// When the requests or the profile cannot be read, a request cannot be closed, or the removal cannot be
+    /// written. The nodes then stay in graph storage, hidden from every read, as nodes of a kind the schema does
+    /// not have.
     async fn forget(&self, key: SubjectKey) -> Result<usize, DomainError>;
 }
 

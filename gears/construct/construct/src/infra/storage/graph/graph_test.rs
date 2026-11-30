@@ -2869,3 +2869,72 @@ async fn a_write_whose_schema_changed_while_it_was_built_stores_nothing_and_conf
     let profile = profiles.read().await;
     assert_eq!(profile.version, Some(1), "nothing was stored");
 }
+
+/// Answers the default schema without its link kinds: the person's host removed them after a plan was built.
+struct WithoutLinks;
+
+#[async_trait]
+impl crate::domain::profile_schema::ProfileSchemas for WithoutLinks {
+    async fn schema(
+        &self,
+        _key: crate::domain::subject_settings::SubjectKey,
+    ) -> Result<Arc<construct_sdk::linked_schema::Schema>, DomainError> {
+        let mut doc = construct_sdk::schema_doc::SchemaDoc::of(
+            &construct_sdk::linked_schema::default_schema(),
+        );
+        doc.links.clear();
+        Ok(Arc::new(doc.build()))
+    }
+}
+
+#[tokio::test]
+async fn a_plan_that_adds_a_link_of_a_removed_kind_conflicts_so_that_it_is_planned_again() {
+    let profiles = Profiles::new();
+    profiles.given(None, vec![add_skill("Rust")]).await;
+    let link = Step {
+        entity_kind: "works_on".to_owned(),
+        change: Change::AddLink {
+            kind: "works_on".to_owned(),
+            from: FactKey("construct:a".to_owned()),
+            to: FactKey("construct:b".to_owned()),
+            properties: Vec::new(),
+        },
+        confidence: Some(0.9),
+    };
+
+    let written = profiles
+        .writer()
+        .with_schemas(Arc::new(WithoutLinks))
+        .write(&profiles.ctx, &profiles.plan(Some(1), vec![link]))
+        .await
+        .expect("a stale plan is a conflict, not an error");
+
+    assert_eq!(written, Written::Conflict);
+}
+
+#[tokio::test]
+async fn an_orphan_removal_of_a_node_whose_kind_is_back_in_the_schema_conflicts_and_removes_nothing()
+ {
+    let profiles = Profiles::new();
+    let step = add_skill("Rust");
+    let key = key_of(&step);
+    profiles.given(None, vec![step]).await;
+    // The removal was planned while the node's kind was absent from the schema: it names no kind. The writer's schema
+    // has the kind again, so the node is a live fact.
+    let removal = Step {
+        entity_kind: String::new(),
+        change: Change::RemoveEntity {
+            entity: FactKey(key.clone()),
+        },
+        confidence: None,
+    };
+
+    let written = profiles.write(Some(1), vec![removal]).await;
+
+    assert_eq!(written, Written::Conflict);
+    let profile = profiles.read().await;
+    assert!(
+        profile.facts.iter().any(|fact| fact.node_key.0 == key),
+        "the node stays"
+    );
+}

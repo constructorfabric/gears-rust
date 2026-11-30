@@ -397,9 +397,9 @@ applied in order to a copy and checked as a whole, so all hold or none is made.
   with a version that a change compares and moves, so two changes at once cannot both land. A person without a row, or whose row holds the default schema, has the default schema; the row
   also holds the count of names the person has made the process keep (below). A change is logged as
   `profile_schema_changed`.
-- **Rules**: names are lower case letters, digits and `_` and at most 40 characters; `origin`, `record`, `learned` and
+- **Rules**: names start with a lower case letter, then take lower case letters, digits and `_`, at most 40 characters in all; `origin`, `record`, `learned` and
   `owner` are reserved; a name may not repeat; a kind's key is one of its properties; an owner or a link end names a
-  kind of the schema; every property is a JSON schema (draft 7) with no `$ref` into the document (`#`, `#/..`), as graph storage places a property in the node's own type, where such a reference would resolve against the node. A request holds at most 1 024 changes, counted before any is applied, so the work of a change does not grow with an unbounded list. A schema holds at most 64 node kinds, 64 link kinds
+  kind of the schema; every property is a JSON schema (draft 7) whose patterns compile within 64 KiB, with no `$ref` into the document (`#`, `#/..`), as graph storage places a property in the node's own type, where such a reference would resolve against the node. A request holds at most 1 024 changes, and each change is measured against the limits below (at most 64 owners or link ends, 32 properties or fields a kind, names of at most 40 characters) before any is applied, so the work of a change is bounded by the limits and not by the size of the request. A schema holds at most 64 node kinds, 64 link kinds
   and 32 properties a kind. A refusal answers 422 with the reason and the schema does not change. Any failure after the names were charged (a refusal or an outage of graph storage, a change that loses a race, a database error) leaves them charged to the person; a refusal by the rules, or by the budget, charges nothing.
 - **From the next message**: the planner, the profile read and the writer read the person's schema when they start.
   A message being planned finishes with the catalog it started with; the write then reads the schema again, so a
@@ -411,8 +411,9 @@ applied in order to a copy and checked as a whole, so all hold or none is made.
   own, are forgotten in one write, and the open review requests on them close as deleted, as after the person's own delete
   (the sweep also closes those on nodes an earlier removal left hidden, and a failed close answers 503 like a failed
   removal). From the moment the schema is stored those nodes are in no read: the profile
-  read, the planner and the subject's own view skip a node of a kind the schema does not have. If the removal fails or
-  the process stops before it, the nodes stay in graph storage, hidden, and the call answers 503 and says so. Sending an
+  read, the planner and the subject's own view skip a node of a kind the schema does not have. If the removal fails the
+  nodes stay in graph storage, hidden, and the call answers 503 and says so; when the process stops before it, the caller
+  gets no answer, so it reads the schema first and, when the kind is gone, sends the empty change. Sending an
   empty change (`{"changes": []}`) or any other change that does not add the kind back finishes the removal; sending the same removal again is refused,
   as the kind is gone, and a change that adds the kind back does not finish it: the nodes show again with the kind. An erasure and the retention
   period remove such nodes too, and the removal is logged on the audit target with the node count. A message planned just before the change can still write a node of the removed kind;

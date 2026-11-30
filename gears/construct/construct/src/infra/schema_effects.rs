@@ -56,18 +56,12 @@ impl SchemaEffects for GraphSchemaEffects {
 
     async fn forget(&self, key: SubjectKey) -> Result<usize, DomainError> {
         let (construct, _) = self.writes.construct(key.tenant_id).await?;
-        let forgotten = self
-            .writes
-            .forget_orphans(&construct, key, self.writes.deadline())
-            .await
-            .map_err(|error| match error {
-                WriteError::NotWritten(error) | WriteError::MaybeWritten(error) => error,
-            })?;
-        // The nodes are gone as after the person's own delete, which closes the open review requests on every node
-        // it removes: a request left open would keep listing the flagged value to the tenant's reviewers. This also
-        // closes the requests on nodes an earlier removal left hidden, and it runs again with every change, so a
-        // failed close is finished by the empty change that finishes the removal. Read as the gear, for the person:
-        // the owner has been checked.
+        // The open review requests on the nodes the schema has no kind for close first, as after the person's own
+        // delete: a request left open would keep listing the flagged value to the tenant's reviewers. Those nodes
+        // are hidden from every read already, so they are not live and their requests are found. Done before the
+        // nodes are forgotten, a failed close leaves the nodes in place: the next change finds them again, closes,
+        // forgets and counts them, so the count is not lost. The close also reaches the requests on nodes an
+        // earlier removal left hidden. Read as the gear, for the person: the owner has been checked.
         close_orphaned(
             self.requests.as_ref(),
             self.events.as_ref(),
@@ -81,6 +75,11 @@ impl SchemaEffects for GraphSchemaEffects {
             },
         )
         .await?;
-        Ok(forgotten)
+        self.writes
+            .forget_orphans(&construct, key, self.writes.deadline())
+            .await
+            .map_err(|error| match error {
+                WriteError::NotWritten(error) | WriteError::MaybeWritten(error) => error,
+            })
     }
 }
