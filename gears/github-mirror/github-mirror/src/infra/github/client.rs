@@ -33,7 +33,7 @@ use crate::infra::github::compression::MAX_BODY_BYTES;
 use crate::infra::github::metrics::{GithubRequestMetrics, Outcome};
 use crate::infra::github::pagination::parse_link_next;
 use crate::infra::github::rate_limit::{
-    AuthoritativeQuota, QuotaProbe, RateLimitController, RateLimitHeaders,
+    AuthoritativeQuota, QuotaProbe, RateLimitController, RateLimitHeaders, TokenFingerprint,
 };
 use crate::redact::redacted_word;
 
@@ -584,6 +584,34 @@ impl GithubClient {
     pub fn without_shared_public_cache(mut self) -> Self {
         self.share_public_cache = false;
         self
+    }
+
+    /// Admit requests through `controller`, which another client reading
+    /// with the same token already uses, so a cooldown or `Retry-After`
+    /// either of them sees holds both back.
+    #[must_use]
+    pub(crate) fn with_controller(mut self, controller: Arc<RateLimitController>) -> Self {
+        self.controller = controller;
+        self
+    }
+
+    /// The admission controller this client's requests go through.
+    #[must_use]
+    pub(crate) fn controller(&self) -> Arc<RateLimitController> {
+        Arc::clone(&self.controller)
+    }
+
+    /// The fingerprint of the token this client reads with, resolving it
+    /// from its source on first call; `None` for an anonymous client.
+    ///
+    /// # Errors
+    /// As the token source answers.
+    pub(crate) async fn token_fingerprint(&self) -> Result<Option<TokenFingerprint>, DomainError> {
+        Ok(self
+            .token
+            .get()
+            .await?
+            .map(|token| TokenFingerprint::of(token.expose())))
     }
 
     /// Admission for one outbound request: the token's controller first, then

@@ -49,6 +49,7 @@ use super::repo::{
 };
 use super::scope::ScopeConfig;
 use super::sync::conversations::{self, group_conversations};
+use super::sync::mirror_worker::CredentialBinding;
 use super::sync::{
     ChangeGate, Family, MirrorWorker, RepoPhaseRunner, RunState, SessionTelemetry, SweepWatermark,
     TaskFailure, TaskKind, Worker,
@@ -5321,16 +5322,13 @@ impl Service {
                 ..options.clone()
             },
         ));
-        let outcome = self
-            .run_phases(&run, self.github_for(credential), progress, cancel)
-            .await;
-        // Discovery stored the repository, so this credential can read it.
-        if let Some(credential) = credential
-            && run.repo_id().is_ok()
-        {
-            self.bind_credential(ctx, &format!("{owner}/{name}"), credential)
-                .await;
-        }
+        let outcome = match self.credential_binding(ctx, credential).await {
+            Ok(binding) => {
+                self.run_phases(&run, self.github_for(credential), binding, progress, cancel)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
 
         // Deterministic unlock on the way out; a failed release is only
         // logged — the guard's Drop already queued a best-effort release,
@@ -5419,6 +5417,7 @@ impl Service {
         &self,
         run: &Arc<RunState>,
         github: Arc<dyn GithubPort>,
+        binding: Option<CredentialBinding>,
         progress: &SyncProgress,
         cancel: &CancellationToken,
     ) -> Result<SyncSummary, DomainError> {
@@ -5427,15 +5426,18 @@ impl Service {
         // identifies exactly the rows this sync did not touch.
         let watermark = Utc::now();
 
-        let worker: Arc<dyn Worker> = Arc::new(MirrorWorker::new(
-            github,
-            Arc::clone(&self.sync_writer),
-            Arc::clone(&self.change_gate),
-            Arc::clone(&self.sweep_watermark),
-            Arc::clone(&self.pull_requests),
-            Arc::clone(run),
-            self.config.scope,
-        ));
+        let worker: Arc<dyn Worker> = Arc::new(
+            MirrorWorker::new(
+                github,
+                Arc::clone(&self.sync_writer),
+                Arc::clone(&self.change_gate),
+                Arc::clone(&self.sweep_watermark),
+                Arc::clone(&self.pull_requests),
+                Arc::clone(run),
+                self.config.scope,
+            )
+            .with_credential_binding(binding),
+        );
         let runner = RepoPhaseRunner::new(
             vec![worker],
             run.identity(),

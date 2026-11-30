@@ -198,7 +198,8 @@ impl Gear for GithubMirrorGear {
         if let Some(secret) = cfg.github_token_secret {
             client.set_token_source(Arc::new(CredstoreToken::new(ctx, secret)?))?;
         }
-        let github: Arc<dyn GithubPort> = Arc::new(client);
+        let client = Arc::new(client);
+        let github: Arc<dyn GithubPort> = Arc::clone(&client) as Arc<dyn GithubPort>;
         // Credentials named per sync are read from the credential store when
         // it is there; without it such a sync is refused, and the gear-wide
         // token works as before.
@@ -214,6 +215,7 @@ impl Gear for GithubMirrorGear {
                         cache: http_cache,
                         permits,
                         max_concurrent_requests: cfg.max_concurrent_requests,
+                        gear_wide: Some(Arc::clone(&client)),
                     },
                     cfg.max_credential_clients,
                 ))

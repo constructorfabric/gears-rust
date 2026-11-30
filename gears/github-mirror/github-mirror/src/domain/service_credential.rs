@@ -8,7 +8,8 @@
 //! sync, and no other token is tried.
 //!
 //! A sync whose Discovery read the repository binds it to the credential it
-//! used (`gm_repo_sync_status.credential_key`). A later sync that names no
+//! used (`gm_repo_sync_status.credential_key`) before any later phase runs;
+//! a binding that cannot be written fails the sync. A later sync that names no
 //! credential, a resume included, keeps using the bound one, so the gear-wide
 //! token never reads a repository a tenant bound to its own credential. A
 //! repository that was never bound syncs with the gear-wide token, as before.
@@ -22,6 +23,7 @@ use toolkit_security::{AccessScope, SecurityContext};
 use super::{EnqueueScopes, Service, actions};
 use crate::domain::error::DomainError;
 use crate::domain::ports::github::GithubPort;
+use crate::domain::sync::mirror_worker::CredentialBinding;
 
 /// The credential one sync reads GitHub with.
 ///
@@ -148,34 +150,26 @@ impl Service {
             .unwrap_or_else(|| Arc::clone(&self.github))
     }
 
-    /// Record that `credential` read the repository, so later syncs keep
-    /// using it. A failure is logged, not returned: the sync itself went
-    /// through, and the next one records the binding again.
-    pub(super) async fn bind_credential(
+    /// What Discovery writes once `credential` has read the repository, so
+    /// later syncs keep using it; `None` for the gear-wide token, which
+    /// binds nothing.
+    ///
+    /// # Errors
+    /// `Forbidden` and the like when the caller may not write the run status.
+    pub(super) async fn credential_binding(
         &self,
         ctx: &SecurityContext,
-        repo_full_name: &str,
-        credential: &SyncCredential,
-    ) {
-        let bound = async {
-            let scope = self.repo_status_scope(ctx, actions::UPSERT).await?;
-            self.repo_sync_status
-                .bind_credential(&scope, repo_full_name, credential.key())
-                .await
-        }
-        .await;
-        if let Err(e) = bound {
-            report_binding_not_written(repo_full_name, &e);
-        }
+        credential: Option<&SyncCredential>,
+    ) -> Result<Option<CredentialBinding>, DomainError> {
+        let Some(key) = credential.and_then(SyncCredential::key) else {
+            return Ok(None);
+        };
+        Ok(Some(CredentialBinding {
+            repo_sync_status: Arc::clone(&self.repo_sync_status),
+            scope: self.repo_status_scope(ctx, actions::UPSERT).await?,
+            key: key.to_owned(),
+        }))
     }
-}
-
-fn report_binding_not_written(repo_full_name: &str, error: &DomainError) {
-    tracing::warn!(
-        repository = repo_full_name,
-        error = %error.public_text(),
-        "could not record which credential synced this repository; the next sync records it"
-    );
 }
 
 #[cfg(test)]

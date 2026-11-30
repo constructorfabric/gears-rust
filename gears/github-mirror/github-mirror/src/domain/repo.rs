@@ -1681,14 +1681,14 @@ pub trait RepoSyncStatusRepository: Send + Sync {
     ) -> Result<bool, DomainError>;
 
     /// Bind the repository to the credential that read it (`None`: the
-    /// gear-wide token). Only that column changes; a repository with no row
-    /// yet is left alone.
+    /// gear-wide token). Only that column changes. `false` when the scope
+    /// sees no row for the repository, so nothing was bound.
     async fn bind_credential(
         &self,
         scope: &AccessScope,
         repo_full_name: &str,
         credential_key: Option<&str>,
-    ) -> Result<(), DomainError>;
+    ) -> Result<bool, DomainError>;
 
     /// Every repository the scope can see in slug order, optionally narrowed
     /// to one status, starting after the slug `after` when a page continues.

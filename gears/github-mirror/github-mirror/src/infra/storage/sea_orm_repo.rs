@@ -5989,9 +5989,9 @@ impl RepoSyncStatusRepository for SeaOrmRepoSyncStatusRepository {
         scope: &AccessScope,
         repo_full_name: &str,
         credential_key: Option<&str>,
-    ) -> Result<(), DomainError> {
+    ) -> Result<bool, DomainError> {
         let conn = self.db.conn()?;
-        RepoSyncStatusEntity::update_many()
+        let result = RepoSyncStatusEntity::update_many()
             .secure()
             .scope_with(scope)
             .filter(
@@ -6005,7 +6005,7 @@ impl RepoSyncStatusRepository for SeaOrmRepoSyncStatusRepository {
             .exec(&conn)
             .await
             .map_err(map_scope_error)?;
-        Ok(())
+        Ok(result.rows_affected > 0)
     }
 
     async fn list(

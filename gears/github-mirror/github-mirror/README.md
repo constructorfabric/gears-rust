@@ -84,8 +84,8 @@ GitHub's anonymous rate limit).
 
 `github_token_secret` names a secret in the credential store (`credstore` gear): the
 gear reads it on its first request to GitHub, so a replaced token takes effect after a restart. It is a
-gear-wide credential: every sync that names no credential of its own authenticates to
-GitHub with it, so don't point one deployment's token at repositories whose visibility
+gear-wide credential: a sync authenticates to GitHub with it only when neither the
+request names a credential nor the repository is bound to one (see below), so don't point one deployment's token at repositories whose visibility
 should differ per tenant.
 
 A sync can name its own credential instead: `credential_key` (and optionally
