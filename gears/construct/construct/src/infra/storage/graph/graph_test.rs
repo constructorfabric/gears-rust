@@ -2938,3 +2938,39 @@ async fn an_orphan_removal_of_a_node_whose_kind_is_back_in_the_schema_conflicts_
         "the node stays"
     );
 }
+
+/// Answers the default schema without its project kind: the person's host removed it after a plan was built.
+struct WithoutProjects;
+
+#[async_trait]
+impl crate::domain::profile_schema::ProfileSchemas for WithoutProjects {
+    async fn schema(
+        &self,
+        _key: crate::domain::subject_settings::SubjectKey,
+    ) -> Result<Arc<construct_sdk::linked_schema::Schema>, DomainError> {
+        let mut doc = construct_sdk::schema_doc::SchemaDoc::of(
+            &construct_sdk::linked_schema::default_schema(),
+        );
+        doc.nodes.retain(|kind| kind.name != "project");
+        doc.links.clear();
+        Ok(Arc::new(doc.build()))
+    }
+}
+
+#[tokio::test]
+async fn a_plan_that_adds_an_entity_of_a_removed_kind_conflicts_so_that_it_is_planned_again() {
+    let profiles = Profiles::new();
+    profiles.given(None, vec![add_skill("Rust")]).await;
+
+    let written = profiles
+        .writer()
+        .with_schemas(Arc::new(WithoutProjects))
+        .write(
+            &profiles.ctx,
+            &profiles.plan(Some(1), vec![add_skill("Go")]),
+        )
+        .await
+        .expect("a stale plan is a conflict, not an error");
+
+    assert_eq!(written, Written::Conflict);
+}

@@ -20,10 +20,14 @@ const ORIGIN: &str = "origin";
 const RECORD: &str = "record";
 const ENVELOPE: [&str; 4] = [ORIGIN, RECORD, OWNER, LEARNED];
 
+/// What the error of a plan that names an entity kind the schema lacks starts with. The planner offers only the kinds
+/// of its catalog, so the plan was built on a schema in which the person's host has removed the kind since.
+pub(super) const UNKNOWN_ENTITY_KIND: &str = "unknown entity kind";
+
 /// The category whose plain name the plan's step carries.
 fn category(schema: &Schema, entity_kind: &str) -> Result<Category, DomainError> {
     Category::from_name(schema, entity_kind)
-        .ok_or_else(|| DomainError::internal(format!("unknown entity kind `{entity_kind}`")))
+        .ok_or_else(|| DomainError::internal(format!("{UNKNOWN_ENTITY_KIND} `{entity_kind}`")))
 }
 
 /// `at` in UTC, so every stored time has the same offset and compares as text.

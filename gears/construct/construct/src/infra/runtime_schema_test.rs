@@ -483,6 +483,84 @@ async fn removing_a_kind_closes_the_review_requests_of_the_nodes_it_forgets() {
     gear.stop().await;
 }
 
+fn adds_owned(kind: &str, value: &serde_json::Value, owner: usize) -> ModelResponse {
+    answer(ModelOutput::ToolCalls(vec![ToolCall {
+        id: "call_0".to_owned(),
+        name: "add".to_owned(),
+        arguments: json!({ "kind": kind, "value": value, "confidence": 0.9, "owner": owner }),
+    }]))
+}
+
+#[tokio::test]
+async fn removing_a_kind_closes_the_requests_of_the_nodes_it_takes_with_it() {
+    // A commitment owned by a project node is of a kind the schema keeps, and goes with its owner.
+    let model = model(vec![
+        adds("project", &json!({ "name": "Rust" })),
+        complete(),
+        adds_owned(
+            "commitment",
+            &json!({ "kind": "action", "text": "Ship it" }),
+            1,
+        ),
+        complete(),
+    ]);
+    let gear = gear(Arc::clone(&model)).await;
+    let (tenant, subject) = (Uuid::new_v4(), Uuid::new_v4());
+    let owner = context_of(subject, tenant);
+    gear.send(tenant, subject, "chat/t/1").await;
+    until("the project", async || {
+        let view = gear
+            .pipeline
+            .profile
+            .read(&context_of(subject, tenant), None, subject)
+            .await
+            .unwrap();
+        view.categories
+            .into_iter()
+            .find(|group| group.category.name() == "project")
+            .and_then(|group| group.facts.into_iter().next())
+    })
+    .await;
+    gear.send(tenant, subject, "chat/t/2").await;
+    let commitment = until("the commitment", async || {
+        let view = gear
+            .pipeline
+            .profile
+            .read(&context_of(subject, tenant), None, subject)
+            .await
+            .unwrap();
+        view.categories
+            .into_iter()
+            .find(|group| group.category.name() == "commitment")
+            .and_then(|group| group.facts.into_iter().next())
+    })
+    .await;
+    let flagged = gear
+        .pipeline
+        .review_queue
+        .flag(&owner, subject, &commitment.node_key, None)
+        .await
+        .expect("the person flags the commitment");
+
+    gear.schemas
+        .change(
+            &owner,
+            subject,
+            &[SchemaChange::RemoveNodeKind {
+                name: "project".to_owned(),
+            }],
+        )
+        .await
+        .expect("the person removes the project kind");
+
+    let status = gear.request_status(flagged.id);
+    assert!(
+        matches!(&status, ReviewStatus::Closed(closed) if closed.outcome == ReviewOutcome::Deleted),
+        "the request on a node that went with its owner is {status:?}"
+    );
+    gear.stop().await;
+}
+
 #[tokio::test]
 async fn a_failed_close_keeps_the_nodes_and_the_next_change_closes_and_forgets_them() {
     let model = model(vec![
@@ -515,7 +593,7 @@ async fn a_failed_close_keeps_the_nodes_and_the_next_change_closes_and_forgets_t
         .expect("the person flags the project");
 
     gear.reviews
-        .down
+        .close_open_fails
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let removal = [SchemaChange::RemoveNodeKind {
         name: "project".to_owned(),
@@ -526,12 +604,24 @@ async fn a_failed_close_keeps_the_nodes_and_the_next_change_closes_and_forgets_t
         "{answer:?}"
     );
     assert!(
+        gear.reviews
+            .close_open_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0,
+        "the close was asked for"
+    );
+    assert!(
         matches!(gear.request_status(flagged.id), ReviewStatus::Open { .. }),
-        "the request stays open while its store is down"
+        "the request stays open while its close fails"
+    );
+    assert_eq!(
+        gear.forgotten_nodes(),
+        0,
+        "the nodes are kept, and not counted, while the close fails"
     );
 
     gear.reviews
-        .down
+        .close_open_fails
         .store(false, std::sync::atomic::Ordering::SeqCst);
     gear.schemas
         .change(&owner, subject, &[])

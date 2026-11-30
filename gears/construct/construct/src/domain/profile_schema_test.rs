@@ -507,13 +507,17 @@ fn a_kind_cannot_grow_past_its_limits_in_the_middle_of_a_request() {
         required: false,
         schema: json!({ "type": "string" }),
     };
-    let changes: Vec<SchemaChange> = (0..=MAX_PROPERTIES)
+    let mut changes: Vec<SchemaChange> = (0..=MAX_PROPERTIES)
         .map(|n| SchemaChange::AddProperty {
             kind: "person".to_owned(),
             property: property(n),
         })
         .collect();
-    // The kind ends in a valid state only if the additions were removed again; the limit is kept all the way.
+    // The additions are removed again, so the result is valid: only the check made as each one is applied refuses.
+    changes.extend((0..=MAX_PROPERTIES).map(|n| SchemaChange::RemoveProperty {
+        kind: "person".to_owned(),
+        name: format!("p{n}"),
+    }));
     let reason = refusal(&changes);
     assert!(reason.contains("at most"), "{reason}");
 }
@@ -533,5 +537,35 @@ fn a_pattern_past_the_size_limit_is_refused_quickly() {
         started.elapsed() < std::time::Duration::from_secs(10),
         "{:.3}s",
         started.elapsed().as_secs_f64()
+    );
+}
+
+#[test]
+fn kinds_that_only_own_each_other_are_refused_as_they_could_never_have_a_node() {
+    let owned_by = |name: &str, owner: &str| {
+        let mut kind = pets();
+        kind.name = name.to_owned();
+        kind.owner = OwnerDoc::Kinds(vec![owner.to_owned()]);
+        SchemaChange::AddNodeKind { kind }
+    };
+    let reason = refusal(&[owned_by("shelf", "bin"), owned_by("bin", "shelf")]);
+    assert!(reason.contains("could never have a node"), "{reason}");
+
+    // Owned by one another and by a kind the person owns: each can have nodes.
+    let mut shelf = pets();
+    shelf.name = "shelf".to_owned();
+    shelf.owner = OwnerDoc::Kinds(vec!["bin".to_owned(), "project".to_owned()]);
+    let mut bin = pets();
+    bin.name = "bin".to_owned();
+    bin.owner = OwnerDoc::Kinds(vec!["shelf".to_owned()]);
+    assert!(
+        apply(
+            &default_doc(),
+            &[
+                SchemaChange::AddNodeKind { kind: shelf },
+                SchemaChange::AddNodeKind { kind: bin }
+            ]
+        )
+        .is_ok()
     );
 }

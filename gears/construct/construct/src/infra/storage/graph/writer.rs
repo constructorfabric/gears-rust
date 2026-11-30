@@ -20,7 +20,9 @@ use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
-use super::fact::{fact_node, fact_of, learned_of, link_payload, of_removed_kind};
+use super::fact::{
+    UNKNOWN_ENTITY_KIND, fact_node, fact_of, learned_of, link_payload, of_removed_kind,
+};
 use super::reader::{MAX_FACTS, Stored, read_generation, read_stored};
 use super::root::{MAX_MARKS, ProfileVersion, Root};
 use super::types::GraphTypes;
@@ -910,9 +912,13 @@ impl PlanWriter for GraphPlanWriter {
                 build(&stored)?
             }
             // @cpt-end:cpt-cf-construct-algo-profile-writer-write:p1:inst-write-full
-            // A link of a kind the schema has lost since the plan was built: the caller plans again on it.
-            Err(DomainError::Internal(reason)) if reason.starts_with(UNKNOWN_LINK_KIND) => {
-                tracing::debug!(%reason, "the plan was built on a schema that had the link kind");
+            // A link or an entity of a kind the schema has lost since the plan was built: the caller plans again on
+            // it. Other errors stay errors.
+            Err(DomainError::Internal(reason))
+                if reason.starts_with(UNKNOWN_LINK_KIND)
+                    || reason.starts_with(UNKNOWN_ENTITY_KIND) =>
+            {
+                tracing::debug!(%reason, "the plan was built on a schema that had the kind");
                 return Ok(Written::Conflict);
             }
             built => built?,
@@ -921,7 +927,10 @@ impl PlanWriter for GraphPlanWriter {
         // may have removed a kind of this plan, and the write would keep a node that no read shows. The caller
         // plans again on the new schema. A change landing after this check leaves such a node hidden, as any
         // node of a removed kind is, until the next change, an erasure or the retention period sweeps it (a change that
-        // adds the kind back first shows it again).
+        // adds the kind back first shows it again). The same window holds for a plan that removes orphans: once its
+        // ingest has committed, the root lists the nodes as removed and no read shows them, so deleting them
+        // afterwards only finishes what the commit declared. Graph storage's ingest has no schema condition to close
+        // the window with.
         let current = by(deadline, self.schemas.schema(*subject.key())).await?;
         if *current != *schema {
             tracing::debug!("the person's schema changed while the write was built");

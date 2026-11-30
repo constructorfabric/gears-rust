@@ -479,6 +479,37 @@ pub fn validate(doc: &SchemaDoc) -> Result<(), SchemaRefusal> {
             }
         }
     }
+    // A node of an owned kind needs an owner node first: a kind whose owners never lead back to a kind the person
+    // owns can never gain a node.
+    let mut reached: HashSet<&str> = doc
+        .nodes
+        .iter()
+        .filter(|kind| matches!(kind.owner, OwnerDoc::Root))
+        .map(|kind| kind.name.as_str())
+        .collect();
+    loop {
+        let before = reached.len();
+        for kind in &doc.nodes {
+            if let OwnerDoc::Kinds(owners) = &kind.owner
+                && owners.iter().any(|owner| reached.contains(owner.as_str()))
+            {
+                reached.insert(kind.name.as_str());
+            }
+        }
+        if reached.len() == before {
+            break;
+        }
+    }
+    if let Some(kind) = doc
+        .nodes
+        .iter()
+        .find(|kind| !reached.contains(kind.name.as_str()))
+    {
+        return refuse(format!(
+            "node kind `{}` is owned only by kinds that no node of the person's own can lead to, so it could never have a node",
+            kind.name
+        ));
+    }
     for kind in &doc.links {
         let what = format!("link kind `{}`", kind.name);
         check_text(&what, &kind.description)?;
@@ -597,7 +628,8 @@ pub trait SchemaEffects: Send + Sync {
     /// Closes the open review requests on the nodes of the person's that are of a kind the stored schema does not
     /// have, then forgets those nodes, with the nodes they own, in one write; answers how many it forgot. Run after
     /// the schema without the kinds is stored, and again by every change, so a removal that failed is finished by
-    /// sending an empty change or any other change that does not add the kind back. Safe to repeat.
+    /// sending an empty change or any other change that does not add the kind back. Safe to repeat. A delete of a node that fails after the removal was written is no failure of this call: the node is
+    /// listed on the profile root, no read shows it, and the next write of the profile finishes the delete.
     ///
     /// # Errors
     ///

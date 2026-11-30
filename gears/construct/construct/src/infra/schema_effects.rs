@@ -5,9 +5,13 @@ use construct_sdk::linked_schema::Schema;
 use toolkit_security::AccessScope;
 
 use crate::domain::error::DomainError;
+use crate::domain::plan::NodeKey;
 use crate::domain::profile_schema::SchemaEffects;
 use crate::domain::profile_writes::{ProfileWrites, WriteError};
-use crate::domain::review_queue::{ReviewQueueEvents, ReviewRequests, Sweep, close_orphaned};
+use crate::domain::review_queue::{
+    OutsideChange, ReviewOutcome, ReviewQueueEvents, ReviewRequests, Sweep, close_on_change,
+    close_orphaned,
+};
 use crate::domain::subject_settings::SubjectKey;
 use crate::infra::storage::graph::types::GraphTypes;
 
@@ -62,11 +66,58 @@ impl SchemaEffects for GraphSchemaEffects {
         // nodes are forgotten, a failed close leaves the nodes in place: the next change finds them again, closes,
         // forgets and counts them, so the count is not lost. The close also reaches the requests on nodes an
         // earlier removal left hidden. Read as the gear, for the person: the owner has been checked.
-        close_orphaned(
+        let scope = AccessScope::allow_all();
+        // The nodes the removal takes with the orphans, however deep, are live nodes of kinds the schema still has,
+        // owned by an orphan: they go with it, so their requests close too. The set follows the owner relation the
+        // writer deletes by.
+        let facts = self.writes.facts(key).await?;
+        let mut going: Vec<NodeKey> = facts
+            .orphans
+            .iter()
+            .map(|orphan| orphan.node_key.clone())
+            .collect();
+        let orphans = going.len();
+        let mut at = 0;
+        while at < going.len() {
+            let parent = going[at].clone();
+            for child in facts
+                .facts
+                .iter()
+                .filter(|fact| fact.owner.as_ref() == Some(&parent))
+            {
+                if !going.contains(&child.node_key) {
+                    going.push(child.node_key.clone());
+                }
+            }
+            at += 1;
+        }
+        let mut failed = None;
+        for node in going.iter().skip(orphans) {
+            let change = OutsideChange {
+                by: key.subject_id,
+                outcome: ReviewOutcome::Deleted,
+                changed: true,
+            };
+            if let Err(error) = close_on_change(
+                self.requests.as_ref(),
+                self.events.as_ref(),
+                &self.writes,
+                &scope,
+                key,
+                node,
+                change,
+            )
+            .await
+            {
+                tracing::warn!(%error, node = %node.0, "construct: a request on a node the removal takes was not closed");
+                failed.get_or_insert(error);
+            }
+        }
+        let swept = close_orphaned(
             self.requests.as_ref(),
             self.events.as_ref(),
             &self.writes,
-            &AccessScope::allow_all(),
+            &scope,
             key,
             Sweep {
                 by: key.subject_id,
@@ -74,7 +125,11 @@ impl SchemaEffects for GraphSchemaEffects {
                 removed_now: &[],
             },
         )
-        .await?;
+        .await;
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        swept?;
         self.writes
             .forget_orphans(&construct, key, self.writes.deadline())
             .await
