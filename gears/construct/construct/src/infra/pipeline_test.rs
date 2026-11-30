@@ -1840,11 +1840,17 @@ async fn a_second_scripted_message_naming_the_same_person_and_project_adds_to_th
         .expect("the second message's promise");
     assert_eq!(newer.value["due"], "2026-09-14");
     assert_eq!(newer.learned[0].message.as_deref(), Some("chat/t/2"));
-    assert_eq!(
-        promise.learned[0].message.as_deref(),
-        Some("chat/t/1"),
-        "the first promise still comes from the first message"
-    );
+    // The first promise, as the second profile stores it, still comes from the first message.
+    let first_promise = promises
+        .iter()
+        .find(|p| p.node_key == promise.node_key)
+        .expect("the first promise is still stored");
+    let sources: Vec<_> = first_promise
+        .learned
+        .iter()
+        .map(|learned| (learned.tool.as_str(), learned.message.as_deref()))
+        .collect();
+    assert_eq!(sources, [(tool.as_str(), Some("chat/t/1"))]);
     assert_eq!(newer.learned[0].tool, tool);
 
     // Priya works on the one project, and owns both promises: each link points the way the schema says.
