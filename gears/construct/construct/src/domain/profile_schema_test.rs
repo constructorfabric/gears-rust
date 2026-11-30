@@ -409,3 +409,54 @@ fn a_property_that_compiles_alone_but_not_as_a_member_of_the_node_is_refused() {
     let reason = refusal(&[SchemaChange::AddNodeKind { kind }]);
     assert!(reason.contains("together"), "{reason}");
 }
+
+#[test]
+fn a_change_list_the_gateway_admits_is_applied_or_refused_in_bounded_time() {
+    // As many add/remove pairs as the api-gateway's default body limit (16 MiB) admits in one PATCH.
+    const BODY_LIMIT: usize = 16 * 1024 * 1024;
+    let pair = |i: usize| {
+        let name = format!("k{i}");
+        [
+            SchemaChange::AddNodeKind {
+                kind: NodeKindDoc {
+                    name: name.clone(),
+                    description: String::new(),
+                    owner: OwnerDoc::Root,
+                    reference: false,
+                    single: false,
+                    key: "n".to_owned(),
+                    properties: Vec::new(),
+                },
+            },
+            SchemaChange::RemoveNodeKind { name },
+        ]
+    };
+    let per_pair = serde_json::to_vec(&pair(1_000_000)).unwrap().len() + 2;
+    let pairs = (BODY_LIMIT - 64).div_euclid(per_pair);
+    let (mut adds, mut removes) = (Vec::new(), Vec::new());
+    for i in 0..pairs {
+        let [add, remove] = pair(i);
+        adds.push(add);
+        removes.push(remove);
+    }
+    adds.extend(removes);
+    let changes = adds;
+    let body = serde_json::to_vec(&json!({ "changes": changes }))
+        .unwrap()
+        .len();
+    let started = std::time::Instant::now();
+    let outcome = apply(&default_doc(), &changes);
+    let took = started.elapsed();
+    eprintln!(
+        "changes {} body {body} bytes took {:.3}s ok {}",
+        changes.len(),
+        took.as_secs_f64(),
+        outcome.is_ok()
+    );
+    assert!(body <= BODY_LIMIT);
+    assert!(
+        took < std::time::Duration::from_secs(1),
+        "a {body}-byte change list held the caller's thread for {:.3}s",
+        took.as_secs_f64()
+    );
+}

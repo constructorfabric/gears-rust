@@ -386,7 +386,7 @@ pub fn register_schema_routes(
         .operation_id("construct.patch_subject_schema")
         .summary("Change a person's profile schema")
         .description(
-            "Add or remove node kinds, link kinds and their properties while the gear runs. \
+            "Add or remove node kinds, link kinds and their properties while the gear runs, at most 1 024 changes a request. \
              The changes are applied in order to a copy and checked as a whole: one that \
              breaks a rule (an invalid JSON schema, or one with a `$ref` that starts with `#`, a name already in use, a link to a kind \
              that does not exist, a kind graph storage refuses) refuses the request with 422 \
@@ -395,7 +395,7 @@ pub fn register_schema_routes(
              the person). A change applies from the next message; a message being \
              planned finishes its plan with the schema it started with, and its write reads \
              the schema again. The types of an added kind are registered in graph storage in \
-             this call. Removing a node kind forgets all its nodes after the new schema is \
+             this call. Removing a node kind forgets all its nodes, and closes the open review requests on them, after the new schema is \
              stored; they are hidden from every read from then on. When that removal fails \
              the answer is 503 and the schema is already changed: send an empty change \
              (`{\"changes\": []}`) or any other change that does not add the removed kind \

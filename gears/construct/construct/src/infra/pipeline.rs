@@ -368,8 +368,12 @@ pub fn assemble_with(
         Arc::clone(&contexts),
         cfg.config().processing.max_reruns,
     ));
-    let schema_effects: Arc<dyn SchemaEffects> =
-        Arc::new(GraphSchemaEffects::new(types, Arc::clone(&profile_writes)));
+    let schema_effects: Arc<dyn SchemaEffects> = Arc::new(GraphSchemaEffects::new(
+        types,
+        Arc::clone(&profile_writes),
+        Arc::clone(&reviews),
+        Arc::new(LogReviewQueueEvents),
+    ));
     let subject_control = Arc::new(SubjectControlService::new(
         SubjectControlPorts {
             writes: Arc::clone(&profile_writes),

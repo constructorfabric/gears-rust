@@ -44,6 +44,7 @@ struct Gear {
     db: toolkit_db::Db,
     pipeline: Pipeline,
     schemas: Schemas,
+    reviews: Arc<MemoryReviews>,
     intake: crate::api::rest::types::ConcreteIntake,
     cancel: CancellationToken,
     running: tokio::task::JoinHandle<()>,
@@ -65,12 +66,13 @@ async fn gear(model: Arc<Scripted>) -> Gear {
     .unwrap();
     let repo = Arc::new(SeaOrmSubjectSchemaRepository::new());
     let provider = Arc::new(toolkit_db::DBProvider::new(db.clone()));
+    let reviews = Arc::new(MemoryReviews::default());
     let mut pipeline = assemble_with(
         &cfg,
         Some(model),
         fake_graph_storage(),
         Arc::new(settings_service(&db, Arc::new(AllowResolver), true)),
-        Arc::new(MemoryReviews::default()),
+        Arc::clone(&reviews) as _,
         deletion_tables(&db),
         PolicyEnforcer::new(Arc::new(AllowResolver)),
         Arc::new(NoTenantResolver),
@@ -96,6 +98,7 @@ async fn gear(model: Arc<Scripted>) -> Gear {
         db,
         pipeline,
         schemas,
+        reviews,
         intake,
         cancel,
         running,
@@ -395,6 +398,66 @@ async fn nodes_of_a_kind_the_schema_lost_are_hidden_from_every_read_and_swept_by
         gear.kinds(tenant, subject).await,
         [("person".to_owned(), json!({ "name": "Ann" }))],
         "the swept node does not come back with its kind"
+    );
+    gear.stop().await;
+}
+
+#[tokio::test]
+async fn removing_a_kind_closes_the_review_requests_of_the_nodes_it_forgets() {
+    let model = model(vec![
+        adds("project", &json!({ "name": "Rust" })),
+        complete(),
+    ]);
+    let gear = gear(Arc::clone(&model)).await;
+    let (tenant, subject) = (Uuid::new_v4(), Uuid::new_v4());
+    let owner = context_of(subject, tenant);
+
+    gear.send(tenant, subject, "chat/t/1").await;
+    let project = until("the project", async || {
+        let reader = context_of(subject, tenant);
+        let view = gear
+            .pipeline
+            .profile
+            .read(&reader, None, subject)
+            .await
+            .unwrap();
+        view.categories
+            .into_iter()
+            .find(|group| group.category.name() == "project")
+            .and_then(|group| group.facts.into_iter().next())
+    })
+    .await;
+
+    // The person flags the project, then removes the project kind from their schema.
+    gear.pipeline
+        .review_queue
+        .flag(&owner, subject, &project.node_key, None)
+        .await
+        .expect("the person flags the project");
+    gear.schemas
+        .change(
+            &owner,
+            subject,
+            &[SchemaChange::RemoveNodeKind {
+                name: "project".to_owned(),
+            }],
+        )
+        .await
+        .expect("the person removes the kind");
+
+    // The node is forgotten: its request is closed, and reviewers no longer see the flagged value.
+    let open: Vec<_> = gear
+        .reviews
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(request, _)| request.fact_id == project.node_key && request.is_open())
+        .map(|(request, _)| request.status.clone())
+        .collect();
+    assert!(
+        open.is_empty(),
+        "a forgotten node's review request is still open with its flagged value: {open:?}"
     );
     gear.stop().await;
 }

@@ -127,7 +127,8 @@ impl SubjectSchemaDto {
 /// What the host sends to change a person's schema: changes applied in order to a copy, so that all hold or none is
 /// made. A change is `add_node_kind`, `remove_node_kind`, `add_link_kind`, `remove_link_kind`, `add_property`,
 /// `remove_property`, `add_link_field` or `remove_link_field`, with its `op` and the kind, name or definition it
-/// takes. Removing a node kind forgets all its nodes.
+/// takes; at most 1 024 changes a request. Removing a node kind forgets all its nodes and closes the open review
+/// requests on them.
 #[derive(Debug)]
 #[toolkit_macros::api_dto(request)]
 #[serde(deny_unknown_fields)]

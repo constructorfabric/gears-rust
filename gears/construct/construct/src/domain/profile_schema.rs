@@ -20,6 +20,9 @@ use super::subject_settings::SubjectKey;
 pub const MAX_NODE_KINDS: usize = 64;
 pub const MAX_LINK_KINDS: usize = 64;
 pub const MAX_PROPERTIES: usize = 32;
+/// The most changes one request may hold. A change list that yields a valid schema is far shorter, and the work of
+/// `apply` grows with the list, so it is counted before any change is applied.
+pub const MAX_CHANGES: usize = 1_024;
 pub const MAX_NAME: usize = 40;
 pub const MAX_DESCRIPTION: usize = 500;
 /// The most bytes the stored document of one schema takes, as JSON. The column is `TEXT`, which MySQL caps at 64 KB.
@@ -134,6 +137,12 @@ fn refuse<T>(reason: impl Into<String>) -> Result<T, SchemaRefusal> {
 ///
 /// The first change that names a kind or property that does not exist, or the first rule the result breaks.
 pub fn apply(doc: &SchemaDoc, changes: &[SchemaChange]) -> Result<SchemaDoc, SchemaRefusal> {
+    if changes.len() > MAX_CHANGES {
+        return refuse(format!(
+            "a request holds at most {MAX_CHANGES} changes, not {}",
+            changes.len()
+        ));
+    }
     let mut next = doc.clone();
     for change in changes {
         match change {
