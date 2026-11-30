@@ -11,7 +11,7 @@ SDK crate for the `CredStore` gear, providing public API contracts for credentia
 This crate defines the transport-agnostic interface for the `CredStore` gear:
 
 - **`CredStoreClientV2`** — consumer-facing trait
-  (`get_record`/`get_secret`/`get_secret_within`/`put`/`patch`/`list`/`delete`);
+  (`get_record`/`get_secret`/`get_secret_within`/`put`/`patch`/`list`/`list_secrets`/`delete`);
   `get_record` returns the record's metadata (`Credential`, never the value),
   `get_secret` the value with its usage envelope (`Secret`) and
   `get_secret_within` the same with an upper bound on the value's owner
@@ -67,17 +67,18 @@ and its optional secret (ADR-0004, ADR-0007):
   edit, secret rotation and secret removal (a `null` secret) go through it;
   never creates
 - `list` — takes an `OData` query (`filter`, `select`, `orderby`, `limit`,
-  `cursor`) over credential records; an item's `secret` is present only when
-  `select` names it. Selecting `secret` keeps the call paginated
-  (ADR-0005): `limit`, `cursor`, `orderby` and `filter` behave as without it,
-  and it requires `read_secret` alone (besides `secret`, `select` may name only
-  `reference`, `type`, `expires_at`); records of a type the caller may not
-  `read_secret` are omitted. Without `secret` selected, `list` never carries
-  secrets
+  `cursor`) over credential records and returns metadata only (`Credential`),
+  under `list`; `select` naming `secret` is `INVALID_SELECT`
+- `list_secrets`: the secret collection read, same query, paginated the same
+  way (ADR-0005), under `read_secret` alone; each item (`SecretListItem`)
+  carries `reference`, `secret_type`, `expires_at` and `secret` and nothing
+  administrative; `select` is optional and may name only `reference`, `type`,
+  `expires_at` and `secret`; records of a type the caller may not `read_secret`
+  are omitted
 - `delete` — precondition-guarded delete of the record and its secret
 
 There is no `create` (`put` under the create-only precondition is create) and
-no separate bulk-read method (`list` with `secret` selected returns the secrets of its page).
+no separate bulk-read endpoint (`list_secrets` returns the secrets of its page).
 
 Rotating only the secret is a `patch` with only `secret`. `put` is a whole
 replace: an omitted expiry is cleared and `fallback` resets to `inherit` (the
@@ -112,8 +113,8 @@ stays readable with status `expired`, and the secret is never served nor
 replaced by an ancestor's value. A stored version the backend can never return
 (a lost or rotated decryption key, a corrupt entry, or a version gone although
 the pointer did not move) is `Internal`: permanent, retrying does not help, the
-record must be rewritten or deleted (REST `500`; in a `list` with `secret`
-selected such an item fails the request).
+record must be rewritten or deleted (REST `500`; in `list_secrets` such an
+item fails the request).
 
 The wire codes are constants with typed enums beside them: `reason::aborted`,
 `reason::failed_precondition` and `reason::permission_denied` for the

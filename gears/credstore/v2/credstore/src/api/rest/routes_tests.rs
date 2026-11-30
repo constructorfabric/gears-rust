@@ -1981,6 +1981,97 @@ async fn list_credentials_selecting_secret_returns_the_secret() {
 }
 
 #[tokio::test]
+async fn list_credentials_selecting_the_secret_envelope_keeps_the_wire_keys() {
+    let h = build_harness();
+    seed_credential(&h, "list-envelope", "top-secret").await;
+
+    let req = json_request(
+        "GET",
+        &list_uri(
+            "%24select=reference%2Ctype%2Cexpires_at%2Csecret&%24filter=reference%20eq%20%27list-envelope%27",
+        ),
+        None,
+        test_ctx(),
+    );
+    let resp = h.router.oneshot(req).await.expect("router");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    let items = body["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 1);
+    let mut keys: Vec<&str> = items[0]
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec!["reference", "secret", "type"],
+        "no administrative key rides along; `expires_at` is skipped as this fixture sets none"
+    );
+    assert_eq!(items[0]["secret"], "top-secret");
+}
+
+#[tokio::test]
+async fn list_credentials_selecting_the_secret_envelope_carries_expires_at_when_set() {
+    let bearer = SecretType::from_name("bearer-token").expect("catalog type");
+    let h = build_harness();
+    let put = json_request_preconditioned(
+        "PUT",
+        "/credstore/v1/credentials/list-expiring",
+        Some(serde_json::json!({
+            "type": bearer.gts_id(),
+            "sharing": "tenant",
+            "expires_at": FAR_FUTURE,
+            "secret": "tok"
+        })),
+        Some("*"),
+        None,
+        test_ctx(),
+    );
+    let resp = h.router.clone().oneshot(put).await.expect("router");
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let req = json_request(
+        "GET",
+        &list_uri(
+            "%24select=reference%2Ctype%2Cexpires_at%2Csecret&%24filter=reference%20eq%20%27list-expiring%27",
+        ),
+        None,
+        test_ctx(),
+    );
+    let resp = h.router.oneshot(req).await.expect("router");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    let items = body["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 1);
+    let mut keys: Vec<&str> = items[0]
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["expires_at", "reference", "secret", "type"]);
+    assert_eq!(items[0]["expires_at"], FAR_FUTURE, "RFC 3339, as set");
+    assert_eq!(items[0]["secret"], "tok");
+}
+
+#[tokio::test]
+async fn list_credentials_secret_select_with_an_administrative_field_returns_400() {
+    let h = build_harness();
+    let req = json_request(
+        "GET",
+        &list_uri("%24select=reference%2Csharing%2Csecret"),
+        None,
+        test_ctx(),
+    );
+    let resp = h.router.oneshot(req).await.expect("router");
+    assert_problem(resp, StatusCode::BAD_REQUEST, None).await;
+}
+
+#[tokio::test]
 async fn list_credentials_selecting_secret_paginates_and_is_not_cached() {
     let h = build_harness();
     for name in ["page-a", "page-b", "page-c"] {

@@ -2,7 +2,7 @@
 //! Unit tests for the credstore REST DTOs.
 
 use credstore_sdk::{
-    Credential, CredentialListItem, CredentialStatus, Fallback, InheritanceStatus, OwnRow, OwnerId,
+    Credential, CredentialStatus, Fallback, InheritanceStatus, OwnRow, OwnerId, SecretListItem,
     SecretRef, SecretType, SecretValue, SharingMode, Validator,
 };
 use uuid::Uuid;
@@ -323,15 +323,56 @@ fn credential_dto_rejects_non_utf8_value() {
     ));
 }
 
+fn secret_list_item(secret: Option<SecretValue>) -> SecretListItem {
+    SecretListItem {
+        reference: SecretRef::new("listed").expect("valid"),
+        secret_type: SecretType::generic().gts_id().to_owned(),
+        expires_at: Some(time::OffsetDateTime::UNIX_EPOCH),
+        secret,
+    }
+}
+
 #[test]
-fn credential_dto_try_from_list_item_carries_the_item_secret() {
-    let cred = cred_with_secret_fields(Uuid::new_v4());
-    let item = CredentialListItem {
-        credential: cred,
-        secret: Some(SecretValue::from("listed-value")),
-    };
-    let dto = CredentialDto::try_from_list_item(&item).expect("utf-8 value");
+fn secret_list_item_dto_carries_the_item_secret_and_envelope() {
+    let item = secret_list_item(Some(SecretValue::from("listed-value")));
+    let dto = SecretListItemDto::try_from_item(&item).expect("utf-8 value");
+    assert_eq!(dto.reference, "listed");
+    assert_eq!(dto.secret_type, SecretType::generic().gts_id());
+    assert_eq!(dto.expires_at.as_deref(), Some("1970-01-01T00:00:00Z"));
     assert_eq!(dto.secret.as_deref(), Some("listed-value"));
+    assert!(!format!("{dto:?}").contains("listed-value"));
+}
+
+#[test]
+fn secret_list_item_dto_serializes_only_the_secret_envelope_keys() {
+    let item = secret_list_item(Some(SecretValue::from("v")));
+    let json = serde_json::to_value(SecretListItemDto::try_from_item(&item).expect("dto"))
+        .expect("serializes");
+    let mut keys: Vec<&str> = json
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["expires_at", "reference", "secret", "type"]);
+
+    // An expired item carries no `secret` key at all.
+    let json = serde_json::to_value(
+        SecretListItemDto::try_from_item(&secret_list_item(None)).expect("dto"),
+    )
+    .expect("serializes");
+    assert!(json.get("secret").is_none());
+}
+
+#[test]
+fn secret_list_item_dto_rejects_non_utf8_value() {
+    let item = secret_list_item(Some(SecretValue::new(vec![0xff, 0xfe, 0x00])));
+    let err = SecretListItemDto::try_from_item(&item).expect_err("must be rejected");
+    assert!(matches!(
+        err,
+        crate::domain::error::DomainError::Internal { .. }
+    ));
 }
 
 #[test]

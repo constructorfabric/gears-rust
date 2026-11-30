@@ -14,9 +14,10 @@ use toolkit::api::canonical_prelude::*;
 use toolkit::api::page_to_projected_json;
 use toolkit_security::SecurityContext;
 
-use super::dto::{CredentialDto, CredentialPatchDto, PutCredentialRequestDto};
+use super::dto::{CredentialDto, CredentialPatchDto, PutCredentialRequestDto, SecretListItemDto};
 use crate::domain::error::DomainError;
 use crate::domain::secret::etag::weak_etag;
+use crate::domain::secret::list_filter;
 use crate::domain::secret::model::{
     PutPrecondition as DomainPutPrecondition, WritePrecondition as DomainWritePrecondition,
 };
@@ -166,10 +167,11 @@ fn parse_gts_type(field: &'static str, raw: &str) -> Result<GtsId, DomainError> 
 /// `GET /credstore/v1/credentials` (ADR-0005/ADR-0004): the collection read.
 ///
 /// Responses carry every reduced item as the same shape `GET .../{ref}`
-/// returns (`secret` absent); selecting `secret` in `$select` additionally
-/// carries each item's decrypted value on the same paginated read — audited
-/// per item exactly like the point read's `$select=…,secret`, since both
-/// paths share `Service::read_value_for_row`'s re-read/metrics.
+/// returns (`secret` absent, `Service::list`); selecting `secret` in
+/// `$select` serves the secret collection read (`Service::list_secrets`)
+/// instead, each item carrying its decrypted value on the same paginated
+/// read, audited per item exactly like the point read's `$select=…,secret`,
+/// since both paths share `Service::read_value_for_row`'s re-read/metrics.
 ///
 /// # Errors
 ///
@@ -181,18 +183,32 @@ pub async fn list_credentials(
     Extension(svc): Extension<Arc<ConcreteService>>,
     OData(query): OData,
 ) -> ApiResult<impl IntoResponse> {
-    let page = svc.list(&ctx, &query).await?;
-    let mut items = Vec::with_capacity(page.items.len());
-    for item in &page.items {
-        items.push(CredentialDto::try_from_list_item(item)?);
-    }
-    let dto_page = toolkit_odata::Page {
-        items,
-        page_info: page.page_info,
-    };
-    let body = match query.selected_fields() {
-        Some(fields) => Json(page_to_projected_json(&dto_page, Some(fields))).into_response(),
-        None => Json(dto_page).into_response(),
+    let selected = query.selected_fields();
+    let body = if list_filter::secret_selected(selected) {
+        let page = svc.list_secrets(&ctx, &query).await?;
+        let mut items = Vec::with_capacity(page.items.len());
+        for item in &page.items {
+            items.push(SecretListItemDto::try_from_item(item)?);
+        }
+        let dto_page = toolkit_odata::Page {
+            items,
+            page_info: page.page_info,
+        };
+        Json(page_to_projected_json(&dto_page, selected)).into_response()
+    } else {
+        let page = svc.list(&ctx, &query).await?;
+        let mut items = Vec::with_capacity(page.items.len());
+        for item in &page.items {
+            items.push(CredentialDto::try_from_credential(item)?);
+        }
+        let dto_page = toolkit_odata::Page {
+            items,
+            page_info: page.page_info,
+        };
+        match selected {
+            Some(fields) => Json(page_to_projected_json(&dto_page, Some(fields))).into_response(),
+            None => Json(dto_page).into_response(),
+        }
     };
     Ok((
         StatusCode::OK,

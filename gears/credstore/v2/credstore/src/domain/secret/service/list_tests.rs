@@ -101,10 +101,27 @@ fn service_with_metrics(
     )
 }
 
-fn references_of(page: &toolkit_odata::Page<credstore_sdk::CredentialListItem>) -> Vec<String> {
+/// The reference of a page item, whichever read (metadata or secret) served it.
+trait ListedReference {
+    fn listed_reference(&self) -> &str;
+}
+
+impl ListedReference for credstore_sdk::Credential {
+    fn listed_reference(&self) -> &str {
+        self.reference.as_ref()
+    }
+}
+
+impl ListedReference for credstore_sdk::SecretListItem {
+    fn listed_reference(&self) -> &str {
+        self.reference.as_ref()
+    }
+}
+
+fn references_of<T: ListedReference>(page: &toolkit_odata::Page<T>) -> Vec<String> {
     page.items
         .iter()
-        .map(|i| i.credential.reference.as_ref().to_owned())
+        .map(|i| i.listed_reference().to_owned())
         .collect()
 }
 
@@ -234,37 +251,34 @@ async fn metadata_page_reports_own_inherited_overridden_and_suppressed() {
     let by_ref = |r: &str| {
         page.items
             .iter()
-            .find(|i| i.credential.reference.as_ref() == r)
+            .find(|i| i.reference.as_ref() == r)
             .unwrap_or_else(|| panic!("{r} missing from page"))
     };
 
     let a = by_ref("a-own");
-    assert_eq!(a.credential.inheritance, InheritanceStatus::Own);
-    assert!(a.credential.own.is_some());
+    assert_eq!(a.inheritance, InheritanceStatus::Own);
+    assert!(a.own.is_some());
     assert_eq!(
-        a.credential.own.as_ref().map(|o| o.status),
+        a.own.as_ref().map(|o| o.status),
         Some(CredentialStatus::Active)
     );
 
     let b = by_ref("b-inherited");
-    assert_eq!(b.credential.inheritance, InheritanceStatus::Inherited);
-    assert!(b.credential.own.is_none());
-    assert!(b.credential.own.is_none());
+    assert_eq!(b.inheritance, InheritanceStatus::Inherited);
+    assert!(b.own.is_none());
+    assert!(b.own.is_none());
 
     let c = by_ref("c-overridden");
-    assert_eq!(c.credential.inheritance, InheritanceStatus::Overridden);
-    assert!(c.credential.own.is_some());
+    assert_eq!(c.inheritance, InheritanceStatus::Overridden);
+    assert!(c.own.is_some());
 
     let d = by_ref("d-suppressed");
-    assert_eq!(d.credential.inheritance, InheritanceStatus::Suppressed);
-    assert!(d.credential.own.is_some());
+    assert_eq!(d.inheritance, InheritanceStatus::Suppressed);
+    assert!(d.own.is_some());
     assert_eq!(
-        d.credential.own.as_ref().map(|o| o.status),
+        d.own.as_ref().map(|o| o.status),
         Some(CredentialStatus::Declared)
     );
-
-    // Without `secret` selected the item never carries a value.
-    assert!(page.items.iter().all(|i| i.secret.is_none()));
 }
 
 // ── type clamp / authorization ───────────────────────────────────────────────
@@ -706,7 +720,7 @@ async fn secret_selected_item_the_plugin_cannot_read_fails_the_request() {
 
     let query = secret_query("reference in ('r1', 'r2', 'r3')");
     let err = svc
-        .list(&ctx, &query)
+        .list_secrets(&ctx, &query)
         .await
         .expect_err("a permanent backend read failure fails the whole request");
     assert!(matches!(err, DomainError::Internal { .. }), "{err:?}");
@@ -733,7 +747,7 @@ async fn secret_selected_item_with_its_version_gone_and_pointer_unmoved_fails_th
     plugin.fail_next_gets_with_not_found(1);
     let query = secret_query("reference in ('r1')");
     let err = svc
-        .list(&ctx, &query)
+        .list_secrets(&ctx, &query)
         .await
         .expect_err("the version is gone but the row still names it");
     assert!(matches!(err, DomainError::Internal { .. }), "{err:?}");
@@ -770,7 +784,7 @@ async fn secret_selected_item_replaced_between_row_query_and_read_is_skipped() {
     plugin.fail_next_gets_with_not_found(1);
     repo.redirect_next_resolve_for_get(other.id);
     let page = svc
-        .list(&ctx, &secret_query("reference in ('r1')"))
+        .list_secrets(&ctx, &secret_query("reference in ('r1')"))
         .await
         .expect("a record replaced mid-read is skipped, not a failed request");
     assert!(page.items.is_empty(), "{:?}", page.items.len());
@@ -824,7 +838,7 @@ async fn secret_selected_clamps_to_the_read_secret_permitted_types_and_paginates
     let (enforcer, _resolver) = type_deny_enforcer(vec![api_key_gts]);
     let svc = service_with(repo, plugin, dir, enforcer, 200);
     let first = svc
-        .list(&ctx, &secret_select().with_limit(1))
+        .list_secrets(&ctx, &secret_select().with_limit(1))
         .await
         .expect("first page");
     assert_eq!(references_of(&first), vec!["a1"]);
@@ -833,7 +847,7 @@ async fn secret_selected_clamps_to_the_read_secret_permitted_types_and_paginates
             .expect("decodable cursor");
 
     let second = svc
-        .list(&ctx, &secret_select().with_limit(1).with_cursor(cursor))
+        .list_secrets(&ctx, &secret_select().with_limit(1).with_cursor(cursor))
         .await
         .expect("second page");
     assert_eq!(references_of(&second), vec!["a3"]);
@@ -866,13 +880,13 @@ async fn secret_selected_paginates_with_values_and_honours_orderby() {
             let mut seen = Vec::new();
             let mut query = first;
             loop {
-                let page = svc.list(ctx, &query).await.expect("list");
+                let page = svc.list_secrets(ctx, &query).await.expect("list");
                 assert!(page.items.len() <= 2, "page honours limit");
                 for item in &page.items {
                     let value = item.secret.as_ref().expect("secret on every item");
                     assert_eq!(
                         value.as_bytes(),
-                        format!("value-{}", item.credential.reference.as_ref()).as_bytes()
+                        format!("value-{}", item.reference.as_ref()).as_bytes()
                     );
                 }
                 seen.extend(references_of(&page));
@@ -923,7 +937,7 @@ async fn secret_selected_accepts_a_sharing_filter_and_applies_limit_validation()
 
     // A filter the secret read rejected before: now an ordinary filter.
     let page = svc
-        .list(
+        .list_secrets(
             &ctx,
             &secret_select().with_filter(filter_expr("sharing eq 'tenant'")),
         )
@@ -934,7 +948,7 @@ async fn secret_selected_accepts_a_sharing_filter_and_applies_limit_validation()
 
     // The same `list.max_limit` and reason code as the plain read.
     let err = svc
-        .list(&ctx, &secret_select().with_limit(4))
+        .list_secrets(&ctx, &secret_select().with_limit(4))
         .await
         .expect_err("limit above max_limit");
     assert_eq!(reason_of(&err), "INVALID_LIMIT");
@@ -968,13 +982,13 @@ async fn secret_selected_items_carry_values_and_evaluate_read_secret_once_per_ty
     .expect("create r2");
 
     let query = secret_query("reference in ('r1', 'r2')");
-    let page = svc.list(&ctx, &query).await.expect("list");
+    let page = svc.list_secrets(&ctx, &query).await.expect("list");
 
     assert_eq!(page.page_info.next_cursor, None);
     assert_eq!(page.items.len(), 2);
     for item in &page.items {
         let value = item.secret.as_ref().expect("value present");
-        let expected = if item.credential.reference.as_ref() == "r1" {
+        let expected = if item.reference.as_ref() == "r1" {
             "value-one"
         } else {
             "value-two"
@@ -1033,7 +1047,7 @@ async fn secret_selected_omits_items_of_a_refused_type() {
     let (enforcer, _resolver) = type_deny_enforcer(vec![denied_gts]);
     let svc = service_with(repo, plugin, dir, enforcer, 200);
     let query = secret_query("reference in ('allowed', 'denied')");
-    let page = svc.list(&ctx, &query).await.expect("list");
+    let page = svc.list_secrets(&ctx, &query).await.expect("list");
     assert_eq!(references_of(&page), vec!["allowed"]);
     assert_eq!(
         page.items[0].secret.as_ref().expect("value").as_bytes(),
@@ -1072,7 +1086,7 @@ async fn secret_selected_collection_is_authorized_by_read_secret_alone() {
     let query = ODataQuery::new()
         .with_select(vec!["secret".to_owned()])
         .with_filter(filter_expr("reference eq 'r1'"));
-    let page = svc.list(&ctx, &query).await.expect("list");
+    let page = svc.list_secrets(&ctx, &query).await.expect("list");
     assert_eq!(references_of(&page), vec!["r1"]);
     let seen = resolver.seen_actions();
     assert!(seen.contains(&"read_secret".to_owned()));
@@ -1092,7 +1106,7 @@ async fn secret_selected_collection_is_authorized_by_read_secret_alone() {
             "secret".to_owned(),
         ])
         .with_filter(filter_expr("reference eq 'r1'"));
-    let page2 = svc2.list(&ctx, &envelope).await.expect("list");
+    let page2 = svc2.list_secrets(&ctx, &envelope).await.expect("list");
     assert_eq!(references_of(&page2), vec!["r1"]);
     assert_eq!(
         page2.items[0].secret.as_ref().expect("value").as_bytes(),
@@ -1117,7 +1131,10 @@ async fn secret_selected_with_a_record_field_is_rejected_before_any_pdp_call() {
         "sharing".to_owned(),
         "secret".to_owned(),
     ]);
-    let err = svc.list(&ctx, &query).await.expect_err("must reject");
+    let err = svc
+        .list_secrets(&ctx, &query)
+        .await
+        .expect_err("must reject");
     assert!(matches!(
         err,
         DomainError::InvalidRequest {
@@ -1166,7 +1183,7 @@ async fn secret_selected_reads_values_with_bounded_concurrency() {
         .collect::<Vec<_>>()
         .join(", ");
     let query = secret_query(&format!("reference in ({selector})"));
-    let page = svc.list(&ctx, &query).await.expect("list");
+    let page = svc.list_secrets(&ctx, &query).await.expect("list");
     assert_eq!(page.items.len(), 20);
 
     let max = plugin.max_in_flight();
@@ -1214,11 +1231,11 @@ async fn secret_selected_value_reads_preserve_reference_order() {
         .collect::<Vec<_>>()
         .join(", ");
     let query = secret_query(&format!("reference in ({selector})"));
-    let page = svc.list(&ctx, &query).await.expect("list");
+    let page = svc.list_secrets(&ctx, &query).await.expect("list");
 
     assert_eq!(references_of(&page), refs);
     for item in &page.items {
-        let expected = item.credential.reference.as_ref().to_owned();
+        let expected = item.reference.as_ref().to_owned();
         assert_eq!(
             item.secret.as_ref().expect("value present").as_bytes(),
             expected.as_bytes()
@@ -1254,7 +1271,7 @@ async fn secret_selected_one_read_failure_fails_the_whole_request() {
 
     let query = secret_query("reference in ('r1', 'r2', 'r3')");
     let err = svc
-        .list(&ctx, &query)
+        .list_secrets(&ctx, &query)
         .await
         .expect_err("one backend read failure must fail the whole request");
     assert!(
@@ -1292,7 +1309,10 @@ async fn secret_selected_rejected_plugin_credentials_fail_the_request() {
     let query = secret_query("reference in ('r1', 'r2', 'r3')");
     // The store refusing the plugin's own credentials is an operator fault,
     // not a per-item miss: the request fails (503, no retry hint).
-    let err = svc.list(&ctx, &query).await.expect_err("request fails");
+    let err = svc
+        .list_secrets(&ctx, &query)
+        .await
+        .expect_err("request fails");
     assert!(
         matches!(
             err,
@@ -1440,12 +1460,10 @@ async fn metadata_list_shows_an_expired_record_with_status_expired() {
         .expect("list");
     assert_eq!(references_of(&page), vec!["inh", "live", "over"]);
     let by_ref = |name: &str| {
-        &page
-            .items
+        page.items
             .iter()
-            .find(|i| i.credential.reference.as_ref() == name)
+            .find(|i| i.reference.as_ref() == name)
             .expect("item")
-            .credential
     };
     // The caller's own expired override: status `expired`, normal validator,
     // still an override (the ancestor's value is not consulted).
@@ -1463,7 +1481,6 @@ async fn metadata_list_shows_an_expired_record_with_status_expired() {
         by_ref("live").own.as_ref().map(|o| o.status),
         Some(CredentialStatus::Active)
     );
-    assert!(page.items.iter().all(|i| i.secret.is_none()));
 }
 
 #[tokio::test]
@@ -1515,7 +1532,7 @@ async fn secret_selected_returns_an_expired_item_without_a_secret_and_does_not_f
 
     let query = secret_query("reference in ('r0', 'r1', 'r2')");
     let page = svc_child
-        .list(&child_ctx, &query)
+        .list_secrets(&child_ctx, &query)
         .await
         .expect("an expired item does not fail the request");
 
@@ -1524,9 +1541,9 @@ async fn secret_selected_returns_an_expired_item_without_a_secret_and_does_not_f
         page.items[0].secret.as_ref().expect("secret").as_bytes(),
         b"r0"
     );
-    assert_eq!(
-        page.items[1].credential.own.as_ref().map(|o| o.status),
-        Some(CredentialStatus::Expired)
+    assert!(
+        page.items[1].expires_at.expect("expiry") <= OffsetDateTime::now_utc(),
+        "the expired item still reports its expiry"
     );
     assert!(
         page.items[1].secret.is_none(),
@@ -1556,14 +1573,11 @@ async fn secret_selected_with_only_expired_items_returns_them_without_secrets() 
     repo.force_expire(repo.rows()[0].id);
 
     let page = svc
-        .list(&ctx, &secret_query("reference eq 'only'"))
+        .list_secrets(&ctx, &secret_query("reference eq 'only'"))
         .await
         .expect("list");
     assert_eq!(page.items.len(), 1);
-    assert_eq!(
-        page.items[0].credential.own.as_ref().map(|o| o.status),
-        Some(CredentialStatus::Expired)
-    );
+    assert!(page.items[0].expires_at.expect("expiry") <= OffsetDateTime::now_utc());
     assert!(page.items[0].secret.is_none());
 }
 
@@ -1607,10 +1621,176 @@ async fn listing_omits_non_admitted_references_with_and_without_secret_selected(
     assert_eq!(references_of(&page), vec!["smtp-password"]);
 
     let query = secret_query("reference in ('smtp-password', 'other', 'third')");
-    let page = svc.list(&ctx, &query).await.expect("list secrets");
+    let page = svc.list_secrets(&ctx, &query).await.expect("list secrets");
     assert_eq!(references_of(&page), vec!["smtp-password"]);
     assert_eq!(
         page.items[0].secret.as_ref().expect("value").as_bytes(),
         b"smtp-password"
     );
+}
+
+// ── the two collection reads are separate privileges ──────────────────────────
+
+#[tokio::test]
+async fn list_secrets_under_read_secret_alone_returns_secret_items() {
+    let tenant = Uuid::new_v4();
+    let repo = Arc::new(FakeSecretRepo::new());
+    let plugin = FakePlugin::new();
+    let dir = Arc::new(FakeDir::single(tenant));
+    let ctx = make_ctx(Uuid::new_v4(), tenant);
+    let expires_at = OffsetDateTime::now_utc() + time::Duration::hours(1);
+
+    let setup = service_with(
+        repo.clone(),
+        plugin.clone(),
+        dir.clone(),
+        mock_enforcer(),
+        200,
+    );
+    for name in ["r1", "r2"] {
+        let mut write = write_typed(
+            SharingMode::Private,
+            &format!("value-{name}"),
+            "personal-token",
+        );
+        write.expires_at = Some(expires_at);
+        setup
+            .put(&ctx, &key(name), write, create_only())
+            .await
+            .expect("create");
+    }
+
+    // A principal holding `read_secret` but not `list`.
+    let token_gts = SecretType::from_name("personal-token")
+        .expect("known")
+        .gts_id()
+        .to_owned();
+    let (enforcer, _resolver) =
+        action_deny_enforcer(token_gts.clone(), crate::domain::authz::actions::LIST);
+    let svc = service_with(repo, plugin, dir, enforcer, 200);
+
+    let metadata = svc.list(&ctx, &ODataQuery::new()).await.expect("list");
+    assert!(
+        metadata.items.is_empty(),
+        "the metadata read is clamped away without list"
+    );
+
+    let page = svc
+        .list_secrets(&ctx, &ODataQuery::new())
+        .await
+        .expect("the secret read needs read_secret only");
+    assert_eq!(references_of(&page), vec!["r1", "r2"]);
+    for item in &page.items {
+        assert_eq!(item.secret_type, token_gts);
+        assert_eq!(
+            item.expires_at.map(OffsetDateTime::unix_timestamp),
+            Some(expires_at.unix_timestamp())
+        );
+        assert_eq!(
+            item.secret.as_ref().expect("value").as_bytes(),
+            format!("value-{}", item.reference.as_ref()).as_bytes()
+        );
+    }
+}
+
+#[tokio::test]
+async fn list_secrets_does_not_require_secret_in_select() {
+    let tenant = Uuid::new_v4();
+    let repo = Arc::new(FakeSecretRepo::new());
+    let dir = Arc::new(FakeDir::single(tenant));
+    let svc = default_service(repo, dir);
+    let ctx = make_ctx(Uuid::new_v4(), tenant);
+    svc.put(
+        &ctx,
+        &key("r1"),
+        write_generic(SharingMode::Tenant, "v1"),
+        create_only(),
+    )
+    .await
+    .expect("create");
+
+    let query = ODataQuery::new().with_select(vec!["reference".to_owned(), "type".to_owned()]);
+    let page = svc.list_secrets(&ctx, &query).await.expect("list_secrets");
+    assert_eq!(references_of(&page), vec!["r1"]);
+    assert_eq!(
+        page.items[0].secret.as_ref().expect("value").as_bytes(),
+        b"v1"
+    );
+}
+
+#[tokio::test]
+async fn list_with_secret_selected_is_invalid_select_and_reaches_neither_pdp_nor_plugin() {
+    let tenant = Uuid::new_v4();
+    let repo = Arc::new(FakeSecretRepo::new());
+    let plugin = FakePlugin::new();
+    let dir = Arc::new(FakeDir::single(tenant));
+    let ctx = make_ctx(Uuid::new_v4(), tenant);
+
+    let setup = service_with(
+        repo.clone(),
+        plugin.clone(),
+        dir.clone(),
+        mock_enforcer(),
+        200,
+    );
+    setup
+        .put(
+            &ctx,
+            &key("r1"),
+            write_generic(SharingMode::Tenant, "v1"),
+            create_only(),
+        )
+        .await
+        .expect("create");
+    let reads_before = plugin.get_calls();
+
+    let (enforcer, resolver) = type_recording_enforcer();
+    let svc = service_with(repo, plugin.clone(), dir, enforcer, 200);
+    for select in [
+        vec!["secret".to_owned()],
+        vec!["reference".to_owned(), "secret".to_owned()],
+    ] {
+        let err = svc
+            .list(&ctx, &ODataQuery::new().with_select(select))
+            .await
+            .expect_err("secret is not selectable on the metadata read");
+        assert!(matches!(
+            err,
+            DomainError::InvalidRequest {
+                field: "$select",
+                reason: "INVALID_SELECT",
+                ..
+            }
+        ));
+    }
+    assert!(
+        resolver.seen_actions().is_empty(),
+        "validation must precede every PDP call"
+    );
+    assert_eq!(plugin.get_calls(), reads_before, "no value read");
+}
+
+#[tokio::test]
+async fn list_secrets_with_an_administrative_select_is_secret_select_fields() {
+    let tenant = Uuid::new_v4();
+    let repo = Arc::new(FakeSecretRepo::new());
+    let dir = Arc::new(FakeDir::single(tenant));
+    let ctx = make_ctx(Uuid::new_v4(), tenant);
+
+    let (enforcer, resolver) = type_recording_enforcer();
+    let svc = service_with(repo, FakePlugin::new(), dir, enforcer, 200);
+    let query = ODataQuery::new().with_select(vec!["reference".to_owned(), "sharing".to_owned()]);
+    let err = svc
+        .list_secrets(&ctx, &query)
+        .await
+        .expect_err("must reject");
+    assert!(matches!(
+        err,
+        DomainError::InvalidRequest {
+            field: "$select",
+            reason: "SECRET_SELECT_FIELDS",
+            ..
+        }
+    ));
+    assert!(resolver.seen_actions().is_empty());
 }

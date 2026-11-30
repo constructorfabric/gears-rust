@@ -22,8 +22,8 @@ pub use api::CredStoreClientV2;
 pub use error::CredStoreError;
 pub use gts::{CREDENTIAL_RESOURCE_TYPE, CredStorePluginSpecV2, CredentialV1, SecretTypeTraits};
 pub use models::{
-    Credential, CredentialListItem, CredentialPatch, CredentialStatus, CredentialWrite, Fallback,
-    InheritanceStatus, OwnRow, OwnerId, PatchField, PutOutcome, PutPrecondition, Secret, SecretRef,
+    Credential, CredentialPatch, CredentialStatus, CredentialWrite, Fallback, InheritanceStatus,
+    OwnRow, OwnerId, PatchField, PutOutcome, PutPrecondition, Secret, SecretListItem, SecretRef,
     SecretValidator, SecretValue, SecretWrite, SharingMode, StoreKey, TenantId, Validator,
     ValueVersion, WeakValidator, WritePrecondition,
 };

@@ -1,7 +1,8 @@
 // Created: 2026-09-11 by Constructor Tech
 // Updated: 2026-10-06 by Constructor Tech
-//! `Service::list` — the collection read (`GET /credstore/v1/credentials`,
-//! ADR-0005/ADR-0004).
+//! `Service::list` and `Service::list_secrets`, the collection read
+//! (`GET /credstore/v1/credentials`, ADR-0005/ADR-0004): metadata through
+//! `list`, secrets through `list_secrets`, one shared pipeline.
 //!
 //! Child module of [`crate::domain::secret::service`] (see that module's
 //! `mod list;` doc comment for why): this file's `impl Service` block
@@ -15,8 +16,7 @@ use std::sync::Arc;
 
 use credstore_sdk::field;
 use credstore_sdk::{
-    CredStorePluginClientV2, Credential, CredentialListItem, OwnerId, SecretRef, SecretValue,
-    TenantId,
+    CredStorePluginClientV2, Credential, OwnerId, SecretListItem, SecretRef, SecretValue, TenantId,
 };
 use futures::stream::{self, StreamExt};
 use toolkit_odata::{CursorV1, ODataOrderBy, ODataQuery, OrderKey, Page, PageInfo, SortDir};
@@ -98,61 +98,128 @@ fn build_credential(key: &SecretRef, secret_type: String, reduced: &Reduced<'_>)
     }
 }
 
-/// One winner whose backend value phase 2 of a `secret` selection still has to read
-/// (`Service::reduce_and_authorize`): the `Credential` phase 1 already
-/// built, the reference key, a clone of the winning row, and its resolved
-/// GTS id — every argument [`Service::read_value_for_row`] needs, captured
-/// up front (owned, not borrowed, so the phase-2 fan-out closure needs no
-/// lifetime the compiler must check against every call site) so the
+/// Which half of the collection read a call serves: the metadata items
+/// (`Service::list`, action `list`) or the secret items
+/// (`Service::list_secrets`, action `read_secret` alone). The secret half
+/// never builds a [`Credential`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListMode {
+    Metadata,
+    Secrets,
+}
+
+/// The items of one page, of the kind the [`ListMode`] asked for.
+enum ListedItems {
+    Credentials(Vec<Credential>),
+    Secrets(Vec<SecretListItem>),
+}
+
+/// One winner whose backend value phase 2 of a secret read still has to read
+/// (`Service::reduce_and_authorize`): the reference key, the winner's
+/// expiry, a clone of the winning row, and its resolved GTS id, every
+/// argument [`Service::read_value_for_row`] needs plus what the item carries,
+/// captured up front (owned, not borrowed, so the phase-2 fan-out closure
+/// needs no lifetime the compiler must check against every call site) so the
 /// fan-out shares nothing mutable beyond `&self`.
 struct SecretReadJob {
-    credential: Credential,
     key: SecretRef,
+    expires_at: Option<time::OffsetDateTime>,
     winner: SecretRow,
     gts_id: String,
 }
 
-/// One finished secret read: the credential, its reference and GTS type
-/// (for the audit record), and the secret if the read found one.
-type ReadResult = (Credential, SecretRef, String, Option<SecretValue>);
+/// One finished secret read: the reference, its GTS type (also for the audit
+/// record), the expiry and the secret if the read found one.
+type ReadResult = (
+    SecretRef,
+    String,
+    Option<time::OffsetDateTime>,
+    Option<SecretValue>,
+);
 
-/// One result slot of a `secret` selection, in reference order: an item already complete
-/// (an expired record: metadata only, no secret) or the index of a value read
-/// still to land.
+/// One result slot of a secret read, in reference order: an item already
+/// complete (an expired record: no secret) or the index of a value read still
+/// to land.
 enum Slot {
-    Ready(CredentialListItem),
+    Ready(SecretListItem),
     Read(usize),
 }
 
 impl Service {
-    /// The collection read (ADR-0005): one reduced item per reference,
-    /// rooted at the caller's tenant and walking upward through its
-    /// ancestor chain only. Selecting `secret` in `query`'s `$select`
-    /// additionally reads each returned item's secret on the same paginated
-    /// read (ADR-0004).
+    /// The metadata collection read (ADR-0005): one reduced [`Credential`]
+    /// per reference, rooted at the caller's tenant and walking upward
+    /// through its ancestor chain only. Requires `list`. The secrets of the
+    /// collection are read by [`Self::list_secrets`].
     ///
     /// # Errors
     ///
     /// Returns [`DomainError::InvalidRequest`] for every validation failure
     /// this endpoint defines (see [`crate::domain::secret::list_filter`]):
-    /// an unsupported `$filter`/`$orderby`/`$select` field or shape (including
-    /// `secret` selected beside a field other than `reference`/`type`/
-    /// `expires_at`, `SECRET_SELECT_FIELDS`), an
-    /// out-of-range `limit`, or a malformed or inconsistent cursor.
+    /// an unsupported `$filter`/`$orderby`/`$select` field or shape
+    /// (including `secret` in `$select`, `INVALID_SELECT`), an out-of-range
+    /// `limit`, or a malformed or inconsistent cursor.
     pub async fn list(
         &self,
         ctx: &SecurityContext,
         query: &ODataQuery,
-    ) -> Result<Page<CredentialListItem>, DomainError> {
+    ) -> Result<Page<Credential>, DomainError> {
+        let (items, page_info) = self.list_page(ctx, query, ListMode::Metadata).await?;
+        match items {
+            ListedItems::Credentials(items) => Ok(Page { items, page_info }),
+            ListedItems::Secrets(_) => Err(DomainError::internal(
+                "the metadata collection read produced secret items",
+            )),
+        }
+    }
+
+    /// The secret collection read (ADR-0005/ADR-0004): one [`SecretListItem`]
+    /// per reference, same walk, filter, order and pagination as
+    /// [`Self::list`], each carrying the reference, type, expiry and value
+    /// and nothing administrative. Requires `read_secret` alone; no
+    /// [`Credential`] is built. `$select` is optional and may name only
+    /// `reference`, `type`, `expires_at` and `secret`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidRequest`] for every validation failure
+    /// this endpoint defines: an unsupported `$filter`/`$orderby`/`$select`
+    /// field or shape (a `$select` field other than `reference`, `type`,
+    /// `expires_at` and `secret` is `SECRET_SELECT_FIELDS`), an out-of-range
+    /// `limit`, or a malformed or inconsistent cursor.
+    pub async fn list_secrets(
+        &self,
+        ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<SecretListItem>, DomainError> {
+        let (items, page_info) = self.list_page(ctx, query, ListMode::Secrets).await?;
+        match items {
+            ListedItems::Secrets(items) => Ok(Page { items, page_info }),
+            ListedItems::Credentials(_) => Err(DomainError::internal(
+                "the secret collection read produced metadata items",
+            )),
+        }
+    }
+
+    /// The shared pipeline of both collection reads: validation, PDP,
+    /// candidate query, reduction, pagination and cursor.
+    async fn list_page(
+        &self,
+        ctx: &SecurityContext,
+        query: &ODataQuery,
+        mode: ListMode,
+    ) -> Result<(ListedItems, PageInfo), DomainError> {
         if let Some(fields) = query.selected_fields() {
             list_filter::validate_select(fields)?;
-            list_filter::validate_collection_select(fields)?;
+            match mode {
+                ListMode::Metadata => list_filter::validate_metadata_select(fields)?,
+                ListMode::Secrets => list_filter::validate_secret_select(fields)?,
+            }
         }
         let parsed_filter = &match query.filter() {
             Some(expr) => list_filter::parse_filter(expr)?,
             None => ParsedFilter::default(),
         };
-        let with_secrets = list_filter::secret_selected(query.selected_fields());
+        let with_secrets = mode == ListMode::Secrets;
 
         let limit = match query.limit {
             Some(l) if l > self.list.max_limit => {
@@ -197,9 +264,9 @@ impl Service {
         let subject = OwnerId(ctx.subject_id());
         let chain = self.dir.ancestor_chain(ctx, req).await?.ids;
 
-        // Selecting `secret` requires `read_secret` alone (the collection
-        // admits no record-only field beside it, validated above); any other
-        // projection requires `list`.
+        // The secret read requires `read_secret` alone (it admits no
+        // record-only field, validated above); the metadata read requires
+        // `list`.
         let required_action = if with_secrets {
             actions::READ_SECRET
         } else {
@@ -224,14 +291,18 @@ impl Service {
         // there is nothing to build a step 1 query from, so step 1 never
         // runs.
         if allowed.is_empty() {
-            return Ok(Page {
-                items: Vec::new(),
-                page_info: PageInfo {
+            return Ok((
+                if with_secrets {
+                    ListedItems::Secrets(Vec::new())
+                } else {
+                    ListedItems::Credentials(Vec::new())
+                },
+                PageInfo {
                     next_cursor: None,
                     prev_cursor: None,
                     limit,
                 },
-            });
+            ));
         }
         let type_scope = allowed.to_scope();
 
@@ -304,16 +375,16 @@ impl Service {
             None
         };
 
-        Ok(Page {
+        Ok((
             items,
-            page_info: PageInfo {
+            PageInfo {
                 next_cursor,
                 // Backward pagination is out of scope for this endpoint
                 // (ADR-0005 describes only a forward walk); always `None`.
                 prev_cursor: None,
                 limit,
             },
-        })
+        ))
     }
 
     /// The PDP-permitted type clamp (ADR-0005, ADR-0010) — computed **before**
@@ -349,7 +420,7 @@ impl Service {
     /// rows whole (unclamped by type — see the comment at the call site
     /// below), reduce each to one item, drop what `allowed` (computed
     /// by [`Self::permitted_rows`] before step 1) does not cover, apply the
-    /// in-memory filters, and — when `with_secrets` — read each winner's value.
+    /// in-memory filters, and (the secret read) read each winner's value.
     #[allow(
         clippy::too_many_arguments,
         reason = "every input the shared reduction+authorization tail needs; splitting it into \
@@ -365,9 +436,13 @@ impl Service {
         parsed_filter: &ParsedFilter,
         allowed: &RowClamp,
         with_secrets: bool,
-    ) -> Result<Vec<CredentialListItem>, DomainError> {
+    ) -> Result<ListedItems, DomainError> {
         if references.is_empty() {
-            return Ok(Vec::new());
+            return Ok(if with_secrets {
+                ListedItems::Secrets(Vec::new())
+            } else {
+                ListedItems::Credentials(Vec::new())
+            });
         }
 
         // Step 2: every visible row of `references`, whole and unclamped by
@@ -397,12 +472,12 @@ impl Service {
         };
 
         // Phase (a): the synchronous pass. Builds, per reference in order,
-        // the `Credential` every item needs plus — when
-        // reading secrets — the `SecretReadJob` phase (b) reads from; skips exactly the
-        // cases it skips today (structurally-unreachable step-1/step-2
-        // mismatch, the override-type-consistency invariant, a
+        // the `Credential` of a metadata item, or (reading secrets, never
+        // building a `Credential`) the `SecretReadJob` phase (b) reads from;
+        // skips exactly the cases it skips today (structurally-unreachable
+        // step-1/step-2 mismatch, the override-type-consistency invariant, a
         // post-reduction filter miss, a `declared`/value-less winner).
-        let mut items = Vec::with_capacity(references.len());
+        let mut credentials: Vec<Credential> = Vec::new();
         let mut jobs: Vec<SecretReadJob> = Vec::new();
         let mut slots: Vec<Slot> = Vec::new();
         let now = time::OffsetDateTime::now_utc();
@@ -440,13 +515,9 @@ impl Service {
             let key = SecretRef::new(reference.clone()).map_err(|e| {
                 DomainError::internal(format!("stored reference failed SecretRef validation: {e}"))
             })?;
-            let credential = build_credential(&key, resolved.gts_id.clone(), &reduced);
 
             if !with_secrets {
-                items.push(CredentialListItem {
-                    credential,
-                    secret: None,
-                });
+                credentials.push(build_credential(&key, resolved.gts_id.clone(), &reduced));
                 continue;
             }
 
@@ -458,12 +529,13 @@ impl Service {
             };
             if winner.is_expired(now) {
                 // Expiry applies to the secret, not to the record: the item
-                // is returned with its metadata (status `expired` when the
-                // caller's own row is the expired one) and no secret. The
-                // request does not fail because of it, and no value read is
-                // attempted or audited.
-                slots.push(Slot::Ready(CredentialListItem {
-                    credential,
+                // is returned with its reference, type and expiry and no
+                // secret. The request does not fail because of it, and no
+                // value read is attempted or audited.
+                slots.push(Slot::Ready(SecretListItem {
+                    reference: key,
+                    secret_type: resolved.gts_id.clone(),
+                    expires_at: reduced.effective.expires_at,
                     secret: None,
                 }));
                 continue;
@@ -473,24 +545,26 @@ impl Service {
             }
             slots.push(Slot::Read(jobs.len()));
             jobs.push(SecretReadJob {
-                credential,
                 key,
+                expires_at: reduced.effective.expires_at,
                 winner: winner.clone(),
                 gts_id: resolved.gts_id.clone(),
             });
         }
 
         if !with_secrets {
-            return Ok(items);
+            return Ok(ListedItems::Credentials(credentials));
         }
         if jobs.is_empty() {
-            return Ok(slots
-                .into_iter()
-                .filter_map(|slot| match slot {
-                    Slot::Ready(item) => Some(item),
-                    Slot::Read(_) => None,
-                })
-                .collect());
+            return Ok(ListedItems::Secrets(
+                slots
+                    .into_iter()
+                    .filter_map(|slot| match slot {
+                        Slot::Ready(item) => Some(item),
+                        Slot::Read(_) => None,
+                    })
+                    .collect(),
+            ));
         }
 
         // Phase (b): the winners' value reads, fanned out with bounded
@@ -509,7 +583,7 @@ impl Service {
 
         // Each job is moved into its future by value: borrowing it from `jobs`
         // trips rustc's "implementation of `FnOnce` is not general enough" once
-        // `Service::list` is driven through a generic handler.
+        // `Service::list_secrets` is driven through a generic handler.
         let job_count = jobs.len();
         let mut reads = stream::iter(jobs.into_iter().enumerate().map(|(index, job)| async move {
             let outcome = match self
@@ -526,7 +600,7 @@ impl Service {
                 }
                 other => other,
             };
-            (index, job.credential, job.key, job.gts_id, outcome)
+            (index, job.key, job.gts_id, job.expires_at, outcome)
         }))
         .buffer_unordered(SECRET_READ_CONCURRENCY);
 
@@ -535,10 +609,10 @@ impl Service {
         // pushed as they arrive.
         let mut read_results: Vec<Option<ReadResult>> = (0..job_count).map(|_| None).collect();
         let mut first_err: Option<DomainError> = None;
-        while let Some((index, credential, key, gts_id, outcome)) = reads.next().await {
+        while let Some((index, key, gts_id, expires_at, outcome)) = reads.next().await {
             match outcome {
                 Ok(secret) => {
-                    read_results[index] = Some((credential, key, gts_id, secret));
+                    read_results[index] = Some((key, gts_id, expires_at, secret));
                 }
                 Err(err) => {
                     // The failed read was authorized and attempted; no
@@ -578,7 +652,7 @@ impl Service {
             // `None` only if the loop above exited without an error before
             // visiting every index, which cannot happen: the only early
             // exit is the `Err` branch, which returns above.
-            let Some((credential, key, gts_id, secret)) = read_results[index].take() else {
+            let Some((key, gts_id, expires_at, secret)) = read_results[index].take() else {
                 continue;
             };
             let Some(secret) = secret else {
@@ -587,9 +661,11 @@ impl Service {
                 // relevant metric.
                 continue;
             };
-            returned.push((key, gts_id));
-            items.push(CredentialListItem {
-                credential,
+            returned.push((key.clone(), gts_id.clone()));
+            items.push(SecretListItem {
+                reference: key,
+                secret_type: gts_id,
+                expires_at,
                 secret: Some(secret),
             });
         }
@@ -607,7 +683,7 @@ impl Service {
         }))
         .await;
 
-        Ok(items)
+        Ok(ListedItems::Secrets(items))
     }
 }
 

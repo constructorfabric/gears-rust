@@ -2,8 +2,9 @@
 // Updated: 2026-10-06 by Constructor Tech
 //! Unit tests for [`MockCredStoreClient`], the public double other gears use
 //! in their own tests. Only the behaviour the mock documents is asserted: the
-//! write half is a no-op that reports a placeholder validator, and `list`
-//! returns the seeded references sorted, with values only when `secret` is selected.
+//! write half is a no-op that reports a placeholder validator, `list` returns
+//! the seeded references sorted as metadata, and `list_secrets` the same
+//! references with their values.
 
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_odata::ODataQuery;
@@ -205,7 +206,7 @@ async fn mock_always_failing_write_half_returns_internal() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn mock_list_plain_mode_omits_secrets_and_sorts_by_reference() {
+async fn mock_list_returns_metadata_sorted_by_reference() {
     // Eight references seeded out of order: the store is a hash map, so a
     // missing sort would show up as a differing order.
     let client = seeded(&[
@@ -227,7 +228,7 @@ async fn mock_list_plain_mode_omits_secrets_and_sorts_by_reference() {
     let references: Vec<&str> = page
         .items
         .iter()
-        .map(|item| item.credential.reference.as_ref())
+        .map(|item| item.reference.as_ref())
         .collect();
     assert_eq!(
         references,
@@ -235,21 +236,14 @@ async fn mock_list_plain_mode_omits_secrets_and_sorts_by_reference() {
             "apple", "banana", "cherry", "fig", "kiwi", "mango", "pear", "zebra"
         ]
     );
-    assert!(
-        page.items.iter().all(|item| item.secret.is_none()),
-        "a list without `secret` selected must never carry a value"
-    );
 }
 
 #[tokio::test]
-async fn mock_list_select_without_secret_stays_without_secrets() {
+async fn mock_list_select_without_secret_succeeds() {
     let client = seeded(&[("alpha", "v-alpha"), ("beta", "v-beta")]);
     let cases: Vec<(&str, Vec<&str>)> = vec![
         ("reference only", vec!["reference"]),
-        (
-            "a field that merely starts with secret",
-            vec!["reference", "secret_type"],
-        ),
+        ("envelope fields", vec!["reference", "type", "expires_at"]),
     ];
 
     for (what, fields) in cases {
@@ -259,15 +253,11 @@ async fn mock_list_select_without_secret_stays_without_secrets() {
             .expect("list succeeds");
 
         assert_eq!(page.items.len(), 2, "{what}");
-        assert!(
-            page.items.iter().all(|item| item.secret.is_none()),
-            "{what}: a $select that does not name `secret` must not carry secrets"
-        );
     }
 }
 
 #[tokio::test]
-async fn mock_list_with_secret_selected_includes_secrets() {
+async fn mock_list_rejects_a_select_naming_secret() {
     let client = seeded(&[("beta", "v-beta"), ("alpha", "v-alpha")]);
     let cases: Vec<(&str, Vec<&str>)> = vec![
         ("lowercase", vec!["reference", "secret"]),
@@ -276,17 +266,37 @@ async fn mock_list_with_secret_selected_includes_secrets() {
     ];
 
     for (what, fields) in cases {
+        let projected = projection(client.list(&ctx(), &select(&fields)).await);
+        match projected {
+            Some(CredStoreError::Invalid { field, reason, .. }) => {
+                assert_eq!(field, "$select", "{what}");
+                assert_eq!(reason, crate::field::Reason::InvalidSelect, "{what}");
+            }
+            other => panic!("{what}: expected INVALID_SELECT, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn mock_list_secrets_returns_values_sorted_by_reference() {
+    let client = seeded(&[("beta", "v-beta"), ("alpha", "v-alpha")]);
+    let cases: Vec<(&str, ODataQuery)> = vec![
+        ("no select", ODataQuery::new()),
+        ("secret selected", select(&["reference", "secret"])),
+    ];
+
+    for (what, query) in cases {
         let page = client
-            .list(&ctx(), &select(&fields))
+            .list_secrets(&ctx(), &query)
             .await
-            .expect("list succeeds");
+            .expect("list_secrets succeeds");
 
         let rows: Vec<(&str, Option<&[u8]>)> = page
             .items
             .iter()
             .map(|item| {
                 (
-                    item.credential.reference.as_ref(),
+                    item.reference.as_ref(),
                     item.secret.as_ref().map(SecretValue::as_bytes),
                 )
             })
@@ -303,6 +313,44 @@ async fn mock_list_with_secret_selected_includes_secrets() {
             page.page_info.next_cursor.is_none(),
             "{what}: the mock never paginates"
         );
+    }
+}
+
+#[tokio::test]
+async fn mock_list_secrets_compares_select_fields_exactly() {
+    let client = seeded(&[("alpha", "v-alpha")]);
+
+    let projected = projection(
+        client
+            .list_secrets(&ctx(), &select(&["Secret", "Type", "expires_at"]))
+            .await,
+    );
+
+    match projected {
+        Some(CredStoreError::Invalid { field, reason, .. }) => {
+            assert_eq!(field, "$select");
+            assert_eq!(reason, crate::field::Reason::InvalidSelect);
+        }
+        other => panic!("expected INVALID_SELECT, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn mock_list_secrets_rejects_administrative_select_fields() {
+    let client = seeded(&[("alpha", "v-alpha")]);
+
+    let projected = projection(
+        client
+            .list_secrets(&ctx(), &select(&["reference", "sharing"]))
+            .await,
+    );
+
+    match projected {
+        Some(CredStoreError::Invalid { field, reason, .. }) => {
+            assert_eq!(field, "$select");
+            assert_eq!(reason, crate::field::Reason::SecretSelectFields);
+        }
+        other => panic!("expected SECRET_SELECT_FIELDS, got {other:?}"),
     }
 }
 
@@ -327,7 +375,7 @@ async fn mock_list_skips_invalid_references() {
     let references: Vec<&str> = page
         .items
         .iter()
-        .map(|item| item.credential.reference.as_ref())
+        .map(|item| item.reference.as_ref())
         .collect();
     assert_eq!(references, vec!["good-ref"]);
 }
@@ -355,6 +403,12 @@ async fn mock_always_failing_list_returns_internal() {
     assert!(
         matches!(projected, Some(CredStoreError::Internal { .. })),
         "expected Internal, got: {projected:?}"
+    );
+
+    let projected = projection(client.list_secrets(&ctx(), &ODataQuery::new()).await);
+    assert!(
+        matches!(projected, Some(CredStoreError::Internal { .. })),
+        "list_secrets: expected Internal, got: {projected:?}"
     );
 }
 

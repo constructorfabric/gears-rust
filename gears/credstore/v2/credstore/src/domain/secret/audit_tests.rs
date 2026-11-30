@@ -247,7 +247,11 @@ async fn secret_selected_page_publishes_one_event_per_secret_returned() {
     let query = ODataQuery::new()
         .with_select(vec!["reference".to_owned(), "secret".to_owned()])
         .with_limit(3);
-    let page = f.svc.list(&f.ctx, &query).await.expect("secret page");
+    let page = f
+        .svc
+        .list_secrets(&f.ctx, &query)
+        .await
+        .expect("secret page");
     assert_eq!(page.items.len(), 3);
 
     let events = f.audit.events();

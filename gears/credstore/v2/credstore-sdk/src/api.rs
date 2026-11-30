@@ -8,8 +8,8 @@
 //! preconditions on every write.
 
 use crate::models::{
-    Credential, CredentialListItem, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition,
-    Secret, SecretRef, TenantId, Validator, WritePrecondition,
+    Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition, Secret,
+    SecretListItem, SecretRef, TenantId, Validator, WritePrecondition,
 };
 use async_trait::async_trait;
 use toolkit_canonical_errors::CanonicalError;
@@ -144,19 +144,42 @@ pub trait CredStoreClientV2: Send + Sync {
 
     /// Lists the credentials visible to the caller's tenant, walking up its
     /// ancestor chain only: one item per reference, reduced as
-    /// [`Self::get_record`] would. Selecting `secret` adds each readable
-    /// item's value to the same page. Requires `list`, or `read_secret` when
-    /// `secret` is selected.
+    /// [`Self::get_record`] would. Metadata only; the secrets of the
+    /// collection are read by [`Self::list_secrets`]. Requires `list`.
     ///
     /// # Errors
     ///
     /// Projected by [`crate::CredStoreError`]:
-    /// * `PermissionDenied` — a required action is denied, even when no record exists.
-    /// * `InvalidArgument` — an unsupported filter, order, selection, limit or cursor.
-    /// * `ServiceUnavailable`, `Internal` — a dependency is unreachable or failed.
+    /// * `PermissionDenied`: `list` is denied, even when no record exists.
+    /// * `InvalidArgument`: an unsupported filter, order, selection, limit or
+    ///   cursor; a `$select` naming `secret` is `INVALID_SELECT`.
+    /// * `ServiceUnavailable`, `Internal`: a dependency is unreachable or failed.
     async fn list(
         &self,
         ctx: &SecurityContext,
         query: &ODataQuery,
-    ) -> Result<Page<CredentialListItem>, CanonicalError>;
+    ) -> Result<Page<Credential>, CanonicalError>;
+
+    /// Reads the secrets of the collection: one item per reference visible to
+    /// the caller's tenant (same walk and reduction as [`Self::list`]), each
+    /// carrying its value with the reference, type and expiry, and nothing
+    /// administrative. Items whose value the caller may not read are omitted.
+    /// Requires `read_secret` alone. `$select` is optional and, when given,
+    /// may name only `reference`, `type`, `expires_at` and `secret`; it does
+    /// not change the shape of the SDK item (the REST layer uses it to
+    /// project the response).
+    ///
+    /// # Errors
+    ///
+    /// Projected by [`crate::CredStoreError`]:
+    /// * `PermissionDenied`: `read_secret` is denied, even when no record exists.
+    /// * `InvalidArgument`: an unsupported filter, order, limit or cursor, or
+    ///   a `$select` naming a field other than `reference`, `type`,
+    ///   `expires_at` and `secret` (`SECRET_SELECT_FIELDS`).
+    /// * `ServiceUnavailable`, `Internal`: a dependency is unreachable or failed.
+    async fn list_secrets(
+        &self,
+        ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<SecretListItem>, CanonicalError>;
 }

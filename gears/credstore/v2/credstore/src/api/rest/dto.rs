@@ -3,7 +3,7 @@
 
 use crate::domain::error::DomainError;
 use credstore_sdk::{
-    Credential, CredentialListItem, CredentialStatus, Fallback, InheritanceStatus, SecretValue,
+    Credential, CredentialStatus, Fallback, InheritanceStatus, SecretListItem, SecretValue,
     SharingMode,
 };
 
@@ -256,10 +256,11 @@ impl std::fmt::Debug for CredentialPatchDto {
 }
 
 /// Response body for both `GET /credstore/v1/credentials/{ref}` and each item
-/// of `GET /credstore/v1/credentials` (ADR-0004, "Read actions follow the
+/// of the metadata `GET /credstore/v1/credentials` (the secret collection read
+/// serves [`SecretListItemDto`], the same wire fields) (ADR-0004, "Read actions follow the
 /// projection": why one item shape, and why writes do not follow `$select`): one shape for both
-/// addresses. `secret` is populated only when `$select` names it (point
-/// read or collection read), and only for an item the caller may
+/// addresses. `secret` is populated only on the point read, when `$select` names it (the
+/// collection read carries the secret in [`SecretListItemDto`]), and only for an item the caller may
 /// read; absent from the wire entirely otherwise — including when the item's
 /// value could not be served (refused or missing — omitted by the
 /// domain layer already — or the record has expired, in which case the item
@@ -322,6 +323,75 @@ impl std::fmt::Debug for CredentialDto {
     }
 }
 
+/// One item of `GET /credstore/v1/credentials` when `$select` names `secret`
+/// (ADR-0004: only `reference`, `type`, `expires_at` and `secret` are
+/// selectable beside it): the same wire fields and formats as the matching
+/// fields of [`CredentialDto`], and nothing administrative. `secret` is absent
+/// when the item's record has expired.
+///
+/// `Debug` is hand-written to redact `secret`.
+#[derive(Clone, PartialEq, Eq)]
+#[toolkit_macros::api_dto(response)]
+pub struct SecretListItemDto {
+    pub reference: String,
+    #[serde(rename = "type")]
+    pub secret_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(format = DateTime)]
+    pub expires_at: Option<String>,
+    /// The decrypted secret; absent for an expired item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+}
+
+impl std::fmt::Debug for SecretListItemDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretListItemDto")
+            .field("reference", &self.reference)
+            .field("type", &self.secret_type)
+            .field("expires_at", &self.expires_at)
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+impl SecretListItemDto {
+    /// Convert one domain [`SecretListItem`] into the REST DTO shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::Internal`] if `expires_at` fails to format as
+    /// RFC 3339, or the value is not valid UTF-8 (never expected in
+    /// practice).
+    pub fn try_from_item(item: &SecretListItem) -> Result<Self, DomainError> {
+        let expires_at = item
+            .expires_at
+            .map(|at| {
+                at.format(&time::format_description::well_known::Rfc3339)
+                    .map_err(|e| DomainError::internal(format!("expires_at failed to format: {e}")))
+            })
+            .transpose()?;
+        let secret = item
+            .secret
+            .as_ref()
+            .map(|v| {
+                String::from_utf8(v.as_bytes().to_vec()).map_err(|_| {
+                    DomainError::internal(
+                        "secret value is not valid UTF-8 and cannot be encoded for the REST \
+                         transport",
+                    )
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            reference: item.reference.as_ref().to_owned(),
+            secret_type: item.secret_type.clone(),
+            expires_at,
+            secret,
+        })
+    }
+}
+
 impl CredentialDto {
     /// Convert the domain [`Credential`] into the REST DTO shape, with no
     /// secret (the unselected point read, or a collection
@@ -333,19 +403,6 @@ impl CredentialDto {
     /// format as RFC 3339 (never expected in practice).
     pub fn try_from_credential(c: &Credential) -> Result<Self, DomainError> {
         Self::build(c, None)
-    }
-
-    /// Convert one domain [`CredentialListItem`] into the REST DTO shape,
-    /// carrying its secret when the collection read selected `secret` and
-    /// the item's value was served.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError::Internal`] if `updated_at`/`expires_at` fail to
-    /// format as RFC 3339, or the value is not valid UTF-8 (never expected
-    /// in practice).
-    pub fn try_from_list_item(item: &CredentialListItem) -> Result<Self, DomainError> {
-        Self::build(&item.credential, item.secret.as_ref())
     }
 
     /// Convert a resolved [`Credential`] plus an optional decrypted value

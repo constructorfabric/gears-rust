@@ -12,13 +12,14 @@
 //! * [`MockCredStoreClient::always_failing`] — every operation fails with
 //!   a canonical `Internal` error.
 //!
-//! Only `get`/`get_secret`/`list` carry behaviour; the write half (`put`/
+//! Only `get`/`get_secret`/`list`/`list_secrets` carry behaviour; the write half (`put`/
 //! `patch`/`delete`) is a no-op that succeeds (or fails, in the
 //! always-failing mode) to match, returning a placeholder validator — this
 //! double is read-oriented, for consumers that only resolve credentials.
-//! `list` returns every stored reference as one unfiltered, unpaginated item
-//! (it does not model the `OData` allowlist or cursor semantics a real server
-//! enforces).
+//! `list` and `list_secrets` return every stored reference as one unfiltered,
+//! unpaginated item (they do not model the `OData` allowlist or cursor
+//! semantics a real server enforces); `list` carries metadata only and
+//! `list_secrets` the values.
 
 use std::collections::HashMap;
 
@@ -29,12 +30,12 @@ use toolkit_odata::{ODataQuery, Page, PageInfo};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
-use crate::field::BOUND_NOT_ON_CHAIN;
+use crate::field::{BOUND_NOT_ON_CHAIN, INVALID_SELECT, SECRET_SELECT_FIELDS};
 use crate::reason::failed_precondition::SECRET_EXPIRED;
 use crate::{
-    CredStoreClientV2, Credential, CredentialListItem, CredentialPatch, CredentialStatus,
-    CredentialWrite, Fallback, InheritanceStatus, OwnRow, OwnerId, PutOutcome, PutPrecondition,
-    Secret, SecretRef, SecretType, SecretValidator, SecretValue, SharingMode, TenantId, Validator,
+    CredStoreClientV2, Credential, CredentialPatch, CredentialStatus, CredentialWrite, Fallback,
+    InheritanceStatus, OwnRow, OwnerId, PutOutcome, PutPrecondition, Secret, SecretListItem,
+    SecretRef, SecretType, SecretValidator, SecretValue, SharingMode, TenantId, Validator,
     WritePrecondition,
 };
 
@@ -58,6 +59,30 @@ fn bound_not_on_chain() -> CanonicalError {
             "the bound is not on the caller's chain",
             BOUND_NOT_ON_CHAIN,
         )
+        .create()
+}
+
+/// The `$select` allowlist of the real service (compared exactly, as it does).
+fn is_selectable(field: &str) -> bool {
+    [
+        "reference",
+        "type",
+        "sharing",
+        "status",
+        "fallback",
+        "expires_at",
+        "inheritance",
+        "version",
+        "updated_at",
+        "owner_id",
+        "secret",
+    ]
+    .contains(&field)
+}
+
+fn invalid_select(reason: &'static str, detail: &str) -> CanonicalError {
+    CredentialScope::invalid_argument()
+        .with_field_violation("$select", detail, reason)
         .create()
 }
 
@@ -289,42 +314,98 @@ impl CredStoreClientV2 for MockCredStoreClient {
         self.write_result()
     }
 
-    /// Minimal double: every stored reference is returned as one item
-    /// (unfiltered, unpaginated — this test double is read-oriented and does
-    /// not model the `OData` allowlist, reduction, or cursor semantics a real
-    /// server enforces). `secret` is populated only when `query`'s `$select`
-    /// names it, mirroring the real selection switch.
+    /// Minimal double: every stored reference is returned as one metadata
+    /// item (unfiltered, unpaginated: this test double is read-oriented and
+    /// does not model the `OData` allowlist, reduction, or cursor semantics a
+    /// real server enforces). A `$select` naming `secret` is `INVALID_SELECT`,
+    /// as on the real client.
     async fn list(
         &self,
         _ctx: &SecurityContext,
         query: &ODataQuery,
-    ) -> Result<Page<CredentialListItem>, CanonicalError> {
+    ) -> Result<Page<Credential>, CanonicalError> {
         let limit = query.limit.unwrap_or(50);
-        let with_secrets = query
+        if query
             .selected_fields()
-            .is_some_and(|fields| fields.iter().any(|f| f.eq_ignore_ascii_case("secret")));
+            .is_some_and(|fields| fields.iter().any(|f| f == "secret" || !is_selectable(f)))
+        {
+            return Err(invalid_select(
+                INVALID_SELECT,
+                "the collection read of metadata selects only credential fields, not secret; use list_secrets",
+            ));
+        }
         match &self.behavior {
             Behavior::Failing => Err(backend_failure()),
             Behavior::NotFound | Behavior::AnyValue(_) | Behavior::SecretExpired => {
                 Ok(Page::empty(limit))
             }
             Behavior::Store(store) => {
-                let mut items: Vec<CredentialListItem> = store
+                let mut items: Vec<Credential> = store
+                    .keys()
+                    .filter_map(|k| {
+                        let key = SecretRef::new(k.clone()).ok()?;
+                        Some(Self::credential(&key))
+                    })
+                    .collect();
+                items.sort_by(|a, b| a.reference.as_ref().cmp(b.reference.as_ref()));
+                Ok(Page::new(
+                    items,
+                    PageInfo {
+                        next_cursor: None,
+                        prev_cursor: None,
+                        limit,
+                    },
+                ))
+            }
+        }
+    }
+
+    /// Minimal double: every stored reference is returned as one item with
+    /// its value (unfiltered, unpaginated, as [`Self::list`]). A `$select`
+    /// naming a field other than `reference`, `type`, `expires_at` and
+    /// `secret` is `SECRET_SELECT_FIELDS`, as on the real client; a valid
+    /// `$select` does not change the item.
+    async fn list_secrets(
+        &self,
+        _ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<SecretListItem>, CanonicalError> {
+        let limit = query.limit.unwrap_or(50);
+        if query
+            .selected_fields()
+            .is_some_and(|fields| fields.iter().any(|f| !is_selectable(f)))
+        {
+            return Err(invalid_select(INVALID_SELECT, "unsupported $select field"));
+        }
+        if query.selected_fields().is_some_and(|fields| {
+            fields
+                .iter()
+                .any(|f| !["reference", "type", "expires_at", "secret"].contains(&f.as_str()))
+        }) {
+            return Err(invalid_select(
+                SECRET_SELECT_FIELDS,
+                "on the secret collection, $select may name only reference, type, expires_at, secret",
+            ));
+        }
+        match &self.behavior {
+            Behavior::Failing => Err(backend_failure()),
+            Behavior::NotFound | Behavior::AnyValue(_) | Behavior::SecretExpired => {
+                Ok(Page::empty(limit))
+            }
+            Behavior::Store(store) => {
+                let mut items: Vec<SecretListItem> = store
                     .iter()
                     .filter_map(|(k, v)| {
-                        let key = SecretRef::new(k.clone()).ok()?;
-                        Some(CredentialListItem {
-                            credential: Self::credential(&key),
-                            secret: with_secrets.then(|| SecretValue::new(v.clone())),
+                        let reference = SecretRef::new(k.clone()).ok()?;
+                        Some(SecretListItem {
+                            reference,
+                            secret_type: SecretType::generic().gts_id().to_owned(),
+                            expires_at: None,
+                            secret: Some(SecretValue::new(v.clone())),
                         })
                     })
                     .collect();
-                items.sort_by(|a, b| {
-                    a.credential
-                        .reference
-                        .as_ref()
-                        .cmp(b.credential.reference.as_ref())
-                });
+                items.sort_by(|a, b| a.reference.as_ref().cmp(b.reference.as_ref()));
                 Ok(Page::new(
                     items,
                     PageInfo {

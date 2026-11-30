@@ -631,22 +631,25 @@ impl CredentialPatch {
     }
 }
 
-/// One item of the collection read (`CredStoreClientV2::list`, ADR-0005): the
-/// reduced [`Credential`] a reference resolves to, plus its decrypted value
-/// (`secret`) when the request selected it (`$select` containing `secret`,
-/// ADR-0004, "Read actions follow the projection"). `secret` is `None` otherwise — the collection never carries a
-/// value unless the caller opted in, and even then only for the items whose
-/// value the caller may read.
+/// One item of the secret collection read (`CredStoreClientV2::list_secrets`):
+/// the value with exactly what is needed to use it (ADR-0004), and nothing
+/// administrative (no sharing, inheritance, status or own row).
 #[derive(Debug)]
-pub struct CredentialListItem {
-    /// The reduced credential record (ADR-0005, "Reducing a reference to one
-    /// item"): one item per reference, matching what a point read
-    /// (`CredStoreClientV2::get_record`) of that reference would resolve to.
-    pub credential: Credential,
-    /// The decrypted value, present only when `secret` is selected and only for an item
-    /// the caller may read (`read_secret`); an item the caller may not read
-    /// is omitted from the page entirely, and an expired item is returned
-    /// with `None` here.
+#[allow(
+    clippy::struct_field_names,
+    reason = "secret_type names the field precisely, as on Secret"
+)]
+pub struct SecretListItem {
+    /// The reference this item was resolved through.
+    pub reference: SecretRef,
+    /// The full GTS type id of the winning record, the type the value is
+    /// served under.
+    pub secret_type: String,
+    /// Expiry instant of the winning record, when the type is expirable and
+    /// one was set.
+    pub expires_at: Option<OffsetDateTime>,
+    /// The decrypted value. `None` when the item's winning record is expired:
+    /// no value read is attempted or audited for it.
     pub secret: Option<SecretValue>,
 }
 
@@ -816,29 +819,15 @@ mod models_tests {
     }
 
     #[test]
-    fn credential_list_item_carries_no_secret_in_metadata_mode() {
-        let credential = Credential {
+    fn secret_list_item_debug_does_not_print_the_value() {
+        let item = SecretListItem {
             reference: SecretRef::new("ref").expect("valid"),
             secret_type: crate::types::SecretType::generic().gts_id().to_owned(),
-            sharing: SharingMode::Tenant,
-            inheritance: InheritanceStatus::Own,
             expires_at: None,
-            own: Some(OwnRow {
-                status: CredentialStatus::Active,
-                fallback: Fallback::Inherit,
-                updated_at: OffsetDateTime::UNIX_EPOCH,
-                owner_id: OwnerId::nil(),
-                validator: Validator {
-                    id: Uuid::nil(),
-                    version: 1,
-                },
-            }),
+            secret: Some(SecretValue::from("s3cr3t")),
         };
-        let item = CredentialListItem {
-            credential,
-            secret: None,
-        };
-        assert!(item.secret.is_none());
+        assert!(item.secret.is_some());
+        assert!(!format!("{item:?}").contains("s3cr3t"));
     }
 
     #[test]

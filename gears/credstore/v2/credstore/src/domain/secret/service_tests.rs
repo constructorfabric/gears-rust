@@ -5299,7 +5299,11 @@ async fn assert_no_value_under_the_callers_record(w: &GapWorld) {
         Some(CredentialStatus::Declared)
     );
     // The collection in secret mode omits the item.
-    let page = w.svc.list(ctx, &secret_list_query()).await.expect("list");
+    let page = w
+        .svc
+        .list_secrets(ctx, &secret_list_query())
+        .await
+        .expect("list");
     assert!(page.items.is_empty(), "{:?}", page.items.len());
     // Nothing was read from the store or audited.
     assert_eq!(w.plugin.get_calls(), 0);
@@ -5335,7 +5339,7 @@ async fn an_expired_winner_of_another_type_is_a_miss_not_secret_expired() {
         assert!(matches!(got, Ok(None)), "{got:?}");
         let page = w
             .svc
-            .list(&w.ctx, &secret_list_query())
+            .list_secrets(&w.ctx, &secret_list_query())
             .await
             .expect("list");
         assert!(page.items.is_empty());
@@ -5418,7 +5422,10 @@ async fn private_declared_a_over_an_ancestors_shared_a_still_inherits_the_value(
         .expect("get_item")
         .expect("some");
     assert_eq!(meta.credential.inheritance, InheritanceStatus::Inherited);
-    let page = svc.list(&ctx, &secret_list_query()).await.expect("list");
+    let page = svc
+        .list_secrets(&ctx, &secret_list_query())
+        .await
+        .expect("list");
     assert_eq!(page.items.len(), 1);
 }
 
@@ -5459,7 +5466,10 @@ async fn a_denied_read_is_access_denied_for_every_projection_and_the_collection(
         &svc.list(&ctx, &toolkit_odata::ODataQuery::new()).await,
         "list",
     );
-    assert_denied(&svc.list(&ctx, &secret_list_query()).await, "list secret");
+    assert_denied(
+        &svc.list_secrets(&ctx, &secret_list_query()).await,
+        "list secret",
+    );
     assert_eq!(
         metrics.last_read_outcome(),
         None,
@@ -5547,7 +5557,7 @@ async fn constraints_excluding_the_record_answer_a_miss_and_omit_it_from_the_col
     let refs: Vec<_> = page
         .items
         .iter()
-        .map(|i| i.credential.reference.as_ref().to_owned())
+        .map(|i| i.reference.as_ref().to_owned())
         .collect();
     assert_eq!(refs, vec!["a".to_owned()]);
 }

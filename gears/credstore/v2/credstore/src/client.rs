@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use credstore_sdk::{
-    CredStoreClientV2, Credential, CredentialListItem, CredentialPatch, CredentialWrite,
-    PutOutcome, PutPrecondition, Secret, SecretRef, TenantId, Validator,
+    CredStoreClientV2, Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition,
+    Secret, SecretListItem, SecretRef, TenantId, Validator,
 };
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_odata::{ODataQuery, Page};
@@ -142,8 +142,16 @@ impl CredStoreClientV2 for CredStoreLocalClient {
         &self,
         ctx: &SecurityContext,
         query: &ODataQuery,
-    ) -> Result<Page<CredentialListItem>, CanonicalError> {
+    ) -> Result<Page<Credential>, CanonicalError> {
         self.svc.list(ctx, query).await.map_err(Into::into)
+    }
+
+    async fn list_secrets(
+        &self,
+        ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<SecretListItem>, CanonicalError> {
+        self.svc.list_secrets(ctx, query).await.map_err(Into::into)
     }
 }
 

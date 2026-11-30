@@ -103,7 +103,9 @@ is also how a tenant suppresses an inherited credential without a row of
 its own. A merge-`PATCH` on the same address edits metadata or
 rotates/removes the secret without touching the rest of the record; and the
 secret is read by naming it in `$select` on that same address or on the
-collection — there is no dedicated secret address. Every value write stores a new immutable version in the backend under the
+collection (in the SDK, `list_secrets` reads the collection's secrets and its
+items carry only `reference`, `type`, `expires_at` and `secret`); there is no
+dedicated secret address. Every value write stores a new immutable version in the backend under the
 record key `(tenant_id, record_id)`, switches the row's `value_version`
 pointer to it in one transaction, and the replaced versions are destroyed by
 a cleanup debt recorded in that same transaction and executed by the request —

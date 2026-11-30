@@ -11,6 +11,7 @@ use credstore_sdk::{
     SecretValue, SecretWrite, SharingMode, Validator, WritePrecondition,
 };
 use toolkit_canonical_errors::CanonicalError;
+use toolkit_odata::ODataQuery;
 use uuid::Uuid;
 
 use super::{CredStoreLocalClient, DomainError, Service};
@@ -18,7 +19,7 @@ use crate::domain::ports::metrics::NoopMetrics;
 use crate::domain::secret::service::ListSettings;
 use crate::domain::secret::test_support::{
     FakeDir, FakePlugin, FakePluginSelector, FakeSecretRepo, catalog_type_resolver, make_ctx,
-    mock_enforcer,
+    mock_enforcer, type_recording_enforcer,
 };
 
 fn generic_write(value: &str) -> credstore_sdk::CredentialWrite {
@@ -405,4 +406,94 @@ async fn get_secret_within_goes_through_the_service_and_the_shared_projection() 
             ..
         }
     ));
+}
+
+#[tokio::test]
+async fn list_and_list_secrets_split_metadata_from_values() {
+    let tenant = Uuid::new_v4();
+    let ctx = make_ctx(Uuid::new_v4(), tenant);
+    let k = SecretRef::new("listed-key").expect("ref");
+    let client = build_client(
+        Arc::new(FakeSecretRepo::new()),
+        Arc::new(FakeDir::single(tenant)),
+    );
+    client
+        .put(&ctx, &k, generic_write("v1"), PutPrecondition::CreateOnly)
+        .await
+        .expect("create");
+
+    let metadata = client
+        .list(&ctx, &ODataQuery::new())
+        .await
+        .expect("metadata list");
+    assert_eq!(metadata.items.len(), 1);
+    assert_eq!(metadata.items[0].reference.as_ref(), "listed-key");
+
+    let secrets = client
+        .list_secrets(&ctx, &ODataQuery::new())
+        .await
+        .expect("secret list");
+    assert_eq!(secrets.items.len(), 1);
+    assert_eq!(secrets.items[0].reference.as_ref(), "listed-key");
+    assert_eq!(
+        secrets.items[0].secret.as_ref().expect("value").as_bytes(),
+        b"v1"
+    );
+
+    let err = client
+        .list_secrets(
+            &ctx,
+            &ODataQuery::new().with_select(vec!["reference".to_owned(), "sharing".to_owned()]),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("an administrative field is not selectable with the secrets");
+    assert!(matches!(
+        CredStoreError::from(err),
+        CredStoreError::Invalid {
+            reason: credstore_sdk::field::Reason::SecretSelectFields,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn list_with_secret_selected_is_invalid_select_before_pdp_and_plugin() {
+    let tenant = Uuid::new_v4();
+    let ctx = make_ctx(Uuid::new_v4(), tenant);
+    let repo = Arc::new(FakeSecretRepo::new());
+    let dir = Arc::new(FakeDir::single(tenant));
+    let plugin = FakePlugin::new();
+    let (enforcer, resolver) = type_recording_enforcer();
+    let svc = Arc::new(Service::new(
+        repo,
+        dir,
+        enforcer,
+        Arc::new(FakePluginSelector::new(plugin.clone())),
+        catalog_type_resolver(),
+        Arc::new(NoopMetrics),
+        ListSettings { max_limit: 200 },
+    ));
+    let client = CredStoreLocalClient::new(svc);
+
+    let err = client
+        .list(
+            &ctx,
+            &ODataQuery::new().with_select(vec!["reference".to_owned(), "secret".to_owned()]),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("secret is not selectable on the metadata read");
+    assert!(matches!(
+        CredStoreError::from(err),
+        CredStoreError::Invalid {
+            reason: credstore_sdk::field::Reason::InvalidSelect,
+            ..
+        }
+    ));
+    assert!(
+        resolver.seen_actions().is_empty(),
+        "no read_secret (or any) PDP evaluation"
+    );
+    assert_eq!(plugin.get_calls(), 0, "no plugin read");
 }

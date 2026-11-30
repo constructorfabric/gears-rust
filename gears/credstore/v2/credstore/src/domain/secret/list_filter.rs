@@ -146,22 +146,37 @@ pub(crate) fn validate_select(fields: &[String]) -> Result<(), DomainError> {
     Ok(())
 }
 
-/// The collection read's `$select` rule: `secret` may be combined only with
-/// the envelope fields (`reference`, `type`, `expires_at`), so the collection
-/// with `secret` selected is authorized by `read_secret` alone; any
-/// administrative field beside it is `SECRET_SELECT_FIELDS`. The point read
-/// has no such rule (`read` + `read_secret`).
-pub(crate) fn validate_collection_select(fields: &[String]) -> Result<(), DomainError> {
-    if secret_selected(Some(fields))
-        && fields
-            .iter()
-            .any(|f| !matches!(f.as_str(), "secret" | "reference" | "type" | "expires_at"))
+/// The metadata collection read's `$select` rule: `secret` is not selectable
+/// on it (the secrets of the collection are read by `list_secrets`), so it is
+/// `INVALID_SELECT`.
+pub(crate) fn validate_metadata_select(fields: &[String]) -> Result<(), DomainError> {
+    if secret_selected(Some(fields)) {
+        return Err(DomainError::InvalidRequest {
+            field: "$select",
+            reason: reasons::INVALID_SELECT,
+            detail: "the metadata collection read does not select secret; the secrets of the \
+                     collection are read by list_secrets"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// The secret collection read's `$select` rule: only the envelope fields
+/// (`reference`, `type`, `expires_at`) and `secret`, so the read is
+/// authorized by `read_secret` alone; any administrative field is
+/// `SECRET_SELECT_FIELDS`. The point read has no such rule (`read` +
+/// `read_secret`).
+pub(crate) fn validate_secret_select(fields: &[String]) -> Result<(), DomainError> {
+    if fields
+        .iter()
+        .any(|f| !matches!(f.as_str(), "secret" | "reference" | "type" | "expires_at"))
     {
         return Err(DomainError::InvalidRequest {
             field: "$select",
             reason: reasons::SECRET_SELECT_FIELDS,
-            detail: "on the collection, $select with secret may name only reference, type, \
-                     expires_at"
+            detail: "on the secret collection, $select may name only reference, type, \
+                     expires_at, secret"
                 .to_owned(),
         });
     }
