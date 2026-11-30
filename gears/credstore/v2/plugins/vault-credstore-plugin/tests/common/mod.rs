@@ -30,7 +30,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 use vault_credstore_plugin_v2::config::{RetryConfig, VaultCredStorePluginConfig, VaultToken};
 use vault_credstore_plugin_v2::domain::Service;
-use vault_credstore_plugin_v2::infra::http::ReqwestTransport;
+use vault_credstore_plugin_v2::infra::http::HttpTransport;
 
 const ENV_REQUIRE_DOCKER: &str = "VAULT_CREDSTORE_REQUIRE_DOCKER";
 
@@ -163,7 +163,7 @@ pub struct VaultFixture {
     // Dropped before the slot: the container gives its port back first.
     _container: ContainerAsync<GenericImage>,
     _slot: Slot,
-    http: reqwest::Client,
+    http: toolkit_http::HttpClient,
     /// `http://127.0.0.1:<mapped port>`.
     pub address: String,
     /// Path prefix the plugin writes under (unique per fixture).
@@ -210,7 +210,7 @@ impl VaultFixture {
         let mut fixture = Self {
             _container: container,
             _slot: slot,
-            http: reqwest::Client::new(),
+            http: toolkit_http::HttpClient::new().expect("HTTP client"),
             address: format!("http://127.0.0.1:{port}"),
             prefix: format!("it-{}", Uuid::new_v4().simple()),
             token: String::new(),
@@ -229,7 +229,7 @@ impl VaultFixture {
     async fn assert_ready(&self) {
         let response = self
             .http
-            .get(format!("{}/v1/sys/health", self.address))
+            .get(&format!("{}/v1/sys/health", self.address))
             .send()
             .await
             .expect("the dev server answers the health check");
@@ -310,22 +310,27 @@ impl VaultFixture {
         path: &str,
         body: Option<Value>,
     ) -> (u16, Value) {
-        let mut request = self
-            .http
-            .request(
-                method.parse().expect("method"),
-                format!("{}/v1/{path}", self.address),
-            )
-            .header("X-Vault-Token", token);
+        let url = format!("{}/v1/{path}", self.address);
+        let mut request = match method {
+            "GET" => self.http.get(&url),
+            "POST" => self.http.post(&url),
+            "PUT" => self.http.put(&url),
+            other => panic!("unsupported method {other}"),
+        }
+        .header("X-Vault-Token", token);
         if let Some(body) = body {
             request = request
                 .header("Content-Type", "application/json")
-                .body(body.to_string());
+                .body_string(body.to_string());
         }
         let response = request.send().await.expect("request to Vault");
         let status = response.status().as_u16();
-        let text = response.text().await.expect("response body");
-        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+        // `bytes`, not `text`: a non-2xx status is an answer to inspect here.
+        let bytes = response.bytes().await.expect("response body");
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
     }
 
     /// Plugin configuration for this server with the minimal-policy token.
@@ -353,7 +358,7 @@ impl VaultFixture {
 /// A plugin built from `cfg`, the way the gear builds it.
 pub fn plugin_from(cfg: &VaultCredStorePluginConfig) -> Service {
     cfg.validate().expect("a valid test configuration");
-    let transport = ReqwestTransport::from_config(cfg).expect("transport builds");
+    let transport = HttpTransport::from_config(cfg).expect("transport builds");
     Service::new(Arc::new(transport), cfg)
 }
 

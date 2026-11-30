@@ -13,9 +13,9 @@ use credstore_sdk::CredStorePluginClientV2;
 
 use crate::config::VaultCredStorePluginConfig;
 use crate::domain::Service;
-use crate::infra::http::ReqwestTransport;
+use crate::infra::http::HttpTransport;
 
-/// Validates `cfg` and builds the service over the `reqwest` transport.
+/// Validates `cfg` and builds the service over the `toolkit-http` transport.
 ///
 /// Returns the service and the name of the configuration key the token comes
 /// from (`token`, `token_file` or `token_env`), for the gear's startup log.
@@ -24,11 +24,15 @@ use crate::infra::http::ReqwestTransport;
 /// The configuration is invalid (see
 /// [`VaultCredStorePluginConfig::validate`]), an inline or environment token
 /// is missing or malformed, or the HTTP client cannot be built.
+///
+/// # Panics
+/// Call it inside a Tokio runtime: the HTTP client starts a background task
+/// for its request buffer, and building it outside a runtime panics.
 pub fn build_service(
     cfg: &VaultCredStorePluginConfig,
 ) -> anyhow::Result<(Arc<Service>, &'static str)> {
     cfg.validate()?;
-    let transport = ReqwestTransport::from_config(cfg)?;
+    let transport = HttpTransport::from_config(cfg)?;
     let token_source = transport.token_source();
     Ok((
         Arc::new(Service::new(Arc::new(transport), cfg)),
@@ -55,6 +59,10 @@ pub fn build_service(
 /// An error naming the offending key when the configuration is invalid, or
 /// when an inline or `token_env` token is missing or malformed. It never
 /// contains the token. A `token_file` is read on the first request, not here.
+///
+/// # Panics
+/// Call it inside a Tokio runtime: the HTTP client starts a background task
+/// for its request buffer, and building it outside a runtime panics.
 pub fn client_from_config(
     cfg: &VaultCredStorePluginConfig,
 ) -> anyhow::Result<Arc<dyn CredStorePluginClientV2>> {

@@ -3,10 +3,9 @@
 //! SDK adapter and KV v2 logic for the Vault / `OpenBao` backend.
 //!
 //! The HTTP exchange is abstracted behind the [`transport::VaultTransport`]
-//! port; its `reqwest`-backed implementation lives in [`crate::infra`].
+//! port; its `toolkit-http`-backed implementation lives in [`crate::infra`].
 
 mod client;
-pub mod retry;
 pub mod service;
 pub mod transport;
 mod wire;

@@ -156,7 +156,7 @@ flowchart LR
 ### 4.2 Out of Scope
 
 - Provisioning or administering Vault: enabling the mount, setting `delete_version_after` and `cas_required`, writing policies, issuing tokens, running Vault Agent.
-- TLS settings (CA bundle, client certificates, server name overrides): the HTTP client's defaults apply.
+- TLS settings beyond a CA bundle and a client certificate (server name overrides, a minimum protocol version, pinning): the HTTP client's defaults apply. A proxy from the environment is not used.
 - Authentication methods other than a token: no Kubernetes, AppRole, JWT or cloud login, and no token renewal or lease management inside the plugin. A sidecar does that.
 - Startup or periodic checks of Vault, the mount, its configuration or the token's policy; health probes.
 - Background tasks of any kind.
@@ -167,7 +167,7 @@ flowchart LR
 
 ## 5. Functional Requirements
 
-> **Testing strategy**: All requirements are verified by unit tests with a scripted transport and an HTTP mock server, and by the Docker-backed integration tests against `hashicorp/vault` described in [TESTING.md](./TESTING.md).
+> **Testing strategy**: All requirements are verified by unit tests against an HTTP mock server, and by the Docker-backed integration tests against `hashicorp/vault` described in [TESTING.md](./TESTING.md).
 
 ### 5.1 Backend Contract
 
@@ -224,7 +224,7 @@ The plugin **MUST** authenticate every request with a Vault token and **MUST** a
 
 - [ ] `p1` - **ID**: `cpt-cf-credstore-vault-fr-retries`
 
-`get`, `delete_key` and `destroy` (including the metadata read inside `destroy(Below)`) **MUST** be retried on transient failures (no response, timeout, `5xx`, `408`, `429`) with exponential backoff and jitter, at most `retry.max_attempts` attempts in total (default 3), the pause starting at `retry.base_delay_ms` (default 100 ms) and never exceeding two seconds. `put` **MUST NOT** be retried, and neither is its `max_versions` call: after a request was sent its outcome can be ambiguous, and the gear's write intent already covers an orphaned version.
+`get`, `delete_key` and `destroy` (including the metadata read inside `destroy(Below)`) **MUST** be retried on transient failures (no response, timeout, `408`, `429`, `500`, `502`, `503`, `504`; any other `5xx` becomes "unavailable" at once) with exponential backoff and jitter, at most `retry.max_attempts` attempts in total (default 3), the pause starting at `retry.base_delay_ms` (default 100 ms) and never exceeding two seconds. A `Retry-After` from Vault is not waited for during the call; the last one is passed to the caller in the error. `put` **MUST NOT** be retried, and neither is its `max_versions` call: after a request was sent its outcome can be ambiguous, and the gear's write intent already covers an orphaned version.
 
 - **Rationale**: Retrying an idempotent call hides a blip of the backend from the caller; retrying a write would create a second version nobody references.
 - **Actors**: `cpt-cf-credstore-vault-actor-credstore-gear`, `cpt-cf-credstore-vault-actor-vault`
@@ -244,7 +244,7 @@ Every failure **MUST** be mapped to the plugin error type `CredStorePluginError`
 
 - [ ] `p1` - **ID**: `cpt-cf-credstore-vault-fr-config`
 
-The plugin **MUST** reject unknown configuration keys and **MUST** validate before registering: exactly one token source; a non-empty `http://` or `https://` address; mount and path prefix that are non-empty paths without leading or trailing slash, empty segment, whitespace, `?` or `#`; a positive request timeout; `retry.max_attempts` in 1 to 10 and `retry.base_delay_ms` in 1 to 2000. The error **MUST** name the offending key and **MUST NOT** contain the token. The plugin **MUST NOT** contact Vault, verify the mount or its settings, or probe health when it starts.
+The plugin **MUST** reject unknown configuration keys and **MUST** validate before registering: exactly one token source; a non-empty address that is `https://`, or `http://` with a loopback host only (`localhost`, `127.0.0.0/8`, `::1`); a `tls` section only with an `https://` address, with `tls.client_cert_file` and `tls.client_key_file` set together; mount and path prefix that are non-empty paths without leading or trailing slash, empty segment, whitespace, `?` or `#`; a positive request timeout; `retry.max_attempts` in 1 to 10 and `retry.base_delay_ms` in 1 to 2000. The error **MUST** name the offending key and **MUST NOT** contain the token. The plugin **MUST NOT** contact Vault, verify the mount or its settings, or probe health when it starts.
 
 - **Rationale**: Misconfiguration surfaces at deployment; a startup dependency on Vault would make the host's start order matter, and the mount's settings are operator-owned.
 - **Actors**: `cpt-cf-credstore-vault-actor-platform-operator`
@@ -288,9 +288,9 @@ The plugin **MUST** pass every check of the SDK conformance suite (`credstore_sd
 
 - [ ] `p1` - **ID**: `cpt-cf-credstore-vault-nfr-bounded-latency`
 
-Every Vault request **MUST** be bounded by `timeout_secs` (default 5 s). With the defaults a `put` therefore returns within about 10 s (the `max_versions` call and the write, neither retried), a `get` or `delete_key` within about 15 s (three attempts plus backoff of at most 0.3 s) and a `destroy(Below)` within about 30 s (the metadata read and the destroy, each with its own attempts). These are client-side bounds. The gear's write-intent lease is sized against something else: the time Vault may still apply a request it has received (its maximum request duration, 90 s by default). That is a deployment requirement of the gear (CredStore DESIGN §6.2, "Lease requirement"), and the configuration floor of 60 s does not meet it by itself.
+Every Vault request **MUST** be bounded by `timeout_secs` (default 5 s): each attempt waits at most that long for the response, and the body of the final response is read within one more `timeout_secs`. With the defaults a `put` therefore returns within about 20 s (the `max_versions` call and the write, neither retried; a call spends 5 s on the response and, at worst, 5 s on its body), a `get` or `delete_key` within about 21 s (three attempts, a backoff of at most 0.375 s, which is 0.3 s plus the 25 % jitter of `toolkit-http`, and one body read) and a `destroy(Below)` within about 41 s (the metadata read and the destroy, each with its own attempts). Without a stalled body these are about half: 10 s, 15.4 s and 31 s. These are client-side bounds. The gear's write-intent lease is sized against something else: the time Vault may still apply a request it has received (its maximum request duration, 90 s by default). That is a deployment requirement of the gear (CredStore DESIGN §6.2, "Lease requirement"), and the configuration floor of 60 s does not meet it by itself.
 
-- **Threshold**: The configured bounds hold in the failure-injection unit tests (a scripted transport counts attempts; the HTTP client enforces the timeout).
+- **Threshold**: The configured bounds hold in the failure-injection unit tests (a mock server counts the attempts that the real transport makes; the HTTP client enforces the timeout).
 - **Rationale**: The gear adds no timeouts of its own for backend I/O and relies on the plugin's.
 - **Architecture Allocation**: See [DESIGN.md §3.6](./DESIGN.md#36-interactions--sequences).
 
@@ -310,7 +310,7 @@ After the host started, the plugin **MUST** recover without a restart from a Vau
 |------------------|-------------|---------------------------------|
 | Performance and capacity | Partly required | Latency bounds are defined in §6.1. Throughput is bounded by Vault; the plugin adds no caching and no batching. |
 | Reliability and availability | Required here | Retries, classification and recovery are defined in §5.3 and §6.1. High availability of Vault itself is the operator's. |
-| Security and privacy | Required here and inherited | Non-disclosure is defined in §6.1; encryption at rest is Vault's, encryption in transit is the operator's choice of an `https://` address. |
+| Security and privacy | Required here and inherited | Non-disclosure is defined in §6.1; encryption at rest is Vault's, encryption in transit is enforced: the address is `https://`, except a loopback address (a Vault Agent on the same host, a dev server), and a private CA or a client certificate is configured with the `tls` section. |
 | Observability and operations | Partly required | The plugin logs through `tracing` (warnings on a rejected token, a given-up call and a token source that cannot be read) and emits no metrics of its own; the gear records outcome and latency of every plugin call. |
 | Deployment and upgrade | Required here | Mount requirements, the ACL policy and the sidecar pattern are documented; upgrades need no data migration. |
 | UX, accessibility, and internationalization | Not applicable | No end-user interface. |
@@ -467,7 +467,7 @@ After the host started, the plugin **MUST** recover without a restart from a Vau
 
 ## 13. Open Questions
 
-No open question blocks the current release. Possible later extensions (none is committed): a conditional put through KV v2 `cas` to close the lease-window residual of the gear (CredStore DESIGN, residuals R2a and R2b), and TLS settings if a deployment needs a private CA outside the platform's trust roots.
+No open question blocks the current release. Possible later extensions (none is committed): a conditional put through KV v2 `cas` to close the lease-window residual of the gear (CredStore DESIGN, residuals R2a and R2b).
 
 ## 14. Traceability
 

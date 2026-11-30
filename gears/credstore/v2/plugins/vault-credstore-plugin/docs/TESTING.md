@@ -34,7 +34,7 @@ Updated:  2026-10-03 by Constructor Tech
 ```
 L3  Vault behaviour tests  (hashicorp/vault in Docker)        — CI lane, ignored by default
 L2  SDK conformance suite  (hashicorp/vault in Docker)        — CI lane, ignored by default
-L1  Unit tests             (scripted transport, HTTP mock)    — every PR, sub-second
+L1  Unit tests             (HTTP mock)                  — every PR, sub-second
 ```
 
 Layers 2 and 3 exist because what the plugin must get right is mostly **what
@@ -55,17 +55,16 @@ instead of passing it green.
 ## 2. Layer 1 — Unit Tests (in-crate)
 
 Co-located `*_tests.rs` modules, no network beyond a loopback mock server, no
-Docker. 168 tests:
+Docker. 189 tests:
 
 | Module | Tests | What is covered |
 |---|---|---|
-| `config_tests` | 19 | Defaults; explicit values; unknown keys rejected (also inside `retry`); `${VAR}` expansion of `token` and `token_file`; `token_env` is a name and is not expanded; `Debug` hides the token; exactly one token source (none and several rejected, empty values rejected); validation of `address`, `mount`, `path_prefix`, `namespace`, `timeout_secs`, `retry` bounds; errors never contain the token |
-| `domain::retry_tests` | 7 | Default policy; no-retry policy; backoff doubles and is capped at 2 s (also for absurd inputs); jitter stays in the upper half of the backoff |
+| `config_tests` | 27 | Defaults; explicit values; unknown keys rejected (also inside `retry`); `${VAR}` expansion of `token` and `token_file`; `token_env` is a name and is not expanded; `Debug` hides the token; exactly one token source (none and several rejected, empty values rejected); validation of `address`, `mount`, `path_prefix`, `namespace`, `timeout_secs`, `retry` bounds; errors never contain the token; `http://` allowed only for a loopback host; the `tls` section (parsing, unknown keys, certificate and key set together, refused with `http://`) |
 | `domain::wire_tests` | 52 | KV paths and URL joining; base64 coding; request bodies (no `cas`; the `{"max_versions":100}` body of the metadata call); read-body parsing for live, null, soft-deleted and destroyed shapes (the real Vault bodies are constants), foreign entries (`Internal`), malformed bodies (`Internal`, body never echoed); metadata parsing (destroyed vs soft-deleted, numeric sort, junk keys); `error_text` flattening, truncation and redaction; the status classification table for every operation, including plain vs explained `404`, `403`, `400`, `408`, `429`, `5xx`, status boundaries; the classification of the metadata `POST` of `put` (`2xx` succeeds, a plain `404` does not) |
-| `domain::service_tests` | 28 | The service over the real HTTP transport and a mock server: headers, bodies, paths, `put` setting the key's `max_versions` to 100 through `POST metadata` and then writing without `cas`, a failed metadata call (`500`, `503`) failing the `put` with no data request, a `403` on the metadata call as `CredentialsRejected` with no data request, retries counted per operation (a `get` is attempted `max_attempts` times, a `put` once), `Retry-After` reaching the error, soft-deleted and `version=0` handling, a missing mount as an error for `get` and `destroy`, `destroy(Below)` selection including soft-deleted versions, no call for `Below(0|1)` and `Exactly(0)`, the encoded secret absent from a `400` message, the token absent from a `403` message |
-| `domain::service_retry_tests` | 19 | The retry policy through a scripted fake transport: which failures retry (timeout, connect, no token, `5xx`, `408`, `429`), which do not (`404`, `400`, `403`, `401`), `max_attempts = 1`, giving up after exactly `max_attempts`, `put` never retried for any failure kind, on the metadata call as well as on the data call, the metadata `POST` with `{"max_versions":100}` sent before the data write, a `403` on the metadata call ending the `put` with no data request, each call of `destroy(Below)` having its own budget, selection of versions from the metadata map |
+| `domain::service_tests` | 28 | The service over the real HTTP transport and a mock server: headers, bodies, paths, `put` setting the key's `max_versions` to 100 through `POST metadata` and then writing without `cas`, a failed metadata call (`500`, `503`) failing the `put` with no data request, a `403` on the metadata call as `CredentialsRejected` with no data request, `Retry-After` reaching the error, soft-deleted and `version=0` handling, a missing mount as an error for `get` and `destroy`, `destroy(Below)` selection including soft-deleted versions, no call for `Below(0|1)` and `Exactly(0)`, the encoded secret absent from a `400` message, the token absent from a `403` message |
+| `domain::service_retry_tests` | 27 | The retries of `toolkit-http` through the real transport, a mock server (attempts counted by hits, a failure followed by a success scripted by the `X-Retry-Attempt` header) and a server that drops connections: which failures retry (dropped connection, `5xx`, `408`, `429`), which do not (`404`, `400`, `403`, `401`), `max_attempts = 1` giving one attempt, giving up after exactly `max_attempts`, `put` never retried for any failure kind (`429` included), on the metadata call as well as on the data call, `Idempotency-Key` on `POST destroy` (one random value for all attempts of a call, a new one for the next call) and none on `put`, `get` or `delete_key`, a `Retry-After` of 120 s on `429` not waited for and passed to the error, the 300 s cap, the metadata `POST` with `{"max_versions":100}` sent before the data write, a `403` on the metadata call ending the `put` with no data request, each call of `destroy(Below)` having its own budget, selection of versions from the metadata map |
 | `domain::client_tests` | 4 | The trait implementation delegates to the service |
-| `infra::http_tests` | 18 | Token and namespace headers, body and content type, verbs, connect failure; **403 handling**: token file re-read and one resend with the new token (and its body), no resend for an unchanged file, an unreadable file or an inline token, a second `403` is final, the new token is cached afterwards; a missing token file is a credentials error that sends nothing, and a file that appears later is used; `Retry-After` parsing (seconds, cap, ignored forms) |
+| `infra::http_tests` | 30 | Token and namespace headers, body and content type, verbs, connect failure; **403 handling**: token file re-read and one resend with the new token (and its body), no resend for an unchanged file, an unreadable file or an inline token, a second `403` is final, the new token is cached afterwards; a missing token file is a credentials error that sends nothing, and a file that appears later is used; `Retry-After` parsing (seconds, an HTTP-date, cap, ignored forms); the `toolkit-http` retry settings built from `retry` (`max_attempts = 1` gives no retries, doubling backoff with cap and jitter, `429` only for repeatable calls, `Retry-After` not waited for); a response body over the size limit fails the exchange; unreadable or certificate-free `tls` files fail the build; the token reaches the server and is moved into a sensitive header by the layer without showing in `Debug`; no redirect is followed |
 | `infra::token_tests` | 17 | Source selection from the config; trimming; unusable tokens (empty, spaces, tabs, non-ASCII) fail startup without echoing the token; environment source (set, unset, empty); lazy file source; caching until a rejection; rotation, unchanged, truncated and deleted file; a cache that another request already refreshed |
 
 ## 3. Layer 2 — Conformance Suite (Docker)
@@ -203,7 +202,7 @@ cargo gears lint --dylint -P cf-gears-vault-credstore-plugin-v2   # DE0301 / DE0
 make check-release-config
 ```
 
-The domain layer imports no HTTP types; `reqwest` is confined to
+The domain layer imports no HTTP types; `toolkit-http` is confined to
 `infra/http.rs`.
 
 ## 7. Cadence and Qualification
@@ -230,7 +229,7 @@ holds under both rules.
 | Gap | Why | Mitigation |
 |---|---|---|
 | OpenBao is run by hand only | CI runs the pinned `hashicorp/vault` image; OpenBao 2.7.3 was run once (section 7) | Re-run with `GEARS_TEST_VAULT_IMAGE=openbao/openbao` before relying on a new OpenBao release; the retention test expects the rule of each backend (section 7) |
-| TLS and certificate handling | The plugin has no TLS settings; the HTTP client's defaults apply | Operator's choice of an `https://` address; not tested here |
+| TLS handshakes with a private CA or a client certificate | Unit tests cover the configuration rules and the failure to read a `tls` file; the dev servers speak plain HTTP on loopback, so no handshake is exercised | Run against a TLS-enabled Vault before relying on `tls.ca_file` or mutual TLS |
 | A real Vault Agent sidecar | The tests rotate the token file by hand | The mechanism under test is "the file changes, Vault answers `403`", which is what an agent causes |
 | Token expiry by TTL | Tests revoke tokens instead of waiting for a TTL | Revocation and expiry look the same to Vault clients (`403`) |
 | Namespaces | Dev servers of the open-source edition ignore the namespace header | Unit tests check the header is sent |

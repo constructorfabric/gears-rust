@@ -11,13 +11,13 @@ use uuid::Uuid;
 use super::*;
 use crate::config::{RetryConfig, VaultCredStorePluginConfig, VaultToken};
 use crate::domain::test_ext::PluginErrorExt as _;
-use crate::infra::http::ReqwestTransport;
+use crate::infra::http::HttpTransport;
 
-/// Builds a service over the real `reqwest` transport, so these tests drive
+/// Builds a service over the real `toolkit-http` transport, so these tests drive
 /// the whole stack (request building, headers, classification) against the
 /// mock server.
 fn service_from(cfg: &VaultCredStorePluginConfig) -> Service {
-    let transport = ReqwestTransport::from_config(cfg).expect("builds");
+    let transport = HttpTransport::from_config(cfg).expect("builds");
     Service::new(Arc::new(transport), cfg)
 }
 

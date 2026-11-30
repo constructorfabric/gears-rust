@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::config::{VaultCredStorePluginConfig, VaultToken};
 use crate::domain::service::Service;
-use crate::infra::http::ReqwestTransport;
+use crate::infra::http::HttpTransport;
 
 fn ctx() -> SecurityContext {
     SecurityContext::builder()
@@ -34,7 +34,7 @@ fn service_for(server: &MockServer) -> Service {
         token: Some(VaultToken::from("test-token")),
         ..VaultCredStorePluginConfig::default()
     };
-    let transport = ReqwestTransport::from_config(&cfg).expect("builds");
+    let transport = HttpTransport::from_config(&cfg).expect("builds");
     Service::new(Arc::new(transport), &cfg)
 }
 

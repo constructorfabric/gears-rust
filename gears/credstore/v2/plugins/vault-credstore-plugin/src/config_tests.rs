@@ -41,7 +41,7 @@ fn config_accepts_explicit_values() {
     let yaml = r#"
 vendor: "acme"
 priority: 5
-address: "http://vault.internal:8200"
+address: "https://vault.internal:8200"
 token: "s.abc123"
 mount: "kv"
 path_prefix: "cred"
@@ -54,7 +54,7 @@ retry:
     let cfg = parse(yaml);
     assert_eq!(cfg.vendor, "acme");
     assert_eq!(cfg.priority, 5);
-    assert_eq!(cfg.address, "http://vault.internal:8200");
+    assert_eq!(cfg.address, "https://vault.internal:8200");
     assert_eq!(cfg.token.as_ref().map(VaultToken::expose), Some("s.abc123"));
     assert_eq!(cfg.mount, "kv");
     assert_eq!(cfg.path_prefix, "cred");
@@ -224,13 +224,150 @@ fn address_must_be_an_http_url() {
         };
         assert!(rejection(&cfg).contains("`address`"), "address {bad:?}");
     }
-    for good in ["http://127.0.0.1:8200", "https://vault.internal"] {
+    for good in [
+        "http://127.0.0.1:8200",
+        "http://localhost:8200",
+        "http://[::1]:8200",
+        "https://vault.internal",
+        "https://vault.prod:8200",
+    ] {
         let cfg = VaultCredStorePluginConfig {
             address: good.to_owned(),
             ..valid()
         };
         cfg.validate().expect(good);
     }
+}
+
+#[test]
+fn plain_http_is_allowed_only_for_a_loopback_host() {
+    for bad in [
+        "http://vault.prod:8200",
+        "http://10.0.0.5:8200",
+        "http://127.0.0.1.example.com:8200",
+        "http://localhost.example.com:8200",
+        "http://[2001:db8::1]:8200",
+    ] {
+        let cfg = VaultCredStorePluginConfig {
+            address: bad.to_owned(),
+            ..valid()
+        };
+        assert!(
+            rejection(&cfg).contains("http:// is allowed only for a loopback address"),
+            "address {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn loopback_hosts_are_recognised() {
+    for yes in [
+        "http://localhost",
+        "http://LOCALHOST:1",
+        "http://127.0.0.1",
+        "http://127.1.2.3:8200",
+        "http://[::1]:8200",
+        "https://localhost:8200",
+    ] {
+        assert!(is_loopback_address(yes), "{yes}");
+    }
+    for no in ["", "http://0.0.0.0:8200", "http://vault", "http://[::]:1"] {
+        assert!(!is_loopback_address(no), "{no}");
+    }
+}
+
+// -- validation: tls ---------------------------------------------------------------
+
+fn with_tls(address: &str, tls: VaultTlsConfig) -> VaultCredStorePluginConfig {
+    VaultCredStorePluginConfig {
+        address: address.to_owned(),
+        tls: Some(tls),
+        ..valid()
+    }
+}
+
+#[test]
+fn tls_section_is_parsed() {
+    let cfg = parse(
+        r#"
+address: "https://vault.internal:8200"
+tls:
+  ca_file: /etc/ca.pem
+  client_cert_file: /etc/c.pem
+  client_key_file: /etc/k.pem
+"#,
+    );
+    let tls = cfg.tls.expect("tls");
+    assert_eq!(tls.ca_file.as_deref(), Some("/etc/ca.pem"));
+    assert_eq!(tls.client_cert_file.as_deref(), Some("/etc/c.pem"));
+    assert_eq!(tls.client_key_file.as_deref(), Some("/etc/k.pem"));
+    assert!(parse("{}").tls.is_none());
+}
+
+#[test]
+fn tls_section_rejects_unknown_keys() {
+    let parsed: Result<VaultCredStorePluginConfig, _> =
+        serde_saphyr::from_str("tls: {insecure_skip_verify: true}");
+    assert!(parsed.is_err());
+}
+
+#[test]
+fn tls_with_a_ca_or_a_complete_client_identity_is_accepted() {
+    for tls in [
+        VaultTlsConfig::default(),
+        VaultTlsConfig {
+            ca_file: Some("/etc/ca.pem".to_owned()),
+            ..VaultTlsConfig::default()
+        },
+        VaultTlsConfig {
+            client_cert_file: Some("/etc/c.pem".to_owned()),
+            client_key_file: Some("/etc/k.pem".to_owned()),
+            ..VaultTlsConfig::default()
+        },
+    ] {
+        with_tls("https://vault.prod:8200", tls)
+            .validate()
+            .expect("valid");
+    }
+}
+
+#[test]
+fn tls_client_cert_and_key_must_be_set_together() {
+    for tls in [
+        VaultTlsConfig {
+            client_cert_file: Some("/etc/c.pem".to_owned()),
+            ..VaultTlsConfig::default()
+        },
+        VaultTlsConfig {
+            client_key_file: Some("/etc/k.pem".to_owned()),
+            ..VaultTlsConfig::default()
+        },
+    ] {
+        let text = rejection(&with_tls("https://vault.prod:8200", tls));
+        assert!(text.contains("must be set together"), "{text}");
+    }
+}
+
+#[test]
+fn tls_paths_must_not_be_blank() {
+    let tls = VaultTlsConfig {
+        ca_file: Some("  ".to_owned()),
+        ..VaultTlsConfig::default()
+    };
+    assert!(rejection(&with_tls("https://vault.prod:8200", tls)).contains("`tls.ca_file`"));
+}
+
+#[test]
+fn tls_with_an_http_address_is_rejected() {
+    let tls = VaultTlsConfig {
+        ca_file: Some("/etc/ca.pem".to_owned()),
+        ..VaultTlsConfig::default()
+    };
+    let text = rejection(&with_tls("http://127.0.0.1:8200", tls));
+    assert!(
+        text.contains("`tls` requires an https:// `address`"),
+        "{text}"
+    );
 }
 
 #[test]

@@ -33,8 +33,8 @@ toolkit-security = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time", "fs"] }
 
-# Data structures (`v4`: random jitter of the retry backoff)
-uuid = { workspace = true, features = ["v4"] }
+# Random Idempotency-Key values
+rand = { workspace = true }
 
 # Error handling
 anyhow = { workspace = true }
@@ -43,8 +43,10 @@ anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
-# HTTP client for the Vault / OpenBao KV v2 REST API
-reqwest = { workspace = true }
+# HTTP client for the Vault / OpenBao KV v2 REST API; `http` and `tower` carry the token-header layer
+toolkit-http = { workspace = true }
+http = { workspace = true }
+tower = { workspace = true, features = ["util"] }
 
 # Value encoding for the KV v2 "value" field
 base64 = { workspace = true }
@@ -56,6 +58,7 @@ tracing = { workspace = true }
 inventory = { workspace = true }
 
 [dev-dependencies]
+uuid = { workspace = true, features = ["v4"] }
 # The same SDK as above, plus the plugin conformance suite
 credstore-sdk = { package = "cf-gears-credstore-v2-sdk", version = "0.1.0", path = "../../credstore-sdk", features = ["conformance"] }
 tokio = { workspace = true, features = ["rt", "macros", "time", "fs", "sync"] }

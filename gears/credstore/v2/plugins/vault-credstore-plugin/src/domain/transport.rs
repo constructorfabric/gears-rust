@@ -4,7 +4,7 @@
 //!
 //! The domain [`Service`](super::Service) builds fully-resolved requests (URL,
 //! verb, JSON body) and classifies the plain status/body pairs it gets back;
-//! it never names an HTTP client. The `reqwest`-backed implementation lives in
+//! it never names an HTTP client. The `toolkit-http`-backed implementation lives in
 //! `crate::infra::http` and is injected at gear initialisation, which keeps
 //! this layer free of infrastructure crates and lets the service be driven by
 //! any other transport.
@@ -13,6 +13,10 @@
 //! per-request: timeouts, TLS, and the authentication / namespace headers
 //! (`X-Vault-Token`, `X-Vault-Namespace`), including re-reading a rotated
 //! token after a `403`. The token therefore never reaches the domain layer.
+//!
+//! Retrying is the transport's job too, but the domain decides what may be
+//! repeated: [`VaultRequest::idempotent`] says so for every call, and the
+//! transport has `toolkit-http` repeat only those.
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -42,6 +46,14 @@ pub struct VaultRequest {
     /// JSON request body, already serialized; `None` for bodiless calls. The
     /// transport sends it with `Content-Type: application/json`.
     pub json_body: Option<String>,
+    /// The call may be repeated; the transport lets `toolkit-http` retry it.
+    ///
+    /// `toolkit-http` retries `GET`, `DELETE` (and the other idempotent
+    /// methods) on its own, so for them `false` does not switch retries off:
+    /// `false` is meaningful only for `POST` (the transport asserts this in
+    /// debug builds). A `POST` with `true` is sent with an `Idempotency-Key`
+    /// header, which is what makes `toolkit-http` repeat it.
+    pub idempotent: bool,
 }
 
 /// What came back from the backend: the status code, the body text and the

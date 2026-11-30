@@ -19,8 +19,8 @@ fn config_for(server: &MockServer) -> VaultCredStorePluginConfig {
     }
 }
 
-#[test]
-fn building_sends_nothing_to_vault() {
+#[tokio::test]
+async fn building_sends_nothing_to_vault() {
     let server = MockServer::start();
     let any = server.mock(|when, then| {
         when.any_request();
@@ -33,8 +33,8 @@ fn building_sends_nothing_to_vault() {
     any.assert_calls(0);
 }
 
-#[test]
-fn a_token_file_is_not_read_while_building() {
+#[tokio::test]
+async fn a_token_file_is_not_read_while_building() {
     let cfg = VaultCredStorePluginConfig {
         token_file: Some("/nonexistent/vault-token".to_owned()),
         ..VaultCredStorePluginConfig::default()

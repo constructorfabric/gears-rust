@@ -32,8 +32,11 @@ All versions of a record live under one KV v2 path:
 | `destroy(Exactly(N))` | `POST /v1/{mount}/destroy/...` `{"versions":[N]}` | |
 | `destroy(Below(N))` | `GET /v1/{mount}/metadata/...`, then `POST /v1/{mount}/destroy/...` | Destroys the versions below `N` that are not destroyed yet; no call when there are none. |
 
-`get`, `delete_key` and `destroy` are retried with bounded exponential backoff
-on transient failures; `put` (both of its calls) is sent at most once.
+`get`, `delete_key` and `destroy` are retried by `toolkit-http` with bounded
+exponential backoff on transient failures (a `destroy` `POST` carries an
+`Idempotency-Key` header for this); `put` (both of its calls) is sent at most
+once. The `Retry-After` of the last response is passed on in the error, not
+waited for.
 
 ## Authentication
 
@@ -95,13 +98,24 @@ gears:
       path_prefix: "credstore"    # default
       namespace: null             # optional; sent as X-Vault-Namespace when set
       timeout_secs: 5             # default; per request
+      # tls:                      # optional, for an https:// address
+      #   ca_file: "/etc/vault/ca.pem"             # trusted in addition to the platform roots
+      #   client_cert_file: "/etc/vault/client.pem" # mutual TLS, together with client_key_file
+      #   client_key_file: "/etc/vault/client.key"
       retry:
         max_attempts: 3           # default; 1..=10, the first attempt included
         base_delay_ms: 100        # default; 1..=2000, doubles per attempt, capped at 2 s
 ```
 
-Unknown keys are rejected. The plugin has no TLS settings: HTTPS uses
-`reqwest`'s defaults (the platform's trust roots).
+Unknown keys are rejected. `https://` is accepted for any host; `http://` only
+for a loopback host (`localhost`, `127.0.0.0/8`, `::1`), for example a Vault
+Agent on the same machine or a dev server, and any other `http://` address is a
+configuration error. The `tls` section is for an `https://` address: `ca_file`
+adds a CA bundle (PEM) to the platform's trust roots, and `client_cert_file`
+with `client_key_file` (both or neither) enables mutual TLS. The files are
+read when the plugin starts, and an unreadable one stops the start. Redirects
+are not followed, and the `HTTP_PROXY` / `HTTPS_PROXY` variables are not used.
+A response body larger than 10 MiB is rejected.
 
 `credstore` discovers exactly one backend plugin by `vendor`, so this plugin
 and `static-credstore-plugin-v2` cannot back the same `credstore` instance at

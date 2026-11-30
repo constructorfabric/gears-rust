@@ -3,15 +3,30 @@
 use httpmock::prelude::*;
 
 use super::*;
-use crate::config::VaultToken;
+use crate::config::{RetryConfig, VaultTlsConfig, VaultToken};
 
-fn transport_for(server: &MockServer) -> ReqwestTransport {
+fn transport_for(server: &MockServer) -> HttpTransport {
     let cfg = VaultCredStorePluginConfig {
         address: format!("http://127.0.0.1:{}", server.port()),
         token: Some(VaultToken::from("test-token")),
         ..VaultCredStorePluginConfig::default()
     };
-    ReqwestTransport::from_config(&cfg).expect("builds")
+    HttpTransport::from_config(&cfg).expect("builds")
+}
+
+/// A transport that makes a single attempt, so a transient status comes back
+/// as it is.
+fn transport_without_retries(server: &MockServer) -> HttpTransport {
+    let cfg = VaultCredStorePluginConfig {
+        address: format!("http://127.0.0.1:{}", server.port()),
+        token: Some(VaultToken::from("test-token")),
+        retry: RetryConfig {
+            max_attempts: 1,
+            base_delay_ms: 1,
+        },
+        ..VaultCredStorePluginConfig::default()
+    };
+    HttpTransport::from_config(&cfg).expect("builds")
 }
 
 fn request(method: HttpMethod, server: &MockServer, json_body: Option<&str>) -> VaultRequest {
@@ -19,6 +34,7 @@ fn request(method: HttpMethod, server: &MockServer, json_body: Option<&str>) -> 
         method,
         url: server.url("/v1/secret/data/credstore/t/r"),
         json_body: json_body.map(str::to_owned),
+        idempotent: method != HttpMethod::Post,
     }
 }
 
@@ -54,7 +70,7 @@ async fn sends_namespace_header_only_when_configured() {
         namespace: Some("team-a".to_owned()),
         ..VaultCredStorePluginConfig::default()
     };
-    let transport = ReqwestTransport::from_config(&cfg).expect("builds");
+    let transport = HttpTransport::from_config(&cfg).expect("builds");
     let got = transport
         .send(request(HttpMethod::Get, &server, None))
         .await
@@ -112,12 +128,13 @@ async fn connection_refused_is_a_connect_error() {
         timeout_secs: 10,
         ..VaultCredStorePluginConfig::default()
     };
-    let transport = ReqwestTransport::from_config(&cfg).expect("builds");
+    let transport = HttpTransport::from_config(&cfg).expect("builds");
     let err = transport
         .send(VaultRequest {
             method: HttpMethod::Get,
             url: "http://127.0.0.1:1/v1/secret/data/credstore/t/r".to_owned(),
             json_body: None,
+            idempotent: true,
         })
         .await
         .unwrap_err();
@@ -126,13 +143,13 @@ async fn connection_refused_is_a_connect_error() {
 
 // -- 403: token re-read -----------------------------------------------------------
 
-fn file_transport(server: &MockServer, path: &std::path::Path) -> ReqwestTransport {
+fn file_transport(server: &MockServer, path: &std::path::Path) -> HttpTransport {
     let cfg = VaultCredStorePluginConfig {
         address: format!("http://127.0.0.1:{}", server.port()),
         token_file: Some(path.to_string_lossy().into_owned()),
         ..VaultCredStorePluginConfig::default()
     };
-    ReqwestTransport::from_config(&cfg).expect("builds")
+    HttpTransport::from_config(&cfg).expect("builds")
 }
 
 /// A `403` for `old`, a `200` for `new`: Vault after the old token was revoked.
@@ -366,17 +383,17 @@ async fn a_token_file_that_appears_later_is_used() {
 
 #[test]
 fn from_config_requires_exactly_one_token_source() {
-    assert!(ReqwestTransport::from_config(&VaultCredStorePluginConfig::default()).is_err());
+    assert!(HttpTransport::from_config(&VaultCredStorePluginConfig::default()).is_err());
 }
 
-#[test]
-fn token_source_is_reported_for_logging() {
+#[tokio::test]
+async fn token_source_is_reported_for_logging() {
     let cfg = VaultCredStorePluginConfig {
         token: Some(VaultToken::from("t")),
         ..VaultCredStorePluginConfig::default()
     };
     assert_eq!(
-        ReqwestTransport::from_config(&cfg)
+        HttpTransport::from_config(&cfg)
             .expect("builds")
             .token_source(),
         "token"
@@ -392,7 +409,7 @@ async fn retry_after_in_seconds_is_parsed() {
         when.method(GET);
         then.status(503).header("Retry-After", " 7 ");
     });
-    let got = transport_for(&server)
+    let got = transport_without_retries(&server)
         .send(request(HttpMethod::Get, &server, None))
         .await
         .expect("ok");
@@ -400,12 +417,19 @@ async fn retry_after_in_seconds_is_parsed() {
 }
 
 #[tokio::test]
-async fn retry_after_is_capped_and_other_forms_are_ignored() {
+async fn retry_after_is_capped_and_http_date_is_understood() {
     let server = MockServer::start();
-    let transport = transport_for(&server);
+    let transport = transport_without_retries(&server);
     for (header, expected) in [
         ("86400", Some(Duration::from_mins(5))),
-        ("Wed, 21 Oct 2026 07:28:00 GMT", None),
+        // A date far in the future is capped like seconds.
+        (
+            "Fri, 31 Dec 2100 23:59:59 GMT",
+            Some(Duration::from_mins(5)),
+        ),
+        // A date in the past is no hint.
+        ("Wed, 21 Oct 2015 07:28:00 GMT", None),
+        ("-5", None),
         ("soon", None),
     ] {
         let mut mock = server.mock(|when, then| {
@@ -461,4 +485,166 @@ async fn does_not_follow_redirects_with_token_or_body() {
         assert_ne!(got.body, "reached");
         target_mock.assert_calls(0);
     }
+}
+
+// -- body limit, TLS files, token redaction ------------------------------------------
+
+fn transport_with_limit(server: &MockServer, limit: usize) -> HttpTransport {
+    let cfg = VaultCredStorePluginConfig {
+        address: format!("http://127.0.0.1:{}", server.port()),
+        token: Some(VaultToken::from("test-token")),
+        ..VaultCredStorePluginConfig::default()
+    };
+    HttpTransport::with_body_limit(&cfg, limit).expect("builds")
+}
+
+#[tokio::test]
+async fn a_body_over_the_limit_is_a_failed_exchange() {
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(GET);
+        then.status(200).body("x".repeat(65));
+    });
+    let err = transport_with_limit(&server, 64)
+        .send(request(HttpMethod::Get, &server, None))
+        .await
+        .unwrap_err();
+    assert_eq!(err, TransportError::Other);
+}
+
+#[tokio::test]
+async fn a_body_at_the_limit_is_returned() {
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(GET);
+        then.status(200).body("x".repeat(64));
+    });
+    let got = transport_with_limit(&server, 64)
+        .send(request(HttpMethod::Get, &server, None))
+        .await
+        .expect("ok");
+    assert_eq!(got.body.len(), 64);
+}
+
+#[test]
+fn the_default_body_limit_is_ten_mebibytes() {
+    assert_eq!(MAX_RESPONSE_BYTES, 10 * 1024 * 1024);
+}
+
+fn https_config(tls: VaultTlsConfig) -> VaultCredStorePluginConfig {
+    VaultCredStorePluginConfig {
+        address: "https://vault.prod:8200".to_owned(),
+        token: Some(VaultToken::from("test-token")),
+        tls: Some(tls),
+        ..VaultCredStorePluginConfig::default()
+    }
+}
+
+#[test]
+fn a_missing_ca_file_fails_the_build() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing = dir.path().join("absent-ca.pem");
+    let cfg = https_config(VaultTlsConfig {
+        ca_file: Some(missing.to_string_lossy().into_owned()),
+        ..VaultTlsConfig::default()
+    });
+    let err = HttpTransport::from_config(&cfg).err().expect("must fail");
+    assert!(err.to_string().contains("tls.ca_file"), "{err}");
+}
+
+#[test]
+fn a_ca_file_without_a_certificate_fails_the_build() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("ca.pem");
+    std::fs::write(&path, "not a certificate").expect("write");
+    let cfg = https_config(VaultTlsConfig {
+        ca_file: Some(path.to_string_lossy().into_owned()),
+        ..VaultTlsConfig::default()
+    });
+    let err = HttpTransport::from_config(&cfg).err().expect("must fail");
+    assert!(err.to_string().contains("tls.ca_file"), "{err}");
+}
+
+#[test]
+fn a_missing_client_certificate_file_fails_the_build() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = https_config(VaultTlsConfig {
+        client_cert_file: Some(dir.path().join("c.pem").to_string_lossy().into_owned()),
+        client_key_file: Some(dir.path().join("k.pem").to_string_lossy().into_owned()),
+        ..VaultTlsConfig::default()
+    });
+    assert!(HttpTransport::from_config(&cfg).is_err());
+}
+
+#[test]
+fn the_token_extension_never_prints_the_token() {
+    let mut value = HeaderValue::from_static("s.very-secret");
+    value.set_sensitive(true);
+    let shown = format!("{:?}", TokenExtension(value));
+    assert!(!shown.contains("s.very-secret"), "{shown}");
+}
+
+#[tokio::test]
+async fn the_layer_moves_the_token_into_a_sensitive_header() {
+    let mut value = HeaderValue::from_static("s.very-secret");
+    value.set_sensitive(true);
+    let mut request = Request::new(());
+    request.extensions_mut().insert(TokenExtension(value));
+    let mut service = TokenHeaderLayer.layer(tower::service_fn(|req: Request<()>| async move {
+        Ok::<_, std::convert::Infallible>(req)
+    }));
+    let seen = service.call(request).await.expect("infallible");
+    let header = seen.headers().get("x-vault-token").expect("set");
+    assert!(header.is_sensitive());
+    assert_eq!(header.as_bytes(), b"s.very-secret");
+    assert!(seen.extensions().get::<TokenExtension>().is_none());
+    assert!(!format!("{:?}", seen.headers()).contains("s.very-secret"));
+}
+
+// -- retry settings ---------------------------------------------------------------
+
+fn retry_for(max_attempts: u32, base_delay_ms: u64) -> toolkit_http::RetryConfig {
+    retry_config(&RetryConfig {
+        max_attempts,
+        base_delay_ms,
+    })
+}
+
+#[test]
+fn retries_are_one_less_than_attempts() {
+    assert_eq!(retry_for(1, 100).max_retries, 0);
+    assert_eq!(retry_for(3, 100).max_retries, 2);
+    assert_eq!(retry_for(10, 100).max_retries, 9);
+    // Not accepted by config validation; still never underflows.
+    assert_eq!(retry_for(0, 100).max_retries, 0);
+}
+
+#[test]
+fn backoff_doubles_from_the_base_up_to_the_cap_with_jitter() {
+    let backoff = retry_for(5, 100).backoff;
+    assert_eq!(backoff.initial, Duration::from_millis(100));
+    assert_eq!(backoff.max, Duration::from_secs(2));
+    assert!((backoff.multiplier - 2.0).abs() < f64::EPSILON);
+    assert!(backoff.jitter);
+    // A base above the cap (not accepted by config validation) is clamped.
+    assert_eq!(retry_for(3, 60_000).backoff.initial, Duration::from_secs(2));
+}
+
+#[test]
+fn too_many_requests_retries_only_idempotent_calls_and_retry_after_is_not_waited_for() {
+    let cfg = retry_for(3, 100);
+    assert!(cfg.always_retry.is_empty());
+    for trigger in [
+        RetryTrigger::TransportError,
+        RetryTrigger::Timeout,
+        RetryTrigger::REQUEST_TIMEOUT,
+        RetryTrigger::INTERNAL_SERVER_ERROR,
+        RetryTrigger::BAD_GATEWAY,
+        RetryTrigger::SERVICE_UNAVAILABLE,
+        RetryTrigger::GATEWAY_TIMEOUT,
+        RetryTrigger::TOO_MANY_REQUESTS,
+    ] {
+        assert!(cfg.idempotent_retry.contains(&trigger), "{trigger:?}");
+    }
+    assert!(cfg.ignore_retry_after);
 }

@@ -60,8 +60,10 @@ impl ExpandVarsTrait for VaultToken {
     }
 }
 
-/// Retry policy for idempotent operations (`get`, `delete_key`, `destroy`).
-/// `put` is never retried, whatever these values are.
+/// Retry settings for idempotent operations (`get`, `delete_key`, `destroy`).
+/// `put` is never retried, whatever these values are. The retries are made by
+/// `toolkit-http` (see `crate::infra::http`); the jitter it adds (0 to 25 %)
+/// comes on top of the pauses below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RetryConfig {
@@ -70,7 +72,7 @@ pub struct RetryConfig {
     pub max_attempts: u32,
 
     /// Pause before the second attempt, in milliseconds; it doubles for every
-    /// further attempt and never exceeds two seconds. Allowed range:
+    /// further attempt and is capped at two seconds. Allowed range:
     /// `1..=2000`.
     pub base_delay_ms: u64,
 }
@@ -84,6 +86,42 @@ impl Default for RetryConfig {
     }
 }
 
+/// TLS settings of the connection to Vault. The files are PEM and are read
+/// when the plugin starts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+// The `*_file` suffix is part of the documented configuration keys.
+#[allow(clippy::struct_field_names)]
+pub struct VaultTlsConfig {
+    /// A CA bundle trusted in addition to the platform trust roots.
+    pub ca_file: Option<String>,
+
+    /// Client certificate chain (leaf first) for mutual TLS. Set together
+    /// with `client_key_file`.
+    pub client_cert_file: Option<String>,
+
+    /// Private key of the client certificate. Set together with
+    /// `client_cert_file`.
+    pub client_key_file: Option<String>,
+}
+
+/// Whether `address` names a loopback host: `localhost`, an address of
+/// `127.0.0.0/8` or `::1`. An address that does not parse is not loopback.
+#[must_use]
+pub fn is_loopback_address(address: &str) -> bool {
+    let Ok(uri) = address.trim().parse::<http::Uri>() else {
+        return false;
+    };
+    let Some(host) = uri.host() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Plugin configuration.
 #[derive(Debug, Clone, Deserialize, toolkit_macros::ExpandVars)]
 #[serde(default, deny_unknown_fields)]
@@ -94,9 +132,10 @@ pub struct VaultCredStorePluginConfig {
     /// Plugin priority (lower = higher priority).
     pub priority: i16,
 
-    /// Base URL of the Vault / `OpenBao` server, e.g. `http://127.0.0.1:8200`
-    /// or `https://vault.internal:8200`. TLS is whatever `reqwest` does by
-    /// default; the plugin has no TLS settings.
+    /// Base URL of the Vault / `OpenBao` server, e.g. `https://vault.internal:8200`.
+    /// `https://` is accepted for any host; `http://` only for a loopback
+    /// host (`localhost`, `127.0.0.0/8`, `::1`), such as a Vault Agent on the
+    /// same machine or a dev server. The default is `http://127.0.0.1:8200`.
     pub address: String,
 
     /// Vault token, inline. Supports `${VAR}` expansion from the process
@@ -132,6 +171,10 @@ pub struct VaultCredStorePluginConfig {
 
     /// Retry policy for idempotent operations.
     pub retry: RetryConfig,
+
+    /// TLS settings for an `https://` address: a private CA, a client
+    /// certificate. Absent means the platform trust roots only.
+    pub tls: Option<VaultTlsConfig>,
 }
 
 impl Default for VaultCredStorePluginConfig {
@@ -148,6 +191,7 @@ impl Default for VaultCredStorePluginConfig {
             namespace: None,
             timeout_secs: 5,
             retry: RetryConfig::default(),
+            tls: None,
         }
     }
 }
@@ -158,7 +202,11 @@ impl VaultCredStorePluginConfig {
     ///
     /// * exactly one of `token`, `token_file`, `token_env` is set, and it is
     ///   not empty;
-    /// * `address` is a non-empty `http://` or `https://` URL;
+    /// * `address` is a non-empty `https://` URL, or an `http://` URL of a
+    ///   loopback host;
+    /// * `tls`, when set, is used with an `https://` address only; its
+    ///   `client_cert_file` and `client_key_file` are set together and the
+    ///   paths are not blank;
     /// * `mount` and `path_prefix` are non-empty `/`-separated paths with no
     ///   leading or trailing slash, no empty segment and no whitespace, `?`
     ///   or `#`;
@@ -228,6 +276,19 @@ impl VaultCredStorePluginConfig {
             address.starts_with("http://") || address.starts_with("https://"),
             "`address` must start with http:// or https://"
         );
+        let https = address.starts_with("https://");
+        let uri: http::Uri = address
+            .parse()
+            .map_err(|_| anyhow::anyhow!("`address` is not a valid URL"))?;
+        ensure!(uri.host().is_some(), "`address` must contain a host");
+        ensure!(
+            https || is_loopback_address(address),
+            "`address`: http:// is allowed only for a loopback address; use https://"
+        );
+        if let Some(tls) = &self.tls {
+            ensure!(https, "`tls` requires an https:// `address`");
+            tls.validate()?;
+        }
         validate_path("mount", &self.mount)?;
         validate_path("path_prefix", &self.path_prefix)?;
         if let Some(ns) = &self.namespace {
@@ -236,6 +297,25 @@ impl VaultCredStorePluginConfig {
                 "`namespace` must not be blank when set"
             );
         }
+        Ok(())
+    }
+}
+
+impl VaultTlsConfig {
+    fn validate(&self) -> anyhow::Result<()> {
+        for (key, path) in [
+            ("tls.ca_file", &self.ca_file),
+            ("tls.client_cert_file", &self.client_cert_file),
+            ("tls.client_key_file", &self.client_key_file),
+        ] {
+            if let Some(path) = path {
+                ensure!(!path.trim().is_empty(), "`{key}` is empty");
+            }
+        }
+        ensure!(
+            self.client_cert_file.is_some() == self.client_key_file.is_some(),
+            "`tls.client_cert_file` and `tls.client_key_file` must be set together"
+        );
         Ok(())
     }
 }
