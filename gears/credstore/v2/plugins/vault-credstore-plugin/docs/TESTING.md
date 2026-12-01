@@ -235,8 +235,8 @@ holds under both rules.
 |---|---|---|
 | OpenBao is run by hand only | CI runs the pinned `hashicorp/vault` image; OpenBao 2.7.3 was run once (section 7) | Re-run with `GEARS_TEST_VAULT_IMAGE=openbao/openbao` before relying on a new OpenBao release; the retention test expects the rule of each backend (section 7) |
 | TLS handshakes with a private CA or a client certificate | Unit tests cover the configuration rules and the failure to read a `tls` file; the dev servers speak plain HTTP on loopback, so no handshake is exercised | Run against a TLS-enabled Vault before relying on `tls.ca_file` or mutual TLS |
-| Token rotation | The plugin does not rotate: a token is replaced through the Secret and a restart | Nothing to test in the plugin; a rejected token (unknown, revoked or expired) is `403` and is covered by `a_token_without_the_policy_is_credentials_rejected` |
+| Token replacement | The plugin never changes the token: a new token is a new Secret and a restart | Nothing to test in the plugin; a rejected token (unknown, revoked or expired) is `403` and is covered by `a_token_without_the_policy_is_credentials_rejected` |
 | Namespaces | Dev servers of the open-source edition ignore the namespace header | Unit tests check the header is sent |
 | Standby nodes, HA failover | Single dev node; the `3xx` of a standby is covered with a mock | Failover and active-node-only reads are deployment requirements ([DESIGN §4.2](./DESIGN.md#42-mount-and-deployment-requirements)) |
-| Network faults (partition, slow responses) | No fault-injection harness; a sealed server and mocks cover the classification | Timeouts are enforced by the HTTP client and covered with mocks |
+| Network faults (partition, slow responses) | No fault-injection harness; a sealed server and mocks cover the classification | Timeouts are enforced by the HTTP client and not tested (the tests use no timers) |
 | Throughput and latency | Not a goal of the suite | Bounds are configuration (`timeout_secs`) |

@@ -11,7 +11,7 @@
 //! else. It is turned into one header value when the transport is built, with
 //! the sensitive flag set (which `toolkit-http` itself offers only for
 //! `Authorization`), and a small tower layer puts that value into every
-//! request. The token is never re-read, rotated or logged; a new token is
+//! request. The token is never re-read, replaced or logged; a new token is
 //! deployed by replacing the secret and restarting the process.
 //!
 //! There are no retries: the client is built with retries off, so every call

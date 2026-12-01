@@ -2266,8 +2266,9 @@ impl Service {
     /// without a call for a plugin that does not support it). Best effort by
     /// contract: a failure is logged (the plugin's error text is not curated
     /// for the credstore boundary, so only its kind is) and counted
-    /// (`store_cleanup_failed`), the debt row stays for a later request that
-    /// touches the record, and the caller's answer never changes. Debts are
+    /// (`store_cleanup_failed`), the debt row stays (a `destroy` debt for a later
+    /// request that heals the record; a `purge` debt is never reached again, see
+    /// [`Self::log_cleanup_failure`]), and the caller's answer never changes. Debts are
     /// idempotent, so a row deleted by another instance in the meantime
     /// matters not. The pass stops at the first debt the store refuses
     /// (`Unavailable`, `CredentialsRejected`): the next calls would meet the

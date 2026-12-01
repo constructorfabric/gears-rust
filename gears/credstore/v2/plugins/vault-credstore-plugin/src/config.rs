@@ -5,7 +5,7 @@
 //! The plugin authenticates with a Vault token only. The token comes from the
 //! `token` key (a `${VAR}` placeholder is expanded from the process
 //! environment when the configuration is loaded) and is never re-read: it is
-//! not rotated at run time, so a new token is deployed by replacing the
+//! not replaced at run time, so a new token is deployed by replacing the
 //! secret that holds it and restarting the process. See
 //! [`VaultCredStorePluginConfig::validate`] for the rules enforced before the
 //! plugin starts.
@@ -68,7 +68,7 @@ pub struct VaultCredStorePluginConfig {
     /// Vault token. Required. Supports `${VAR}` expansion from the process
     /// environment (in production `"${VAULT_TOKEN}"`, filled from a
     /// Kubernetes Secret); never logged (its `Debug` is redacted). It is read
-    /// once at startup and not rotated at run time.
+    /// once at startup and not replaced at run time.
     #[expand_vars]
     pub token: Option<SecretString>,
 
@@ -84,7 +84,8 @@ pub struct VaultCredStorePluginConfig {
     /// `X-Vault-Namespace` when set.
     pub namespace: Option<String>,
 
-    /// Per-request HTTP timeout, in seconds.
+    /// HTTP timeout, in seconds, applied once to the response headers and once more
+    /// to reading the body, so one call takes at most twice this.
     pub timeout_secs: u64,
 
     /// TLS settings for an `https://` address: a private CA, a client

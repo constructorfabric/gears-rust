@@ -163,8 +163,10 @@ impl Service {
     /// answer is `None`.
     ///
     /// # Errors
-    /// [`CredStorePluginError::Unavailable`] on a network failure, a backend
-    /// `5xx`/`429`, or a token Vault rejects; [`CredStorePluginError::Internal`] on
+    /// [`CredStorePluginError::Unavailable`] on a network failure or a backend
+    /// `3xx`, `408`, `429` or `5xx`; [`CredStorePluginError::CredentialsRejected`]
+    /// on a `403` (the token is missing, revoked or lacks the policy);
+    /// [`CredStorePluginError::Internal`] on
     /// an unexpected response shape, a non-numeric version, or a stored entry
     /// that is not a value this plugin wrote (permanent).
     pub async fn get_value(

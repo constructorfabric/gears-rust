@@ -48,7 +48,7 @@ The adjacent [PRD](./PRD.md) is authoritative for WHAT, WHY, actors and acceptan
 
 ### 1.1 Architectural Vision
 
-The plugin is a thin, stateless adapter running as an in-process ToolKit gear (`vault-credstore-plugin-v2`) next to the CredStore gear. It implements one ClientHub contract, `CredStorePluginClientV2`, registered **scoped** under its types-registry catalogue instance so that CredStore selects it by vendor and priority. It keeps no state beyond the token it was built with and talks to Vault over HTTP with that token: no login method, no renewal, no rotation, no background task, no startup probe.
+The plugin is a thin, stateless adapter running as an in-process ToolKit gear (`vault-credstore-plugin-v2`) next to the CredStore gear. It implements one ClientHub contract, `CredStorePluginClientV2`, registered **scoped** under its types-registry catalogue instance so that CredStore selects it by vendor and priority. It keeps no state beyond the token it was built with and talks to Vault over HTTP with that token: no login method, no renewal, no background task, no startup probe.
 
 Every operation maps directly onto the Vault KV v2 API:
 
@@ -57,7 +57,7 @@ Every operation maps directly onto the Vault KV v2 API:
 - `delete_key` is one `DELETE` of the key's metadata, which removes all versions.
 - `destroy(Exactly(v))` is one `POST` to the destroy endpoint; `destroy(Below(v))` first reads the key's metadata to learn which versions exist, then destroys those below `v`.
 
-The plugin adds three things the contract leaves to the backend: **token authentication** (the token comes from the configuration only and is never re-read or rotated by the plugin; a new token is deployed by replacing the Kubernetes Secret and restarting the pods), **one attempt per request** (nothing is retried, every answer and every transport error is classified at once), and a **precise classification of Vault's answers** into the plugin error type (`CredStorePluginError`). The latter matters because Vault signals very different situations with the same status code: `404` means an absent key, a soft-deleted version, a destroyed version or a missing mount, and each of these maps differently (§3.3).
+The plugin adds three things the contract leaves to the backend: **token authentication** (the token comes from the configuration only and is never re-read or replaced by the plugin; a new token is deployed by replacing the Kubernetes Secret and restarting the pods), **one attempt per request** (nothing is retried, every answer and every transport error is classified at once), and a **precise classification of Vault's answers** into the plugin error type (`CredStorePluginError`). The latter matters because Vault signals very different situations with the same status code: `404` means an absent key, a soft-deleted version, a destroyed version or a missing mount, and each of these maps differently (§3.3).
 
 ### 1.2 Architecture Drivers
 
@@ -66,7 +66,7 @@ The plugin adds three things the contract leaves to the backend: **token authent
 | Exact bytes, durable versions (ADR-0006) | One KV v2 write per `put` (preceded by the key's `max_versions` call), never overwritten, never `cas`; the value is stored base64-encoded in one field; the version is Vault's own number |
 | Ordered versions with `destroy` | KV v2 numbers versions per key from 1, increasing; a destroyed number is never reissued (verified by the conformance suite) |
 | Idempotent `delete_key` / `destroy` | A `404` with Vault's `{"errors":[]}` body and Vault's `204` for a missing key or version are success (any other `404` body is an error); `destroy(Below)` makes no call when nothing is left to destroy |
-| Simple token lifecycle | The token is the `token` key (`${VAR}` from a Kubernetes Secret), turned into a header value when the transport is built; it is never re-read, so rotation is a new Secret and a restart (§4.2); a `403` is "credentials rejected" at once |
+| Simple token lifecycle | The token is the `token` key (`${VAR}` from a Kubernetes Secret), turned into a header value when the transport is built; it is never re-read, so a new token takes a new Secret and a restart (§4.2); a `403` is "credentials rejected" at once |
 | No startup dependency on Vault | Config validation is static; the transport performs no I/O when built |
 | Honest failure classes | Fixed mapping table (§3.3); a `403` is "credentials rejected", a plain `404` on read is "no value", an explained `404` is an internal error |
 | Secret non-disclosure | Token held as a `SecretString` (redacted `Debug`), no `Debug` of secrets, bounded and scrubbed Vault error text, request and response bodies never logged |
@@ -142,7 +142,7 @@ The token lives in a `SecretString` in the configuration (redacted `Debug`) and 
 
 - [ ] `p3` - **ID**: `cpt-cf-credstore-vault-principle-documented-obligations`
 
-The mount settings (`delete_version_after`, `cas_required`), the ACL policy, the token delivery and rotation and the HA, proxy and quota requirements of §4.2 are the operator's. The plugin does not read `{mount}/config`, does not probe health at start and does not verify the token's capabilities. §4.2 and §4.3 state what happens when an obligation is violated.
+The mount settings (`delete_version_after`, `cas_required`), the ACL policy, the token delivery and replacement and the HA, proxy and quota requirements of §4.2 are the operator's. The plugin does not read `{mount}/config`, does not probe health at start and does not verify the token's capabilities. §4.2 and §4.3 state what happens when an obligation is violated.
 
 ### 2.2 Constraints
 
@@ -156,7 +156,7 @@ The mount settings (`delete_version_after`, `cas_required`), the ACL policy, the
 
 - [ ] `p3` - **ID**: `cpt-cf-credstore-vault-constraint-token-only`
 
-A Vault token is the only credential. `https://` addresses use the platform trust roots, extended by the optional `tls.ca_file`, and `tls.client_cert_file` with `tls.client_key_file` enables mutual TLS. `http://` is accepted only for a loopback host (a local proxy on the same machine, a dev server): the configuration check rejects any other `http://` address, and the transport refuses it as well. The token comes from the `token` key only (`${VAR}` expansion, in production `"${VAULT_TOKEN}"` from a Kubernetes Secret); the plugin does not read it from a file and does not rotate it. Deployments that need another login method extend the plugin.
+A Vault token is the only credential. `https://` addresses use the platform trust roots, extended by the optional `tls.ca_file`, and `tls.client_cert_file` with `tls.client_key_file` enables mutual TLS. `http://` is accepted only for a loopback host (a local proxy on the same machine, a dev server): the configuration check rejects any other `http://` address, and the transport refuses it as well. The token comes from the `token` key only (`${VAR}` expansion, in production `"${VAULT_TOKEN}"` from a Kubernetes Secret); the plugin does not read it from a file and does not renew or replace it. Deployments that need another login method extend the plugin.
 
 #### One attempt per request, within `timeout_secs`
 
@@ -318,7 +318,7 @@ gears:
 | `tls.client_cert_file` | string | none | PEM certificate chain for mutual TLS; set together with `tls.client_key_file`; only with an `https://` address |
 | `tls.client_key_file` | string | none | PEM private key of the client certificate; set together with `tls.client_cert_file` |
 
-Exactly `token` must be set: a missing or empty token is an error naming the key. The keys `token_env`, `token_file` and `retry` do not exist and are rejected like any unknown key. A token that is empty (for example when the variable it expands from is unset) or contains characters not allowed in a header fails startup. The `address` must not carry user info (`user:password@`); the plugin authenticates with the Vault token only.
+Exactly `token` must be set: a missing or empty token is an error naming the key. The keys `token_env`, `token_file` and `retry` do not exist and are rejected like any unknown key. An unset `${VAR}` without a default fails the loading of the configuration, with the variable named; a variable set to an empty value gives an empty token. An empty token, or one with characters not allowed in a header, fails startup with the key named. The `address` must not carry user info (`user:password@`); the plugin authenticates with the Vault token only.
 
 ### 3.4 Internal Dependencies
 
@@ -417,7 +417,7 @@ The time of a call is bounded by §2.2: the wait for the response is `timeout_se
 
 **ID**: `cpt-cf-credstore-vault-seq-token`
 
-The token is the `token` key of the configuration, expanded from `${VAR}` when the configuration is loaded and turned into a sensitive header value when the transport is built. It is never re-read, renewed or rotated by the plugin. A token is replaced by putting a new one into the Kubernetes Secret and restarting the pods (§4.2). A `403` from Vault (revoked, expired or under-privileged token) is `CredentialsRejected` at once; the gear answers 503 and logs an error, and every secret operation fails until the pods run with a good token.
+The token is the `token` key of the configuration, expanded from `${VAR}` when the configuration is loaded and turned into a sensitive header value when the transport is built. It is never re-read, renewed or replaced by the plugin. A token is replaced by putting a new one into the Kubernetes Secret and restarting the pods (§4.2). A `403` from Vault (revoked, expired or under-privileged token) is `CredentialsRejected` at once; the gear answers 503 and logs an error, and every secret operation fails until the pods run with a good token.
 
 ### 3.7 Database schemas & tables
 
@@ -461,7 +461,7 @@ path "secret/destroy/credstore/*" {
 }
 ```
 
-The policy grants no `list`, no `delete` on `data` (soft delete), no `undelete` and no access outside the prefix; the integration tests run the whole conformance suite with a token that holds only this policy and check that other prefixes and mounts are denied. Create the token without the `default` policy if the deployment does not need it (`no_default_policy`), and issue the token with a lifetime that leaves a margin over the rotation interval (§4.2).
+The policy grants no `list`, no `delete` on `data` (soft delete), no `undelete` and no access outside the prefix; the integration tests run the whole conformance suite with a token that holds only this policy and check that other prefixes and mounts are denied. Create the token without the `default` policy if the deployment does not need it (`no_default_policy`), and issue the token as an orphan with a long lifetime (§4.2).
 
 ### 4.2 Mount and Deployment Requirements
 
@@ -486,11 +486,13 @@ What exceeding it means for CredStore: a key normally holds one or two versions,
 
 The plugin takes its token from the `token` key only. On Kubernetes the token lives in a Secret, reaches the container as an environment variable, and the plugin config expands it: `token: "${VAULT_TOKEN}"`. The token **MUST NOT** be written as a literal into a configmap or a values file that is not encrypted.
 
-1. In Vault: create the policy of §4.1 (named, for example, `credstore`) and issue a token with only that policy, with a lifetime that leaves a comfortable margin over the rotation interval, so that an expiry is never the way the operator learns that the token is due:
+1. In Vault: create the policy of §4.1 (named, for example, `credstore`) and issue a token with only that policy, with a long lifetime, so that its replacement is planned before it expires:
 
    ```bash
-   vault token create -policy=credstore -no-default-policy -ttl=720h
+   vault token create -orphan -policy=credstore -no-default-policy -ttl=720h
    ```
+
+   The token **MUST** be an orphan (`-orphan`, or a token role with `orphan=true`). A token created without it is a child of the token that created it, and Vault revokes it together with that parent, for example when the operator's login token expires; the plugin would then answer 503 on every secret operation until a new token is issued and the pods restart. The lifetime is capped by the maximum TTL of the token auth mount (32 days by default).
 
 2. Put the token into the Secret, and wire the Secret to the container and the plugin to the variable:
 
@@ -511,13 +513,14 @@ The plugin takes its token from the `token` key only. On Kubernetes the token li
          token: "${VAULT_TOKEN}"
    ```
 
-Rotation has four steps: issue a new token, put it into the Secret, run a rolling restart of the CredStore pods, then revoke the old token. With two or more pods the rolling restart causes no downtime; the plugin does not pick a new token up without it. A token that expired or was revoked makes every secret operation answer 503 (the gear logs an error and gives no retry hint) until the pods are restarted with a new one.
+**Replacing the token.** The plugin never changes the token itself. When the token nears its expiry or is compromised, the operator issues a new orphan token, puts it into the Secret, runs a rolling restart of the CredStore pods and then revokes the old token. With two or more pods the rolling restart causes no downtime; the plugin does not pick a new token up without it. A token that expired or was revoked makes every secret operation answer 503 (the gear logs an error and gives no retry hint) until the pods are restarted with a new one.
 
 #### HA, proxies and quotas
 
 - **Reads only through the active node.** OpenBao 2.5 and later serves reads on a standby node by default, with eventual consistency: a read right after a write may not find the version, and the gear answers 500. For OpenBao 2.5 and later set `disable_standby_reads = true`; for OpenBao 2.7 and later `consistency_missing_header_forward = true` can be used instead. For Vault Enterprise with performance standbys the plugin's `address` must lead to the active node only. In every case `address` must lead to a service that serves only the active, unsealed node, for example one chosen by the health check `/v1/sys/health`. A standby that answers `307` gives `Unavailable` (§3.6).
-- **Proxies.** The idle timeout of any proxy or load balancer between the plugin and Vault must be greater than 90 s, the time an idle connection stays in the pool of `toolkit-http` by default. Otherwise a rare connection drop at the moment of sending gives a 503.
-- **Rate-limit quotas.** Do not enable a quota on the credstore mount, or size it for up to 200 value reads per page of a listing. When it is exceeded the clients get 503.
+- **Proxies.** The idle timeout of every hop between the plugin and Vault must be greater than 90 s, the time an idle connection stays in the pool of `toolkit-http` by default: any proxy or load balancer, and the `http_idle_timeout` of the Vault listener itself if it was lowered. No hop may close a connection by its age (maximum connection lifetime) while it is in use. Otherwise a rare connection drop at the moment of sending gives a 503.
+- **Rate-limit quotas.** Do not enable a quota on the credstore mount, or size it for the peak request rate of all CredStore replicas together. Every page of a listing of secrets reads up to `list.max_limit` values (200 by default), and every `put` makes two requests. When the quota is exceeded the clients get 503.
+- **Listings of secrets.** A listing with `secret` selected reads every value of its page and fails as a whole on the first failed read, and no read is repeated. Any of the 503 causes above therefore fails a whole page, more often the larger the page. Clients that list secrets should use a small `limit` and repeat a failed page.
 - **Planned leader change.** During a Vault leader election the clients get 503 and repeat the request themselves.
 
 ### 4.3 Failure Modes and Enablement Gates
@@ -527,7 +530,8 @@ Rotation has four steps: issue a new token, put it into the Secret, run a rollin
 | Vault unreachable, timeouts, `5xx`, `429`, `3xx` | `Unavailable` after one attempt, for every operation | Restore Vault; the gear keeps cleanup debts and retries those of a live record on a later access (a deleted record's failed purge waits for a possible external job); a read gets a 503 and its caller repeats it |
 | Vault sealed (`503`) | As above; the message includes `Vault is sealed` | Unseal |
 | Token revoked, expired, or policy too narrow (`403`) | `CredentialsRejected` at once, with a `403` message and a `warn` log that never carries the token; the gear answers 503 and logs an error | Fix the policy, or put a new token into the Secret and restart the pods |
-| `token` missing, empty or malformed (for example an unset `${VAR}`) | Startup fails with the key named | Fix the configuration or the Secret |
+| `token` missing, empty or malformed | Startup fails with the key named | Fix the configuration or the Secret |
+| The variable of `token` (for example `VAULT_TOKEN`) is not set | Loading the configuration fails, with the variable named | Wire the Secret to the container |
 | OpenBao standby serves reads (default of 2.5 and later) | A read right after a write may find no version; the gear answers 500 | `disable_standby_reads = true`, see §4.2 |
 | Standby without forwarding answers `307` | `Unavailable` (the redirect is not followed) | Point `address` at the active node only, see §4.2 |
 | Mount does not exist or is misspelled | `Internal` for every operation (`no handler for route` text); `delete_key` does not report success | Fix `mount`, or enable the mount |
@@ -547,7 +551,7 @@ Enablement gates before production use:
 |---|---|
 | Mount | KV v2 with `delete_version_after = 0s` and `cas_required = false`; the plugin sets `max_versions` of each key itself |
 | Policy | The minimal policy of §4.1, nothing wider; token without the default policy where possible |
-| Token delivery | A Kubernetes Secret behind `token: "${VAULT_TOKEN}"`, a token with a lifetime margin and the rotation procedure of §4.2 |
+| Token delivery | A Kubernetes Secret behind `token: "${VAULT_TOKEN}"`, an orphan token with a long lifetime, replaced as in §4.2 |
 | Transport security | An `https://` address (the platform's trust roots, plus `tls.ca_file` or a client certificate when needed); `http://` only on loopback, in front of a TLS-terminating local proxy |
 | Vault availability | Highly available Vault behind one address that serves only the active node; proxy idle timeout above 90 s; no quota on the mount that the listing would exceed; Vault's own backup and unseal procedures |
 | Qualification | The integration run of [TESTING.md](./TESTING.md) on the Vault version in use (CI runs it on the pinned `hashicorp/vault` image; the production version is a manual pre-release run) |

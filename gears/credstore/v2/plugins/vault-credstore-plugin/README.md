@@ -45,8 +45,9 @@ A Vault token from the `token` key only. `${VAR}` is expanded, and in
 production the value comes from a Kubernetes Secret through an environment
 variable: `token: "${VAULT_TOKEN}"`. Never put the token as a literal into a
 configmap. The plugin does not read a token from a file and does not re-read,
-renew or rotate it. A token is rotated by putting a new one into the Secret,
-running a rolling restart of the pods and revoking the old token. A `403` is
+renew or replace it. A token is replaced, before it expires or when it is
+compromised, by putting a new one into the Secret, running a rolling restart of
+the pods and revoking the old token. A `403` is
 "credentials rejected" at once (the gear answers 503 and logs an error), and an
 expired token does the same for every secret operation until the pods restart
 with a new one. There is no login method, no renewal loop and no background
@@ -92,9 +93,10 @@ The plugin checks none of these; they are the operator's (details in
 [DESIGN §4.2](docs/DESIGN.md#42-mount-and-deployment-requirements)):
 
 - **Token.** From a Kubernetes Secret through an environment variable,
-  `token: "${VAULT_TOKEN}"`, never a literal in a configmap; issued with a
-  lifetime that leaves a margin. Rotation: new token, Secret, rolling restart,
-  revoke the old token. An expired token gives 503 on every secret operation.
+  `token: "${VAULT_TOKEN}"`, never a literal in a configmap; an orphan token
+  (`vault token create -orphan ...`), so that it is not revoked together with
+  the operator's token; issued with a long lifetime. Replacement before expiry or on compromise: new
+  token, Secret, rolling restart, revoke the old token. An expired token gives 503 on every secret operation.
 - **HA Vault and `OpenBao`: reads only through the active node.** `OpenBao` 2.5 and
   later serves reads on standby nodes by default (eventual consistency), so a
   read right after a write may find no version and the gear answers 500: set
@@ -103,13 +105,21 @@ The plugin checks none of these; they are the operator's (details in
   Enterprise with performance standbys, `address` must lead to the active node
   only. In every case `address` must lead to a service that serves only the
   active, unsealed node, for example by the health check `/v1/sys/health`.
-- **Proxies.** The idle timeout of any proxy or load balancer between the
-  plugin and Vault must be greater than 90 s (the idle time of a pooled
-  connection in `toolkit-http`), otherwise a rare connection drop at the
-  moment of sending gives a 503.
+- **Proxies.** The idle timeout of every hop between the plugin and Vault
+  must be greater than 90 s (the idle time of a pooled connection in
+  `toolkit-http`): any proxy or load balancer, and the `http_idle_timeout` of
+  the Vault listener itself if it was lowered. No hop may close a connection
+  by its age (maximum connection lifetime) while it is in use. Otherwise a
+  rare connection drop at the moment of sending gives a 503.
 - **Rate-limit quotas.** Do not enable one on the credstore mount, or size it
-  for up to 200 value reads per page of a listing; over the quota the clients
-  get 503.
+  for the peak request rate of all `CredStore` replicas together. Every page of
+  a listing of secrets reads up to `list.max_limit` values (200 by default),
+  and every `put` makes two requests; over the quota the clients get 503.
+- **Listings of secrets.** A listing with `secret` selected reads every value
+  of its page and fails as a whole on the first failed read, and no read is
+  repeated. Any of the 503 causes above therefore fails a whole page, more
+  often the larger the page. Clients that list secrets should use a small
+  `limit` and repeat a failed page.
 - **Planned Vault leader change.** During the election the clients get 503 and
   repeat the request themselves.
 

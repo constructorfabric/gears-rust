@@ -115,7 +115,7 @@ replaced by an ancestor's value. A stored version the backend can never return
 (a lost or rotated decryption key, a corrupt entry, or a version gone although
 the pointer did not move) is `Internal`: permanent, retrying does not help, the
 record must be rewritten or deleted (REST `500`; in `list_secrets` such an
-item fails the request).
+item fails the request). A backend that serves stale reads (for the Vault plugin, a standby node with standby reads on) produces the same answer for a version written a moment ago; the Vault plugin's deployment requirements exclude it.
 
 The wire codes are constants with typed enums beside them: `reason::aborted`,
 `reason::failed_precondition` and `reason::permission_denied` for the

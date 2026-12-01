@@ -64,12 +64,13 @@ The `cf-gears-credstore-v2` module provides:
   success; a failure is logged and counted (`store_cleanup_failed{op}`), the
   row stays and the answer does not change. Every debt is idempotent and safe
   to execute later by any instance
-- **Heal on access** — a read or write of a live record executes its pending
-  debts; expired intents of a live record are deleted by the next successful
+- **Heal on access** — a read that serves the secret of a live record, or a write that puts or
+  removes its value, executes its oldest pending debts (at most 10 per request,
+  stopping at the first refusal of the store); expired intents of a live record are deleted by the next successful
   secret write to it (its `destroy(below)` also covers a version a crashed
-  writer may have landed), and a create or read of a reference whose earlier
-  create failed deletes the expired intents and purges their keys. A writer
-  whose intent was healed cannot commit and cleans up its own version (`503`).
+  writer may have landed), and a create of a reference, or a read that finds no row for it, deletes the
+  expired intents of an earlier failed create and purges their keys. A writer
+  whose intent was healed cannot commit and cleans up its own version (`503`). A failed purge (of a deleted record or a failed create) is never retried: no later request reaches its key.
   Safety never depends on the lease or on cleanup having run
 - **Delete and purge** — deleting a record is one row transaction that also
   records a key purge debt; after the commit the same request calls the
