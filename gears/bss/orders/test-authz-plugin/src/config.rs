@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 
+use authz_resolver_sdk::plugin_api::BatchConcurrencyConfig;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -47,6 +48,11 @@ pub struct OrdersTestAuthZPluginConfig {
     /// Grants that answer a matching request with no constraints.
     #[serde(default)]
     pub unconditional_grants: Vec<Grant>,
+
+    /// Bounds of batch fan-out: items per batch at once and items in flight
+    /// across all batches.
+    #[serde(default)]
+    pub batch: BatchConcurrencyConfig,
 }
 
 impl Default for OrdersTestAuthZPluginConfig {
@@ -57,6 +63,7 @@ impl Default for OrdersTestAuthZPluginConfig {
             policy_revision: String::new(),
             rules: Vec::new(),
             unconditional_grants: Vec::new(),
+            batch: BatchConcurrencyConfig::default(),
         }
     }
 }

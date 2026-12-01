@@ -19,7 +19,7 @@ workspace = true
 [features]
 # Test doubles (`testing`, `ManualClock`); enabled for this crate's tests by
 # the self-referencing dev-dependency below.
-test-support = []
+test-support = ["authz-resolver-sdk/test-util"]
 # Runs the service and REST suites on a real PostgreSQL and gates the
 # PostgreSQL-only `tests/pg_*_test.rs` suites (testcontainers, Docker required;
 # `make test-integration LANE=model-registry-pg`). Off by default: the default
@@ -90,6 +90,7 @@ url = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 model_registry = { package = "cf-gears-model-registry", path = ".", features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "test-util"] }
 tower = { workspace = true }

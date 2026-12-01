@@ -26,6 +26,7 @@ metadata.docs.rs.all-features = true
 # drain hooks. The harness binds the cluster profile through `cluster-sdk`'s
 # stub over a `standalone-cluster-plugin` cache, linking no cluster gear.
 test-utils = [
+    "authz-resolver-sdk/test-util",
     "dep:http",
     "dep:tower",
     "dep:schemars",

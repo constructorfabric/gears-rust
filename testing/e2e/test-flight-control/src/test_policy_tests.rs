@@ -13,6 +13,11 @@ const E1: &str = "gts.cf.core.events.event.v1~acme.orders.x.placed.v1~";
 const S: &str = "gts.acme.orders.x.customer.v1~";
 const S1: &str = "gts.acme.orders.x.customer.v1~acme.orders.x.vip.v1~";
 
+/// The policy's own denial: no constraints and `error_code`.
+fn policy_denial(error_code: &str) -> Value {
+    json!({"decision": false, "context": {"constraints": [], "deny_reason": {"error_code": error_code}}})
+}
+
 fn policy(grants: &[Value]) -> Result<TestPolicyConfig> {
     Ok(serde_json::from_value(json!({"grants": grants}))?)
 }
@@ -57,6 +62,15 @@ async fn the_policy_returns_the_shipped_client_error_unchanged() -> Result<()> {
                 "hierarchy unavailable".into(),
             ))
         }
+
+        async fn evaluate_batch(
+            &self,
+            _: &EvaluationBatchRequest,
+        ) -> Result<Vec<EvaluationResponse>, AuthZResolverError> {
+            Err(AuthZResolverError::ServiceUnavailable(
+                "hierarchy unavailable".into(),
+            ))
+        }
     }
 
     let policy = NarrowingPolicy {
@@ -64,6 +78,7 @@ async fn the_policy_returns_the_shipped_client_error_unchanged() -> Result<()> {
         config: policy(&[
             json!({"subject_id": A, "action": "consume", "resource": TOPIC, "event_types": [E]}),
         ])?,
+        batch_concurrency: BatchConcurrency::default(),
     };
     let response = policy.evaluate(consume()?).await;
     let Err(AuthZResolverError::ServiceUnavailable(detail)) = response else {
@@ -218,7 +233,7 @@ fn the_policy_preserves_a_hierarchy_denial_and_fails_closed_on_incomplete_fences
         )?;
         assert_eq!(
             serde_json::to_value(intersect(&request, fabricated, &config))?,
-            json!({"decision": false, "context": {"constraints": []}}),
+            policy_denial(DenyReason::INSUFFICIENT_PERMISSIONS),
             "{label}"
         );
     }
@@ -270,25 +285,25 @@ fn the_policy_preserves_unrestricted_dimensions_but_refuses_empty_or_unsupported
             "empty event dimension",
             vec![empty_event.clone()],
             &["owner_tenant_id", "event_type"],
-            json!({"decision": false, "context": {"constraints": []}}),
+            policy_denial(DenyReason::INSUFFICIENT_PERMISSIONS),
         ),
         (
             "empty subject dimension",
             vec![empty_subject],
             &["owner_tenant_id", "event_subject_type"],
-            json!({"decision": false, "context": {"constraints": []}}),
+            policy_denial(DenyReason::INSUFFICIENT_PERMISSIONS),
         ),
         (
             "unsupported event dimension",
             vec![event.clone()],
             &["owner_tenant_id"],
-            json!({"decision": false, "context": {"constraints": []}}),
+            policy_denial(DenyReason::INSUFFICIENT_PERMISSIONS),
         ),
         (
             "unsupported subject dimension",
             vec![subject],
             &["owner_tenant_id"],
-            json!({"decision": false, "context": {"constraints": []}}),
+            policy_denial(DenyReason::INSUFFICIENT_PERMISSIONS),
         ),
         (
             "unrelated empty alternative leaves valid grant",
@@ -330,20 +345,20 @@ fn the_policy_selects_grants_by_subject_action_and_the_gts_resource() -> Result<
     );
     assert_eq!(
         serde_json::to_value(intersect(&request, hierarchy()?, &policy(&[])?))?,
-        json!({"decision": false, "context": {"constraints": []}})
+        policy_denial(DenyReason::INSUFFICIENT_PERMISSIONS)
     );
     let mut wildcard = request.clone();
     wildcard.resource.resource_type = "gts.cf.core.events.topic.v1~*".to_owned();
     assert_eq!(
         serde_json::to_value(intersect(&wildcard, hierarchy()?, &config))?,
-        json!({"decision": false, "context": {"constraints": []}})
+        policy_denial(DenyReason::INVALID_REQUEST)
     );
     for (field, value) in [("subject_id", B), ("action", "Consume"), ("resource", E)] {
         let mut unmatched = grant.clone();
         unmatched[field] = json!(value);
         assert_eq!(
             serde_json::to_value(intersect(&request, hierarchy()?, &policy(&[unmatched])?))?,
-            json!({"decision": false, "context": {"constraints": []}}),
+            policy_denial(DenyReason::INSUFFICIENT_PERMISSIONS),
             "grant mismatch at {field}"
         );
     }
@@ -352,7 +367,7 @@ fn the_policy_selects_grants_by_subject_action_and_the_gts_resource() -> Result<
     let scoped = json!({"subject_id": A, "action": "consume", "resource": E, "event_types": [E]});
     assert_eq!(
         serde_json::to_value(intersect(&unrelated, hierarchy()?, &policy(&[scoped])?))?,
-        json!({"decision": false, "context": {"constraints": []}})
+        policy_denial(DenyReason::INSUFFICIENT_PERMISSIONS)
     );
     unrelated.resource.resource_type = TOPIC.to_owned();
     unrelated.action.name = "produce".to_owned();
@@ -360,7 +375,7 @@ fn the_policy_selects_grants_by_subject_action_and_the_gts_resource() -> Result<
         json!({"subject_id": A, "action": "produce", "resource": TOPIC, "event_types": [E]});
     assert_eq!(
         serde_json::to_value(intersect(&unrelated, hierarchy()?, &policy(&[scoped])?))?,
-        json!({"decision": false, "context": {"constraints": []}})
+        policy_denial(DenyReason::INSUFFICIENT_PERMISSIONS)
     );
     Ok(())
 }
@@ -411,7 +426,7 @@ fn a_decision_only_create_keeps_the_hierarchy_decision_without_a_scope() -> Resu
                 serde_json::from_value(allowed.clone())?,
                 &config
             ))?,
-            json!({"decision": false, "context": {"constraints": []}}),
+            policy_denial(DenyReason::INSUFFICIENT_PERMISSIONS),
             "create with {flag}"
         );
     }
@@ -423,7 +438,7 @@ fn a_decision_only_create_keeps_the_hierarchy_decision_without_a_scope() -> Resu
             serde_json::from_value(allowed)?,
             &config
         ))?,
-        json!({"decision": false, "context": {"constraints": []}})
+        policy_denial(DenyReason::INSUFFICIENT_PERMISSIONS)
     );
     Ok(())
 }

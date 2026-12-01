@@ -150,6 +150,7 @@ toolkit-http = { workspace = true }
 secrecy = { workspace = true }
 
 [dev-dependencies]
+authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 bss-pricing = { workspace = true }
 # The approvals inbox over this gear and pricing in one process (P-D-250): the facade's own router.
 bss-approvals = { workspace = true }

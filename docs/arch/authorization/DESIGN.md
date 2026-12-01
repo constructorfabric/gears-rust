@@ -264,7 +264,7 @@ A PEP can call the AuthZ Resolver in process or through its internal REST endpoi
 
 **Out-of-Process (Separate Service):**
 - Resolvers run as separate processes (same machine or remote)
-- Communication via REST/HTTP — the gear's `#[toolkit::rest_contract]` projection. Internal clients resolve the AuthZ evaluation endpoints through the directory and call them directly; [batch evaluation](#batch-evaluation-access-evaluations-api) adds `POST /authz-resolver/v1/evaluations` (designed, not implemented)
+- Communication via REST/HTTP — the gear's `#[toolkit::rest_contract]` projection. Internal clients resolve the AuthZ evaluation endpoints through the directory and call them directly; [batch evaluation](#batch-evaluation-access-evaluations-api) adds `POST /authz-resolver/v1/evaluations`
 - Trust model: explicit authentication required
 - **Platform-plane authentication** — the caller presents an `X-ToolKit-Internal-Token`; network-level hardening such as mTLS is an optional, orthogonal transport concern
 
@@ -840,7 +840,7 @@ Use deterministic serialization and canonical UUIDs. Preserve absent versus supp
 
 #### Access Evaluation API (AuthZEN-extended)
 
-The SDK's [REST contract](../../../gears/system/authz-resolver/authz-resolver-sdk/src/rest.rs) exposes the internal platform-plane route `POST /authz-resolver/v1/evaluate` for a single evaluation. The PDP returns `decision` and may include row constraints in `context.constraints`. Batch evaluation, `POST /authz-resolver/v1/evaluations` with a decision and optional constraints for each evaluated input, is **designed, not implemented** — see [Batch Evaluation](#batch-evaluation-access-evaluations-api). [Authorization model ADR](./ADR/0001-pdp-pep-authorization-model.md)
+The SDK's [REST contract](../../../gears/system/authz-resolver/authz-resolver-sdk/src/rest.rs) exposes the internal platform-plane route `POST /authz-resolver/v1/evaluate` for a single evaluation. The PDP returns `decision` and may include row constraints in `context.constraints`. Batch evaluation, `POST /authz-resolver/v1/evaluations`, returns a decision and optional constraints for each evaluated input — see [Batch Evaluation](#batch-evaluation-access-evaluations-api). [Authorization model ADR](./ADR/0001-pdp-pep-authorization-model.md)
 
 #### Design Principles
 
@@ -1126,7 +1126,7 @@ This separate example assumes no requested resource properties. The PEP advertis
 
 #### Deny Response
 
-The producer contract requires `decision: false` with a structured `context.deny_reason`. The SDK also accepts a bare denial. For example, `tr-authz-plugin` currently returns an empty context. Both responses stop the operation.
+The producer contract requires `decision: false` with a structured `context.deny_reason`. On `/evaluate` the SDK also accepts a bare denial, and both responses stop the operation. In a batch, a denial without `deny_reason.error_code` fails the whole batch (see [Batch Response](#batch-response)). The shipped plugins always send an error code.
 
 ##### Deny Reason Structure
 
@@ -1139,7 +1139,7 @@ The producer contract requires `decision: false` with a structured `context.deny
 
 ##### Standard Error Codes
 
-> **Not implemented:** the codes below are proposed conventions only. They are not defined anywhere in the code, and no shipped plugin emits them.
+The SDK defines these codes as `DenyReason::INSUFFICIENT_PERMISSIONS` and `DenyReason::INVALID_REQUEST`, and the shipped plugins use them.
 
 | Code | When to use |
 |------|-------------|
@@ -1163,7 +1163,7 @@ The SDK returns `AccessDenial::Pdp` with the optional reason. Deny the operation
 
 ### Batch Evaluation (Access Evaluations API)
 
-> **Status: designed, not implemented** ([#5522](https://github.com/constructorfabric/gears-rust/issues/5522)). The implementation follows this section; rationale and rejected options are in [ADR 0006](./ADR/0006-batch-access-evaluation.md).
+> Implemented ([#5522](https://github.com/constructorfabric/gears-rust/issues/5522)). Rationale and rejected options are in [ADR 0006](./ADR/0006-batch-access-evaluation.md).
 
 Batch evaluation lets a PEP submit many independent access evaluations in one call: bulk operations, and gears that compute per-row permitted actions for a response they serve (for example, edit and delete flags for 50 rows of a page). The AuthZ Resolver stays an internal service; UIs reach it only through the gears that call it. It implements the AuthZEN Access Evaluations API (§7): top-level default values and the `execute_all` and `deny_on_first_deny` evaluation semantics. `permit_on_first_permit` is deferred (see [Evaluation semantics](#batch-request)).
 
@@ -1227,7 +1227,7 @@ Content-Type: application/json
 }
 ```
 
-**Default values.** The resolver turns every item into a complete `EvaluationRequest` before any plugin sees it:
+**Default values.** Each item resolves to a complete `EvaluationRequest`. The resolver checks up front that every item resolves (`EvaluationBatchRequest::validate`) without copying anything; the defaults stay in the batch once, and each item's request is built only when the item is evaluated (`EvaluationBatchRequest::requests`), so at most `max_concurrency` items of a batch hold copies of the defaults at a time:
 
 | Key | Resolved value | Missing in both item and defaults |
 |---|---|---|
@@ -1236,10 +1236,11 @@ Content-Type: application/json
 | `resource` | the item's `resource`, else the top-level `resource` | `400` |
 | `context` | the item's `context`, else the top-level `context` | `400` (`context` is required, as on `/evaluate`) |
 
+- **Omitted, not `null`.** A key is either omitted, which inherits the default, or set. An explicit `null` for `subject`, `action`, `resource` or `context`, on an item or as a default, fails decoding (`422`) instead of being read as omitted; the OpenAPI schema does not mark these keys nullable.
 - **Replacement, not merging.** A key present in an item replaces the default as a whole (AuthZEN §7.1.1). An item `context` does not inherit fields from the top-level `context`; an item that sends `context: { "tenant_context": … }` gets `require_constraints: false`, empty `capabilities` and empty `supported_properties`, exactly as the same body would on `/evaluate`.
 - **The PEP enforces its own inputs.** `PolicyEnforcer` compiles each result against its own `require_constraints`, `supported_properties` and negotiated capabilities, not against what reached the PDP, so a replaced context cannot widen what the PEP applies. Callers that use `evaluate_batch` directly and act on `decision` alone must send complete contexts.
 - **`bearer_token`** is never serialized. In-process callers may set it on the top-level `context` or on an item `context`; it follows the same replacement rule.
-- **Equality with single evaluation.** Result `i` of a batch is defined as the result of `evaluate` on resolved item `i`. The resolver passes only resolved requests to the plugin.
+- **Equality with single evaluation.** Result `i` of a batch is defined as the result of `evaluate` on resolved item `i`. The resolver passes the plugin only validated batches, whose every item resolves.
 - **At least one item.** A missing `evaluations` key fails decoding (`422`), and an empty `evaluations` array is rejected with `400` before plugin lookup, whatever the top-level defaults or the semantic. This deliberately differs from AuthZEN §7.1, where an absent or empty array falls back to a single evaluation: here top-level defaults only supply fields for actual items, and a single check uses `/evaluate`. The OpenAPI schema declares `minItems: 1` for `evaluations`.
 
 **Evaluation semantics** (`options.evaluations_semantic`, AuthZEN §7.1.2.1):
@@ -1263,7 +1264,7 @@ Content-Type: application/json
 | Item independence | Items may differ in subject, tenant context, token scopes, capabilities and supported properties, either directly or by overriding a default. |
 | Unknown fields | Ignored, per AuthZEN §10.1.1. |
 
-Defaults resolution, the item limit and the empty-batch check run in the AuthZ Resolver domain (`EvaluationBatchRequest::resolve`), so in-process and REST callers get the same outcome.
+Defaults validation, the item limit and the empty-batch check run in the AuthZ Resolver domain (`EvaluationBatchRequest::validate`), so in-process and REST callers get the same outcome.
 
 #### Batch Response
 
@@ -1301,16 +1302,16 @@ Defaults resolution, the item limit and the empty-batch check run in the AuthZ R
 Each entry is an `EvaluationResponse`, the same decision format as a single evaluation, and every entry in a `200` response is an actual PDP decision:
 
 - An allow carries any applicable constraints.
-- A denial MUST carry its own `context.deny_reason.error_code`, with optional `details`. On `/evaluate` a denial may omit `deny_reason`; in a batch, a denial without an error code is a plugin contract violation and fails the whole batch (`500`). The shipped plugins deny without a reason, so the implementation adds error codes to them.
+- A denial MUST carry its own `context.deny_reason.error_code`, with optional `details`. On `/evaluate` a denial may omit `deny_reason`; in a batch, a denial without an error code is a plugin contract violation and fails the whole batch (`500`). The shipped plugins always send an error code.
 - A technical failure is never an entry. Any failure, including one while evaluating a single item, fails the whole batch with one canonical error and no `evaluations` array (see [Errors](#errors)). Partial results on failure are deliberately given up.
 
-The SDK converts a batch response with `EvaluationBatchResponse::into_results(expected, semantic)`, which returns one entry per request item, `None` for items the semantic did not evaluate (see the [SDK README](../../../gears/system/authz-resolver/authz-resolver-sdk/README.md#batch-evaluation)):
+The SDK converts a batch response with `EvaluationBatchResponse::into_results(expected, semantic)`, which checks the shape and returns the decisions for the evaluated prefix in request order: all `expected` for `execute_all`, and for `deny_on_first_deny` possibly fewer, ending in a denial; items from its `len()` on were not evaluated (see the [SDK README](../../../gears/system/authz-resolver/authz-resolver-sdk/README.md#batch-evaluation)):
 
 | Item outcome | `decision` | `context` | `into_results` | PEP interpretation |
 |---|---|---|---|---|
-| Allowed | `true` | `constraints` (possibly empty) | `Some(EvaluationResponse)` | Validate and compile, as for a single evaluation |
-| Denied | `false` | `deny_reason` with `error_code` | `Some(EvaluationResponse)` | Denial (`AccessDenied`) |
-| Not evaluated (short-circuit) | — | — | `None` | No decision; never an allow |
+| Allowed | `true` | `constraints` (possibly empty) | `EvaluationResponse` | Validate and compile, as for a single evaluation |
+| Denied | `false` | `deny_reason` with `error_code` | `EvaluationResponse` | Denial (`AccessDenied`) |
+| Not evaluated (short-circuit) | — | — | no entry (index ≥ `len()`) | No decision; never an allow |
 
 - `into_results` returns `Err(Internal)` when the results do not have the shape the semantic allows (see [Correlation, Duplicates and Empty Batches](#correlation-duplicates-and-empty-batches)) or a denial lacks an error code.
 - Callers of `AuthZResolverApi::evaluate_batch` MUST convert the response with `into_results`; the PEP helper does.
@@ -1337,8 +1338,8 @@ Failures are returned as the operation's `CanonicalError` (an RFC 9457 problem o
 | Condition | Level | Outcome |
 |---|---|---|
 | Body is not valid JSON | Whole request | `400` from the platform JSON extractor |
-| Body is JSON but does not match the schema: missing `evaluations`, a key with a wrong type, an unknown `evaluations_semantic` value | Whole request | `422` from the platform JSON extractor (the same behavior as `/evaluate`; AuthZEN §10.1.1 asks for `400`) |
-| An empty `evaluations` array; an item lacks `subject`, `action`, `resource` or `context` and no default supplies it; more items than the resolver's item limit | Whole request | `400` InvalidArgument from `EvaluationBatchRequest::resolve`, naming the limit; no item is evaluated |
+| Body is JSON but does not match the schema: missing `evaluations`, a key with a wrong type, an explicit `null` for `subject`, `action`, `resource` or `context` (on an item or as a default), an unknown `evaluations_semantic` value | Whole request | `422` from the platform JSON extractor (the same behavior as `/evaluate`; AuthZEN §10.1.1 asks for `400`) |
+| An empty `evaluations` array; an item lacks `subject`, `action`, `resource` or `context` and no default supplies it; more items than the resolver's item limit | Whole request | `400` InvalidArgument from `EvaluationBatchRequest::validate`, naming the limit; no item is evaluated |
 | Body larger than the resolver's request size limit | Whole request | `413` |
 | Missing or invalid platform-plane credential | Whole request | `401` |
 | Plugin discovery: types registry unavailable, plugin not found, plugin unavailable | Whole request | `503` ServiceUnavailable |
@@ -1363,7 +1364,7 @@ A plugin error is classified exactly as the single route classifies the same err
 
 #### Limits
 
-The AuthZ Resolver bounds every batch: the number of items, the request size, the number of item evaluations in flight, and the time the batch may take. A batch that exceeds a bound fails as a whole, and the PEP observes one of the outcomes in [Errors](#errors):
+The AuthZ Resolver bounds every batch: the number of items, the request size and the time the batch may take; the selected plugin bounds the number of item evaluations in flight (see [Plugin Execution](#plugin-execution)). A batch that exceeds a bound fails as a whole, and the PEP observes one of the outcomes in [Errors](#errors):
 
 | Bound exceeded | PEP observes |
 |---|---|
@@ -1371,13 +1372,13 @@ The AuthZ Resolver bounds every batch: the number of items, the request size, th
 | Request size limit | `413` |
 | Batch deadline | `503` ServiceUnavailable; no item result is returned |
 
-Concurrency bounds never fail a batch; they only delay item evaluations, within the deadline. The limit values, their configuration and their enforcement are part of the AuthZ Resolver implementation ([AuthZ Resolver README — Batch evaluation](../../../gears/system/authz-resolver/README.md#batch-evaluation)); callers size their batches by the item limit documented in the [SDK README](../../../gears/system/authz-resolver/authz-resolver-sdk/README.md#batch-evaluation).
+Concurrency bounds never fail a batch; they only delay item evaluations, within the deadline. The item, size and time limits, their configuration and their enforcement are part of the AuthZ Resolver implementation ([AuthZ Resolver README — Batch evaluation](../../../gears/system/authz-resolver/README.md#batch-evaluation)), and the concurrency bounds part of each plugin's configuration; callers size their batches by the item limit documented in the [SDK README](../../../gears/system/authz-resolver/authz-resolver-sdk/README.md#batch-evaluation).
 
 When the caller disconnects, the deadline expires or a short-circuit semantic stops, outstanding item evaluations are cancelled. Plugin `evaluate` implementations are read-only and must tolerate being cancelled.
 
 #### Plugin Execution
 
-`AuthZResolverPluginClient` gains a required `evaluate_batch(requests, semantic, max_concurrency)` with no default body. It returns the decisions for the evaluated prefix of the requests in request order (all of them for `execute_all`), or one error for the whole batch; an error for any item is an error for the whole batch.
+`AuthZResolverPluginClient` gains a required `evaluate_batch(batch)` with no default body. `batch` is the validated `EvaluationBatchRequest` with its defaults kept once; a local plugin builds each item's request as it evaluates it, and a plugin backed by a remote PDP may forward the compact batch as is. Load bounds are the plugin's own, because they protect its backend: a plugin that fans out keeps a `BatchConcurrency` built from its config's `batch` section (`BatchConcurrencyConfig`: `max_concurrency` items of one batch at once, and `max_in_flight` items across all its batches, each running item holding one permit until it finishes). The resolver uses one plugin at a time, so the plugin's cap is process-wide. It returns the decisions for the evaluated prefix of the requests in request order (all of them for `execute_all`), or one error for the whole batch; an error for any item is an error for the whole batch.
 
 - **Why required.** A plugin whose `evaluate` calls a remote PDP would otherwise inherit a fallback and silently turn one 50-item batch into 50 outbound requests, even when the PDP supports batching. Every plugin decides explicitly how it evaluates a batch.
 - **Shared fan-out helper (explicit).** The SDK provides a helper that evaluates each item with `evaluate` under bounded concurrency. Results follow request order, and each equals an independent `evaluate` of the same item, so batch and single evaluation agree by construction. For a short-circuit semantic it stops after the stopping item and cancels later evaluations still in flight. `static-authz-plugin`, `tr-authz-plugin` and the Orders test plugin call it explicitly.
@@ -1389,27 +1390,43 @@ When the caller disconnects, the deadline expires or a short-circuit semantic st
 - **Trust model.** Unchanged from [Deployment Modes and Trust Model](#deployment-modes-and-trust-model): the route is internal, the edge gateway does not expose it, and the platform-plane credential (`X-ToolKit-Internal-Token`) authenticates the calling workload. The PDP trusts each item's `subject` exactly as it trusts the subject of a single evaluation, so a batch grants a caller nothing it could not obtain with separate single calls.
 - **Isolation.** Each resolved item is evaluated with its own subject, tenant context, token scopes, capabilities and supported properties. Default values are a wire-level shorthand that the resolver expands before evaluation; nothing derived from one item's evaluation influences another item's result. Short-circuit semantics decide only which items are evaluated, never an item's result.
 - **Bearer tokens.** `bearer_token` is never serialized, so it never appears in a batch request body or response. The resolver passes in-process values to the plugin unchanged and never logs them.
-- **Diagnostics.** The resolver records a batch span with the item count, the semantic, the number of evaluated items, the selected plugin instance, outcome counts (allowed / denied) and duration. It never records subject IDs, subject or resource properties, token scopes or bearer tokens. A failure is logged with the index of the item that caused it; the client receives one canonical problem for the whole batch. Request and response DTOs are not `Debug`-logged.
+- **Diagnostics.** The resolver records a batch span, whose timing gives the duration, with the item count, the semantic, the number of evaluated items and outcome counts (allowed / denied). It never records subject IDs, subject or resource properties, token scopes or bearer tokens. A failure is logged with the index of the item that caused it; the client receives one canonical problem for the whole batch. Request and response DTOs are not `Debug`-logged.
 
 #### SDK and PEP Consumption
 
 - **REST client.** The generated `AuthZResolverApiRestClient` sends exactly one HTTP request per `evaluate_batch` call; the client timeout applies to the whole batch. It never falls back to single `evaluate` calls: an older resolver without the route answers `404`, which surfaces as an evaluation failure. Deploy the resolver before PEPs use the batch API.
 - **In-process client.** `AuthZResolverLocalClient::evaluate_batch` calls the resolver's batch execution directly, so in-process and REST callers get the same resolution, validation, limits, semantics and decisions.
 - **Required method.** `AuthZResolverApi::evaluate_batch` has no default body. A resolver adapter that inherited a loop over `evaluate` would turn one batch into one request per item, so every implementor, including test doubles and the shared SDK mock, implements it explicitly. This is a breaking change to the Rust API; the SDK provides a sequential helper that test doubles may call deliberately.
-- **PEP helper.** `PolicyEnforcer` gains `access_scope_batch` (`execute_all`, one result per check) and `access_scope_batch_with` (batch options, `None` for checks the PDP did not evaluate), the batch counterparts of `access_scope_with`. Both take one `SecurityContext` and a list of `AccessCheck`s (resource type, action, optional resource ID, `AccessRequest`). Batch-wide settings go in `AccessBatchOptions`, separate from each check's `AccessRequest`; its fields are private, it defaults to `execute_all`, and a builder selects the semantic: `AccessBatchOptions::default().with_semantic(EvaluationsSemantic::DenyOnFirstDeny)`.
+- **PEP helper.** `PolicyEnforcer` gains one batch method per semantic, the batch counterparts of `access_scope_with`. Both take one `SecurityContext` and a list of `AccessCheck`s (resource type, action, optional resource ID, `AccessRequest`):
+
+```rust
+/// Per-row answers, e.g. edit and delete flags for a page.
+pub async fn access_scope_execute_all(&self, ctx: &SecurityContext, checks: &[AccessCheck<'_>])
+    -> Result<Vec<Result<AccessScope, AccessCheckError>>, CanonicalError>;
+
+/// "May the subject do all of these?": gates a bulk operation.
+pub async fn access_scope_deny_on_first_deny(&self, ctx: &SecurityContext, checks: &[AccessCheck<'_>])
+    -> Result<Vec<AccessScope>, EnforcerError>;
+```
 
 | Step | Behavior |
 |---|---|
 | Build | One `SecurityContext` (one subject) per call. Each item is built by the same `build_request_with` path as `access_scope_with`, including capability negotiation for the item's `ResourceType`. The helper sends the subject once as the top-level default. It also sends `action` and `context` once when every item has the same value, and otherwise in each item; `resource` is always per item. Contexts built from one `SecurityContext` carry the same `bearer_token`, so comparing their serialized form decides equality. |
 | Call | One `evaluate_batch` call under the enforcer's evaluation deadline (`with_deadline`, 30s default). An empty `checks` slice returns an empty result without a call. |
-| Whole-call failure | Transport error, deadline, whole-request error, or a result shape rejected by `into_results` returns the outer `Err(EnforcerError::EvaluationFailed(..))`. |
 | Item denied | `AccessDenied(AccessDenial::Pdp { reason })` |
 | Item allowed | Validated and compiled with the item's `ResourceType` and `AccessRequest` options, exactly as `access_scope_with`: `AccessScope`, `CompileFailed`, or `AccessDenied(ScopeMatchesNothing)` |
-| Item not evaluated | `None` |
 
-A PEP that uses a short-circuit semantic as a gate grants the gated operation only from compiled results:
+How the outcomes reach the caller:
 
-- `deny_on_first_deny` ("all of these"): proceed only if every entry is `Some(Ok(scope))`; any `None`, `Err` or failed compilation refuses the operation.
+| Outcome | `access_scope_execute_all` | `access_scope_deny_on_first_deny` |
+|---|---|---|
+| Whole-call failure: transport error, deadline, whole-request error, or a result shape rejected by `into_results` | Outer `Err(CanonicalError)`; `?` converts it into `EnforcerError::EvaluationFailed` | `Err(EnforcerError::EvaluationFailed(..))` |
+| Item denied or not compiled | That entry is `Err(AccessCheckError)` (`AccessDenied` or `CompileFailed`) | `Err` with the first such item's `EnforcerError`, in check order |
+| Every item allowed and compiled | Every entry is `Ok(AccessScope)` | `Ok`: one `AccessScope` per check |
+| Item not evaluated (after the first denial) | — | Never surfaced; the denial is the error |
+
+- `AccessCheckError` holds only per-item outcomes, so a failed PDP call can never appear as an entry. It converts into the `EnforcerError` that `access_scope_with` returns for the same check, so existing error mappings apply.
+- `access_scope_deny_on_first_deny` grants the gated operation only when every check is permitted and compiles.
 - Point operations still apply each `AccessScope` to the affected rows (for example in the `UPDATE … WHERE`), whatever the semantic.
 
 Callers that need several subjects in one batch call `AuthZResolverApi::evaluate_batch` directly and convert the response with `into_results`. The shared AuthZ SDK mock ([#5519](https://github.com/constructorfabric/gears-rust/issues/5519)) implements `evaluate_batch` with the same resolution, semantics and decisions.

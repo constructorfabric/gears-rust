@@ -661,6 +661,15 @@ impl authz_resolver_sdk::AuthZResolverApi for OverlappingPdp {
         self.running.fetch_sub(1, Ordering::SeqCst);
         self.inner.evaluate(ctx, request).await
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, toolkit_canonical_errors::CanonicalError>
+    {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 #[tokio::test]

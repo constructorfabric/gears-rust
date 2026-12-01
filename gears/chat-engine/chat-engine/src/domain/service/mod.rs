@@ -18,6 +18,7 @@ pub mod variant_service;
 pub mod webhook;
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) mod test_support;
 
 pub use export_service::{ExportService, ShareUrlBuilder, is_share_token_expired};

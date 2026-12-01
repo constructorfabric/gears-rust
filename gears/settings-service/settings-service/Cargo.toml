@@ -91,6 +91,7 @@ account-management-sdk = { workspace = true }
 futures-util = { workspace = true }
 
 [dev-dependencies]
+authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 serde_json = { workspace = true }
 # The manifest admission test boots the real types registry under the host
 # runtime, whose database manager is configured through a `Figment`.

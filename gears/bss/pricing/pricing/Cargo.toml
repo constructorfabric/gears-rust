@@ -66,6 +66,7 @@ gts = { workspace = true }
 toolkit-canonical-errors = { workspace = true }
 
 [dev-dependencies]
+authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 # Integration tests call `plan_item_repo::insert_as_given`. Cargo unifies this edge with the
 # library under test, so that function is compiled in for `cargo test` and absent from a
 # production build.

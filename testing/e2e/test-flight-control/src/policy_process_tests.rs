@@ -1,6 +1,7 @@
 mod process_fixture;
 
 use anyhow::{Context as _, Result, ensure};
+use authz_resolver_sdk::DenyReason;
 #[cfg(feature = "cluster")]
 use cluster_sdk::grpc::stubs::profile::{
     self, cluster_profile_api_client::ClusterProfileApiClient,
@@ -29,6 +30,12 @@ const TB: &str = "00000000-0000-0000-0000-000000000003";
 const TC: &str = "00000000-0000-0000-0000-000000000004";
 const TX: &str = "00000000-0000-0000-0000-000000000005";
 const NIL_ID: &str = "00000000-0000-0000-0000-000000000000";
+
+/// A denial as the policies answer it: no constraints and the deny reason's
+/// `error_code`, which every batchable denial carries.
+fn denial(error_code: &str) -> serde_json::Value {
+    json!({"decision": false, "context": {"constraints": [], "deny_reason": {"error_code": error_code}}})
+}
 const A: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 const B: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
 const C: &str = "cccccccc-cccc-cccc-cccc-cccccccccccc";
@@ -618,9 +625,17 @@ async fn the_selected_policy_preserves_hierarchy_and_narrows_topic_consumption()
                 },
             ),
         ] {
+            // tr-authz rejects the nil subject tenant as invalid input before
+            // the narrowing step, which returns hierarchy denials unchanged;
+            // every other case is a refusal.
+            let error_code = if label == "nil identity receives no grant" {
+                DenyReason::INVALID_REQUEST
+            } else {
+                DenyReason::INSUFFICIENT_PERMISSIONS
+            };
             assert_eq!(
                 gateway.evaluate(identity, operation).await?,
-                json!({"decision": false, "context": {"constraints": []}}),
+                denial(error_code),
                 "{label}"
             );
         }
@@ -712,7 +727,7 @@ async fn verify_write_grants(
             "producer cannot define a consumer group",
             producer,
             define,
-            json!({"decision": false, "context": {"constraints": []}}),
+            denial(DenyReason::INSUFFICIENT_PERMISSIONS),
         ),
         (
             "producer can produce a derived event",
@@ -724,7 +739,7 @@ async fn verify_write_grants(
             "group definer cannot produce an event",
             actor,
             produce,
-            json!({"decision": false, "context": {"constraints": []}}),
+            denial(DenyReason::INSUFFICIENT_PERMISSIONS),
         ),
         (
             "ordinary produce reach includes a child",
@@ -739,7 +754,7 @@ async fn verify_write_grants(
                 tenant: TX,
                 ..reach
             },
-            json!({"decision": false, "context": {"constraints": []}}),
+            denial(DenyReason::INSUFFICIENT_PERMISSIONS),
         ),
         (
             "barrier principal may cross the barrier",
@@ -751,7 +766,7 @@ async fn verify_write_grants(
             "ordinary principal has no barrier right",
             actor,
             across_barrier,
-            json!({"decision": false, "context": {"constraints": []}}),
+            denial(DenyReason::INSUFFICIENT_PERMISSIONS),
         ),
     ] {
         assert_eq!(

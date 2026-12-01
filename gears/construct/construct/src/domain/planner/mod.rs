@@ -14,6 +14,7 @@ mod catalog_test;
 #[cfg(test)]
 mod draft_test;
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod manage_test;
 #[cfg(test)]
 mod processing_test;
