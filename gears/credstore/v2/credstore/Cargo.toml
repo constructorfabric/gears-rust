@@ -70,6 +70,7 @@ inventory = { workspace = true }
 tower = { workspace = true }
 toolkit-db = { workspace = true, features = ["sqlite"] }
 tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
+authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 types-registry-sdk = { workspace = true, features = ["test-util"] }
 # The PostgreSQL migration suite behind `integration`: a real PostgreSQL in a
 # container, since what SQLite accepts PostgreSQL may refuse.

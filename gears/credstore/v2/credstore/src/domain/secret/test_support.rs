@@ -67,6 +67,14 @@ struct MockAuthZResolver;
 
 #[async_trait]
 impl AuthZResolverApi for MockAuthZResolver {
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+
     async fn evaluate(
         &self,
         _ctx: PlatformSecurityContext,
@@ -105,6 +113,14 @@ struct DenyAuthZResolver;
 
 #[async_trait]
 impl AuthZResolverApi for DenyAuthZResolver {
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+
     async fn evaluate(
         &self,
         _ctx: PlatformSecurityContext,
@@ -202,6 +218,14 @@ pub struct TypeAwareAuthZResolver {
 
 #[async_trait]
 impl AuthZResolverApi for TypeAwareAuthZResolver {
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+
     async fn evaluate(
         &self,
         _ctx: PlatformSecurityContext,
@@ -222,6 +246,14 @@ struct OtherTenantAuthZResolver;
 
 #[async_trait]
 impl AuthZResolverApi for OtherTenantAuthZResolver {
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+
     async fn evaluate(
         &self,
         _ctx: PlatformSecurityContext,
@@ -270,6 +302,14 @@ pub struct RecordingAuthZResolver {
 
 #[async_trait]
 impl AuthZResolverApi for RecordingAuthZResolver {
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+
     async fn evaluate(
         &self,
         ctx: PlatformSecurityContext,
@@ -332,6 +372,14 @@ pub struct ActionDenyAuthZResolver {
 
 #[async_trait]
 impl AuthZResolverApi for ActionDenyAuthZResolver {
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+
     async fn evaluate(
         &self,
         _ctx: PlatformSecurityContext,
@@ -376,6 +424,14 @@ pub struct ConstraintsAuthZResolver {
 
 #[async_trait]
 impl AuthZResolverApi for ConstraintsAuthZResolver {
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+
     async fn evaluate(
         &self,
         ctx: PlatformSecurityContext,
@@ -462,6 +518,14 @@ pub struct CountingAuthZResolver {
 
 #[async_trait]
 impl AuthZResolverApi for CountingAuthZResolver {
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+
     async fn evaluate(
         &self,
         ctx: PlatformSecurityContext,
@@ -494,6 +558,14 @@ struct FailAuthZResolver;
 
 #[async_trait]
 impl AuthZResolverApi for FailAuthZResolver {
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+
     async fn evaluate(
         &self,
         _ctx: PlatformSecurityContext,
