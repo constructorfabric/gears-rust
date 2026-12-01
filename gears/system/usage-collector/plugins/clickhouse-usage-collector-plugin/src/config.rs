@@ -191,7 +191,11 @@ pub struct ClickHousePluginConfig {
     /// deployment whose `ClickHouse` version or settings profile makes async
     /// inserts unavailable.
     pub async_insert: bool,
-    /// Whether creates run the dedup pre-read before inserting. Testing only.
+    /// Whether creates run the dedup pre-read before inserting. `false` trades
+    /// the usage-collector idempotency contract for one fewer read per create:
+    /// duplicates are resolved eventually (reads pick the highest `version`,
+    /// merges collapse the rows), so a differing retry replaces the stored
+    /// record instead of returning `IdempotencyConflict`.
     pub dedup_lookup: bool,
     /// `usage_records` retention window in seconds; rows older are deleted via
     /// `ClickHouse` TTL. Must be in `(0, MAX_RETENTION_SECS]`.
