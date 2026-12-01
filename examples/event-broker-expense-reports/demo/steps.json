@@ -1,0 +1,168 @@
+{
+  "names": {
+    "ALICE": "11000000-0000-4000-8000-000000000001",
+    "BOB": "11000000-0000-4000-8000-000000000002",
+    "CARA": "11000000-0000-4000-8000-000000000003",
+    "TENANT_A": "a0000000-0000-4000-8000-000000000001",
+    "TENANT_B": "b0000000-0000-4000-8000-000000000002"
+  },
+  "steps": [
+    {
+      "id": "0",
+      "pattern": "start: every service up, both workers joined their groups",
+      "mode": "standalone",
+      "action": [{ "start": {} }],
+      "prove": [
+        { "service": "reports-worker-1", "message": "worker ready: every tenant consumer joined", "match": { "replica": "reports-worker-1" } },
+        { "service": "reports-worker-2", "message": "worker ready: every tenant consumer joined", "match": { "replica": "reports-worker-2" } }
+      ],
+      "timeout_s": 180
+    },
+    {
+      "id": "1",
+      "pattern": "P5 definitions: the contract is published and the worker prepares its event types",
+      "mode": "standalone",
+      "action": [],
+      "prove": [
+        { "service": "reports-publish-gts", "message": "GTS publication complete", "match": {}, "since": "0" },
+        { "service": "reports-worker-1", "message": "event types prepared", "match": { "tenant": "$TENANT_A" }, "since": "0" },
+        { "service": "reports-worker-1", "message": "event types prepared", "match": { "tenant": "$TENANT_B" }, "since": "0" }
+      ],
+      "timeout_s": 10
+    },
+    {
+      "id": "0a",
+      "pattern": "start (attached): every service ready, one worker restarted",
+      "mode": "attached",
+      "action": [{ "check_ready": {} }, { "compose_restart": { "service": "reports-worker-1" } }],
+      "prove": [
+        { "service": "reports-worker-1", "message": "worker ready: every tenant consumer joined", "match": { "replica": "reports-worker-1" } }
+      ],
+      "timeout_s": 90
+    },
+    {
+      "id": "1a",
+      "pattern": "P5 definitions (attached): the restarted worker prepares its event types",
+      "mode": "attached",
+      "action": [],
+      "prove": [
+        { "service": "reports-worker-1", "message": "event types prepared", "match": { "tenant": "$TENANT_A" }, "since": "0a" },
+        { "service": "reports-worker-1", "message": "event types prepared", "match": { "tenant": "$TENANT_B" }, "since": "0a" }
+      ],
+      "timeout_s": 10
+    },
+    {
+      "id": "2",
+      "pattern": "P2, P1 consumers open: alice and bob read their snapshot and open the feed",
+      "action": [
+        { "open_feed": { "as": "alice" } },
+        { "open_feed": { "as": "bob" } },
+        { "read_activity": { "as": "bob", "keep": "completed" } }
+      ],
+      "prove": [
+        { "service": "reports-api", "message": "feed opened", "match": { "tenant": "$TENANT_A", "owner": "$ALICE" } },
+        { "service": "reports-api", "message": "feed opened", "match": { "tenant": "$TENANT_A", "owner": "$BOB" } }
+      ],
+      "timeout_s": 20
+    },
+    {
+      "id": "3",
+      "pattern": "P3 request: the user publishes the request and the tenant's worker reads it",
+      "action": [{ "post_report": { "as": "alice", "travel_cents": 2000, "meals_cents": 1500, "keep": "r1" } }],
+      "prove": [
+        { "service": "reports-api", "message": "report request published", "match": { "tenant": "$TENANT_A", "owner": "$ALICE" } },
+        { "service": "reports-worker-*", "message": "report request received", "match": { "tenant": "$TENANT_A", "owner": "$ALICE" } }
+      ],
+      "timeout_s": 30
+    },
+    {
+      "id": "4",
+      "pattern": "P8 commit: the report row, the offset and both events committed together",
+      "action": [],
+      "prove": [
+        { "service": "reports-worker-*", "message": "report ready committed", "match": { "tenant": "$TENANT_A", "owner": "$ALICE", "report_id": "$r1" }, "since": "3" }
+      ],
+      "timeout_s": 30
+    },
+    {
+      "id": "5",
+      "pattern": "P2 private: only the owner's feed gets the report, and she reads it",
+      "action": [{ "read_report": { "as": "alice", "report": "$r1", "expect": 200 } }],
+      "prove": [
+        { "service": "reports-api", "message": "report ready sent to the browser", "match": { "tenant": "$TENANT_A", "owner": "$ALICE", "report_id": "$r1" }, "since": "3" },
+        { "service": "reports-api", "message": "report read", "match": { "tenant": "$TENANT_A", "owner": "$ALICE", "report_id": "$r1" } }
+      ],
+      "timeout_s": 20
+    },
+    {
+      "id": "6",
+      "pattern": "P1 tenant-wide: the tenant's other user sees the completion count grow",
+      "action": [{ "read_activity": { "as": "bob" } }],
+      "prove": [
+        { "service": "reports-api", "message": "tenant activity sent to the browser", "match": { "tenant": "$TENANT_A", "owner": "$BOB" }, "since": "3" },
+        { "service": "reports-api", "message": "tenant activity read", "match": { "tenant": "$TENANT_A", "owner": "$BOB", "count": "$completed+1" } }
+      ],
+      "timeout_s": 20
+    },
+    {
+      "id": "7",
+      "pattern": "P4 isolation: a user of another tenant can neither publish into tenant A nor read its report",
+      "action": [
+        {
+          "publish_event": {
+            "as": "cara",
+            "type": "gts.cf.core.events.event.v1~fabrikam.finance.reports.requested.v1~",
+            "subject_tenant": "$TENANT_A",
+            "subject_type": "gts.fabrikam.finance.reports.report.v1~",
+            "data": { "travel_cents": 900, "meals_cents": 100 },
+            "expect": 403
+          }
+        },
+        { "read_report": { "as": "cara", "report": "$r1", "expect": 404 } }
+      ],
+      "prove": [
+        { "service": "event-broker", "message": "canonical error response (client)", "match": { "status": "403", "instance": "\"/event-broker/v1/events\"" } },
+        { "service": "reports-api", "message": "report not found for the caller", "match": { "tenant": "$TENANT_B", "owner": "$CARA", "report_id": "$r1" } }
+      ],
+      "timeout_s": 20
+    },
+    {
+      "id": "8",
+      "pattern": "P6 shared load: both workers of the tenant's group commit reports, each report once",
+      "action": [{ "post_reports": { "as": ["alice", "bob"], "count": 20, "travel_cents": 2000, "meals_cents": 1500, "keep": "s" } }],
+      "prove": [
+        { "service": "reports-worker-*", "message": "report ready committed", "match": { "tenant": "$TENANT_A" }, "ids": ["s"], "times": "exactly_once", "every_service": true }
+      ],
+      "timeout_s": 60
+    },
+    {
+      "id": "9",
+      "pattern": "P7 stop: one worker stops and the other takes over its partitions",
+      "action": [
+        { "compose_stop": { "service": "reports-worker-2" } },
+        { "post_reports": { "as": ["alice"], "count": 5, "travel_cents": 2000, "meals_cents": 1500, "keep": "t" } }
+      ],
+      "prove": [
+        { "service": "reports-worker-1", "message": "worker joined its group", "match": { "replica": "reports-worker-1", "tenant": "$TENANT_A", "partitions": "0, 1, 2, 3, 4, 5, 6, 7" } },
+        { "service": "reports-worker-1", "message": "report ready committed", "match": { "tenant": "$TENANT_A", "owner": "$ALICE" }, "ids": ["t"] }
+      ],
+      "timeout_s": 60
+    },
+    {
+      "id": "10",
+      "pattern": "P7 resume: the worker comes back from its stored offsets; every report committed once and delivered",
+      "action": [
+        { "compose_start": { "service": "reports-worker-2" } },
+        { "wait_for": { "service": "reports-worker-2", "message": "worker ready: every tenant consumer joined", "match": { "replica": "reports-worker-2" } } },
+        { "post_reports": { "as": ["bob"], "count": 5, "travel_cents": 2000, "meals_cents": 1500, "keep": "u" } }
+      ],
+      "prove": [
+        { "service": "reports-worker-2", "message": "resuming partition from the stored offset", "match": { "replica": "reports-worker-2", "tenant": "$TENANT_A" } },
+        { "service": "reports-worker-*", "message": "report ready committed", "match": { "tenant": "$TENANT_A", "owner": "$BOB" }, "ids": ["u"] },
+        { "service": "reports-api", "message": "report ready sent to the browser", "match": { "tenant": "$TENANT_A" }, "ids": ["s", "t", "u"], "since": "8" },
+        { "service": "reports-worker-*", "message": "report ready committed", "match": { "tenant": "$TENANT_A" }, "ids": ["s", "t", "u"], "times": "exactly_once", "since": "8" }
+      ],
+      "timeout_s": 90
+    }
+  ]
+}

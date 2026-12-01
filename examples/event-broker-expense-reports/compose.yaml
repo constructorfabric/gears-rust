@@ -1,0 +1,246 @@
+name: event-broker-expense-reports
+
+# The secrets come from .env next to this file (git-ignored); Compose refuses
+# to start when one is unset. The TLS files come from ./certs.sh.
+
+# What every Rust service shares: the image, the configuration files and the
+# local CA, mounted read-only.
+x-rust: &rust
+  image: event-broker-expense-reports:dev
+  pull_policy: never
+  volumes:
+    - ./config:/app/config:ro
+    - ./.certs/ca.pem:/app/certs/ca.pem:ro
+
+# Every Rust service but flight-control: the home directory, the Directory's
+# address and the platform secret.
+x-platform-env: &platform-env
+  APP__SERVER__HOME_DIR: /data
+  TOOLKIT_DIRECTORY_ENDPOINT: http://flight-control:50051
+  APP__OOP_HTTP__INTERNAL_AUTH__SECRET: ${TOOLKIT_INTERNAL_SECRET:?set in .env}
+
+# A service that does not answer within about 3 minutes of starting (90 checks
+# 2 s apart) is marked unhealthy, and the services that wait for it are not
+# started. A bound on a start that failed, not a latency target.
+x-healthcheck-bound: &healthcheck-bound
+  interval: 2s
+  timeout: 3s
+  retries: 90
+
+services:
+  # The identity provider: realm `expense-reports` from keycloak/realm.json and
+  # realm `foreign` from keycloak/foreign-realm.json, imported when the
+  # container is created (development mode, built-in store;
+  # `docker compose down` resets it). Every token says
+  # `iss: https://localhost:8443/realms/<realm>`, the URL the browser uses;
+  # containers read discovery on https://keycloak:8443, which lists its
+  # back-channel endpoints (token, keys) on that same host.
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?set in .env}
+      KC_HOSTNAME: https://localhost:8443
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      # Development mode still opens plain HTTP on 8080 inside the Compose
+      # network (not published); every configured URL is https on 8443.
+      KC_HTTP_ENABLED: "false"
+      KC_HTTPS_CERTIFICATE_FILE: /opt/keycloak/conf/tls/keycloak.pem
+      KC_HTTPS_CERTIFICATE_KEY_FILE: /opt/keycloak/conf/tls/keycloak-key.pem
+      KC_HEALTH_ENABLED: "true"
+      # Plain HTTP on the management port (9000, not published), so the
+      # healthcheck below needs no TLS client: the image has no curl.
+      KC_HTTP_MANAGEMENT_SCHEME: http
+      # Filled into the realm files' ${...} placeholders at import.
+      ALICE_PASSWORD: ${ALICE_PASSWORD:?set in .env}
+      BOB_PASSWORD: ${BOB_PASSWORD:?set in .env}
+      CARA_PASSWORD: ${CARA_PASSWORD:?set in .env}
+      WORKER_A_CLIENT_SECRET: ${WORKER_A_CLIENT_SECRET:?set in .env}
+      WORKER_B_CLIENT_SECRET: ${WORKER_B_CLIENT_SECRET:?set in .env}
+    volumes:
+      - ./keycloak/realm.json:/opt/keycloak/data/import/realm.json:ro
+      - ./keycloak/foreign-realm.json:/opt/keycloak/data/import/foreign-realm.json:ro
+      - ./.certs/keycloak.pem:/opt/keycloak/conf/tls/keycloak.pem:ro
+      - ./.certs/keycloak-key.pem:/opt/keycloak/conf/tls/keycloak-key.pem:ro
+    ports:
+      - "127.0.0.1:8443:8443"
+    healthcheck:
+      # GET /health/ready over bash's /dev/tcp; ready answers 200.
+      test:
+        - CMD
+        - bash
+        - -c
+        - 'exec 3<>/dev/tcp/127.0.0.1/9000 && printf "GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3 && read -r status <&3 && [[ "$$status" == "HTTP/1.1 200"* ]]'
+      interval: 5s
+      timeout: 3s
+      retries: 60
+
+  # Two databases on one server: `reports` for the reports service and
+  # `types_registry` for flight-control's types registry, made by
+  # postgres/init.sh the first time the data volume is initialized. The
+  # healthcheck goes over TCP, which the image's init server does not listen
+  # on, so the server is healthy only after init.sh ran.
+  postgres:
+    image: postgres:18.6-alpine@sha256:9ba53c7d41ea093baf5c1ba635ba5434c4f979880527d49bb7d9237d3193085b
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      REPORTS_DB_PASSWORD: ${REPORTS_DB_PASSWORD:?set in .env}
+      TYPES_REGISTRY_DB_PASSWORD: ${TYPES_REGISTRY_DB_PASSWORD:?set in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./postgres/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      <<: *healthcheck-bound
+
+  # Every Rust process runs from one image, built from ./Dockerfile by this
+  # service alone; the others name the same tag and never pull it.
+  # flight-control is the control plane: the Directory every other process
+  # registers with, and the types registry they publish to and read from.
+  flight-control:
+    <<: *rust
+    build:
+      context: ../..
+      dockerfile: examples/event-broker-expense-reports/Dockerfile
+    pull_policy: build
+    command: ["/app/flight-control", "--config", "/app/config/flight-control.yaml", "run"]
+    environment:
+      APP__SERVER__HOME_DIR: /data
+      APP__GEARS__GRPC_HUB__CONFIG__INTERNAL_AUTH__SECRET: ${TOOLKIT_INTERNAL_SECRET:?set in .env}
+      APP__GEARS__API_GATEWAY__CONFIG__INTERNAL_AUTH__SECRET: ${TOOLKIT_INTERNAL_SECRET:?set in .env}
+      TYPES_REGISTRY_DB_PASSWORD: ${TYPES_REGISTRY_DB_PASSWORD:?set in .env}
+    depends_on:
+      keycloak: { condition: service_healthy }
+      postgres: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:8087:8087"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8087/readyz"]
+      <<: *healthcheck-bound
+
+  # The platform processes the broker needs: the cluster it coordinates
+  # through, and the policy process that authorizes every broker and reports
+  # request.
+  cluster:
+    <<: *rust
+    command: ["/app/cluster-oop", "--config", "/app/config/cluster.yaml"]
+    environment:
+      <<: *platform-env
+      APP__GEARS__GRPC_HUB__CONFIG__INTERNAL_AUTH__SECRET: ${TOOLKIT_INTERNAL_SECRET:?set in .env}
+    depends_on:
+      flight-control: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8090/readyz"]
+      <<: *healthcheck-bound
+
+  policy:
+    <<: *rust
+    command: ["/app/event-broker-expense-reports-policy", "--config", "/app/config/policy.yaml"]
+    environment:
+      <<: *platform-env
+    depends_on:
+      flight-control: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8082/readyz"]
+      <<: *healthcheck-bound
+
+  # The publication order, as one-shot jobs: the broker's event base types
+  # first, then the reports contract that derives from them (a contract
+  # document whose parent is missing stays pending), and the broker starts
+  # only after both, so its first load of the type specifications already
+  # holds the contract.
+  event-broker-publish-gts:
+    <<: *rust
+    command: ["/app/cf-gears-event-broker-server", "--config", "/app/config/event-broker.yaml", "publish-gts", "--registry", "http://flight-control:8087"]
+    environment:
+      <<: *platform-env
+    depends_on:
+      flight-control: { condition: service_healthy }
+
+  reports-publish-gts:
+    <<: *rust
+    command: ["/app/event-broker-expense-reports-service", "--config", "/app/config/service.yaml", "publish-gts", "--registry", "http://flight-control:8087"]
+    environment:
+      <<: *platform-env
+    depends_on:
+      event-broker-publish-gts: { condition: service_completed_successfully }
+
+  event-broker:
+    <<: *rust
+    command: ["/app/cf-gears-event-broker-server", "--config", "/app/config/event-broker.yaml", "run"]
+    environment:
+      <<: *platform-env
+    volumes:
+      - ./config:/app/config:ro
+      - ./.certs/ca.pem:/app/certs/ca.pem:ro
+      - broker-data:/data
+    depends_on:
+      cluster: { condition: service_healthy }
+      policy: { condition: service_healthy }
+      reports-publish-gts: { condition: service_completed_successfully }
+    ports:
+      - "127.0.0.1:8081:8081"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8081/readyz"]
+      <<: *healthcheck-bound
+
+  # The reports service: its migrations as a one-shot job, then one api pod
+  # (the page and /reports/v1) and two worker pods. The second worker starts
+  # after the first is ready, so the two join their consumer groups one after
+  # the other.
+  reports-migrate:
+    <<: *rust
+    command: ["/app/event-broker-expense-reports-service", "--config", "/app/config/service.yaml", "migrate"]
+    environment:
+      <<: *platform-env
+      REPORTS_DATABASE_URL: postgres://reports:${REPORTS_DB_PASSWORD:?set in .env}@postgres:5432/reports
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  reports-api:
+    <<: *rust
+    command: ["/app/event-broker-expense-reports-service", "--config", "/app/config/service.yaml", "run"]
+    environment:
+      <<: *platform-env
+      REPORTS_DATABASE_URL: postgres://reports:${REPORTS_DB_PASSWORD:?set in .env}@postgres:5432/reports
+    depends_on: &reports-depends-on
+      reports-migrate: { condition: service_completed_successfully }
+      event-broker: { condition: service_healthy }
+      policy: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck: &reports-healthcheck
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8080/readyz"]
+      <<: *healthcheck-bound
+
+  reports-worker-1:
+    <<: *rust
+    command: ["/app/event-broker-expense-reports-service", "--config", "/app/config/service-worker.yaml", "run"]
+    environment:
+      <<: *platform-env
+      REPORTS_DATABASE_URL: postgres://reports:${REPORTS_DB_PASSWORD:?set in .env}@postgres:5432/reports
+      REPLICA_ID: reports-worker-1
+      APP__OOP_HTTP__ADVERTISE_URI: http://reports-worker-1:8080
+      WORKER_A_CLIENT_SECRET: ${WORKER_A_CLIENT_SECRET:?set in .env}
+      WORKER_B_CLIENT_SECRET: ${WORKER_B_CLIENT_SECRET:?set in .env}
+    depends_on: *reports-depends-on
+    healthcheck: *reports-healthcheck
+
+  reports-worker-2:
+    <<: *rust
+    command: ["/app/event-broker-expense-reports-service", "--config", "/app/config/service-worker.yaml", "run"]
+    environment:
+      <<: *platform-env
+      REPORTS_DATABASE_URL: postgres://reports:${REPORTS_DB_PASSWORD:?set in .env}@postgres:5432/reports
+      REPLICA_ID: reports-worker-2
+      APP__OOP_HTTP__ADVERTISE_URI: http://reports-worker-2:8080
+      WORKER_A_CLIENT_SECRET: ${WORKER_A_CLIENT_SECRET:?set in .env}
+      WORKER_B_CLIENT_SECRET: ${WORKER_B_CLIENT_SECRET:?set in .env}
+    depends_on:
+      reports-worker-1: { condition: service_healthy }
+    healthcheck: *reports-healthcheck
+
+volumes:
+  postgres-data:
+  broker-data:

@@ -1,0 +1,75 @@
+# The ignore file of ./Dockerfile; it replaces the repository's .dockerignore
+# for this one build. That file's patterns match at the context root only, and
+# this build sends the whole repository while .env and the TLS key sit inside
+# this example. So every line of it is kept, and the secret and build-output
+# names below are also written in `**/` form, which matches at any depth.
+# `data` and `logs` stay root-only: at any depth they would drop source
+# directories.
+
+# Build artifacts
+target
+**/target
+*.rlib
+**/*.rlib
+
+# Venvs and Python garbage
+.venv
+**/.venv
+**/__pycache__
+*.pyc
+**/*.pyc
+
+# Node and frontend
+node_modules
+**/node_modules
+dist
+**/dist
+.build
+
+# VCS
+.git
+.gitignore
+.github
+
+# Local data and logs
+data
+logs
+*.log
+**/*.log
+
+# IDE
+.vscode
+.idea
+*.iml
+
+# Test artifacts
+testing/e2e/.pytest_cache
+.testing-cache
+
+# Secrets and credentials
+*.pem
+**/*.pem
+*.key
+**/*.key
+*.crt
+**/*.crt
+*.p12
+**/*.p12
+*.pfx
+**/*.pfx
+id_rsa*
+**/id_rsa*
+id_ed25519*
+**/id_ed25519*
+.ssh
+**/.ssh
+.env
+**/.env
+.env.*
+**/.env.*
+.aws
+**/.aws
+.gcloud
+**/.gcloud
+.kube
+**/.kube

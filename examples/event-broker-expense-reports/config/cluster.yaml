@@ -1,0 +1,38 @@
+# The cluster process's whole configuration: the stock `cluster-oop` binary
+# (gears/system/cluster/cluster), the cluster gear and its gRPC hub, run out of
+# process. The event broker coordinates through it (cache, lock, leader,
+# profile) on the gRPC listener below.
+#
+# No secret is in this file. The platform secret arrives as
+# APP__OOP_HTTP__INTERNAL_AUTH__SECRET for the HTTP listener and as
+# APP__GEARS__GRPC_HUB__CONFIG__INTERNAL_AUTH__SECRET for the hub (the `APP__`
+# environment layer maps the gear-name segment's `_` to `-`,
+# libs/toolkit/src/bootstrap/config/mod.rs, `remap_gear_env_key`).
+
+# The process's HTTP listener (probes) and how it registers in the Directory
+# (libs/toolkit/src/bootstrap/config/mod.rs, `OopHttpConfig`).
+oop_http:
+  listen_addr: "0.0.0.0:8090"
+  advertise_uri: "http://cluster:8090"
+  internal_auth:
+    provider: shared_secret
+    peer_name: platform
+
+gears:
+  # The listener of the coordination services; a process that links the
+  # cluster gear must configure it (gears/system/cluster/cluster/README.md).
+  grpc-hub:
+    config:
+      listen_addr: "0.0.0.0:9090"
+      internal_auth:
+        provider: shared_secret
+        peer_name: platform
+      internal_auth_enforcement: required
+
+  cluster:
+    config:
+      profiles:
+        # The broker's profile
+        # (gears/system/event-broker/event-broker/src/domain/cluster.rs:26).
+        event-broker:
+          cache: { provider: standalone }
