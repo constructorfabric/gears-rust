@@ -21,7 +21,7 @@ use uuid::Uuid;
 use super::pipeline::{MANAGE_BUDGET, assemble};
 use crate::config::{CategoryCheckConfig, ConstructConfig};
 use crate::domain::model_client::{
-    ModelClient, ModelError, ModelOutput, ModelRequest, ModelResponse, ToolCall,
+    Message, ModelClient, ModelError, ModelOutput, ModelRequest, ModelResponse, ToolCall,
 };
 use crate::domain::profile::Category;
 use crate::domain::profile_read::OriginKind;
@@ -972,46 +972,51 @@ async fn a_tenant_the_platform_deleted_leaves_construct_and_graph_storage_throug
     assert!(kept.contains(&staying.tenant_id));
 }
 
-/// A model that learns the story's message: Priya works on the project and promised to send a script.
-fn learns_priya() -> Arc<Scripted> {
+/// The tool calls that learn the story's message: Priya works on the project and promised to send a script by Friday.
+fn priya_calls() -> Vec<ToolCall> {
     let call = |id: &str, name: &str, arguments: serde_json::Value| ToolCall {
         id: id.to_owned(),
         name: name.to_owned(),
         arguments,
     };
+    vec![
+        call(
+            "c1",
+            "add",
+            json!({ "kind": "person", "value": { "name": "Priya Shah", "space": "work" }, "confidence": 1.0 }),
+        ),
+        call(
+            "c2",
+            "add",
+            json!({ "kind": "project", "value": { "name": "Construct Browser onboarding" }, "confidence": 1.0 }),
+        ),
+        call(
+            "c3",
+            "link",
+            json!({ "kind": "works_on", "from": 1, "to": 2, "confidence": 1.0 }),
+        ),
+        call(
+            "c4",
+            "add",
+            json!({
+                "kind": "commitment",
+                "value": { "kind": "promise", "text": "send the interview script", "due": "2026-09-11" },
+                "owner": 2,
+                "confidence": 1.0
+            }),
+        ),
+        call(
+            "c5",
+            "link",
+            json!({ "kind": "owner", "from": 3, "to": 1, "confidence": 1.0 }),
+        ),
+    ]
+}
+
+/// A model that learns the story's message.
+fn learns_priya() -> Arc<Scripted> {
     Arc::new(Scripted(Mutex::new(VecDeque::from([
-        answer(ModelOutput::ToolCalls(vec![
-            call(
-                "c1",
-                "add",
-                json!({ "kind": "person", "value": { "name": "Priya Shah", "space": "work" }, "confidence": 1.0 }),
-            ),
-            call(
-                "c2",
-                "add",
-                json!({ "kind": "project", "value": { "name": "Construct Browser onboarding" }, "confidence": 1.0 }),
-            ),
-            call(
-                "c3",
-                "link",
-                json!({ "kind": "works_on", "from": 1, "to": 2, "confidence": 1.0 }),
-            ),
-            call(
-                "c4",
-                "add",
-                json!({
-                    "kind": "commitment",
-                    "value": { "kind": "promise", "text": "send the interview script" },
-                    "owner": 2,
-                    "confidence": 1.0
-                }),
-            ),
-            call(
-                "c5",
-                "link",
-                json!({ "kind": "owner", "from": 3, "to": 1, "confidence": 1.0 }),
-            ),
-        ])),
+        answer(ModelOutput::ToolCalls(priya_calls())),
         answer(ModelOutput::Text(
             "Added Priya, the project and the promise.".to_owned(),
         )),
@@ -1098,6 +1103,10 @@ async fn a_message_is_learned_as_linked_nodes_shown_in_one_call_and_forgotten_wi
     };
     let (priya, project, promise) = (node("person"), node("project"), node("commitment"));
     assert_eq!(promise.owner.as_ref(), Some(&project.node_key));
+    assert_eq!(
+        promise.value["due"], "2026-09-11",
+        "the promise keeps its due date"
+    );
     // The tool is the connector that sent the message; the message is the record.
     assert_eq!(project.learned[0].message.as_deref(), Some("chat/t/1"));
 
@@ -1518,4 +1527,343 @@ async fn a_named_close_that_fails_once_is_closed_by_the_sweep_and_the_delete_is_
         learned.closed_as_deleted_by(&learned.project),
     );
     assert_eq!(closers, (Some(learned.subject), Some(learned.subject)));
+}
+
+/// A model that plays the story's two messages by what the profile shows it, so the test proves what the pipeline
+/// does with a model's calls, not what a model extracts (the eval cases in `tests/eval/linked.json` do that). The
+/// first message teaches Priya, the project and a promise. The second names the same person and project again, so it
+/// tries to add them and then adds a promise to the nodes the profile holds. What it cannot read it records in
+/// `problems` and refuses, so the test reports it instead of timing out.
+struct Reactive {
+    problems: Arc<Mutex<Vec<String>>>,
+}
+
+impl Reactive {
+    /// The profile's numbered lines: the number and the text after it.
+    fn lines(profile: &str) -> Vec<(usize, &str)> {
+        profile
+            .lines()
+            .filter_map(|line| {
+                let (number, text) = line.split_once(". ")?;
+                Some((number.parse().ok()?, text))
+            })
+            .collect()
+    }
+
+    /// The number of the profile line whose text starts with `needle`.
+    fn line(lines: &[(usize, &str)], needle: &str) -> Option<usize> {
+        lines
+            .iter()
+            .find_map(|(number, text)| text.starts_with(needle).then_some(*number))
+    }
+
+    fn calls(profile: &str) -> Result<Vec<ToolCall>, String> {
+        let call = |id: &str, name: &str, arguments: serde_json::Value| ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            arguments,
+        };
+        let lines = Self::lines(profile);
+        let (Some(priya), Some(project)) = (
+            Self::line(&lines, "person: "),
+            Self::line(&lines, "project: "),
+        ) else {
+            return if lines.is_empty() {
+                Ok(priya_calls())
+            } else {
+                Err(format!(
+                    "the profile shows no person and project: {profile}"
+                ))
+            };
+        };
+        // The nodes this plan adds are numbered after every line of the profile.
+        let next = lines.iter().map(|(number, _)| *number).max().unwrap_or(0) + 1;
+        Ok(vec![
+            call(
+                "d1",
+                "add",
+                json!({ "kind": "person", "value": { "name": "Priya Shah", "space": "work" }, "confidence": 1.0 }),
+            ),
+            call(
+                "d2",
+                "add",
+                json!({ "kind": "project", "value": { "name": "Construct Browser onboarding" }, "confidence": 1.0 }),
+            ),
+            call(
+                "d3",
+                "add",
+                json!({
+                    "kind": "commitment",
+                    "value": { "kind": "promise", "text": "review the draft", "due": "2026-09-14" },
+                    "owner": project,
+                    "confidence": 1.0
+                }),
+            ),
+            call(
+                "d4",
+                "link",
+                json!({ "kind": "owner", "from": next, "to": priya, "confidence": 1.0 }),
+            ),
+        ])
+    }
+}
+
+#[async_trait]
+impl ModelClient for Reactive {
+    async fn complete(
+        &self,
+        _ctx: &SecurityContext,
+        request: &ModelRequest,
+    ) -> Result<ModelResponse, ModelError> {
+        if request
+            .messages
+            .iter()
+            .any(|message| matches!(message, Message::ToolResult { .. }))
+        {
+            return Ok(answer(ModelOutput::Text(
+                "The plan is complete.".to_owned(),
+            )));
+        }
+        let refuse = |why: String| {
+            self.problems.lock().unwrap().push(why.clone());
+            Err(ModelError::InvalidRequest(why))
+        };
+        let Some(shown) = request.messages.iter().find_map(|message| match message {
+            Message::User(text) if text.contains("<profile>") => Some(text.as_str()),
+            _ => None,
+        }) else {
+            return refuse("the planner showed no profile".to_owned());
+        };
+        let profile = shown
+            .split("<profile>")
+            .nth(1)
+            .and_then(|rest| rest.split("</profile>").next())
+            .unwrap_or_default();
+        match Self::calls(profile) {
+            Ok(calls) => Ok(answer(ModelOutput::ToolCalls(calls))),
+            Err(why) => refuse(why),
+        }
+    }
+}
+
+/// An assembled pipeline whose worker runs over `model`, and the connector that sends one subject's messages.
+struct Running {
+    pipeline: super::pipeline::Pipeline,
+    intake: crate::api::rest::types::ConcreteIntake,
+    connector: SecurityContext,
+    reader: SecurityContext,
+    tenant: Uuid,
+    subject: Uuid,
+    problems: Arc<Mutex<Vec<String>>>,
+    cancel: CancellationToken,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl Running {
+    async fn start(model: Arc<dyn ModelClient>, problems: Arc<Mutex<Vec<String>>>) -> Self {
+        let db = inmem_db().await;
+        let cfg = ConstructConfig {
+            processing_identity: Some(Uuid::new_v4()),
+            processing: unchecked_processing(),
+            profile_category_check: Some(CategoryCheckConfig::OneCall),
+            ..ConstructConfig::default()
+        }
+        .validated()
+        .unwrap();
+        let mut pipeline = assemble(
+            &cfg,
+            Some(model),
+            fake_graph_storage(),
+            Arc::new(settings_service(&db, Arc::new(AllowResolver), true)),
+            Arc::new(crate::test_support::MemoryReviews::default()),
+            crate::test_support::deletion_tables(&db),
+            PolicyEnforcer::new(Arc::new(AllowResolver)),
+            Arc::new(crate::test_support::NoTenantResolver),
+        )
+        .expect("the pipeline assembles");
+        let worker = pipeline.worker.take().expect("processing is wired");
+        let intake = IntakeFixture {
+            hand_off_to: Some(Arc::clone(&pipeline.hand_off)),
+            ..IntakeFixture::default()
+        }
+        .build(&db);
+        let (tenant, subject) = (Uuid::new_v4(), Uuid::new_v4());
+        let cancel = CancellationToken::new();
+        let worker = tokio::spawn(worker.run(cancel.clone()));
+        Self {
+            pipeline,
+            intake,
+            connector: in_tenant(Uuid::new_v4()),
+            reader: in_tenant(tenant),
+            tenant,
+            subject,
+            problems,
+            cancel,
+            worker,
+        }
+    }
+
+    /// The connector sends a chat message with this provenance.
+    async fn submit(&self, provenance: &str) {
+        self.intake
+            .submit(
+                &self.connector,
+                self.tenant,
+                chat_record(self.subject, provenance, "v1"),
+            )
+            .await
+            .expect("intake answers");
+    }
+
+    /// The profile once it holds `facts` nodes; the model's complaints if it does not within 30 seconds.
+    async fn until(&self, facts: usize) -> crate::domain::profile_read::ProfileView {
+        let read_back = async {
+            loop {
+                let view = self
+                    .pipeline
+                    .profile
+                    .read(&self.reader, None, self.subject)
+                    .await
+                    .unwrap();
+                let held: usize = view.categories.iter().map(|group| group.facts.len()).sum();
+                if held >= facts {
+                    return view;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), read_back)
+            .await
+            .unwrap_or_else(|elapsed| {
+                panic!(
+                    "the record is not processed ({elapsed}); the model said: {:?}",
+                    self.problems.lock().unwrap()
+                )
+            })
+    }
+
+    async fn stop(self) -> (super::pipeline::Pipeline, SecurityContext, Uuid) {
+        self.cancel.cancel();
+        self.worker.await.unwrap();
+        (self.pipeline, self.reader, self.subject)
+    }
+}
+
+/// The nodes of one kind in a profile view.
+fn nodes_of(
+    view: &crate::domain::profile_read::ProfileView,
+    kind: &str,
+) -> Vec<crate::domain::profile_read::StoredFact> {
+    view.categories
+        .iter()
+        .find(|group| group.category.name() == kind)
+        .map(|group| group.facts.clone())
+        .unwrap_or_default()
+}
+
+/// The nodes on the far end of `node`'s links of one kind, each with the direction the link has from `node`.
+fn linked(
+    details: &crate::domain::profile_read::NodeDetails,
+    link: &str,
+) -> Vec<(
+    crate::domain::plan::NodeKey,
+    crate::domain::profile_read::LinkDirection,
+)> {
+    let mut found: Vec<_> = details
+        .neighbours
+        .iter()
+        .filter(|group| group.link == link)
+        .flat_map(|group| &group.neighbours)
+        .map(|neighbour| (neighbour.node.node_key.clone(), neighbour.direction))
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+// The model is scripted: this proves what the pipeline stores from a model's calls and that a repeat adds to the
+// nodes it names instead of duplicating them. What a real model extracts from a message is the eval cases' job.
+#[tokio::test]
+async fn a_second_scripted_message_naming_the_same_person_and_project_adds_to_them_without_a_second_node()
+ {
+    use crate::domain::profile_read::LinkDirection::{In, Out};
+
+    let problems = Arc::new(Mutex::new(Vec::new()));
+    let run = Running::start(
+        Arc::new(Reactive {
+            problems: Arc::clone(&problems),
+        }),
+        problems,
+    )
+    .await;
+
+    // The first message teaches Priya, the project and a promise they own: what the story's example needs.
+    run.submit("chat/t/1").await;
+    let first = run.until(3).await;
+    let (priya, project, promise) = (
+        nodes_of(&first, "person").remove(0),
+        nodes_of(&first, "project").remove(0),
+        nodes_of(&first, "commitment").remove(0),
+    );
+    // What the story's message gives, and where each node came from: the connector that sent it, and the message.
+    let tool = run.connector.subject_id().to_string();
+    assert_eq!(priya.value["name"], "Priya Shah");
+    assert_eq!(project.value["name"], "Construct Browser onboarding");
+    assert_eq!(promise.value["kind"], "promise");
+    assert_eq!(promise.value["text"], "send the interview script");
+    assert_eq!(promise.value["due"], "2026-09-11");
+    assert_eq!(promise.owner.as_ref(), Some(&project.node_key));
+    for held in [&priya, &project, &promise] {
+        let [learned] = held.learned.as_slice() else {
+            panic!("one source, got {held:?}");
+        };
+        assert_eq!(learned.tool, tool, "the connector that sent the message");
+        assert_eq!(learned.message.as_deref(), Some("chat/t/1"));
+    }
+
+    // The second message names Priya and the project again: no second node of either, one more promise.
+    run.submit("chat/t/2").await;
+    let second = run.until(4).await;
+    let (pipeline, reader, subject) = run.stop().await;
+    assert_eq!(nodes_of(&second, "person").len(), 1, "{second:?}");
+    assert_eq!(nodes_of(&second, "project").len(), 1, "{second:?}");
+    let promises = nodes_of(&second, "commitment");
+    assert_eq!(promises.len(), 2, "{second:?}");
+    assert!(
+        promises
+            .iter()
+            .all(|p| p.owner.as_ref() == Some(&project.node_key)),
+        "both promises belong to the one project"
+    );
+    let newer = promises
+        .iter()
+        .find(|p| p.value["text"] == "review the draft")
+        .expect("the second message's promise");
+    assert_eq!(newer.value["due"], "2026-09-14");
+    assert_eq!(newer.learned[0].message.as_deref(), Some("chat/t/2"));
+    // The first promise, as the second profile stores it, still comes from the first message.
+    let first_promise = promises
+        .iter()
+        .find(|p| p.node_key == promise.node_key)
+        .expect("the first promise is still stored");
+    let sources: Vec<_> = first_promise
+        .learned
+        .iter()
+        .map(|learned| (learned.tool.as_str(), learned.message.as_deref()))
+        .collect();
+    assert_eq!(sources, [(tool.as_str(), Some("chat/t/1"))]);
+    assert_eq!(newer.learned[0].tool, tool);
+
+    // Priya works on the one project, and owns both promises: each link points the way the schema says.
+    let details = pipeline
+        .profile
+        .read_node(&reader, None, subject, &priya.node_key)
+        .await
+        .unwrap();
+    assert_eq!(
+        linked(&details, "works_on"),
+        [(project.node_key.clone(), Out)]
+    );
+    let mut owned = vec![(promise.node_key.clone(), In), (newer.node_key.clone(), In)];
+    owned.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(linked(&details, "owner"), owned);
 }
