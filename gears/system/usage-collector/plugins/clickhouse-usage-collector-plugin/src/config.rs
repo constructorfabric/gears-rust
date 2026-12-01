@@ -232,7 +232,10 @@ pub struct ClickHouseClusterConfig {
     /// macros: `/clickhouse/tables/{shard}/{database}/{table}`. Rendered as
     /// the engine's first argument, with `{replica}` as the replica name.
     /// It must contain `{shard}`, so each shard is its own replica set, and
-    /// `{table}` or `{uuid}`, so the two tables do not share a path. Unset
+    /// `{table}` or `{uuid}`, so the two tables do not share a path. It must
+    /// not contain `{replica}` or `{server_uuid}`, which differ per replica;
+    /// any other custom macro must resolve to the same value on every replica
+    /// of a shard. Unset
     /// leaves the server's `default_replica_path` / `default_replica_name`.
     /// Read when the tables are created; startup validation does not compare
     /// it with an existing table's path.
@@ -313,6 +316,15 @@ fn validate_zoo_path(path: &str) -> Result<(), String> {
              without it both local tables would share one Keeper path"
         ));
     }
+    for per_server in ["{replica}", "{server_uuid}"] {
+        if path.contains(per_server) {
+            return Err(format!(
+                "cluster.zoo_path = `{path}` must not contain `{per_server}`: it differs on \
+                 every replica, so each replica would get its own Keeper path and none \
+                 would replicate"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -335,7 +347,7 @@ impl ClickHouseClusterConfig {
     /// `ClickHouse` identifier, two local tables sharing a name, a local table
     /// named after a table the plugin creates itself, a `zoo_path` that is not
     /// an absolute path of plain characters containing `{shard}` and `{table}`
-    /// or `{uuid}`, an `insert_quorum` that is neither `auto` nor a positive
+    /// or `{uuid}` and neither `{replica}` nor `{server_uuid}`, an `insert_quorum` that is neither `auto` nor a positive
     /// integer, or a zero migration statement timeout.
     fn validate(&self) -> Result<(), String> {
         for (field, value) in [

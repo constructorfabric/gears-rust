@@ -476,6 +476,8 @@ fn cluster_zoo_path_rejects_a_colliding_or_unsafe_path() {
         ("clickhouse/{shard}/{table}", "absolute"),
         ("/clickhouse/{database}/{table}", "{shard}"),
         ("/clickhouse/{shard}/{database}", "{table}"),
+        ("/clickhouse/{shard}/{replica}/{table}", "{replica}"),
+        ("/clickhouse/{shard}/{server_uuid}/{table}", "{server_uuid}"),
         ("/clickhouse/{shard}/{table}'", "may only contain"),
         ("/clickhouse/{shard}/{table} x", "may only contain"),
         (r"/clickhouse/{shard}/{table}\\", "may only contain"),
