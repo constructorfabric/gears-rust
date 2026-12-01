@@ -5,6 +5,7 @@ use bytes::Bytes;
 use secrecy::ExposeSecret;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use toolkit_auth::{HttpClientBuilderExt, TokenProvider};
 use toolkit_canonical_errors::{CanonicalError, Problem};
 use toolkit_http::{HttpClient, HttpClientBuilder, HttpResponse, RequestBuilder};
 use toolkit_security::SecurityContext;
@@ -55,12 +56,31 @@ fn request_timeout(sync_wait: std::time::Duration) -> std::time::Duration {
 }
 
 /// Builds an [`HttpClient`] whose per-request timeout bounds the time to the
-/// response head.
-fn build_http(timeout: std::time::Duration) -> Result<HttpClient, EventBrokerError> {
-    HttpClientBuilder::new()
-        .timeout(timeout)
+/// response head. Under [`Bearer::FromProvider`] the client's auth layer sets the
+/// provider's current token on every request it sends, each retry included. The
+/// layer waits for that token before the timeout starts, so a slow or failing
+/// identity provider can hold a call longer than the timeout; a token failure is a
+/// transport error, which the client retries on idempotent requests.
+fn build_http(
+    timeout: std::time::Duration,
+    bearer: &Bearer,
+) -> Result<HttpClient, EventBrokerError> {
+    let builder = HttpClientBuilder::new().timeout(timeout);
+    let builder = match bearer {
+        Bearer::FromContext => builder,
+        Bearer::FromProvider(provider) => builder.with_bearer_auth(provider.clone()),
+    };
+    builder
         .build()
         .map_err(|err| EventBrokerError::Transport(err.to_string()))
+}
+
+/// Where every request's bearer comes from.
+enum Bearer {
+    /// The bearer of the call's `SecurityContext`, when it carries one.
+    FromContext,
+    /// The provider's current token, on every request; the context's bearer is never sent.
+    FromProvider(TokenProvider),
 }
 
 /// Wire framing for the delivery stream.
@@ -95,6 +115,8 @@ pub struct RestBroker {
     /// ceiling, so a client asking for more than the broker allows simply gets the
     /// broker's maximum.
     sync_wait: std::time::Duration,
+    /// Where each request's bearer comes from; [`http`](Self::http) is built for it.
+    bearer: Bearer,
 }
 
 impl RestBroker {
@@ -109,11 +131,12 @@ impl RestBroker {
         // `publish.max_wait_secs`, so this is an upper bound, not a demand.
         let sync_wait = std::time::Duration::from_secs(30);
         Ok(Self {
-            http: build_http(request_timeout(sync_wait))?,
+            http: build_http(request_timeout(sync_wait), &Bearer::FromContext)?,
             base_url: base_url.into(),
             framing: StreamTransport::default(),
             debug: false,
             sync_wait,
+            bearer: Bearer::FromContext,
         })
     }
 
@@ -126,8 +149,31 @@ impl RestBroker {
     /// [`EventBrokerError::Transport`] if the rebuilt HTTP client cannot be
     /// constructed.
     pub fn with_sync_wait(mut self, wait: std::time::Duration) -> Result<Self, EventBrokerError> {
-        self.http = build_http(request_timeout(wait))?;
+        self.http = build_http(request_timeout(wait), &self.bearer)?;
         self.sync_wait = wait;
+        Ok(self)
+    }
+
+    /// Sends a bearer from `provider` on every request instead of the call's context's:
+    /// each unary call, each retry attempt, each stream connect and reconnect. The
+    /// provider keeps its token fresh, so a long-running service never sends an expired
+    /// one, although the SDK keeps one context per consumer and per producer.
+    ///
+    /// Such a client speaks for the provider's one identity. Build one per service
+    /// client, and pass contexts that name that client's subject and tenant: the SDK
+    /// reads them locally. A client that forwards each user's own token is built
+    /// without a provider.
+    ///
+    /// # Errors
+    ///
+    /// [`EventBrokerError::Transport`] if the rebuilt HTTP client cannot be constructed.
+    pub fn with_token_provider(
+        mut self,
+        provider: TokenProvider,
+    ) -> Result<Self, EventBrokerError> {
+        let bearer = Bearer::FromProvider(provider);
+        self.http = build_http(request_timeout(self.sync_wait), &bearer)?;
+        self.bearer = bearer;
         Ok(self)
     }
 
@@ -168,11 +214,33 @@ impl RestBroker {
         format!("{}{path}", self.base_url.trim_end_matches('/'))
     }
 
-    /// Attaches the caller's tenant bearer credential, if present, so the broker
-    /// authorizes the request as that tenant. The secret is exposed only here,
-    /// at the transport boundary.
+    /// The context's bearer this client attaches by hand: the context's own, or none
+    /// for a client built with a token provider, whose HTTP client sets the provider's
+    /// token itself.
+    pub(crate) fn context_bearer<'a>(
+        &self,
+        ctx: &'a SecurityContext,
+    ) -> Option<&'a secrecy::SecretString> {
+        match self.bearer {
+            Bearer::FromContext => ctx.bearer_token(),
+            Bearer::FromProvider(_) => None,
+        }
+    }
+
+    /// How the wire log names a request's bearer: whether one is sent, never the token.
+    pub(crate) fn authorization_label(&self, ctx: &SecurityContext) -> &'static str {
+        match (&self.bearer, ctx.bearer_token()) {
+            (Bearer::FromProvider(_), _) | (Bearer::FromContext, Some(_)) => "Bearer <redacted>",
+            (Bearer::FromContext, None) => "<none>",
+        }
+    }
+
+    /// Attaches the context's bearer, when this client sends it, so the broker
+    /// authorizes the request as the caller. A client built with a token provider
+    /// attaches nothing here: its HTTP client sets the provider's current token on
+    /// every request. The secret is exposed only at this transport boundary.
     pub(crate) fn authed(&self, rb: RequestBuilder, ctx: &SecurityContext) -> RequestBuilder {
-        match ctx.bearer_token() {
+        match self.context_bearer(ctx) {
             Some(token) => rb.bearer_auth(token.expose_secret()),
             None => rb,
         }
@@ -291,7 +359,7 @@ impl RestBroker {
     }
 
     /// Logs the outgoing request. The bearer token is never printed - only
-    /// whether one is attached - so a debug trace is safe to share.
+    /// whether one is sent - so a debug trace is safe to share.
     fn log_request(
         &self,
         method: Method,
@@ -299,11 +367,7 @@ impl RestBroker {
         ctx: &SecurityContext,
         body: Option<&serde_json::Value>,
     ) {
-        let authorization = if ctx.bearer_token().is_some() {
-            "Bearer <redacted>"
-        } else {
-            "<none>"
-        };
+        let authorization = self.authorization_label(ctx);
         let content_type = if body.is_some() {
             "application/json"
         } else {

@@ -2890,6 +2890,8 @@ dependencies = [
  "axum",
  "bytes",
  "cf-gears-event-broker",
+ "cf-gears-test-containers",
+ "cf-gears-toolkit-auth",
  "cf-gears-toolkit-canonical-errors",
  "cf-gears-toolkit-db",
  "cf-gears-toolkit-gts",
@@ -2911,6 +2913,7 @@ dependencies = [
  "serde",
  "serde_html_form",
  "serde_json",
+ "testcontainers",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -2926,10 +2929,12 @@ version = "0.5.2"
 dependencies = [
  "anyhow",
  "bytes",
+ "cf-gears-authn-resolver",
  "cf-gears-cluster-conformance",
  "cf-gears-cluster-sdk",
  "cf-gears-event-broker",
  "cf-gears-event-broker-sdk",
+ "cf-gears-oidc-authn-plugin",
  "cf-gears-toolkit",
  "cf-gears-toolkit-security",
  "cf-gears-toolkit-stable-hash",
@@ -7065,6 +7070,124 @@ dependencies = [
 ]
 
 [[package]]
+name = "event-broker-expense-reports-events"
+version = "0.1.0"
+dependencies = [
+ "cf-gears-event-broker-sdk",
+ "cf-gears-toolkit-gts",
+ "gts",
+ "jsonschema 0.60.2",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "event-broker-expense-reports-policy"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "cf-gears-authz-resolver",
+ "cf-gears-authz-resolver-sdk",
+ "cf-gears-event-broker-sdk",
+ "cf-gears-toolkit",
+ "cf-gears-toolkit-gts",
+ "cf-gears-toolkit-security",
+ "cf-gears-types-registry-sdk",
+ "clap",
+ "event-broker-expense-reports-events",
+ "inventory",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "event-broker-expense-reports-process-tests"
+version = "0.1.0"
+dependencies = [
+ "cf-gears-event-broker-sdk",
+ "cf-gears-toolkit-contract",
+ "cf-gears-toolkit-security",
+ "cf-gears-types-registry-sdk",
+ "event-broker-expense-reports-test-idp",
+ "reqwest",
+ "sea-orm",
+ "secrecy",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "event-broker-expense-reports-service"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "cf-gears-authn-resolver",
+ "cf-gears-authn-resolver-sdk",
+ "cf-gears-authz-resolver-sdk",
+ "cf-gears-event-broker-sdk",
+ "cf-gears-oidc-authn-plugin",
+ "cf-gears-toolkit",
+ "cf-gears-toolkit-auth",
+ "cf-gears-toolkit-db",
+ "cf-gears-toolkit-gts",
+ "cf-gears-toolkit-http",
+ "cf-gears-toolkit-macros",
+ "cf-gears-toolkit-security",
+ "cf-gears-types-registry-sdk",
+ "clap",
+ "event-broker-expense-reports-events",
+ "event-broker-expense-reports-test-idp",
+ "hostname",
+ "opentelemetry",
+ "rustls",
+ "sea-orm",
+ "sea-orm-migration",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "event-broker-expense-reports-test-idp"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "cf-gears-authn-resolver-sdk",
+ "cf-gears-oidc-authn-plugin",
+ "cf-gears-toolkit-auth",
+ "cf-gears-toolkit-gts",
+ "cf-gears-toolkit-http",
+ "cf-gears-toolkit-security",
+ "jsonwebtoken",
+ "opentelemetry",
+ "rcgen",
+ "rustls",
+ "secrecy",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "uuid",
+]
+
+[[package]]
 name = "event-listener"
 version = "5.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7094,6 +7217,29 @@ dependencies = [
  "futures-core",
  "nom 7.1.3",
  "pin-project-lite",
+]
+
+[[package]]
+name = "expense-broker"
+version = "0.1.0"
+dependencies = [
+ "cf-gears-api-gateway",
+ "cf-gears-authn-resolver",
+ "cf-gears-authz-resolver",
+ "cf-gears-cluster",
+ "cf-gears-event-broker",
+ "cf-gears-oidc-authn-plugin",
+ "cf-gears-toolkit",
+ "cf-gears-types-registry",
+ "clap",
+ "event-broker-expense-reports-events",
+ "event-broker-expense-reports-policy",
+ "event-broker-expense-reports-test-idp",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

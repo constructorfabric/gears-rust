@@ -1,0 +1,150 @@
+# The expense-broker's whole configuration: the event broker in standalone mode,
+# with users and workers authenticated by the OIDC plugin against the realm's
+# HTTPS issuer and authorized by the example's policy (expense-pdp).
+#
+# Run it:
+#   APP__SERVER__HOME_DIR=/data expense-broker --config broker.yaml run
+#
+# APP__SERVER__HOME_DIR is the only host path: the data directory, an absolute
+# path. The toolkit reads it as `server.home_dir` (`APP__` environment layer,
+# libs/toolkit/src/bootstrap/config/mod.rs, `load_layered`), and the event log's
+# `path` below expands the same variable. Every other path is inside the image,
+# and the IdP is reached by its container name.
+
+# Must be present, even empty, for the per-gear `database:` blocks below to be
+# read (libs/toolkit/src/bootstrap/run.rs, `resolve_db_options`).
+database:
+  servers: {}
+
+gears:
+  types-registry:
+    # The broker reads the topic and the event types through the registry's
+    # platform API, which the registry publishes only with a database
+    # (gears/system/types-registry/types-registry/src/gear.rs, `init`).
+    database:
+      engine: sqlite
+      file: "types_registry.db"
+      params:
+        busy_timeout: "5000"
+    config:
+      # The topic, the three event types and the policy's plugin instance are
+      # vendor `fabrikam`. The registry admits a new entity of a vendor other
+      # than `cf` only in a region that lists it
+      # (gears/system/types-registry/types-registry/src/config.rs:62,
+      # src/domain/policy.rs, `admits`). The documents come from the linked
+      # crates (event-broker-expense-reports-events, -policy), not from this file.
+      registration_policy:
+        "gts.cf.core.events.topic.v1~fabrikam.finance.reports.*":
+          allowed_vendors: [fabrikam]
+        "gts.cf.core.events.event.v1~fabrikam.finance.reports.*":
+          allowed_vendors: [fabrikam]
+        "gts.cf.toolkit.plugins.plugin.v1~cf.core.authz_resolver.plugin.v1~fabrikam.finance.*":
+          allowed_vendors: [fabrikam]
+
+  # The gRPC hub, linked through cluster and api-gateway, binds no listener:
+  # every caller of the broker comes over REST, and its own gears reach each
+  # other through local clients. `none` selects `ListenConfig::Disabled`
+  # (gears/system/grpc-hub/src/gear.rs:145-149, set by `apply_listen_config`
+  # :456-461); without it the hub listens on `DEFAULT_LISTEN_ADDR`,
+  # 127.0.0.1:50051 (:41-42), and with no `internal_auth` it accepts every RPC
+  # unauthenticated (:1413-1417).
+  grpc-hub:
+    config:
+      listen_addr: none
+
+  # The broker's cluster profile (gears/system/event-broker/event-broker/src/domain/cluster.rs:26)
+  # on the in-process cache provider (gears/system/cluster/cluster/src/config.rs:61, :147).
+  cluster:
+    config:
+      profiles:
+        event-broker:
+          cache:
+            provider: standalone
+
+  # The resolvers pick the plugin instances of this vendor: the OIDC plugin and
+  # the policy below (authn-resolver/src/config.rs:13, authz-resolver/src/config.rs:10;
+  # both default to `constructorfabric`).
+  authn-resolver:
+    config:
+      vendor: expense-reports
+  authz-resolver:
+    config:
+      vendor: expense-reports
+
+  # The shipped OIDC plugin, read by
+  # gears/system/authn-resolver/plugins/oidc-authn-plugin/src/config.rs
+  # (`OidcAuthNGearConfig`; every block refuses unknown keys).
+  oidc-authn-plugin:
+    config:
+      vendor: expense-reports                       # config.rs:26
+      jwt:                                          # config.rs:31
+        clock_skew_leeway: 60s                      # config.rs:782 (default 60s, at most 300s)
+        require_audience: true                      # config.rs:787
+        expected_audience: ["expense-reports"]      # config.rs:793
+        trusted_issuers:                            # config.rs:798
+          # The issuer every token names; matched exactly (config.rs:886).
+          - issuer: "https://localhost:8443/realms/expense-reports"
+            # Where the broker's container reads discovery and keys (config.rs:856).
+            discovery_url: "https://keycloak:8443/realms/expense-reports"
+        claim_mapping:                              # config.rs:894-899
+          subject_id: sub
+          subject_tenant_id: tenant_id
+          # The role the policy reads. Without this key no role is mapped and
+          # the policy denies every request.
+          subject_type: sub_type
+          token_scopes: scope
+      http_client:                                  # config.rs:46
+        request_timeout: 5s                         # config.rs:978
+        # The local CA that signed the IdP's certificate, mounted read-only.
+        custom_ca_certificate_paths: ["/app/certs/ca.pem"]   # config.rs:985
+      s2s_oauth:                                    # config.rs:60
+        discovery_url: "https://keycloak:8443/realms/expense-reports"   # config.rs:1071
+        # Used only by exchange_client_credentials, which no gear here calls;
+        # required by the plugin.
+        default_subject_type: "gts.fabrikam.finance.reports.worker.v1~"   # config.rs:1080
+
+  # The example's policy (examples/event-broker-expense-reports/policy/src/config.rs).
+  expense-pdp:
+    config:
+      vendor: expense-reports                       # config.rs:11
+      priority: 100                                 # config.rs:14
+
+  event-broker:
+    # The gear's own database: cursors, consumer groups, producers, the
+    # specification cache and the ingest outbox; under the home dir, in
+    # `event-broker/event_broker.db` (libs/toolkit-db/src/config.rs:124).
+    database:
+      engine: sqlite
+      file: "event_broker.db"
+      # Without these, a second writer is refused at once with "database is
+      # locked" instead of waiting.
+      params:
+        journal_mode: "WAL"
+        busy_timeout: "5000"
+        synchronous: "NORMAL"
+    # gears/system/event-broker/event-broker/src/config/model.rs, `EventBrokerConfig`.
+    config:
+      mode: standalone                              # model.rs:40
+      backends:                                     # model.rs:67
+        # The event log, a SQLite file beside the gear's database. `path` is
+        # `${VAR}` expanded by the backend
+        # (gears/system/event-broker/plugins/sqlite-event-broker-plugin/src/settings.rs, `file_path`).
+        main:
+          type: "gts.cf.core.events.backend.v1~cf.core.backend.sqlite.v1~"
+          path: "${APP__SERVER__HOME_DIR}/event-broker/events.db"
+      backend_routing:                              # model.rs:71
+        "gts.cf.core.events.topic.v1~": main
+      topics:                                       # model.rs:62
+        "gts.cf.core.events.topic.v1~": {}
+        # Eight, so the two worker replicas of a tenant can split them.
+        "gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1":
+          partitions: 8
+
+  api-gateway:
+    # gears/system/api-gateway/src/config.rs, `ApiGatewayConfig`. Authentication
+    # is on: `auth_disabled` keeps its default, false (config.rs:66).
+    config:
+      # Every interface: in a container, a published port arrives on the
+      # container's interface, not on its loopback.
+      bind_addr: "0.0.0.0:8081"                     # config.rs:36
+      enable_docs: false                            # config.rs:45

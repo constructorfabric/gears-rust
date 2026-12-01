@@ -1,0 +1,79 @@
+[package]
+name = "event-broker-expense-reports-process-tests"
+version = "0.1.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Expense-reports example: tests that run the example's processes together on loopback"
+
+[lints]
+workspace = true
+
+# Off by default, so a workspace test run builds and runs none of these
+# targets: each starts real processes from prebuilt binaries.
+[features]
+process-tests = []
+
+[[test]]
+name = "flight_control"
+path = "tests/flight_control.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "policy"
+path = "tests/policy.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "broker"
+path = "tests/broker.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "service"
+path = "tests/service.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "refusals"
+path = "tests/refusals.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "jwt"
+path = "tests/jwt.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "resume"
+path = "tests/resume.rs"
+required-features = ["process-tests"]
+
+[dev-dependencies]
+# The HTTPS identity provider flight-control's OIDC plugin trusts, and the
+# users' tokens.
+event-broker-expense-reports-test-idp = { path = "../test-idp" }
+# The event base types the broker declares and its `publish-gts` publishes,
+# compared with what flight-control's registry holds.
+event-broker-sdk = { workspace = true }
+# Reads flight-control's registry through its platform client.
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
+# The platform client's configuration and its platform credential.
+toolkit-contract = { workspace = true, features = ["runtime-client"] }
+# The plane marker of a platform call, and the platform credential's header.
+toolkit-security = { workspace = true }
+# The platform secret handed to the registry client.
+secrecy = { workspace = true }
+# Polls readiness and sends the tests' requests.
+reqwest = { workspace = true, features = ["json"] }
+# Writes flight-control's configuration and reads the processes' JSON logs and
+# the answers.
+serde_json = { workspace = true }
+# Reads and writes the worker's SQLite file between its runs.
+sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
+# Each process's home directory, removed on drop.
+tempfile = { workspace = true }
+# Spawns the processes and bounds every wait.
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "process", "time"] }

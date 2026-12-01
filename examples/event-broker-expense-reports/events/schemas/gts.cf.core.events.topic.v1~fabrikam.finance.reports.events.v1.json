@@ -1,0 +1,5 @@
+{
+  "id": "gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1",
+  "description": "Expense report processing, every tenant",
+  "retention": null
+}

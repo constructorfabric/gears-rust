@@ -1,0 +1,187 @@
+# The reports service's configuration for the api role: the reports gear run
+# out of process by `event-broker-expense-reports-service`, registered in the
+# Directory as `reports`. Users are authenticated in this process by
+# authn-resolver and the OIDC plugin; requests are authorized by the policy
+# process (`/authz-resolver/v1/evaluate`, on the platform plane).
+#
+# Run it:
+#   APP__SERVER__HOME_DIR=/data APP__OOP_HTTP__INTERNAL_AUTH__SECRET=... \
+#   TOOLKIT_DIRECTORY_ENDPOINT=http://flight-control:50051 \
+#   REPORTS_DATABASE_URL=postgres://reports:...@postgres:5432/reports \
+#   event-broker-expense-reports-service --config service.yaml run
+#
+# `migrate`, a deployment step run before the service starts, applies the
+# reports database's migrations and exits; it takes the same home directory,
+# platform secret and REPORTS_DATABASE_URL, starts no gear and calls no
+# process but the database (`run` also applies any migration still pending):
+#   event-broker-expense-reports-service --config service.yaml migrate
+#
+# Two files configure the binary: service.yaml for the api role, and
+# service-worker.yaml, loaded only by worker pods, for the worker role. They
+# differ only in `role` and `worker_tenants`. The worker tenants' client
+# secrets are `${VAR}` references, expanded when the reports gear loads its
+# configuration, before it reads the role (an unset variable fails,
+# libs/toolkit-utils/src/var_expand.rs:58-90;
+# examples/event-broker-expense-reports/service/src/gear.rs, `init`). So the
+# worker secrets reach only the processes that load service-worker.yaml.
+#
+# No secret value is in either file. The platform secret is required to load
+# the file at all, for `run`, `migrate` and `check` alike: each loads it whole
+# (libs/toolkit/src/bootstrap/oop.rs:798, `prepare`, and :352,
+# `oop_publication_config`, which `migrate` uses;
+# examples/event-broker-expense-reports/service/src/main.rs, `check`), and
+# `oop_http.internal_auth` with `provider: shared_secret` requires `secret`,
+# which has no default (libs/toolkit-security/src/internal_auth_config.rs:155-162).
+# It arrives as APP__OOP_HTTP__INTERNAL_AUTH__SECRET, and the data directory, an
+# absolute path, as APP__SERVER__HOME_DIR: the toolkit reads every `APP__`
+# variable as the key it spells (`APP__` environment layer,
+# libs/toolkit/src/bootstrap/config/mod.rs, `load_layered`). The Directory's
+# endpoint arrives as TOOLKIT_DIRECTORY_ENDPOINT
+# (libs/toolkit/src/bootstrap/oop.rs:206-208). The reports database's DSN,
+# its password included, reaches the process only as REPORTS_DATABASE_URL.
+# Every other path is inside the image, and the other processes are reached by
+# their container names.
+
+# The process's HTTP listener and how it registers in the Directory
+# (libs/toolkit/src/bootstrap/config/mod.rs, `OopHttpConfig`).
+oop_http:
+  listen_addr: "0.0.0.0:8080"                       # config/mod.rs:156
+  # The URL the Directory gives callers of this instance (config/mod.rs:175).
+  # Each worker pod sets its own with APP__OOP_HTTP__ADVERTISE_URI.
+  advertise_uri: "http://reports-api:8080"
+  # The largest request body and the longest a request on the gear's routes
+  # may take; both must be positive (config/mod.rs:170,
+  # libs/toolkit/src/runtime/oop_serve.rs:81-112, `OopRequestLimits`).
+  request_limits:
+    body_limit_bytes: 65536
+    request_timeout: 30s
+  # The platform credential: it validates the credential a caller presents and
+  # is sent on the process's own calls (config/mod.rs:197). `peer_name` is the
+  # label given to an accepted caller
+  # (libs/toolkit-security/src/internal_auth_config.rs:90-102).
+  internal_auth:
+    provider: shared_secret
+    peer_name: platform
+
+# The global database section: `migrate` refuses to run without one
+# (libs/toolkit/src/bootstrap/run.rs:363-366, :167-169). The reports gear names
+# its own database below, so no shared server is listed.
+database:
+  servers: {}
+
+gears:
+  reports:
+    # The reports database: a DSN from the environment, such as
+    # postgres://reports:...@postgres:5432/reports; the engine follows its
+    # scheme (libs/toolkit-db/src/options.rs:390-438). It is expanded when the
+    # gear connects, not when the file loads
+    # (libs/toolkit-db/src/options.rs:347-350), so `check` needs no database
+    # variable.
+    database:
+      dsn: "${REPORTS_DATABASE_URL}"
+    # A static endpoint for the PDP: the gear consumes `authz-resolver`
+    # (examples/event-broker-expense-reports/service/src/gear.rs, `consumes`),
+    # and this key names the endpoint (libs/toolkit/src/clients_config.rs:36-38,
+    # :48-51). A static endpoint bypasses the Directory
+    # (libs/toolkit/src/runtime/host_runtime.rs:890-904, `OverrideResolver`
+    # :905-909): every holder of the platform secret may register any gear name
+    # (gears/system/service-discovery/src/domain/authz.rs:74-76, :94-98), so this
+    # process never asks the Directory where `authz-resolver` is.
+    clients:
+      consumes:
+        authz-resolver:
+          endpoint: "http://policy:8082"
+        # The same static endpoint for the registry the gear publishes the
+        # example's contract to before it starts
+        # (examples/event-broker-expense-reports/service/src/gear.rs,
+        # `gts_publication`; libs/toolkit/src/clients_config.rs:48-51). A static
+        # endpoint bypasses the Directory
+        # (libs/toolkit/src/runtime/host_runtime.rs:890-904, `OverrideResolver`
+        # :905-909), for the reason given above. A refused platform credential
+        # then stops start-up at once
+        # (gears/system/types-registry/types-registry-sdk/src/reconciliation/mod.rs:496-505,
+        # libs/toolkit/src/runtime/host_runtime.rs:121-131), where a Directory lookup
+        # would keep retrying.
+        types-registry:
+          endpoint: "http://flight-control:8087"
+    # examples/event-broker-expense-reports/service/src/config.rs, `ConfigFile`;
+    # every key is required in both roles, and unknown keys are refused.
+    config:
+      # `api` or `worker`; any other value stops start-up.
+      # APP__GEARS__REPORTS__CONFIG__ROLE overrides it.
+      role: api
+      # The event broker, an absolute http or https URL.
+      broker_url: "http://event-broker:8081"
+      # The tenants the worker role consumes for, each once and never the nil
+      # UUID, with the client its tokens are issued to. The worker role needs
+      # at least one; the api role runs with none. The secrets come from the
+      # environment.
+      worker_tenants: []
+      # Where the worker role gets its tokens: the issuer's https base URL, as
+      # this service's container reaches it, and the CA that signed its
+      # certificate (empty when the certificate is publicly trusted).
+      worker_token_issuer:
+        url: "https://keycloak:8443/realms/expense-reports"
+        ca_certificate_paths: ["/app/certs/ca.pem"]
+
+  # Authenticates the users' bearer tokens in this process, through the plugin
+  # below; its bearer bridge is the listener's tenant authenticator
+  # (gears/system/authn-resolver/authn-resolver/src/gear.rs:63-68).
+  authn-resolver:
+    # The same static endpoint for the registry it publishes its plugin schema
+    # to before the gears start and lists plugin instances from: it consumes
+    # `types-registry` (gears/system/authn-resolver/authn-resolver/src/gear.rs:26).
+    # A static endpoint bypasses the Directory
+    # (libs/toolkit/src/runtime/host_runtime.rs:890-904, `OverrideResolver`
+    # :905-909), for the reason given for `reports` above. A refused platform
+    # credential then stops start-up at once
+    # (gears/system/types-registry/types-registry-sdk/src/reconciliation/mod.rs:496-505,
+    # libs/toolkit/src/runtime/host_runtime.rs:121-131), where a Directory lookup
+    # would keep retrying.
+    clients:
+      consumes:
+        types-registry:
+          endpoint: "http://flight-control:8087"
+    # Picks the OIDC plugin below (gears/system/authn-resolver/authn-resolver/src/config.rs:13).
+    config:
+      vendor: expense-reports
+
+  # The shipped OIDC plugin, read by
+  # gears/system/authn-resolver/plugins/oidc-authn-plugin/src/config.rs
+  # (`OidcAuthNGearConfig`; every block refuses unknown keys). Its `config` is
+  # flight-control.yaml's.
+  oidc-authn-plugin:
+    # The same static endpoint for this gear's own registry calls, the
+    # publication of its plugin instance before the gears start
+    # (libs/toolkit/src/clients_config.rs:48-51), for the same reason.
+    clients:
+      consumes:
+        types-registry:
+          endpoint: "http://flight-control:8087"
+    config:
+      vendor: expense-reports                       # config.rs:26
+      jwt:                                          # config.rs:31
+        clock_skew_leeway: 60s                      # config.rs:782 (default 60s, at most 300s)
+        require_audience: true                      # config.rs:787
+        expected_audience: ["expense-reports"]      # config.rs:793
+        trusted_issuers:                            # config.rs:798
+          # The issuer every token names; matched exactly (config.rs:886).
+          - issuer: "https://localhost:8443/realms/expense-reports"
+            # Where this service's container reads discovery and keys (config.rs:856).
+            discovery_url: "https://keycloak:8443/realms/expense-reports"
+        claim_mapping:                              # config.rs:894-899
+          subject_id: sub
+          subject_tenant_id: tenant_id
+          # The role the policy reads. Without this key no role is mapped and
+          # the policy denies every request.
+          subject_type: sub_type
+          token_scopes: scope
+      http_client:                                  # config.rs:46
+        request_timeout: 5s                         # config.rs:978
+        # The local CA that signed the IdP's certificate, mounted read-only.
+        custom_ca_certificate_paths: ["/app/certs/ca.pem"]   # config.rs:985
+      s2s_oauth:                                    # config.rs:60
+        discovery_url: "https://keycloak:8443/realms/expense-reports"   # config.rs:1071
+        # Used only by exchange_client_credentials, which no gear here calls;
+        # required by the plugin.
+        default_subject_type: "gts.fabrikam.finance.reports.worker.v1~"   # config.rs:1080

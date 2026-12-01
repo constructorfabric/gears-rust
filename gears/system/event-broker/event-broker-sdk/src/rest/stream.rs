@@ -156,7 +156,10 @@ pub(crate) async fn open(
     let http = client.http().clone();
     let framing = client.framing();
     let debug = client.debug();
-    let ctx = ctx.clone();
+    // The connect sends the context's bearer only when the client does; a client
+    // built with a token provider sets the provider's current token on each connect.
+    let bearer = client.context_bearer(ctx).cloned();
+    let authorization = client.authorization_label(ctx);
     let (path, accept) = match framing {
         StreamTransport::Multipart => ("/event-broker/v1/events:stream", "multipart/mixed"),
         StreamTransport::Sse => ("/event-broker/v1/events:sse", "text/event-stream"),
@@ -166,18 +169,13 @@ pub(crate) async fn open(
     let stream = async_stream::try_stream! {
         let mut reconnects = 0u32;
         loop {
-            let rb = match ctx.bearer_token() {
+            let rb = match &bearer {
                 Some(token) => http.get(&url).bearer_auth(secrecy::ExposeSecret::expose_secret(token)),
                 None => http.get(&url),
             }
             .header("Accept", accept);
 
             if debug {
-                let authorization = if ctx.bearer_token().is_some() {
-                    "Bearer <redacted>"
-                } else {
-                    "<none>"
-                };
                 tracing::debug!(
                     target: "event_broker_sdk::rest",
                     method = "GET",

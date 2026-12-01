@@ -1,0 +1,47 @@
+[package]
+name = "event-broker-expense-reports-test-idp"
+version = "0.1.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Expense-reports example: an OpenID provider over HTTPS for local tests"
+
+[lib]
+name = "event_broker_expense_reports_test_idp"
+
+[lints]
+workspace = true
+
+[dependencies]
+# The private CA and the TLS listener.
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+# Installs the crypto provider the rest of the workspace uses.
+toolkit-security = { workspace = true }
+
+# Token signing and the JWKS document.
+jsonwebtoken = { workspace = true }
+base64 = { workspace = true }
+serde_json = { workspace = true }
+
+# `gts_id!` for the personas' subject types.
+toolkit-gts = { workspace = true }
+
+tokio = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+# The shipped OIDC plugin, built the way its gear builds it.
+oidc-authn-plugin = { package = "cf-gears-oidc-authn-plugin", path = "../../../gears/system/authn-resolver/plugins/oidc-authn-plugin" }
+authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", path = "../../../gears/system/authn-resolver/authn-resolver-sdk" }
+# The platform token provider the workers use, and its HTTP client.
+toolkit-auth = { workspace = true }
+toolkit-http = { workspace = true }
+# The plugin's metrics handle needs a meter.
+opentelemetry = { workspace = true }
+# The authenticated context holds its bearer token as a secret.
+secrecy = { workspace = true }
+tempfile = { workspace = true }

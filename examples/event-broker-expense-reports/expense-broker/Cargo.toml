@@ -1,0 +1,53 @@
+[package]
+name = "expense-broker"
+version = "0.1.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Expense-reports example: the event broker host with the OIDC plugin and the example policy"
+
+[[bin]]
+name = "expense-broker"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+# Host-mode bootstrap: `toolkit::bootstrap::{AppConfig, run_server}` drives the
+# whole binary.
+toolkit = { workspace = true, features = ["bootstrap"] }
+clap = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+# The gears this process runs. Each is linked only so its `inventory`
+# registration is present in the binary; they reach each other through their
+# SDK contracts in the `ClientHub`.
+event-broker = { workspace = true }
+cluster = { workspace = true }
+types-registry = { workspace = true }
+authz-resolver = { workspace = true }
+api-gateway = { workspace = true }
+authn-resolver = { workspace = true }
+# Authenticates bearer tokens against the realm's HTTPS issuer.
+oidc-authn-plugin = { package = "cf-gears-oidc-authn-plugin", path = "../../../gears/system/authn-resolver/plugins/oidc-authn-plugin" }
+# The example's authorization policy.
+event-broker-expense-reports-policy = { path = "../policy" }
+# The topic and event types, published into the registry at start.
+event-broker-expense-reports-events = { path = "../events" }
+
+[dev-dependencies]
+# The HTTPS identity provider the tests point the OIDC plugin at.
+event-broker-expense-reports-test-idp = { path = "../test-idp" }
+# Drives the spawned binary over HTTP and reads its SSE stream.
+reqwest = { workspace = true, features = ["json"] }
+# Each spawned broker's home directory, removed on drop.
+tempfile = { workspace = true }
+# Spawns the binary and bounds every wait.
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "process", "time"] }
+# Request and response bodies.
+serde_json = { workspace = true }
+# The fixed event ids.
+uuid = { workspace = true }
