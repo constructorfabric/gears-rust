@@ -5310,6 +5310,8 @@ impl Service {
         progress: &SyncProgress,
         cancel: &CancellationToken,
     ) -> Result<SyncSummary, DomainError> {
+        self.authorize_token_secret(ctx, options.github_token_secret.as_ref())
+            .await?;
         let options = FetchOptions {
             access_scope: self.sync_access_scope(ctx).await?,
             ..options.clone()

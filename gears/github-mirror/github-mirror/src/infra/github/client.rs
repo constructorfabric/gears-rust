@@ -442,7 +442,7 @@ pub struct GithubClient {
     /// Ceiling on requests in flight, shared by every sync using this client.
     /// GitHub's secondary rate limit reacts to concurrency, so the ceiling is
     /// global rather than per sync.
-    permits: Semaphore,
+    permits: Arc<Semaphore>,
     /// The token's admission controller: every request is admitted here
     /// before it takes a shared permit, so a token that is backing off or out
     /// of budget never occupies capacity another token could use.
@@ -518,7 +518,7 @@ impl GithubClient {
             api_origin,
             token,
             cache,
-            permits: Semaphore::new(DEFAULT_MAX_CONCURRENT_REQUESTS),
+            permits: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_REQUESTS)),
             controller,
             max_cap: u32::try_from(DEFAULT_MAX_CONCURRENT_REQUESTS).unwrap_or(u32::MAX),
             metrics: GithubRequestMetrics::from_global(),
@@ -553,7 +553,18 @@ impl GithubClient {
     /// Cap the requests this client keeps in flight at `max`.
     #[must_use]
     pub fn with_max_concurrent_requests(mut self, max: std::num::NonZeroUsize) -> Self {
-        self.permits = Semaphore::new(max.get());
+        self.permits = Arc::new(Semaphore::new(max.get()));
+        self.max_cap = u32::try_from(max.get()).unwrap_or(u32::MAX);
+        self
+    }
+
+    #[must_use]
+    pub fn with_shared_request_permits(
+        mut self,
+        permits: Arc<Semaphore>,
+        max: std::num::NonZeroUsize,
+    ) -> Self {
+        self.permits = permits;
         self.max_cap = u32::try_from(max.get()).unwrap_or(u32::MAX);
         self
     }

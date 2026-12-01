@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use async_trait::async_trait;
 use axum::Router;
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
@@ -73,7 +75,9 @@ struct CredstoreGithubPorts {
     hub: Arc<ClientHub>,
     api_base_url: String,
     http_cache: Arc<dyn HttpCache>,
+    request_permits: Arc<Semaphore>,
     max_concurrent_requests: NonZeroUsize,
+    clients: Mutex<HashMap<(Uuid, String), Weak<GithubClient>>>,
 }
 
 impl GithubPortFactory for CredstoreGithubPorts {
@@ -81,14 +85,25 @@ impl GithubPortFactory for CredstoreGithubPorts {
         &self,
         secret: &GithubTokenSecret,
     ) -> Result<Arc<dyn GithubPort>, DomainError> {
+        let mut clients = lock(&self.clients);
+        clients.retain(|_, client| client.strong_count() > 0);
+        let key = (secret.tenant_id, secret.key.clone());
+        if let Some(client) = clients.get(&key).and_then(Weak::upgrade) {
+            return Ok(client);
+        }
         let client = GithubClient::with_cache(
             self.api_base_url.clone(),
             None,
             Arc::clone(&self.http_cache),
         )?
-        .with_max_concurrent_requests(self.max_concurrent_requests);
+        .with_shared_request_permits(
+            Arc::clone(&self.request_permits),
+            self.max_concurrent_requests,
+        );
         client.set_token_source(Arc::new(CredstoreToken::new(&self.hub, secret.clone())?))?;
-        Ok(Arc::new(client))
+        let client = Arc::new(client);
+        clients.insert(key, Arc::downgrade(&client));
+        Ok(client)
     }
 }
 
@@ -205,15 +220,21 @@ impl Gear for GithubMirrorGear {
             Some(dir) => Arc::new(FilesystemHttpCache::new(dir, cfg.cache_compression)),
             None => Arc::new(SeaOrmHttpCache::new(Arc::clone(&db), cfg.cache_compression)),
         };
+        let request_permits = Arc::new(Semaphore::new(cfg.max_concurrent_requests.get()));
         let github: Arc<dyn GithubPort> = Arc::new(
             GithubClient::with_cache(cfg.api_base_url.clone(), None, Arc::clone(&http_cache))?
-                .with_max_concurrent_requests(cfg.max_concurrent_requests),
+                .with_shared_request_permits(
+                    Arc::clone(&request_permits),
+                    cfg.max_concurrent_requests,
+                ),
         );
         let github_factory: Arc<dyn GithubPortFactory> = Arc::new(CredstoreGithubPorts {
             hub: ctx.client_hub(),
             api_base_url: cfg.api_base_url.clone(),
             http_cache,
+            request_permits,
             max_concurrent_requests: cfg.max_concurrent_requests,
+            clients: Mutex::new(HashMap::new()),
         });
 
         let authz = ctx

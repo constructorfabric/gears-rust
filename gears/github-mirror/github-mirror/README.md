@@ -32,7 +32,8 @@ follow-up work — see the PRD's "Increment scope" section.
 
 Run the example server with the gear's dev config (set `GITHUB_TOKEN` to sync private
 repositories or to get authenticated rate limits; the dev config hands it to the static
-credential-store plugin, and the gear reads it from there):
+credential-store plugin under the secret `github-token`, and a sync that names that
+secret reads it from there):
 
 ```bash
 cargo run --bin cf-gears-example-server --features github-mirror,static-tenants,static-authz,static-credstore -- --config config/github-mirror-dev.yaml run
@@ -59,6 +60,13 @@ curl -s http://127.0.0.1:8087/github-mirror/v1/health
 ### Mirror a repository, then read it back
 
 ```bash
+curl -s -X POST "http://127.0.0.1:8087/github-mirror/v1/repos/octocat/hello-world/sync?github_token_secret_tenant_id=00000000-df51-5b42-9538-d2b56b7ee953&github_token_secret_key=github-token"
+```
+
+The two query values name the secret the dev config fills from `GITHUB_TOKEN`. Leave them
+out to sync with no token:
+
+```bash
 curl -s -X POST http://127.0.0.1:8087/github-mirror/v1/repos/octocat/hello-world/sync
 ```
 
@@ -79,8 +87,9 @@ All keys are optional — `api_base_url` falls back to the public GitHub API.
 
 The gear has no GitHub token of its own. A sync request names the token's secret in the
 credential store (`credstore` gear) with `github_token_secret_tenant_id` and
-`github_token_secret_key`. The gear reads the token when that sync starts and uses it for
-that sync only. A sync that names no secret calls GitHub with no token (public
+`github_token_secret_key`. The gear reads the token when that sync starts. Syncs that name
+the same secret at the same time share one client and its rate-limit state. A sync that
+names no secret calls GitHub with no token (public
 repositories only, at GitHub's anonymous rate limit). A config that still has
 `github_token_secret` is refused at start-up.
 
