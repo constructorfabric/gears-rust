@@ -63,6 +63,7 @@ gts = { workspace = true }
 inventory = { workspace = true }
 
 [dev-dependencies]
+authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 types-registry-sdk = { workspace = true, features = ["test-util"] }
 # `test-util` enables `#[tokio::test(start_paused = true)]` so the bounded
 # gauge-refresh timeout can be exercised without a wall-clock delay.

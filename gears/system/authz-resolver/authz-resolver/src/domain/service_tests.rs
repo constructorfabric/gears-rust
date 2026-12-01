@@ -10,8 +10,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use authz_resolver_sdk::models::{Action, EvaluationRequestContext, Resource, Subject};
 use authz_resolver_sdk::{
-    AuthZResolverError, AuthZResolverPluginClient, AuthZResolverPluginSpecV1, EvaluationRequest,
-    EvaluationResponse,
+    AuthZResolverError, AuthZResolverPluginClient, AuthZResolverPluginSpecV1,
+    EvaluationBatchRequest, EvaluationRequest, EvaluationResponse,
 };
 use toolkit::ClientHub;
 use toolkit::client_hub::ClientScope;
@@ -34,6 +34,13 @@ impl AuthZResolverPluginClient for Named {
         &self,
         _request: EvaluationRequest,
     ) -> Result<EvaluationResponse, AuthZResolverError> {
+        Err(AuthZResolverError::Internal(self.0.to_owned()))
+    }
+
+    async fn evaluate_batch(
+        &self,
+        _batch: &EvaluationBatchRequest,
+    ) -> Result<Vec<EvaluationResponse>, AuthZResolverError> {
         Err(AuthZResolverError::Internal(self.0.to_owned()))
     }
 }
@@ -288,6 +295,18 @@ mod pep {
         ) -> Result<EvaluationResponse, AuthZResolverError> {
             *self.seen.lock().expect("request lock poisoned") = Some(request);
             Ok(self.response.clone())
+        }
+
+        async fn evaluate_batch(
+            &self,
+            batch: &EvaluationBatchRequest,
+        ) -> Result<Vec<EvaluationResponse>, AuthZResolverError> {
+            authz_resolver_sdk::plugin_api::evaluate_batch_concurrently(
+                batch,
+                &authz_resolver_sdk::plugin_api::BatchConcurrency::default(),
+                |request| self.evaluate(request),
+            )
+            .await
         }
     }
 

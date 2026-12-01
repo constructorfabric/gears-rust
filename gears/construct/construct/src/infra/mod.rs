@@ -13,6 +13,7 @@ pub mod model;
 pub(crate) mod panics;
 pub mod pipeline;
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod pipeline_test;
 pub mod planner_stub;
 pub mod processing_contexts;
@@ -26,6 +27,10 @@ pub mod record_types;
 mod record_types_test;
 pub mod retention_periods;
 pub mod review_queue_events;
+#[cfg(test)]
+mod runtime_schema_test;
+pub mod schema_effects;
+pub mod schema_events;
 pub mod storage;
 pub mod subject_control_events;
 pub mod tenant_defaults;

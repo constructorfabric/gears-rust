@@ -5,13 +5,16 @@ use uuid::Uuid;
 use crate::domain::one_step::NewFact;
 use crate::domain::planner::processing::{Changes, Managed};
 use crate::domain::profile::Category;
-use crate::domain::profile_read::{OriginKind, ProfileView, StoredFact};
+use crate::domain::profile_read::{NodeDetails, OriginKind, ProfileView, StoredFact};
+use crate::domain::profile_schema::SchemaChange;
 use crate::domain::record_intake::IntakeOutcome;
 use crate::domain::review_queue::{
     Resolution, ReviewOutcome, ReviewRequest, ReviewStatus, ReviewText,
 };
+use crate::domain::schema_service::SchemaView;
 use crate::domain::subject_control::{SubjectExport, SubjectFact, SubjectFactsPage};
 use crate::domain::subject_settings::SubjectSettings;
+use construct_sdk::schema_doc::SchemaDoc;
 
 /// One connector record, as JSON. Intake checks it against its GTS type, so
 /// the body is taken as it is and not shaped by this DTO.
@@ -91,6 +94,47 @@ impl SubjectSettingsDto {
 pub struct PutSubjectSettingsRequest {
     /// Turn personalization on or off. Applies from the next request.
     pub personalization_enabled: bool,
+}
+
+/// A person's profile schema as the API returns it.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(response)]
+pub struct SubjectSchemaDto {
+    /// The person the schema belongs to: the caller.
+    #[schema(value_type = String)]
+    pub subject_id: Uuid,
+    /// The schema: `nodes`, the node kinds with their properties, and `links`, the link kinds with the kinds at their
+    /// ends and their fields. Each property is a name and its JSON schema (draft 7), with no `$ref` that starts with `#`: graph storage would resolve
+    /// it against the node.
+    #[schema(value_type = Object)]
+    pub schema: SchemaDoc,
+    /// How many times the schema was changed, an erasure counting as one; 0 for the default schema of a person with no
+    /// row.
+    pub version: i64,
+}
+
+impl SubjectSchemaDto {
+    #[must_use]
+    pub fn new(subject_id: Uuid, view: SchemaView) -> Self {
+        Self {
+            subject_id,
+            schema: view.schema,
+            version: view.version,
+        }
+    }
+}
+
+/// What the host sends to change a person's schema: changes applied in order to a copy, so that all hold or none is
+/// made. A change is `add_node_kind`, `remove_node_kind`, `add_link_kind`, `remove_link_kind`, `add_property`,
+/// `remove_property`, `add_link_field` or `remove_link_field`, with its `op` and the kind, name or definition it
+/// takes; at most 1 024 changes a request. Removing a node kind forgets all its nodes and closes the open review
+/// requests on them.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(request)]
+#[serde(deny_unknown_fields)]
+pub struct PatchSubjectSchemaRequest {
+    #[schema(value_type = Vec<Object>)]
+    pub changes: Vec<SchemaChange>,
 }
 
 /// The longest `message` a manage-facts call takes, in characters.
@@ -217,24 +261,17 @@ pub struct FactOriginDto {
     pub kind: OriginKindDto,
 }
 
-/// A category of a person's profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A category of a person's profile: a node kind of the profile's schema, by its registered name, such as `project`
+/// or `commitment`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[toolkit_macros::api_dto(response)]
-pub enum ProfileEntityKindDto {
-    Identity,
-    Role,
-    Skill,
-    Preference,
-}
+#[serde(transparent)]
+#[schema(value_type = String)]
+pub struct ProfileEntityKindDto(pub String);
 
 impl From<Category> for ProfileEntityKindDto {
     fn from(category: Category) -> Self {
-        match category {
-            Category::Identity => Self::Identity,
-            Category::Role => Self::Role,
-            Category::Skill => Self::Skill,
-            Category::Preference => Self::Preference,
-        }
+        Self(category.name().to_owned())
     }
 }
 
@@ -245,12 +282,14 @@ impl From<Category> for ProfileEntityKindDto {
 pub struct ProfileFactDto {
     /// The fact's id, the graph node key.
     pub fact_id: String,
-    /// The fact's property, by its plain key, such as `skills`. A category
-    /// has several properties, so this names which one the fact holds.
+    /// The fact's property: the name of its kind, such as `project`.
     pub property: String,
-    /// The property's value: a string, or an object for a property with
-    /// fields, such as `{"name": "Rust"}` for a skill.
+    /// The node's value: the object of its fields, such as
+    /// `{"name": "Atlas", "status": "active"}` for a project.
     pub value: serde_json::Value,
+    /// The id of the node that owns this one, for a node of an entry kind such as a commitment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     pub origin: FactOriginDto,
     #[serde(with = "time::serde::rfc3339")]
     #[schema(value_type = String, format = DateTime)]
@@ -287,11 +326,103 @@ impl From<StoredFact> for ProfileFactDto {
             fact_id: fact.node_key.0,
             property: fact.property,
             value: fact.value,
+            owner: fact.owner.map(|owner| owner.0),
             origin: FactOriginDto {
                 kind: fact.origin.into(),
             },
             stored_at: fact.stored_at,
             produced_at: fact.produced_at,
+        }
+    }
+}
+
+/// A node of the profile with its kind.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(response)]
+pub struct ProfileNodeFactDto {
+    /// The node's kind, by its registered name.
+    pub entity_kind: ProfileEntityKindDto,
+    #[serde(flatten)]
+    pub fact: ProfileFactDto,
+}
+
+impl From<StoredFact> for ProfileNodeFactDto {
+    fn from(fact: StoredFact) -> Self {
+        Self {
+            entity_kind: fact.category.into(),
+            fact: fact.into(),
+        }
+    }
+}
+
+/// A node one link away: which way the link goes, its fields, and the node.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(response)]
+pub struct NeighbourDto {
+    /// `out` when the link starts at the node read, `in` when it ends there.
+    pub direction: String,
+    /// The link's fields, as its link kind defines them.
+    pub fields: serde_json::Value,
+    pub node: ProfileNodeFactDto,
+}
+
+/// The neighbours of a node by one link kind.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(response)]
+pub struct NeighbourGroupDto {
+    /// The link kind, by its registered name, such as `works_on`.
+    pub link: String,
+    pub neighbours: Vec<NeighbourDto>,
+}
+
+/// A tool and how many times it taught the profile what a node holds.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(response)]
+pub struct ToolCountDto {
+    pub tool: String,
+    pub count: usize,
+}
+
+/// One node of the profile: the node, the nodes it owns, the nodes one link away grouped by link kind, and where it
+/// was learned from.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(response)]
+pub struct ProfileNodeDto {
+    pub node: ProfileNodeFactDto,
+    pub owned: Vec<ProfileNodeFactDto>,
+    pub neighbours: Vec<NeighbourGroupDto>,
+    pub learned_from: Vec<ToolCountDto>,
+}
+
+impl From<NodeDetails> for ProfileNodeDto {
+    fn from(details: NodeDetails) -> Self {
+        Self {
+            node: details.node.into(),
+            owned: details.owned.into_iter().map(Into::into).collect(),
+            neighbours: details
+                .neighbours
+                .into_iter()
+                .map(|group| NeighbourGroupDto {
+                    link: group.link,
+                    neighbours: group
+                        .neighbours
+                        .into_iter()
+                        .map(|neighbour| NeighbourDto {
+                            direction: neighbour.direction.name().to_owned(),
+                            fields: neighbour.fields,
+                            node: neighbour.node.into(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+            learned_from: details
+                .learned_from
+                .into_iter()
+                .map(|count| ToolCountDto {
+                    tool: count.tool,
+                    count: count.count,
+                })
+                .collect(),
         }
     }
 }
@@ -513,9 +644,8 @@ impl From<toolkit_odata::Page<ReviewRequest>> for ReviewRequestsPageDto {
 pub struct FlagFactRequest {
     /// The fact's id, as the facts list gives it.
     pub fact_id: String,
-    /// What is wrong with it, at most 1 000 characters.
+    /// What is wrong with it, at most 1 000 characters after trimming.
     #[serde(default)]
-    #[schema(max_length = 1000)]
     pub comment: Option<String>,
 }
 
@@ -527,14 +657,13 @@ pub struct FlagFactRequest {
 #[serde(deny_unknown_fields)]
 pub struct ResolutionRequest {
     pub outcome: ReviewOutcomeDto,
-    /// Why, at most 1 000 characters.
+    /// Why, at most 1 000 characters after trimming.
     #[serde(default)]
-    #[schema(max_length = 1000)]
     pub reason: Option<String>,
-    /// The fact's property, such as `skills`.
+    /// The fact's property: its node's kind, such as `project`.
     #[serde(default)]
     pub property: Option<String>,
-    /// The new value: a string, or an object for a property with fields.
+    /// The new value: the object of the node's fields.
     #[serde(default)]
     pub value: Option<serde_json::Value>,
 }
@@ -589,10 +718,11 @@ impl TryFrom<ResolutionRequest> for Resolution {
 #[toolkit_macros::api_dto(request)]
 #[serde(deny_unknown_fields)]
 pub struct AdminFactRequest {
-    /// The fact's property, such as `skills`.
+    /// The fact's property: its node's kind, such as `project`.
+    #[schema(min_length = 1, max_length = 64, pattern = "^[a-z0-9_]+$")]
     pub property: String,
-    /// The value: a string, or an object for a property with fields, such
-    /// as `{"name": "Rust"}` for a skill.
+    /// The value: the object of the node's fields, such as `{"name": "Atlas"}`
+    /// for a `project`. A node that needs an owner is not added here.
     pub value: serde_json::Value,
 }
 
@@ -633,7 +763,7 @@ pub struct StoredFactDto {
     /// The fact's id, the graph node key.
     pub fact_id: String,
     pub entity_kind: ProfileEntityKindDto,
-    /// The fact's property, such as `skills`.
+    /// The fact's property: its node's kind, such as `project`.
     pub property: String,
     /// The value as Admission let it through.
     pub value: serde_json::Value,

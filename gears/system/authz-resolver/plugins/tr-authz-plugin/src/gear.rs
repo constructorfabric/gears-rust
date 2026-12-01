@@ -3,6 +3,7 @@
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use authz_resolver_sdk::plugin_api::BatchConcurrency;
 use authz_resolver_sdk::{AuthZResolverPluginClient, AuthZResolverPluginSpecV1};
 use tenant_resolver_sdk::TenantResolverClient;
 use toolkit::Gear;
@@ -79,7 +80,8 @@ impl Gear for TrAuthZPlugin {
             ctx.client_hub().get::<dyn TenantResolverClient>()?;
 
         // Create service with TR dependency
-        let service = Arc::new(Service::new(tr));
+        let batch_concurrency = BatchConcurrency::from_config(&cfg.batch)?;
+        let service = Arc::new(Service::new(tr).with_batch_concurrency(batch_concurrency));
         self.service
             .set(service.clone())
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;

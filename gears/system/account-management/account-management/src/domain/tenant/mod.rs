@@ -24,6 +24,7 @@ pub mod retention;
 pub mod service;
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) mod test_support;
 
 pub use closure::{ClosureRow, build_activation_rows};

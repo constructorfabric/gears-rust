@@ -13,14 +13,14 @@ use toolkit_macros::domain_model;
 use super::admission::{Admission, AdmissionOutcome};
 use super::error::DomainError;
 use super::plan::{Change, NodeKey, Origin, Plan, Property, Step};
-use super::planner::catalog::{PropertyCatalog, PropertySpec};
+use super::planner::catalog::{Catalog, Catalogs, KindSpec};
 use super::planner::processing::Written;
 use super::profile::Category;
 use super::profile_writes::{Attempt, ProfileWrites, SubjectFacts, WriteError};
 use super::record_intake::DropReason;
 use super::sensitive_data::{Checked, SensitiveDataChecks};
 use super::subject_settings::SubjectKey;
-use construct_sdk::person_types::Cardinality;
+use construct_sdk::linked_schema::Owner;
 
 /// Why a value set by hand stored nothing.
 #[domain_model]
@@ -51,7 +51,8 @@ impl NotStored {
 pub struct OneStepPath {
     pub checks: SensitiveDataChecks,
     pub admission: Admission,
-    pub catalog: Arc<PropertyCatalog>,
+    /// Each person's catalog: the kinds a value may be stored under are those of the person's own schema.
+    pub catalogs: Arc<Catalogs>,
 }
 
 /// A fact the one-step path stored: its new key, its category and its
@@ -102,25 +103,31 @@ enum Prepared<E> {
 }
 
 impl OneStepPath {
-    /// The schema of `property`, when a person type has it.
+    /// The schema of the kind `property` names, when the schema has it and its nodes belong to the person.
     ///
     /// # Errors
     ///
-    /// [`DomainError::InvalidValue`] for a property no person type has, or
-    /// a value its schema does not take. The message never repeats the
+    /// [`DomainError::InvalidValue`] for a property that is no kind of the schema, a kind owned by another node (the
+    /// planner adds those, with their owner), or a value its schema does not take. The message never repeats the
     /// caller's property or value.
-    pub(crate) fn check(
-        &self,
+    pub(crate) fn check<'c>(
+        catalog: &'c Catalog,
         property: &str,
         value: &Value,
-    ) -> Result<&PropertySpec, DomainError> {
-        let spec = self
-            .catalog
-            .get(property)
+    ) -> Result<&'c KindSpec, DomainError> {
+        let spec = catalog
+            .kind(property)
             .ok_or_else(|| DomainError::InvalidValue {
                 field: "property",
-                rule: "no person type has this property".to_owned(),
+                rule: "the profile schema has no such kind".to_owned(),
             })?;
+        if !matches!(spec.kind().owner, Owner::Root) {
+            return Err(DomainError::InvalidValue {
+                field: "property",
+                rule: "a node of this kind is owned by another node, and only the planner adds it"
+                    .to_owned(),
+            });
+        }
         spec.check(value)
             .map_err(|rule| DomainError::InvalidValue {
                 field: "value",
@@ -147,7 +154,8 @@ impl OneStepPath {
         value: &Value,
         deadline: Instant,
     ) -> Result<OneStepDone<Held>, WriteError> {
-        let spec = self.check(property, value)?;
+        let catalog = self.catalogs.of(key).await?;
+        let spec = Self::check(&catalog, property, value)?;
         self.write(
             writes,
             key,
@@ -155,9 +163,15 @@ impl OneStepPath {
             "add",
             deadline,
             |current, new_key| {
+                let named = value.get(spec.kind().key);
                 let held = current.facts.iter().find(|fact| {
-                    fact.property == property
-                        && (spec.cardinality == Cardinality::One || &fact.value == value)
+                    fact.category == spec.category
+                        && (spec.kind().single
+                            || named.is_some_and(|named| {
+                                fact.value
+                                    .get(spec.kind().key)
+                                    .is_some_and(|held| same_name(held, named))
+                            }))
                 });
                 Ok(match held {
                     Some(held) => Built::Skipped(Held(held.node_key.clone())),
@@ -165,6 +179,7 @@ impl OneStepPath {
                         spec.category,
                         Change::AddEntity {
                             key: new_key.clone(),
+                            owner: None,
                             properties: vec![Property::new(property, value.clone())],
                         },
                     ),
@@ -186,8 +201,7 @@ impl OneStepPath {
     ///
     /// # Errors
     ///
-    /// Internal when no person type has `property`, a stored fact's own
-    /// property; [`DomainError::InvalidValue`] for a value its schema does
+    /// [`DomainError::InvalidValue`] for a value its schema does
     /// not take; `pend`'s error; unavailable when the profile kept changing;
     /// may have been written when the writer failed.
     #[allow(
@@ -210,12 +224,12 @@ impl OneStepPath {
         P: Fn(&NodeKey) -> PF,
         PF: Future<Output = Result<(), DomainError>>,
     {
-        let spec = self.catalog.get(property).ok_or_else(|| {
-            DomainError::internal(format!(
-                "stored fact {} has property `{property}`, which no person type has",
-                fact.0
-            ))
-        })?;
+        let catalog = self.catalogs.of(key).await?;
+        // A kind the schema no longer has: the person's host removed it after the fact was read, and the fact is
+        // hidden from every read now, so the correction finds it gone as the reread would.
+        let Some(spec) = catalog.kind(property) else {
+            return Ok(OneStepDone::Skipped(Gone));
+        };
         spec.check(value)
             .map_err(|rule| DomainError::InvalidValue {
                 field: "value",
@@ -227,15 +241,17 @@ impl OneStepPath {
             origin,
             what,
             deadline,
-            |current, new_key| {
+            |current, _new_key| {
                 let Some(old) = current.facts.into_iter().find(|old| &old.node_key == fact) else {
                     return Ok(Built::Skipped(Gone));
                 };
                 Ok(Built::Step(
                     old.category,
                     Change::ReplaceEntity {
-                        old: old.node_key,
-                        key: new_key.clone(),
+                        // In place: the node keeps its links and the nodes it owns.
+                        old: old.node_key.clone(),
+                        key: old.node_key,
+                        owner: old.owner,
                         properties: vec![Property::new(old.property, value.clone())],
                     },
                 ))
@@ -326,10 +342,20 @@ impl OneStepPath {
                         return not_stored(NotStored::Blocked);
                     };
                     // @cpt-end:cpt-cf-construct-algo-review-queue-correct:p1:inst-correct-admit
+                    let node_key = admitted
+                        .steps
+                        .first()
+                        .and_then(|step| match &step.change {
+                            Change::AddEntity { key, .. } | Change::ReplaceEntity { key, .. } => {
+                                Some(key.clone())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(new_key);
                     Ok(Prepared::Write(
                         Box::new(admitted),
                         NewFact {
-                            node_key: new_key,
+                            node_key,
                             category,
                             property,
                         },
@@ -344,9 +370,9 @@ impl OneStepPath {
                 pend(&fact.node_key).await?;
                 let written = writes
                     .write(construct, &admitted, |now| {
-                        now.facts
-                            .iter()
-                            .any(|stored| stored.node_key == fact.node_key)
+                        now.facts.iter().any(|stored| {
+                            stored.node_key == fact.node_key && stored.value == fact.property.value
+                        })
                     })
                     .await?;
                 Ok(match written {
@@ -356,5 +382,21 @@ impl OneStepPath {
                 // @cpt-end:cpt-cf-construct-algo-review-queue-correct:p1:inst-correct-write
             })
             .await
+    }
+}
+
+/// Whether two values name the same thing: text compared without case and spacing.
+fn same_name(held: &Value, named: &Value) -> bool {
+    match (held, named) {
+        (Value::String(held), Value::String(named)) => {
+            let comparable = |text: &str| {
+                text.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase()
+            };
+            comparable(held) == comparable(named)
+        }
+        _ => held == named,
     }
 }

@@ -1,6 +1,13 @@
 //! Authorization fixtures shared by consumer tests (`test-util` feature).
 
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_security::PlatformSecurityContext;
 use uuid::Uuid;
+
+use crate::api::AuthZResolverApi;
+use crate::batch::{
+    EvaluationBatchRequest, EvaluationBatchResponse, check_batch_results, malformed_results,
+};
 
 /// A permitting PDP with an empty tenant branch and an optional live OR branch.
 ///
@@ -46,4 +53,54 @@ impl crate::AuthZResolverApi for EmptyScopePdp {
             },
         })
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        req: crate::EvaluationBatchRequest,
+    ) -> Result<crate::EvaluationBatchResponse, toolkit::api::canonical_prelude::CanonicalError>
+    {
+        evaluate_batch_sequentially(self, ctx, req).await
+    }
+}
+
+/// Sequential batch evaluation over [`AuthZResolverApi::evaluate`].
+///
+/// Validates the request (with no item limit), evaluates each item in order,
+/// building its request only then, stops as the semantic requires, and fails
+/// the whole call on the first error. Meant for test doubles and other
+/// adapters that deliberately evaluate a batch one item at a time; it is never
+/// applied implicitly.
+///
+/// The results are checked against the batch contract as the resolver checks a
+/// plugin's ([`check_batch_results`]), so a test double cannot return a batch
+/// the real resolver would reject, such as a denial without
+/// `deny_reason.error_code`.
+///
+/// # Errors
+///
+/// The validation error, the first evaluation error, or `Internal` when the
+/// results break the batch contract.
+pub async fn evaluate_batch_sequentially<A>(
+    api: &A,
+    ctx: PlatformSecurityContext,
+    req: EvaluationBatchRequest,
+) -> Result<EvaluationBatchResponse, CanonicalError>
+where
+    A: AuthZResolverApi + ?Sized,
+{
+    req.validate(None)?;
+    let semantic = req.semantic();
+    let mut evaluations = Vec::with_capacity(req.evaluations.len());
+    for request in req.requests() {
+        let response = api.evaluate(ctx.clone(), request?).await?;
+        let stop = semantic.stops_after(&response);
+        evaluations.push(response);
+        if stop {
+            break;
+        }
+    }
+    check_batch_results(&evaluations, req.evaluations.len(), semantic)
+        .map_err(|e| malformed_results(&e))?;
+    Ok(EvaluationBatchResponse { evaluations })
 }

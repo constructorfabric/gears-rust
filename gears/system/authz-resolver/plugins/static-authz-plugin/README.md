@@ -46,6 +46,9 @@ gears:
     config:
       vendor: "constructorfabric"
       priority: 100
+      batch:                  # batch fan-out bounds (optional)
+        max_concurrency: 8    # items of one batch evaluated at once, 1..=64
+        max_in_flight: 64     # items in flight across all batches, max_concurrency..=4096
 ```
 
 ## Feature Flag

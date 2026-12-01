@@ -1,5 +1,6 @@
 //! Configuration for the TR `AuthZ` resolver plugin.
 
+use authz_resolver_sdk::plugin_api::BatchConcurrencyConfig;
 use serde::Deserialize;
 
 /// Plugin configuration.
@@ -11,6 +12,10 @@ pub struct TrAuthZPluginConfig {
 
     /// Plugin priority (lower = higher priority).
     pub priority: i16,
+
+    /// Bounds of batch fan-out: items per batch at once and items in flight
+    /// across all batches.
+    pub batch: BatchConcurrencyConfig,
 }
 
 impl Default for TrAuthZPluginConfig {
@@ -18,6 +23,7 @@ impl Default for TrAuthZPluginConfig {
         Self {
             vendor: "constructorfabric".to_owned(),
             priority: 50,
+            batch: BatchConcurrencyConfig::default(),
         }
     }
 }

@@ -1,5 +1,6 @@
 //! Configuration for the static `AuthZ` resolver plugin.
 
+use authz_resolver_sdk::plugin_api::BatchConcurrencyConfig;
 use serde::Deserialize;
 
 /// Plugin configuration.
@@ -11,6 +12,10 @@ pub struct StaticAuthZPluginConfig {
 
     /// Plugin priority (lower = higher priority).
     pub priority: i16,
+
+    /// Bounds of batch fan-out: items per batch at once and items in flight
+    /// across all batches.
+    pub batch: BatchConcurrencyConfig,
 }
 
 impl Default for StaticAuthZPluginConfig {
@@ -18,6 +23,7 @@ impl Default for StaticAuthZPluginConfig {
         Self {
             vendor: "constructorfabric".to_owned(),
             priority: 100,
+            batch: BatchConcurrencyConfig::default(),
         }
     }
 }

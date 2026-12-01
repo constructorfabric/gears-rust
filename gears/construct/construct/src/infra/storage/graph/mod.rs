@@ -31,7 +31,10 @@ mod erasure_test;
 #[cfg(test)]
 mod fact_test;
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod graph_test;
+#[cfg(test)]
+mod linked_test;
 #[cfg(test)]
 mod root_test;
 

@@ -58,6 +58,7 @@ utoipa = { workspace = true }
 opentelemetry = { workspace = true, features = ["metrics"] }
 
 [dev-dependencies]
+authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 toolkit-gts = { workspace = true }
 tower = { workspace = true }
 toolkit-db = { workspace = true, features = ["sqlite"] }

@@ -7,6 +7,7 @@
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use authz_resolver_sdk::plugin_api::BatchConcurrency;
 use authz_resolver_sdk::{AuthZResolverPluginClient, AuthZResolverPluginSpecV1};
 use toolkit::Gear;
 use toolkit::client_hub::ClientScope;
@@ -73,7 +74,8 @@ impl Gear for OrdersTestAuthZPlugin {
         RegisterResult::ensure_all_ok(&results)?;
 
         // Create service
-        let service = Arc::new(Service::new(policy));
+        let batch_concurrency = BatchConcurrency::from_config(&cfg.batch)?;
+        let service = Arc::new(Service::new(policy).with_batch_concurrency(batch_concurrency));
         self.service
             .set(Arc::clone(&service))
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;

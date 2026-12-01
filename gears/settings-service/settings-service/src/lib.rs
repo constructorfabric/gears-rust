@@ -50,6 +50,7 @@ pub mod log_text;
 pub mod precondition;
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) mod test_support;
 
 pub use config::SettingsServiceConfig;

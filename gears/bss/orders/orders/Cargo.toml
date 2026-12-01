@@ -86,6 +86,7 @@ toolkit = { workspace = true, features = ["db"] }
 toolkit-db = { workspace = true, features = ["pg"] }
 
 [dev-dependencies]
+authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 # Gate deadline, retry and breaker tests use Tokio's paused test clock directly.
 tokio = { workspace = true, features = ["test-util"] }
 # The real gateway throttling maps and middleware, so the D-185 zone bindings are proven against

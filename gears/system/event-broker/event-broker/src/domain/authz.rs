@@ -440,6 +440,7 @@ mod authz_pdp_tests;
 
 #[cfg(test)]
 #[path = "pdp_fixtures.rs"]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod pdp_fixtures;
 
 #[cfg(test)]

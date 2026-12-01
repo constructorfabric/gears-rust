@@ -970,6 +970,7 @@ pub fn finite_order_ids(scope: &AccessScope) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) mod test_pdp;
 #[cfg(test)]
 mod tests;
