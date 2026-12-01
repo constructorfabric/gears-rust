@@ -83,7 +83,7 @@ pub use layers::{
     UserAgentLayer, UserAgentService,
 };
 pub use request::{RequestBuilder, RequestType};
-pub use response::{HttpResponse, LimitedBody, ResponseBody, parse_retry_after};
+pub use response::{HttpResponse, LimitedBody, ResponseBody};
 pub use security::{attach_bearer_http, attach_internal_token_http};
 pub use tls::TlsConfigError;
 pub use tls::{custom_roots_client_config, native_roots_client_config, webpki_roots_client_config};

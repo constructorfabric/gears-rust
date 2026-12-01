@@ -28,13 +28,10 @@ fn config_defaults_are_applied() {
     assert_eq!(cfg.priority, 100);
     assert_eq!(cfg.address, "http://127.0.0.1:8200");
     assert!(cfg.token.is_none());
-    assert!(cfg.token_file.is_none());
     assert_eq!(cfg.mount, "secret");
     assert_eq!(cfg.path_prefix, "credstore");
     assert_eq!(cfg.namespace, None);
     assert_eq!(cfg.timeout_secs, 5);
-    assert_eq!(cfg.retry.max_attempts, 3);
-    assert_eq!(cfg.retry.base_delay_ms, 100);
 }
 
 #[test]
@@ -48,9 +45,6 @@ mount: "kv"
 path_prefix: "cred"
 namespace: "team-a"
 timeout_secs: 30
-retry:
-  max_attempts: 5
-  base_delay_ms: 250
 "#;
     let cfg = parse(yaml);
     assert_eq!(cfg.vendor, "acme");
@@ -64,8 +58,6 @@ retry:
     assert_eq!(cfg.path_prefix, "cred");
     assert_eq!(cfg.namespace.as_deref(), Some("team-a"));
     assert_eq!(cfg.timeout_secs, 30);
-    assert_eq!(cfg.retry.max_attempts, 5);
-    assert_eq!(cfg.retry.base_delay_ms, 250);
     cfg.validate().expect("valid");
 }
 
@@ -77,17 +69,17 @@ fn config_rejects_unknown_fields() {
 }
 
 #[test]
-fn retry_block_rejects_unknown_fields() {
+fn token_file_key_is_rejected_as_unknown() {
     let parsed: Result<VaultCredStorePluginConfig, _> =
-        serde_saphyr::from_str("retry:\n  max_attempts: 2\n  jitter: true\n");
+        serde_saphyr::from_str("token_file: \"/vault/secrets/token\"\n");
     assert!(parsed.is_err());
 }
 
 #[test]
-fn retry_block_may_set_a_single_field() {
-    let cfg = parse("retry:\n  max_attempts: 1\n");
-    assert_eq!(cfg.retry.max_attempts, 1);
-    assert_eq!(cfg.retry.base_delay_ms, DEFAULT_RETRY_BASE_DELAY_MS);
+fn retry_block_is_rejected_as_unknown() {
+    let parsed: Result<VaultCredStorePluginConfig, _> =
+        serde_saphyr::from_str("retry:\n  max_attempts: 2\n");
+    assert!(parsed.is_err());
 }
 
 #[test]
@@ -112,20 +104,6 @@ fn expand_vars_expands_token_placeholder() {
 }
 
 #[test]
-fn expand_vars_expands_token_file_placeholder() {
-    use toolkit::var_expand::ExpandVars;
-    temp_env::with_var(
-        "VAULT_CREDSTORE_PLUGIN_TEST_DIR",
-        Some("/vault/secrets"),
-        || {
-            let mut cfg = parse(r#"token_file: "${VAULT_CREDSTORE_PLUGIN_TEST_DIR}/token""#);
-            cfg.expand_vars().expect("expand_vars should resolve");
-            assert_eq!(cfg.token_file.as_deref(), Some("/vault/secrets/token"));
-        },
-    );
-}
-
-#[test]
 fn token_env_key_is_rejected() {
     let parsed: Result<VaultCredStorePluginConfig, _> =
         serde_saphyr::from_str("token_env: \"VAULT_TOKEN\"\n");
@@ -140,64 +118,51 @@ fn debug_does_not_leak_token() {
     assert!(dbg.contains("REDACTED"));
 }
 
-// -- validation: token source ------------------------------------------------
+// -- validation: token --------------------------------------------------------
 
 #[test]
-fn each_single_token_source_is_valid() {
-    valid().validate().expect("inline token");
-
-    let file = VaultCredStorePluginConfig {
-        token_file: Some("/vault/secrets/token".to_owned()),
-        ..VaultCredStorePluginConfig::default()
-    };
-    file.validate().expect("token_file");
+fn a_configured_token_is_valid() {
+    valid().validate().expect("token");
 }
 
 #[test]
-fn no_token_source_is_rejected() {
+fn a_missing_token_is_rejected() {
     let msg = rejection(&VaultCredStorePluginConfig::default());
-    assert!(msg.contains("exactly one of"), "{msg}");
-    assert!(msg.contains("none"), "{msg}");
+    assert!(msg.contains("`token`"), "{msg}");
 }
 
 #[test]
-fn more_than_one_token_source_is_rejected() {
-    let both = VaultCredStorePluginConfig {
-        token_file: Some("/t".to_owned()),
-        ..valid()
-    };
-    let msg = rejection(&both);
-    assert!(msg.contains("exactly one of"), "{msg}");
-    assert!(msg.contains("token, token_file"), "{msg}");
+fn an_empty_token_is_rejected() {
+    for raw in ["", "  ", "\n"] {
+        let cfg = VaultCredStorePluginConfig {
+            token: Some(SecretString::from(raw)),
+            ..VaultCredStorePluginConfig::default()
+        };
+        assert!(rejection(&cfg).contains("`token` is empty"), "{raw:?}");
+    }
 }
 
 #[test]
-fn empty_token_sources_are_rejected() {
-    let token = VaultCredStorePluginConfig {
-        token: Some(SecretString::from("  ")),
-        ..VaultCredStorePluginConfig::default()
-    };
-    assert!(rejection(&token).contains("`token` is empty"));
-
-    let file = VaultCredStorePluginConfig {
-        token_file: Some(String::new()),
-        ..VaultCredStorePluginConfig::default()
-    };
-    assert!(rejection(&file).contains("`token_file` is empty"));
+fn a_token_that_expands_to_nothing_is_rejected() {
+    use toolkit::var_expand::ExpandVars;
+    temp_env::with_var("VAULT_CREDSTORE_PLUGIN_TEST_EMPTY", Some(""), || {
+        let mut cfg = parse(r#"token: "${VAULT_CREDSTORE_PLUGIN_TEST_EMPTY}""#);
+        cfg.expand_vars().expect("expand_vars should resolve");
+        assert!(rejection(&cfg).contains("`token` is empty"));
+    });
 }
 
 #[test]
 fn validation_errors_never_contain_the_token() {
     let cfg = VaultCredStorePluginConfig {
         token: Some(SecretString::from("s.super-secret-token")),
-        token_file: Some("/t".to_owned()),
         mount: "/bad/".to_owned(),
         ..VaultCredStorePluginConfig::default()
     };
     assert!(!rejection(&cfg).contains("s.super-secret-token"));
 }
 
-// -- validation: addressing, timeout, retry ------------------------------------
+// -- validation: addressing, timeout ------------------------------------
 
 #[test]
 fn address_must_be_an_http_url() {
@@ -414,22 +379,4 @@ fn zero_timeout_is_rejected() {
         ..valid()
     };
     assert!(rejection(&cfg).contains("`timeout_secs`"));
-}
-
-#[test]
-fn retry_bounds_are_enforced() {
-    let with = |max_attempts: u32, base_delay_ms: u64| VaultCredStorePluginConfig {
-        retry: RetryConfig {
-            max_attempts,
-            base_delay_ms,
-        },
-        ..valid()
-    };
-    with(1, 1).validate().expect("lower bounds");
-    with(10, 2000).validate().expect("upper bounds");
-
-    assert!(rejection(&with(0, 100)).contains("`retry.max_attempts`"));
-    assert!(rejection(&with(11, 100)).contains("`retry.max_attempts`"));
-    assert!(rejection(&with(3, 0)).contains("`retry.base_delay_ms`"));
-    assert!(rejection(&with(3, 2001)).contains("`retry.base_delay_ms`"));
 }

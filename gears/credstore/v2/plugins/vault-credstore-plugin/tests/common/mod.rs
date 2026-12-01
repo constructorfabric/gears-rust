@@ -29,7 +29,7 @@ use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, Image, ImageExt};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
-use vault_credstore_plugin_v2::config::{RetryConfig, VaultCredStorePluginConfig};
+use vault_credstore_plugin_v2::config::VaultCredStorePluginConfig;
 use vault_credstore_plugin_v2::domain::Service;
 use vault_credstore_plugin_v2::infra::http::HttpTransport;
 
@@ -289,14 +289,6 @@ impl VaultFixture {
             .to_owned()
     }
 
-    /// Revokes `token` (and nothing else).
-    pub async fn revoke_token(&self, token: &str) {
-        let (status, body) = self
-            .raw("POST", "auth/token/revoke", Some(json!({"token": token})))
-            .await;
-        assert!(status < 300, "revoke a token: {status} {body}");
-    }
-
     /// A request to Vault with the root token; `path` is relative to `/v1/`.
     /// Returns the status and the JSON body (`Null` when empty).
     pub async fn raw(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
@@ -342,10 +334,6 @@ impl VaultFixture {
             mount: MOUNT.to_owned(),
             path_prefix: self.prefix.clone(),
             timeout_secs: 10,
-            retry: RetryConfig {
-                max_attempts: 3,
-                base_delay_ms: 50,
-            },
             ..VaultCredStorePluginConfig::default()
         }
     }

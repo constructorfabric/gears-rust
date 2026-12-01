@@ -5845,7 +5845,6 @@ dependencies = [
  "http",
  "httpmock",
  "inventory",
- "rand 0.10.3",
  "secrecy",
  "serde",
  "serde-saphyr 1.3.0",

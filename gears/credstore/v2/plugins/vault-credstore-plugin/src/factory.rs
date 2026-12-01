@@ -4,8 +4,7 @@
 //!
 //! The gear's `init` and [`client_from_config`] go through the same
 //! [`build_service`], so a client built by hand behaves exactly like the one
-//! the gear registers: the same validation, the same HTTP transport, the same
-//! retry policy. Neither talks to Vault while building.
+//! the gear registers: the same validation, the same HTTP transport. Neither talks to Vault while building.
 
 use std::sync::Arc;
 
@@ -17,27 +16,18 @@ use crate::infra::http::HttpTransport;
 
 /// Validates `cfg` and builds the service over the `toolkit-http` transport.
 ///
-/// Returns the service and the name of the configuration key the token comes
-/// from (`token` or `token_file`), for the gear's startup log.
-///
 /// # Errors
 /// The configuration is invalid (see
-/// [`VaultCredStorePluginConfig::validate`]), an inline or environment token
-/// is missing or malformed, or the HTTP client cannot be built.
+/// [`VaultCredStorePluginConfig::validate`]), the token is missing or
+/// malformed, or the HTTP client cannot be built.
 ///
 /// # Panics
 /// Call it inside a Tokio runtime: the HTTP client starts a background task
 /// for its request buffer, and building it outside a runtime panics.
-pub fn build_service(
-    cfg: &VaultCredStorePluginConfig,
-) -> anyhow::Result<(Arc<Service>, &'static str)> {
+pub fn build_service(cfg: &VaultCredStorePluginConfig) -> anyhow::Result<Arc<Service>> {
     cfg.validate()?;
     let transport = HttpTransport::from_config(cfg)?;
-    let token_source = transport.token_source();
-    Ok((
-        Arc::new(Service::new(Arc::new(transport), cfg)),
-        token_source,
-    ))
+    Ok(Arc::new(Service::new(Arc::new(transport), cfg)))
 }
 
 /// Builds the Vault / `OpenBao` plugin client directly from its configuration,
@@ -57,8 +47,7 @@ pub fn build_service(
 ///
 /// # Errors
 /// An error naming the offending key when the configuration is invalid, or
-/// when an inline token is empty or malformed. It never
-/// contains the token. A `token_file` is read on the first request, not here.
+/// when the token is empty or malformed. It never contains the token.
 ///
 /// # Panics
 /// Call it inside a Tokio runtime: the HTTP client starts a background task
@@ -66,8 +55,7 @@ pub fn build_service(
 pub fn client_from_config(
     cfg: &VaultCredStorePluginConfig,
 ) -> anyhow::Result<Arc<dyn CredStorePluginClientV2>> {
-    let (service, _token_source) = build_service(cfg)?;
-    Ok(service)
+    Ok(build_service(cfg)?)
 }
 
 #[cfg(test)]

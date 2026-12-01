@@ -33,21 +33,11 @@ async fn building_sends_nothing_to_vault() {
     any.assert_calls(0);
 }
 
-#[tokio::test]
-async fn a_token_file_is_not_read_while_building() {
-    let cfg = VaultCredStorePluginConfig {
-        token_file: Some("/nonexistent/vault-token".to_owned()),
-        ..VaultCredStorePluginConfig::default()
-    };
-    client_from_config(&cfg).expect("the file is read on the first request, not here");
-}
-
 #[test]
 fn an_invalid_configuration_is_rejected_as_the_gear_rejects_it() {
     let no_token = VaultCredStorePluginConfig::default();
-    let two_tokens = VaultCredStorePluginConfig {
-        token: Some(SecretString::from("s.secret-value")),
-        token_file: Some("/vault/secrets/token".to_owned()),
+    let empty_token = VaultCredStorePluginConfig {
+        token: Some(SecretString::from("  ")),
         ..VaultCredStorePluginConfig::default()
     };
     let bad_mount = VaultCredStorePluginConfig {
@@ -55,7 +45,7 @@ fn an_invalid_configuration_is_rejected_as_the_gear_rejects_it() {
         mount: "/secret/".to_owned(),
         ..VaultCredStorePluginConfig::default()
     };
-    for cfg in [no_token, two_tokens, bad_mount] {
+    for cfg in [no_token, empty_token, bad_mount] {
         let expected = cfg.validate().expect_err("invalid").to_string();
         let error = client_from_config(&cfg)
             .err()

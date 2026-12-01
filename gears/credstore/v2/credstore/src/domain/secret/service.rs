@@ -2350,16 +2350,7 @@ impl Service {
                     credstore_sdk::CredStorePluginError::Unavailable { .. }
                         | credstore_sdk::CredStorePluginError::CredentialsRejected { .. }
                 );
-                tracing::warn!(
-                    op = op.as_str(),
-                    kind = match e {
-                        credstore_sdk::CredStorePluginError::Unavailable { .. } => "unavailable",
-                        credstore_sdk::CredStorePluginError::CredentialsRejected { .. } =>
-                            "credentials_rejected",
-                        _ => "error",
-                    },
-                    "credstore: store cleanup failed; the debt stays for a later request"
-                );
+                Self::log_cleanup_failure(debt, &e);
                 self.metrics.store_cleanup_failed(op);
                 if refused {
                     DebtOutcome::StoreRefused
@@ -2367,6 +2358,34 @@ impl Service {
                     DebtOutcome::Failed
                 }
             }
+        }
+    }
+
+    /// Logs a failed cleanup call. A purge debt always names a key whose row is
+    /// gone (a deleted record, a failed create, a lost write without a row).
+    /// Debts are executed on access through the row of their record, so no
+    /// later request reaches a failed purge.
+    fn log_cleanup_failure(debt: &CleanupDebt, e: &credstore_sdk::CredStorePluginError) {
+        let op = debt.task.op();
+        let kind = match e {
+            credstore_sdk::CredStorePluginError::Unavailable { .. } => "unavailable",
+            credstore_sdk::CredStorePluginError::CredentialsRejected { .. } => {
+                "credentials_rejected"
+            }
+            _ => "error",
+        };
+        if matches!(debt.task, CleanupTask::Purge(_)) {
+            tracing::warn!(
+                op = op.as_str(),
+                kind,
+                "credstore: store purge failed; the key stays in the store and no later request purges it"
+            );
+        } else {
+            tracing::warn!(
+                op = op.as_str(),
+                kind,
+                "credstore: store cleanup failed; the debt stays for a later request"
+            );
         }
     }
 

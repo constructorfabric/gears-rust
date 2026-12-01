@@ -10,7 +10,7 @@ use secrecy::SecretString;
 use uuid::Uuid;
 
 use super::*;
-use crate::config::{RetryConfig, VaultCredStorePluginConfig};
+use crate::config::VaultCredStorePluginConfig;
 use crate::domain::test_ext::PluginErrorExt as _;
 use crate::infra::http::HttpTransport;
 
@@ -28,11 +28,6 @@ fn config_for(server: &MockServer) -> VaultCredStorePluginConfig {
         token: Some(SecretString::from("test-token")),
         mount: "secret".to_owned(),
         path_prefix: "credstore".to_owned(),
-        // Real backoff, but short: retries are exercised without slowing the suite.
-        retry: RetryConfig {
-            max_attempts: 3,
-            base_delay_ms: 1,
-        },
         ..VaultCredStorePluginConfig::default()
     }
 }
@@ -190,7 +185,7 @@ async fn put_403_on_the_limit_call_is_credentials_rejected_and_writes_nothing() 
 }
 
 #[tokio::test]
-async fn put_5xx_is_unavailable_and_not_retried() {
+async fn put_5xx_is_unavailable_after_one_attempt() {
     let server = MockServer::start();
     server.mock(|when, then| {
         when.method(POST)
@@ -323,7 +318,7 @@ async fn destroy_below_on_missing_key_is_success() {
 }
 
 #[tokio::test]
-async fn get_5xx_is_retried_then_maps_to_service_unavailable() {
+async fn get_5xx_maps_to_service_unavailable_after_one_attempt() {
     let server = MockServer::start();
     let mock = server.mock(|when, then| {
         when.method(GET).path_includes("/v1/secret/data/credstore/");
@@ -332,7 +327,7 @@ async fn get_5xx_is_retried_then_maps_to_service_unavailable() {
     let svc = service_from(&config_for(&server));
     let err = svc.get_value(&key(), &vv("1")).await.unwrap_err();
     assert!(err.is_unavailable());
-    assert_eq!(mock.calls(), 3, "max_attempts attempts, then give up");
+    assert_eq!(mock.calls(), 1, "one attempt");
 }
 
 #[tokio::test]
@@ -360,10 +355,6 @@ async fn connection_failure_maps_to_service_unavailable() {
         address: "http://127.0.0.1:1".to_owned(),
         token: Some(SecretString::from("test-token")),
         timeout_secs: 2,
-        retry: RetryConfig {
-            max_attempts: 2,
-            base_delay_ms: 1,
-        },
         ..VaultCredStorePluginConfig::default()
     };
     let svc = service_from(&cfg);
@@ -431,7 +422,7 @@ async fn get_on_a_missing_mount_is_an_error_not_a_miss() {
 }
 
 #[tokio::test]
-async fn forbidden_maps_to_credentials_rejected_and_is_not_retried() {
+async fn forbidden_maps_to_credentials_rejected() {
     let server = MockServer::start();
     let mock = server.mock(|when, then| {
         when.method(GET).path_includes("/v1/secret/data/credstore/");
@@ -442,8 +433,7 @@ async fn forbidden_maps_to_credentials_rejected_and_is_not_retried() {
     let err = svc.get_value(&key(), &vv("1")).await.unwrap_err();
     assert!(err.is_credentials_rejected());
     assert!(!err.to_string().contains("test-token"));
-    // The transport re-reads an inline token never (it cannot change), so
-    // exactly one request reaches Vault, and the service does not retry a 403.
+    // Exactly one request reaches Vault: a 403 is not repeated.
     assert_eq!(mock.calls(), 1);
 }
 
@@ -474,25 +464,17 @@ async fn put_400_is_internal_with_vault_text_and_without_the_secret() {
 }
 
 #[tokio::test]
-async fn retry_after_header_reaches_the_error() {
+async fn retry_after_header_is_not_passed_on() {
     let server = MockServer::start();
     server.mock(|when, then| {
         when.method(DELETE)
             .path_includes("/v1/secret/metadata/credstore/");
         then.status(429).header("Retry-After", "9");
     });
-    // One attempt: nothing is repeated, so there is no pause to wait for.
-    let cfg = VaultCredStorePluginConfig {
-        retry: RetryConfig {
-            max_attempts: 1,
-            base_delay_ms: 1,
-        },
-        ..config_for(&server)
-    };
-    let svc = service_from(&cfg);
+    let svc = service_from(&config_for(&server));
     let err = svc.delete_key_value(&key()).await.unwrap_err();
     assert!(err.is_unavailable());
-    assert_eq!(err.retry_after().map(|d| d.as_secs()), Some(9));
+    assert_eq!(err.retry_after(), None);
 }
 
 #[tokio::test]
@@ -553,7 +535,7 @@ async fn destroy_below_includes_soft_deleted_but_not_destroyed_versions() {
 }
 
 #[tokio::test]
-async fn destroy_below_retries_the_metadata_read_and_the_destroy_call() {
+async fn destroy_below_and_exactly_make_one_attempt_on_a_5xx() {
     let server = MockServer::start();
     let k = key();
     let meta = server.mock(|when, then| {
@@ -566,7 +548,7 @@ async fn destroy_below_retries_the_metadata_read_and_the_destroy_call() {
         .await
         .unwrap_err();
     assert!(err.is_unavailable());
-    assert_eq!(meta.calls(), 3);
+    assert_eq!(meta.calls(), 1);
 
     let server = MockServer::start();
     let destroy = server.mock(|when, then| {
@@ -579,7 +561,7 @@ async fn destroy_below_retries_the_metadata_read_and_the_destroy_call() {
         .await
         .unwrap_err();
     assert!(err.is_unavailable());
-    assert_eq!(destroy.calls(), 3);
+    assert_eq!(destroy.calls(), 1);
 }
 
 #[tokio::test]

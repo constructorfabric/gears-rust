@@ -64,15 +64,15 @@ impl VaultCredStorePlugin {
 #[async_trait]
 impl Gear for VaultCredStorePlugin {
     async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
-        // Load configuration (`${VAR}` placeholders in `token` and
-        // `token_file` are expanded from the process environment here).
+        // Load configuration (a `${VAR}` placeholder in `token` is
+        // expanded from the process environment here).
         let cfg: VaultCredStorePluginConfig = ctx.config_expanded_or_default()?;
 
         // Validate the config, then build the HTTP transport and the service
         // before binding (the same construction `client_from_config`
         // offers outside the gear). Neither talks to Vault: the plugin makes
         // no startup check of the server, the mount or the token.
-        let (service, token_source) = build_service(&cfg)?;
+        let service = build_service(&cfg)?;
 
         info!(
             vendor = %cfg.vendor,
@@ -80,8 +80,7 @@ impl Gear for VaultCredStorePlugin {
             address = %cfg.address,
             mount = %cfg.mount,
             path_prefix = %cfg.path_prefix,
-            token_source,
-            retry_max_attempts = cfg.retry.max_attempts,
+            token_source = "token",
             "Loaded plugin configuration"
         );
 

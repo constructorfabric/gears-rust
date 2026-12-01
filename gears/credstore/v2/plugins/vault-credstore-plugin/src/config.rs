@@ -2,50 +2,16 @@
 // Updated: 2026-10-06 by Constructor Tech
 //! Configuration for the Vault / `OpenBao` credential backend.
 //!
-//! The plugin authenticates with a Vault token only. The token comes from
-//! exactly one of two sources (`token`, `token_file`); see
+//! The plugin authenticates with a Vault token only. The token comes from the
+//! `token` key (a `${VAR}` placeholder is expanded from the process
+//! environment when the configuration is loaded) and is never re-read: it is
+//! not rotated at run time, so a new token is deployed by replacing the
+//! secret that holds it and restarting the process. See
 //! [`VaultCredStorePluginConfig::validate`] for the rules enforced before the
 //! plugin starts.
-use anyhow::{bail, ensure};
+use anyhow::ensure;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
-
-/// Default for [`RetryConfig::max_attempts`].
-pub const DEFAULT_RETRY_MAX_ATTEMPTS: u32 = 3;
-/// Upper bound accepted for [`RetryConfig::max_attempts`].
-pub const MAX_RETRY_MAX_ATTEMPTS: u32 = 10;
-/// Default for [`RetryConfig::base_delay_ms`].
-pub const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 100;
-/// Longest pause between two attempts, in milliseconds. It caps the
-/// exponential growth and is the upper bound accepted for
-/// [`RetryConfig::base_delay_ms`].
-pub const MAX_RETRY_DELAY_MS: u64 = 2_000;
-
-/// Retry settings for idempotent operations (`get`, `delete_key`, `destroy`).
-/// `put` is never retried, whatever these values are. The retries are made by
-/// `toolkit-http` (see `crate::infra::http`); it adds a jitter of 0 to 25 %
-/// to a pause, and the result never exceeds the cap of two seconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct RetryConfig {
-    /// Total number of attempts per operation, the first one included
-    /// (`1` disables retries). Allowed range: `1..=10`.
-    pub max_attempts: u32,
-
-    /// Pause before the second attempt, in milliseconds; it doubles for every
-    /// further attempt and is capped at two seconds. Allowed range:
-    /// `1..=2000`.
-    pub base_delay_ms: u64,
-}
-
-impl Default for RetryConfig {
-    fn default() -> Self {
-        Self {
-            max_attempts: DEFAULT_RETRY_MAX_ATTEMPTS,
-            base_delay_ms: DEFAULT_RETRY_BASE_DELAY_MS,
-        }
-    }
-}
 
 /// TLS settings of the connection to Vault. The files are PEM and are read
 /// when the plugin starts.
@@ -99,18 +65,12 @@ pub struct VaultCredStorePluginConfig {
     /// same machine or a dev server. The default is `http://127.0.0.1:8200`.
     pub address: String,
 
-    /// Vault token, inline. Supports `${VAR}` expansion from the process
-    /// environment; never logged (its `Debug` is redacted). One of `token`,
-    /// `token_file`.
+    /// Vault token. Required. Supports `${VAR}` expansion from the process
+    /// environment (in production `"${VAULT_TOKEN}"`, filled from a
+    /// Kubernetes Secret); never logged (its `Debug` is redacted). It is read
+    /// once at startup and not rotated at run time.
     #[expand_vars]
     pub token: Option<SecretString>,
-
-    /// Path of a file holding the Vault token (for example the sink of a
-    /// Vault Agent sidecar). Read on first use and again when Vault answers
-    /// `403`, so a rotated token is picked up without a restart. Supports
-    /// `${VAR}` expansion. One of `token`, `token_file`.
-    #[expand_vars]
-    pub token_file: Option<String>,
 
     /// KV v2 secrets-engine mount point.
     pub mount: String,
@@ -127,9 +87,6 @@ pub struct VaultCredStorePluginConfig {
     /// Per-request HTTP timeout, in seconds.
     pub timeout_secs: u64,
 
-    /// Retry policy for idempotent operations.
-    pub retry: RetryConfig,
-
     /// TLS settings for an `https://` address: a private CA, a client
     /// certificate. Absent means the platform trust roots only.
     pub tls: Option<VaultTlsConfig>,
@@ -142,22 +99,19 @@ impl Default for VaultCredStorePluginConfig {
             priority: 100,
             address: "http://127.0.0.1:8200".to_owned(),
             token: None,
-            token_file: None,
             mount: "secret".to_owned(),
             path_prefix: "credstore".to_owned(),
             namespace: None,
             timeout_secs: 5,
-            retry: RetryConfig::default(),
             tls: None,
         }
     }
 }
 
 impl VaultCredStorePluginConfig {
-    /// Checks the configuration without touching the network or the token
-    /// source.
+    /// Checks the configuration without touching the network.
     ///
-    /// * exactly one of `token`, `token_file` is set, and it is not empty;
+    /// * `token` is set and is not empty (whitespace around it is ignored);
     /// * `address` is a non-empty `https://` URL, or an `http://` URL of a
     ///   loopback host, with no user info (`user:password@`);
     /// * `tls`, when set, is used with an `https://` address only; its
@@ -167,57 +121,28 @@ impl VaultCredStorePluginConfig {
     ///   leading or trailing slash, no empty segment and no whitespace, `?`
     ///   or `#`;
     /// * `namespace`, when set, is not blank;
-    /// * `timeout_secs` is positive;
-    /// * `retry.max_attempts` is in `1..=10` and `retry.base_delay_ms` in
-    ///   `1..=2000`.
+    /// * `timeout_secs` is positive.
     ///
     /// # Errors
     /// An error naming the offending key. It never contains the token.
     pub fn validate(&self) -> anyhow::Result<()> {
-        self.validate_token_source()?;
+        self.validate_token()?;
         self.validate_addressing()?;
         ensure!(
             self.timeout_secs > 0,
             "`timeout_secs` must be greater than 0"
         );
-        ensure!(
-            (1..=MAX_RETRY_MAX_ATTEMPTS).contains(&self.retry.max_attempts),
-            "`retry.max_attempts` must be in 1..={MAX_RETRY_MAX_ATTEMPTS} (got {})",
-            self.retry.max_attempts
-        );
-        ensure!(
-            (1..=MAX_RETRY_DELAY_MS).contains(&self.retry.base_delay_ms),
-            "`retry.base_delay_ms` must be in 1..={MAX_RETRY_DELAY_MS} (got {})",
-            self.retry.base_delay_ms
-        );
         Ok(())
     }
 
-    fn validate_token_source(&self) -> anyhow::Result<()> {
-        let set: Vec<&str> = [
-            ("token", self.token.is_some()),
-            ("token_file", self.token_file.is_some()),
-        ]
-        .into_iter()
-        .filter_map(|(name, is_set)| is_set.then_some(name))
-        .collect();
-        match set.as_slice() {
-            [] => bail!("exactly one of `token`, `token_file` must be set (none is)"),
-            [_] => {}
-            many => bail!(
-                "exactly one of `token`, `token_file` must be set (found {})",
-                many.join(", ")
-            ),
-        }
-        if let Some(token) = &self.token {
-            ensure!(
-                !token.expose_secret().trim().is_empty(),
-                "`token` is empty (is the variable it expands from empty?)"
-            );
-        }
-        if let Some(path) = &self.token_file {
-            ensure!(!path.trim().is_empty(), "`token_file` is empty");
-        }
+    fn validate_token(&self) -> anyhow::Result<()> {
+        let Some(token) = &self.token else {
+            anyhow::bail!("`token` must be set");
+        };
+        ensure!(
+            !token.expose_secret().trim().is_empty(),
+            "`token` is empty (is the variable it expands from empty?)"
+        );
         Ok(())
     }
 

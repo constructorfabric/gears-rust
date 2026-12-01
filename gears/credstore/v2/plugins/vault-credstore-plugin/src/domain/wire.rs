@@ -30,8 +30,6 @@
 //!   `204`.
 //! * `403` with `{"errors":["permission denied"]}` for a missing, revoked or
 //!   under-privileged token.
-use std::time::Duration;
-
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use credstore_sdk::CredStorePluginError;
@@ -56,16 +54,26 @@ fn is_success(status: u16) -> bool {
     (200..300).contains(&status)
 }
 
+/// Whether `status` is a `3xx` redirect.
+fn is_redirect(status: u16) -> bool {
+    (300..400).contains(&status)
+}
+
 /// Whether `status` is a `5xx` server error.
 fn is_server_error(status: u16) -> bool {
     (500..600).contains(&status)
 }
 
-/// Whether a response with `status` is worth retrying for an idempotent
-/// operation: a server error, a request timeout or a rate limit.
+/// Whether `status` means the backend cannot serve the request right now: a
+/// server error, a request timeout, a rate limit, or a redirect (a standby
+/// node that does not forward requests answers `307`; redirects are never
+/// followed).
 #[must_use]
-pub fn is_transient_status(status: u16) -> bool {
-    is_server_error(status) || status == REQUEST_TIMEOUT || status == TOO_MANY_REQUESTS
+pub fn is_unavailable_status(status: u16) -> bool {
+    is_server_error(status)
+        || is_redirect(status)
+        || status == REQUEST_TIMEOUT
+        || status == TOO_MANY_REQUESTS
 }
 
 /// Builds the KV v2 **data** path (read/write a version) for the record key
@@ -384,17 +392,12 @@ fn is_absent_key(status: u16, body: &str) -> bool {
 ///
 /// | Status | Error |
 /// |--------|-------|
-/// | `5xx`, `408`, `429` | `Unavailable` (with `retry_after` when given) |
+/// | `5xx`, `408`, `429`, `3xx` | `Unavailable` (never with a `retry_after`) |
 /// | `403` | `CredentialsRejected`: the plugin's token is missing, revoked or lacks the policy |
 /// | `400` | `Internal` with Vault's error text |
 /// | anything else | `Internal` |
 #[must_use]
-pub fn map_error_status(
-    status: u16,
-    body: &str,
-    retry_after: Option<Duration>,
-    redact: &[&str],
-) -> CredStorePluginError {
+pub fn map_error_status(status: u16, body: &str, redact: &[&str]) -> CredStorePluginError {
     let text = error_text(body, redact);
     let with_text = |head: String| {
         if text.is_empty() {
@@ -409,11 +412,20 @@ pub fn map_error_status(
              check that the token is valid and its policy covers the mount and path_prefix",
         );
     }
-    if is_transient_status(status) {
+    if is_redirect(status) {
+        return CredStorePluginError::unavailable(
+            format!(
+                "vault credstore plugin: backend answered with a redirect ({status}); \
+                 `address` must reach the active node directly"
+            ),
+            None,
+        );
+    }
+    if is_unavailable_status(status) {
         let detail = with_text(format!(
             "vault credstore plugin: backend responded with {status}"
         ));
-        return CredStorePluginError::unavailable(detail, retry_after);
+        return CredStorePluginError::unavailable(detail, None);
     }
     if status == 400 {
         return CredStorePluginError::internal(with_text(
@@ -442,7 +454,7 @@ pub fn classify_get_response(
     if is_success(status) {
         return parse_get_body(body);
     }
-    Err(map_error_status(status, body, None, &[]))
+    Err(map_error_status(status, body, &[]))
 }
 
 /// Classifies a `POST` (write) response: 2xx yields the assigned version,
@@ -459,7 +471,7 @@ pub fn classify_put_response(
     if is_success(status) {
         return parse_put_body(body);
     }
-    Err(map_error_status(status, body, None, &[encoded_value]))
+    Err(map_error_status(status, body, &[encoded_value]))
 }
 
 /// Classifies a `POST metadata` (key settings) response: `2xx` (Vault answers
@@ -476,7 +488,7 @@ pub fn classify_metadata_write_response(
     if is_success(status) {
         Ok(())
     } else {
-        Err(map_error_status(status, body, None, &[]))
+        Err(map_error_status(status, body, &[]))
     }
 }
 
@@ -493,7 +505,7 @@ pub fn classify_delete_response(status: u16, body: &str) -> Result<(), CredStore
     if status == NO_CONTENT || is_absent_key(status, body) {
         Ok(())
     } else {
-        Err(map_error_status(status, body, None, &[]))
+        Err(map_error_status(status, body, &[]))
     }
 }
 
@@ -513,7 +525,7 @@ pub fn classify_metadata_response(
     if is_success(status) {
         return parse_live_versions(body);
     }
-    Err(map_error_status(status, body, None, &[]))
+    Err(map_error_status(status, body, &[]))
 }
 
 /// Classifies a `POST destroy` response: `204` or a `404` with Vault's

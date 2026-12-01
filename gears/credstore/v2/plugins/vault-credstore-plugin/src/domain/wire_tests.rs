@@ -282,12 +282,14 @@ fn error_text_redacts_the_given_secrets() {
 }
 
 #[test]
-fn is_transient_status_covers_5xx_408_429_only() {
-    for status in [408, 429, 500, 502, 503, 504, 599] {
-        assert!(is_transient_status(status), "{status}");
+fn is_unavailable_status_covers_3xx_5xx_408_429_only() {
+    for status in [
+        300, 301, 302, 307, 308, 399, 408, 429, 500, 502, 503, 504, 599,
+    ] {
+        assert!(is_unavailable_status(status), "{status}");
     }
-    for status in [200, 204, 300, 400, 403, 404, 409, 412, 499, 600] {
-        assert!(!is_transient_status(status), "{status}");
+    for status in [200, 204, 299, 400, 403, 404, 409, 412, 499, 600] {
+        assert!(!is_unavailable_status(status), "{status}");
     }
 }
 
@@ -296,21 +298,27 @@ fn is_transient_status_covers_5xx_408_429_only() {
 #[test]
 fn transient_statuses_map_to_unavailable() {
     for status in [408, 429, 500, 502, 503, 599] {
-        let err = map_error_status(status, "", None, &[]);
+        let err = map_error_status(status, "", &[]);
         assert!(err.is_unavailable(), "{status}");
-        assert_eq!(err.retry_after().map(|d| d.as_secs()), None);
+        assert_eq!(err.retry_after(), None, "{status}");
     }
 }
 
 #[test]
-fn retry_after_is_passed_on() {
-    let err = map_error_status(503, "", Some(Duration::from_secs(7)), &[]);
-    assert_eq!(err.retry_after().map(|d| d.as_secs()), Some(7));
+fn redirects_map_to_unavailable_with_a_hint_about_the_address() {
+    for status in [301, 302, 307, 308] {
+        let err = map_error_status(status, "", &[]);
+        assert!(err.is_unavailable(), "{status}");
+        assert_eq!(err.retry_after(), None, "{status}");
+        let msg = err.to_string();
+        assert!(msg.contains(&format!("redirect ({status})")), "{msg}");
+        assert!(msg.contains("active node directly"), "{msg}");
+    }
 }
 
 #[test]
 fn unavailable_detail_carries_status_and_vault_text() {
-    let err = map_error_status(503, r#"{"errors":["Vault is sealed"]}"#, None, &[]);
+    let err = map_error_status(503, r#"{"errors":["Vault is sealed"]}"#, &[]);
     let msg = err.to_string();
     assert!(msg.contains("503"), "{msg}");
     assert!(msg.contains("Vault is sealed"), "{msg}");
@@ -318,7 +326,7 @@ fn unavailable_detail_carries_status_and_vault_text() {
 
 #[test]
 fn forbidden_maps_to_credentials_rejected_without_leaking_anything() {
-    let err = map_error_status(403, FORBIDDEN_403, None, &[]);
+    let err = map_error_status(403, FORBIDDEN_403, &[]);
     assert!(err.is_credentials_rejected());
     assert_eq!(err.retry_after(), None);
     let msg = err.to_string();
@@ -328,7 +336,7 @@ fn forbidden_maps_to_credentials_rejected_without_leaking_anything() {
 
 #[test]
 fn bad_request_maps_to_internal_with_vault_text() {
-    let err = map_error_status(400, r#"{"errors":["no data provided"]}"#, None, &[]);
+    let err = map_error_status(400, r#"{"errors":["no data provided"]}"#, &[]);
     assert!(
         matches!(&err, CredStorePluginError::Internal { detail: m, .. } if m.contains("no data provided"))
     );
@@ -336,8 +344,8 @@ fn bad_request_maps_to_internal_with_vault_text() {
 
 #[test]
 fn other_statuses_map_to_internal() {
-    for status in [300, 301, 401, 404, 405, 409, 412, 499, 600] {
-        let err = map_error_status(status, "", None, &[]);
+    for status in [401, 404, 405, 409, 412, 499, 600] {
+        let err = map_error_status(status, "", &[]);
         assert!(
             matches!(err, CredStorePluginError::Internal { .. }),
             "{status}"
@@ -350,7 +358,7 @@ fn other_statuses_map_to_internal() {
 fn error_messages_never_contain_the_redacted_secret() {
     let body = r#"{"errors":["rejected c2VjcmV0"]}"#;
     for status in [400, 422, 500] {
-        let msg = map_error_status(status, body, None, &["c2VjcmV0"]).to_string();
+        let msg = map_error_status(status, body, &["c2VjcmV0"]).to_string();
         assert!(!msg.contains("c2VjcmV0"), "{status}: {msg}");
     }
 }
@@ -410,10 +418,12 @@ fn classify_get_response_failures() {
 
 #[test]
 fn classify_get_response_status_boundaries() {
-    // 2xx range ends at 299, 5xx range starts at 500.
+    // 2xx range ends at 299, the 3xx range is 300..=399, 5xx starts at 500.
     assert!(classify_get_response(299, r#"{"data":{"data":null}}"#).is_ok());
+    assert!(classify_get_response(300, "").unwrap_err().is_unavailable());
+    assert!(classify_get_response(399, "").unwrap_err().is_unavailable());
     assert!(matches!(
-        classify_get_response(300, "").unwrap_err(),
+        classify_get_response(400, "").unwrap_err(),
         CredStorePluginError::Internal { .. }
     ));
     assert!(matches!(

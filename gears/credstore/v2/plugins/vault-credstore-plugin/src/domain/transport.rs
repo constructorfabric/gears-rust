@@ -11,14 +11,11 @@
 //!
 //! The transport owns everything that is per-connection rather than
 //! per-request: timeouts, TLS, and the authentication / namespace headers
-//! (`X-Vault-Token`, `X-Vault-Namespace`), including re-reading a rotated
-//! token after a `403`. The token therefore never reaches the domain layer.
+//! (`X-Vault-Token`, `X-Vault-Namespace`). The token therefore never reaches
+//! the domain layer.
 //!
-//! Retrying is the transport's job too, but the domain decides what may be
-//! repeated: [`VaultRequest::idempotent`] says so for every call, and the
-//! transport has `toolkit-http` repeat only those.
-use std::time::Duration;
-
+//! Nothing is retried: a call makes one attempt, and its outcome is
+//! classified as it is.
 use async_trait::async_trait;
 use credstore_sdk::CredStorePluginError;
 use toolkit_macros::domain_model;
@@ -46,18 +43,9 @@ pub struct VaultRequest {
     /// JSON request body, already serialized; `None` for bodiless calls. The
     /// transport sends it with `Content-Type: application/json`.
     pub json_body: Option<String>,
-    /// The call may be repeated; the transport lets `toolkit-http` retry it.
-    ///
-    /// `toolkit-http` retries `GET`, `DELETE` (and the other idempotent
-    /// methods) on its own, so for them `false` does not switch retries off:
-    /// `false` is meaningful only for `POST` (the transport asserts this in
-    /// debug builds). A `POST` with `true` is sent with an `Idempotency-Key`
-    /// header, which is what makes `toolkit-http` repeat it.
-    pub idempotent: bool,
 }
 
-/// What came back from the backend: the status code, the body text and the
-/// server's retry hint.
+/// What came back from the backend: the status code and the body text.
 #[domain_model]
 #[derive(Debug, Clone)]
 pub struct VaultResponse {
@@ -65,9 +53,6 @@ pub struct VaultResponse {
     pub status: u16,
     /// Response body as text.
     pub body: String,
-    /// The `Retry-After` header as a delay, when the server sent one in
-    /// seconds.
-    pub retry_after: Option<Duration>,
 }
 
 /// Why no HTTP response was obtained (a transport-level failure).
@@ -81,9 +66,6 @@ pub enum TransportError {
     Timeout,
     /// The connection could not be established.
     Connect,
-    /// The authentication token could not be obtained (its file or variable
-    /// is missing, empty or malformed). No request was sent.
-    Credentials,
     /// Any other failure while sending the request or receiving the
     /// response.
     Other,
@@ -97,7 +79,6 @@ impl TransportError {
         let kind = match self {
             Self::Timeout => "timeout",
             Self::Connect => "connection failed",
-            Self::Credentials => "token unavailable",
             Self::Other => "request failed",
         };
         CredStorePluginError::unavailable(format!("vault credstore plugin: {kind}"), None)
@@ -111,10 +92,9 @@ impl TransportError {
 /// * `Ok(VaultResponse)` whenever an HTTP exchange completed, whatever the
 ///   status code (a `404` or `5xx` is a response, not an error).
 /// * `Err(TransportError)` only when no complete response was obtained
-///   (connect failure, timeout, DNS, TLS, a body that could not be read, a
-///   token that could not be loaded).
-/// * A `403` that survived the transport's own token re-read is returned as
-///   a plain response; the domain maps it.
+///   (connect failure, timeout, DNS, TLS, a body that could not be read).
+/// * A `403` is returned as a plain response; the domain maps it.
+/// * One call is one attempt: the transport does not retry.
 #[async_trait]
 pub trait VaultTransport: Send + Sync {
     /// Executes `request` against the backend.

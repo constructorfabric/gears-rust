@@ -48,7 +48,7 @@ The adjacent [PRD](./PRD.md) is authoritative for WHAT, WHY, actors and acceptan
 
 ### 1.1 Architectural Vision
 
-The plugin is a thin, stateless adapter running as an in-process ToolKit gear (`vault-credstore-plugin-v2`) next to the CredStore gear. It implements one ClientHub contract, `CredStorePluginClientV2`, registered **scoped** under its types-registry catalogue instance so that CredStore selects it by vendor and priority. It keeps no state beyond the cached token and talks to Vault over HTTP with a token: no login method, no renewal, no background task, no startup probe.
+The plugin is a thin, stateless adapter running as an in-process ToolKit gear (`vault-credstore-plugin-v2`) next to the CredStore gear. It implements one ClientHub contract, `CredStorePluginClientV2`, registered **scoped** under its types-registry catalogue instance so that CredStore selects it by vendor and priority. It keeps no state beyond the token it was built with and talks to Vault over HTTP with that token: no login method, no renewal, no rotation, no background task, no startup probe.
 
 Every operation maps directly onto the Vault KV v2 API:
 
@@ -57,7 +57,7 @@ Every operation maps directly onto the Vault KV v2 API:
 - `delete_key` is one `DELETE` of the key's metadata, which removes all versions.
 - `destroy(Exactly(v))` is one `POST` to the destroy endpoint; `destroy(Below(v))` first reads the key's metadata to learn which versions exist, then destroys those below `v`.
 
-The plugin adds three things the contract leaves to the backend: **token authentication with rotation** (a rejected request re-reads the token source once and is retried once), **bounded retries** of the idempotent operations with exponential backoff, made by `toolkit-http` at the service's direction (never of `put`, and never of its metadata call), and a **precise classification of Vault's answers** into the plugin error type (`CredStorePluginError`). The latter matters because Vault signals very different situations with the same status code: `404` means an absent key, a soft-deleted version, a destroyed version or a missing mount, and each of these maps differently (§3.3).
+The plugin adds three things the contract leaves to the backend: **token authentication** (the token comes from the configuration only and is never re-read or rotated by the plugin; a new token is deployed by replacing the Kubernetes Secret and restarting the pods), **one attempt per request** (nothing is retried, every answer and every transport error is classified at once), and a **precise classification of Vault's answers** into the plugin error type (`CredStorePluginError`). The latter matters because Vault signals very different situations with the same status code: `404` means an absent key, a soft-deleted version, a destroyed version or a missing mount, and each of these maps differently (§3.3).
 
 ### 1.2 Architecture Drivers
 
@@ -66,11 +66,11 @@ The plugin adds three things the contract leaves to the backend: **token authent
 | Exact bytes, durable versions (ADR-0006) | One KV v2 write per `put` (preceded by the key's `max_versions` call), never overwritten, never `cas`; the value is stored base64-encoded in one field; the version is Vault's own number |
 | Ordered versions with `destroy` | KV v2 numbers versions per key from 1, increasing; a destroyed number is never reissued (verified by the conformance suite) |
 | Idempotent `delete_key` / `destroy` | A `404` with Vault's `{"errors":[]}` body and Vault's `204` for a missing key or version are success (any other `404` body is an error); `destroy(Below)` makes no call when nothing is left to destroy |
-| Token rotation without restart | `TokenStore` caches the token; a `403` makes the transport re-read the source once and resend the request once if the token changed |
-| No startup dependency on Vault | Config validation is static; the transport performs no I/O when built; a `token_file` is read on first use |
+| Simple token lifecycle | The token is the `token` key (`${VAR}` from a Kubernetes Secret), turned into a header value when the transport is built; it is never re-read, so rotation is a new Secret and a restart (§4.2); a `403` is "credentials rejected" at once |
+| No startup dependency on Vault | Config validation is static; the transport performs no I/O when built |
 | Honest failure classes | Fixed mapping table (§3.3); a `403` is "credentials rejected", a plain `404` on read is "no value", an explained `404` is an internal error |
 | Secret non-disclosure | Token held as a `SecretString` (redacted `Debug`), no `Debug` of secrets, bounded and scrubbed Vault error text, request and response bodies never logged |
-| Layering (DE0301 / DE0308) | `domain` (service, wire logic, transport port) imports no HTTP types; `infra` holds the `toolkit-http` adapter and the token source |
+| Layering (DE0301 / DE0308) | `domain` (service, wire logic, transport port) imports no HTTP types; `infra` holds the `toolkit-http` adapter |
 
 ### 1.3 Architecture Layers
 
@@ -79,26 +79,23 @@ The plugin adds three things the contract leaves to the backend: **token authent
 ```mermaid
 flowchart LR
   operator([Platform operator])
-  agent[Vault Agent sidecar]
   vault[(Vault / OpenBao KV v2)]
   subgraph host[Host process]
     cs[credstore gear]
     subgraph plugin[vault-credstore-plugin gear]
       adapter[SDK adapter: CredStorePluginClientV2]
-      service[Service: KV v2 operations, what may be retried]
+      service[Service: KV v2 operations, classification]
       wire[Wire: paths, shapes, classification]
-      transport[HttpTransport: toolkit-http, retries + TokenStore]
+      transport[HttpTransport: toolkit-http, token header]
     end
     tr[types-registry gear]
   end
 
   operator -->|mount, policy, token, config| vault
-  agent -->|auth, renewal, token file| vault
   cs -->|put / get / delete_key / destroy| adapter
   adapter --> service
   service --> wire
   service --> transport
-  agent -.->|token_file| transport
   transport -->|HTTP with X-Vault-Token| vault
   plugin -->|catalogue instance| tr
 ```
@@ -108,10 +105,10 @@ flowchart LR
 | Gear wiring (`gear.rs`) | Config load and `${VAR}` expansion, the `gts_publication` instance declaration, scoped ClientHub binding to the admitted instance; builds the service through `factory.rs` |
 | Construction (`factory.rs`) | The one place where a validated configuration becomes a `Service` over the `toolkit-http` transport; shared by the gear's `init` and by the public `client_from_config` (§3.3) |
 | SDK adapter (`domain/client.rs`) | Implements `CredStorePluginClientV2` by delegating to the service; ignores the security context (correlation only) |
-| Service (`domain/service.rs`) | Builds the KV v2 requests and marks each as repeatable or not, orders the calls of `destroy(Below)`, logs |
+| Service (`domain/service.rs`) | Builds the KV v2 requests, sends each once, orders the calls of `destroy(Below)`, classifies the answers, logs |
 | Wire logic (`domain/wire.rs`) | Pure: paths, JSON shapes, base64 value coding, status and body classification, error text scrubbing |
-| Transport port (`domain/transport.rs`) | `VaultTransport`: one request (with its `idempotent` flag) in, one response (status, body, `Retry-After`) or a coarse transport error out |
-| Infrastructure (`infra/`) | `HttpTransport` (timeout, headers, the retries of `toolkit-http`, the single 403 retry) and `TokenStore` (token sources and re-read) |
+| Transport port (`domain/transport.rs`) | `VaultTransport`: one request in, one response (status, body) or a coarse transport error out; one call is one attempt |
+| Infrastructure (`infra/`) | `HttpTransport` (timeout, headers, no retries of its own) |
 
 ## 2. Principles & Constraints
 
@@ -121,13 +118,13 @@ flowchart LR
 
 - [ ] `p3` - **ID**: `cpt-cf-credstore-vault-principle-thin-adapter`
 
-The plugin does not cache values, batch calls, list keys or keep any state of the store. The only state is the cached token. `put` sets the key's `max_versions` and then writes the version; `destroy(Below)` reads the key's metadata and then destroys, because KV v2 has no "destroy everything below N" call.
+The plugin does not cache values, batch calls, list keys or keep any state of the store. The only state is the token the transport was built with. `put` sets the key's `max_versions` and then writes the version; `destroy(Below)` reads the key's metadata and then destroys, because KV v2 has no "destroy everything below N" call.
 
-#### A definite answer is never retried
+#### No request is repeated
 
-- [ ] `p3` - **ID**: `cpt-cf-credstore-vault-principle-retry-transient-only`
+- [ ] `p3` - **ID**: `cpt-cf-credstore-vault-principle-no-retry`
 
-Only failures that say nothing about the outcome of a read or an idempotent change (no response, timeout, `408`, `429`, `500`, `502`, `503`, `504`) are retried; any other `5xx` becomes `Unavailable` at once. Any other response, `4xx` included, is final. A `403` is handled once by the transport (token re-read) and then final. `put` is sent at most once (and so is the metadata call before it), because after the request left the process its outcome can be ambiguous, and a second `put` would create a second version nobody references; the gear's write intent already covers the possibly stored first one.
+Every request is sent once, and every response and every transport error is classified at once; `403` and the other `4xx` are final, and so is a `5xx`, which becomes `Unavailable`. The outcome of each call is already covered by the gear: a failed `delete_key` or `destroy` stays a recorded cleanup debt (and, for a live record, is repeated by a later access), a failed `get` is a 503 that the caller repeats, and a `put` whose outcome is unknown is covered by the write intent (a second `put` would create a second version nobody references). A retry inside the plugin would also not have saved a call from a Vault leader election, because its budget was under a second. The one repeat that remains is made by the HTTP client (`hyper`, inside `toolkit-http`): a request that never left because the pooled connection turned out to be closed is sent again over a new connection. Such a request did not reach Vault. The gear's own re-read of a row after a concurrent write destroyed the version (`fetch_with_retry`) is gear logic and is not the plugin's.
 
 #### No silent success
 
@@ -139,13 +136,13 @@ A condition that looks like "nothing to do" but is in fact a misconfiguration is
 
 - [ ] `p3` - **ID**: `cpt-cf-credstore-vault-principle-secret-containment`
 
-The token lives in a `SecretString` in the configuration (redacted `Debug`) and `Arc<str>` in the token store, and in a header value marked sensitive; secret bytes live in `SecretValue` and in the request body of one call. Neither is formatted into a message. The service sends the encoded value by reference and scrubs it from any Vault error text.
+The token lives in a `SecretString` in the configuration (redacted `Debug`) and in a header value marked sensitive; secret bytes live in `SecretValue` and in the request body of one call. Neither is formatted into a message. The service sends the encoded value by reference and scrubs it from any Vault error text.
 
 #### Operator obligations are documented, not checked
 
 - [ ] `p3` - **ID**: `cpt-cf-credstore-vault-principle-documented-obligations`
 
-The mount settings (`delete_version_after`, `cas_required`), the ACL policy and the token delivery are the operator's. The plugin does not read `{mount}/config`, does not probe health at start and does not verify the token's capabilities. §4.2 and §4.3 state what happens when an obligation is violated.
+The mount settings (`delete_version_after`, `cas_required`), the ACL policy, the token delivery and rotation and the HA, proxy and quota requirements of §4.2 are the operator's. The plugin does not read `{mount}/config`, does not probe health at start and does not verify the token's capabilities. §4.2 and §4.3 state what happens when an obligation is violated.
 
 ### 2.2 Constraints
 
@@ -153,19 +150,19 @@ The mount settings (`delete_version_after`, `cas_required`), the ACL policy and 
 
 - [ ] `p3` - **ID**: `cpt-cf-credstore-vault-constraint-no-startup-io`
 
-`Gear::init` loads and validates the configuration, builds the transport (which resolves an inline token, and nothing else) and binds its client to the plugin instance the runtime already published to the types-registry. It never contacts Vault. A `token_file` is read when the first request needs it. No timer runs and the plugin spawns no task of its own. The `toolkit-http` client keeps one background task for its request buffer (so the client is built inside a Tokio runtime), but that task sends nothing to Vault by itself, so the ban on network calls at startup holds.
+`Gear::init` loads and validates the configuration, builds the transport (which takes the token from the configuration and turns it into a header value, reads the PEM files of the `tls` section, and does nothing else) and binds its client to the plugin instance the runtime already published to the types-registry. It never contacts Vault. There is no token file, no timer runs and the plugin spawns no task of its own. The `toolkit-http` client keeps one background task for its request buffer (so the client is built inside a Tokio runtime), but that task sends nothing to Vault by itself, so the ban on network calls at startup holds.
 
 #### Token only, TLS from the `tls` section, plain HTTP on loopback only
 
 - [ ] `p3` - **ID**: `cpt-cf-credstore-vault-constraint-token-only`
 
-A Vault token is the only credential. `https://` addresses use the platform trust roots, extended by the optional `tls.ca_file`, and `tls.client_cert_file` with `tls.client_key_file` enables mutual TLS. `http://` is accepted only for a loopback host (a Vault Agent on the same machine, a dev server): the configuration check rejects any other `http://` address, and the transport refuses it as well. Deployments that need another login method put an intermediary in front (a Vault Agent) or extend the plugin.
+A Vault token is the only credential. `https://` addresses use the platform trust roots, extended by the optional `tls.ca_file`, and `tls.client_cert_file` with `tls.client_key_file` enables mutual TLS. `http://` is accepted only for a loopback host (a local proxy on the same machine, a dev server): the configuration check rejects any other `http://` address, and the transport refuses it as well. The token comes from the `token` key only (`${VAR}` expansion, in production `"${VAULT_TOKEN}"` from a Kubernetes Secret); the plugin does not read it from a file and does not rotate it. Deployments that need another login method extend the plugin.
 
-#### Idempotent operations only are retried, within `timeout_secs` per request
+#### One attempt per request, within `timeout_secs`
 
 - [ ] `p3` - **ID**: `cpt-cf-credstore-vault-constraint-bounded-time`
 
-Each attempt of a Vault request waits at most `timeout_secs` for the response, and the body of the final response is read within one more `timeout_secs`. The worst case of one contract call is the number of Vault calls it makes times (`retry.max_attempts` times `timeout_secs` plus one `timeout_secs` for the body), plus the backoff pauses (§3.6). The CredStore gear adds no timeout of its own to backend I/O.
+A Vault request is sent once and waits at most `timeout_secs` for the response, and the body of the response is read within one more `timeout_secs`. The worst case of one contract call is the number of Vault calls it makes times two `timeout_secs`. With the default of 5 s: a `get` and a `delete_key` (one call) take about 10 s, a `put` (two calls, `max_versions` and the write) about 20 s, and a `destroy(Exactly)` about 10 s; a `destroy(Below)` (the metadata read and the destroy) about 20 s. Without a stalled body the bounds are half of that. The CredStore gear adds no timeout of its own to backend I/O.
 
 #### One key per record, versions never overwritten
 
@@ -208,9 +205,8 @@ A value is stored as `{"data": {"value": "<base64 of the bytes>"}}`: base64 (sta
 | `VaultCredStorePlugin` (gear) | Registered with the ToolKit macro, `gts_publication(entities = Self::plugin_instance)`. The runtime publishes `PluginV1<CredStorePluginSpecV2>` with instance segment `cf.core._.vault_credstore.v1`, the configured vendor (default `openbao`) and priority (default 100) before `init`; `init` binds the scoped client to the admitted instance. |
 | `Service` | Holds `Arc<dyn VaultTransport>`, address, mount, and prefix. Inherent methods `put_value`, `get_value`, `delete_key_value`, `destroy_value`; the trait implementation in `client.rs` forwards to them. `destroyer()` returns `Some(self)`; `destroy` is implemented through `CredStorePluginDestroyerV2`. |
 | `wire` | Path builders, request bodies (`PutRequestBody`, `DestroyRequestBody`), response parsing, `classify_*` functions, `map_error_status`, `error_text`. No I/O. |
-| `VaultTransport` / `HttpTransport` | The port and its adapter over `toolkit-http`. The adapter owns the HTTP client with `timeout_secs`, a 10 MiB limit on the response body, no redirects, no proxy and the TLS settings. It passes the token to a small tower layer through a request extension, and the layer sets `X-Vault-Token` as a sensitive header; it sends `X-Vault-Namespace`, parses `Retry-After` with `toolkit_http::parse_retry_after` (seconds or an HTTP-date, capped at 300 s) and applies the single 403 retry. The plugin does not bound the number of concurrent calls, as its previous client did not; the client's own cap on concurrent requests is switched off, because `toolkit-http` would shed a call over the cap at once, turning a burst into `Unavailable` even for idempotent calls. (The gear bounds only the reads of one listing page, eight at a time.) `toolkit-http` can still answer `Overloaded` when its request buffer (1024 requests) is full; the plugin maps it to a transport failure. A body that cannot be read, or is over the limit, is a transport failure, not an empty response; the body is read within `timeout_secs` counted from the arrival of the last response, so it never cuts the attempts of `toolkit-http` short. The retries are those of `toolkit-http`, configured from the `retry` block and steered per request by `VaultRequest::idempotent` (an `Idempotency-Key` header on a repeatable `POST`); `Retry-After` sets the pause between attempts up to the backoff cap of 2 s, and is passed on in the error (see the retries section). |
-| `TokenStore` / `TokenSource` | `Inline` and `File` sources. An inline token is resolved at construction; a file on first use. Tokens are trimmed and must be non-empty visible ASCII. |
-| `VaultCredStorePluginConfig` | `deny_unknown_fields`; `validate()` enforces §3.3's rules; `${VAR}` expansion for `token` and `token_file`. |
+| `VaultTransport` / `HttpTransport` | The port and its adapter over `toolkit-http`. The adapter owns the HTTP client with `timeout_secs`, a 10 MiB limit on the response body, no redirects, no proxy and the TLS settings. A small tower layer sets `X-Vault-Token` on every request from a header value built once at construction, marked sensitive; it sends `X-Vault-Namespace` and builds the client with retries off. It does not parse `Retry-After`. The plugin does not bound the number of concurrent calls, as its previous client did not; the client's own cap on concurrent requests is switched off, because `toolkit-http` would shed a call over the cap at once, turning a burst into `Unavailable`. (The gear bounds only the reads of one listing page, eight at a time.) `toolkit-http` can still answer `Overloaded` when its request buffer (1024 requests) is full; the plugin maps it to a transport failure. A body that cannot be read, or is over the limit, is a transport failure, not an empty response; the body is read within `timeout_secs` counted from the arrival of the response. There are no retries and no `Idempotency-Key` header (see the failures section). |
+| `VaultCredStorePluginConfig` | `deny_unknown_fields`; `validate()` enforces §3.3's rules; `${VAR}` expansion for `token`. |
 | `client_from_config` | Public constructor re-exported at the crate root: `fn client_from_config(&VaultCredStorePluginConfig) -> anyhow::Result<Arc<dyn CredStorePluginClientV2>>`. Validates, builds the transport and the `Service`, performs no I/O. See §3.3 *Constructing the client outside the gear*. |
 
 ### 3.3 API Contracts
@@ -219,33 +215,33 @@ The plugin exposes no HTTP API. Its contracts are the SDK trait it implements, t
 
 #### Operation mapping
 
-All calls carry `X-Vault-Token` (and `X-Vault-Namespace` when configured). "Transient" means: no response, timeout, `5xx`, `408`, `429`.
+All calls carry `X-Vault-Token` (and `X-Vault-Namespace` when configured). Every call is one attempt. "Unavailable" below means: no response, timeout, `5xx`, `408`, `429`, `3xx`.
 
 | Operation | HTTP call | Success | `404` | Other errors |
 |---|---|---|---|---|
-| `put(key, value)` | First `POST metadata/...` with `{"max_versions":100}`, then `POST data/...` with `{"data":{"value":"<base64>"}}` (no `cas`). The data call is sent only after the metadata call succeeded | `204` / `2xx` on the metadata call, then `200` with `data.version` -> that version | Explained `404` (missing mount) -> `Internal`; a plain `404` on a write does not occur | Neither call is retried. On either call: transient -> `Unavailable`; `403` -> `CredentialsRejected` (the token source is re-read once, as for any call); `400` -> `Internal` with Vault's text; anything else -> `Internal`. A failure of the metadata call fails the `put` and no data call is made; a plain `404` on the metadata call is not success (the call creates the metadata, so a `404` means a wrong mount) |
-| `get(key, version)` | `GET data/...?version=N` (never sent for `N = 0`) | `200` with a value -> bytes | Plain `404` (absent, soft-deleted, destroyed, evicted, key missing) -> `None`; explained `404` -> `Internal` | Retried on transient. `403` -> `CredentialsRejected`; an entry with no string `value` or invalid base64 -> `Internal` (permanent); unexpected shape -> `Internal` |
-| `delete_key(key)` | `DELETE metadata/...` | `204` -> `Ok` (any other `2xx` is `Internal`) | `404` with Vault's `{"errors":[]}` body -> `Ok`; any other `404` (explained, `{}`, a gateway message, a soft-deleted version's body, an empty or non-JSON body such as a proxy page) -> `Internal` | Retried on transient; `403` -> `CredentialsRejected`; others -> `Internal` |
+| `put(key, value)` | First `POST metadata/...` with `{"max_versions":100}`, then `POST data/...` with `{"data":{"value":"<base64>"}}` (no `cas`). The data call is sent only after the metadata call succeeded | `204` / `2xx` on the metadata call, then `200` with `data.version` -> that version | Explained `404` (missing mount) -> `Internal`; a plain `404` on a write does not occur | On either call: unavailable -> `Unavailable`; `403` -> `CredentialsRejected` at once; `400` -> `Internal` with Vault's text; anything else -> `Internal`. A failure of the metadata call fails the `put` and no data call is made; a plain `404` on the metadata call is not success (the call creates the metadata, so a `404` means a wrong mount) |
+| `get(key, version)` | `GET data/...?version=N` (never sent for `N = 0`) | `200` with a value -> bytes | Plain `404` (absent, soft-deleted, destroyed, evicted, key missing) -> `None`; explained `404` -> `Internal` | Unavailable -> `Unavailable`; `403` -> `CredentialsRejected`; an entry with no string `value` or invalid base64 -> `Internal` (permanent); unexpected shape -> `Internal` |
+| `delete_key(key)` | `DELETE metadata/...` | `204` -> `Ok` (any other `2xx` is `Internal`) | `404` with Vault's `{"errors":[]}` body -> `Ok`; any other `404` (explained, `{}`, a gateway message, a soft-deleted version's body, an empty or non-JSON body such as a proxy page) -> `Internal` | Unavailable -> `Unavailable`; `403` -> `CredentialsRejected`; others -> `Internal` |
 | `destroy(key, Exactly(v))` | `POST destroy/...` with `{"versions":[v]}` (no call for `v = 0`) | `204` -> `Ok` | `404` with Vault's `{"errors":[]}` body -> `Ok`; any other `404` -> `Internal` | As `delete_key` |
-| `destroy(key, Below(v))` | `GET metadata/...`, then `POST destroy/...` with every version `< v` that has `destroyed = false` | `Ok` | `404` with Vault's `{"errors":[]}` body on the metadata read (no such key) -> `Ok`, no destroy call; any other `404` -> `Internal`; empty selection -> `Ok`, no destroy call; `v <= 1` -> `Ok` without any call | Each of the two calls retried on transient; `403` -> `CredentialsRejected`; others -> `Internal` |
+| `destroy(key, Below(v))` | `GET metadata/...`, then `POST destroy/...` with every version `< v` that has `destroyed = false` | `Ok` | `404` with Vault's `{"errors":[]}` body on the metadata read (no such key) -> `Ok`, no destroy call; any other `404` -> `Internal`; empty selection -> `Ok`, no destroy call; `v <= 1` -> `Ok` without any call | Each of the two calls is one attempt; unavailable -> `Unavailable`; `403` -> `CredentialsRejected`; others -> `Internal` |
 | `destroyer()` | none | `Some(self)` | | |
 
 A soft-deleted version has `destroyed = false` and a `deletion_time`: it is included in a `Below` selection, so that a cleanup turns it into a destroyed one.
 
 #### Error mapping
 
-| Vault answer or local failure | `CredStorePluginError` | Retried (idempotent calls) | Notes |
-|---|---|---|---|
-| No response: connect failure, timeout, broken body | `Unavailable` | yes | The message holds the coarse kind only, never the request URL |
-| The token cannot be loaded (missing file, unset variable, empty) | `Unavailable` | yes | Recovers when the file appears |
-| `5xx`, `408`, `429` | `Unavailable` | yes | `retry_after` set from a `Retry-After` header (seconds or an HTTP-date, capped at 300 s); text of Vault's error included (for example `Vault is sealed`) |
-| `403` after the token re-read | `CredentialsRejected` | no | Message names the `403`, not the token. The gear answers 503 without a retry hint and logs an error for the operator; it never answers the caller with a 403 |
-| `400` | `Internal` | no | Message carries Vault's error text, flattened, 200 characters at most, with the encoded value scrubbed |
-| Any other `4xx` / `3xx` | `Internal` | no | Status and text |
-| Explained `404` (`no handler for route`) | `Internal` | no | A missing mount is a configuration error |
-| Response that is not the expected JSON shape | `Internal` | no | The body is never echoed |
-| Entry present but not a value this plugin wrote | `Internal` | no | Permanent: retrying does not help; the record must be rewritten; the gear answers 500 |
-| `version` that is not a number | `Internal` | no | The gear passes back only what `put` returned |
+| Vault answer or local failure | `CredStorePluginError` | Notes |
+|---|---|---|
+| No response: connect failure, timeout, broken body | `Unavailable` | The message holds the coarse kind only, never the request URL |
+| `5xx`, `408`, `429` | `Unavailable` | `retry_after` is always empty; text of Vault's error included (for example `Vault is sealed`) |
+| `3xx` | `Unavailable` | A standby node without request forwarding answers `307`; redirects are never followed, so neither the token nor a write body is replayed elsewhere |
+| `403` | `CredentialsRejected` | Immediately, no second attempt. Message names the `403`, not the token. The gear answers 503 without a retry hint and logs an error for the operator; it never answers the caller with a 403 |
+| `400` | `Internal` | Message carries Vault's error text, flattened, 200 characters at most, with the encoded value scrubbed |
+| Any other `4xx` | `Internal` | Status and text |
+| Explained `404` (`no handler for route`) | `Internal` | A missing mount is a configuration error |
+| Response that is not the expected JSON shape | `Internal` | The body is never echoed |
+| Entry present but not a value this plugin wrote | `Internal` | Permanent: the record must be rewritten; the gear answers 500 |
+| `version` that is not a number | `Internal` | The gear passes back only what `put` returned |
 
 #### Vault answers the plugin relies on
 
@@ -283,7 +279,7 @@ pub fn client_from_config(
 For a process that has no ClientHub and does not run the gear (an operator's value-migration binary that writes into this plugin), the crate root re-exports `client_from_config`. It is the construction the gear's `init` performs, factored into `factory.rs` so the two cannot drift apart:
 
 1. `cfg.validate()` (the rules of the configuration reference below), failing with an error that names the key and never contains the token;
-2. `HttpTransport::from_config`: resolves an inline token, reads the PEM files of the `tls` section and builds the HTTP client with `timeout_secs` and the retry settings of the `retry` block; a `token_file` is read on the first request;
+2. `HttpTransport::from_config`: takes the token from the configuration, reads the PEM files of the `tls` section and builds the HTTP client with `timeout_secs` and with retries off;
 3. `Service::new` over that transport with the address, mount and prefix of `cfg`, returned as `Arc<dyn CredStorePluginClientV2>`.
 
 It performs no network call, does not publish the catalogue instance and does not touch the ClientHub. `${VAR}` placeholders are not expanded (the gear expands them while loading its `config` block); the caller passes resolved values. `client_from_config` must be called inside a Tokio runtime: the HTTP client starts a background task for its request buffer, and building it outside a runtime panics. The construction lives at the crate root, outside `domain/` and `infra/`, so the layering rule of §1.2 is unchanged: `domain` still imports no HTTP type and `infra` is only reached from the wiring. The caller must pass the same `address`, `mount`, `path_prefix`, `namespace` and token as the running gear, otherwise the versions it writes are not the ones the gear reads.
@@ -299,16 +295,13 @@ gears:
       vendor: "openbao"
       priority: 100
       address: "https://vault.internal:8200"
-      token_file: "/vault/secrets/token"     # exactly one of token / token_file
+      token: "${VAULT_TOKEN}"                # required; from a Kubernetes Secret
       mount: "secret"
       path_prefix: "credstore"
       namespace: null
       timeout_secs: 5
       # tls:                                 # optional
       #   ca_file: "/etc/vault/ca.pem"
-      retry:
-        max_attempts: 3
-        base_delay_ms: 100
 ```
 
 | Key | Type | Default | Meaning and validation |
@@ -316,8 +309,7 @@ gears:
 | `vendor` | string | `openbao` | Vendor of the catalogue instance; CredStore's `vendor` setting must match |
 | `priority` | integer | `100` | Priority of the catalogue instance (lower wins) |
 | `address` | string | `http://127.0.0.1:8200` | Base URL of the server; `https://` for any host, `http://` only for `localhost`, `127.0.0.0/8` or `::1`; a trailing slash is tolerated |
-| `token` | string | none | Inline token; `${VAR}` is expanded from the process environment; not empty |
-| `token_file` | string | none | Path of a file holding the token (trimmed); `${VAR}` expanded; read on first use and after a `403` |
+| `token` | string | none | Required. The Vault token; `${VAR}` is expanded from the process environment (in production `"${VAULT_TOKEN}"`); not empty; read once at startup and never re-read |
 | `mount` | string | `secret` | KV v2 mount path; non-empty, no leading or trailing `/`, no empty segment, no whitespace, `?` or `#` |
 | `path_prefix` | string | `credstore` | Prefix under the mount; same rules as `mount` |
 | `namespace` | string | none | Sent as `X-Vault-Namespace` when set; not blank |
@@ -325,10 +317,8 @@ gears:
 | `tls.ca_file` | string | none | PEM bundle trusted in addition to the platform roots; read at startup; only with an `https://` address |
 | `tls.client_cert_file` | string | none | PEM certificate chain for mutual TLS; set together with `tls.client_key_file`; only with an `https://` address |
 | `tls.client_key_file` | string | none | PEM private key of the client certificate; set together with `tls.client_cert_file` |
-| `retry.max_attempts` | integer | `3` | Attempts per Vault call, the first included; `1` disables retries; 1 to 10 |
-| `retry.base_delay_ms` | integer | `100` | Pause before the second attempt; doubles per attempt, capped at 2000 ms; 1 to 2000 |
 
-Exactly one of `token`, `token_file` must be set; none or several is an error naming the keys. A token held in an environment variable is given as `token: "${VAR}"`. An inline token that is empty or contains characters not allowed in a header fails startup; an unreadable `token_file` does not (§2.2). The key `token_env` no longer exists and is rejected like any unknown key. The `address` must not carry user info (`user:password@`); the plugin authenticates with the Vault token only.
+Exactly `token` must be set: a missing or empty token is an error naming the key. The keys `token_env`, `token_file` and `retry` do not exist and are rejected like any unknown key. A token that is empty (for example when the variable it expands from is unset) or contains characters not allowed in a header fails startup. The `address` must not carry user info (`user:password@`); the plugin authenticates with the Vault token only.
 
 ### 3.4 Internal Dependencies
 
@@ -343,8 +333,7 @@ Exactly one of `token`, `token_file` must be set; none or several is an error na
 | Dependency | Contract and failure boundary |
 |---|---|
 | CredStore gear | The only caller; `delete_key` / `destroy` called by the gear right after the commit or when it heals a record on access, possibly again for the same version or key (idempotent); `put` and `get` on request paths |
-| Vault or OpenBao | KV v2 HTTP API at `address`, per-request timeout `timeout_secs`; unavailability is `Unavailable` and recovers without restart |
-| Vault Agent sidecar (optional) | Keeps the token file fresh; the plugin only reads the file |
+| Vault or OpenBao | KV v2 HTTP API at `address`, per-request timeout `timeout_secs`; unavailability is `Unavailable` (one attempt, no retries) and recovers without restart |
 | types-registry | Catalogue instance publication before init, by the runtime |
 
 ### 3.6 Interactions & Sequences
@@ -374,13 +363,13 @@ sequenceDiagram
     S-->>G: ValueVersion(N)
 ```
 
-One attempt per call. The key's own `max_versions` is set first; if that call fails (any error class of the table in §3.3), `put` returns the error and the data call is not made. A transport failure or a `5xx` after the request was sent is `Unavailable`; whether Vault stored the version is unknown, which the gear's write intent covers. A `403` goes through the token re-read of the transport (below) before it surfaces; a `403` proves nothing was executed, so that resend cannot duplicate a write.
+One attempt per call. The key's own `max_versions` is set first; if that call fails (any error class of the table in §3.3), `put` returns the error and the data call is not made. A transport failure or a `5xx` after the request was sent is `Unavailable`; whether Vault stored the version is unknown, which the gear's write intent covers. A `403` surfaces at once as `CredentialsRejected`.
 
 #### Read a version
 
 **ID**: `cpt-cf-credstore-vault-seq-get`
 
-`get` sends `GET data/...?version=N` and classifies: `200` -> decode `data.data.value`; plain `404` -> `None`; everything else per the error table. Transient failures are retried by the transport (see the retries section below). A version of `0` returns `None` without a request.
+`get` sends `GET data/...?version=N` and classifies: `200` -> decode `data.data.value`; plain `404` -> `None`; everything else per the error table. Every failure surfaces after the one attempt (see the failures section below). A version of `0` returns `None` without a request.
 
 #### Destroy versions below a cut
 
@@ -410,60 +399,29 @@ sequenceDiagram
     end
 ```
 
-Each of the two calls has its own retry budget, spent by the transport. A concurrent `put` that lands between them creates a version above the cut and is not affected.
+Each of the two calls is one attempt. A concurrent `put` that lands between them creates a version above the cut and is not affected.
 
-#### Retries
+#### Failures
 
-**ID**: `cpt-cf-credstore-vault-seq-retries`
+**ID**: `cpt-cf-credstore-vault-seq-failures`
 
-The service decides, the transport repeats. The service marks every request `idempotent`: `true` for `get`, `delete_key`, the metadata read of `destroy(Below)` and `POST destroy`, `false` for both calls of `put`. `HttpTransport` hands the repeating to the retry layer of `toolkit-http`, configured from the `retry` block: `max_attempts - 1` retries, backoff doubling from `base_delay_ms` up to 2000 ms with the jitter of `toolkit-http` (0 to 25 % on top of the pause, still within the cap), and these triggers: no response, timeout, `408`, `429`, `500`, `502`, `503`, `504`.
+Every request is one attempt. The transport returns what came back, a response (any status) or a coarse transport error (no response, timeout, a body that could not be read), and the service classifies it at once by the table of §3.3: a transport error, any `5xx`, `408`, `429` and any `3xx` become `Unavailable` (without `retry_after`), a `403` becomes `CredentialsRejected`, the rest is classified by the operation. The service logs a `warn` for each failed call.
 
-`toolkit-http` repeats a `GET` or a `DELETE` by itself and a `POST` only when it carries an `Idempotency-Key` header. So `POST destroy` (`idempotent: true`) gets a header with a random 128-bit value, the same for all attempts of the call; both `POST` calls of `put` get none and are therefore sent once, on `429` as well (it is a trigger for repeatable calls only, not for every method). A `GET` or `DELETE` is always repeated by `toolkit-http`, so the transport asserts in debug builds that `idempotent: false` is used for a `POST` only.
+Nothing is repeated by the plugin: the client is built with retries off, there is no backoff and no `Idempotency-Key` header. The one repeat left is made by `hyper` inside `toolkit-http` and is not under the plugin's control: a request that was never sent, because the pooled connection turned out to be closed, is sent over a new connection. Such a request did not reach Vault, so it cannot be applied twice.
 
-| After failed attempt | Pause (upper bound, before jitter) |
-|---|---|
-| 1 | `base_delay_ms` (100 ms) |
-| 2 | `2 * base_delay_ms` (200 ms) |
-| n | `base_delay_ms * 2^(n-1)`, never more than 2000 ms |
+A `3xx` is not followed (`no_redirects`): a standby node without request forwarding answers `307` with the address of the active node, and following it would replay the token and, for a `put`, the encoded secret at another address. The answer is `Unavailable`, so the gear answers 503; the fix is on the Vault side (§4.2, "HA, proxies and quotas").
 
-`Retry-After` is honoured between attempts, but `toolkit-http` caps it at the backoff ceiling of 2 s, so a large value from the rate-limit quota of Vault cannot carry one call past the time bounds of the plugin (PRD §6.1). The hint is also passed on: when the attempts are used up, `toolkit-http` returns the last response, the transport reads its `Retry-After` (seconds or an HTTP-date, capped at 300 s) and the service puts it into `Unavailable`. The service then sees one outcome per call, a response or a transport failure, and logs a `warn` when it is transient. With the defaults the worst case of one call is `3 * 5 s + 2 * 2 s` for the responses plus one body read of up to 5 s; `destroy(Below)` makes two calls. `put` makes one attempt per call. `toolkit-http` repeats only up to the response headers: a failure while reading the body of the last response (after the headers arrived) is not repeated and becomes `Unavailable`. The body of a response that is about to be repeated is not read (`skip_drain_on_retry`): the per-attempt timeout covers the response headers only, so a server that sends the headers of a `503` and then stalls would otherwise hold the call for good. The token layer sits inside the retry layer, so every attempt carries the token; the single re-read after a `403` stays in the transport, outside `toolkit-http`.
+The time of a call is bounded by §2.2: the wait for the response is `timeout_secs`, the read of the body another `timeout_secs`.
 
-#### Token rotation on 403
+#### Token
 
-**ID**: `cpt-cf-credstore-vault-seq-token-rotation`
+**ID**: `cpt-cf-credstore-vault-seq-token`
 
-**Use cases**: `cpt-cf-credstore-vault-usecase-token-rotation`
-
-```mermaid
-sequenceDiagram
-    participant S as Service
-    participant T as HttpTransport
-    participant K as TokenStore
-    participant F as token file
-    participant V as Vault
-    S->>T: send(request)
-    T->>K: current()
-    K-->>T: token A (cached; read from the file on first use)
-    T->>V: request with A
-    V-->>T: 403
-    T->>K: refreshed_after_rejection(A)
-    K->>F: read
-    F-->>K: token B
-    alt B differs from A
-        K-->>T: B (cache updated)
-        T->>V: same request with B
-        V-->>T: response
-    else same token, unreadable or inline source
-        K-->>T: nothing new
-    end
-    T-->>S: the response (a second 403 is final)
-```
-
-The re-read happens at most once per request and the resend at most once. An inline token cannot change, so a `403` is returned at once; an environment variable is re-read but cannot change in a running process. Concurrent requests that were rejected at the same time each re-read the small file independently; the cache converges on the latest content.
+The token is the `token` key of the configuration, expanded from `${VAR}` when the configuration is loaded and turned into a sensitive header value when the transport is built. It is never re-read, renewed or rotated by the plugin. A token is replaced by putting a new one into the Kubernetes Secret and restarting the pods (§4.2). A `403` from Vault (revoked, expired or under-privileged token) is `CredentialsRejected` at once; the gear answers 503 and logs an error, and every secret operation fails until the pods run with a good token.
 
 ### 3.7 Database schemas & tables
 
-None. The plugin owns no persistent state; the cached token is in memory only.
+None. The plugin owns no persistent state; the token is in memory only.
 
 ## 4. Additional context
 
@@ -475,9 +433,9 @@ None. The plugin owns no persistent state; the cached token is in memory only.
 |---|---|
 | CredStore gear to plugin | In-process ClientHub; the gear authorizes; the plugin ignores the security context (correlation only) |
 | Plugin to Vault | The address is configuration, the path is built from configuration and two UUIDs, never from caller strings; `X-Vault-Token` is a sensitive header; `https://` is required except for a loopback address, with an optional private CA and client certificate (`tls`); no proxy from the environment is used |
-| Token at rest | Held in memory in a `SecretString` / `Arc<str>`; a `token_file` is the operator's file (restrict it to the service account) |
+| Token at rest | Held in memory in a `SecretString` and a sensitive header value; the plugin writes it nowhere; it reaches the process through an environment variable filled from a Kubernetes Secret (§4.2) |
 | Secret bytes | Exist as `SecretValue`, as base64 in the request body of one call, and in a response body parsed immediately; never formatted into messages or logs |
-| Plugin to logs | `tracing` events carry counts, statuses and token source names; tenant and record ids and versions only at debug level; never tokens, bodies or values |
+| Plugin to logs | `tracing` events carry counts and statuses; tenant and record ids and versions only at debug level; never tokens, bodies or values |
 | Vault's error text | Flattened, cut to 200 characters, and the encoded value of the write in flight is replaced before the text enters an error |
 
 #### Minimal ACL policy
@@ -503,11 +461,7 @@ path "secret/destroy/credstore/*" {
 }
 ```
 
-The policy grants no `list`, no `delete` on `data` (soft delete), no `undelete` and no access outside the prefix; the integration tests run the whole conformance suite with a token that holds only this policy and check that other prefixes and mounts are denied. Create the token without the `default` policy if the deployment does not need it (`no_default_policy`), and prefer a short-lived or periodic token renewed by Vault Agent.
-
-#### Token file permissions
-
-When `token_file` is used, the file is readable by the plugin's service account only (mode `0640` or tighter, owned by the process or its group). The plugin reads it with ordinary file I/O and trims surrounding whitespace.
+The policy grants no `list`, no `delete` on `data` (soft delete), no `undelete` and no access outside the prefix; the integration tests run the whole conformance suite with a token that holds only this policy and check that other prefixes and mounts are denied. Create the token without the `default` policy if the deployment does not need it (`no_default_policy`), and issue the token with a lifetime that leaves a margin over the rotation interval (§4.2).
 
 ### 4.2 Mount and Deployment Requirements
 
@@ -528,54 +482,54 @@ vault write secret/config delete_version_after=0s cas_required=false
 
 What exceeding it means for CredStore: a key normally holds one or two versions, because the gear destroys superseded versions right after each commit. If more than 100 versions pile up above the version a record points at (orphans of failed or ambiguous writes and the versions of writers that lost the CAS, destroyed or not, since destroyed versions still count; versions below the pointer are evicted first and are harmless), Vault removes the oldest ones, which may include the referenced version. The plugin then answers "no value" for it, the gear finds that the pointer did not move, and the record answers an internal error (500) until it is rewritten (CredStore DESIGN §4.6). The plugin does not check the mount settings, at startup or later.
 
-#### Token delivery: the Vault Agent sidecar pattern (Kubernetes)
+#### Token delivery: a Kubernetes Secret
 
-The recommended deployment on Kubernetes keeps the Vault login out of the plugin: a Vault Agent sidecar authenticates with the pod's service account through the Kubernetes auth method, renews the token and writes it to a file in a shared volume; the plugin is configured with `token_file`.
+The plugin takes its token from the `token` key only. On Kubernetes the token lives in a Secret, reaches the container as an environment variable, and the plugin config expands it: `token: "${VAULT_TOKEN}"`. The token **MUST NOT** be written as a literal into a configmap or a values file that is not encrypted.
 
-1. In Vault: enable the Kubernetes auth method, create the policy of §4.1 (named, for example, `credstore`) and a role that binds the gear's service account and namespace to it, with a token TTL the agent can renew:
+1. In Vault: create the policy of §4.1 (named, for example, `credstore`) and issue a token with only that policy, with a lifetime that leaves a comfortable margin over the rotation interval, so that an expiry is never the way the operator learns that the token is due:
 
    ```bash
-   vault write auth/kubernetes/role/credstore \
-     bound_service_account_names=credstore \
-     bound_service_account_namespaces=platform \
-     token_policies=credstore token_ttl=1h token_max_ttl=24h
+   vault token create -policy=credstore -no-default-policy -ttl=720h
    ```
 
-2. In the pod: with the Vault Agent Injector, annotations make the injector add the sidecar and place its token at `/vault/secrets/token`:
+2. Put the token into the Secret, and wire the Secret to the container and the plugin to the variable:
 
    ```yaml
-   metadata:
-     annotations:
-       vault.hashicorp.com/agent-inject: "true"
-       vault.hashicorp.com/role: "credstore"
-       vault.hashicorp.com/agent-inject-token: "true"
+   env:
+     - name: VAULT_TOKEN
+       valueFrom:
+         secretKeyRef:
+           name: credstore-vault-token
+           key: token
    ```
-
-   Without the injector, run `vault agent` as a sidecar with an `auto_auth` block (`method "kubernetes"` and a `sink "file"` writing to the shared volume) and mount that volume read-only in the gear's container.
-
-3. In the plugin:
 
    ```yaml
    gears:
      vault-credstore-plugin-v2:
        config:
          address: "https://vault.platform.svc:8200"
-         token_file: "/vault/secrets/token"
+         token: "${VAULT_TOKEN}"
    ```
 
-Behaviour at the edges: the file may not exist when the host starts (the sidecar is still logging in); the plugin starts anyway and its calls fail as `Unavailable` until the file appears. When the agent re-authenticates and rewrites the file, the first request that Vault rejects with `403` re-reads it and succeeds on its single resend. A token that Vault revokes and that the agent has not yet replaced makes calls fail as `CredentialsRejected` until the file changes; no restart is needed.
+Rotation has four steps: issue a new token, put it into the Secret, run a rolling restart of the CredStore pods, then revoke the old token. With two or more pods the rolling restart causes no downtime; the plugin does not pick a new token up without it. A token that expired or was revoked makes every secret operation answer 503 (the gear logs an error and gives no retry hint) until the pods are restarted with a new one.
 
-Other deployments follow the same shape: any process that keeps a valid token in a file works as the sidecar; a long-lived token (for example from an environment variable) can be given as `token: "${VAULT_TOKEN}"` when rotation is handled by redeploying.
+#### HA, proxies and quotas
+
+- **Reads only through the active node.** OpenBao 2.5 and later serves reads on a standby node by default, with eventual consistency: a read right after a write may not find the version, and the gear answers 500. For OpenBao 2.5 and later set `disable_standby_reads = true`; for OpenBao 2.7 and later `consistency_missing_header_forward = true` can be used instead. For Vault Enterprise with performance standbys the plugin's `address` must lead to the active node only. In every case `address` must lead to a service that serves only the active, unsealed node, for example one chosen by the health check `/v1/sys/health`. A standby that answers `307` gives `Unavailable` (§3.6).
+- **Proxies.** The idle timeout of any proxy or load balancer between the plugin and Vault must be greater than 90 s, the time an idle connection stays in the pool of `toolkit-http` by default. Otherwise a rare connection drop at the moment of sending gives a 503.
+- **Rate-limit quotas.** Do not enable a quota on the credstore mount, or size it for up to 200 value reads per page of a listing. When it is exceeded the clients get 503.
+- **Planned leader change.** During a Vault leader election the clients get 503 and repeat the request themselves.
 
 ### 4.3 Failure Modes and Enablement Gates
 
 | Condition | What the plugin does | Operator action |
 |---|---|---|
-| Vault unreachable, timeouts, `5xx`, `429` | Idempotent calls retried within their budget, then `Unavailable`; `put` fails after one attempt of either of its calls (the metadata call or the data call) | Restore Vault; the gear keeps cleanup debts and retries those of a live record on a later access (a deleted record's failed purge waits for a possible external job) |
+| Vault unreachable, timeouts, `5xx`, `429`, `3xx` | `Unavailable` after one attempt, for every operation | Restore Vault; the gear keeps cleanup debts and retries those of a live record on a later access (a deleted record's failed purge waits for a possible external job); a read gets a 503 and its caller repeats it |
 | Vault sealed (`503`) | As above; the message includes `Vault is sealed` | Unseal |
-| Token revoked, expired, or policy too narrow (`403`) | Token source re-read once; if unchanged or still rejected, `CredentialsRejected` with a `403` message and a `warn` log that never carries the token | Renew the token or fix the policy; a changed `token_file` is picked up without restart |
-| `token_file` missing, empty or malformed | `Unavailable` for the calls that need a token; startup is not affected | Provide the file |
-| Inline token empty or malformed (for example an unset `${VAR}`) | Startup fails with the key named | Fix the configuration |
+| Token revoked, expired, or policy too narrow (`403`) | `CredentialsRejected` at once, with a `403` message and a `warn` log that never carries the token; the gear answers 503 and logs an error | Fix the policy, or put a new token into the Secret and restart the pods |
+| `token` missing, empty or malformed (for example an unset `${VAR}`) | Startup fails with the key named | Fix the configuration or the Secret |
+| OpenBao standby serves reads (default of 2.5 and later) | A read right after a write may find no version; the gear answers 500 | `disable_standby_reads = true`, see §4.2 |
+| Standby without forwarding answers `307` | `Unavailable` (the redirect is not followed) | Point `address` at the active node only, see §4.2 |
 | Mount does not exist or is misspelled | `Internal` for every operation (`no handler for route` text); `delete_key` does not report success | Fix `mount`, or enable the mount |
 | Mount is not KV v2 | Reads and writes hit different paths than expected and fail or return unexpected shapes (`Internal`) | Use a KV v2 mount |
 | `cas_required = true` | Every `put` fails with `Internal` carrying Vault's `check-and-set` text | Set `cas_required = false` |
@@ -593,18 +547,18 @@ Enablement gates before production use:
 |---|---|
 | Mount | KV v2 with `delete_version_after = 0s` and `cas_required = false`; the plugin sets `max_versions` of each key itself |
 | Policy | The minimal policy of §4.1, nothing wider; token without the default policy where possible |
-| Token delivery | A sidecar writing `token_file`, or a deliberately long-lived `token` with a rotation procedure |
-| Transport security | An `https://` address (the platform's trust roots, plus `tls.ca_file` or a client certificate when needed); `http://` only on loopback, in front of a TLS-terminating Vault Agent |
-| Vault availability | Highly available Vault behind one address; Vault's own backup and unseal procedures |
+| Token delivery | A Kubernetes Secret behind `token: "${VAULT_TOKEN}"`, a token with a lifetime margin and the rotation procedure of §4.2 |
+| Transport security | An `https://` address (the platform's trust roots, plus `tls.ca_file` or a client certificate when needed); `http://` only on loopback, in front of a TLS-terminating local proxy |
+| Vault availability | Highly available Vault behind one address that serves only the active node; proxy idle timeout above 90 s; no quota on the mount that the listing would exceed; Vault's own backup and unseal procedures |
 | Qualification | The integration run of [TESTING.md](./TESTING.md) on the Vault version in use (CI runs it on the pinned `hashicorp/vault` image; the production version is a manual pre-release run) |
 
 ### 4.4 Verification Architecture and Observability
 
 | Level | Purpose |
 |---|---|
-| Unit (in-crate) | Config parsing and validation; wire logic and the error mapping table; the retry settings built from the config; service behaviour through the real transport against an HTTP mock server and a server that drops connections (retry counts, `Idempotency-Key`, `put` never retried, `destroy(Below)` selection, headers, bodies, `Retry-After`); the transport's 403 re-read; token sources |
+| Unit (in-crate) | Config parsing and validation; wire logic and the error mapping table; service behaviour through the real transport against an HTTP mock server and a server that drops connections (one request per call on every failure, `put` never repeated, `3xx` and `Retry-After` handling, `destroy(Below)` selection, headers, bodies) |
 | SDK conformance | `credstore_sdk::conformance` against a real `hashicorp/vault` with a minimal-policy token (Docker; CI lane `credstore-vault`) |
-| Vault behaviour | Soft-deleted, destroyed, evicted and absent version shapes, `version=0`, foreign entries, `destroy(Below)` over many versions, token-file rotation, a missing mount, a sealed server, the policy's scope (Docker; CI lane `credstore-vault`) |
+| Vault behaviour | Soft-deleted, destroyed, evicted and absent version shapes, `version=0`, foreign entries, `destroy(Below)` over many versions, a missing mount, a sealed server, the policy's scope (Docker; CI lane `credstore-vault`) |
 
 [TESTING.md](./TESTING.md) lists the tests and the commands.
 
@@ -612,9 +566,9 @@ Observability: the plugin emits no metrics; the CredStore gear records outcome a
 
 | Level | Event |
 |---|---|
-| `info` | Startup: vendor, priority, address, mount, prefix, token source name, retry attempts; a token source that holds a new token after a `403` |
-| `warn` | A call that failed transiently and is given up (after its attempts, or after the single attempt of a `put` call); Vault answered `403` after the re-read; a token source that could not be read |
-| `debug` | Each operation with tenant id, record id and version; each transient failure |
+| `info` | Startup: vendor, priority, address, mount, prefix |
+| `warn` | A call that failed (one attempt); Vault answered `403` |
+| `debug` | Each operation with tenant id, record id and version; each unavailable status or transport failure |
 
 The HTTP client is built with OpenTelemetry instrumentation, so `toolkit-http` records an `info` span `outgoing_http` per request with `http.url` (scheme, host and path, no query). The path of a Vault request contains the tenant id and the record id; the span never carries the token, the query or a body.
 
@@ -633,8 +587,8 @@ The HTTP client is built with OpenTelemetry instrumentation, so `toolkit-http` r
 | PRD requirement IDs | Design sections |
 |---|---|
 | `cpt-cf-credstore-vault-fr-put`, `cpt-cf-credstore-vault-fr-get`, `cpt-cf-credstore-vault-fr-delete-key`, `cpt-cf-credstore-vault-fr-destroy`, `cpt-cf-credstore-vault-interface-plugin-client` | §§1.1, 3.1, 3.3, 3.6 |
-| `cpt-cf-credstore-vault-fr-token-auth` | §§2.2, 3.3, 3.6, 4.1, 4.2 |
-| `cpt-cf-credstore-vault-fr-retries`, `cpt-cf-credstore-vault-nfr-bounded-latency` | §§2.1, 2.2, 3.6 |
+| `cpt-cf-credstore-vault-fr-token-auth` | §§2.2, 3.3, 3.6 (token), 4.1, 4.2 |
+| `cpt-cf-credstore-vault-fr-no-retries`, `cpt-cf-credstore-vault-nfr-bounded-latency` | §§2.1, 2.2, 3.6 |
 | `cpt-cf-credstore-vault-fr-failure-classification` | §§2.1, 3.3, 4.3 |
 | `cpt-cf-credstore-vault-fr-config`, `cpt-cf-credstore-vault-interface-config` | §§2.2, 3.3 |
 | `cpt-cf-credstore-vault-fr-selection` | §§3.2, 3.5 |

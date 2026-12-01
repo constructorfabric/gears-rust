@@ -3,7 +3,7 @@
 //! Behaviour of the plugin against a real `hashicorp/vault` dev server in
 //! Docker: the response shapes Vault gives for soft-deleted, destroyed and
 //! evicted versions and how the plugin maps them, `destroy(Below)` over many
-//! versions, a rotated token file, and failures (missing mount, sealed
+//! versions, and failures (missing mount, sealed
 //! server, a token without rights).
 //!
 //! Each test starts its own server and runs the plugin with a token holding
@@ -427,86 +427,6 @@ docker_test! {
 // -- token ---------------------------------------------------------------------------
 
 docker_test! {
-    async fn token_file_rotation_is_picked_up_after_a_403(vault) {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("vault-token");
-        let token_a = vault.create_token().await;
-        std::fs::write(&file, format!("{token_a}\n")).unwrap();
-
-        let mut cfg = vault.config();
-        cfg.token = None;
-        cfg.token_file = Some(file.to_string_lossy().into_owned());
-        let svc = plugin_from(&cfg);
-        let key = fresh_key();
-        let v1 = put(&svc, &key, "before rotation").await;
-
-        // A sidecar writes the new token and the old one is revoked.
-        let token_b = vault.create_token().await;
-        std::fs::write(&file, format!("{token_b}\n")).unwrap();
-        vault.revoke_token(&token_a).await;
-        let (status, _) = vault.raw_as(&token_a, "GET", &key_path(&vault, "data", &key), None).await;
-        assert_eq!(status, 403, "the revoked token is dead");
-
-        // The plugin still holds `token_a`: Vault answers 403, the file is
-        // re-read, and the same request goes out once more with `token_b`.
-        assert_eq!(read(&svc, &key, &v1).await.as_deref(), Some("before rotation"));
-        // `token_b` is cached now; writes work without another 403.
-        let v2 = put(&svc, &key, "after rotation").await;
-        assert_eq!(read(&svc, &key, &v2).await.as_deref(), Some("after rotation"));
-
-        // Rotation of a write: the re-read applies to `put` as well (the 403
-        // proves nothing was executed, so resending is safe).
-        let token_c = vault.create_token().await;
-        std::fs::write(&file, &token_c).unwrap();
-        vault.revoke_token(&token_b).await;
-        let v3 = put(&svc, &key, "second rotation").await;
-        assert_eq!(read(&svc, &key, &v3).await.as_deref(), Some("second rotation"));
-
-        // Persistent 403: the token is revoked and the file holds nothing new.
-        vault.revoke_token(&token_c).await;
-        let err = svc.get_value(&key, &v3).await.unwrap_err();
-        assert!(err.is_credentials_rejected(), "{err:?}");
-        let message = err.to_string();
-        assert!(message.contains("403"), "{message}");
-        for token in [&token_a, &token_b, &token_c] {
-            assert!(!message.contains(token.as_str()), "the token must not leak: {message}");
-        }
-        let err = svc
-            .put_value(&key, SecretValue::from("rejected"))
-            .await
-            .unwrap_err();
-        assert!(err.is_credentials_rejected(), "{err:?}");
-
-        // The operator (or the sidecar) provides a working token: recovered
-        // without a restart.
-        let token_d = vault.create_token().await;
-        std::fs::write(&file, &token_d).unwrap();
-        assert_eq!(read(&svc, &key, &v3).await.as_deref(), Some("second rotation"));
-        svc.delete_key_value(&key).await.unwrap();
-    }
-}
-
-docker_test! {
-    async fn token_file_that_appears_after_startup_is_used(vault) {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("vault-token");
-        let mut cfg = vault.config();
-        cfg.token = None;
-        cfg.token_file = Some(file.to_string_lossy().into_owned());
-        let svc = plugin_from(&cfg);
-        let key = fresh_key();
-
-        // The sidecar has not written the token yet.
-        let err = svc.put_value(&key, SecretValue::from("early")).await.unwrap_err();
-        assert!(err.is_unavailable(), "{err:?}");
-
-        std::fs::write(&file, &vault.token).unwrap();
-        let v = put(&svc, &key, "late").await;
-        assert_eq!(read(&svc, &key, &v).await.as_deref(), Some("late"));
-    }
-}
-
-docker_test! {
     async fn the_documented_policy_is_confined_to_the_prefix(vault) {
         // Reads under another prefix, and on another mount, are denied.
         let other_prefix = format!("{MOUNT}/data/not-{}/t/r", vault.prefix);
@@ -582,9 +502,9 @@ docker_test! {
         let (status, _) = vault.raw("PUT", "sys/seal", None).await;
         assert_eq!(status, 204);
 
-        // 503 "Vault is sealed" on every operation; the idempotent ones were
-        // retried, `put` was not (this test cannot count requests, the unit
-        // tests do; here only the final classification is checked).
+        // 503 "Vault is sealed" on every operation, each answered after one
+        // attempt (the unit tests count requests; here only the final
+        // classification is checked).
         let err = svc.get_value(&key, &v1).await.unwrap_err();
         assert!(err.is_unavailable(), "{err:?}");
         assert!(err.to_string().contains("503"), "{err}");

@@ -26,6 +26,7 @@ Updated:  2026-10-03 by Constructor Tech
 - [6. Non-Functional Requirements](#6-non-functional-requirements)
   - [6.1 Gear-Specific NFRs](#61-gear-specific-nfrs)
   - [6.2 NFR Exclusions](#62-nfr-exclusions)
+  - [6.3 Deployment Requirements](#63-deployment-requirements)
 - [7. Public Library Interfaces](#7-public-library-interfaces)
   - [7.1 Public API Surface](#71-public-api-surface)
   - [7.2 External Integration Contracts](#72-external-integration-contracts)
@@ -51,13 +52,13 @@ The plugin runs as a Gear in the host process next to CredStore. It exposes no p
 
 CredStore stores secret values through a versioned key-value contract ([ADR-0006](../../../../docs/ADR/0006-cpt-cf-credstore-adr-immutable-value-versions.md)): every write creates a new immutable version under the record's key, the gear keeps the version it wants in its own database, and superseded versions are removed by the gear from recorded cleanup debts, right after the commit or when it heals a live record on a later access. A production deployment needs a real secret store behind that contract. The in-memory `static-credstore-plugin` loses its content on restart and is meant for development and tests.
 
-Vault and OpenBao KV v2 already provide what the contract asks for: server-assigned, ordered, immutable versions per key, destruction of individual versions and removal of a whole key. The plugin maps the contract onto them one to one, and adds what the contract leaves to the backend: authentication with a token that may be rotated while the gear runs, bounded retries of idempotent calls, and a precise classification of Vault's answers (a soft-deleted or destroyed version is "gone", a missing mount is a configuration error and not a missing secret, a rejected token is an outage of the backend and not a denial of the caller).
+Vault and OpenBao KV v2 already provide what the contract asks for: server-assigned, ordered, immutable versions per key, destruction of individual versions and removal of a whole key. The plugin maps the contract onto them one to one, and adds what the contract leaves to the backend: authentication with a token taken from the configuration, no retries (every answer is classified at once), and a precise classification of Vault's answers (a soft-deleted or destroyed version is "gone", a missing mount is a configuration error and not a missing secret, a rejected token is an outage of the backend and not a denial of the caller).
 
 ### 1.3 Goals (Business Outcomes)
 
 - Pass 100% of the SDK conformance suite for `CredStorePluginClientV2` against a real HashiCorp Vault server, running with a token that holds only the documented minimal policy.
 - Keep secret bytes and the Vault token out of every log line, error message and debug output.
-- Survive token rotation by a Vault Agent sidecar and short Vault outages without a restart of the host process and without losing a write that the gear cannot recover.
+- Recover from short Vault outages without a restart of the host process and without losing a write that the gear cannot recover; a token is rotated by replacing the Kubernetes Secret that holds it and restarting the pods, and the plugin never repeats a request.
 - Make the operator's obligations (mount settings, ACL policy, token delivery) explicit and verifiable by documentation, so that a misconfigured mount is a documented operator error rather than a surprise.
 
 ### 1.4 Glossary
@@ -71,8 +72,7 @@ Vault and OpenBao KV v2 already provide what the contract asks for: server-assig
 | Value version | The KV v2 version number Vault assigned to a write, returned by `put` and passed back verbatim by the gear. |
 | Soft delete | A KV v2 state in which a version's data is hidden but recoverable. The plugin never creates it; it treats such a version as gone. |
 | Destroy | The KV v2 operation that permanently removes a version's data. |
-| Vault Agent | The HashiCorp sidecar process that authenticates to Vault and keeps a token in a file sink. |
-| Token source | Where the plugin reads its Vault token from: an inline value, a file, or an environment variable. |
+| Token source | The `token` configuration key, the only place the plugin takes its Vault token from. In production it is `"${VAULT_TOKEN}"`, expanded from an environment variable that a Kubernetes Secret fills. |
 
 ## 2. Actors
 
@@ -82,8 +82,8 @@ Vault and OpenBao KV v2 already provide what the contract asks for: server-assig
 
 **ID**: `cpt-cf-credstore-vault-actor-platform-operator`
 
-- **Role**: Provisions the Vault mount, the ACL policy and the token (or the Vault Agent sidecar that renews it), configures the plugin and watches its signals.
-- **Needs**: Explicit, checkable requirements for the mount and the policy; configuration errors that name the offending key; a token rotation path that needs no restart; failures that tell a Vault outage from a misconfiguration.
+- **Role**: Provisions the Vault mount, the ACL policy and the token (kept in a Kubernetes Secret), rotates the token by replacing the Secret and restarting the pods, configures the plugin and watches its signals.
+- **Needs**: Explicit, checkable requirements for the mount and the policy; configuration errors that name the offending key; explicit deployment requirements (token delivery, HA, proxies, quotas); failures that tell a Vault outage from a misconfiguration.
 
 ### 2.2 System Actors
 
@@ -98,12 +98,6 @@ Vault and OpenBao KV v2 already provide what the contract asks for: server-assig
 **ID**: `cpt-cf-credstore-vault-actor-vault`
 
 - **Role**: Stores the versions and enforces the ACL policy of the token. Reached over HTTP(S) with a token; the plugin owns none of its configuration.
-
-#### Vault Agent Sidecar
-
-**ID**: `cpt-cf-credstore-vault-actor-vault-agent`
-
-- **Role**: Optional but recommended on Kubernetes. Authenticates to Vault with the platform's identity, renews the token and writes it to a file the plugin reads (`token_file`).
 
 #### Types Registry
 
@@ -121,15 +115,12 @@ flowchart LR
     CS[CredStore gear]
     Plugin[Vault CredStore Plugin]
     Vault[(Vault / OpenBao KV v2)]
-    Agent[Vault Agent sidecar]
     TR[types-registry]
 
     Op -->|mount, policy, token, config| Vault
     Op -->|config| Plugin
     CS -->|put / get / delete_key / destroy| Plugin
     Plugin -->|"HTTP or HTTPS, X-Vault-Token"| Vault
-    Agent -->|authenticates, renews, writes token file| Vault
-    Agent -.->|token file| Plugin
     Plugin -->|catalogue instance| TR
 ```
 
@@ -147,17 +138,17 @@ flowchart LR
 ### 4.1 In Scope
 
 - The `CredStorePluginClientV2` contract on KV v2: durable `put` returning the provider's version, exact-bytes `get` of one version, idempotent `delete_key`, idempotent `destroy` of one version or of all versions below one, and the optional destroy capability (`destroyer()` returns `Some`).
-- Token authentication from a configured value, file or environment variable, with a re-read of the source and a single retry when Vault answers `403`.
-- Bounded retries with exponential backoff for the idempotent operations; none for `put`.
+- Token authentication from the `token` configuration key (with `${VAR}` expansion); a `403` is "credentials rejected" at once.
+- No retries: every answer or transport error is classified at once.
 - Classification of Vault's answers into the plugin error type `CredStorePluginError`, including the soft-deleted, destroyed and evicted version cases.
 - Fail-fast validation of the configuration; publication of the catalogue instance by the runtime (`gts_publication`) and the scoped ClientHub client.
-- Documentation of the mount requirements, the minimal ACL policy and the Vault Agent sidecar deployment.
+- Documentation of the mount requirements, the minimal ACL policy and the deployment requirements (token delivery from a Kubernetes Secret, HA, proxies, quotas).
 
 ### 4.2 Out of Scope
 
-- Provisioning or administering Vault: enabling the mount, setting `delete_version_after` and `cas_required`, writing policies, issuing tokens, running Vault Agent.
+- Provisioning or administering Vault: enabling the mount, setting `delete_version_after` and `cas_required`, writing policies, issuing tokens, rotating them.
 - TLS settings beyond a CA bundle and a client certificate (server name overrides, a minimum protocol version, pinning): the HTTP client's defaults apply. A proxy from the environment is not used.
-- Authentication methods other than a token: no Kubernetes, AppRole, JWT or cloud login, and no token renewal or lease management inside the plugin. A sidecar does that.
+- Authentication methods other than a token: no Kubernetes, AppRole, JWT or cloud login, and no token renewal, rotation or lease management inside the plugin, and no token file.
 - Startup or periodic checks of Vault, the mount, its configuration or the token's policy; health probes.
 - Background tasks of any kind.
 - Metadata, hierarchy, authorization and listing: the store is a plain versioned byte store; CredStore owns everything else.
@@ -209,33 +200,33 @@ The plugin **MUST** declare that it supports `destroy` and hand out versions tha
 
 ### 5.2 Authentication
 
-#### Token Authentication With Rotation
+#### Token Authentication
 
 - [ ] `p1` - **ID**: `cpt-cf-credstore-vault-fr-token-auth`
 
-The plugin **MUST** authenticate every request with a Vault token and **MUST** accept it from exactly one of three sources: an inline value (with `${VAR}` expansion), a file, or the name of an environment variable; a configuration with none or with more than one source **MUST** be rejected before the plugin starts. A token file **MUST** be read when first needed (it may not exist yet when the host starts) and trimmed of surrounding whitespace. When Vault answers `403`, the plugin **MUST** re-read the token source once and, if it now yields a different token, **MUST** send the same request once more with it; a second `403`, or an unchanged token, ends in an error. The plugin **MUST NOT** implement any other authentication method, token renewal or a background refresh.
+The plugin **MUST** authenticate every request with a Vault token and **MUST** take it only from the `token` configuration key, with `${VAR}` expansion; a configuration with a missing or empty token **MUST** be rejected before the plugin starts. The plugin **MUST NOT** read the token from a file, re-read it, renew it or rotate it, and **MUST NOT** implement any other authentication method or a background refresh. When Vault answers `403`, the plugin **MUST** answer "credentials rejected" at once, without a second attempt.
 
-- **Rationale**: A Vault Agent sidecar renews the token and rewrites the file on its own schedule; re-reading on rejection picks the new token up without a restart and without a timer.
-- **Actors**: `cpt-cf-credstore-vault-actor-platform-operator`, `cpt-cf-credstore-vault-actor-vault-agent`, `cpt-cf-credstore-vault-actor-vault`
+- **Rationale**: The token is delivered from a Kubernetes Secret through an environment variable and is replaced by a restart of the pods, which keeps the plugin free of timers, files and state. A rejected token stays visible to the operator instead of being hidden by a retry.
+- **Actors**: `cpt-cf-credstore-vault-actor-platform-operator`, `cpt-cf-credstore-vault-actor-vault`
 
 ### 5.3 Reliability and Failure Classification
 
-#### Bounded Retries of Idempotent Operations
+#### No Retries
 
-- [ ] `p1` - **ID**: `cpt-cf-credstore-vault-fr-retries`
+- [ ] `p1` - **ID**: `cpt-cf-credstore-vault-fr-no-retries`
 
-`get`, `delete_key` and `destroy` (including the metadata read inside `destroy(Below)`) **MUST** be retried on transient failures (no response, timeout, `408`, `429`, `500`, `502`, `503`, `504`; any other `5xx` becomes "unavailable" at once) with exponential backoff and jitter, at most `retry.max_attempts` attempts in total (default 3), the pause starting at `retry.base_delay_ms` (default 100 ms) and never exceeding two seconds. A `Retry-After` from Vault sets the pause between attempts, but never above two seconds; the last one is passed to the caller in the error. A failure after the response headers arrived (reading the body of the last response) is not retried. `put` **MUST NOT** be retried, and neither is its `max_versions` call: after a request was sent its outcome can be ambiguous, and the gear's write intent already covers an orphaned version.
+The plugin **MUST NOT** repeat a request to Vault: every request is sent once, and every answer and every transport error is classified at once (`get`, `delete_key`, `destroy` and both calls of `put` alike). The only exception belongs to the HTTP client, not to the plugin: a request that was never sent, because the pooled connection turned out to be closed, may be sent over a new connection (such a request did not reach Vault). `put` **MUST NOT** be repeated, as before: after a request was sent its outcome can be ambiguous.
 
-- **Rationale**: Retrying an idempotent call hides a blip of the backend from the caller; retrying a write would create a second version nobody references.
+- **Rationale**: The gear already covers the outcome of every call. A failed cleanup stays a recorded debt, a read gets a 503 and its caller repeats it, and the outcome of a write is covered by the gear's write intent. A retry would not have saved a call from a Vault leader election either: its budget was under a second.
 - **Actors**: `cpt-cf-credstore-vault-actor-credstore-gear`, `cpt-cf-credstore-vault-actor-vault`
 
 #### Failure Classification
 
 - [ ] `p1` - **ID**: `cpt-cf-credstore-vault-fr-failure-classification`
 
-Every failure **MUST** be mapped to the plugin error type `CredStorePluginError` by a fixed table: no response, timeout, `5xx`, `408` and `429` are "unavailable" (with the server's `Retry-After` when it sent one); a `403` that survived the token re-read is "credentials rejected" (the gear answers 503 without a retry hint and logs an error for the operator, so a revoked or under-privileged token stays visible and is never turned into a 403 or a miss for the caller); a `400` or any other unexpected status is an internal error carrying Vault's error text; a `404` that explains itself (the mount does not exist) is an internal error and **MUST NOT** be read as a missing key; a response that is not the expected shape is an internal error. Error messages **MUST NOT** contain the token or secret bytes.
+Every failure **MUST** be mapped to the plugin error type `CredStorePluginError` by a fixed table: no response, timeout, `5xx`, `408`, `429` and `3xx` (a standby node without request forwarding answers `307`; redirects are never followed) are "unavailable" (the plugin does not parse or pass on `Retry-After`: the retry hint is always empty); a `403` is "credentials rejected" at once (the gear answers 503 without a retry hint and logs an error for the operator, so a revoked or under-privileged token stays visible and is never turned into a 403 or a miss for the caller); a `400` or any other unexpected status is an internal error carrying Vault's error text; a `404` that explains itself (the mount does not exist) is an internal error and **MUST NOT** be read as a missing key; a response that is not the expected shape is an internal error. Error messages **MUST NOT** contain the token or secret bytes.
 
-- **Rationale**: The gear reacts differently to each category (retry, answer 503, answer an internal error (500), treat as a miss); a misclassified permission or routing error would be invisible or destructive.
+- **Rationale**: The gear reacts differently to each category (answer 503, answer an internal error (500), treat as a miss); a misclassified permission or routing error would be invisible or destructive.
 - **Actors**: `cpt-cf-credstore-vault-actor-credstore-gear`
 
 ### 5.4 Configuration and Selection
@@ -244,7 +235,7 @@ Every failure **MUST** be mapped to the plugin error type `CredStorePluginError`
 
 - [ ] `p1` - **ID**: `cpt-cf-credstore-vault-fr-config`
 
-The plugin **MUST** reject unknown configuration keys and **MUST** validate before registering: exactly one token source; a non-empty address that is `https://`, or `http://` with a loopback host only (`localhost`, `127.0.0.0/8`, `::1`); a `tls` section only with an `https://` address, with `tls.client_cert_file` and `tls.client_key_file` set together; mount and path prefix that are non-empty paths without leading or trailing slash, empty segment, whitespace, `?` or `#`; a positive request timeout; `retry.max_attempts` in 1 to 10 and `retry.base_delay_ms` in 1 to 2000. The error **MUST** name the offending key and **MUST NOT** contain the token. The plugin **MUST NOT** contact Vault, verify the mount or its settings, or probe health when it starts.
+The plugin **MUST** reject unknown configuration keys and **MUST** validate before registering: `token` is set and non-empty; a non-empty address that is `https://`, or `http://` with a loopback host only (`localhost`, `127.0.0.0/8`, `::1`); a `tls` section only with an `https://` address, with `tls.client_cert_file` and `tls.client_key_file` set together; mount and path prefix that are non-empty paths without leading or trailing slash, empty segment, whitespace, `?` or `#`; a positive request timeout; keys `token_file`, `token_env` and `retry` are unknown and rejected like any other. The error **MUST** name the offending key and **MUST NOT** contain the token. The plugin **MUST NOT** contact Vault, verify the mount or its settings, or probe health when it starts.
 
 - **Rationale**: Misconfiguration surfaces at deployment; a startup dependency on Vault would make the host's start order matter, and the mount's settings are operator-owned.
 - **Actors**: `cpt-cf-credstore-vault-actor-platform-operator`
@@ -288,9 +279,9 @@ The plugin **MUST** pass every check of the SDK conformance suite (`credstore_sd
 
 - [ ] `p1` - **ID**: `cpt-cf-credstore-vault-nfr-bounded-latency`
 
-Every Vault request **MUST** be bounded by `timeout_secs` (default 5 s): each attempt waits at most that long for the response, and the body of the final response is read within one more `timeout_secs`. With the defaults a `put` therefore returns within about 20 s (the `max_versions` call and the write, neither retried; a call spends 5 s on the response and, at worst, 5 s on its body), a `get` or `delete_key` within about 24 s (three attempts of 5 s, two pauses of at most 2 s each, because a `Retry-After` from Vault can lengthen a pause up to that cap, and one body read) and a `destroy(Below)` within about 48 s (the metadata read and the destroy, each with its own attempts). Without a stalled body these are: 10 s, 19 s and 38 s. These are client-side bounds. The gear's write-intent lease is sized against something else: the time Vault may still apply a request it has received (its maximum request duration, 90 s by default). That is a deployment requirement of the gear (CredStore DESIGN §6.2, "Lease requirement"), and the configuration floor of 60 s does not meet it by itself.
+Every Vault request **MUST** be bounded by `timeout_secs` (default 5 s): a request is sent once and waits at most that long for the response, and the body of the response is read within one more `timeout_secs`. With the defaults a `get` or `delete_key` therefore returns within about 10 s (5 s on the response and, at worst, 5 s on its body), a `put` within about 20 s (two calls: `max_versions` and the write) and a `destroy(Below)` within about 20 s (two calls: the metadata read and the destroy). Without a stalled body these are half of that: 5 s, 10 s and 10 s. These are client-side bounds. The gear's write-intent lease is sized against something else: the time Vault may still apply a request it has received (its maximum request duration, 90 s by default). That is a deployment requirement of the gear (CredStore DESIGN §6.2, "Lease requirement"), and the configuration floor of 60 s does not meet it by itself.
 
-- **Threshold**: The configured bounds hold in the failure-injection unit tests (a mock server counts the attempts that the real transport makes; the HTTP client enforces the timeout).
+- **Threshold**: The configured bounds hold in the failure-injection unit tests (a mock server counts the requests that the real transport sends; the HTTP client enforces the timeout).
 - **Rationale**: The gear adds no timeouts of its own for backend I/O and relies on the plugin's.
 - **Architecture Allocation**: See [DESIGN.md §3.6](./DESIGN.md#36-interactions--sequences).
 
@@ -298,10 +289,10 @@ Every Vault request **MUST** be bounded by `timeout_secs` (default 5 s): each at
 
 - [ ] `p1` - **ID**: `cpt-cf-credstore-vault-nfr-recovery`
 
-After the host started, the plugin **MUST** recover without a restart from a Vault outage (calls succeed again once Vault does), from a token rotation (a new token in the token file is used after at most one rejected request) and from a token file that did not exist at startup.
+After the host started, the plugin **MUST** recover without a restart from a Vault outage (calls succeed again once Vault does). A token that expired or was revoked is not part of this recovery: it is replaced through the Secret and a restart of the pods.
 
-- **Threshold**: The integration tests rotate and revoke tokens, and start without a token file, against a real Vault.
-- **Rationale**: A restart of the host to pick up a rotated token would turn every rotation into an outage.
+- **Threshold**: The integration tests stop and start the Vault server and check that calls succeed again, against a real Vault.
+- **Rationale**: A Vault outage must not need a restart of the host to end; the token lifecycle is the operator's and is handled by the deployment procedure.
 - **Architecture Allocation**: See [DESIGN.md §3.6](./DESIGN.md#36-interactions--sequences).
 
 ### 6.2 NFR Exclusions
@@ -309,13 +300,23 @@ After the host started, the plugin **MUST** recover without a restart from a Vau
 | Quality category | Disposition | Product rationale or obligation |
 |------------------|-------------|---------------------------------|
 | Performance and capacity | Partly required | Latency bounds are defined in §6.1. Throughput is bounded by Vault; the plugin adds no caching and no batching. |
-| Reliability and availability | Required here | Retries, classification and recovery are defined in §5.3 and §6.1. High availability of Vault itself is the operator's. |
-| Security and privacy | Required here and inherited | Non-disclosure is defined in §6.1; encryption at rest is Vault's, encryption in transit is enforced: the address is `https://`, except a loopback address (a Vault Agent on the same host, a dev server). That exception is compatible with the gear's requirement to encrypt in transit because the traffic does not leave the host; a production deployment uses `https://`, or an agent that itself reaches Vault over TLS. A private CA or a client certificate is configured with the `tls` section. |
-| Observability and operations | Partly required | The plugin logs through `tracing` (warnings on a rejected token, a given-up call and a token source that cannot be read) and emits no metrics of its own; the gear records outcome and latency of every plugin call. |
-| Deployment and upgrade | Required here | Mount requirements, the ACL policy and the sidecar pattern are documented; upgrades need no data migration. |
+| Reliability and availability | Required here | Classification and recovery are defined in §5.3 and §6.1. High availability of Vault itself is the operator's. |
+| Security and privacy | Required here and inherited | Non-disclosure is defined in §6.1; encryption at rest is Vault's, encryption in transit is enforced: the address is `https://`, except a loopback address (a local proxy on the same host, a dev server). That exception is compatible with the gear's requirement to encrypt in transit because the traffic does not leave the host; a production deployment uses `https://`, or a local proxy that itself reaches Vault over TLS. A private CA or a client certificate is configured with the `tls` section. |
+| Observability and operations | Partly required | The plugin logs through `tracing` (warnings on a rejected token and a failed call) and emits no metrics of its own; the gear records outcome and latency of every plugin call. |
+| Deployment and upgrade | Required here | Mount requirements, the ACL policy and the deployment requirements (§6.3) are documented; upgrades need no data migration. |
 | UX, accessibility, and internationalization | Not applicable | No end-user interface. |
 | Regulatory and geographic controls | Inherited | Data placement is decided by where the Vault server runs. |
 | Persistent database durability | Not applicable | The plugin owns no database; durability is Vault's. |
+
+### 6.3 Deployment Requirements
+
+These are obligations of the operator; the plugin does not check them (see §3.1). The detail and a manifest example are in [DESIGN §4.2](./DESIGN.md#42-mount-and-deployment-requirements).
+
+- **Token.** The token **MUST** come from a Kubernetes Secret through an environment variable, `token: "${VAULT_TOKEN}"`, and **MUST NOT** be written as a literal into a configmap. It **SHOULD** be issued with a lifetime that leaves a comfortable margin over the planned rotation. Rotation: issue a new token, put it into the Secret, run a rolling restart of the CredStore pods, then revoke the old token; with two or more pods the restart causes no downtime. A token that expired or was revoked answers 503 on every secret operation and an error in the log until the pods restart with a new one.
+- **HA Vault and OpenBao: reads only through the active node.** OpenBao 2.5 and later serves reads on a standby node by default, with eventual consistency: a read right after a write may not find the version, and the gear answers 500. For OpenBao 2.5 and later `disable_standby_reads = true` **MUST** be set; for OpenBao 2.7 and later `consistency_missing_header_forward = true` **MAY** be used instead. For Vault Enterprise with performance standbys the plugin's address **MUST** lead to the active node only. In every case `address` **MUST** lead to a service that serves only the active, unsealed node, for example one selected by the health check `/v1/sys/health`.
+- **Proxies.** The idle timeout of any proxy or load balancer between the plugin and Vault **MUST** be greater than 90 s, the time an idle connection stays in the pool of `toolkit-http` by default. Otherwise a rare connection drop at the moment of sending gives a 503.
+- **Rate-limit quotas.** A quota on the credstore mount **SHOULD NOT** be enabled, or it **MUST** be sized for up to 200 value reads per page of a listing. When it is exceeded the clients get 503.
+- **Planned Vault leader change.** During the election the clients get 503 and repeat the request themselves.
 
 ## 7. Public Library Interfaces
 
@@ -336,7 +337,7 @@ After the host started, the plugin **MUST** recover without a restart from a Vau
 
 - **Type**: YAML configuration of the `vault-credstore-plugin-v2` gear (reference in [DESIGN.md §3.3](./DESIGN.md#33-api-contracts))
 - **Stability**: stable within the 0.x line; keys are rejected, never ignored, when unknown
-- **Description**: Address, token source, mount, path prefix, namespace, timeout, retry policy, vendor and priority.
+- **Description**: Address, token, mount, path prefix, namespace, timeout, TLS, vendor and priority.
 - **Breaking Change Policy**: A removed or renamed key is a breaking change and ships with a release note.
 
 ### 7.2 External Integration Contracts
@@ -368,8 +369,8 @@ After the host started, the plugin **MUST** recover without a restart from a Vau
 - The value is a durable immutable version in Vault.
 
 **Alternative Flows**:
-- **Vault unavailable during `put`**: the plugin answers "unavailable" after one attempt of the failing call (if the `max_versions` call failed, nothing was written); the gear's write intent covers a version that may have been stored.
-- **Vault unavailable during `get`**: the plugin retries within its budget, then answers "unavailable".
+- **Vault unavailable during `put`**: the plugin answers "unavailable" after the one attempt of the failing call (if the `max_versions` call failed, nothing was written); the gear's write intent covers a version that may have been stored.
+- **Vault unavailable during `get`**: the plugin answers "unavailable" after its one attempt; the gear answers 503 and the caller repeats the request.
 
 #### Clean Up After a Commit
 
@@ -389,26 +390,7 @@ After the host started, the plugin **MUST** recover without a restart from a Vau
 
 **Alternative Flows**:
 - **Nothing left to destroy or the key is gone**: success without a destroy call.
-- **Vault unavailable**: the call is retried within its budget; if it still fails the gear keeps the debt and, for a live record, calls again on a later access to it.
-
-#### Rotate the Vault Token Without a Restart
-
-- [ ] `p1` - **ID**: `cpt-cf-credstore-vault-usecase-token-rotation`
-
-**Actor**: `cpt-cf-credstore-vault-actor-vault-agent`
-
-**Preconditions**:
-- The plugin is configured with `token_file` pointing at the sidecar's sink.
-
-**Main Flow**:
-1. The sidecar renews or replaces the token and rewrites the file.
-2. The next request that Vault rejects with `403` makes the plugin re-read the file and resend that request once with the new token.
-
-**Postconditions**:
-- Later requests use the new token; no request failed because of the rotation.
-
-**Alternative Flows**:
-- **The token was revoked and the file holds no new token**: the request fails as "credentials rejected" and recovers when the file is updated.
+- **Vault unavailable**: the plugin answers "unavailable" after one attempt; the gear keeps the debt and, for a live record, calls again on a later access to it.
 
 #### Delete a Record's Key
 
@@ -428,13 +410,13 @@ After the host started, the plugin **MUST** recover without a restart from a Vau
 - [ ] The SDK conformance suite passes against `hashicorp/vault` with a token that holds only the minimal ACL policy.
 - [ ] `get` answers "no value" for absent, soft-deleted, destroyed and evicted versions and for version `0`; it reports an internal (permanent) error, distinct from "no value" and from a transient outage (the gear answers 500), for an entry the plugin did not write or can never read; the answers are verified against the real server's response shapes.
 - [ ] `destroy(Below)` over a key with many versions destroys exactly the versions below the cut, soft-deleted ones included, and is idempotent.
-- [ ] A rotated token file is used after one rejected request; a persistent `403` is "credentials rejected" and never leaks the token.
-- [ ] Idempotent operations retry transient failures up to the configured attempts; `put` is never retried, on neither of its two calls.
+- [ ] A `403` is "credentials rejected" at once and never leaks the token; token rotation is not exercised (the token is replaced through the Secret and a restart).
+- [ ] No operation is repeated: a mock server sees one request per call, on a failure as well, and `put` is never repeated, on neither of its two calls; a `3xx` is "unavailable" and `retry_after` is always empty.
 - [ ] Every `put` sets the key's `max_versions` to 100 before it writes; when that call fails (`5xx`, `403`, others), the `put` fails and no data is written.
 - [ ] A missing mount is an error for every operation, never a missing secret and never a successful delete.
-- [ ] Configuration with zero or several token sources, bad paths, a zero timeout or out-of-range retry values is rejected with the key named; unknown keys are rejected.
+- [ ] Configuration without `token` (or with an empty one), bad paths or a zero timeout is rejected with the key named; unknown keys (including `token_file`, `token_env` and `retry`) are rejected.
 - [ ] No secret byte and no token appears in any log line, error message or `Debug` output exercised by the tests.
-- [ ] The README, PRD, DESIGN and TESTING document the mount requirements (including the 10-version default), the minimal policy, the sidecar pattern and the configuration reference, and the crate is no longer described as a prototype.
+- [ ] The README, PRD, DESIGN and TESTING document the mount requirements (including the 10-version default), the minimal policy, the deployment requirements and the configuration reference, and the crate is no longer described as a prototype.
 
 ## 10. Dependencies
 
@@ -444,7 +426,7 @@ After the host started, the plugin **MUST** recover without a restart from a Vau
 | CredStore gear | The only caller; owns the write protocol that decides which versions to keep. | p1 |
 | Vault or OpenBao with a KV v2 mount | The value store. Provisioned and configured by the operator. | p1 |
 | types-registry | Hosts the catalogue instance; the runtime publishes it before the gear initializes, and the gear starts only once it is admitted. | p1 |
-| Vault Agent sidecar | Renews the token and writes the token file on Kubernetes. | p2 |
+| Kubernetes Secret | Holds the Vault token; the plugin gets it through the environment variable that `token: "${VAULT_TOKEN}"` expands. | p2 |
 
 ## 11. Assumptions
 
@@ -459,11 +441,11 @@ After the host started, the plugin **MUST** recover without a restart from a Vau
 | Risk | Impact | Mitigation |
 |------|--------|------------|
 | More than 100 versions accumulate above a record's pointer (orphans of failed or ambiguous writes, versions of CAS losers, destroyed or not). | Vault drops the oldest versions, possibly the referenced one (versions below the pointer go first); the record answers an internal error (500) until rewritten. | The plugin sets the key's `max_versions` to 100 before every `put` (a lower mount value is harmless); superseded versions are destroyed after each commit. |
-| The token is revoked or its policy is too narrow. | Every call fails as "credentials rejected" (503 from the gear). | Explicit, logged `403` handling; documented minimal policy verified by the integration tests; sidecar rotation without restart. |
+| The token is revoked or its policy is too narrow. | Every call fails as "credentials rejected" (503 from the gear). | Explicit, logged `403` handling; documented minimal policy verified by the integration tests; token rotation by replacing the Secret and restarting the pods (§6.3). |
 | The mount is misconfigured (`delete_version_after`, `cas_required`, wrong name) or the policy lacks `create` / `update` on the metadata path. | Versions expire, writes fail, or calls fail with an explained error. | Documented operator obligations; a missing mount is an error, not a miss; no silent success. |
-| A write is sent and its response is lost. | An unreferenced version stays in Vault. | The plugin never retries `put`; the gear's write intent covers the orphan and cleans it later. |
-| Vault is sealed or unreachable. | All operations fail as "unavailable". | Bounded retries for idempotent calls; the gear keeps cleanup debts and retries those of a live record on a later access (a deleted record's failed purge waits for a possible external job); recovery needs no restart. |
-| The Vault token file is world-readable or the token is exposed in the environment. | Token compromise. | Documented least-privilege file permissions and the sidecar pattern; the plugin never logs the token. |
+| A write is sent and its response is lost. | An unreferenced version stays in Vault. | The plugin repeats no request, `put` included; the gear's write intent covers the orphan and cleans it later. |
+| Vault is sealed or unreachable. | All operations fail as "unavailable". | No retries inside the plugin; the gear keeps cleanup debts and retries those of a live record on a later access (a deleted record's failed purge waits for a possible external job); recovery needs no restart. |
+| The token is exposed through a configmap, a world-readable manifest or the process environment. | Token compromise. | The token comes from a Kubernetes Secret through an environment variable and never as a literal in a configmap; the plugin never logs the token. |
 
 ## 13. Open Questions
 

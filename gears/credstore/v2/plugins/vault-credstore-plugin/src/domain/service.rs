@@ -6,20 +6,15 @@
 //! `crate::infra::http`). See the module docs on `wire` for the pure
 //! path/status logic and the crate README for the backend key shape.
 //!
-//! # Retries
+//! # One attempt per call
 //!
-//! This layer decides what may be repeated and the transport repeats it (it
-//! is `toolkit-http` with the configured attempts and backoff; see
-//! `crate::infra::http`). `get`, `delete_key` and `destroy` (including the
-//! metadata read inside `destroy(Below)`) are marked
-//! [`idempotent`](VaultRequest::idempotent) and are retried on transient
-//! failures (no response, `408`, `429`, `500`, `502`, `503`, `504`; any other
-//! `5xx` becomes `Unavailable` at once). `put` is never retried: a
-//! failure after the request was sent is ambiguous (Vault may have stored a
-//! version), and the gear's write intent already covers that. The same goes
-//! for the metadata call that precedes each `put`. What this layer sees is
-//! one outcome per call: a response, or a transport failure, after the
-//! attempts were used up.
+//! Nothing is retried. Every call makes one attempt and its outcome, a
+//! response or a transport failure, is classified as it is: a failure to get
+//! a response, a `5xx`, `408`, `429` and a `3xx` become `Unavailable` (with no
+//! `retry_after`), and the caller decides whether to try again. A `put` in
+//! particular is never repeated here: a failure after the request was sent is
+//! ambiguous (Vault may have stored a version), and the gear's write intent
+//! already covers that.
 use std::sync::Arc;
 use toolkit_macros::domain_model;
 
@@ -57,8 +52,7 @@ pub struct Service {
 
 impl Service {
     /// Builds a service that talks to the backend through `transport`, using
-    /// the addressing settings of `cfg`. The retry settings are the
-    /// transport's (see `crate::infra::http`).
+    /// the addressing settings of `cfg`.
     #[must_use]
     pub fn new(transport: Arc<dyn VaultTransport>, cfg: &VaultCredStorePluginConfig) -> Self {
         Self {
@@ -69,33 +63,32 @@ impl Service {
         }
     }
 
-    /// Sends `request` through the transport, which has already used up its
-    /// attempts when the answer comes back.
+    /// Sends `request` through the transport: one attempt.
     ///
-    /// A transient failure (no response, any `5xx`, `408`, `429`; the transport
-    /// repeats only `408`, `429`, `500`, `502`, `503`, `504`) becomes
-    /// [`CredStorePluginError::Unavailable`] (with the server's `Retry-After`
-    /// when it gave one). Any other response is returned for the caller to
-    /// classify. `redact` lists strings that must not appear in an error
-    /// message.
+    /// A failure to get a response, or a status that means the backend cannot
+    /// serve the request now (any `5xx`, `408`, `429`, `3xx`), becomes
+    /// [`CredStorePluginError::Unavailable`] without a `retry_after`. Any
+    /// other response is returned for the caller to classify. `redact` lists
+    /// strings that must not appear in an error message.
     async fn call(
         &self,
         request: VaultRequest,
         redact: &[&str],
     ) -> Result<VaultResponse, CredStorePluginError> {
-        let idempotent = request.idempotent;
         let sent = self.transport.send(request).await;
-        Self::settle(sent, redact).inspect_err(|_| Self::log_given_up(idempotent))
+        Self::settle(sent, redact).inspect_err(|error| {
+            warn!(%error, "vault credstore plugin: backend call failed");
+        })
     }
 
-    /// Splits the result of a call: `Ok` is a response to classify (a
-    /// transient status is not one), `Err` is a transient failure.
+    /// Splits the result of a call: `Ok` is a response to classify (an
+    /// unavailable status is not one), `Err` is a failure of the call.
     fn settle(
         sent: Result<VaultResponse, TransportError>,
         redact: &[&str],
     ) -> Result<VaultResponse, CredStorePluginError> {
         match sent {
-            Ok(response) if !wire::is_transient_status(response.status) => {
+            Ok(response) if !wire::is_unavailable_status(response.status) => {
                 if response.status == wire::FORBIDDEN {
                     Self::log_forbidden();
                 }
@@ -104,12 +97,11 @@ impl Service {
             Ok(response) => {
                 debug!(
                     status = response.status,
-                    "vault credstore plugin: transient backend status"
+                    "vault credstore plugin: backend unavailable status"
                 );
                 Err(wire::map_error_status(
                     response.status,
                     &response.body,
-                    response.retry_after,
                     redact,
                 ))
             }
@@ -122,31 +114,16 @@ impl Service {
 
     fn log_forbidden() {
         warn!(
-            "vault credstore plugin: Vault answered 403 to the plugin's token (a re-read of its \
-             source, where it has one, did not help); check the token and its policy"
+            "vault credstore plugin: Vault answered 403 to the plugin's token; check the token \
+             and its policy"
         );
     }
 
-    /// The call failed transiently and will not be tried again: the attempts
-    /// of an idempotent call are used up, a non-idempotent one had just one.
-    fn log_given_up(idempotent: bool) {
-        warn!(
-            idempotent,
-            "vault credstore plugin: backend call failed, giving up"
-        );
-    }
-
-    fn request(
-        method: HttpMethod,
-        url: String,
-        json_body: Option<String>,
-        idempotent: bool,
-    ) -> VaultRequest {
+    fn request(method: HttpMethod, url: String, json_body: Option<String>) -> VaultRequest {
         VaultRequest {
             method,
             url,
             json_body,
-            idempotent,
         }
     }
 
@@ -208,7 +185,7 @@ impl Service {
         let url = format!("{}?version={n}", self.data_url(key));
 
         let response = self
-            .call(Self::request(HttpMethod::Get, url, None, true), &[])
+            .call(Self::request(HttpMethod::Get, url, None), &[])
             .await?;
 
         let value = wire::classify_get_response(response.status, &response.body)?;
@@ -218,8 +195,8 @@ impl Service {
     /// Writes a new version under `key` (no `cas`) and returns the version
     /// number the backend assigned, as a string. Before the write it sets the
     /// key's own `max_versions` to [`KEY_MAX_VERSIONS`] (`POST metadata`, `204`,
-    /// idempotent, allowed before the first write); if that call fails, the
-    /// `put` fails and nothing is written. Neither call is retried.
+    /// allowed before the first write); if that call fails, the `put` fails
+    /// and nothing is written. Neither call is repeated.
     ///
     /// # Errors
     /// As in [`Self::get_value`].
@@ -238,7 +215,7 @@ impl Service {
         })?;
         let limit_response = self
             .call(
-                Self::request(HttpMethod::Post, self.metadata_url(key), Some(limit), false),
+                Self::request(HttpMethod::Post, self.metadata_url(key), Some(limit)),
                 &[],
             )
             .await?;
@@ -249,7 +226,7 @@ impl Service {
 
         let response = self
             .call(
-                Self::request(HttpMethod::Post, self.data_url(key), Some(body), false),
+                Self::request(HttpMethod::Post, self.data_url(key), Some(body)),
                 &[&encoded],
             )
             .await?;
@@ -271,7 +248,7 @@ impl Service {
         );
         let response = self
             .call(
-                Self::request(HttpMethod::Delete, self.metadata_url(key), None, true),
+                Self::request(HttpMethod::Delete, self.metadata_url(key), None),
                 &[],
             )
             .await?;
@@ -314,7 +291,7 @@ impl Service {
         let body = wire::to_json_body(&wire::DestroyRequestBody { versions })?;
         let response = self
             .call(
-                Self::request(HttpMethod::Post, self.destroy_url(key), Some(body), true),
+                Self::request(HttpMethod::Post, self.destroy_url(key), Some(body)),
                 &[],
             )
             .await?;
@@ -335,7 +312,7 @@ impl Service {
         }
         let response = self
             .call(
-                Self::request(HttpMethod::Get, self.metadata_url(key), None, true),
+                Self::request(HttpMethod::Get, self.metadata_url(key), None),
                 &[],
             )
             .await?;
@@ -355,5 +332,5 @@ mod service_tests;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-#[path = "service_retry_tests.rs"]
-mod service_retry_tests;
+#[path = "service_failure_tests.rs"]
+mod service_failure_tests;
