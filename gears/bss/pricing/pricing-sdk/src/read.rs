@@ -260,6 +260,41 @@ pub struct PlanQuery {
     pub plan_id: Uuid,
 }
 
+/// `PublishedPlansQuery` value in the versioned pricing read contract: one page of the plans a
+/// catalog sells today.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedPlansQuery {
+    /// Catalog.
+    pub catalog: CatalogRef,
+    /// The page size; `None` takes the list's default, and a larger value is clamped to its cap.
+    pub limit: Option<u64>,
+    /// The `next_cursor` of the previous page; `None` reads the first page.
+    pub cursor: Option<String>,
+}
+
+/// `PublishedPlan` value in the versioned pricing read contract: a plan that sells today and the
+/// published revision in effect today, the one a line names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedPlan {
+    /// Plan id.
+    pub plan_id: Uuid,
+    /// The plan's code.
+    pub code: String,
+    /// The plan's display name.
+    pub name: String,
+    /// The published revision in effect today.
+    pub revision: RevisionRef,
+}
+
+/// `PublishedPlanPage` value in the versioned pricing read contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedPlanPage {
+    /// The page's plans, in the list's default order (by code).
+    pub items: Vec<PublishedPlan>,
+    /// The cursor of the next page; `None` on the last page.
+    pub next_cursor: Option<String>,
+}
+
 /// Authorized read capability. Every method is a `SafeRead` with no idempotency key.
 #[async_trait::async_trait]
 pub trait PricingReadV1: Send + Sync {
@@ -289,6 +324,26 @@ pub trait PricingReadV1: Send + Sync {
         ctx: &SecurityContext,
         query: PlanQuery,
     ) -> Result<RevisionRef, CanonicalError>;
+    /// One page of the catalog's plans that sell today, each with the published revision in
+    /// effect today: the plans `GET /plans?selling=true` lists, under the same `plan:read`
+    /// authorization as [`Self::current_revision`]. It reads only; a due scheduled revision is
+    /// reported as in effect before its switch is persisted, as the REST list reports it.
+    ///
+    /// The default answers `UNIMPLEMENTED`, so an implementation written before this method
+    /// keeps compiling and tells its caller it has no list.
+    /// # Errors
+    /// Authorization, a cursor the list refuses, or unavailable storage.
+    async fn published_plans(
+        &self,
+        ctx: &SecurityContext,
+        query: PublishedPlansQuery,
+    ) -> Result<PublishedPlanPage, CanonicalError> {
+        let _ = (ctx, query);
+        Err(PlanResource::unimplemented(
+            "this PricingReadV1 implementation has no published plan list",
+        )
+        .create())
+    }
 }
 
 #[toolkit_canonical_errors::resource_error(gts_id!("cf.bss.pricing.plan.v1~"))]
@@ -321,6 +376,12 @@ pub fn pricing_read_v1_ir() -> toolkit_contract::ir::contract::ContractIr {
             ("resolve", "ResolveQuery", "ResolvedBindings", false),
             ("price", "PriceQuery", "ImmutablePrice", false),
             ("current_revision", "PlanQuery", "RevisionRef", false),
+            (
+                "published_plans",
+                "PublishedPlansQuery",
+                "PublishedPlanPage",
+                false,
+            ),
         ],
     )
 }

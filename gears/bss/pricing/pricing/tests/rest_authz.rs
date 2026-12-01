@@ -198,7 +198,8 @@ fn the_authentication_and_authz_parsers_have_positive_controls() {
     // `authz::access_scope(` is also the SKU usage port, which authorizes the Products caller it
     // serves (D-428), and the money's second judgement, price_book read, in the one helper the
     // SKU's entry list, the two entry reads and an entry's prices call (D-434, D-440).
-    // D-501 adds the shared authorization gate of the three PricingReadV1 methods.
+    // D-501 adds the shared authorization gate of the three PricingReadV1 point reads, and D-540
+    // the published plan list's own (it names no resource).
     // D-506 adds the shared commercial service gate (four SDK methods).
     // Both needles are also the approvals inbox's source, whose page and counts judge the caller
     // as the list and the counts doors do, once, in one helper (D-490); its card and votes call
@@ -208,7 +209,7 @@ fn the_authentication_and_authz_parsers_have_positive_controls() {
     // 60 ask the PDP.
     for (needle, routes, more) in [
         ("require_authenticated(", 61, 3),
-        ("authz::access_scope(", 60, 5),
+        ("authz::access_scope(", 60, 6),
     ] {
         assert_eq!(census::count_in_functions(census::CONTROL, needle), 2);
         assert_eq!(census::production_count(needle), routes + more, "{needle}");

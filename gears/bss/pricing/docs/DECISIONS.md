@@ -160,6 +160,7 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-537 | M | The currency table is a read: GET /currencies | DECIDED 2026-10-14 · Owner, 2026-10-14; extends D-529; amended 2026-10-21 (no permission) |
 | D-538 | M | A field violation names the refused decimal's path | DECIDED 2026-10-21 · Owner, 2026-10-21 (a client parsed the prose); extends D-528 |
 | D-539 | M | Snapshot prices carry their currency spec | DECIDED 2026-10-21 · Owner, 2026-10-21 (a review rendered money without its scale); extends D-531 |
+| D-540 | M | The read contract lists the plans a catalog sells | DECIDED 2026-12-01 · Orders, 2026-12-01 (a buyer authors a line from the seller's offer); extends D-501, D-484, D-523 |
 
 ## Entries
 
@@ -2503,3 +2504,15 @@ Pricing rates the actual quantity. No tariff field says "per started hour" or "w
 - **A plan revision.** Its snapshot names entries and SKUs, no money, so nothing is added there.
 
 **Source:** Owner, 2026-10-21 (a review needed the currency table or other prices to show the right decimals). Extends D-531, D-516.
+
+#### D-540 [M] The read contract lists the plans a catalog sells
+
+**Status:** DECIDED 2026-12-01.
+
+- **The method.** `PricingReadV1::published_plans(ctx, PublishedPlansQuery{catalog, limit, cursor}) -> PublishedPlanPage{items, next_cursor}`: one page of the catalog's plans that sell today (D-484), in the list's default order (by code), each `PublishedPlan{plan_id, code, name, revision}` with the published revision in effect today (D-447, D-460) as a `RevisionRef`, the one `current_revision` names. It is a `SafeRead`.
+- **The same read as REST.** It runs `GET /plans?selling=true`'s storage read (D-485) with the same page cap and cursor, on the day of the authoring clock, so the two answers cannot drift. It persists nothing: a due scheduled revision is reported as in effect before its switch is written, as the REST list reports it; `current_revision` still writes the switch.
+- **Authorization.** `plan:read` in the catalog's tenant, through the shared gate with no resource id; the explicit tenant is a hint the PDP constraints must contain (D-501, D-523). A system caller reads a seller's offer only with a context built for that seller, as Orders' submit gate does.
+- **Why.** A buyer has no grant in the seller's tenant (D-523), so a buyer-facing order screen cannot list the seller's plans over REST. Orders lists them for the buyer from the order's stored seller, under the seller's commercial identity, through this method.
+- **Other implementations.** The trait's default answers `UNIMPLEMENTED`, so an implementation written before this method (test doubles) keeps compiling and its caller learns it has no list.
+
+**Source:** Orders, 2026-12-01 (the buyer's line dialog read the seller's plans and got an empty list). Extends D-501, D-484, D-523.
