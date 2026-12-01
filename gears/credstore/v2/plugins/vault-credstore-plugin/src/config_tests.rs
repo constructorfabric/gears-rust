@@ -189,6 +189,22 @@ fn address_must_be_an_http_url() {
 }
 
 #[test]
+fn an_address_with_whitespace_is_rejected() {
+    for bad in [
+        " https://vault.example:8200",
+        "https://vault.example:8200 ",
+        "https://vault.example:8200\n",
+        "https://vault .example:8200",
+    ] {
+        let cfg = VaultCredStorePluginConfig {
+            address: bad.to_owned(),
+            ..valid()
+        };
+        assert!(rejection(&cfg).contains("`address`"), "address {bad:?}");
+    }
+}
+
+#[test]
 fn address_with_user_info_is_rejected() {
     for bad in ["https://user:pw@vault:8200", "http://user@127.0.0.1:8200"] {
         let cfg = VaultCredStorePluginConfig {
@@ -236,7 +252,13 @@ fn loopback_hosts_are_recognised() {
     ] {
         assert!(is_loopback_address(yes), "{yes}");
     }
-    for no in ["", "http://0.0.0.0:8200", "http://vault", "http://[::]:1"] {
+    for no in [
+        "",
+        " http://127.0.0.1:8200",
+        "http://0.0.0.0:8200",
+        "http://vault",
+        "http://[::]:1",
+    ] {
         assert!(!is_loopback_address(no), "{no}");
     }
 }

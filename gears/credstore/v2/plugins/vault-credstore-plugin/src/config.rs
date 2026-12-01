@@ -36,7 +36,7 @@ pub struct VaultTlsConfig {
 /// `127.0.0.0/8` or `::1`. An address that does not parse is not loopback.
 #[must_use]
 pub fn is_loopback_address(address: &str) -> bool {
-    let Ok(uri) = address.trim().parse::<http::Uri>() else {
+    let Ok(uri) = address.parse::<http::Uri>() else {
         return false;
     };
     let Some(host) = uri.host() else {
@@ -148,8 +148,12 @@ impl VaultCredStorePluginConfig {
     }
 
     fn validate_addressing(&self) -> anyhow::Result<()> {
-        let address = self.address.trim();
-        ensure!(!address.is_empty(), "`address` must not be empty");
+        let address = self.address.as_str();
+        ensure!(!address.trim().is_empty(), "`address` must not be empty");
+        ensure!(
+            !address.chars().any(char::is_whitespace),
+            "`address` must not contain whitespace"
+        );
         ensure!(
             address.starts_with("http://") || address.starts_with("https://"),
             "`address` must start with http:// or https://"

@@ -270,3 +270,8 @@ fn classify_error(err: &HttpError) -> TransportError {
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[path = "http_tests.rs"]
 mod http_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "http_tls_tests.rs"]
+mod http_tls_tests;

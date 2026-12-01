@@ -1,14 +1,15 @@
 // Updated: 2026-10-06 by Constructor Tech
-//! Read-only repo methods: `resolve_for_get`, `find_own`, `find_for_write`,
-//! the create-time downward type check
+//! Read-only repo methods: `resolve_candidates`, `resolve_for_get`,
+//! `find_own`, `find_for_write`, the create-time downward type check
 //! (`list_tenants_with_other_type`), and the collection read's candidate queries
 //! (`list_candidate_references`, `list_candidates_for_references` —
 //! ADR-0005, ADR-0010).
 //!
-//! The three queries that read a record row for a secret read or a write
-//! (`resolve_for_get`, `find_own`, `find_for_write`) also return the two heal
-//! flags (ADR-0006, "Heal on access") in the same statement: correlated
-//! `EXISTS` point lookups on `(tenant_id, record_id)`, never a `COUNT`.
+//! The four queries that read a record row for a secret read or a write
+//! (`resolve_candidates`, `resolve_for_get`, `find_own`, `find_for_write`)
+//! also return the two heal flags (ADR-0006, "Heal on access") in the same
+//! statement: correlated `EXISTS` point lookups on `(tenant_id, record_id)`,
+//! never a `COUNT`.
 
 use credstore_sdk::{OwnerId, SecretRef, SharingMode, TenantId};
 use sea_orm::sea_query::{Expr, Query};

@@ -80,7 +80,6 @@ impl Gear for VaultCredStorePlugin {
             address = %cfg.address,
             mount = %cfg.mount,
             path_prefix = %cfg.path_prefix,
-            token_source = "token",
             "Loaded plugin configuration"
         );
 

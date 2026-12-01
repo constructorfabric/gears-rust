@@ -43,6 +43,27 @@ async fn sends_token_header_and_returns_status_and_body() {
 }
 
 #[tokio::test]
+async fn a_token_with_surrounding_whitespace_is_sent_trimmed() {
+    let server = MockServer::start();
+    let mock = server.mock(|when, then| {
+        when.method(GET).header("X-Vault-Token", "s.tok");
+        then.status(200);
+    });
+    let cfg = VaultCredStorePluginConfig {
+        address: format!("http://127.0.0.1:{}", server.port()),
+        token: Some(SecretString::from("  s.tok\n")),
+        ..VaultCredStorePluginConfig::default()
+    };
+    let got = HttpTransport::from_config(&cfg)
+        .expect("builds")
+        .send(request(HttpMethod::Get, &server, None))
+        .await
+        .expect("ok");
+    assert_eq!(got.status, 200);
+    mock.assert_calls(1);
+}
+
+#[tokio::test]
 async fn sends_namespace_header_only_when_configured() {
     let server = MockServer::start();
     let with_ns = server.mock(|when, then| {

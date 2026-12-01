@@ -61,13 +61,18 @@ inventory = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 # The same SDK as above, plus the plugin conformance suite
 credstore-sdk = { package = "cf-gears-credstore-v2-sdk", version = "0.1.0", path = "../../credstore-sdk", features = ["conformance"] }
-tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }
+tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "net", "io-util"] }
 tokio-util = { workspace = true }
 toolkit = { workspace = true, features = ["test-support"] }
 serde-saphyr = { workspace = true }
 httpmock = { workspace = true }
 temp-env = { workspace = true }
 tempfile = { workspace = true }
+# Test TLS servers (private CA, client certificates)
+rcgen = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
 # Docker-backed integration tests (ignored by default, run by the CI lane credstore-vault or by hand; see docs/TESTING.md)
 testcontainers = { workspace = true }
 # The Vault image and its pinned tag; never `GenericImage::new` in a test

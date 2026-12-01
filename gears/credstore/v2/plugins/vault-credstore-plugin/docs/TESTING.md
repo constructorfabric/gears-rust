@@ -3,7 +3,7 @@ Updated:  2026-10-03 by Constructor Tech
 
 # Testing Strategy — Vault CredStore Plugin
 
-> **Status: implemented.** The suite is **183 tests**: 147 unit tests that run in
+> **Status: implemented.** The suite is **188 tests**: 152 unit tests that run in
 > every `cargo test`, and 36 Docker-backed integration tests (21 SDK conformance
 > checks and 15 Vault behaviour tests) that are ignored by default (they need Docker) and
 > run explicitly by the CI lane `credstore-vault`. This is the test plan for `cf-gears-vault-credstore-plugin-v2`,
@@ -55,18 +55,19 @@ instead of passing it green.
 ## 2. Layer 1 — Unit Tests (in-crate)
 
 Co-located `*_tests.rs` modules, no network beyond a loopback mock server, no
-Docker. 147 tests:
+Docker. 152 tests:
 
 | Module | Tests | What is covered |
 |---|---|---|
-| `config_tests` | 26 | Defaults; explicit values; unknown keys rejected, including the removed `token_env`, `token_file` and `retry` keys; `${VAR}` expansion of `token`; `Debug` hides the token (`SecretString`); a missing, empty or expanded-to-nothing `token` rejected; validation of `address`, `mount`, `path_prefix`, `namespace`, `timeout_secs`; errors never contain the token; `http://` allowed only for a loopback host; user info in `address` rejected; the `tls` section (parsing, unknown keys, certificate and key set together, blank paths, refused with `http://`) |
+| `config_tests` | 27 | Defaults; explicit values; unknown keys rejected, including the removed `token_env`, `token_file` and `retry` keys; `${VAR}` expansion of `token`; `Debug` hides the token (`SecretString`); a missing, empty or expanded-to-nothing `token` rejected; validation of `address` (no whitespace anywhere, the address is never trimmed), `mount`, `path_prefix`, `namespace`, `timeout_secs`; errors never contain the token; `http://` allowed only for a loopback host; user info in `address` rejected; the `tls` section (parsing, unknown keys, certificate and key set together, blank paths, refused with `http://`) |
 | `domain::wire_tests` | 52 | KV paths and URL joining; base64 coding; request bodies (no `cas`; the `{"max_versions":100}` body of the metadata call); read-body parsing for live, null, soft-deleted and destroyed shapes (the real Vault bodies are constants), foreign entries (`Internal`), malformed bodies (`Internal`, body never echoed); metadata parsing (destroyed vs soft-deleted, numeric sort, junk keys); `error_text` flattening, truncation and redaction; the status classification table for every operation, including plain vs explained `404`, `403`, `400`, `408`, `429`, `3xx`, `5xx`, status boundaries; the classification of the metadata `POST` of `put` (`2xx` succeeds, a plain `404` does not) |
 | `domain::service_tests` | 28 | The service over the real HTTP transport and a mock server: headers, bodies, paths, `put` setting the key's `max_versions` to 100 through `POST metadata` and then writing without `cas`, a failed metadata call failing the `put` with no data request, a `403` on the metadata call as `CredentialsRejected` with no data request, a `5xx` as `Unavailable` after one attempt, `Retry-After` not passed on, soft-deleted and `version=0` handling, a missing mount as an error for `get` and `destroy`, `destroy(Below)` selection including soft-deleted versions, no call for `Below(0|1)` and `Exactly(0)`, the encoded secret absent from a `400` message |
 | `domain::service_failure_tests` | 11 | Failures through the real transport, a mock server and a server that drops connections: every call makes exactly one request whatever the answer (`get` on each unavailable status, `put` on `503` for the data call and for the `max_versions` call with nothing written, `delete_key`, `destroy`, the metadata read of `destroy(Below)`), a dropped connection is `Unavailable` after one attempt (for `get` and for `put`), `429` with `Retry-After` is one attempt with no hint, `403` is one attempt and `CredentialsRejected`, a `3xx` is `Unavailable` and its `Location` is never requested |
 | `domain::client_tests` | 4 | The trait implementation delegates to the service |
 | `factory_tests` | 3 | `client_from_config`: building sends nothing to Vault; an invalid configuration is rejected with the gear's own error and no token in it; the client writes through the configured mount and prefix |
 | `gear_tests` | 4 | The gear's `init`: no admitted manifest binds nothing, the manifest is the configured instance, the admitted instance is bound, a second `init` is refused |
-| `infra::http_tests` | 19 | Token and namespace headers, body and content type, verbs, connect failure; a token that is missing, empty or malformed fails the build without echoing it; a `403` and a `503` each reach the server exactly once; `http://` to a non-loopback host refused by the transport itself without `validate`; the body limit (a body at the limit is returned, one over it fails the exchange, the default is 10 MiB); unreadable or certificate-free `tls` files fail the build; the token is moved into a sensitive header by the layer without showing in `Debug`; no redirect is followed and neither the token nor the body is replayed |
+| `infra::http_tests` | 20 | Token and namespace headers, a token with surrounding whitespace sent trimmed, body and content type, verbs, connect failure; a token that is missing, empty or malformed fails the build without echoing it; a `403` and a `503` each reach the server exactly once; `http://` to a non-loopback host refused by the transport itself without `validate`; the body limit (a body at the limit is returned, one over it fails the exchange, the default is 10 MiB); unreadable or certificate-free `tls` files fail the build; the token is moved into a sensitive header by the layer without showing in `Debug`; no redirect is followed and neither the token nor the body is replayed |
+| `infra::http_tls_tests` | 3 | A TLS server signed by a private CA: trusted through `tls.ca_file`, rejected without it, and the configured client certificate presented during the handshake (the test servers are in-process, with certificates generated per test) |
 
 ## 3. Layer 2 — Conformance Suite (Docker)
 
@@ -234,7 +235,7 @@ holds under both rules.
 | Gap | Why | Mitigation |
 |---|---|---|
 | OpenBao is run by hand only | CI runs the pinned `hashicorp/vault` image; OpenBao 2.7.3 was run once (section 7) | Re-run with `GEARS_TEST_VAULT_IMAGE=openbao/openbao` before relying on a new OpenBao release; the retention test expects the rule of each backend (section 7) |
-| TLS handshakes with a private CA or a client certificate | Unit tests cover the configuration rules and the failure to read a `tls` file; the dev servers speak plain HTTP on loopback, so no handshake is exercised | Run against a TLS-enabled Vault before relying on `tls.ca_file` or mutual TLS |
+| TLS handshakes with a private CA or a client certificate | Unit tests cover the configuration rules, the failure to read a `tls` file, and handshakes against an in-process TLS server (private CA trusted through `tls.ca_file`, client certificate presented); the Docker dev servers speak plain HTTP on loopback | Run against a TLS-enabled Vault before relying on a real PKI setup |
 | Token replacement | The plugin never changes the token: a new token is a new Secret and a restart | Nothing to test in the plugin; a rejected token (unknown, revoked or expired) is `403` and is covered by `a_token_without_the_policy_is_credentials_rejected` |
 | Namespaces | Dev servers of the open-source edition ignore the namespace header | Unit tests check the header is sent |
 | Standby nodes, HA failover | Single dev node; the `3xx` of a standby is covered with a mock | Failover and active-node-only reads are deployment requirements ([DESIGN §4.2](./DESIGN.md#42-mount-and-deployment-requirements)) |

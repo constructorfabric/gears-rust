@@ -578,8 +578,7 @@ impl Service {
                 }
                 if above_bound {
                     // A value-less row above the bound is a miss right away:
-                    // a value written into this very row keeps its `id` and
-                    // would pass the guard of the re-resolution.
+                    // it holds no value to read.
                     self.metrics.read_outcome(ReadOutcome::Miss);
                     None
                 } else {
