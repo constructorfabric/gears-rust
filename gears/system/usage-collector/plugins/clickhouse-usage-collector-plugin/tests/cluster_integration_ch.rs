@@ -111,6 +111,7 @@ async fn ddl_statements() -> Vec<String> {
         name: CLUSTER.to_owned(),
         records_local: "usage_records_local".to_owned(),
         catalog_local: "usage_type_catalog_local".to_owned(),
+        zoo_path: None,
         insert_quorum: None,
     };
     render_ddl(&topology, RETENTION_SECS)
@@ -899,6 +900,73 @@ async fn ch_cluster_managed_schema_provisions_a_bare_cluster() {
 
     let again = migrate(&client, &cfg).await.expect("restart");
     assert!(again.is_empty(), "nothing runs on restart: {again:?}");
+
+    catalog
+        .create(common::fixture_usage_type(VCPU_GTS, "counter", &[]))
+        .await
+        .expect("register usage type");
+    ingest_sixteen_tenants(&records).await;
+    let shards = rows_per_shard(&client, "usage_records_local").await;
+    assert_eq!(shards.len(), 2, "both shards hold rows: {shards:?}");
+}
+
+/// With `cluster.zoo_path`, the managed migrations create both local tables
+/// under that Keeper path on every shard. Validation compares the engine type
+/// only, so the same tables also pass for a config that names no path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (testcontainers)"]
+async fn ch_cluster_managed_schema_uses_the_configured_zoo_path() {
+    let Some(cluster) = boot_bare_or_skip().await else {
+        return;
+    };
+    let cfg = config(
+        &cluster,
+        &format!(
+            r#", "cluster": {{ "name": "{CLUSTER}", "manage_schema": true,
+                 "migration_statement_timeout_secs": 120,
+                 "zoo_path": "/uc_zoo/{{shard}}/{{database}}/{{table}}" }}"#
+        ),
+    );
+    let (client, records, catalog) = stores(&cfg);
+
+    migrate(&client, &cfg)
+        .await
+        .expect("managed cluster migrations");
+
+    let paths: Vec<(String, String, String)> = client
+        .query(&format!(
+            "SELECT getMacro('shard') AS shard, table, zookeeper_path \
+             FROM clusterAllReplicas('{CLUSTER}', system.replicas) \
+             WHERE database = '{DATABASE}' AND table != '{MIGRATIONS_TRACKER}' \
+             ORDER BY shard, table"
+        ))
+        .fetch_all()
+        .await
+        .expect("replica paths");
+    let expected: Vec<(String, String, String)> = ["s1", "s2"]
+        .into_iter()
+        .flat_map(|shard| {
+            ["usage_records_local", "usage_type_catalog_local"].map(|table| {
+                (
+                    shard.to_owned(),
+                    table.to_owned(),
+                    format!("/uc_zoo/{shard}/{DATABASE}/{table}"),
+                )
+            })
+        })
+        .collect();
+    assert_eq!(paths, expected);
+
+    for cfg in [&cfg, &managed_config(&cluster)] {
+        validate_cluster_schema(
+            &client,
+            &Topology::from_config(cfg),
+            cfg.retention_period_secs,
+            common::TEST_REQUEST_TIMEOUT,
+        )
+        .await
+        .expect("validation does not compare the Keeper path");
+    }
 
     catalog
         .create(common::fixture_usage_type(VCPU_GTS, "counter", &[]))

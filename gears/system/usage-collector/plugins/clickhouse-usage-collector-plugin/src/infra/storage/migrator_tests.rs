@@ -2,10 +2,16 @@ use super::{MIGRATIONS_TRACKER, migration_names, render_ddl, tracker_ddl};
 use crate::infra::storage::topology::Topology;
 
 fn cluster(records_local: &str, catalog_local: &str) -> Topology {
+    cluster_at(records_local, catalog_local, None)
+}
+
+/// [`cluster`] with the local tables under a configured Keeper path.
+fn cluster_at(records_local: &str, catalog_local: &str, zoo_path: Option<&str>) -> Topology {
     Topology::Cluster {
         name: "uc".to_owned(),
         records_local: records_local.to_owned(),
         catalog_local: catalog_local.to_owned(),
+        zoo_path: zoo_path.map(str::to_owned),
         insert_quorum: None,
     }
 }
@@ -65,6 +71,32 @@ async fn render_ddl_records_only_the_create_statements() {
     }
 }
 
+/// A configured Keeper path lands on both local tables and nowhere else.
+#[tokio::test]
+async fn render_ddl_puts_the_configured_zoo_path_on_both_local_tables() {
+    let topology = cluster_at(
+        "usage_records_local",
+        "usage_type_catalog_local",
+        Some("/ch/{shard}/{database}/{table}"),
+    );
+    let ddl = render_ddl(&topology, 3600).await.unwrap();
+    let with_path: Vec<&String> = ddl
+        .iter()
+        .filter(|stmt| {
+            stmt.contains(
+                "ReplicatedReplacingMergeTree('/ch/{shard}/{database}/{table}', '{replica}', \
+                 version)",
+            )
+        })
+        .collect();
+    assert_eq!(with_path.len(), 2, "{ddl:#?}");
+    assert!(
+        with_path[0].starts_with("CREATE TABLE IF NOT EXISTS usage_type_catalog_local ")
+            && with_path[1].starts_with("CREATE TABLE IF NOT EXISTS usage_records_local "),
+        "{ddl:#?}"
+    );
+}
+
 // ── Tracking table ───────────────────────────────────────────────────────────
 
 #[test]
@@ -98,6 +130,21 @@ fn cluster_tracker_is_replicated_to_every_host() {
              '{{shard}}_{{replica}}')"
         )),
         "{ddl}"
+    );
+}
+
+/// The tracker is one history for the whole cluster, so the per-shard path
+/// configured for the data tables does not apply to it.
+#[test]
+fn cluster_tracker_keeps_its_own_keeper_path() {
+    let topology = cluster_at(
+        "usage_records_local",
+        "usage_type_catalog_local",
+        Some("/ch/{shard}/{table}"),
+    );
+    assert_eq!(
+        tracker_ddl(&topology),
+        tracker_ddl(&cluster("usage_records_local", "usage_type_catalog_local"))
     );
 }
 

@@ -46,6 +46,9 @@ pub enum Topology {
         records_local: String,
         /// Local table behind [`CATALOG_TABLE`].
         catalog_local: String,
+        /// Keeper path of the local tables, when configured; the server's
+        /// `default_replica_path` otherwise.
+        zoo_path: Option<String>,
         /// `insert_quorum` sent with every insert, when configured.
         insert_quorum: Option<String>,
     },
@@ -61,6 +64,7 @@ impl Topology {
                 name: c.name.clone(),
                 records_local: c.records_local_table.clone(),
                 catalog_local: c.catalog_local_table.clone(),
+                zoo_path: c.zoo_path.clone(),
                 insert_quorum: c.insert_quorum.clone(),
             },
         }
