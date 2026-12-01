@@ -294,8 +294,9 @@ deployment configuration.
    or a value that must be held fits its property's schema, a value that must not remain is in the profile and is not
    also a value that must be held, and the payload fits its record type - `inst-eval-check`
 4. [ ] - `p1` - The planner runs on each case through the chat completions adapter against the model named by
-   `CONSTRUCT_EVAL_URL`, `CONSTRUCT_EVAL_MODEL` and `CONSTRUCT_EVAL_API_KEY`, with 10 rounds and 50 000 tokens. The run
-   is an ignored test, because it calls a model - `inst-eval-run`
+   `CONSTRUCT_EVAL_URL`, `CONSTRUCT_EVAL_MODEL` and `CONSTRUCT_EVAL_API_KEY`, with 10 rounds and 30 000 tokens (the
+   endpoint the eval was run against refuses a completion token limit above 32 768, so the 50 000 listed under Caps
+   cannot be used there). The run is an ignored test, because it calls a model - `inst-eval-run`
 5. [ ] - `p1` - The decision per property comes from the plan: a replace, or a remove and an add of one property, is
    `replace`; otherwise `add` or `remove`. A record is right when its decisions are the expected ones, no other
    property changed, and every value that must be held is held. A dropped record is wrong - `inst-eval-decision`
