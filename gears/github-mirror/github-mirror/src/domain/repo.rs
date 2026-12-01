@@ -15,8 +15,8 @@ use uuid::Uuid;
 
 use super::error::DomainError;
 use super::ports::github::{
-    ActionsListing, CommitDetail, CommitListing, IssueDetail, IssueListing, ListingCompleteness,
-    MetadataListing, PullDetail, PullListing,
+    ActionsListing, CommitDetail, CommitListing, GithubTokenSecret, IssueDetail, IssueListing,
+    ListingCompleteness, MetadataListing, PullDetail, PullListing,
 };
 use super::scope::ScopeConfig;
 
@@ -1651,6 +1651,7 @@ pub struct RepoSyncStatusRecord {
     pub status: RepoRunStatus,
     pub last_session_id: Option<Uuid>,
     pub last_synced_at: Option<String>,
+    pub github_token_secret: Option<GithubTokenSecret>,
 }
 
 #[async_trait]
@@ -1797,6 +1798,7 @@ pub struct ActiveSyncRecord {
     pub scope: ScopeConfig,
     pub since: Option<DateTime<Utc>>,
     pub updated_at: String,
+    pub github_token_secret: Option<GithubTokenSecret>,
 }
 
 #[async_trait]

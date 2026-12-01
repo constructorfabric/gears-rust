@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use figment::Figment;
 use figment::providers::Serialized;
-use github_mirror::config::GithubTokenSecret;
+use github_mirror::domain::ports::github::GithubTokenSecret;
 use github_mirror::domain::validate::validate_repo_path;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -83,12 +83,10 @@ pub fn load(path: &Path, has_github_token: bool, storage: StorageFlags<'_>) -> R
             .unwrap_or(DatabasePlacement::PerRepo),
         storage.repo,
     )?;
-    let github_token_secret = if has_github_token {
-        Some(github_token_secret(&merged)?)
-    } else {
-        drop_github_token(&mut merged);
-        None
-    };
+    let github_token_secret = has_github_token
+        .then(|| github_token_secret(&merged))
+        .transpose()?;
+    drop_github_token(&mut merged);
     expand_home_dir(&mut merged)?;
 
     let app: AppConfig = Figment::new()

@@ -158,7 +158,7 @@ The gear is started and stopped by the framework. `stop()` cancels the pool and 
 
 - [x] `p1` - **ID**: `cpt-cf-github-mirror-constraint-one-token`
 
-The gear is configured with one token: `github_token_secret` names its secret in the credential store, read on the gear's first request to GitHub and kept until a restart. All tenants' syncs share its rate limit, so a backoff pauses every request made with it. A token per tenant is future work. Unknown keys in the gear's config are refused at start-up, so the `github_token` key of earlier builds fails loudly instead of leaving the gear unauthenticated.
+The gear has no token of its own. A sync request names one secret in the credential store (`github_token_secret_tenant_id` and `github_token_secret_key`). The gear reads the token when the sync's job starts and uses it for that job alone. It saves only the secret's name, on the repository's run-status row, so a resume reads the token again. A request that names no secret runs without a token. Naming a secret of another tenant needs the `sync` permission for that tenant. While a sync of a repository is queued or running, a request that names a different secret is refused with `409` instead of joining it. Unknown keys in the gear's config are refused at start-up, so the `github_token_secret` key of earlier builds fails loudly instead of leaving the gear unauthenticated.
 
 #### Tenant Isolation in Storage
 
@@ -576,7 +576,6 @@ Configuration (`config` of the gear):
 | Setting | Default |
 |---|---|
 | `api_base_url` | `https://api.github.com` |
-| `github_token_secret` | none (`tenant_id` and `key` of the token's secret in the credential store) |
 | `scope` | every family except security; actions and reactions `open`, timeline `none` |
 | `cache_compression` | `gzip` |
 | `max_concurrent_syncs` | 4 |

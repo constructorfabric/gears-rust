@@ -112,6 +112,19 @@ pub fn register_routes(mut router: Router, openapi: &dyn OpenApiRegistry) -> Rou
             false,
             "RFC3339 instant; closed issues and pull requests older than this are not collected",
         )
+        .query_param_typed(
+            "github_token_secret_tenant_id",
+            false,
+            "Tenant that owns the credential-store secret holding the GitHub token for this \
+             sync; given together with `github_token_secret_key`",
+            "string",
+        )
+        .query_param(
+            "github_token_secret_key",
+            false,
+            "Name of the credential-store secret holding the GitHub token for this sync. \
+             Without it the sync calls GitHub with no token",
+        )
         .handler(handlers::sync_repository)
         .json_response_with_schema::<dto::SyncAcceptedDto>(
             openapi,

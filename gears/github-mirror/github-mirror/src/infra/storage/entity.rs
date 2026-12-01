@@ -861,6 +861,8 @@ pub mod repo_sync_status {
         pub last_session_id: Option<Uuid>,
         /// RFC3339 time of the last run that completed.
         pub last_synced_at: Option<String>,
+        pub token_secret_tenant_id: Option<Uuid>,
+        pub token_secret_key: Option<String>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -938,6 +940,8 @@ pub mod active_syncs {
         pub scope_json: String,
         pub since: Option<String>,
         pub updated_at: String,
+        pub token_secret_tenant_id: Option<Uuid>,
+        pub token_secret_key: Option<String>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

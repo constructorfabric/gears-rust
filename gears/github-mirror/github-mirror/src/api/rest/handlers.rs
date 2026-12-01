@@ -19,7 +19,7 @@ use url::form_urlencoded;
 
 use crate::api::rest::routes::ConcreteService;
 use crate::domain::error::DomainError;
-use crate::domain::ports::github::ForceMode;
+use crate::domain::ports::github::{ForceMode, GithubTokenSecret};
 use crate::domain::repo::{
     IssueState, ListingDirection, ListingFilter, ListingSort, PageWindow, RepoRunStatus,
 };
@@ -76,9 +76,30 @@ pub struct SyncQuery {
     /// RFC3339 instant; closed issues and pull requests older than this are
     /// not collected.
     pub since: Option<String>,
+    pub github_token_secret_tenant_id: Option<uuid::Uuid>,
+    pub github_token_secret_key: Option<String>,
 }
 
 impl SyncQuery {
+    fn github_token_secret(&self) -> Result<Option<GithubTokenSecret>, DomainError> {
+        match (
+            self.github_token_secret_tenant_id,
+            self.github_token_secret_key.as_deref(),
+        ) {
+            (None, None) => Ok(None),
+            (Some(tenant_id), Some(key)) => Ok(Some(GithubTokenSecret {
+                tenant_id,
+                key: key.to_owned(),
+            })),
+            _ => Err(DomainError::Validation {
+                field: "github_token_secret_key".to_owned(),
+                message: "`github_token_secret_tenant_id` and `github_token_secret_key` are \
+                          given together or not at all"
+                    .to_owned(),
+            }),
+        }
+    }
+
     /// The scope this request asks for, or `None` to use the gear's default.
     ///
     /// # Errors
@@ -428,8 +449,9 @@ pub async fn sync_repository(
     validate_repo_path(&owner, &name)?;
     let scope = query.scope(svc.default_scope())?;
     let since = query.since()?;
+    let github_token_secret = query.github_token_secret()?;
     let queued = svc
-        .enqueue_sync(
+        .enqueue_sync_with_token_secret(
             &ctx,
             &owner,
             &name,
@@ -439,6 +461,7 @@ pub async fn sync_repository(
                 query.force_full.unwrap_or(false),
             ),
             since,
+            github_token_secret,
         )
         .await?;
     Ok((

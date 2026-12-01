@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use async_trait::async_trait;
@@ -6,7 +7,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
 use toolkit::contracts::RunnableCapability;
-use toolkit::{Gear, GearCtx, Healthcheck, HealthcheckResult, RestApiCapability};
+use toolkit::{ClientHub, Gear, GearCtx, Healthcheck, HealthcheckResult, RestApiCapability};
 use tracing::{info, warn};
 
 use authz_resolver_sdk::{AuthZResolverApi, PolicyEnforcer};
@@ -17,10 +18,10 @@ use toolkit_utils::SecretString;
 use uuid::Uuid;
 
 use crate::api::rest::routes;
-use crate::config::{GithubMirrorConfig, GithubTokenSecret};
+use crate::config::GithubMirrorConfig;
 use crate::domain::error::DomainError;
 use crate::domain::local_client::LocalClient;
-use crate::domain::ports::github::GithubPort;
+use crate::domain::ports::github::{GithubPort, GithubPortFactory, GithubTokenSecret};
 use crate::domain::service::{ACTIVE_SYNC_TOUCH_EVERY, SWEEP_AGAIN_AFTER, Service, ServiceConfig};
 use crate::domain::sync::SyncPoolRunner;
 use crate::infra::github::cache::HttpCache;
@@ -54,18 +55,40 @@ struct CredstoreToken {
 }
 
 impl CredstoreToken {
-    fn new(ctx: &GearCtx, secret: GithubTokenSecret) -> anyhow::Result<Self> {
-        let credstore = ctx
-            .client_hub()
-            .get::<dyn CredStoreClientV1>()
-            .map_err(|e| anyhow::anyhow!("failed to get the credential store: {e}"))?;
+    fn new(hub: &ClientHub, secret: GithubTokenSecret) -> Result<Self, DomainError> {
+        let credstore = hub.get::<dyn CredStoreClientV1>().map_err(|e| {
+            DomainError::internal(format!("failed to get the credential store: {e}"))
+        })?;
         let key = SecretRef::new(secret.key.clone())
-            .map_err(|e| anyhow::anyhow!("invalid github_token_secret key: {e}"))?;
+            .map_err(|e| DomainError::internal(format!("invalid github_token_secret key: {e}")))?;
         Ok(Self {
             credstore,
             secret,
             key,
         })
+    }
+}
+
+struct CredstoreGithubPorts {
+    hub: Arc<ClientHub>,
+    api_base_url: String,
+    http_cache: Arc<dyn HttpCache>,
+    max_concurrent_requests: NonZeroUsize,
+}
+
+impl GithubPortFactory for CredstoreGithubPorts {
+    fn with_token_secret(
+        &self,
+        secret: &GithubTokenSecret,
+    ) -> Result<Arc<dyn GithubPort>, DomainError> {
+        let client = GithubClient::with_cache(
+            self.api_base_url.clone(),
+            None,
+            Arc::clone(&self.http_cache),
+        )?
+        .with_max_concurrent_requests(self.max_concurrent_requests);
+        client.set_token_source(Arc::new(CredstoreToken::new(&self.hub, secret.clone())?))?;
+        Ok(Arc::new(client))
     }
 }
 
@@ -182,12 +205,16 @@ impl Gear for GithubMirrorGear {
             Some(dir) => Arc::new(FilesystemHttpCache::new(dir, cfg.cache_compression)),
             None => Arc::new(SeaOrmHttpCache::new(Arc::clone(&db), cfg.cache_compression)),
         };
-        let client = GithubClient::with_cache(cfg.api_base_url.clone(), None, http_cache)?
-            .with_max_concurrent_requests(cfg.max_concurrent_requests);
-        if let Some(secret) = cfg.github_token_secret {
-            client.set_token_source(Arc::new(CredstoreToken::new(ctx, secret)?))?;
-        }
-        let github: Arc<dyn GithubPort> = Arc::new(client);
+        let github: Arc<dyn GithubPort> = Arc::new(
+            GithubClient::with_cache(cfg.api_base_url.clone(), None, Arc::clone(&http_cache))?
+                .with_max_concurrent_requests(cfg.max_concurrent_requests),
+        );
+        let github_factory: Arc<dyn GithubPortFactory> = Arc::new(CredstoreGithubPorts {
+            hub: ctx.client_hub(),
+            api_base_url: cfg.api_base_url.clone(),
+            http_cache,
+            max_concurrent_requests: cfg.max_concurrent_requests,
+        });
 
         let authz = ctx
             .client_hub()
@@ -195,7 +222,7 @@ impl Gear for GithubMirrorGear {
             .map_err(|e| anyhow::anyhow!("failed to get AuthZ resolver: {e}"))?;
         let policy_enforcer = PolicyEnforcer::new(authz);
 
-        let service = Arc::new(Service::new(
+        let service = Service::new(
             Arc::clone(&db),
             repo,
             issues,
@@ -253,7 +280,8 @@ impl Gear for GithubMirrorGear {
                     .collect(),
             },
             Arc::new(JsonlTelemetrySink::start()?),
-        ));
+        );
+        let service = Arc::new(service.with_github_factory(github_factory));
 
         self.service
             .set(service.clone())
@@ -474,6 +502,6 @@ mod tests {
     fn gear_provides_all_migrations() {
         use toolkit::contracts::DatabaseCapability;
         let gear = GithubMirrorGear::default();
-        assert_eq!(gear.migrations().len(), 2);
+        assert_eq!(gear.migrations().len(), 3);
     }
 }

@@ -465,6 +465,7 @@ fn opts(scope: ScopeConfig) -> FetchOptions {
         telemetry: std::sync::Arc::default(),
         public_repo: std::sync::Arc::default(),
         max_concurrent_tasks: None,
+        github_token_secret: None,
     }
 }
 
@@ -1705,6 +1706,7 @@ async fn a_stored_etag_turns_the_next_sync_into_a_free_304() {
         telemetry: std::sync::Arc::default(),
         public_repo: std::sync::Arc::default(),
         max_concurrent_tasks: None,
+        github_token_secret: None,
     };
 
     let fresh = fetch_repository(&client, "rust-lang", "rust", &options)

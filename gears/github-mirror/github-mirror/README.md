@@ -73,20 +73,16 @@ gears:
   github-mirror:
     config:
       api_base_url: https://api.github.com
-      github_token_secret:
-        tenant_id: "00000000-df51-5b42-9538-d2b56b7ee953"
-        key: "github-token"
 ```
 
-All keys are optional — `api_base_url` falls back to the public GitHub API and without
-`github_token_secret` the gear syncs unauthenticated (public repositories only, at
-GitHub's anonymous rate limit).
+All keys are optional — `api_base_url` falls back to the public GitHub API.
 
-`github_token_secret` names a secret in the credential store (`credstore` gear): the
-gear reads it on its first request to GitHub, so a replaced token takes effect after a restart. It is a
-single gear-wide credential: every tenant's sync authenticates to GitHub with it, so
-don't point one deployment's token at repositories whose visibility should differ per
-tenant.
+The gear has no GitHub token of its own. A sync request names the token's secret in the
+credential store (`credstore` gear) with `github_token_secret_tenant_id` and
+`github_token_secret_key`. The gear reads the token when that sync starts and uses it for
+that sync only. A sync that names no secret calls GitHub with no token (public
+repositories only, at GitHub's anonymous rate limit). A config that still has
+`github_token_secret` is refused at start-up.
 
 ## Documentation
 

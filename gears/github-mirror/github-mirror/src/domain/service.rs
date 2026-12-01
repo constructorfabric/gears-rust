@@ -23,7 +23,8 @@ use uuid::Uuid;
 
 use super::error::DomainError;
 use super::ports::github::{
-    FetchOptions, ForceMode, GithubPort, RateLimitQuota, SHARED_CACHE_PARTITION,
+    FetchOptions, ForceMode, GithubPort, GithubPortFactory, GithubTokenSecret, RateLimitQuota,
+    SHARED_CACHE_PARTITION,
 };
 use super::ports::telemetry_sink::TelemetrySink;
 use super::repo::{
@@ -53,7 +54,7 @@ use super::sync::{
 };
 use super::validate::{
     repo_full_name, validate_commit_sha, validate_owner, validate_repo_path,
-    validate_telemetry_file,
+    validate_telemetry_file, validate_token_secret_key,
 };
 
 /// The gear's name, taken from the `#[toolkit::gear]` attribute so the
@@ -603,6 +604,7 @@ pub struct SyncJob {
     /// Tasks in flight inside this run, when the caller narrows the gear's
     /// `max_concurrent_tasks` for it.
     pub max_concurrent_tasks: Option<NonZeroUsize>,
+    pub github_token_secret: Option<GithubTokenSecret>,
     pub access_scope: AccessScope,
     #[expect(
         dead_code,
@@ -695,6 +697,7 @@ pub struct Service {
     change_gate: Arc<ChangeGate>,
     sweep_watermark: Arc<SweepWatermark>,
     github: Arc<dyn GithubPort>,
+    github_factory: Option<Arc<dyn GithubPortFactory>>,
     policy_enforcer: PolicyEnforcer,
     config: ServiceConfig,
     telemetry_sink: Arc<dyn TelemetrySink>,
@@ -727,6 +730,7 @@ pub struct SyncRequest {
     pub force: ForceMode,
     pub since: Option<DateTime<Utc>>,
     pub max_concurrent_tasks: Option<NonZeroUsize>,
+    pub github_token_secret: Option<GithubTokenSecret>,
 }
 
 /// One repository of one tenant: what a queued or running sync occupies.
@@ -854,11 +858,12 @@ mod gate {
 /// sync ran for terms it never asked for. `force` is deliberately not part of
 /// them — a forced request and a plain one collect the same things, and the
 /// run in flight is already fetching the repository.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Claim {
     session_id: Uuid,
     scope: ScopeConfig,
     since: Option<DateTime<Utc>>,
+    github_token_secret: Option<GithubTokenSecret>,
 }
 
 /// Manual `Clone`: every field is an `Arc` (cheap refcount bump) or already
@@ -907,6 +912,7 @@ impl Clone for Service {
             change_gate: Arc::clone(&self.change_gate),
             sweep_watermark: Arc::clone(&self.sweep_watermark),
             github: Arc::clone(&self.github),
+            github_factory: self.github_factory.clone(),
             policy_enforcer: self.policy_enforcer.clone(),
             config: self.config.clone(),
             telemetry_sink: Arc::clone(&self.telemetry_sink),
@@ -1012,6 +1018,7 @@ impl Service {
             change_gate: Arc::new(ChangeGate::new(fingerprints)),
             sweep_watermark: Arc::new(SweepWatermark::new(watermark_store)),
             github,
+            github_factory: None,
             policy_enforcer,
             config,
             telemetry_sink,
@@ -1024,6 +1031,52 @@ impl Service {
             claim_gates: gate::ClaimGates::default(),
             shutdown: Arc::new(OnceLock::new()),
         }
+    }
+
+    #[must_use]
+    pub fn with_github_factory(mut self, factory: Arc<dyn GithubPortFactory>) -> Self {
+        self.github_factory = Some(factory);
+        self
+    }
+
+    fn github_for(
+        &self,
+        secret: Option<&GithubTokenSecret>,
+    ) -> Result<Arc<dyn GithubPort>, DomainError> {
+        let Some(secret) = secret else {
+            return Ok(Arc::clone(&self.github));
+        };
+        self.github_factory
+            .as_ref()
+            .ok_or_else(|| {
+                DomainError::internal("this gear cannot read a GitHub token from a secret")
+            })?
+            .with_token_secret(secret)
+    }
+
+    async fn authorize_token_secret(
+        &self,
+        ctx: &SecurityContext,
+        secret: Option<&GithubTokenSecret>,
+    ) -> Result<(), DomainError> {
+        let Some(secret) = secret else {
+            return Ok(());
+        };
+        validate_token_secret_key(&secret.key)?;
+        if secret.tenant_id == ctx.subject_tenant_id() {
+            return Ok(());
+        }
+        self.policy_enforcer
+            .access_scope_with(
+                ctx,
+                &SYNC_RESOURCE,
+                actions::SYNC,
+                None,
+                &AccessRequest::new()
+                    .resource_property(pep_properties::OWNER_TENANT_ID, secret.tenant_id),
+            )
+            .await?;
+        Ok(())
     }
 
     /// Fetch one mirrored repository (`owner/name`), tenant-scoped.
@@ -3798,9 +3851,12 @@ impl Service {
     pub async fn rate_limit(
         &self,
         ctx: &SecurityContext,
+        github_token_secret: Option<&GithubTokenSecret>,
     ) -> Result<Vec<RateLimitQuota>, DomainError> {
         self.sync_access_scope(ctx).await?;
-        self.github.rate_limit().await
+        self.authorize_token_secret(ctx, github_token_secret)
+            .await?;
+        self.github_for(github_token_secret)?.rate_limit().await
     }
 
     /// Hand the service the token the gear cancels on shutdown. Called once,
@@ -3954,6 +4010,10 @@ impl Service {
         Ok(())
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one argument per column of the row this writes"
+    )]
     async fn mark_repo_status_in(
         &self,
         scope: &AccessScope,
@@ -3962,6 +4022,7 @@ impl Service {
         session_id: Uuid,
         status: RepoRunStatus,
         synced_at: Option<String>,
+        github_token_secret: Option<GithubTokenSecret>,
     ) -> Result<(), DomainError> {
         let tenant_id = ctx.subject_tenant_id();
 
@@ -3976,6 +4037,7 @@ impl Service {
             status,
             last_session_id: Some(session_id),
             last_synced_at: synced_at.or_else(|| previous.and_then(|p| p.last_synced_at)),
+            github_token_secret,
         };
         self.repo_sync_status
             .upsert(scope, tenant_id, record)
@@ -4156,7 +4218,16 @@ impl Service {
                 continue;
             };
             match self
-                .enqueue_sync_scoped(ctx, &scopes, owner, name, None, force, None)
+                .enqueue_sync_scoped(
+                    ctx,
+                    &scopes,
+                    owner,
+                    name,
+                    None,
+                    force,
+                    None,
+                    repo.github_token_secret.clone(),
+                )
                 .await
             {
                 Ok(queued) => outcome.session_ids.push(queued.session_id),
@@ -4210,9 +4281,39 @@ impl Service {
         force: ForceMode,
         since: Option<DateTime<Utc>>,
     ) -> Result<QueuedSync, DomainError> {
-        let scopes = self.enqueue_scopes(ctx).await?;
-        self.enqueue_sync_scoped(ctx, &scopes, owner, name, sync_scope, force, since)
+        self.enqueue_sync_with_token_secret(ctx, owner, name, sync_scope, force, since, None)
             .await
+    }
+
+    /// # Errors
+    /// As [`Self::enqueue_sync`], and `Forbidden` when the caller may not sync
+    /// with a secret of that tenant.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the request's own terms, one per argument, as in `enqueue_sync_scoped`"
+    )]
+    pub async fn enqueue_sync_with_token_secret(
+        &self,
+        ctx: &SecurityContext,
+        owner: &str,
+        name: &str,
+        sync_scope: Option<ScopeConfig>,
+        force: ForceMode,
+        since: Option<DateTime<Utc>>,
+        github_token_secret: Option<GithubTokenSecret>,
+    ) -> Result<QueuedSync, DomainError> {
+        let scopes = self.enqueue_scopes(ctx).await?;
+        self.enqueue_sync_scoped(
+            ctx,
+            &scopes,
+            owner,
+            name,
+            sync_scope,
+            force,
+            since,
+            github_token_secret,
+        )
+        .await
     }
 
     /// The scopes one sync request needs, resolved once so a resume of hundreds
@@ -4242,9 +4343,19 @@ impl Service {
         sync_scope: Option<ScopeConfig>,
         force: ForceMode,
         since: Option<DateTime<Utc>>,
+        github_token_secret: Option<GithubTokenSecret>,
     ) -> Result<QueuedSync, DomainError> {
         let (job, session) = match self
-            .prepare_sync(ctx, scopes, owner, name, sync_scope, force, since)
+            .prepare_sync(
+                ctx,
+                scopes,
+                owner,
+                name,
+                sync_scope,
+                force,
+                since,
+                github_token_secret,
+            )
             .await?
         {
             PreparedSync::Joined(running) => return Ok(running),
@@ -4338,6 +4449,7 @@ impl Service {
                 request.scope,
                 request.force,
                 request.since,
+                request.github_token_secret,
             )
             .await?
         {
@@ -4368,9 +4480,12 @@ impl Service {
         sync_scope: Option<ScopeConfig>,
         force: ForceMode,
         since: Option<DateTime<Utc>>,
+        github_token_secret: Option<GithubTokenSecret>,
     ) -> Result<PreparedSync, DomainError> {
         let sync_scope = sync_scope.unwrap_or(self.config.scope);
         sync_scope.validate()?;
+        self.authorize_token_secret(ctx, github_token_secret.as_ref())
+            .await?;
         let tenant_id = ctx.subject_tenant_id();
         let scope = &scopes.session;
         let key = (tenant_id, format!("{owner}/{name}"));
@@ -4409,11 +4524,19 @@ impl Service {
                 scope: sync_scope,
                 since,
                 updated_at: now,
+                github_token_secret: github_token_secret.clone(),
             };
             if let Some(running) = self.take_active_sync(scopes, tenant_id, &active).await? {
                 drop(claimed);
                 return self
-                    .join_or_refuse(scope, &key.1, running, sync_scope, since)
+                    .join_or_refuse(
+                        scope,
+                        &key.1,
+                        running,
+                        sync_scope,
+                        since,
+                        github_token_secret.as_ref(),
+                    )
                     .await
                     .map(PreparedSync::Joined);
             }
@@ -4430,6 +4553,7 @@ impl Service {
                 id,
                 RepoRunStatus::InProgress,
                 None,
+                github_token_secret.clone(),
             )
             .await?;
             self.sync_sessions
@@ -4448,6 +4572,7 @@ impl Service {
             since,
             telemetry_file: None,
             max_concurrent_tasks: None,
+            github_token_secret,
             access_scope: scopes.sync.clone(),
             claim: Some(claim),
         };
@@ -4631,8 +4756,12 @@ impl Service {
         running: Claim,
         sync_scope: ScopeConfig,
         since: Option<DateTime<Utc>>,
+        github_token_secret: Option<&GithubTokenSecret>,
     ) -> Result<QueuedSync, DomainError> {
-        if running.scope != sync_scope || running.since != since {
+        if running.scope != sync_scope
+            || running.since != since
+            || running.github_token_secret.as_ref() != github_token_secret
+        {
             tracing::debug!(
                 repository = repo_full_name,
                 session_id = %running.session_id,
@@ -4701,6 +4830,7 @@ impl Service {
                         session_id: held.session_id,
                         scope: held.scope,
                         since: held.since,
+                        github_token_secret: held.github_token_secret,
                     }));
                 }
                 Some(held) => {
@@ -4909,6 +5039,7 @@ impl Service {
             telemetry: Arc::clone(telemetry),
             public_repo: Arc::default(),
             max_concurrent_tasks: job.max_concurrent_tasks,
+            github_token_secret: job.github_token_secret.clone(),
         };
         let stop_beating = CancellationToken::new();
         let _stop_on_drop = stop_beating.clone().drop_guard();
@@ -5339,7 +5470,7 @@ impl Service {
         let watermark = Utc::now();
 
         let worker: Arc<dyn Worker> = Arc::new(MirrorWorker::new(
-            Arc::clone(&self.github),
+            self.github_for(run.options.github_token_secret.as_ref())?,
             Arc::clone(&self.sync_writer),
             Arc::clone(&self.change_gate),
             Arc::clone(&self.sweep_watermark),
