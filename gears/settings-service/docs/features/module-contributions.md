@@ -1,5 +1,5 @@
 <!-- Created: 2026-09-06 by Virtuozzo International GmbH -->
-<!-- Updated: 2026-09-24 by Virtuozzo International GmbH -->
+<!-- Updated: 2026-12-02 by Virtuozzo International GmbH -->
 
 # Feature: Module-Contributed Declarations
 
@@ -17,11 +17,13 @@
 - [2. Actor Flows (CDSL)](#2-actor-flows-cdsl)
   - [Register Declarations on Boot](#register-declarations-on-boot)
   - [Retire Declarations](#retire-declarations)
+  - [Declare Settings by Published Types](#declare-settings-by-published-types)
 - [3. Processes / Business Logic (CDSL)](#3-processes--business-logic-cdsl)
   - [Contributed Key Admission](#contributed-key-admission)
   - [Reconcile One Declaration](#reconcile-one-declaration)
   - [Upgrade Migration to a New Major](#upgrade-migration-to-a-new-major)
   - [Setting Type Registration](#setting-type-registration)
+  - [Declaration Read off a Published Type](#declaration-read-off-a-published-type)
 - [4. States (CDSL)](#4-states-cdsl)
 - [5. Definitions of Done](#5-definitions-of-done)
   - [Contribution Contract in the SDK](#contribution-contract-in-the-sdk)
@@ -32,6 +34,7 @@
   - [Type Registered Before the Row](#type-registered-before-the-row)
   - [Contributed Declarations Are Immutable to Administrators](#contributed-declarations-are-immutable-to-administrators)
   - [In-Process Only](#in-process-only)
+  - [Settings Declared by Published Types](#settings-declared-by-published-types)
 - [6. Acceptance Criteria](#6-acceptance-criteria)
 
 <!-- /toc -->
@@ -51,6 +54,8 @@ The reconcile is idempotent and runs on every boot of the owning gear. A repeate
 Three rules keep an unattended reconcile from doing damage. A changed value type at the same major is not a metadata edit and is refused: accepting it would leave stored values under a type they were never validated against, and the contribution is telling us a new major rather than an edit. A higher major is an upgrade migration: the predecessor and its values are retained, every value is copied to the successor and re-validated, and what does not validate is flagged for review rather than coerced. And a module may not retype on revive, because the reconcile runs with nobody watching.
 
 The key is the module's own: `gts.cf.core.settings.setting_type.v1~<vendor>.<package>.<category>.<name>.vN~`, derived from the abstract base this gear registers at init ([ADR-002](../ADR/ADR-002-setting-key-gts-type-id.md)). Its third segment is the category, which is therefore the gear's property and changes only with a new id.
+
+A gear may instead declare a setting by publishing the setting's own type, and make no call at all. The type is a JSON document derived from the second base this gear publishes, `gts.cf.core.settings.setting_type.v2~`: `value` narrowed to the fields of the setting, each field carrying its default as `default`, `title` and `description` as the label and the description, and the rest of the declaration in `x-gts-traits`, which the types registry checks against the base's vocabulary. The base is the closed record of one value, and a value is always an object: a setting of one flag is an object of one field. This service lists those types at its own init, when every gear's manifest is already admitted, and on a timer, and reconciles each exactly as a contributed declaration — except that it composes and registers no type, since the gear's own is the type. The key says which way a setting is declared, and a call that names a key under the second base is refused.
 
 **Requirements**: `cpt-cf-settings-service-fr-module-contributed-declarations`, `cpt-cf-settings-service-fr-contributed-lifecycle`
 
@@ -119,6 +124,31 @@ The key is the module's own: `gts.cf.core.settings.setting_type.v1~<vendor>.<pac
 5. [x] - `p1` - Evict the local cache for the key at every scope and publish `event_declaration_retired` - `inst-mc-ret-5`
 6. [x] - `p1` - **RETURN** the `ReconcileResult` with the retired count and the per-item errors; a read of a retired key now resolves as the distinct retired outcome - `inst-mc-ret-6`
 
+### Declare Settings by Published Types
+
+- [ ] `p1` - **ID**: `cpt-cf-settings-service-flow-module-contributions-published`
+
+**Actor**: `cpt-cf-settings-service-actor-contributing-module`
+
+**Success Scenarios**:
+- Every setting type a gear published under the second base declared as a `module_contributed` setting, with no call from the gear; a repeated pass changes nothing
+- The next major of a setting published as a new type carries the predecessor's values across, the older type left in the registry and not reconciled again
+- A setting whose type was deleted from the registry retired, its values retained
+
+**Error Scenarios**:
+- A published type that constrains the tenant or the subject of a value, or whose Schema Default fails its own `value`
+- A changed Schema Default or scope class at the same major
+- The types registry or the database unavailable
+
+**Steps**:
+1. [ ] - `p1` - Actor publishes, with its GTS manifest, one type per setting derived from `gts.cf.core.settings.setting_type.v2~`; the runtime admits the manifest before any application `init`, and the registry refuses a type whose `x-gts-traits` break the base's vocabulary or whose `value` is not an object - `inst-mc-pub-1`
+2. [x] - `p1` - At this gear's init, and every five minutes while it runs, list every type the registry holds under the second base, live and deleted - `inst-mc-pub-2`
+3. [x] - `p1` - **FOR EACH** listed type → **IF** its id is not a setting key under the second base — the base itself, a type derived from a setting type → skip it; **IF** it is deleted → set it aside for retirement; otherwise invoke the declaration read off a published type, and **IF** that refuses → record the item's error and continue with the rest - `inst-mc-pub-3`
+4. [x] - `p1` - Keep, on each version-stripped path, the declaration of the highest live major only: the registry keeps the type of an older major after the gear ships the next, and reconciling it beside its successor would be refused as a regression on every pass - `inst-mc-pub-4`
+5. [x] - `p1` - **FOR EACH** remaining declaration → invoke reconcile one declaration under the module its key names (`<vendor>.<package>`), with two differences from a call: the value type is not vetted as one, being the setting's own type, and no setting type is composed or registered, the gear's own being in the registry already - `inst-mc-pub-5`
+6. [x] - `p1` - **FOR EACH** deleted type → retire the declaration at its key as its owner; a key that was never declared is skipped without an error - `inst-mc-pub-6`
+7. [x] - `p1` - **RETURN** the `ReconcileResult`; at init, a per-item error fails this gear's start, since the owning gear would run with a setting nobody can read; on the timer, a per-item error and a failed pass are logged and the next pass converges - `inst-mc-pub-7`
+
 ## 3. Processes / Business Logic (CDSL)
 
 ### Contributed Key Admission
@@ -182,6 +212,21 @@ The key is the module's own: `gts.cf.core.settings.setting_type.v1~<vendor>.<pac
 2. [x] - `p1` - Call the types registry's type-schema registration before the row is inserted; **IF** the registry reports the base absent → **RETURN** unavailable, since the base is registered at this gear's init and its absence means the gear is not the one that started - `inst-mc-type-2`
 3. [x] - `p1` - **IF** the type is already registered → read the registered schema back; **IF** its payload names the same value type → treat it as success: registration is idempotent, so a retry after a failed insert reuses the type rather than minting a second one, and a type with no declaration resolves but names nothing; **IF** it names another value type → **RETURN** conflict carrying both, since the registered identity and the declaration's value shape must not drift; **IF** the schema cannot be read back → **RETURN** unavailable - `inst-mc-type-3`
 4. [x] - `p1` - **RETURN** registered; a later retirement of the declaration leaves the type in place - `inst-mc-type-4`
+
+### Declaration Read off a Published Type
+
+- [x] `p1` - **ID**: `cpt-cf-settings-service-algo-module-contributions-published-type`
+
+**Input**: A setting key under the second base, the document its gear authored, and the type's effective traits as the registry checked them
+
+**Output**: The contributed declaration the type states, or the refusal
+
+**Steps**:
+1. [x] - `p1` - Take the type's id as the key, and the key itself as `value_type_id`: the value's shape is the `value` of the setting's own type - `inst-mc-pubtype-1`
+2. [x] - `p1` - **IF** the authored document, or a member of its `allOf`, narrows or requires `tenant_id`, `subject_type` or `subject_id` → **RETURN** refused as `record_field_constrained`: those are the record's own fields, and a rule on them would be declared without being enforced. Otherwise put the Schema Default together from the authored document — the resolved schema drops a `default` written beside a `$ref`: a `default` on `value` is the whole of it; else each field of `value` contributes its `default`, an object field without one the defaults of its own fields, and a field with neither is left out, the empty object when no field states one - `inst-mc-pubtype-2`
+3. [x] - `p1` - Take `scope_class`, `data_classification`, `mode`, `requires_step_up`, `anonymous_exposable`, `domain_affinity` and `licence_feature` from the effective traits, the base's defaults already filled in; a `data_classification` of `secret` declares no classification of its own, the reconcile deriving it from the type's traits; **IF** `scope_class` or `data_classification` is absent, or any of them is not what the vocabulary allows → **RETURN** refused as `traits_invalid`, since the base and this reader have drifted apart - `inst-mc-pubtype-3`
+4. [x] - `p1` - Take `display_name` from `title` and `description` from `description`, each absent when the document has none - `inst-mc-pubtype-4`
+5. [x] - `p1` - **RETURN** the declaration - `inst-mc-pubtype-5`
 
 ## 4. States (CDSL)
 
@@ -302,6 +347,22 @@ While the release is Embedded-only, the contribution trait **MUST** be bound in 
 **Touches**:
 - Entities: `SettingsContributionClient`
 
+### Settings Declared by Published Types
+
+- [x] `p1` - **ID**: `cpt-cf-settings-service-dod-module-contributions-published`
+
+The SDK **MUST** publish the abstract base `gts.cf.core.settings.setting_type.v2~` as the closed record of one value, whose `value` is an object, with the closed trait vocabulary of a declaration, in which `scope_class` and `data_classification` are required, and its key parser **MUST** accept a key under either base and say which. The system **MUST** declare, as `module_contributed` and with no call from the owning gear, every setting whose type is published under that base — at its init, failing its start on a type that makes no declaration, and on a timer — **MUST** reconcile only the highest live major on a path, **MUST** retire a setting whose type the registry holds as deleted, and **MUST NOT** compose or register a type for such a setting. It **MUST** refuse, as `declared_by_type`, a contribution call that names a key under that base. The Schema Default of such a setting **MUST** be put together from the defaults of the fields of its `value`, and a type that constrains the tenant or the subject of a value **MUST NOT** be declared. A value of such a setting **MUST** be an object, validated inside the record the type describes against the type's resolved schema, with its fault positions reported as positions of the value, and the setting **MUST** be a secret exactly when the type's `data_classification` says so.
+
+**Implements**:
+- `cpt-cf-settings-service-flow-module-contributions-published`
+- `cpt-cf-settings-service-algo-module-contributions-published-type`
+
+**Constraints**: `cpt-cf-settings-service-constraint-key-is-gts-type-id`, `cpt-cf-settings-service-constraint-gts-value-validation`
+
+**Touches**:
+- DB Table: `categories`, `setting_declarations`, `setting_values`
+- Entities: `SettingKey`, `SettingDeclaration`, types registry platform client
+
 ## 6. Acceptance Criteria
 
 - [x] A gear registering three declarations on a fresh database gets `registered = 3`, three active rows with `source = module_contributed`, three registered types, and its category created by slug; the same call again returns all zeros and changes nothing
@@ -326,3 +387,13 @@ While the release is Embedded-only, the contribution trait **MUST** be bound in 
 - [x] An administrator cannot change a contributed `display_name`: `PATCH` returns `409 ContributedDeclarationImmutable`
 - [x] An upgrade copies every value with its original `set_by` and `set_by_tenant` unchanged
 - [x] A tenant administrator's own value stays shown to that tenant after a module upgrade
+- [x] A gear publishing a setting type under `setting_type.v2~` gets, with no call, an active `module_contributed` declaration whose `value_type_id` is its own key, whose default is the defaults of the fields of the type's `value` put together, whose label and description are the type's `title` and `description`, and whose category is created by slug; a second pass changes nothing
+- [x] The real types registry refuses a setting type with no `scope_class`, no `data_classification`, an unknown scope class, a trait outside the vocabulary, or a `value` that is a text or a list, and answers an admitted one with the base's defaults filled in
+- [x] The real types registry admits a revision of a setting type that adds an optional field and a revision of the base that adds an optional trait, and refuses the revision that makes either required
+- [x] A published type that constrains the tenant or the subject of a value, or whose Schema Default its own `value` refuses — a required field without a `default` among them — is reported per item while the other types are declared
+- [x] A type that gains an optional field without a default at the same major changes nothing in the declaration, and a value carrying the field passes
+- [x] A value of a type-declared setting is accepted or refused by the `value` of its own type, a value that is no object is refused, a fault inside a value is reported at `value/<path>`, and a key no type is published under is an unknown type
+- [x] A type whose `data_classification` is `secret` is declared `secret` and takes only the empty object as its default
+- [x] Publishing `…default_timing.v2~` while `…default_timing.v1~` is declared with a value carries the value across and retires `v1`; the next pass, with both types still in the registry, changes nothing
+- [x] A setting whose type the registry holds as deleted is retired, and republishing the type revives the same row
+- [x] `register_declarations` with a key under `setting_type.v2~` is refused as `declared_by_type`, and no type is registered

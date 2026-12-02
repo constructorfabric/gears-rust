@@ -5,6 +5,7 @@
 //! reconcile is idempotent and never fails a whole set for one bad item: each
 //! declaration is reconciled on its own, and a refused one is reported per key.
 
+pub mod published;
 pub mod service;
 
 use async_trait::async_trait;
@@ -12,6 +13,7 @@ use settings_service_sdk::SettingKey;
 
 use crate::domain::error::DomainError;
 
+pub use published::{PublishedSetting, PublishedSettings};
 pub use service::{ContributionService, ItemError, Outcome};
 
 /// Stable reasons a contributed declaration is refused with.
@@ -53,6 +55,14 @@ pub mod reason {
     pub const NOT_OWNER: &str = "not_owner";
     /// No declaration exists at the key.
     pub const NOT_FOUND: &str = "not_found";
+    /// The key names a setting declared by its own published type; such a
+    /// setting is declared by publishing the type, never by a call.
+    pub const DECLARED_BY_TYPE: &str = "declared_by_type";
+    /// A published setting type constrains a field of the record other than
+    /// its value.
+    pub const RECORD_FIELD_CONSTRAINED: &str = "record_field_constrained";
+    /// A published setting type carries a trait this service cannot take.
+    pub const TRAITS_INVALID: &str = "traits_invalid";
 }
 
 /// Registers a setting's own type in the types registry before its row exists.

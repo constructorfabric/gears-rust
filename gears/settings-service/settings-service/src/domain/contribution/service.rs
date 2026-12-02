@@ -5,7 +5,6 @@ use toolkit_macros::domain_model;
 
 use serde_json::Value;
 use settings_service_sdk::SettingKey;
-use settings_service_sdk::gts::SETTING_TYPE_BASE;
 use settings_service_sdk::models::{
     ContributedClassification, ContributedDeclaration, ScopeClass, SettingMode,
 };
@@ -96,13 +95,23 @@ pub struct ContributionService<D, Cat, V, S> {
     sink: S,
 }
 
+/// How a declaration reached the reconcile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// Contributed by a call: the value type is a separate type the caller
+    /// names, and the setting's own type is composed and registered here.
+    Call,
+    /// Read off the setting's own published type: the type is in the
+    /// registry already, and it is its own value type.
+    PublishedType,
+}
+
 /// What the key admitted: the parts of the contributed key the reconcile
 /// matches and files by.
 struct Admitted<'k> {
     category_slug: &'k str,
     leaf: &'k str,
     major: u32,
-    stripped_path: &'k str,
 }
 
 /// What the reconcile derived from a contributed declaration and its type.
@@ -244,7 +253,6 @@ fn admit(key: &SettingKey) -> Result<Admitted<'_>, ItemError> {
         category_slug,
         leaf: key.leaf_slug(),
         major: key.major(),
-        stripped_path: key.version_stripped_path(),
     })
     // @cpt-end:cpt-cf-settings-service-algo-module-contributions-key:p1:inst-mc-key-4
     // @cpt-end:cpt-cf-settings-service-algo-module-contributions-key:p1:inst-mc-key-3
@@ -292,12 +300,73 @@ where
         request_id: &str,
         contributed: &ContributedDeclaration,
     ) -> Result<Outcome, ItemError> {
+        // A key under the published-setting base names a type its gear
+        // publishes. Composing a type for it here would put a second, different
+        // document under an id the gear owns.
+        if contributed.key.is_declared_by_type() {
+            return Err(refused(
+                reason::DECLARED_BY_TYPE,
+                format!(
+                    "`{}` is declared by publishing its type with the owning gear's GTS                      manifest, not by this call",
+                    contributed.key
+                ),
+            ));
+        }
+        self.reconcile(conn, owner_module, request_id, contributed, Origin::Call)
+            .await
+    }
+
+    /// Reconcile one declaration read off a setting's own published type
+    /// (see [`super::published`]).
+    ///
+    /// The same reconcile as [`Self::reconcile_one`], except that no type is
+    /// composed or registered — the registry admitted the gear's own — and the
+    /// declaration's value type is the setting's own key.
+    ///
+    /// # Errors
+    /// As [`Self::reconcile_one`]; a key that is not under the
+    /// published-setting base, or a value type other than the key, is
+    /// [`ItemError::Failed`]: the caller built the declaration wrongly.
+    pub async fn reconcile_published<C: DBRunner>(
+        &self,
+        conn: &C,
+        owner_module: &str,
+        request_id: &str,
+        contributed: &ContributedDeclaration,
+    ) -> Result<Outcome, ItemError> {
+        let key = &contributed.key;
+        if !key.is_declared_by_type() || contributed.value_type_id != key.as_str() {
+            return Err(ItemError::Failed(DomainError::Internal {
+                diagnostic: format!(
+                    "`{key}` was handed over as a published setting type with value type `{}`",
+                    contributed.value_type_id
+                ),
+            }));
+        }
+        self.reconcile(
+            conn,
+            owner_module,
+            request_id,
+            contributed,
+            Origin::PublishedType,
+        )
+        .await
+    }
+
+    async fn reconcile<C: DBRunner>(
+        &self,
+        conn: &C,
+        owner_module: &str,
+        request_id: &str,
+        contributed: &ContributedDeclaration,
+        origin: Origin,
+    ) -> Result<Outcome, ItemError> {
         let scope = AccessScope::allow_all();
         let key = &contributed.key;
         let admitted = admit(key)?;
 
         // @cpt-begin:cpt-cf-settings-service-algo-module-contributions-reconcile:p1:inst-mc-rec-1
-        let derived = self.derive(contributed).await?;
+        let derived = self.derive(contributed, origin).await?;
         // @cpt-end:cpt-cf-settings-service-algo-module-contributions-reconcile:p1:inst-mc-rec-1
         // @cpt-begin:cpt-cf-settings-service-algo-module-contributions-reconcile:p1:inst-mc-rec-2
         check_display_name(contributed)?;
@@ -306,9 +375,7 @@ where
         // @cpt-end:cpt-cf-settings-service-algo-module-contributions-reconcile:p1:inst-mc-rec-2
 
         // @cpt-begin:cpt-cf-settings-service-flow-module-contributions-register:p1:inst-mc-reg-4
-        let on_path = self
-            .declarations_on_path(conn, &scope, admitted.stripped_path)
-            .await?;
+        let on_path = self.declarations_on_path(conn, &scope, key).await?;
         let same_major = on_path
             .iter()
             .find(|d| major_of(d) == Some(admitted.major))
@@ -340,6 +407,7 @@ where
                     contributed,
                     &admitted,
                     &derived,
+                    origin,
                 )
                 .await
             }
@@ -390,6 +458,7 @@ where
                             &admitted,
                             &derived,
                             predecessor,
+                            origin,
                         )
                         .await
                     }
@@ -405,6 +474,7 @@ where
                             contributed,
                             &admitted,
                             &derived,
+                            origin,
                         )
                         .await
                     }
@@ -469,16 +539,24 @@ where
 
     /// Classification, secret handling and the flags, derived from the value
     /// type's traits and what the caller supplied.
-    async fn derive(&self, contributed: &ContributedDeclaration) -> Result<Derived, ItemError> {
+    async fn derive(
+        &self,
+        contributed: &ContributedDeclaration,
+        origin: Origin,
+    ) -> Result<Derived, ItemError> {
         // The value type has to be one before anything is derived from it,
         // on every reconcile — a first registration, a same-major update, a
         // reactivation and an upgrade all derive first.
         // A refusal of the type refuses this item; a failure of the lookup
         // keeps its own name and fails the item as it is.
-        if let Err(refusal) = self
-            .validator
-            .ensure_value_type(&contributed.value_type_id)
-            .await?
+        // A published setting type is its own value type and was admitted by
+        // the registry: there is no separate type to vet, and the traits read
+        // next fail closed when the registry does not hold it.
+        if origin == Origin::Call
+            && let Err(refusal) = self
+                .validator
+                .ensure_value_type(&contributed.value_type_id)
+                .await?
         {
             return Err(value_type_refused(refusal));
         }
@@ -560,16 +638,22 @@ where
         }
     }
 
-    /// Every major on the stripped path, whatever its status.
+    /// Every major on the key's stripped path under the key's own base,
+    /// whatever its status.
+    ///
+    /// The same derived half under the other base is another setting: a
+    /// setting does not move between the two ways of declaring it by sharing
+    /// a path.
     ///
     /// The LIKE prefix is re-checked exactly because `_` is a wildcard there.
     async fn declarations_on_path<C: DBRunner>(
         &self,
         conn: &C,
         scope: &AccessScope,
-        stripped_path: &str,
+        key: &SettingKey,
     ) -> Result<Vec<Declaration>, ItemError> {
-        let prefix = format!("{SETTING_TYPE_BASE}{stripped_path}.v");
+        let stripped_path = key.version_stripped_path();
+        let prefix = format!("{}{stripped_path}.v", key.base_type());
         Ok(self
             .declarations
             .find_by_key_prefix(conn, scope, &prefix)
@@ -591,15 +675,20 @@ where
         contributed: &ContributedDeclaration,
         admitted: &Admitted<'_>,
         derived: &Derived,
+        origin: Origin,
     ) -> Result<Outcome, ItemError> {
         let key = &contributed.key;
         // @cpt-begin:cpt-cf-settings-service-algo-module-contributions-reconcile:p1:inst-mc-rec-3
         let category_id = self
             .category_for(conn, scope, admitted.category_slug)
             .await?;
-        self.registrar
-            .register_setting_type(key, &contributed.value_type_id)
-            .await?;
+        // A published setting type is in the registry already: its gear put
+        // it there, and that is where this declaration was read from.
+        if origin == Origin::Call {
+            self.registrar
+                .register_setting_type(key, &contributed.value_type_id)
+                .await?;
+        }
         let draft = DeclarationDraft {
             key: key.to_string(),
             leaf_slug: admitted.leaf.to_owned(),
@@ -773,6 +862,7 @@ where
         admitted: &Admitted<'_>,
         derived: &Derived,
         predecessor: Declaration,
+        origin: Origin,
     ) -> Result<Outcome, ItemError> {
         // @cpt-begin:cpt-cf-settings-service-algo-module-contributions-upgrade:p1:inst-mc-up-4
         // @cpt-begin:cpt-cf-settings-service-algo-module-contributions-upgrade:p1:inst-mc-up-1
@@ -810,6 +900,7 @@ where
                 contributed,
                 admitted,
                 derived,
+                origin,
             )
             .await?;
         if registered != Outcome::Registered {

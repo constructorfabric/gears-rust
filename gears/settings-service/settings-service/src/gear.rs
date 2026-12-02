@@ -23,15 +23,17 @@ use toolkit::api::OpenApiRegistry;
 use toolkit::lifecycle::ReadySignal;
 use toolkit::{DatabaseCapability, Gear, GearCtx, RestApiCapability};
 use toolkit_db::{DBProvider, DbError};
-use tracing::info;
-use types_registry_sdk::TypesRegistryClient;
+use tracing::{error, info, warn};
+use types_registry_sdk::{PlatformTypesRegistryApi, TypesRegistryClient};
 
 use crate::api::authz::PermissionEnforcer;
 use crate::domain::declaration::DeclarationStatus;
 use crate::domain::metric_labels::{DeclarationSource, ScopeClass, ScopeKind};
 use crate::domain::platform_scope::PlatformScope;
 use crate::domain::validation::TypeValidator;
+use crate::infra::contribution_client::PublishedSettingsPass;
 use settings_service_sdk::api::{SettingsContributionClient, SettingsReaderClient};
+use settings_service_sdk::models::ReconcileResult;
 
 use crate::config::SettingsServiceConfig;
 use crate::log_text::LogSafe;
@@ -96,6 +98,7 @@ pub struct SettingsService {
     >,
     declaration_admin:
         OnceLock<Arc<crate::api::rest::declaration_handlers::ConcreteDeclarationAdmin>>,
+    published: OnceLock<Arc<dyn PublishedSettingsPass>>,
 }
 
 impl Default for SettingsService {
@@ -115,6 +118,7 @@ impl Default for SettingsService {
             hierarchy: OnceLock::new(),
             declarations: OnceLock::new(),
             declaration_admin: OnceLock::new(),
+            published: OnceLock::new(),
         }
     }
 }
@@ -149,6 +153,13 @@ const PRUNE_BATCHES: PruneBatches = PruneBatches {
     size: 10_000,
     per_tick: 100,
 };
+
+/// How often the managed lifecycle looks for settings declared by their own
+/// published types. The pass at init sees every gear of this process, whose
+/// publications the runtime admits before any `init`; the timer is for a gear
+/// that publishes from another process, at a time of its own. A pass that
+/// finds nothing new reads and writes nothing else.
+const PUBLISHED_SETTINGS_TICK: Duration = Duration::from_mins(5);
 
 /// The inventory gauges' samples: declarations by `(source, status)` and values
 /// by `(scope_class, scope_kind)`, each with its count.
@@ -195,8 +206,60 @@ impl SettingsService {
         let retention = Duration::from_hours(u64::from(self.config()?.audit_retention_days) * 24);
         let metrics: Arc<dyn crate::domain::ports::LifecycleMetrics> =
             Arc::new(crate::infra::lifecycle_metrics::OtelLifecycleMetrics::new());
-        Self::run_lifecycle(&writes, &db, retention, metrics, ready, &cancel).await;
+        let published = self.published()?;
+        tokio::join!(
+            Self::run_lifecycle(&writes, &db, retention, metrics, ready, &cancel),
+            Self::published_settings_until_cancelled(published.as_ref(), &cancel),
+        );
         Ok(())
+    }
+
+    /// The pass over the published setting types, repeated until cancelled.
+    /// The first one ran at init, so the first tick of the interval — which
+    /// fires at once — is skipped.
+    async fn published_settings_until_cancelled(
+        published: &dyn PublishedSettingsPass,
+        cancel: &CancellationToken,
+    ) {
+        let mut tick = ticking(PUBLISHED_SETTINGS_TICK);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                _ = tick.tick() => {}
+            }
+            // Never fatal here: the registry or the database being away for a
+            // tick costs that tick, and the next one converges.
+            match published.run().await {
+                Ok(result) => Self::report_published(&result),
+                Err(error) => warn!(
+                    error = %LogSafe(&error),
+                    "the pass over the published setting types failed; retried on the next tick"
+                ),
+            }
+        }
+    }
+
+    /// Log what one pass over the published setting types did: its counts
+    /// when it changed anything, and every type it refused.
+    fn report_published(result: &ReconcileResult) {
+        if result.registered + result.updated + result.retired + result.reactivated > 0 {
+            info!(
+                registered = result.registered,
+                updated = result.updated,
+                retired = result.retired,
+                reactivated = result.reactivated,
+                "published setting types reconciled"
+            );
+        }
+        for refused in &result.errors {
+            error!(
+                key = %LogSafe(&refused.key),
+                code = %refused.code,
+                reason = %LogSafe(&refused.message),
+                "a published setting type makes no declaration"
+            );
+        }
     }
 
     /// The lifecycle from the ready signal to the cancellation, over the ports
@@ -627,6 +690,18 @@ impl SettingsService {
             .ok_or_else(|| anyhow::anyhow!("{} gear not initialized", Self::MODULE_NAME))
     }
 
+    /// The pass over the settings declared by their own published types,
+    /// once initialization has run.
+    ///
+    /// # Errors
+    /// Returns an error when called before [`Gear::init`].
+    pub fn published(&self) -> anyhow::Result<Arc<dyn PublishedSettingsPass>> {
+        self.published
+            .get()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("{} gear not initialized", Self::MODULE_NAME))
+    }
+
     /// The Value Resolver, once initialized.
     ///
     /// # Errors
@@ -676,6 +751,96 @@ impl SettingsService {
 
 impl SettingsService {
     /// Refuse a configuration the gear cannot run under.
+    /// The registry's platform contract as the source of the settings declared
+    /// by their own published types: it lists those types, and it holds the
+    /// schema a value of such a setting is checked against. It answers from
+    /// the registry's store, which holds every gear's publication by the time
+    /// an application gear initializes.
+    fn published_types(
+        ctx: &GearCtx,
+    ) -> anyhow::Result<Arc<crate::infra::published_settings::RegistryPublishedSettings>> {
+        let registry = ctx
+            .client_hub()
+            .get::<dyn PlatformTypesRegistryApi>()
+            .map_err(|e| {
+                anyhow::anyhow!("failed to resolve the types registry platform API: {e}")
+            })?;
+        Ok(Arc::new(
+            crate::infra::published_settings::RegistryPublishedSettings::new(registry),
+        ))
+    }
+
+    /// Declare, at init, the settings gears published as types. The runtime
+    /// admitted every gear's publication before this init, so the pass sees
+    /// all of this process's settings, and a gear that reads one from its own
+    /// init finds it declared. A type that makes no declaration fails the
+    /// start: its gear would otherwise run with a setting nobody can read, and
+    /// the fault is in what was built, not in what was deployed.
+    async fn declare_published(published: &dyn PublishedSettingsPass) -> anyhow::Result<()> {
+        // @cpt-begin:cpt-cf-settings-service-flow-module-contributions-published:p1:inst-mc-pub-7
+        let reconciled = published.run().await.map_err(|e| {
+            anyhow::anyhow!(
+                "{}: the pass over the published setting types failed: {e}",
+                Self::MODULE_NAME
+            )
+        })?;
+        Self::report_published(&reconciled);
+        if let Some(first) = reconciled.errors.first() {
+            anyhow::bail!(
+                "{}: {} published setting type(s) make no declaration; the first is `{}`: {} ({})",
+                Self::MODULE_NAME,
+                reconciled.errors.len(),
+                first.key,
+                first.message,
+                first.code
+            );
+        }
+        Ok(())
+        // @cpt-end:cpt-cf-settings-service-flow-module-contributions-published:p1:inst-mc-pub-7
+    }
+
+    /// The contribution door and the pass over the published setting types.
+    ///
+    /// Gears that declare by a call register their declarations through
+    /// `SettingsContributionClient` from their own start, so it is bound into
+    /// the hub here. The same client then declares, before this init returns,
+    /// every setting a gear published as a type.
+    async fn bind_contributions(
+        &self,
+        ctx: &GearCtx,
+        audit: crate::infra::storage::audit_store::AuditStore,
+        cache: Arc<crate::domain::resolution::EffectiveCache>,
+        published_types: Arc<crate::infra::published_settings::RegistryPublishedSettings>,
+    ) -> anyhow::Result<()> {
+        let contributions = Arc::new(crate::domain::contribution::ContributionService::new(
+            crate::infra::storage::declaration_repo::DeclarationRepo,
+            crate::infra::storage::category_repo::CategoryRepo,
+            crate::infra::storage::value_repo::ValueRepo,
+            self.validator()?,
+            Arc::new(
+                crate::infra::setting_type_registrar::TypesRegistryRegistrar::new(self.types()?),
+            ),
+            audit,
+        ));
+        let contribution_client = Arc::new(
+            crate::infra::contribution_client::ContributionClient::new(
+                self.db()?,
+                contributions,
+                cache,
+                Arc::new(crate::infra::write_metrics::LoggingPublisher),
+            )
+            .with_published_settings(published_types),
+        );
+        ctx.client_hub().register::<dyn SettingsContributionClient>(
+            Arc::clone(&contribution_client) as Arc<dyn SettingsContributionClient>,
+        );
+        let published: Arc<dyn PublishedSettingsPass> = contribution_client;
+        Self::declare_published(published.as_ref()).await?;
+        self.published
+            .set(published)
+            .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))
+    }
+
     fn check_config(ctx: &GearCtx, config: &SettingsServiceConfig) -> anyhow::Result<()> {
         // The two SDK traits are bound in process and have no remote contract
         // to reach, so a deployment that wires one remotely is refused here
@@ -733,12 +898,14 @@ impl Gear for SettingsService {
         self.types
             .set(types)
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
+        let published_types = Self::published_types(ctx)?;
         // Built over the registry client above: validation of a value against
         // its type is the one path that consults the registry per call, and it
         // fails closed on a type the registry does not know.
         self.validator
             .set(Arc::new(
-                crate::infra::type_validator::GtsTypeValidator::new(self.types()?),
+                crate::infra::type_validator::GtsTypeValidator::new(self.types()?)
+                    .with_published_types(Arc::clone(&published_types) as _),
             ))
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
 
@@ -917,25 +1084,8 @@ impl Gear for SettingsService {
         ctx.client_hub()
             .register::<dyn SettingsReaderClient>(reader);
 
-        let contributions = Arc::new(crate::domain::contribution::ContributionService::new(
-            crate::infra::storage::declaration_repo::DeclarationRepo,
-            crate::infra::storage::category_repo::CategoryRepo,
-            crate::infra::storage::value_repo::ValueRepo,
-            self.validator()?,
-            Arc::new(
-                crate::infra::setting_type_registrar::TypesRegistryRegistrar::new(self.types()?),
-            ),
-            audit.clone(),
-        ));
-        let contribution_client: Arc<dyn SettingsContributionClient> =
-            Arc::new(crate::infra::contribution_client::ContributionClient::new(
-                self.db()?,
-                contributions,
-                Arc::clone(&cache),
-                Arc::new(crate::infra::write_metrics::LoggingPublisher),
-            ));
-        ctx.client_hub()
-            .register::<dyn SettingsContributionClient>(contribution_client);
+        self.bind_contributions(ctx, audit.clone(), Arc::clone(&cache), published_types)
+            .await?;
         // @cpt-end:cpt-cf-settings-service-algo-gear-foundation-gear-init:p1:inst-gf-init-7
 
         self.declarations
@@ -943,7 +1093,8 @@ impl Gear for SettingsService {
                 crate::domain::declaration::DeclarationService::new(
                     crate::infra::storage::declaration_repo::DeclarationRepo,
                     self.types()?,
-                ),
+                )
+                .with_validator(self.validator()?),
             ))
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
 

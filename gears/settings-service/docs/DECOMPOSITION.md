@@ -282,7 +282,7 @@ One requirement is counted as covered while being split across releases: `cpt-cf
 
 - **Scope**:
   - The `TypeValidator` port, declared in the gear's domain layer — not in the SDK — and bound over `TypesRegistryClient` resolved in-process through ClientHub
-  - `validate_value`: structural validation against JSON Schema 2020-12, plus `format` keyword assertions and trait-driven rules (cron dialect parses, regex compiles, dynamic-enum membership, entity-reference resolves) enforced as hard checks
+  - `validate_value`: structural validation against JSON Schema draft-07, plus `format` keyword assertions and trait-driven rules (cron dialect parses, regex compiles, dynamic-enum membership, entity-reference resolves) enforced as hard checks
   - The 64 KiB serialized-JSON size cap, rejected as `ValueTooLarge`, bounding the hot cache, audit pre and post images, and validate-before-set report payloads
   - IEEE-754 binary64 round-trip canonicality, rejecting values that do not survive the round trip unchanged as `ValueNotCanonical`
   - `resolve_traits` returning the trait set (`secret`, `multiline`, cron dialect, dynamic-enum source, entity-reference) for rendering metadata and create-time classification
@@ -623,6 +623,7 @@ One requirement is counted as covered while being split across releases: `cpt-cf
   - Admin immutability of contributed declarations, `409 ContributedDeclarationImmutable` on `PATCH` and `DELETE`, already enforced by 2.3
   - Publication of `event_declaration_registered`, `event_declaration_updated`, `event_declaration_retired`, and `event_declaration_reactivated`; one audit record per **changed** row through the Audit Emitter of 2.1, moved onto the transactional sink when 2.6 lands. The record carries **no tenant**: a declaration is platform-wide and sits at no scope, so the reconcile borrows none and resolves nothing — the borrowed root tenant was a Tenant Resolver lookup from inside this transaction, and it is what stopped contributing gears from booting. A boot that converges records nothing, so the trail is installs and upgrades rather than one entry per restart
   - The contributing gear calls from its `post_init` hook, not its `init`: while Settings Service uses the legacy registry client, its init-time declarations become readable at `legacy_finalize_after_application_init`, before application `post_init`; this limitation does not apply to the database-backed registry API
+  - Settings declared by their own published types: a second abstract base `gts.cf.core.settings.setting_type.v2~`, the closed record of one value (`type`, `tenant_id`, the optional subject pair, `value` as an object) carrying the declaration's trait vocabulary; the owning gear publishes one derived type per setting with its GTS manifest and makes no call; this gear lists those types through the registry's platform contract at its init and on a timer, reads each as a contributed declaration (the defaults of the fields of `value`, `title`, `description`, `x-gts-traits`), reconciles the highest live major on each path without composing a type, retires a setting whose type is deleted, and validates a value inside the record of the setting's own type
 
 - **Out of scope**:
   - Disposition of retained values on gear removal — purge, archive, or keep — which is open (DESIGN §6)
