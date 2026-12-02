@@ -293,3 +293,7 @@ fn register_delete(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
         .error_503(openapi)
         .register(router, openapi)
 }
+
+#[cfg(test)]
+#[path = "routes_tests.rs"]
+mod tests;
