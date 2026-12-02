@@ -841,6 +841,8 @@ fn has_version_column(engine_full: &str, engine: &str) -> bool {
 /// `rows` are this database's `system.tables` rows for the four tables the
 /// topology names; `database` is the connected database. Returns one
 /// human-readable problem per deviation — empty when the schema is usable.
+/// A local table's engine is compared by type and version column only: its
+/// Keeper path is the operator's choice and need not match `cluster.zoo_path`.
 /// Pure so the rules are unit-testable without a cluster.
 pub(crate) fn check_cluster_schema(
     rows: &[SystemTableRow],
@@ -859,7 +861,7 @@ pub(crate) fn check_cluster_schema(
     let find = |table: &str| rows.iter().find(|r| r.name == table);
     let mut problems = Vec::new();
 
-    let local_engine = table::cluster_local_engine(None).name();
+    let local_engine = table::cluster_local_engine(None, None).name();
     let records_key = m0001_init::RECORDS_ORDER_BY.join(",");
     let catalog_key = m0001_init::CATALOG_ORDER_BY.join(",");
     for (local, sorting_key, partition_key) in [

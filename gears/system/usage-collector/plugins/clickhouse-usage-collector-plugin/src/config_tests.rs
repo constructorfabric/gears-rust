@@ -440,6 +440,10 @@ fn cluster_block_defaults_the_local_table_names() {
     let c = cfg.cluster.unwrap();
     assert_eq!(c.records_local_table, "usage_records_local");
     assert_eq!(c.catalog_local_table, "usage_type_catalog_local");
+    assert!(
+        c.zoo_path.is_none(),
+        "the server's default replica path applies unless configured"
+    );
     assert!(c.insert_quorum.is_none());
     assert!(
         !c.manage_schema,
@@ -447,6 +451,45 @@ fn cluster_block_defaults_the_local_table_names() {
     );
     assert_eq!(c.migration_statement_timeout_secs, 3600);
     assert_eq!(c.migration_deadline(), std::time::Duration::from_secs(3605));
+}
+
+#[test]
+fn cluster_zoo_path_accepts_a_template_that_separates_shards_and_tables() {
+    for ok in [
+        "/clickhouse/tables/{shard}/{database}/{table}",
+        "/clickhouse/tables/{uuid}/{shard}",
+        "/ch-prod/usage.v1/{shard}/{table}",
+    ] {
+        let cfg = cluster_cfg(&format!(r#"{{ "name": "uc", "zoo_path": "{ok}" }}"#));
+        cfg.validate().unwrap_or_else(|e| panic!("{ok}: {e}"));
+        assert_eq!(cfg.cluster.unwrap().zoo_path.as_deref(), Some(ok));
+    }
+}
+
+/// One path serves both local tables on every shard and is rendered into a
+/// quoted SQL string, so a path that cannot tell them apart, or that carries
+/// anything beyond path characters and macros, is refused.
+#[test]
+fn cluster_zoo_path_rejects_a_colliding_or_unsafe_path() {
+    for (bad, why) in [
+        ("", "absolute"),
+        ("clickhouse/{shard}/{table}", "absolute"),
+        ("/clickhouse/{database}/{table}", "{shard}"),
+        ("/clickhouse/{shard}/{database}", "{table}"),
+        ("/clickhouse/{shard}/{replica}/{table}", "{replica}"),
+        ("/clickhouse/{shard}/{server_uuid}/{table}", "{server_uuid}"),
+        ("/clickhouse/{shard}/{table}'", "may only contain"),
+        ("/clickhouse/{shard}/{table} x", "may only contain"),
+        (r"/clickhouse/{shard}/{table}\\", "may only contain"),
+    ] {
+        let err = cluster_cfg(&format!(r#"{{ "name": "uc", "zoo_path": "{bad}" }}"#))
+            .validate()
+            .unwrap_err();
+        assert!(
+            err.contains("cluster.zoo_path") && err.contains(why),
+            "{bad}: {err}"
+        );
+    }
 }
 
 #[test]

@@ -201,9 +201,12 @@ gears:
         name: "usage_cluster"      # from remote_servers
         # insert_quorum: "auto"    # optional, see below
         # manage_schema: true      # optional: the plugin runs the cluster DDL
+        # zoo_path: "/clickhouse/tables/{shard}/{database}/{table}"  # optional: Keeper path of the local tables
 ```
 
 **Layout.** `usage_records` and `usage_type_catalog` are `Distributed` tables. Behind them are shard-local `ReplicatedReplacingMergeTree` tables, `usage_records_local` and `usage_type_catalog_local`. `usage_records` is sharded by `cityHash64(tenant_id)` and `usage_type_catalog` by `cityHash64(gts_id)`. The tenant sharding key is required, not a tuning choice: a deactivation marker clones the row it marks and a duplicate create shares its `tenant_id`, so every version of a record lands on the same shard. That is what makes the `FINAL` of `list` and `aggregate`, which the `Distributed` table forwards to each shard-local table, complete: a shard resolves every version it has, and it has them all.
+
+**Keeper path.** Without `zoo_path`, the local tables are created with no Keeper arguments, so the server's `default_replica_path` and `default_replica_name` apply. With `zoo_path`, both are created as `ReplicatedReplacingMergeTree('<zoo_path>', '{replica}', version)`. The path is one template for both tables on every shard, so it must contain `{shard}` and either `{table}` or `{uuid}`, and must not contain `{replica}` or `{server_uuid}`, which differ per replica. Any other custom macro must resolve to the same value on every replica of a shard. It applies when the tables are created: the cluster DDL carries it, and an existing table keeps the path it was created under. Startup validation checks the engine type and does not compare the path. The migration tracking table `usage_collector_migrations` has its own path, `/clickhouse/tables/{database}/usage_collector_migrations`, shared by all shards.
 
 **Prerequisites (both modes).** On every node, configure the cluster in `remote_servers`, ClickHouse Keeper (`zookeeper`), and the `{shard}` / `{replica}` `macros`, then create the target database `ON CLUSTER`. In addition:
 - point `database_url` at a load balancer or proxy over the nodes, not at a single node: the plugin tolerates an unreachable replica only if it can still reach some node;

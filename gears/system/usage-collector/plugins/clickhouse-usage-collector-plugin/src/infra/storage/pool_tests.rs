@@ -1249,6 +1249,38 @@ mod cluster_schema {
         );
     }
 
+    /// Only the engine type is compared: a local table under another Keeper
+    /// path than the configured one, or under a custom path when none is
+    /// configured, is the expected engine.
+    #[test]
+    fn local_engine_keeper_path_is_not_compared() {
+        let mut configured = topology();
+        if let Topology::Cluster { zoo_path, .. } = &mut configured {
+            *zoo_path = Some("/ch/{shard}/{database}/{table}".to_owned());
+        }
+        let mut custom_rows = good_rows();
+        custom_rows[0].engine_full =
+            "ReplicatedReplacingMergeTree('/other/{shard}/db/usage_records_local', '{replica}', \
+             version) PARTITION BY toYYYYMM(created_at) \
+             ORDER BY (gts_id, tenant_id, created_at, id)"
+                .to_owned();
+        custom_rows[1].engine_full =
+            "ReplicatedReplacingMergeTree('/other/{shard}/db/usage_type_catalog_local', \
+             '{replica}', version) ORDER BY gts_id"
+                .to_owned();
+
+        for (rows, topology) in [
+            (good_rows(), &configured),
+            (custom_rows.clone(), &configured),
+            (custom_rows, &topology()),
+        ] {
+            assert_eq!(
+                check_cluster_schema(&rows, topology, "db"),
+                Vec::<String>::new()
+            );
+        }
+    }
+
     #[test]
     fn local_engine_with_version_only_argument_passes() {
         let mut rows = good_rows();
