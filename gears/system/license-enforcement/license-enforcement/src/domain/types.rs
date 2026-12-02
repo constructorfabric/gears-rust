@@ -15,7 +15,11 @@ use toolkit::client_hub::ClientHub;
 use toolkit_canonical_errors::{CanonicalError, FieldViolation};
 use toolkit_macros::domain_model;
 use toolkit_odata::filter::{FieldKind, FilterField};
-use types_registry_sdk::{GtsTypeSchema, TypesRegistryClient};
+use toolkit_security::PlatformSecurityContext;
+use types_registry_sdk::{
+    EntityField, FieldSelection, LifecycleStatus, PlatformTypesRegistryApi,
+    PlatformTypesRegistryApiExt, ReadOptions, TypeSchema,
+};
 
 use super::error::DomainError;
 
@@ -77,15 +81,18 @@ pub fn filter_matches(f: &BindingFilter, subject: &SubjectRef) -> bool {
 ///
 /// `Internal` when the trait is not a list of strings: the registered contract
 /// is unusable, as license-resolver reports it.
-fn admits(resource: &GtsTypeSchema, subject_type: &GtsTypeId) -> Result<bool, DomainError> {
+fn admits(resource: &TypeSchema, subject_type: &GtsTypeId) -> Result<bool, DomainError> {
     let unusable = |why: &str| {
         DomainError::Internal(format!(
             "registered contract '{}' is unusable: trait `{ADMITTED_SUBJECTS_TRAIT}` {why}",
             resource.type_id
         ))
     };
-    let traits = resource.effective_traits();
-    let items = match traits.get(ADMITTED_SUBJECTS_TRAIT) {
+    let declared = resource
+        .effective_traits
+        .as_ref()
+        .and_then(|t| t.get(ADMITTED_SUBJECTS_TRAIT));
+    let items = match declared {
         None | Some(Value::Null) => return Ok(false),
         Some(Value::Array(items)) => items,
         Some(_) => return Err(unusable("is not an array")),
@@ -112,14 +119,19 @@ fn admits(resource: &GtsTypeSchema, subject_type: &GtsTypeId) -> Result<bool, Do
 /// serialize.
 fn conforms<T: serde::Serialize>(
     root: &str,
-    contract: &GtsTypeSchema,
+    contract: &TypeSchema,
     object: &T,
     violations: &mut Vec<FieldViolation>,
 ) -> Result<(), DomainError> {
     let id = &contract.type_id;
+    let schema = contract.resolved_schema.as_ref().ok_or_else(|| {
+        DomainError::Internal(format!(
+            "registered contract '{id}' is unusable: the registry returned no resolved schema"
+        ))
+    })?;
     let validator = jsonschema::options()
         .with_draft(jsonschema::Draft::Draft7)
-        .build(&contract.effective_schema())
+        .build(schema)
         .map_err(|e| {
             DomainError::Internal(format!(
                 "registered contract '{id}' is unusable: not a valid JSON Schema: {e}"
@@ -140,9 +152,24 @@ fn conforms<T: serde::Serialize>(
     Ok(())
 }
 
+/// `x-gts-abstract` is an own declaration, never inherited.
+fn is_abstract(schema: &TypeSchema) -> bool {
+    schema.content.as_ref().and_then(|c| c.get(X_GTS_ABSTRACT)) == Some(&Value::Bool(true))
+}
+
+/// `schema` is a proper descendant of the type `base` (an id ending in `~`):
+/// the registry admits a derived type only with its whole chain registered.
+fn derives_from(schema: &TypeSchema, base: &str) -> bool {
+    schema
+        .type_id
+        .as_ref()
+        .strip_prefix(base)
+        .is_some_and(|rest| !rest.is_empty())
+}
+
 /// What types-registry answers for a type id.
 enum Lookup {
-    Found(Box<GtsTypeSchema>),
+    Found(Box<TypeSchema>),
     Unregistered,
     Malformed(String),
 }
@@ -152,7 +179,7 @@ const MAX_REPORTED_VIOLATIONS: usize = 20;
 
 /// Schemas resolved during one request, so that a pack of a thousand grants on
 /// the same types asks types-registry once per type.
-pub type Schemas = HashMap<String, Option<GtsTypeSchema>>;
+pub type Schemas = HashMap<String, Option<TypeSchema>>;
 
 /// Schema of the object that conditions address: the subject and the resource
 /// of a check, each by its contract. `None` when a type did not resolve; its
@@ -165,8 +192,8 @@ pub fn conditions_schema(terms: &GrantTerms, seen: &Schemas) -> Option<Value> {
     Some(serde_json::json!({
         "type": "object",
         "properties": {
-            "subject": subject.effective_schema(),
-            "resource": resource.effective_schema(),
+            "subject": subject.resolved_schema?,
+            "resource": resource.resolved_schema?,
         },
     }))
 }
@@ -187,7 +214,7 @@ impl TypeResolver {
         &self,
         type_id: &str,
         seen: &mut Schemas,
-    ) -> Result<Option<GtsTypeSchema>, DomainError> {
+    ) -> Result<Option<TypeSchema>, DomainError> {
         if let Some(schema) = seen.get(type_id) {
             return Ok(schema.clone());
         }
@@ -196,7 +223,7 @@ impl TypeResolver {
         Ok(schema)
     }
 
-    async fn fetch(&self, type_id: &str) -> Result<Option<GtsTypeSchema>, DomainError> {
+    async fn fetch(&self, type_id: &str) -> Result<Option<TypeSchema>, DomainError> {
         Ok(match self.lookup(type_id).await? {
             Lookup::Found(schema) => Some(*schema),
             Lookup::Unregistered | Lookup::Malformed(_) => None,
@@ -204,15 +231,27 @@ impl TypeResolver {
     }
 
     async fn lookup(&self, type_id: &str) -> Result<Lookup, DomainError> {
-        // Resolved per call: types-registry commits its catalog after the
-        // system-gear init phase.
+        let id = match GtsTypeId::try_new(type_id) {
+            Ok(id) => id,
+            Err(e) => return Ok(Lookup::Malformed(e.to_string())),
+        };
         let registry = self
             .hub
-            .get::<dyn TypesRegistryClient>()
+            .get::<dyn PlatformTypesRegistryApi>()
             .map_err(|e| DomainError::DependencyUnavailable(format!("types-registry: {e}")))?;
-        match registry.get_type_schema(type_id).await {
-            Ok(schema) => Ok(Lookup::Found(Box::new(schema))),
-            Err(CanonicalError::NotFound { .. }) => Ok(Lookup::Unregistered),
+        let options = ReadOptions::new().with_projection(FieldSelection::with(&[
+            EntityField::Content,
+            EntityField::ResolvedSchema,
+            EntityField::EffectiveTraits,
+        ]));
+        match registry
+            .get_type_schema(&PlatformSecurityContext::outbound_marker(), &id, options)
+            .await
+        {
+            Ok(schema) if schema.lifecycle_status != LifecycleStatus::Deleted => {
+                Ok(Lookup::Found(Box::new(schema)))
+            }
+            Ok(_) | Err(CanonicalError::NotFound { .. }) => Ok(Lookup::Unregistered),
             Err(CanonicalError::InvalidArgument { detail, .. }) => Ok(Lookup::Malformed(detail)),
             Err(e) => Err(DomainError::DependencyUnavailable(format!(
                 "types-registry: {e}"
@@ -270,7 +309,7 @@ impl TypeResolver {
             .await?;
         // A check names a concrete resource type and matches it exactly.
         let resource = match resource {
-            Some(r) if r.raw_schema.get(X_GTS_ABSTRACT) == Some(&Value::Bool(true)) => {
+            Some(r) if is_abstract(&r) => {
                 violations.push(FieldViolation::new(
                     &resource_field,
                     format!("'{}' is abstract", terms.resource.gts_type),
@@ -385,7 +424,7 @@ impl TypeResolver {
         type_id: &str,
         base: &str,
         violations: &mut Vec<FieldViolation>,
-    ) -> Result<Option<GtsTypeSchema>, DomainError> {
+    ) -> Result<Option<TypeSchema>, DomainError> {
         let mut violation = |description: String, reason: &str| {
             violations.push(FieldViolation::new(type_field, description, reason));
             Ok(None)
@@ -405,17 +444,13 @@ impl TypeResolver {
                 );
             }
         };
-        if contract.raw_schema.get(X_GTS_ABSTRACT) == Some(&Value::Bool(true)) {
+        if is_abstract(&contract) {
             return violation(
                 format!("licensing contract '{type_id}' is abstract"),
                 field::CONTRACT_ABSTRACT,
             );
         }
-        if !contract
-            .ancestors()
-            .skip(1)
-            .any(|a| a.type_id.as_ref() == base)
-        {
+        if !derives_from(&contract, base) {
             return violation(
                 format!("licensing contract '{type_id}' does not derive from '{base}'"),
                 field::CONTRACT_NOT_DERIVED,
@@ -431,7 +466,7 @@ impl TypeResolver {
         base: &str,
         violations: &mut Vec<FieldViolation>,
         seen: &mut Schemas,
-    ) -> Result<Option<GtsTypeSchema>, DomainError> {
+    ) -> Result<Option<TypeSchema>, DomainError> {
         let Some(schema) = self.schema(type_id, seen).await? else {
             violations.push(FieldViolation::new(
                 field,
@@ -440,12 +475,7 @@ impl TypeResolver {
             ));
             return Ok(None);
         };
-        // `ancestors` yields the type itself first; a base is not its own derivation.
-        if !schema
-            .ancestors()
-            .skip(1)
-            .any(|a| a.type_id.as_ref() == base)
-        {
+        if !derives_from(&schema, base) {
             violations.push(FieldViolation::new(
                 field,
                 format!("type '{type_id}' does not derive from '{base}'"),

@@ -82,7 +82,7 @@ The plugin does **not** check that the types are registered: the gateway already
 cargo test -p cf-gears-static-license-plugin
 ```
 
-`tests/gts_registration.rs` reproduces the server's startup GTS commit in-process. That commit is all-or-nothing across every linked crate, so a licensing type or instance that fails it stops the whole server from binding — the test surfaces that here rather than as a boot timeout.
+`tests/gts_registration.rs` checks that the licensing types and the plugin instance register together in an in-process types-registry. The server's startup path, where the runtime publishes each gear's documents, is covered by `testing/e2e/gears/license_resolver`.
 
 ## License
 

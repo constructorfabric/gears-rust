@@ -1,144 +1,93 @@
-//! Unit tests for the classification of registry failures.
+//! Unit tests for the classification of registry failures and the contract
+//! the adapter reads.
 //!
 //! The three-way split is the whole point of the adapter: a caller's typo, an
 //! unregistered contract, and an outage must not be reported as each other.
 
-use std::collections::HashMap;
-
-use serde_json::Value;
-use types_registry_sdk::testing::{self, MockTypesRegistryClient};
-use types_registry_sdk::{GtsInstance, InstanceQuery, RegisterResult, TypeSchemaQuery};
-use uuid::Uuid;
+use gts::GtsSchema;
+use toolkit_canonical_errors::CanonicalError;
+use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry, Seed};
 
 use super::*;
-use crate::domain::test_support::{USER_SUBJECT, user_subject_schema};
+use crate::domain::test_support::{
+    MODEL_USAGE_RESOURCE, RESOURCE_BASE, SUBJECT_BASE, TestModelUsageResourceV1, USER_SUBJECT,
+    model_usage_schema, user_subject_schema,
+};
 
-/// Types-registry client whose `get_type_schema` fails with a chosen canonical
-/// error; the adapter calls nothing else, so every other method is unreachable.
-///
-/// Needed because the stock mock only synthesizes `NotFound` and
-/// `InvalidArgument`, and the adapter's third arm — everything else is an
-/// outage — has to be exercised too.
-struct FailingRegistry {
-    error: CanonicalError,
+/// A platform registry fake holding the licensing bases and the test contracts.
+fn registry() -> Arc<MockTypesRegistry> {
+    let registry = Arc::new(MockTypesRegistry::new());
+    registry.seed_inventory();
+    for schema in [user_subject_schema(), model_usage_schema()] {
+        registry.seed(schema.type_id.as_ref(), schema.raw_schema);
+    }
+    registry
 }
 
-#[async_trait]
-impl TypesRegistryClient for FailingRegistry {
-    async fn get_type_schema(&self, _type_id: &str) -> Result<GtsTypeSchema, CanonicalError> {
-        Err(self.error.clone())
-    }
-
-    async fn register(&self, _entities: Vec<Value>) -> Result<Vec<RegisterResult>, CanonicalError> {
-        unreachable!()
-    }
-    async fn register_type_schemas(
-        &self,
-        _type_schemas: Vec<Value>,
-    ) -> Result<Vec<RegisterResult>, CanonicalError> {
-        unreachable!()
-    }
-    async fn get_type_schema_by_uuid(
-        &self,
-        _type_uuid: Uuid,
-    ) -> Result<GtsTypeSchema, CanonicalError> {
-        unreachable!()
-    }
-    async fn get_type_schemas(
-        &self,
-        _type_ids: Vec<String>,
-    ) -> HashMap<String, Result<GtsTypeSchema, CanonicalError>> {
-        unreachable!()
-    }
-    async fn get_type_schemas_by_uuid(
-        &self,
-        _type_uuids: Vec<Uuid>,
-    ) -> HashMap<Uuid, Result<GtsTypeSchema, CanonicalError>> {
-        unreachable!()
-    }
-    async fn list_type_schemas(
-        &self,
-        _query: TypeSchemaQuery,
-    ) -> Result<Vec<GtsTypeSchema>, CanonicalError> {
-        unreachable!()
-    }
-    async fn register_instances(
-        &self,
-        _instances: Vec<Value>,
-    ) -> Result<Vec<RegisterResult>, CanonicalError> {
-        unreachable!()
-    }
-    async fn get_instance(&self, _id: &str) -> Result<GtsInstance, CanonicalError> {
-        unreachable!()
-    }
-    async fn get_instance_by_uuid(&self, _uuid: Uuid) -> Result<GtsInstance, CanonicalError> {
-        unreachable!()
-    }
-    async fn get_instances(
-        &self,
-        _ids: Vec<String>,
-    ) -> HashMap<String, Result<GtsInstance, CanonicalError>> {
-        unreachable!()
-    }
-    async fn get_instances_by_uuid(
-        &self,
-        _uuids: Vec<Uuid>,
-    ) -> HashMap<Uuid, Result<GtsInstance, CanonicalError>> {
-        unreachable!()
-    }
-    async fn list_instances(
-        &self,
-        _query: InstanceQuery,
-    ) -> Result<Vec<GtsInstance>, CanonicalError> {
-        unreachable!()
-    }
-}
-
-fn hub_with(registry: Arc<dyn TypesRegistryClient>) -> Arc<ClientHub> {
+fn adapter(registry: &Arc<MockTypesRegistry>) -> GtsContractRegistry {
     let hub = Arc::new(ClientHub::default());
-    hub.register::<dyn TypesRegistryClient>(registry);
-    hub
+    registry.install(&hub);
+    GtsContractRegistry::new(hub)
 }
 
 #[tokio::test]
 async fn a_registered_contract_resolves_with_its_chain() {
-    let registry: Arc<dyn TypesRegistryClient> =
-        Arc::new(MockTypesRegistryClient::new().with_type_schemas([user_subject_schema()]));
-    let adapter = GtsContractRegistry::new(hub_with(registry));
-
-    let contract = adapter
-        .contract_schema(USER_SUBJECT)
+    let contract = adapter(&registry())
+        .contract_schema(MODEL_USAGE_RESOURCE)
         .await
         .expect("a registered contract resolves");
-    assert_eq!(contract.type_id.as_ref(), USER_SUBJECT);
+
+    assert_eq!(contract.type_id.as_ref(), MODEL_USAGE_RESOURCE);
+    assert!(contract.type_id.as_ref().starts_with(RESOURCE_BASE));
+    assert!(contract.content.is_some(), "own body is read");
     assert_eq!(
-        contract.ancestors().count(),
-        2,
-        "the derivation chain must be linked so origin checks can walk it"
+        contract.effective_traits.as_ref().expect("traits")["admitted_subjects"],
+        <TestModelUsageResourceV1 as GtsSchema>::gts_schema_with_refs()["x-gts-traits"]["admitted_subjects"],
+        "the traits are read off the resolved chain"
+    );
+    // The resolved schema is a usable validator for the contract object.
+    let validator = jsonschema::options()
+        .with_draft(jsonschema::Draft::Draft7)
+        .build(contract.resolved_schema.as_ref().expect("resolved schema"))
+        .expect("the resolved schema compiles");
+    assert!(!validator.is_valid(&serde_json::json!({ "type": 7 })));
+}
+
+#[tokio::test]
+async fn a_licensing_base_is_abstract() {
+    let contract = adapter(&registry())
+        .contract_schema(SUBJECT_BASE)
+        .await
+        .expect("the base is published");
+    assert_eq!(
+        contract.content.as_ref().expect("content")["x-gts-abstract"],
+        serde_json::json!(true)
     );
 }
 
 #[tokio::test]
-async fn an_absent_contract_is_unregistered() {
-    let registry: Arc<dyn TypesRegistryClient> = Arc::new(MockTypesRegistryClient::new());
-    let adapter = GtsContractRegistry::new(hub_with(registry));
+async fn an_absent_or_deleted_contract_is_unregistered() {
+    let registry = registry();
+    registry.seed_entity(Seed::new(USER_SUBJECT, user_subject_schema().raw_schema).deleted());
+    let adapter = adapter(&registry);
 
-    let err = adapter
-        .contract_schema(USER_SUBJECT)
-        .await
-        .expect_err("nothing is registered");
-    assert!(
-        matches!(err, ContractRegistryError::Unregistered),
-        "expected Unregistered, got: {err:?}"
-    );
+    for id in [USER_SUBJECT, "gts.cf.core.lic.subj.v1~acme.x.y.absent.v1~"] {
+        let err = adapter
+            .contract_schema(id)
+            .await
+            .expect_err("nothing usable is registered");
+        assert!(
+            matches!(err, ContractRegistryError::Unregistered),
+            "{id}: expected Unregistered, got: {err:?}"
+        );
+    }
 }
 
 /// A malformed id is the caller's mistake. Folding it into the outage arm would
 /// tell an operator the registry is down because a caller sent a typo.
 #[tokio::test]
 async fn a_malformed_type_id_is_the_callers_fault_not_an_outage() {
-    let registry: Arc<dyn TypesRegistryClient> = Arc::new(MockTypesRegistryClient::new());
-    let adapter = GtsContractRegistry::new(hub_with(registry));
+    let adapter = adapter(&registry());
 
     for bad in ["", "not-a-gts-id", "gts.cf.core.lic.subj.v1"] {
         let err = match adapter.contract_schema(bad).await {
@@ -154,12 +103,12 @@ async fn a_malformed_type_id_is_the_callers_fault_not_an_outage() {
 
 #[tokio::test]
 async fn any_other_registry_failure_is_an_outage() {
-    let registry: Arc<dyn TypesRegistryClient> = Arc::new(FailingRegistry {
-        error: testing::internal("connection reset"),
-    });
-    let adapter = GtsContractRegistry::new(hub_with(registry));
+    let registry = registry();
+    registry.inject(
+        Fault::on(Call::BatchGet).fail(CanonicalError::internal("connection reset").create()),
+    );
 
-    let err = adapter
+    let err = adapter(&registry)
         .contract_schema(USER_SUBJECT)
         .await
         .expect_err("an internal registry failure must not resolve");
@@ -181,16 +130,5 @@ async fn a_hub_without_a_registry_is_an_outage() {
     assert!(
         matches!(err, ContractRegistryError::Unavailable(_)),
         "expected Unavailable, got: {err:?}"
-    );
-}
-
-/// Guards the assumption the adapter rests on: the stock mock mirrors the real
-/// client's classification of a bad id.
-#[test]
-fn the_mock_and_the_adapter_agree_on_what_a_bad_id_looks_like() {
-    let err = testing::invalid_gts_id("does not end with `~`");
-    assert!(
-        matches!(err, CanonicalError::InvalidArgument { .. }),
-        "a malformed id must arrive as InvalidArgument, got: {err:?}"
     );
 }

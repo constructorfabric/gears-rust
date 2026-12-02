@@ -13,7 +13,7 @@ use license_resolver_sdk::{FieldViolation, LicenseCheckRequest, field};
 use serde::Serialize;
 use serde_json::Value;
 use toolkit_macros::domain_model;
-use types_registry_sdk::GtsTypeSchema;
+use types_registry_sdk::TypeSchema;
 
 use super::error::DomainError;
 use super::ports::{ContractRegistry, ContractRegistryError};
@@ -125,7 +125,7 @@ impl ContractValidator {
         role: Role,
         type_id: &str,
         violations: &mut Vec<FieldViolation>,
-    ) -> Result<Option<GtsTypeSchema>, DomainError> {
+    ) -> Result<Option<TypeSchema>, DomainError> {
         let contract = match self.registry.contract_schema(type_id).await {
             Ok(contract) => contract,
             Err(ContractRegistryError::Unregistered) => {
@@ -150,8 +150,13 @@ impl ContractValidator {
         };
 
         // `x-gts-abstract` is an own declaration and is never inherited, so this
-        // reads the contract's own body rather than the merged chain.
-        if contract.raw_schema.get(X_GTS_ABSTRACT) == Some(&Value::Bool(true)) {
+        // reads the contract's own body rather than the resolved chain.
+        if contract
+            .content
+            .as_ref()
+            .and_then(|c| c.get(X_GTS_ABSTRACT))
+            == Some(&Value::Bool(true))
+        {
             violations.push(FieldViolation::new(
                 role.type_field(),
                 format!(
@@ -162,13 +167,15 @@ impl ContractValidator {
             return Ok(None);
         }
 
-        // `ancestors` yields the contract itself first, so skipping it demands a
-        // *proper* descendant — a base presented as its own derivation is not one.
+        // A *proper* descendant: a base presented as its own derivation is not
+        // one. The registry admits a derived type only with its chain, so the
+        // id names the ancestors.
         let base = role.base_type_id();
-        if !contract
-            .ancestors()
-            .skip(1)
-            .any(|ancestor| ancestor.type_id.as_ref() == base)
+        if contract
+            .type_id
+            .as_ref()
+            .strip_prefix(base)
+            .is_none_or(str::is_empty)
         {
             violations.push(FieldViolation::new(
                 role.type_field(),
@@ -184,19 +191,26 @@ impl ContractValidator {
 
 fn validate_object<T: Serialize>(
     role: Role,
-    contract: &GtsTypeSchema,
+    contract: &TypeSchema,
     object: &T,
     violations: &mut Vec<FieldViolation>,
 ) -> Result<(), DomainError> {
     let contract_id = contract.type_id.as_ref();
-    let schema = contract.effective_schema();
+    let schema =
+        contract
+            .resolved_schema
+            .as_ref()
+            .ok_or_else(|| DomainError::ContractUnusable {
+                type_id: contract_id.to_owned(),
+                reason: "the registry returned no resolved schema".to_owned(),
+            })?;
 
     // The draft is pinned rather than detected: a GTS chain id can appear in
     // `$schema`, and it is not a registered meta-schema, so autodetection fails
     // the whole compile.
     let validator = jsonschema::options()
         .with_draft(jsonschema::Draft::Draft7)
-        .build(&schema)
+        .build(schema)
         .map_err(|e| DomainError::ContractUnusable {
             type_id: contract_id.to_owned(),
             reason: format!("not a valid JSON Schema: {e}"),
@@ -226,14 +240,16 @@ fn validate_object<T: Serialize>(
 }
 
 fn validate_admitted(
-    resource_contract: &GtsTypeSchema,
+    resource_contract: &TypeSchema,
     subject_type: &str,
     violations: &mut Vec<FieldViolation>,
 ) -> Result<(), DomainError> {
     let contract_id = resource_contract.type_id.as_ref();
-    let traits = resource_contract.effective_traits();
-
-    let declared = match traits.get(ADMITTED_SUBJECTS_TRAIT) {
+    let declared = resource_contract
+        .effective_traits
+        .as_ref()
+        .and_then(|traits| traits.get(ADMITTED_SUBJECTS_TRAIT));
+    let declared = match declared {
         // Absent or null resolves to the same answer as an empty list: a
         // contract that declares nothing admits nobody.
         None | Some(Value::Null) => &[][..],

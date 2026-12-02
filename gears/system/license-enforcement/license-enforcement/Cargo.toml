@@ -21,8 +21,9 @@ workspace = true
 # Local dependencies
 license-enforcement-sdk = { workspace = true, features = ["rest-server"] }
 license-resolver-sdk = { workspace = true }
-types-registry-sdk = { workspace = true }
-types-registry = { workspace = true }
+# The registry is consumed (`#[toolkit::consumes]`), never linked: `rest-client`
+# lets the runtime wire a remote registry when none runs in this process.
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 authz-resolver-sdk = { workspace = true }
 authz-resolver = { workspace = true }
 tenant-resolver-sdk = { workspace = true }
@@ -76,6 +77,8 @@ le-issue-admission-plugin = { package = "cf-gears-le-issue-admission-plugin", pa
 tokio = { workspace = true }
 time = { workspace = true, features = ["macros"] }
 types-registry-sdk = { workspace = true, features = ["test-util"] }
+# `GearCtx::with_gts_publication_manifest_for_test`: `init` as the runtime runs it.
+toolkit = { workspace = true, features = ["test-support"] }
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true }
 test-containers = { workspace = true }

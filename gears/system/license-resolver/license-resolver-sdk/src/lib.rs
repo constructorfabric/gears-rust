@@ -39,6 +39,10 @@
 //! ```
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+// license-resolver publishes these declarations (`gts_publication(crates = [...])`):
+// a registry in another process gets them only that way.
+toolkit_gts::declare_gts_inventory!();
+
 pub mod api;
 pub mod error;
 pub mod field;

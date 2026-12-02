@@ -51,9 +51,13 @@ impl PrincipalMapper {
             return Ok(None);
         }
         match self.registry.contract_schema(principal_type).await {
-            Ok(schema) => Ok(schema
-                .ancestors()
-                .find_map(|ancestor| self.subject_types.get(ancestor.type_id.as_ref()))
+            // A registered type's chain is registered, so its id names the
+            // ancestors: every `~` but the last ends one, nearest first.
+            Ok(_) => Ok(principal_type
+                .match_indices('~')
+                .rev()
+                .skip(1)
+                .find_map(|(end, _)| self.subject_types.get(&principal_type[..=end]))
                 .cloned()),
             Err(
                 ContractRegistryError::Unregistered | ContractRegistryError::MalformedTypeId(_),

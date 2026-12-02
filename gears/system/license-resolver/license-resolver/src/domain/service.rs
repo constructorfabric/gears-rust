@@ -1,7 +1,7 @@
 //! Domain service for the license resolver gear.
 //!
-//! Plugin discovery is lazy: resolved on the first check after types-registry is
-//! ready, then memoized.
+//! Plugin discovery is lazy: resolved on the first check, among the instances
+//! whose client is bound in this process, then memoized.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,13 +10,20 @@ use license_resolver_sdk::{
     LicenseCheckContext, LicenseCheckRequest, LicenseDecision, LicenseResolverPluginClient,
     LicenseResolverPluginSpecV1, PrincipalSubject, Resource, Subject, field,
 };
+use serde::Deserialize as _;
 use serde_json::Map;
 use toolkit::client_hub::{ClientHub, ClientScope};
-use toolkit::plugins::{GtsPluginSelector, choose_plugin_instance};
+use toolkit::gts::PluginV1;
+use toolkit::plugins::{
+    ChoosePluginError, GtsPluginSelector, choose_plugin_instance, choose_registered_plugin_instance,
+};
 use toolkit::telemetry::ThrottledLog;
 use toolkit_macros::domain_model;
+use toolkit_security::PlatformSecurityContext;
 use tracing::info;
-use types_registry_sdk::{InstanceQuery, TypesRegistryClient};
+use types_registry_sdk::{
+    GtsIdPattern, ListEntitiesRequest, PlatformTypesRegistryApi, PlatformTypesRegistryApiExt,
+};
 use uuid::Uuid;
 
 use super::error::DomainError;
@@ -260,20 +267,52 @@ impl Service {
 
         let registry = self
             .hub
-            .get::<dyn TypesRegistryClient>()
+            .get::<dyn PlatformTypesRegistryApi>()
             .map_err(|e| DomainError::TypesRegistryUnavailable(e.to_string()))?;
 
-        let plugin_type_id = LicenseResolverPluginSpecV1::gts_type_id().clone();
-
+        let plugin_type_id = LicenseResolverPluginSpecV1::gts_type_id();
+        let pattern = GtsIdPattern::try_new(plugin_type_id.as_ref())
+            .map_err(|e| DomainError::Internal(format!("plugin type pattern: {e}")))?;
         let instances = registry
-            .list_instances(InstanceQuery::new().with_pattern(format!("{plugin_type_id}*")))
+            .list_instances(
+                &PlatformSecurityContext::outbound_marker(),
+                ListEntitiesRequest::matching(pattern),
+            )
             .await
             .map_err(|e| DomainError::TypesRegistryUnavailable(e.to_string()))?;
+        let listed = || {
+            instances
+                .iter()
+                .map(|e| (e.id.as_ref(), e.content.as_ref()))
+        };
 
-        let gts_id = choose_plugin_instance::<LicenseResolverPluginSpecV1>(
-            &self.vendor,
-            instances.iter().map(|e| (e.id.as_ref(), &e.object)),
-        )?;
+        // A shared registry also lists other hosts' instances: only the ones
+        // bound here are candidates.
+        let gts_id = match choose_registered_plugin_instance::<
+            LicenseResolverPluginSpecV1,
+            dyn LicenseResolverPluginClient,
+        >(&self.hub, &self.vendor, listed())
+        {
+            Ok(gts_id) => gts_id,
+            // A valid instance of the vendor exists but its client is not bound
+            // (yet): unavailable, not missing, and not memoized. Instances that
+            // do not decode may be another host's, so they are left out.
+            Err(ChoosePluginError::PluginNotFound { .. }) => {
+                let valid = listed().filter_map(|(id, content)| {
+                    let content = content?;
+                    PluginV1::<LicenseResolverPluginSpecV1>::deserialize(content)
+                        .is_ok_and(|plugin| plugin.id == id)
+                        .then_some((id, content))
+                });
+                let gts_id =
+                    choose_plugin_instance::<LicenseResolverPluginSpecV1>(&self.vendor, valid)?;
+                return Err(DomainError::PluginUnavailable {
+                    gts_id,
+                    reason: "client not registered yet".into(),
+                });
+            }
+            Err(e) => return Err(e.into()),
+        };
         info!(plugin_gts_id = %gts_id, "Selected license resolver plugin instance");
 
         Ok(gts_id)
