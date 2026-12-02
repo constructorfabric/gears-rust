@@ -16,7 +16,9 @@ use toolkit_security::SecurityContext;
 use toolkit_utils::iso8601_duration::Iso8601Duration;
 
 use crate::domain::error::{DomainError, ErrorCode};
+
 use crate::domain::resolution::EffectiveSettings;
+use event_broker_sdk::models::EventType;
 use uuid::Uuid;
 
 /// A position in the broker's sequence space.
@@ -443,6 +445,42 @@ impl ConsumerGroupFilter {
         let id_matches = self.ids.is_empty() || self.ids.contains(&group.id);
         let kind_matches = self.kind.is_none_or(|kind| kind == group.kind);
         id_matches && kind_matches
+    }
+}
+
+/// Which topics a listing keeps: the documented filterable field, `id` (any of
+/// `ids`). An empty `ids` keeps every topic.
+#[domain_model]
+#[derive(Debug, Clone, Default)]
+pub struct TopicFilter {
+    pub ids: Vec<GtsInstanceId>,
+}
+
+impl TopicFilter {
+    /// Whether `topic` passes every field this filter sets.
+    #[must_use]
+    pub fn matches(&self, topic: &Topic) -> bool {
+        self.ids.is_empty() || self.ids.contains(&topic.id)
+    }
+}
+
+/// Which event types a listing keeps: the documented filterable fields, `id`
+/// (any of `ids`) and `topic` (any of `topics`). Both filters must pass; an
+/// empty field keeps every type.
+#[domain_model]
+#[derive(Debug, Clone, Default)]
+pub struct EventTypeFilter {
+    pub ids: Vec<GtsTypeId>,
+    pub topics: Vec<GtsInstanceId>,
+}
+
+impl EventTypeFilter {
+    /// Whether `event_type` passes every field this filter sets.
+    #[must_use]
+    pub fn matches(&self, event_type: &EventType) -> bool {
+        let id_matches = self.ids.is_empty() || self.ids.contains(&event_type.id);
+        let topic_matches = self.topics.is_empty() || self.topics.contains(&event_type.topic);
+        id_matches && topic_matches
     }
 }
 

@@ -171,6 +171,100 @@ impl ConsumerGroupQuery {
     }
 }
 
+/// Query parameters for
+/// [`EventBrokerApi::list_topics`](crate::api::EventBrokerApi::list_topics).
+/// Built fluently; `TopicQuery::default()` requests the first page with the
+/// broker's default limit and no filter. The listing has one fixed order, by id.
+///
+///
+/// ```ignore
+/// let q = TopicQuery::new().limit(50).id(topic_id);
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct TopicQuery {
+    /// Max items per page (broker default when unset).
+    pub limit: Option<u32>,
+    /// A cursor from a previous page's `next_cursor` or `prev_cursor`; valid only with the
+    /// same `ids`.
+    pub cursor: Option<String>,
+    /// Only these topics (any of them); empty means no id filter.
+    pub ids: Vec<GtsInstanceId>,
+}
+
+impl TopicQuery {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    #[must_use]
+    pub fn limit(mut self, limit: u32) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+    #[must_use]
+    pub fn cursor(mut self, cursor: impl Into<String>) -> Self {
+        self.cursor = Some(cursor.into());
+        self
+    }
+    /// Adds `id` to the topics the listing keeps.
+    #[must_use]
+    pub fn id(mut self, id: GtsInstanceId) -> Self {
+        self.ids.push(id);
+        self
+    }
+}
+
+/// Query parameters for
+/// [`EventBrokerApi::list_event_types`](crate::api::EventBrokerApi::list_event_types).
+/// Built fluently; `EventTypeQuery::default()` requests the first page with the
+/// broker's default limit and no filter. The listing has one fixed order, by id.
+///
+///
+/// ```ignore
+/// let q = EventTypeQuery::new().limit(50).topic(topic_id);
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct EventTypeQuery {
+    /// Max items per page (broker default when unset).
+    pub limit: Option<u32>,
+    /// A cursor from a previous page's `next_cursor` or `prev_cursor`; valid only with the
+    /// same `ids` and `topics`.
+    pub cursor: Option<String>,
+    /// Only these event types (any of them); empty means no id filter.
+    pub ids: Vec<GtsTypeId>,
+    /// Only the event types of these topics (any of them); empty means no topic filter.
+    pub topics: Vec<GtsInstanceId>,
+}
+
+impl EventTypeQuery {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    #[must_use]
+    pub fn limit(mut self, limit: u32) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+    #[must_use]
+    pub fn cursor(mut self, cursor: impl Into<String>) -> Self {
+        self.cursor = Some(cursor.into());
+        self
+    }
+    /// Adds `id` to the event types the listing keeps.
+    #[must_use]
+    pub fn id(mut self, id: GtsTypeId) -> Self {
+        self.ids.push(id);
+        self
+    }
+    /// Adds `topic` to the topics the listing keeps the event types of.
+    #[must_use]
+    pub fn topic(mut self, topic: GtsInstanceId) -> Self {
+        self.topics.push(topic);
+        self
+    }
+}
+
 /// Scope of a producer chain reset
 /// ([`EventBrokerApi::reset_producer_chain`](crate::api::EventBrokerApi::reset_producer_chain)).
 /// A producer keeps one chain per topic (ADR-0004 "Chain Scope"), so a reset

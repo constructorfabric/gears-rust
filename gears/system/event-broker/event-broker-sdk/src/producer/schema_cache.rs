@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use gts::{GtsId, GtsIdPattern};
+use gts::{GtsId, GtsIdPattern, GtsInstanceId, GtsTypeId};
 use toolkit_security::SecurityContext;
 
 use crate::api::EventBrokerApi;
 use crate::error::EventBrokerError;
-use crate::models::EventType;
+use crate::models::{EventType, EventTypeQuery, TopicQuery};
 
 #[derive(Clone)]
 pub(crate) struct PreparedEventType {
@@ -86,7 +86,7 @@ impl ProducerSchemaCache {
     ) -> Result<(), EventBrokerError> {
         self.prepare_topics(broker, ctx, topics).await?;
 
-        let event_types = broker.list_event_types(ctx).await?;
+        let event_types = list_all_event_types(broker, ctx).await?;
         let selected = event_types
             .into_iter()
             .filter(|event_type| {
@@ -132,7 +132,17 @@ impl ProducerSchemaCache {
     ) -> Result<(), EventBrokerError> {
         self.ensure_declared(patterns, type_id).await?;
         self.prepare_topics(broker, ctx, topics).await?;
-        let event_type = broker.get_event_type(ctx, type_id).await?;
+
+        let id = GtsTypeId::try_new(type_id)
+            .map_err(|_| EventBrokerError::unknown_event_type(type_id))?;
+        let page = broker
+            .list_event_types(ctx, EventTypeQuery::new().id(id))
+            .await?;
+        let event_type = page
+            .items
+            .into_iter()
+            .next()
+            .ok_or_else(|| EventBrokerError::unknown_event_type(type_id))?;
         let prepared = PreparedEventType::new(&event_type)?;
         if !topics.iter().any(|topic| topic == &prepared.topic) {
             return Err(EventBrokerError::TypeNotInDeclaredTopic {
@@ -240,7 +250,25 @@ impl ProducerSchemaCache {
         }
 
         let declared = topics.iter().cloned().collect::<HashSet<_>>();
-        let remote = broker.list_topics(ctx).await?;
+        // A declared topic that is not a valid GTS instance id cannot be named
+        // in the broker's `id` filter; it stays uncached and fails the
+        // `TopicNotFound` check below.
+        let mut query = TopicQuery::new();
+        for topic in topics
+            .iter()
+            .filter_map(|topic| GtsInstanceId::try_new(topic).ok())
+        {
+            query = query.id(topic);
+        }
+        let mut remote = Vec::new();
+        loop {
+            let page = broker.list_topics(ctx, query.clone()).await?;
+            remote.extend(page.items);
+            let Some(next) = page.next_cursor else {
+                break;
+            };
+            query = query.cursor(next);
+        }
         let mut cached = self.topics.write().await;
         for topic in remote {
             let id = topic.id.into_string();
@@ -258,6 +286,29 @@ impl ProducerSchemaCache {
         }
         Ok(())
     }
+}
+
+/// Lists every event type the broker serves, one page at a time: the pattern
+/// match over them is client-side, so no filter can narrow the listing.
+async fn list_all_event_types(
+    broker: &Arc<dyn EventBrokerApi>,
+    ctx: &SecurityContext,
+) -> Result<Vec<EventType>, EventBrokerError> {
+    let mut event_types = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut query = EventTypeQuery::new();
+        if let Some(next) = cursor.clone() {
+            query = query.cursor(next);
+        }
+        let page = broker.list_event_types(ctx, query).await?;
+        cursor = page.next_cursor.clone();
+        event_types.extend(page.items);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(event_types)
 }
 
 /// Matches by the GTS library rule (derived-type coverage, trailing `*`), as

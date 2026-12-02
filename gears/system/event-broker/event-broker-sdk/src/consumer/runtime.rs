@@ -27,12 +27,33 @@ use gts::{GtsId, GtsIdPattern, GtsInstanceId, GtsTypeId};
 struct SlotHandle {
     subscription_id: Arc<tokio::sync::Mutex<Option<SubscriptionId>>>,
     cancel: CancellationToken,
-    join: JoinHandle<Result<(), EventBrokerError>>,
+    join: JoinHandle<()>,
+}
+
+/// A slot task's run ended with an error, posted once into the consumer's failure
+/// mailbox. Stays inside the SDK: `run_blocking` consumes it, nothing re-exports it.
+#[derive(Debug)]
+pub(crate) struct SlotFailure {
+    /// The index of the slot whose run failed.
+    // The failure mailbox is internal and `run_blocking` reports only the error, so
+    // the index has no in-crate reader yet; it is carried as the posting slot's
+    // identity for the consumer's own diagnostics.
+    #[expect(
+        dead_code,
+        reason = "diagnostic field of an internal mailbox; the caller reports only `error`"
+    )]
+    pub slot: usize,
+    /// The error the slot's run ended with.
+    pub error: EventBrokerError,
 }
 
 /// Running consumer handle. Carries N subscription task handles.
 pub struct Consumer {
     slots: Vec<SlotHandle>,
+    /// The slots' failure mailbox, capacity `max(parallelism, 1)`. Each slot posts at
+    /// most once, so it never fills; the consumer holds no sender, so a receive ends
+    /// once every slot task has ended without posting.
+    failures: tokio::sync::mpsc::Receiver<SlotFailure>,
 }
 
 /// Public lifecycle handle returned by `ConsumerReady::start()`.
@@ -228,6 +249,13 @@ impl ConsumerHandle {
         self.consumer.shutdown().await
     }
 
+    /// Receives the first failure a slot posted, or `None` once every slot task has
+    /// ended without posting one. `pub(crate)`: the failure mailbox stays inside the
+    /// SDK, consumed by `run_blocking`.
+    pub(crate) async fn next_failure(&mut self) -> Option<SlotFailure> {
+        self.consumer.next_failure().await
+    }
+
     /// The subscription each parallelism slot joined last. A slot that has not joined yet,
     /// or is recording a new subscription at that moment, is left out.
     pub fn subscriptions(&self) -> Vec<SubscriptionId> {
@@ -243,7 +271,11 @@ impl Default for Consumer {
 
 impl Consumer {
     pub fn new() -> Self {
-        Self { slots: Vec::new() }
+        let (_sender, failures) = tokio::sync::mpsc::channel(1);
+        Self {
+            slots: Vec::new(),
+            failures,
+        }
     }
 
     /// Starts one subscription slot per parallel worker, each dispatching events one at a time to `handler`.
@@ -318,6 +350,8 @@ impl Consumer {
 
         let mut slots = Vec::with_capacity(parallelism as usize);
         let ctx_arc = Arc::new(builder.security_context);
+        let (failure_sender, failure_rx) =
+            tokio::sync::mpsc::channel(std::cmp::max(parallelism as usize, 1));
 
         for idx in 0..parallelism {
             let sub_id = Arc::new(tokio::sync::Mutex::new(None));
@@ -332,7 +366,15 @@ impl Consumer {
 
             let task_ctx = ctx_arc.clone();
             let task_cancel = cancel.clone();
-            let join = tokio::spawn(async move { dispatcher.run(task_ctx, task_cancel).await });
+            let failure_sender = failure_sender.clone();
+            let join = tokio::spawn(async move {
+                if let Err(error) = dispatcher.run(task_ctx, task_cancel).await {
+                    let _ = failure_sender.try_send(SlotFailure {
+                        slot: idx as usize,
+                        error,
+                    });
+                }
+            });
 
             slots.push(SlotHandle {
                 subscription_id: sub_id,
@@ -341,7 +383,10 @@ impl Consumer {
             });
         }
 
-        Ok(Self { slots })
+        Ok(Self {
+            slots,
+            failures: failure_rx,
+        })
     }
 
     /// Starts one subscription slot per parallel worker, dispatching events to the route handler matching topic and type, else the default handler.
@@ -433,6 +478,8 @@ impl Consumer {
 
         let mut slots = Vec::with_capacity(parallelism as usize);
         let ctx_arc = Arc::new(builder.security_context);
+        let (failure_sender, failure_rx) =
+            tokio::sync::mpsc::channel(std::cmp::max(parallelism as usize, 1));
 
         for idx in 0..parallelism {
             let sub_id = Arc::new(tokio::sync::Mutex::new(None));
@@ -446,7 +493,15 @@ impl Consumer {
 
             let task_ctx = ctx_arc.clone();
             let task_cancel = cancel.clone();
-            let join = tokio::spawn(async move { dispatcher.run(task_ctx, task_cancel).await });
+            let failure_sender = failure_sender.clone();
+            let join = tokio::spawn(async move {
+                if let Err(error) = dispatcher.run(task_ctx, task_cancel).await {
+                    let _ = failure_sender.try_send(SlotFailure {
+                        slot: idx as usize,
+                        error,
+                    });
+                }
+            });
 
             slots.push(SlotHandle {
                 subscription_id: sub_id,
@@ -455,7 +510,10 @@ impl Consumer {
             });
         }
 
-        Ok(Self { slots })
+        Ok(Self {
+            slots,
+            failures: failure_rx,
+        })
     }
 
     /// Builds a tx-capable runtime that dispatches events by route, else to the default handler.
@@ -492,5 +550,11 @@ impl Consumer {
             .iter()
             .filter_map(|s| s.subscription_id.try_lock().ok().and_then(|g| *g))
             .collect()
+    }
+
+    /// Receives the first failure a slot posted, or `None` once every slot task has
+    /// ended without posting one.
+    pub(crate) async fn next_failure(&mut self) -> Option<SlotFailure> {
+        self.failures.recv().await
     }
 }
