@@ -7,9 +7,11 @@
 //! with that token only: a token that cannot read the repository fails the
 //! sync, and no other token is tried.
 //!
-//! A sync whose Discovery read the repository binds it to the credential it
-//! used (`gm_repo_sync_status.credential_key`) before any later phase runs;
-//! a binding that cannot be written fails the sync. A later sync that names no
+//! A sync whose Discovery read the repository binds it to the credential its
+//! request named (`gm_repo_sync_status.credential_key`) before any later phase
+//! runs; a binding that cannot be written fails the sync. A sync that took its
+//! credential from the binding writes nothing, so a run that started before a
+//! newer binding cannot put the older one back. A later sync that names no
 //! credential, a resume included, keeps using the bound one, so a repository
 //! a tenant bound to its own credential is never read without it. A
 //! repository that was never bound syncs without a token.
@@ -35,6 +37,9 @@ pub struct SyncCredential {
     pub reference: Option<CredentialRef>,
     /// The client that reads with it; `None` for the service's own client.
     pub(crate) github: Option<Arc<dyn GithubPort>>,
+    /// Whether the sync's request named it. A credential taken from the
+    /// repository's binding is already saved and is not written again.
+    pub(crate) named_by_request: bool,
 }
 
 /// Only the reference is shown: the client holds the token.
@@ -102,7 +107,9 @@ impl Service {
         requested: Option<CredentialRef>,
     ) -> Result<SyncCredential, DomainError> {
         if requested.is_some() {
-            return self.named_credential(ctx, requested).await;
+            let mut credential = self.named_credential(ctx, requested).await?;
+            credential.named_by_request = true;
+            return Ok(credential);
         }
         let bound = self
             .bound_credential(&scopes.repo_status, repo_full_name)
@@ -142,6 +149,7 @@ impl Service {
         Ok(SyncCredential {
             reference: Some(reference),
             github: Some(github),
+            named_by_request: false,
         })
     }
 
@@ -166,7 +174,8 @@ impl Service {
     }
 
     /// What Discovery writes once `credential` has read the repository, so
-    /// later syncs keep using it; `None` for no token, which binds nothing.
+    /// later syncs keep using it; `None` for no token, and for a credential
+    /// the request did not name, which bind nothing.
     ///
     /// # Errors
     /// `Forbidden` and the like when the caller may not write the run status.
@@ -175,7 +184,10 @@ impl Service {
         ctx: &SecurityContext,
         credential: Option<&SyncCredential>,
     ) -> Result<Option<CredentialBinding>, DomainError> {
-        let Some(key) = credential.and_then(SyncCredential::key) else {
+        let Some(key) = credential
+            .filter(|credential| credential.named_by_request)
+            .and_then(SyncCredential::key)
+        else {
             return Ok(None);
         };
         Ok(Some(CredentialBinding {
@@ -242,6 +254,7 @@ mod tests {
                 key: "github".to_owned(),
             }),
             github: None,
+            named_by_request: true,
         };
 
         let shown = format!("{credential:?}");

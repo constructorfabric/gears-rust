@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use figment::Figment;
 use figment::providers::Serialized;
-use github_mirror::domain::service::CredentialRef;
 use github_mirror::domain::validate::validate_repo_path;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,8 +19,8 @@ pub struct CliConfig {
     pub app: AppConfig,
     /// The tenant the platform token must belong to, when set.
     pub tenant_id: Option<Uuid>,
-    /// The credential-store secret the GitHub token is saved in, when a token is given.
-    pub github_token_secret: Option<CredentialRef>,
+    /// The name of the credential-store secret the GitHub token is saved in, when a token is given.
+    pub github_token_secret: Option<String>,
 }
 
 /// Where the SQLite database file lives.
@@ -200,23 +199,18 @@ fn place_database(
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct GithubTokenSecret {
-    tenant_id: Uuid,
     key: String,
 }
 
-fn github_token_secret(config: &Value) -> Result<CredentialRef> {
+fn github_token_secret(config: &Value) -> Result<String> {
     let secret = config
         .pointer("/gears/github-mirror/config/github_token_secret")
         .cloned()
         .ok_or_else(|| anyhow!("gears.github-mirror.config.github_token_secret is missing"))?;
     let secret: GithubTokenSecret = serde_json::from_value(secret)
         .context("gears.github-mirror.config.github_token_secret is not valid")?;
-    Ok(CredentialRef {
-        tenant_id: secret.tenant_id,
-        key: secret.key,
-    })
+    Ok(secret.key)
 }
 
 fn drop_github_token(config: &mut Value) {

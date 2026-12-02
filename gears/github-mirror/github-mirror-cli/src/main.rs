@@ -313,7 +313,7 @@ async fn run(cli: Cli) -> Result<()> {
         loaded.tenant_id,
         loaded
             .github_token_secret
-            .as_ref()
+            .as_deref()
             .zip(github_token.as_ref()),
         database_file.as_deref(),
     )
@@ -331,7 +331,7 @@ async fn execute(
     command: Command,
     platform_token: &SecretString,
     tenant_id: Option<Uuid>,
-    github_token: Option<(&CredentialRef, &SecretString)>,
+    github_token: Option<(&str, &SecretString)>,
     database_file: Option<&Path>,
 ) -> Result<Value> {
     let service = runtime.service().await?;
@@ -344,10 +344,13 @@ async fn execute(
             ctx.subject_tenant_id()
         );
     }
-    if let Some((secret, token)) = github_token {
-        runtime.save_github_token(&ctx, secret, token).await?;
+    if let Some((key, token)) = github_token {
+        runtime.save_github_token(&ctx, key, token).await?;
     }
-    let credential = github_token.map(|(secret, _)| secret);
+    let credential = github_token.map(|(key, _)| CredentialRef {
+        tenant_id: ctx.subject_tenant_id(),
+        key: key.to_owned(),
+    });
     match command {
         Command::Sync {
             repo,
@@ -368,7 +371,7 @@ async fn execute(
                 &commands::SyncFlags {
                     force: ForceMode::from_flags(force, force_full),
                     max_concurrent,
-                    credential,
+                    credential: credential.as_ref(),
                     since: since.as_deref(),
                     include: include.as_deref(),
                     exclude: exclude.as_deref(),
@@ -388,7 +391,7 @@ async fn execute(
         } => {
             let request = SyncRequest {
                 force: ForceMode::from_flags(force, force_full),
-                credential: credential.cloned(),
+                credential: credential.clone(),
                 ..SyncRequest::default()
             };
             commands::sync(&service, &ctx, &repo, request, database_file).await
@@ -419,7 +422,9 @@ async fn execute(
         }
         Command::Status { repo } => commands::status(&service, &ctx, &repo, database_file).await,
         Command::ClearCache { repo } => commands::clear_cache(&service, &ctx, &repo).await,
-        Command::CheckRateLimit => commands::check_rate_limit(&service, &ctx, credential).await,
+        Command::CheckRateLimit => {
+            commands::check_rate_limit(&service, &ctx, credential.as_ref()).await
+        }
     }
 }
 
@@ -494,13 +499,13 @@ impl Runtime {
     async fn save_github_token(
         &self,
         ctx: &SecurityContext,
-        secret: &CredentialRef,
+        key: &str,
         token: &SecretString,
     ) -> Result<()> {
         let credstore = self
             .wait_for(ClientHub::try_get::<dyn CredStoreClientV1>)
             .await?;
-        let key = SecretRef::new(secret.key.clone())?;
+        let key = SecretRef::new(key.to_owned())?;
         let saved = match credstore
             .create(
                 ctx,

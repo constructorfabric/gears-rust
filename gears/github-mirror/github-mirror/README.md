@@ -77,10 +77,12 @@ curl -s -i -X PUT http://127.0.0.1:8087/credstore/v1/secrets/github-token -H "If
 curl -s -X POST "http://127.0.0.1:8087/github-mirror/v1/repos/octocat/hello-world/sync?credential_key=github-token"
 ```
 
-`credential_key` names the secret saved above. Leave it out to sync with no token:
+`credential_key` names the secret saved above. The repository keeps that name, so later
+syncs of it may leave `credential_key` out. A repository that was never synced with a
+secret syncs with no token when `credential_key` is left out:
 
 ```bash
-curl -s -X POST http://127.0.0.1:8087/github-mirror/v1/repos/octocat/hello-world/sync
+curl -s -X POST http://127.0.0.1:8087/github-mirror/v1/repos/octocat/test-repo1/sync
 ```
 
 ```bash
@@ -109,6 +111,10 @@ credential read stays bound to it: later syncs and resumes that name no credenti
 using it. A sync that names no credential, of a repository bound to none, calls GitHub
 with no token (public repositories only, at GitHub's anonymous rate limit). A config
 that still has `github_token_secret` is refused at start-up.
+
+The secret must be shared with the tenant: one with `Private` sharing is refused with
+`400`, because the mirrored data is visible to the whole tenant and another user may
+resume the sync.
 
 ```yaml
       # GitHub clients kept for named credentials, one per token (default 64).

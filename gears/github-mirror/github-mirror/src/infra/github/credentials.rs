@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
 use async_trait::async_trait;
-use credstore_sdk::{CredStoreClientV1, CredStoreError, SecretRef};
+use credstore_sdk::{CredStoreClientV1, CredStoreError, SecretRef, SharingMode};
 use github_mirror_sdk::CredentialRef;
 use tokio::sync::Semaphore;
 use toolkit_security::SecurityContext;
@@ -161,6 +161,15 @@ impl CredentialClients {
                     reference.key
                 ),
             })?;
+        if matches!(found.sharing, SharingMode::Private) {
+            return Err(DomainError::Validation {
+                field: "credential_key".to_owned(),
+                message: format!(
+                    "the secret `{}` is private to its owner; a sync needs a secret shared with the tenant",
+                    reference.key
+                ),
+            });
+        }
         let token = std::str::from_utf8(found.value.as_bytes())
             .ok()
             .filter(|token| !token.is_empty())
