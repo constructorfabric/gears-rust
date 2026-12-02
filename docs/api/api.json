@@ -59725,6 +59725,24 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Tenant that owns the credential-store secret holding the GitHub token for this sync; given together with `github_token_secret_key`",
+            "in": "query",
+            "name": "github_token_secret_tenant_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Name of the credential-store secret holding the GitHub token for this sync. Without it the sync calls GitHub with no token",
+            "in": "query",
+            "name": "github_token_secret_key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {

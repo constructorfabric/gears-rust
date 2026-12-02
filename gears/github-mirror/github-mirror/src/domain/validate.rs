@@ -192,4 +192,18 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_token_secret_key_outside_the_credential_store_alphabet_is_rejected() {
+        assert!(validate_token_secret_key("studio-connection_1a2B").is_ok());
+        assert!(validate_token_secret_key(&"a".repeat(255)).is_ok());
+
+        for bad in ["", "not a name", "a/b", "a.b", &"a".repeat(256)] {
+            let err = validate_token_secret_key(bad).unwrap_err();
+            assert!(
+                matches!(&err, DomainError::Validation { field, .. } if field == "github_token_secret_key"),
+                "{bad:?} must be refused, got {err:?}"
+            );
+        }
+    }
 }

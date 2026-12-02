@@ -76,7 +76,11 @@ pub struct SyncQuery {
     /// RFC3339 instant; closed issues and pull requests older than this are
     /// not collected.
     pub since: Option<String>,
+    /// Tenant that owns the credential-store secret holding the GitHub token
+    /// for this sync; given together with `github_token_secret_key`.
     pub github_token_secret_tenant_id: Option<uuid::Uuid>,
+    /// Name of the credential-store secret holding the GitHub token for this
+    /// sync. Without it the sync calls GitHub with no token.
     pub github_token_secret_key: Option<String>,
 }
 

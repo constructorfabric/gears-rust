@@ -46,6 +46,7 @@ use crate::infra::storage::sea_orm_repo::{
 use crate::infra::telemetry_sink::JsonlTelemetrySink;
 
 type ConcreteService = Service;
+type ClientsBySecret = HashMap<(Uuid, String), Weak<GithubClient>>;
 
 const GEAR_ACTOR_ID: Uuid = uuid::uuid!("00000000-0000-cf01-0000-676d73797374");
 const SERVICE_SUBJECT_TYPE: &str = toolkit_gts::gts_id!("cf.core.security.subject_service.v1~");
@@ -77,7 +78,7 @@ struct CredstoreGithubPorts {
     http_cache: Arc<dyn HttpCache>,
     request_permits: Arc<Semaphore>,
     max_concurrent_requests: NonZeroUsize,
-    clients: Mutex<HashMap<(Uuid, String), Weak<GithubClient>>>,
+    clients: Mutex<ClientsBySecret>,
 }
 
 impl GithubPortFactory for CredstoreGithubPorts {
