@@ -57,3 +57,8 @@ pub fn client_from_config(
 ) -> anyhow::Result<Arc<dyn CredStorePluginClientV2>> {
     Ok(build_service(cfg)?)
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "factory_tests.rs"]
+mod factory_tests;
