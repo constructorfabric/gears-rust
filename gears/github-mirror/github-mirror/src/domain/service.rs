@@ -1066,7 +1066,8 @@ impl Service {
         if secret.tenant_id == ctx.subject_tenant_id() {
             return Ok(());
         }
-        self.policy_enforcer
+        let scope = self
+            .policy_enforcer
             .access_scope_with(
                 ctx,
                 &SYNC_RESOURCE,
@@ -1076,6 +1077,11 @@ impl Service {
                     .resource_property(pep_properties::OWNER_TENANT_ID, secret.tenant_id),
             )
             .await?;
+        if !scope.contains_uuid(pep_properties::OWNER_TENANT_ID, secret.tenant_id) {
+            return Err(DomainError::forbidden(
+                "the GitHub token secret belongs to a tenant outside the caller's sync scope",
+            ));
+        }
         Ok(())
     }
 
