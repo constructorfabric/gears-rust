@@ -54,7 +54,7 @@ inventory = { workspace = true }
 # `GearCtx::with_gts_publication_manifest_for_test`: `init` as the runtime runs it.
 toolkit = { workspace = true, features = ["test-support"] }
 # `tests/gts_registration.rs` replays the startup commit of an in-process registry.
-types-registry = { workspace = true }
+types-registry = { package = "cf-gears-types-registry", path = "../../../types-registry/types-registry" }
 tokio = { workspace = true, features = ["rt", "macros"] }
 tokio-util = { workspace = true }
 toolkit-gts = { workspace = true }
