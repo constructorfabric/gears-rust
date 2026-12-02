@@ -183,6 +183,71 @@ fn every_resource_type_stub_constrains_nothing() {
     }
 }
 
+#[test]
+fn the_second_base_is_identified_by_its_wire_constant_and_carries_the_trait_vocabulary() {
+    use super::{SETTING_TYPE_BASE_V2, setting_traits_schema, setting_type_base_v2_schema};
+    let schema = setting_type_base_v2_schema();
+    assert_eq!(
+        schema["$id"],
+        serde_json::json!(format!("gts://{SETTING_TYPE_BASE_V2}"))
+    );
+    assert_eq!(schema["x-gts-abstract"], serde_json::json!(true));
+    assert_eq!(
+        schema["properties"]["payload"],
+        serde_json::json!({}),
+        "a derived type may narrow the payload to any shape"
+    );
+    assert_eq!(schema["x-gts-traits-schema"], setting_traits_schema());
+}
+
+#[test]
+fn the_trait_vocabulary_requires_the_scope_class_and_defaults_the_protective_choices() {
+    // A type that says nothing is protected, public and never served
+    // anonymously; where its values may exist is the one thing it must say.
+    let vocabulary = super::setting_traits_schema();
+    assert_eq!(vocabulary["required"], serde_json::json!(["scope_class"]));
+    assert!(
+        vocabulary["properties"]["scope_class"]
+            .get("default")
+            .is_none()
+    );
+    assert_eq!(
+        vocabulary["properties"]["requires_step_up"]["default"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        vocabulary["properties"]["anonymous_exposable"]["default"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        vocabulary["properties"]["data_classification"]["enum"],
+        serde_json::json!(["public", "pii"]),
+        "`secret` follows from the trait and is never declared"
+    );
+    assert_eq!(vocabulary["additionalProperties"], serde_json::json!(false));
+}
+
+#[test]
+fn a_trait_set_is_checked_by_the_vocabulary() {
+    let vocabulary = jsonschema::validator_for(&super::setting_traits_schema())
+        .expect("the vocabulary is a JSON Schema");
+    assert!(vocabulary.is_valid(&serde_json::json!({ "scope_class": "local" })));
+    assert!(
+        !vocabulary.is_valid(&serde_json::json!({ "requires_step_up": false })),
+        "no scope class"
+    );
+    assert!(
+        !vocabulary.is_valid(&serde_json::json!({ "scope_class": "local", "colour": "red" })),
+        "a trait outside the vocabulary"
+    );
+    assert!(
+        !vocabulary.is_valid(
+            &serde_json::json!({ "scope_class": "local", "data_classification": "secret" })
+        ),
+        "`secret` is not declared as a classification"
+    );
+}
+
 /// What the types registry is handed for this crate: the crate's own collector,
 /// which the gear's publication merges into its manifest.
 fn collector_ids() -> Vec<String> {
@@ -199,6 +264,7 @@ fn the_crate_collector_holds_every_declaration() {
     let ids = collector_ids();
     for wanted in [
         super::SETTING_TYPE_BASE,
+        super::SETTING_TYPE_BASE_V2,
         DECLARATION_SCHEMA,
         VALUE_SCHEMA,
         CATEGORY_SCHEMA,
@@ -216,11 +282,11 @@ fn the_crate_collector_holds_every_declaration() {
 
 #[test]
 fn the_crate_collector_holds_nothing_else() {
-    // The setting base, the resource types and the value-type catalogue:
-    // a stray entry would be published under this gear's name.
+    // The two setting bases, the resource types and the value-type
+    // catalogue: a stray entry would be published under this gear's name.
     assert_eq!(
         collector_ids().len(),
-        4 + crate::catalogue::CATALOGUE.len(),
+        5 + crate::catalogue::CATALOGUE.len(),
         "{:?}",
         collector_ids()
     );

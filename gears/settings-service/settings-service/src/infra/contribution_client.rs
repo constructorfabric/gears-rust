@@ -5,7 +5,12 @@
 //! own init. Each declaration is reconciled in its own transaction: a refused
 //! item writes nothing and is reported per key, a failed one rolls back, and
 //! the others land regardless.
+//!
+//! The same client runs the pass over the settings declared by their own
+//! published types ([`PublishedSettingsPass`]): nobody calls it for those, so
+//! the gear runs it itself, at its init and on a timer.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -17,7 +22,10 @@ use toolkit_db::{DBProvider, DbError};
 use toolkit_security::SecurityContext;
 
 use crate::domain::category::CategoryRepository;
-use crate::domain::contribution::{ContributionService, ItemError, Outcome};
+use crate::domain::contribution::published::{declaration_of, owner_of};
+use crate::domain::contribution::{
+    ContributionService, ItemError, Outcome, PublishedSettings, reason,
+};
 use crate::domain::declaration::DeclarationRepository;
 use uuid::Uuid;
 
@@ -33,6 +41,29 @@ pub struct ContributionClient<D, Cat, V, S> {
     service: Arc<ContributionService<D, Cat, V, S>>,
     cache: Arc<EffectiveCache>,
     publisher: Arc<dyn ChangePublisher>,
+    published: Option<Arc<dyn PublishedSettings>>,
+}
+
+/// How a set of declarations reached the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// A module's call.
+    Call,
+    /// The pass over the published setting types.
+    PublishedType,
+}
+
+/// One pass over the settings declared by their own published types: every
+/// live type reconciled as a declaration, every deleted one's setting retired.
+#[async_trait]
+pub trait PublishedSettingsPass: Send + Sync {
+    /// Run the pass once.
+    ///
+    /// # Errors
+    /// The registry could not be listed, or the database failed. A type that
+    /// makes no declaration is not an error of the pass: it is reported in the
+    /// result, per key, and the others are reconciled.
+    async fn run(&self) -> Result<ReconcileResult, CanonicalError>;
 }
 
 impl<D, Cat, V, S> ContributionClient<D, Cat, V, S> {
@@ -49,7 +80,16 @@ impl<D, Cat, V, S> ContributionClient<D, Cat, V, S> {
             service,
             cache,
             publisher,
+            published: None,
         }
+    }
+
+    /// Read the settings declared by their own published types from
+    /// `published`; without it [`PublishedSettingsPass::run`] finds none.
+    #[must_use]
+    pub fn with_published_settings(mut self, published: Arc<dyn PublishedSettings>) -> Self {
+        self.published = Some(published);
+        self
     }
 
     async fn publish_registered(&self, key: &str, owner_module: &str) {
@@ -73,26 +113,26 @@ fn refusal_of(key: &SettingKey, (code, message): Refusal) -> ContributionError {
     }
 }
 
-#[async_trait]
-impl<D, Cat, V, S> SettingsContributionClient for ContributionClient<D, Cat, V, S>
+impl<D, Cat, V, S> ContributionClient<D, Cat, V, S>
 where
     D: DeclarationRepository + 'static,
     Cat: CategoryRepository + 'static,
     V: ValueRepository + 'static,
     S: AuditSink + 'static,
 {
-    async fn register_declarations(
+    /// Reconcile a set of declarations, each under the module it is filed
+    /// under and in its own transaction.
+    async fn reconcile_set(
         &self,
-        _ctx: &SecurityContext,
-        owner_module: String,
-        declarations: Vec<ContributedDeclaration>,
+        declarations: Vec<(String, ContributedDeclaration)>,
+        origin: Origin,
     ) -> Result<ReconcileResult, CanonicalError> {
         // One id correlates every record this reconcile writes; there is no
         // HTTP request to take one from.
         let request_id = Uuid::new_v4().to_string();
         let mut result = ReconcileResult::default();
         // @cpt-begin:cpt-cf-settings-service-flow-module-contributions-register:p1:inst-mc-reg-2
-        for contributed in declarations {
+        for (owner_module, contributed) in declarations {
             let service = Arc::clone(&self.service);
             let owner = owner_module.clone();
             let rid = request_id.clone();
@@ -106,7 +146,17 @@ where
                 .db()
                 .transaction_ref_mapped(move |tx| {
                     Box::pin(async move {
-                        match service.reconcile_one(tx, &owner, &rid, &contributed).await {
+                        let reconciled = match origin {
+                            Origin::Call => {
+                                service.reconcile_one(tx, &owner, &rid, &contributed).await
+                            }
+                            Origin::PublishedType => {
+                                service
+                                    .reconcile_published(tx, &owner, &rid, &contributed)
+                                    .await
+                            }
+                        };
+                        match reconciled {
                             Ok(outcome) => Ok(Ok(outcome)),
                             Err(ItemError::Refused { code, message }) => Ok(Err((code, message))),
                             Err(ItemError::Failed(err)) => Err(err),
@@ -185,17 +235,17 @@ where
         // @cpt-end:cpt-cf-settings-service-flow-module-contributions-register:p1:inst-mc-reg-6
     }
 
+    /// Retire a set of declarations, each as the module it is filed under
+    /// and in its own transaction.
     // @cpt-begin:cpt-cf-settings-service-flow-module-contributions-retire:p1:inst-mc-ret-1
-    async fn retire_declarations(
+    async fn retire_set(
         &self,
-        _ctx: &SecurityContext,
-        owner_module: String,
-        keys: Vec<SettingKey>,
+        keys: Vec<(String, SettingKey)>,
     ) -> Result<ReconcileResult, CanonicalError> {
         // One id correlates every record this retire writes.
         let request_id = Uuid::new_v4().to_string();
         let mut result = ReconcileResult::default();
-        for key in keys {
+        for (owner_module, key) in keys {
             let service = Arc::clone(&self.service);
             let owner = owner_module.clone();
             let rid = request_id.clone();
@@ -236,4 +286,132 @@ where
         // @cpt-end:cpt-cf-settings-service-flow-module-contributions-retire:p1:inst-mc-ret-6
     }
     // @cpt-end:cpt-cf-settings-service-flow-module-contributions-retire:p1:inst-mc-ret-1
+}
+
+#[async_trait]
+impl<D, Cat, V, S> SettingsContributionClient for ContributionClient<D, Cat, V, S>
+where
+    D: DeclarationRepository + 'static,
+    Cat: CategoryRepository + 'static,
+    V: ValueRepository + 'static,
+    S: AuditSink + 'static,
+{
+    async fn register_declarations(
+        &self,
+        _ctx: &SecurityContext,
+        owner_module: String,
+        declarations: Vec<ContributedDeclaration>,
+    ) -> Result<ReconcileResult, CanonicalError> {
+        let declarations = declarations
+            .into_iter()
+            .map(|contributed| (owner_module.clone(), contributed))
+            .collect();
+        self.reconcile_set(declarations, Origin::Call).await
+    }
+
+    async fn retire_declarations(
+        &self,
+        _ctx: &SecurityContext,
+        owner_module: String,
+        keys: Vec<SettingKey>,
+    ) -> Result<ReconcileResult, CanonicalError> {
+        let keys = keys
+            .into_iter()
+            .map(|key| (owner_module.clone(), key))
+            .collect();
+        self.retire_set(keys).await
+    }
+}
+
+/// The declarations of the highest live major on each path.
+///
+/// A gear that ships the next major of a setting publishes a new type and
+/// leaves the old one where it is: the registry keeps what was published. The
+/// older major is therefore not a declaration the gear still makes, and
+/// reconciling it beside its successor would be refused as a regression on
+/// every pass. The order of the survivors is the order they were listed in.
+fn latest_majors(
+    declarations: Vec<(String, ContributedDeclaration)>,
+) -> Vec<(String, ContributedDeclaration)> {
+    let mut highest: HashMap<String, u32> = HashMap::new();
+    for (_, contributed) in &declarations {
+        let key = &contributed.key;
+        let major = highest
+            .entry(key.version_stripped_path().to_owned())
+            .or_insert(0);
+        *major = (*major).max(key.major());
+    }
+    declarations
+        .into_iter()
+        .filter(|(_, contributed)| {
+            let key = &contributed.key;
+            highest.get(key.version_stripped_path()) == Some(&key.major())
+        })
+        .collect()
+}
+
+#[async_trait]
+impl<D, Cat, V, S> PublishedSettingsPass for ContributionClient<D, Cat, V, S>
+where
+    D: DeclarationRepository + 'static,
+    Cat: CategoryRepository + 'static,
+    V: ValueRepository + 'static,
+    S: AuditSink + 'static,
+{
+    // @cpt-dod:cpt-cf-settings-service-dod-module-contributions-published:p1
+    async fn run(&self) -> Result<ReconcileResult, CanonicalError> {
+        let Some(published) = self.published.as_ref() else {
+            return Ok(ReconcileResult::default());
+        };
+        // @cpt-begin:cpt-cf-settings-service-flow-module-contributions-published:p1:inst-mc-pub-2
+        let listed = published.list().await.map_err(CanonicalError::from)?;
+        // @cpt-end:cpt-cf-settings-service-flow-module-contributions-published:p1:inst-mc-pub-2
+        let mut live = Vec::new();
+        let mut deleted = Vec::new();
+        let mut refused = Vec::new();
+        // @cpt-begin:cpt-cf-settings-service-flow-module-contributions-published:p1:inst-mc-pub-3
+        for setting in listed {
+            // The base itself matches its own pattern, and a type derived from
+            // a setting type is no setting: neither is a key, and neither is a
+            // fault of anybody's.
+            let Ok(key) = SettingKey::parse(&setting.type_id) else {
+                continue;
+            };
+            if !key.is_declared_by_type() {
+                continue;
+            }
+            let owner = owner_of(&key);
+            if !setting.active {
+                deleted.push((owner, key));
+                continue;
+            }
+            match declaration_of(key.clone(), &setting) {
+                Ok(contributed) => live.push((owner, contributed)),
+                Err(refusal) => refused.push(refusal_of(&key, refusal)),
+            }
+        }
+        // @cpt-end:cpt-cf-settings-service-flow-module-contributions-published:p1:inst-mc-pub-3
+        // @cpt-begin:cpt-cf-settings-service-flow-module-contributions-published:p1:inst-mc-pub-4
+        let live = latest_majors(live);
+        // @cpt-end:cpt-cf-settings-service-flow-module-contributions-published:p1:inst-mc-pub-4
+        // @cpt-begin:cpt-cf-settings-service-flow-module-contributions-published:p1:inst-mc-pub-5
+        let mut result = self.reconcile_set(live, Origin::PublishedType).await?;
+        // @cpt-end:cpt-cf-settings-service-flow-module-contributions-published:p1:inst-mc-pub-5
+        result.errors.extend(refused);
+        // @cpt-begin:cpt-cf-settings-service-flow-module-contributions-published:p1:inst-mc-pub-6
+        let retired = self.retire_set(deleted).await?;
+        result.retired += retired.retired;
+        // A deleted type whose setting was never declared here has nothing to
+        // retire; every other refusal of a retirement is reported.
+        result.errors.extend(
+            retired
+                .errors
+                .into_iter()
+                .filter(|error| error.code != reason::NOT_FOUND),
+        );
+        // @cpt-end:cpt-cf-settings-service-flow-module-contributions-published:p1:inst-mc-pub-6
+        // @cpt-begin:cpt-cf-settings-service-flow-module-contributions-published:p1:inst-mc-pub-7
+        Ok(result)
+        // @cpt-end:cpt-cf-settings-service-flow-module-contributions-published:p1:inst-mc-pub-7
+    }
 }
