@@ -2756,6 +2756,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "cf-gears-credstore-value-migration"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "cf-gears-credstore",
+ "cf-gears-credstore-sdk",
+ "cf-gears-test-containers",
+ "cf-gears-toolkit",
+ "cf-gears-toolkit-db",
+ "cf-gears-toolkit-security",
+ "clap",
+ "sea-orm",
+ "tempfile",
+ "testcontainers",
+ "testcontainers-modules",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "cf-gears-event-broker"
 version = "0.7.2"
 dependencies = [

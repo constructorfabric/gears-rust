@@ -98,6 +98,7 @@ members = [
     "gears/credstore/credstore",
     "gears/credstore/plugins/static-credstore-plugin",
     "gears/credstore/plugins/vault-credstore-plugin",
+    "gears/credstore/credstore-value-migration",
     "gears/graph-storage/graph-storage-sdk",
     "gears/graph-storage/graph-storage",
     "gears/graph-storage/onnx-embedding-plugin",
