@@ -208,8 +208,8 @@ returns it, with `status: "expired"` and its normal `ETag`; a read that
 selects `secret` fails **409** with reason `SECRET_EXPIRED` (only for a
 caller allowed to read the secret — anyone else gets the usual **404**), and
 the answer never falls through to an ancestor's value. In a collection read
-with `secret` selected an expired item is returned with `status: "expired"` and no
-`secret`. Renew it in place with
+with `secret` selected an expired item is returned with its `expires_at` in the
+past and no `secret` (it has no `status` field). Renew it in place with
 `PATCH` `{"expires_at": "<future RFC 3339 instant>"}` (or a replace); a
 create-only `PUT` over it is **409** `ALREADY_EXISTS`.
 
@@ -347,8 +347,10 @@ Requires `list`.
 ### Read secrets through the collection
 
 Selecting `secret` in `$select` on the collection is the same paginated read
-as the listing above: `limit`, `cursor`, `$orderby` and `$filter` work exactly
-as without it. Each item additionally carries its secret. Besides `secret`,
+as the listing above: `limit`, `cursor` and `$orderby` work exactly as without
+it, while `$filter` may name only `reference`, `type` and `expires_at` (a
+predicate on `sharing` or `fallback` is **400** `INVALID_FILTER`). Each item
+additionally carries its secret. Besides `secret`,
 `$select` on the collection may name only `reference`, `type` and
 `expires_at`; any other field with `secret` is **400** `SECRET_SELECT_FIELDS`.
 To manage credentials, list metadata without `secret` and read one secret per
@@ -373,7 +375,7 @@ carries the decrypted `secret`:
 
 Requires `read_secret` alone, evaluated per item: a record of a type or reference the caller may
 not `read_secret` is omitted, never reported. An expired item comes back with
-its metadata and without a secret, while one whose stored version the backend
+its `expires_at` in the past and without a secret, while one whose stored version the backend
 cannot return fails the whole request (**500**, as on a point read). Every
 returned secret is audited.
 
