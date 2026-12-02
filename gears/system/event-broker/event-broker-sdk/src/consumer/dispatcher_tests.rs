@@ -38,7 +38,7 @@ use crate::error::EventBrokerError;
 use crate::error::OffsetManagerError;
 use crate::gts::{EventV1, StoredPosition};
 use crate::ids::{ConsumerGroupId, SubscriptionId};
-use crate::models::EventType;
+use crate::models::{EventType, EventTypeQuery, Page};
 use crate::warn_capture::WarnCapture;
 use gts::{GtsIdPattern, GtsInstanceId, GtsTypeId};
 use tokio_util::sync::CancellationToken;
@@ -57,6 +57,25 @@ fn ginst(id: &str) -> GtsInstanceId {
 
 fn gpat(id: &str) -> GtsIdPattern {
     GtsIdPattern::try_new(id).expect("valid GTS pattern")
+}
+
+/// The event types a routing double answers a listing with: every id the query
+/// names resolves to `ORDERS_TOPIC`, and an ids-free query (the declared-topics
+/// prime) is answered with `ORDER_CREATED`, that topic's type.
+fn types_on_orders(query: &EventTypeQuery) -> Vec<EventType> {
+    let type_on = |id: &str| EventType {
+        id: gtype(id),
+        topic: ginst(ORDERS_TOPIC),
+        description: None,
+        allowed_subject_types: Vec::new(),
+        partition_key: "/source".to_owned(),
+        data_schema: serde_json::json!({}),
+    };
+    if query.ids.is_empty() {
+        vec![type_on(ORDER_CREATED)]
+    } else {
+        query.ids.iter().map(|id| type_on(id.as_ref())).collect()
+    }
 }
 
 // Valid GTS ids standing in for the routing tests' former short labels.
@@ -865,9 +884,21 @@ async fn a_stream_that_fails_before_its_first_frame_every_time_exhausts_the_rejo
     .await
     .expect("the run ends within the bound");
 
-    let Err(EventBrokerError::SubscriptionRecoveryExhausted { attempts, detail }) = result else {
+    let Err(EventBrokerError::SubscriptionRecoveryExhausted {
+        attempts,
+        detail,
+        last_error,
+    }) = result
+    else {
         panic!("expected SubscriptionRecoveryExhausted, got {result:?}");
     };
+    let Some(error) = last_error else {
+        panic!("expected the failed open as the last error, got None");
+    };
+    let EventBrokerError::Transport(text) = *error else {
+        panic!("expected the failed open as the last error, got {error:?}");
+    };
+    assert_eq!(text, "injected");
     assert_eq!(
         (attempts, detail.as_str()),
         (3, "max re-JOIN attempts exceeded")
@@ -904,9 +935,25 @@ async fn positions_not_set_on_every_open_exhausts_the_rejoin_budget() {
     .await
     .expect("the run ends within the bound");
 
-    let Err(EventBrokerError::SubscriptionRecoveryExhausted { attempts, detail }) = result else {
+    let Err(EventBrokerError::SubscriptionRecoveryExhausted {
+        attempts,
+        detail,
+        last_error,
+    }) = result
+    else {
         panic!("expected SubscriptionRecoveryExhausted, got {result:?}");
     };
+    let Some(error) = last_error else {
+        panic!("expected the refused open as the last error, got None");
+    };
+    let EventBrokerError::PositionsNotSet {
+        detail: source_detail,
+        ..
+    } = *error
+    else {
+        panic!("expected the refused open as the last error, got {error:?}");
+    };
+    assert_eq!(source_detail, "injected");
     assert_eq!(
         (attempts, detail.as_str()),
         (3, "max re-JOIN attempts exceeded")
@@ -943,9 +990,25 @@ async fn positions_not_set_as_every_first_item_exhausts_the_rejoin_budget() {
     .await
     .expect("the run ends within the bound");
 
-    let Err(EventBrokerError::SubscriptionRecoveryExhausted { attempts, detail }) = result else {
+    let Err(EventBrokerError::SubscriptionRecoveryExhausted {
+        attempts,
+        detail,
+        last_error,
+    }) = result
+    else {
         panic!("expected SubscriptionRecoveryExhausted, got {result:?}");
     };
+    let Some(error) = last_error else {
+        panic!("expected the refused open as the last error, got None");
+    };
+    let EventBrokerError::PositionsNotSet {
+        detail: source_detail,
+        ..
+    } = *error
+    else {
+        panic!("expected the refused open as the last error, got {error:?}");
+    };
+    assert_eq!(source_detail, "injected");
     assert_eq!(
         (attempts, detail.as_str()),
         (3, "max re-JOIN attempts exceeded")
@@ -1266,9 +1329,21 @@ async fn a_transactional_stream_that_fails_before_its_first_frame_every_time_exh
     .await
     .expect("the run ends within the bound");
 
-    let Err(EventBrokerError::SubscriptionRecoveryExhausted { attempts, detail }) = result else {
+    let Err(EventBrokerError::SubscriptionRecoveryExhausted {
+        attempts,
+        detail,
+        last_error,
+    }) = result
+    else {
         panic!("expected SubscriptionRecoveryExhausted, got {result:?}");
     };
+    let Some(error) = last_error else {
+        panic!("expected the failed open as the last error, got None");
+    };
+    let EventBrokerError::Transport(text) = *error else {
+        panic!("expected the failed open as the last error, got {error:?}");
+    };
+    assert_eq!(text, "injected");
     assert_eq!(
         (attempts, detail.as_str()),
         (3, "max transactional re-JOIN attempts exceeded")
@@ -1306,9 +1381,25 @@ async fn a_transactional_positions_not_set_on_every_open_exhausts_the_rejoin_bud
     .await
     .expect("the run ends within the bound");
 
-    let Err(EventBrokerError::SubscriptionRecoveryExhausted { attempts, detail }) = result else {
+    let Err(EventBrokerError::SubscriptionRecoveryExhausted {
+        attempts,
+        detail,
+        last_error,
+    }) = result
+    else {
         panic!("expected SubscriptionRecoveryExhausted, got {result:?}");
     };
+    let Some(error) = last_error else {
+        panic!("expected the refused open as the last error, got None");
+    };
+    let EventBrokerError::PositionsNotSet {
+        detail: source_detail,
+        ..
+    } = *error
+    else {
+        panic!("expected the refused open as the last error, got {error:?}");
+    };
+    assert_eq!(source_detail, "injected");
     assert_eq!(
         (attempts, detail.as_str()),
         (3, "max transactional re-JOIN attempts exceeded")
@@ -1346,9 +1437,25 @@ async fn a_transactional_positions_not_set_as_every_first_item_exhausts_the_rejo
     .await
     .expect("the run ends within the bound");
 
-    let Err(EventBrokerError::SubscriptionRecoveryExhausted { attempts, detail }) = result else {
+    let Err(EventBrokerError::SubscriptionRecoveryExhausted {
+        attempts,
+        detail,
+        last_error,
+    }) = result
+    else {
         panic!("expected SubscriptionRecoveryExhausted, got {result:?}");
     };
+    let Some(error) = last_error else {
+        panic!("expected the refused open as the last error, got None");
+    };
+    let EventBrokerError::PositionsNotSet {
+        detail: source_detail,
+        ..
+    } = *error
+    else {
+        panic!("expected the refused open as the last error, got {error:?}");
+    };
+    assert_eq!(source_detail, "injected");
     assert_eq!(
         (attempts, detail.as_str()),
         (3, "max transactional re-JOIN attempts exceeded")
@@ -1429,6 +1536,7 @@ fn recovery_exhausted() -> EventBrokerError {
     EventBrokerError::SubscriptionRecoveryExhausted {
         attempts: 7,
         detail: "injected".to_owned(),
+        last_error: None,
     }
 }
 
@@ -1448,9 +1556,18 @@ async fn a_recovery_exhausted_stream_open_ends_the_plain_run() {
     ))
     .await;
 
-    let Err(EventBrokerError::SubscriptionRecoveryExhausted { attempts, detail }) = result else {
+    let Err(EventBrokerError::SubscriptionRecoveryExhausted {
+        attempts,
+        detail,
+        last_error,
+    }) = result
+    else {
         panic!("expected SubscriptionRecoveryExhausted, got {result:?}");
     };
+    assert!(
+        last_error.is_none(),
+        "expected no cause as the last error, got {last_error:?}"
+    );
     assert_eq!(
         (attempts, detail.as_str()),
         (0, "stream open: recovery exhausted")
@@ -1479,9 +1596,26 @@ async fn a_recovery_exhausted_stream_open_rejoins_the_transactional_run() {
     ))
     .await;
 
-    let Err(EventBrokerError::SubscriptionRecoveryExhausted { attempts, detail }) = result else {
+    let Err(EventBrokerError::SubscriptionRecoveryExhausted {
+        attempts,
+        detail,
+        last_error,
+    }) = result
+    else {
         panic!("expected SubscriptionRecoveryExhausted, got {result:?}");
     };
+    let Some(error) = last_error else {
+        panic!("expected the refused open as the last error, got None");
+    };
+    let EventBrokerError::SubscriptionRecoveryExhausted {
+        attempts: source_attempts,
+        detail: source_detail,
+        ..
+    } = *error
+    else {
+        panic!("expected the refused open as the last error, got {error:?}");
+    };
+    assert_eq!((source_attempts, source_detail.as_str()), (7, "injected"));
     assert_eq!(
         (attempts, detail.as_str()),
         (3, "max transactional re-JOIN attempts exceeded")
@@ -1569,19 +1703,17 @@ impl BrokerStub for OneEventBroker {
         ])))
     }
 
-    async fn get_event_type(
+    async fn list_event_types(
         &self,
         _ctx: &SecurityContext,
-        id: &str,
-    ) -> Result<EventType, EventBrokerError> {
+        query: EventTypeQuery,
+    ) -> Result<Page<EventType>, EventBrokerError> {
         self.cancel_at_type_lookup.cancel();
-        Ok(EventType {
-            id: gtype(id),
-            topic: ginst(ORDERS_TOPIC),
-            description: None,
-            allowed_subject_types: Vec::new(),
-            partition_key: "/source".to_owned(),
-            data_schema: serde_json::json!({}),
+        Ok(Page {
+            items: types_on_orders(&query),
+            next_cursor: None,
+            prev_cursor: None,
+            limit: 25,
         })
     }
 }
@@ -1976,18 +2108,16 @@ impl BrokerStub for TwoEventsBroker {
         ])))
     }
 
-    async fn get_event_type(
+    async fn list_event_types(
         &self,
         _ctx: &SecurityContext,
-        id: &str,
-    ) -> Result<EventType, EventBrokerError> {
-        Ok(EventType {
-            id: gtype(id),
-            topic: ginst(ORDERS_TOPIC),
-            description: None,
-            allowed_subject_types: Vec::new(),
-            partition_key: "/source".to_owned(),
-            data_schema: serde_json::json!({}),
+        query: EventTypeQuery,
+    ) -> Result<Page<EventType>, EventBrokerError> {
+        Ok(Page {
+            items: types_on_orders(&query),
+            next_cursor: None,
+            prev_cursor: None,
+            limit: 25,
         })
     }
 }
@@ -3241,13 +3371,24 @@ async fn a_seek_that_fails_every_time_exhausts_the_rejoin_budget() {
     )
     .await;
 
-    let Err(EventBrokerError::SubscriptionRecoveryExhausted { attempts, detail }) = &run.result
+    let Err(EventBrokerError::SubscriptionRecoveryExhausted {
+        attempts,
+        detail,
+        last_error,
+    }) = &run.result
     else {
         panic!(
             "expected SubscriptionRecoveryExhausted, got {:?}",
             run.result
         );
     };
+    let Some(error) = last_error else {
+        panic!("expected the failed SEEK as the last error, got None");
+    };
+    let EventBrokerError::Transport(text) = error.as_ref() else {
+        panic!("expected the failed SEEK as the last error, got {error:?}");
+    };
+    assert_eq!(text, "injected");
     assert_eq!(
         (*attempts, detail.as_str()),
         (3, "max re-JOIN attempts exceeded")
@@ -3289,13 +3430,24 @@ async fn a_failed_first_seek_and_failed_opens_share_one_rejoin_budget() {
     )
     .await;
 
-    let Err(EventBrokerError::SubscriptionRecoveryExhausted { attempts, detail }) = &run.result
+    let Err(EventBrokerError::SubscriptionRecoveryExhausted {
+        attempts,
+        detail,
+        last_error,
+    }) = &run.result
     else {
         panic!(
             "expected SubscriptionRecoveryExhausted, got {:?}",
             run.result
         );
     };
+    let Some(error) = last_error else {
+        panic!("expected the failed open as the last error, got None");
+    };
+    let EventBrokerError::Transport(text) = error.as_ref() else {
+        panic!("expected the failed open as the last error, got {error:?}");
+    };
+    assert_eq!(text, "injected");
     assert_eq!(
         (*attempts, detail.as_str()),
         (3, "max re-JOIN attempts exceeded")
@@ -3378,13 +3530,24 @@ async fn a_rejoin_that_fails_every_time_exhausts_the_rejoin_budget() {
     )
     .await;
 
-    let Err(EventBrokerError::SubscriptionRecoveryExhausted { attempts, detail }) = &run.result
+    let Err(EventBrokerError::SubscriptionRecoveryExhausted {
+        attempts,
+        detail,
+        last_error,
+    }) = &run.result
     else {
         panic!(
             "expected SubscriptionRecoveryExhausted, got {:?}",
             run.result
         );
     };
+    let Some(error) = last_error else {
+        panic!("expected the failed re-JOIN as the last error, got None");
+    };
+    let EventBrokerError::Transport(text) = error.as_ref() else {
+        panic!("expected the failed re-JOIN as the last error, got {error:?}");
+    };
+    assert_eq!(text, "injected");
     assert_eq!(
         (*attempts, detail.as_str()),
         (3, "max re-JOIN attempts exceeded")
@@ -3512,9 +3675,21 @@ async fn a_rejoin_budget_spent_after_a_drain_leaves_the_drained_subscription_onc
     ))
     .await;
 
-    let Err(EventBrokerError::SubscriptionRecoveryExhausted { attempts, detail }) = result else {
+    let Err(EventBrokerError::SubscriptionRecoveryExhausted {
+        attempts,
+        detail,
+        last_error,
+    }) = result
+    else {
         panic!("expected SubscriptionRecoveryExhausted, got {result:?}");
     };
+    let Some(error) = last_error else {
+        panic!("expected the failed re-JOIN as the last error, got None");
+    };
+    let EventBrokerError::Transport(text) = *error else {
+        panic!("expected the failed re-JOIN as the last error, got {error:?}");
+    };
+    assert_eq!(text, "injected");
     assert_eq!(
         (attempts, detail.as_str()),
         (3, "max re-JOIN attempts exceeded")

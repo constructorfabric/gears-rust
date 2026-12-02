@@ -25,6 +25,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use event_broker::test_support::{EventBrokerHarness, StaticTypesRegistry};
 use event_broker_sdk::backend::{Partition, TopicPartition, Wait};
+use event_broker_sdk::models::{EventTypeQuery, TopicQuery};
 use event_broker_sdk::{
     Ack, ConsumerBuilder, ConsumerError, ConsumerGroupRef, Delivery, DirectProducer,
     EventBrokerError, EventHandler, EventPayload, EventV1, Fallback, GtsIdPattern, GtsInstanceId,
@@ -166,8 +167,17 @@ async fn broker_exposes_registered_order_topic_and_event_type() -> TestResult {
     let broker = harness.broker();
     let ctx = SecurityContext::anonymous();
 
-    let topics = broker.list_topics(&ctx).await?;
-    let event_type = broker.get_event_type(&ctx, ORDER_CREATED).await?;
+    let topics = broker.list_topics(&ctx, TopicQuery::new()).await?.items;
+    let event_type = broker
+        .list_event_types(
+            &ctx,
+            EventTypeQuery::new().id(GtsTypeId::try_new(ORDER_CREATED)?),
+        )
+        .await?
+        .items
+        .into_iter()
+        .next()
+        .ok_or("the registered order event type is not listed")?;
 
     // A topic reports the instance document's own values; an event type's topic
     // binding is a resolved trait, and `data_schema` is the payload contract

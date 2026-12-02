@@ -27,7 +27,7 @@ use crate::broker_stub::BrokerStub;
 use crate::error::EventBrokerError;
 use crate::gts::{EventMeta, EventV1};
 use crate::ids::ProducerId;
-use crate::models::{EventType, ResetScope, Topic};
+use crate::models::{EventType, EventTypeQuery, Page, ResetScope, Topic, TopicQuery};
 use crate::sdk::EventBrokerSdk;
 
 use super::direct::{
@@ -524,8 +524,12 @@ impl BrokerStub for RecordingBroker {
         }
         Ok(())
     }
-    async fn list_topics(&self, _ctx: &SecurityContext) -> Result<Vec<Topic>, EventBrokerError> {
-        Ok(vec![
+    async fn list_topics(
+        &self,
+        _ctx: &SecurityContext,
+        query: TopicQuery,
+    ) -> Result<Page<Topic>, EventBrokerError> {
+        let topics = vec![
             Topic {
                 id: GtsInstanceId::try_new(TOPIC).expect("a valid topic id"),
                 description: "orders".to_owned(),
@@ -536,19 +540,27 @@ impl BrokerStub for RecordingBroker {
                 description: "invoices".to_owned(),
                 retention: None,
             },
-        ])
+        ];
+        let items = if query.ids.is_empty() {
+            topics
+        } else {
+            topics
+                .into_iter()
+                .filter(|topic| query.ids.iter().any(|id| id == &topic.id))
+                .collect()
+        };
+        Ok(Page {
+            items,
+            next_cursor: None,
+            prev_cursor: None,
+            limit: 25,
+        })
     }
     async fn list_event_types(
         &self,
         _ctx: &SecurityContext,
-    ) -> Result<Vec<EventType>, EventBrokerError> {
-        Ok(Self::event_types())
-    }
-    async fn get_event_type(
-        &self,
-        _ctx: &SecurityContext,
-        id: &str,
-    ) -> Result<EventType, EventBrokerError> {
+        query: EventTypeQuery,
+    ) -> Result<Page<EventType>, EventBrokerError> {
         self.event_type_lookups.fetch_add(1, Ordering::SeqCst);
         let gate = self.lookup_hold.lock().expect("lookup hold lock").take();
         if let Some(gate) = gate {
@@ -556,13 +568,21 @@ impl BrokerStub for RecordingBroker {
             // A dropped sender releases the call too.
             let _ = gate.await;
         }
-        Self::event_types()
-            .into_iter()
-            .find(|event_type| event_type.id == id)
-            .ok_or_else(|| EventBrokerError::EventTypeUnknown {
-                event_type: id.to_owned(),
-                detail: "not served".to_owned(),
-            })
+        let types = Self::event_types();
+        let items = if query.ids.is_empty() {
+            types
+        } else {
+            types
+                .into_iter()
+                .filter(|event_type| query.ids.iter().any(|id| id == &event_type.id))
+                .collect()
+        };
+        Ok(Page {
+            items,
+            next_cursor: None,
+            prev_cursor: None,
+            limit: 25,
+        })
     }
 }
 

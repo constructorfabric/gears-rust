@@ -1191,7 +1191,8 @@ export EB_E2E_TARGET_DIR := $(if $(filter @/%,$(firstword @$(value CARGO_TARGET_
 EB_E2E_BUILD_DIR := $(if $(or $(findstring {,$(EB_E2E_TARGET_DIR)),$(findstring },$(EB_E2E_TARGET_DIR))),,CARGO_BUILD_BUILD_DIR="$${CARGO_BUILD_BUILD_DIR:-$$EB_E2E_TARGET_DIR}")
 EB_E2E_BROKER := "$$EB_E2E_TARGET_DIR/eb-e2e/cf-gears-event-broker-server"
 EB_E2E_EXECUTABLES := E2E_BINARY=$(EB_E2E_BROKER) \
-	E2E_FLIGHT_CONTROL_BINARY="$$EB_E2E_TARGET_DIR/debug/test-flight-control"
+	E2E_FLIGHT_CONTROL_BINARY="$$EB_E2E_TARGET_DIR/debug/test-flight-control" \
+	EVENTCTL_BINARY="$$EB_E2E_TARGET_DIR/debug/eventctl"
 EB_E2E_REMOTE_CORE := "$$EB_E2E_TARGET_DIR/eb-e2e/remote-core/debug/test-flight-control"
 
 .PHONY: e2e-event-broker-build
@@ -1200,6 +1201,8 @@ e2e-event-broker-build:
 		-p cf-gears-event-broker-server --bin cf-gears-event-broker-server --features e2e-flight-control
 	cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR" \
 		-p test-flight-control --bin test-flight-control --features event-broker
+	cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR" \
+		-p cf-gears-event-broker-cli --bin eventctl
 	# Keep the launcher path stable across Cargo builds.
 	set -e; \
 		dir="$$EB_E2E_TARGET_DIR/eb-e2e"; \

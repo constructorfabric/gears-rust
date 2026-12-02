@@ -586,15 +586,6 @@ pub trait IngestService: Send + Sync {
         ctx: &SecurityContext,
         select: &Selection<'_, EventType>,
     ) -> Result<Vec<EventType>, DomainError>;
-
-    /// One registered event type the caller may read, as
-    /// [`list_event_types`](Self::list_event_types) decides it; `None` when
-    /// `id` is not registered or the caller may not read it.
-    async fn get_event_type(
-        &self,
-        ctx: &SecurityContext,
-        id: &GtsTypeId,
-    ) -> Result<Option<EventType>, DomainError>;
 }
 
 /// Producer identity/ownership bookkeeping - separate from the
@@ -1491,22 +1482,6 @@ where
             consumable.contains(&event_type.topic) || producible.next().unwrap_or(false)
         });
         Ok(event_types)
-    }
-
-    async fn get_event_type(
-        &self,
-        ctx: &SecurityContext,
-        id: &GtsTypeId,
-    ) -> Result<Option<EventType>, DomainError> {
-        let Some(event_type) = self.spec_manager.get_event_type(id).await? else {
-            return Ok(None);
-        };
-        let access = self.metadata_access(ctx);
-        if access.may_consume(&event_type.topic).await? || access.may_produce(id).await? {
-            Ok(Some(event_type))
-        } else {
-            Ok(None)
-        }
     }
 }
 

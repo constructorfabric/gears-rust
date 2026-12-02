@@ -23,8 +23,8 @@ use event_broker_sdk::error::EventBrokerError;
 use event_broker_sdk::gts::{EventMeta, EventV1};
 use event_broker_sdk::ids::{ConsumerGroupId, ProducerId, SubscriptionId};
 use event_broker_sdk::models::{
-    ConsumerGroup, ConsumerGroupQuery, CreateConsumerGroupRequest, EventType, Page, PartitionRange,
-    ResetScope, Subscription, Topic, TopicSegment,
+    ConsumerGroup, ConsumerGroupQuery, CreateConsumerGroupRequest, EventType, EventTypeQuery, Page,
+    PartitionRange, ResetScope, Subscription, Topic, TopicQuery, TopicSegment,
 };
 use event_broker_sdk::producer::ProducerMode;
 use toolkit_security::SecurityContext;
@@ -361,8 +361,12 @@ impl EventBrokerApi for FaultInjectingBroker {
         self.inner.seek(ctx, id, topology_version, positions).await
     }
 
-    async fn list_topics(&self, ctx: &SecurityContext) -> Result<Vec<Topic>, EventBrokerError> {
-        self.inner.list_topics(ctx).await
+    async fn list_topics(
+        &self,
+        ctx: &SecurityContext,
+        query: TopicQuery,
+    ) -> Result<Page<Topic>, EventBrokerError> {
+        self.inner.list_topics(ctx, query).await
     }
 
     async fn list_topic_segments(
@@ -380,15 +384,8 @@ impl EventBrokerApi for FaultInjectingBroker {
     async fn list_event_types(
         &self,
         ctx: &SecurityContext,
-    ) -> Result<Vec<EventType>, EventBrokerError> {
-        self.inner.list_event_types(ctx).await
-    }
-
-    async fn get_event_type(
-        &self,
-        ctx: &SecurityContext,
-        id: &str,
-    ) -> Result<EventType, EventBrokerError> {
-        self.inner.get_event_type(ctx, id).await
+        query: EventTypeQuery,
+    ) -> Result<Page<EventType>, EventBrokerError> {
+        self.inner.list_event_types(ctx, query).await
     }
 }
