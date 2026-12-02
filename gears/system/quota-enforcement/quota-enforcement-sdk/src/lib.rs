@@ -23,6 +23,11 @@
 //! storage contract in `testing`.
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+// The plugin specs are local declarations: quota-enforcement publishes them
+// (`gts_publication(crates = [quota_enforcement_sdk])`), and a registry in
+// another process gets them only that way.
+toolkit_gts::declare_gts_inventory!();
+
 pub mod bulk;
 pub mod client;
 pub mod engine;

@@ -9,7 +9,8 @@
 //!
 //! The quota subject and metric types belong to the quota resolver SDK.
 
-use toolkit_gts::{PluginV1, gts_id, gts_type_schema};
+use toolkit_gts::local::gts_type_schema;
+use toolkit_gts::{PluginV1, gts_id};
 
 /// GTS resource type for Quota records (declarative caps).
 pub const QUOTA_RESOURCE: &str = gts_id!("cf.core.qe.quota.v1~");

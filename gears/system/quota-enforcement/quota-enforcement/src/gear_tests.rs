@@ -34,9 +34,8 @@ use crate::domain::notifications::DeliveryLifecycle;
 use crate::domain::{Dependency, DomainError, ReadinessState};
 use crate::test_support::{
     ClusterFixture, FailingPdp, OtherProfile, PermitTenantsPdp, USER_SUBJECT_TYPE,
-    ctx as security_ctx, hub_with_registry, in_process_registry, plugin_instance_document,
-    register_pdp, register_sink, register_storage, sink_instance, storage_instance, tenant,
-    wire_cluster, wire_cluster_with,
+    ctx as security_ctx, hub_with_documents, plugin_instance_document, register_pdp, register_sink,
+    register_storage, sink_instance, storage_instance, tenant, wire_cluster, wire_cluster_with,
 };
 
 struct StaticConfigProvider {
@@ -108,8 +107,8 @@ fn environment(
 }
 
 /// [`environment`] with the given PDP double registered as the client. The
-/// legacy types registry is the real in-process one holding the storage plugin
-/// instance; the platform registry holds the metric and subject type fixtures.
+/// platform registry holds the storage plugin instance and the metric and
+/// subject type fixtures; no legacy registry client is registered.
 fn environment_with_pdp(
     with_storage_client: bool,
     cluster: ClusterBinding,
@@ -117,7 +116,7 @@ fn environment_with_pdp(
 ) -> (Arc<ClientHub>, Arc<InMemoryStorage>, ClusterFixture) {
     let storage_fixture = storage_instance("cf.core._.qe_db_storage.v1", "acme", 100);
     let documents = vec![plugin_instance_document(&storage_fixture)];
-    let hub = hub_with_registry(in_process_registry(documents));
+    let hub = hub_with_documents(documents);
     register_pdp(&hub, pdp);
     let storage = Arc::new(InMemoryStorage::new());
     if with_storage_client {
@@ -323,18 +322,41 @@ async fn commit_one_event(
 
 /// The published SQL storage plugin's context: its config and an in-memory
 /// `SQLite` database with its migrations applied.
+fn sql_plugin_config() -> StaticConfigProvider {
+    StaticConfigProvider {
+        root: json!({ "quota-enforcement-storage-plugin": { "config": { "vendor": "acme" } } }),
+    }
+}
+
+/// What the runtime publishes for the SQL plugin: its instance. Seed it into
+/// the registry, as admission would, so the gear can select it.
+fn sql_plugin_documents() -> Vec<serde_json::Value> {
+    StoragePluginGear::default()
+        .descriptor()
+        .build_gts_manifest(&sql_plugin_config())
+        .expect("SQL plugin manifest")
+        .documents()
+        .iter()
+        .map(|(_, document)| document.clone())
+        .collect()
+}
+
 async fn sql_plugin_ctx(hub: Arc<ClientHub>) -> GearCtx {
     use quota_enforcement_storage_plugin::infra::storage::Migrator;
     use sea_orm_migration::MigratorTrait as _;
 
-    let cfg = json!({ "quota-enforcement-storage-plugin": { "config": { "vendor": "acme" } } });
+    let manifest = StoragePluginGear::default()
+        .descriptor()
+        .build_gts_manifest(&sql_plugin_config())
+        .expect("SQL plugin manifest");
     let ctx = GearCtx::new(
         StoragePluginGear::MODULE_NAME,
         Uuid::from_u128(2),
-        Arc::new(StaticConfigProvider { root: cfg }),
+        Arc::new(sql_plugin_config()),
         hub,
         CancellationToken::new(),
-    );
+    )
+    .with_gts_publication_manifest_for_test(Arc::new(manifest));
     let opts = toolkit_db::ConnectOpts {
         max_conns: Some(1),
         min_conns: Some(1),
@@ -352,8 +374,9 @@ async fn sql_plugin_ctx(hub: Arc<ClientHub>) -> GearCtx {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serve_delivers_what_the_published_sql_plugin_commits_to_a_registered_sink() {
     let sink_fixture = sink_instance("cf.core._.qe_sink_audit.v1", "acme");
-    let documents = vec![plugin_instance_document(&sink_fixture)];
-    let hub = hub_with_registry(in_process_registry(documents));
+    let mut documents = vec![plugin_instance_document(&sink_fixture)];
+    documents.extend(sql_plugin_documents());
+    let hub = hub_with_documents(documents);
     register_pdp(
         &hub,
         Arc::new(PermitTenantsPdp::new(vec![tenant().as_uuid()])),
@@ -716,7 +739,7 @@ impl AuthZResolverApi for NarrowingPdp {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bulk_envelope_over_the_sql_plugin_replays_only_while_its_targets_stay_visible() {
-    let hub = hub_with_registry(in_process_registry(Vec::new()));
+    let hub = hub_with_documents(sql_plugin_documents());
     let pdp = Arc::new(NarrowingPdp {
         narrowed: std::sync::atomic::AtomicBool::new(false),
     });
@@ -825,7 +848,7 @@ async fn a_bulk_envelope_over_the_sql_plugin_replays_only_while_its_targets_stay
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_debit_over_the_sql_plugin_traces_admission_and_evaluation_under_the_operation() {
-    let hub = hub_with_registry(in_process_registry(Vec::new()));
+    let hub = hub_with_documents(sql_plugin_documents());
     register_pdp(
         &hub,
         Arc::new(PermitTenantsPdp::new(vec![tenant().as_uuid()])),
@@ -1036,7 +1059,7 @@ async fn bulk_step_spans(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bulk_envelopes_over_the_sql_plugin_open_the_same_spans_for_one_item_and_for_ten() {
-    let hub = hub_with_registry(in_process_registry(Vec::new()));
+    let hub = hub_with_documents(sql_plugin_documents());
     register_pdp(
         &hub,
         Arc::new(PermitTenantsPdp::new(vec![tenant().as_uuid()])),
@@ -1140,7 +1163,7 @@ where
 #[ignore = "timing harness, run on demand"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn span_overhead_over_the_sql_plugin() {
-    let hub = hub_with_registry(in_process_registry(Vec::new()));
+    let hub = hub_with_documents(sql_plugin_documents());
     register_pdp(
         &hub,
         Arc::new(PermitTenantsPdp::new(vec![tenant().as_uuid()])),
@@ -1442,8 +1465,18 @@ async fn init_binds_the_resolver_plugin_to_its_published_instance() {
         100,
     )
     .expect("instance");
+    let instances: Vec<_> = manifest
+        .documents()
+        .iter()
+        .filter(|(gts_id, _)| {
+            gts_id
+                .as_ref()
+                .starts_with(<QuotaResolverPluginSpecV1 as gts::GtsSchema>::TYPE_ID)
+        })
+        .cloned()
+        .collect();
     assert_eq!(
-        manifest.documents(),
+        instances,
         [(
             types_registry_sdk::GtsId::try_new(id.as_ref()).expect("id"),
             document
@@ -1481,7 +1514,38 @@ fn the_resolver_plugin_instance_takes_vendor_and_priority_from_the_config() {
         .build_gts_manifest(&config)
         .expect("manifest");
 
-    let (_, document) = &manifest.documents()[0];
+    let (_, document) = manifest
+        .documents()
+        .iter()
+        .find(|(gts_id, _)| {
+            gts_id.as_ref().starts_with(
+                <quota_resolver_sdk::QuotaResolverPluginSpecV1 as gts::GtsSchema>::TYPE_ID,
+            )
+        })
+        .expect("the resolver plugin instance");
     assert_eq!(document["vendor"], json!("acme"));
     assert_eq!(document["priority"], json!(7));
+}
+
+/// The manifest carries the SDK's plugin specs, so a registry in another
+/// process (without the QE SDK linked) can admit the plugins' instances.
+#[test]
+fn the_manifest_publishes_the_sdk_plugin_specs() {
+    use quota_enforcement_sdk::{QuotaEnforcementStoragePluginSpecV1, QuotaNotificationSinkSpecV1};
+
+    let manifest = QuotaEnforcementGear::default()
+        .descriptor()
+        .build_gts_manifest(&StaticConfigProvider { root: json!({}) })
+        .expect("manifest");
+    let ids: Vec<&str> = manifest
+        .documents()
+        .iter()
+        .map(|(gts_id, _)| gts_id.as_ref())
+        .collect();
+    for spec in [
+        <QuotaEnforcementStoragePluginSpecV1 as gts::GtsSchema>::TYPE_ID,
+        <QuotaNotificationSinkSpecV1 as gts::GtsSchema>::TYPE_ID,
+    ] {
+        assert!(ids.contains(&spec), "{spec} is published: {ids:?}");
+    }
 }

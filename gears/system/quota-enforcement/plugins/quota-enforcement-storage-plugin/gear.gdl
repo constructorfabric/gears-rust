@@ -5,10 +5,12 @@ gdl_version = "1.0"
 # Gearbox product metadata for the quota-enforcement storage plugin.
 #
 # Fills quota-enforcement's storage point. The point is declared by
-# `implements`; this plugin's vendor and priority are read from source.
+# `implements`; this plugin's vendor and priority are read from source. Its
+# instance is published by the runtime (`gts_publication`), so it links no
+# registry gear.
 
 gear(
-    deps = ["types-registry"],
+    deps = [],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/system/quota-enforcement/plugins/quota-enforcement-storage-plugin"),
     maturity = "experimental",
     name = "Quota Enforcement Storage Plugin",

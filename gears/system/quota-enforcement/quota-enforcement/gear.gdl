@@ -11,9 +11,14 @@ gdl_version = "1.0"
 # `storage_vendor`, and it registers itself as the quota-resolver's backend,
 # the `implements` below; its `resolver_plugin` config holds the vendor and
 # priority that registration carries.
+#
+# The registry is consumed, not a colocated dep: it may run in another process.
+
+TR_SDK = cargo(crate_name = "cf-gears-types-registry-sdk", lib = "types_registry_sdk", path = "../../types-registry/types-registry-sdk", features = ["rest-client"])
 
 gear(
-    deps = ["authz-resolver", "types-registry"],
+    deps = ["authz-resolver"],
+    consumes = [consume(contract = "PlatformTypesRegistryApi", rust = "types_registry_sdk::PlatformTypesRegistryApi", sdk = TR_SDK)],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/system/quota-enforcement/quota-enforcement"),
     maturity = "experimental",
     implementation = "in-progress",
