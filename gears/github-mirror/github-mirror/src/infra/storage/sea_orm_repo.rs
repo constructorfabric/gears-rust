@@ -5,8 +5,8 @@ use chrono::Utc;
 use strum::IntoEnumIterator;
 
 use crate::domain::ports::github::{
-    ActionsListing, CommitDetail, CommitListing, GithubTokenSecret, IssueDetail, IssueListing,
-    Listing, ListingCompleteness, MetadataListing, PullDetail, PullListing,
+    ActionsListing, CommitDetail, CommitListing, IssueDetail, IssueListing, Listing,
+    ListingCompleteness, MetadataListing, PullDetail, PullListing,
 };
 use crate::domain::repo::{PageWindow, SyncWriter};
 use crate::domain::service::DbProvider;
@@ -5868,13 +5868,6 @@ fn parse_stored<T: std::str::FromStr>(kind: &str, raw: &str) -> Result<T, Domain
     })
 }
 
-fn stored_token_secret(tenant_id: Option<Uuid>, key: Option<String>) -> Option<GithubTokenSecret> {
-    Some(GithubTokenSecret {
-        tenant_id: tenant_id?,
-        key: key?,
-    })
-}
-
 fn repo_sync_status_active_model(
     tenant_id: Uuid,
     r: &RepoSyncStatusRecord,
@@ -5886,10 +5879,7 @@ fn repo_sync_status_active_model(
         status: ActiveValue::Set(r.status.as_str().to_owned()),
         last_session_id: ActiveValue::Set(r.last_session_id),
         last_synced_at: ActiveValue::Set(r.last_synced_at.clone()),
-        token_secret_tenant_id: ActiveValue::Set(
-            r.github_token_secret.as_ref().map(|s| s.tenant_id),
-        ),
-        token_secret_key: ActiveValue::Set(r.github_token_secret.as_ref().map(|s| s.key.clone())),
+        credential_key: ActiveValue::Set(r.credential_key.clone()),
     }
 }
 
@@ -5903,7 +5893,7 @@ impl TryFrom<repo_sync_status::Model> for RepoSyncStatusRecord {
             status: parse_stored("repository run status", &m.status)?,
             last_session_id: m.last_session_id,
             last_synced_at: m.last_synced_at,
-            github_token_secret: stored_token_secret(m.token_secret_tenant_id, m.token_secret_key),
+            credential_key: m.credential_key,
         })
     }
 }
@@ -5926,8 +5916,7 @@ impl RepoSyncStatusRepository for SeaOrmRepoSyncStatusRepository {
             repo_sync_status::Column::Status,
             repo_sync_status::Column::LastSessionId,
             repo_sync_status::Column::LastSyncedAt,
-            repo_sync_status::Column::TokenSecretTenantId,
-            repo_sync_status::Column::TokenSecretKey,
+            repo_sync_status::Column::CredentialKey,
         ])
         .map_err(map_scope_error)?;
 
@@ -5992,6 +5981,30 @@ impl RepoSyncStatusRepository for SeaOrmRepoSyncStatusRepository {
             update = update.col_expr(repo_sync_status::Column::RepoId, Expr::value(repo_id));
         }
         let result = update.exec(&conn).await.map_err(map_scope_error)?;
+        Ok(result.rows_affected > 0)
+    }
+
+    async fn bind_credential(
+        &self,
+        scope: &AccessScope,
+        repo_full_name: &str,
+        credential_key: Option<&str>,
+    ) -> Result<bool, DomainError> {
+        let conn = self.db.conn()?;
+        let result = RepoSyncStatusEntity::update_many()
+            .secure()
+            .scope_with(scope)
+            .filter(
+                sea_orm::Condition::all()
+                    .add(repo_sync_status::Column::RepoFullName.eq(repo_full_name)),
+            )
+            .col_expr(
+                repo_sync_status::Column::CredentialKey,
+                Expr::value(credential_key.map(ToOwned::to_owned)),
+            )
+            .exec(&conn)
+            .await
+            .map_err(map_scope_error)?;
         Ok(result.rows_affected > 0)
     }
 
@@ -6309,11 +6322,8 @@ fn active_sync_model(
         owner_id: ActiveValue::Set(r.owner_id),
         scope_json: ActiveValue::Set(stored_scope_json(r)?),
         since: ActiveValue::Set(r.since.map(|at| at.to_rfc3339())),
+        credential_key: ActiveValue::Set(r.credential_key.clone()),
         updated_at: ActiveValue::Set(r.updated_at.clone()),
-        token_secret_tenant_id: ActiveValue::Set(
-            r.github_token_secret.as_ref().map(|s| s.tenant_id),
-        ),
-        token_secret_key: ActiveValue::Set(r.github_token_secret.as_ref().map(|s| s.key.clone())),
     })
 }
 
@@ -6341,8 +6351,8 @@ impl TryFrom<active_syncs::Model> for ActiveSyncRecord {
             owner_id: m.owner_id,
             scope,
             since,
+            credential_key: m.credential_key,
             updated_at: m.updated_at,
-            github_token_secret: stored_token_secret(m.token_secret_tenant_id, m.token_secret_key),
         })
     }
 }
@@ -6430,16 +6440,12 @@ impl ActiveSyncRepository for SeaOrmActiveSyncRepository {
                 Expr::value(record.since.map(|at| at.to_rfc3339())),
             )
             .col_expr(
+                active_syncs::Column::CredentialKey,
+                Expr::value(record.credential_key.clone()),
+            )
+            .col_expr(
                 active_syncs::Column::UpdatedAt,
                 Expr::value(record.updated_at.clone()),
-            )
-            .col_expr(
-                active_syncs::Column::TokenSecretTenantId,
-                Expr::value(record.github_token_secret.as_ref().map(|s| s.tenant_id)),
-            )
-            .col_expr(
-                active_syncs::Column::TokenSecretKey,
-                Expr::value(record.github_token_secret.as_ref().map(|s| s.key.clone())),
             )
             .exec(&conn)
             .await

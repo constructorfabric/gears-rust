@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use tokio_util::sync::CancellationToken;
 use toolkit_macros::domain_model;
-use toolkit_security::{AccessScope, SecurityContext};
+use toolkit_security::AccessScope;
 
 use crate::domain::error::DomainError;
 use crate::domain::repo::{
@@ -22,26 +22,6 @@ use crate::domain::scope::ScopeConfig;
 use crate::domain::sync::telemetry::SessionTelemetry;
 
 pub const SHARED_CACHE_PARTITION: uuid::Uuid = uuid::Uuid::nil();
-
-#[domain_model]
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GithubTokenSecret {
-    pub tenant_id: uuid::Uuid,
-    pub key: String,
-}
-
-#[async_trait]
-pub trait GithubPortFactory: Send + Sync {
-    /// # Errors
-    /// `Internal` when the caller cannot read the secret or a client for it
-    /// cannot be built.
-    async fn with_token_secret(
-        &self,
-        ctx: &SecurityContext,
-        secret: &GithubTokenSecret,
-    ) -> Result<Arc<dyn GithubPort>, DomainError>;
-}
 
 /// How much of a sync ignores what earlier runs stored (PRD §5.2 force mode).
 #[domain_model]
@@ -114,7 +94,6 @@ pub struct FetchOptions {
     /// Tasks in flight inside this run, when the caller narrows the gear's
     /// `max_concurrent_tasks` for it.
     pub max_concurrent_tasks: Option<std::num::NonZeroUsize>,
-    pub github_token_secret: Option<GithubTokenSecret>,
 }
 
 /// A top-level listing the sync can reconcile deletions for.

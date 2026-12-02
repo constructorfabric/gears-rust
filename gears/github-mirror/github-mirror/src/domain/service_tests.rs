@@ -131,8 +131,8 @@ fn job(telemetry_file: Option<&str>) -> SyncJob {
         since: None,
         telemetry_file: telemetry_file.map(ToOwned::to_owned),
         max_concurrent_tasks: None,
-        github_token_secret: None,
         access_scope: toolkit_security::AccessScope::default(),
+        credential: crate::domain::service::SyncCredential::default(),
         claim: None,
     }
 }

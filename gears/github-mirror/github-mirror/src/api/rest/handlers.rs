@@ -19,11 +19,12 @@ use url::form_urlencoded;
 
 use crate::api::rest::routes::ConcreteService;
 use crate::domain::error::DomainError;
-use crate::domain::ports::github::{ForceMode, GithubTokenSecret};
+use crate::domain::ports::github::ForceMode;
 use crate::domain::repo::{
     IssueState, ListingDirection, ListingFilter, ListingSort, PageWindow, RepoRunStatus,
 };
 use crate::domain::scope::{CollectionMode, ScopeConfig, SyncScope};
+use crate::domain::service::{CredentialRef, SyncRequest};
 use crate::domain::validate::{validate_commit_sha, validate_repo_path};
 
 use super::dto::{
@@ -76,34 +77,16 @@ pub struct SyncQuery {
     /// RFC3339 instant; closed issues and pull requests older than this are
     /// not collected.
     pub since: Option<String>,
-    /// Tenant that owns the credential-store secret holding the GitHub token
-    /// for this sync; given together with `github_token_secret_key`.
-    pub github_token_secret_tenant_id: Option<uuid::Uuid>,
-    /// Name of the credential-store secret holding the GitHub token for this
-    /// sync. Without it the sync calls GitHub with no token.
-    pub github_token_secret_key: Option<String>,
+    /// Credential-store key of the GitHub token this sync reads with
+    /// (gears-rust#5970). Omit to keep the credential the repository is
+    /// bound to, or to sync without a token.
+    pub credential_key: Option<String>,
+    /// Tenant of `credential_key`; defaults to the caller's own, and no
+    /// other is accepted.
+    pub credential_tenant_id: Option<uuid::Uuid>,
 }
 
 impl SyncQuery {
-    fn github_token_secret(&self) -> Result<Option<GithubTokenSecret>, DomainError> {
-        match (
-            self.github_token_secret_tenant_id,
-            self.github_token_secret_key.as_deref(),
-        ) {
-            (None, None) => Ok(None),
-            (Some(tenant_id), Some(key)) => Ok(Some(GithubTokenSecret {
-                tenant_id,
-                key: key.to_owned(),
-            })),
-            _ => Err(DomainError::Validation {
-                field: "github_token_secret_key".to_owned(),
-                message: "`github_token_secret_tenant_id` and `github_token_secret_key` are \
-                          given together or not at all"
-                    .to_owned(),
-            }),
-        }
-    }
-
     /// The scope this request asks for, or `None` to use the gear's default.
     ///
     /// # Errors
@@ -131,6 +114,24 @@ impl SyncQuery {
             scope.collection.timeline = CollectionMode::parse(mode)?;
         }
         Ok(Some(scope))
+    }
+
+    /// The credential this request names.
+    ///
+    /// # Errors
+    /// `Validation` when a tenant is given without a key.
+    fn credential(&self, ctx: &SecurityContext) -> Result<Option<CredentialRef>, DomainError> {
+        match (&self.credential_key, self.credential_tenant_id) {
+            (Some(key), tenant_id) => Ok(Some(CredentialRef {
+                tenant_id: tenant_id.unwrap_or_else(|| ctx.subject_tenant_id()),
+                key: key.clone(),
+            })),
+            (None, Some(_)) => Err(DomainError::Validation {
+                field: "credential_tenant_id".to_owned(),
+                message: "names the tenant of `credential_key`, which is missing".to_owned(),
+            }),
+            (None, None) => Ok(None),
+        }
     }
 
     /// # Errors
@@ -451,23 +452,17 @@ pub async fn sync_repository(
     Query(query): Query<SyncQuery>,
 ) -> ApiResult<(StatusCode, JsonBody<SyncAcceptedDto>)> {
     validate_repo_path(&owner, &name)?;
-    let scope = query.scope(svc.default_scope())?;
-    let since = query.since()?;
-    let github_token_secret = query.github_token_secret()?;
-    let queued = svc
-        .enqueue_sync_with_token_secret(
-            &ctx,
-            &owner,
-            &name,
-            scope,
-            ForceMode::from_flags(
-                query.force.unwrap_or(false),
-                query.force_full.unwrap_or(false),
-            ),
-            since,
-            github_token_secret,
-        )
-        .await?;
+    let request = SyncRequest {
+        scope: query.scope(svc.default_scope())?,
+        force: ForceMode::from_flags(
+            query.force.unwrap_or(false),
+            query.force_full.unwrap_or(false),
+        ),
+        since: query.since()?,
+        credential: query.credential(&ctx)?,
+        ..SyncRequest::default()
+    };
+    let queued = svc.enqueue_sync_with(&ctx, &owner, &name, request).await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(SyncAcceptedDto {

@@ -15,8 +15,8 @@ use credstore_sdk::{
 };
 use figment::Figment;
 use figment::providers::Serialized;
-use github_mirror::domain::ports::github::{ForceMode, GithubTokenSecret};
-use github_mirror::domain::service::{Service, SyncRequest};
+use github_mirror::domain::ports::github::ForceMode;
+use github_mirror::domain::service::{CredentialRef, Service, SyncRequest};
 use serde_json::Value;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -331,7 +331,7 @@ async fn execute(
     command: Command,
     platform_token: &SecretString,
     tenant_id: Option<Uuid>,
-    github_token: Option<(&GithubTokenSecret, &SecretString)>,
+    github_token: Option<(&CredentialRef, &SecretString)>,
     database_file: Option<&Path>,
 ) -> Result<Value> {
     let service = runtime.service().await?;
@@ -347,7 +347,7 @@ async fn execute(
     if let Some((secret, token)) = github_token {
         runtime.save_github_token(&ctx, secret, token).await?;
     }
-    let github_token_secret = github_token.map(|(secret, _)| secret);
+    let credential = github_token.map(|(secret, _)| secret);
     match command {
         Command::Sync {
             repo,
@@ -368,7 +368,7 @@ async fn execute(
                 &commands::SyncFlags {
                     force: ForceMode::from_flags(force, force_full),
                     max_concurrent,
-                    github_token_secret,
+                    credential,
                     since: since.as_deref(),
                     include: include.as_deref(),
                     exclude: exclude.as_deref(),
@@ -388,7 +388,7 @@ async fn execute(
         } => {
             let request = SyncRequest {
                 force: ForceMode::from_flags(force, force_full),
-                github_token_secret: github_token_secret.cloned(),
+                credential: credential.cloned(),
                 ..SyncRequest::default()
             };
             commands::sync(&service, &ctx, &repo, request, database_file).await
@@ -419,9 +419,7 @@ async fn execute(
         }
         Command::Status { repo } => commands::status(&service, &ctx, &repo, database_file).await,
         Command::ClearCache { repo } => commands::clear_cache(&service, &ctx, &repo).await,
-        Command::CheckRateLimit => {
-            commands::check_rate_limit(&service, &ctx, github_token_secret).await
-        }
+        Command::CheckRateLimit => commands::check_rate_limit(&service, &ctx, credential).await,
     }
 }
 
@@ -496,7 +494,7 @@ impl Runtime {
     async fn save_github_token(
         &self,
         ctx: &SecurityContext,
-        secret: &GithubTokenSecret,
+        secret: &CredentialRef,
         token: &SecretString,
     ) -> Result<()> {
         let credstore = self

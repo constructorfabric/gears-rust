@@ -10,12 +10,12 @@ use github_mirror::api::rest::dto::{
     RepoSyncStatusDto, ReviewCommentDto, ReviewDto, ReviewThreadDto, SyncSessionDto,
     SyncSummaryDto, WorkflowRunDto,
 };
-use github_mirror::domain::ports::github::{ForceMode, GithubTokenSecret};
+use github_mirror::domain::ports::github::ForceMode;
 use github_mirror::domain::repo::{
     ListingFilter, PageWindow, RepoSyncStatusRecord, SyncSessionRecord,
 };
 use github_mirror::domain::scope::{CollectionMode, SyncScope};
-use github_mirror::domain::service::{Service, SyncRequest};
+use github_mirror::domain::service::{CredentialRef, Service, SyncRequest};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use toolkit_odata::{CursorV1, ODataQuery};
@@ -70,7 +70,7 @@ pub struct SyncFlags<'a> {
     /// Tasks in flight inside this sync.
     pub max_concurrent: Option<NonZeroUsize>,
     /// The credential-store secret that holds the GitHub token for this sync.
-    pub github_token_secret: Option<&'a GithubTokenSecret>,
+    pub credential: Option<&'a CredentialRef>,
     /// Only entities updated after this cutoff.
     pub since: Option<&'a str>,
     /// Object types to collect, comma-separated.
@@ -132,7 +132,7 @@ pub fn sync_request(service: &Service, flags: &SyncFlags<'_>) -> Result<SyncRequ
         force: flags.force,
         since: flags.since.map(parse_since).transpose()?,
         max_concurrent_tasks: flags.max_concurrent,
-        github_token_secret: flags.github_token_secret.cloned(),
+        credential: flags.credential.cloned(),
     })
 }
 
@@ -419,9 +419,9 @@ async fn conversations(
 pub async fn check_rate_limit(
     service: &Service,
     ctx: &SecurityContext,
-    github_token_secret: Option<&GithubTokenSecret>,
+    credential: Option<&CredentialRef>,
 ) -> Result<Value> {
-    let quotas = service.rate_limit(ctx, github_token_secret).await?;
+    let quotas = service.rate_limit(ctx, credential.cloned()).await?;
     let now = chrono::Utc::now();
     let rows: Vec<Value> = quotas
         .iter()

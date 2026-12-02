@@ -13,8 +13,6 @@ const MAX_SEGMENT: usize = 100;
 /// Longest commit SHA the mirror accepts: SHA-256 in hex.
 const MAX_SHA: usize = 64;
 
-const MAX_TOKEN_SECRET_KEY: usize = 255;
-
 /// GitHub owner and repository names are ASCII letters, digits, `.`, `_`
 /// and `-`. The path segments arrive percent-decoded, so anything else -
 /// a `?`, `#`, `/`, a quote - could re-shape the URL or GraphQL query the
@@ -41,24 +39,6 @@ pub fn validate_owner(owner: &str) -> Result<(), DomainError> {
 /// `Validation` naming the `telemetry_file` field.
 pub fn validate_telemetry_file(file_name: &str) -> Result<(), DomainError> {
     validate_segment("telemetry_file", file_name)
-}
-
-/// # Errors
-/// `Validation` naming the `github_token_secret_key` field.
-pub fn validate_token_secret_key(key: &str) -> Result<(), DomainError> {
-    let well_formed = !key.is_empty()
-        && key.len() <= MAX_TOKEN_SECRET_KEY
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    if well_formed {
-        Ok(())
-    } else {
-        Err(DomainError::Validation {
-            field: "github_token_secret_key".to_owned(),
-            message: format!("must be 1-{MAX_TOKEN_SECRET_KEY} characters from [A-Za-z0-9_-]"),
-        })
-    }
 }
 
 fn validate_segment(field: &str, value: &str) -> Result<(), DomainError> {
@@ -189,20 +169,6 @@ mod tests {
             assert!(
                 validate_commit_sha(bad).is_err(),
                 "{bad:?} must be rejected"
-            );
-        }
-    }
-
-    #[test]
-    fn a_token_secret_key_outside_the_credential_store_alphabet_is_rejected() {
-        assert!(validate_token_secret_key("studio-connection_1a2B").is_ok());
-        assert!(validate_token_secret_key(&"a".repeat(255)).is_ok());
-
-        for bad in ["", "not a name", "a/b", "a.b", &"a".repeat(256)] {
-            let err = validate_token_secret_key(bad).unwrap_err();
-            assert!(
-                matches!(&err, DomainError::Validation { field, .. } if field == "github_token_secret_key"),
-                "{bad:?} must be refused, got {err:?}"
             );
         }
     }

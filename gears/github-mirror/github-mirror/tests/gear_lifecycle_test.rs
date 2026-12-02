@@ -11,8 +11,8 @@ use credstore_sdk::CredStoreClientV1;
 use credstore_sdk::test_util::MockCredStoreClient;
 use github_mirror::GithubMirrorGear;
 use github_mirror::domain::error::DomainError;
-use github_mirror::domain::ports::github::{GithubTokenSecret, RateLimitQuota};
-use github_mirror::domain::service::Service;
+use github_mirror::domain::ports::github::RateLimitQuota;
+use github_mirror::domain::service::{CredentialRef, Service};
 use httpmock::MockServer;
 use toolkit::api::OpenApiRegistryImpl;
 use toolkit::{ClientHub, Gear, RestApiCapability};
@@ -92,8 +92,8 @@ fn base_url_config(api_base_url: &str) -> serde_json::Value {
     })
 }
 
-fn token_secret(caller: &SecurityContext) -> GithubTokenSecret {
-    GithubTokenSecret {
+fn credential(caller: &SecurityContext) -> CredentialRef {
+    CredentialRef {
         tenant_id: caller.subject_tenant_id(),
         key: "github-token".to_owned(),
     }
@@ -115,9 +115,7 @@ async fn first_github_request(
     gear.init(&ctx).await.expect("init must succeed");
     let service = hub.get::<Service>().expect("init registers the service");
     let caller = common::caller();
-    service
-        .rate_limit(&caller, Some(&token_secret(&caller)))
-        .await
+    service.rate_limit(&caller, Some(credential(&caller))).await
 }
 
 fn rate_limit_body() -> serde_json::Value {
@@ -182,7 +180,7 @@ async fn a_request_with_a_secret_fails_when_no_credential_store_is_there() {
     let caller = common::caller();
 
     let message = service
-        .rate_limit(&caller, Some(&token_secret(&caller)))
+        .rate_limit(&caller, Some(credential(&caller)))
         .await
         .expect_err("a secret without a credential store must fail the request")
         .to_string();
@@ -190,21 +188,64 @@ async fn a_request_with_a_secret_fails_when_no_credential_store_is_there() {
 }
 
 #[tokio::test]
-async fn an_empty_token_secret_means_an_unauthenticated_gear() {
+async fn an_empty_token_secret_fails_the_request() {
     let server = MockServer::start_async().await;
-    let rate_limit = server
-        .mock_async(|when, then| {
-            when.method("GET")
-                .path("/rate_limit")
-                .header_missing("authorization");
-            then.status(200).json_body(rate_limit_body());
-        })
-        .await;
     let credstore =
         MockCredStoreClient::with_secrets(vec![("github-token".to_owned(), String::new())]);
 
-    first_github_request(credstore, &server)
+    let message = first_github_request(credstore, &server)
         .await
-        .expect("an empty token must leave the gear unauthenticated, not fail it");
-    rate_limit.assert_async().await;
+        .expect_err("an empty secret holds no token, so the request must fail")
+        .to_string();
+    assert!(message.contains("github-token"), "{message}");
+}
+
+#[tokio::test]
+async fn with_rest_off_no_route_is_registered_and_the_sdk_still_serves() {
+    let hub = Arc::new(ClientHub::new());
+    let gear = GithubMirrorGear::default();
+    let ctx = common::gear_ctx(
+        Arc::clone(&hub),
+        Some(serde_json::json!({ "config": { "rest": { "enabled": false } } })),
+    )
+    .await;
+    gear.init(&ctx).await.expect("init must succeed");
+
+    let openapi = OpenApiRegistryImpl::new();
+    let router = gear
+        .register_rest(&ctx, Router::new(), &openapi)
+        .expect("register_rest must succeed with REST off");
+
+    for uri in [
+        "/github-mirror/v1/health",
+        "/github-mirror/v1/repos",
+        "/repos/rust-lang/rust",
+        "/user/repos",
+    ] {
+        let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "{uri} must not be served with REST off"
+        );
+    }
+    assert!(
+        openapi.operation_specs.is_empty(),
+        "no operation may be published with REST off"
+    );
+
+    let client = hub
+        .get::<dyn github_mirror_sdk::GithubMirrorClientV1>()
+        .expect("the SDK client must still be registered");
+    let status = client
+        .status(&common::caller())
+        .await
+        .expect("the SDK must still serve");
+    assert_eq!(status.gear, "github-mirror");
+    let repos = client
+        .list_repos(&common::caller(), toolkit_odata::ODataQuery::default())
+        .await
+        .expect("the SDK must still read the mirror");
+    assert!(repos.items.is_empty());
 }

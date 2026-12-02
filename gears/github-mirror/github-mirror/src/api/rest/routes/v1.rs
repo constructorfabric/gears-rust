@@ -258,6 +258,7 @@ fn register_session_routes(mut router: Router, openapi: &dyn OpenApiRegistry) ->
     router
 }
 
+/// `POST /github-mirror/v1/repos/{owner}/{name}/sync`, the one route that queues work.
 fn register_sync_route(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
     OperationBuilder::post("/github-mirror/v1/repos/{owner}/{name}/sync")
         .operation_id("github_mirror.v1.sync_repository")
@@ -270,7 +271,10 @@ fn register_sync_route(router: Router, openapi: &dyn OpenApiRegistry) -> Router 
              on. What it fetches is upserted into the caller's tenant mirror; poll the \
              session for the outcome. While a sync of the repository is queued or \
              running, a request on the same terms joins it and one with a different \
-             scope or `since` is refused with `409`.",
+             scope, `since` or credential is refused with `409`. `credential_key` names \
+             the secret in the credential store the sync reads GitHub with, read as \
+             the caller; the sync never falls back to another token, and one that \
+             reads the repository binds it to that credential for later syncs.",
         )
         .tag(API_TAG)
         .authenticated()
@@ -314,18 +318,16 @@ fn register_sync_route(router: Router, openapi: &dyn OpenApiRegistry) -> Router 
             false,
             "RFC3339 instant; closed issues and pull requests older than this are not collected",
         )
-        .query_param_typed(
-            "github_token_secret_tenant_id",
+        .query_param(
+            "credential_key",
             false,
-            "Tenant that owns the credential-store secret holding the GitHub token for this \
-             sync; given together with `github_token_secret_key`",
-            "string",
+            "Credential-store key of the GitHub token to sync with; omit to keep the \
+             repository's bound credential, or to sync without a token",
         )
         .query_param(
-            "github_token_secret_key",
+            "credential_tenant_id",
             false,
-            "Name of the credential-store secret holding the GitHub token for this sync. \
-             Without it the sync calls GitHub with no token",
+            "Tenant of `credential_key`; defaults to the caller's own, and no other is accepted",
         )
         .handler(handlers::sync_repository)
         .json_response_with_schema::<dto::SyncAcceptedDto>(

@@ -236,8 +236,8 @@ mod tests {
             since: None,
             telemetry_file: None,
             max_concurrent_tasks: None,
-            github_token_secret: None,
             access_scope: AccessScope::default(),
+            credential: crate::domain::service::SyncCredential::default(),
             claim: None,
         }
     }
