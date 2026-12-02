@@ -73,7 +73,7 @@ Axis B, requesting the secret: **B1** own sub-resource address; **B2** opt-in qu
 
 - A default read never carries a secret: the default projection is the record fields.
 - `$select`, per-item `read_secret`, an audit record per secret and `no-store` on `$select` replace the address as the disclosure boundary.
-- Selecting `secret` changes only the action (`read_secret`), `no-store` and the audit; pagination, ordering and filters stay those of the listing.
+- Selecting `secret` changes only the action (`read_secret`), `no-store` and the audit; pagination and ordering stay those of the listing, and `$filter` is limited to `reference`, `type` and `expires_at`, the fields `$select` may name beside `secret`: a predicate on `sharing` or `fallback` is `400 INVALID_FILTER`, because filtering by an administrative field would disclose it to a caller who holds `read_secret` without `read`.
 - Disclosure is bounded by the grants (`read_secret` per type or reference, ADR-0010) and audited per secret; throttling it at the gateway stays an open question (DESIGN §9, item 5). A page of secrets is bounded by `limit` times the largest secret a type allows.
 - Type is the only scope axis; no metadata write moves a credential between grants (`fr-override-type-consistency`).
 - Cost: every HTTP consumer of the secret changes its request, not only its URL (D1); `Cache-Control: no-store` is load-bearing.
@@ -89,7 +89,7 @@ Axis B, requesting the secret: **B1** own sub-resource address; **B2** opt-in qu
 - **A2 (chosen)** — Good: one shape; the metadata-only `ETag` reaches a secret-blind writer (D4).
 - **B1** — Good: privileges, audit and caching align with paths. Rejected although the first draft chose it: `$select` gives the same guarantees, and the collection needed the projection anyway.
 - **B2** — Bad: two schemas at one address (D6). **B3** — Bad: invisible to path policy and access logs; caching needs `Vary`. **B4** — Bad: a revoked grant returns a thinner 200, not a refusal (a silently thinner item hides a revoked grant behind a normal 200); two PDP evaluations (D2, D3). **B5** — Not a walkable dump after all: a caller holding `list` and `read_secret` could page the metadata and fetch the secrets in capped batches anyway, so the earlier "never paginated, capped" rule bounded nothing, only added round trips and made `$select` switch pagination; B6 therefore applies to the paginated collection too.
-- **B6 (chosen)** — Good: the secrets of "everything I may read" through the one paginated collection: per-item `read_secret`, refused items omitted, the listing's pagination, ordering and filters unchanged. Bad: the path alone no longer shows disclosure; `$select` plus the audit selector replace it.
+- **B6 (chosen)** — Good: the secrets of "everything I may read" through the one paginated collection: per-item `read_secret`, refused items omitted, the listing's pagination and ordering unchanged, and its filter narrowed to the fields the secret read may name. Bad: the path alone no longer shows disclosure; `$select` plus the audit selector replace it.
 
 ## More Information
 

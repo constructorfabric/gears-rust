@@ -8,8 +8,8 @@
 //! preconditions on every write.
 
 use crate::models::{
-    Credential, CredentialListItem, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition,
-    Secret, SecretRef, Validator, WritePrecondition,
+    Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition, Secret,
+    SecretListItem, SecretRef, TenantId, Validator, WritePrecondition,
 };
 use async_trait::async_trait;
 use toolkit_canonical_errors::CanonicalError;
@@ -55,6 +55,29 @@ pub trait CredStoreClientV2: Send + Sync {
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
+    ) -> Result<Option<Secret>, CanonicalError>;
+
+    /// Like [`Self::get_secret`], but the value is served only when the row
+    /// it comes from belongs to `bound` or to a tenant below `bound` in the
+    /// caller's chain. The answer never names a tenant. In-process only: it
+    /// has no REST counterpart. Requires `read_secret`.
+    ///
+    /// # Errors
+    ///
+    /// Projected by [`crate::CredStoreError`]:
+    /// * `PermissionDenied`: `read_secret` is denied, whatever `bound` is.
+    /// * `InvalidArgument` (`BOUND_NOT_ON_CHAIN`): `bound` is not on the caller's
+    ///   chain as the caller sees it (isolation barriers respected).
+    /// * `FailedPrecondition` (`OWNER_ABOVE_BOUND`): a value exists, but its row
+    ///   belongs to a tenant above `bound`; the value is not read.
+    /// * `FailedPrecondition` (`SECRET_EXPIRED`): the winning record is within
+    ///   the bound and past `expires_at`.
+    /// * `ServiceUnavailable`, `Internal`: a dependency is unreachable or failed.
+    async fn get_secret_within(
+        &self,
+        ctx: &SecurityContext,
+        key: &SecretRef,
+        bound: TenantId,
     ) -> Result<Option<Secret>, CanonicalError>;
 
     /// Creates or replaces the whole credential, record and value together.
@@ -121,19 +144,42 @@ pub trait CredStoreClientV2: Send + Sync {
 
     /// Lists the credentials visible to the caller's tenant, walking up its
     /// ancestor chain only: one item per reference, reduced as
-    /// [`Self::get_record`] would. Selecting `secret` adds each readable
-    /// item's value to the same page. Requires `list`, or `read_secret` when
-    /// `secret` is selected.
+    /// [`Self::get_record`] would. Metadata only; the secrets of the
+    /// collection are read by [`Self::list_secrets`]. Requires `list`.
     ///
     /// # Errors
     ///
     /// Projected by [`crate::CredStoreError`]:
-    /// * `PermissionDenied` — a required action is denied, even when no record exists.
-    /// * `InvalidArgument` — an unsupported filter, order, selection, limit or cursor.
-    /// * `ServiceUnavailable`, `Internal` — a dependency is unreachable or failed.
+    /// * `PermissionDenied`: `list` is denied, even when no record exists.
+    /// * `InvalidArgument`: an unsupported filter, order, selection, limit or
+    ///   cursor; a `$select` naming `secret` is `INVALID_SELECT`.
+    /// * `ServiceUnavailable`, `Internal`: a dependency is unreachable or failed.
     async fn list(
         &self,
         ctx: &SecurityContext,
         query: &ODataQuery,
-    ) -> Result<Page<CredentialListItem>, CanonicalError>;
+    ) -> Result<Page<Credential>, CanonicalError>;
+
+    /// Reads the secrets of the collection: one item per reference visible to
+    /// the caller's tenant (same walk and reduction as [`Self::list`]), each
+    /// carrying its value with the reference, type and expiry, and nothing
+    /// administrative. Items whose value the caller may not read are omitted.
+    /// Requires `read_secret` alone. `$select` is optional and, when given,
+    /// may name only `reference`, `type`, `expires_at` and `secret`; it does
+    /// not change the shape of the SDK item (the REST layer uses it to
+    /// project the response).
+    ///
+    /// # Errors
+    ///
+    /// Projected by [`crate::CredStoreError`]:
+    /// * `PermissionDenied`: `read_secret` is denied, even when no record exists.
+    /// * `InvalidArgument`: an unsupported filter, order, limit or cursor, or
+    ///   a `$select` naming a field other than `reference`, `type`,
+    ///   `expires_at` and `secret` (`SECRET_SELECT_FIELDS`).
+    /// * `ServiceUnavailable`, `Internal`: a dependency is unreachable or failed.
+    async fn list_secrets(
+        &self,
+        ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<SecretListItem>, CanonicalError>;
 }
