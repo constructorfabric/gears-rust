@@ -435,7 +435,7 @@ pub(super) async fn create(
 /// for a non-empty page, whatever its size.
 /// # Errors
 /// 400 for a query the pager refuses; storage failures.
-pub(super) async fn list(
+pub async fn list(
     tx: &impl DBRunner,
     scope: &AccessScope,
     tenant: Uuid,

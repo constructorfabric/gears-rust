@@ -682,3 +682,127 @@ async fn dimension_matrix_default_fallback_and_uncovered_cells_match_rest() {
     assert_eq!(uncovered.cells.len(), 3);
     assert!(uncovered.cells.iter().all(|c| c.binding.is_none()));
 }
+
+/// The published plan list: only the plans that sell today, in code order, each with the revision
+/// `current_revision` names; paged by the list's own cursor; under `plan:read` alone.
+#[tokio::test]
+async fn published_plans_list_the_selling_plans_with_their_revision_in_effect() {
+    use bss_pricing_sdk::read::{PlanQuery, PublishedPlansQuery};
+    let f = ReadFixture::new().await;
+    let catalog = f.price_query.catalog.clone();
+    let book = plan_support::book(&f.fixture, "list").await;
+    // ALPHA is only drafted: it does not sell, so it is never offered.
+    plan_support::plan(&f.fixture, "alpha", book).await;
+    // BRAVO is published: it sells today beside the fixture's SEAM.
+    let (bravo, bravo_rev) = plan_support::plan(&f.fixture, "bravo", book).await;
+    let bravo_id = plan_support::id_of(&bravo["id"]);
+    plan_support::publish(&f.fixture, bravo_id, bravo_rev).await;
+
+    let all = f
+        .provider
+        .published_plans(
+            &f.ctx,
+            PublishedPlansQuery {
+                catalog: catalog.clone(),
+                limit: None,
+                cursor: None,
+            },
+        )
+        .await
+        .unwrap();
+    let codes: Vec<&str> = all.items.iter().map(|p| p.code.as_str()).collect();
+    assert_eq!(codes, ["BRAVO", "SEAM"]);
+    assert_eq!(all.next_cursor, None);
+    for plan in &all.items {
+        let current = f
+            .provider
+            .current_revision(
+                &f.ctx,
+                PlanQuery {
+                    catalog: catalog.clone(),
+                    plan_id: plan.plan_id,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan.revision, current, "{}", plan.code);
+    }
+    assert_eq!(all.items[0].revision.revision_id, bravo_rev);
+    assert_eq!(all.items[0].name, "Plan bravo");
+
+    // One plan per page: the cursor of the first page reads the second, which is the last.
+    let first = f
+        .provider
+        .published_plans(
+            &f.ctx,
+            PublishedPlansQuery {
+                catalog: catalog.clone(),
+                limit: Some(1),
+                cursor: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(first.items[0].code, "BRAVO");
+    let second = f
+        .provider
+        .published_plans(
+            &f.ctx,
+            PublishedPlansQuery {
+                catalog: catalog.clone(),
+                limit: Some(1),
+                cursor: first.next_cursor.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.items.len(), 1);
+    assert_eq!(second.items[0].code, "SEAM");
+    assert_eq!(second.next_cursor, None);
+
+    // A token the list did not issue is the caller's mistake.
+    assert_eq!(
+        f.provider
+            .published_plans(
+                &f.ctx,
+                PublishedPlansQuery {
+                    catalog: catalog.clone(),
+                    limit: None,
+                    cursor: Some("not-a-cursor".into()),
+                },
+            )
+            .await
+            .unwrap_err()
+            .status_code(),
+        400
+    );
+
+    // `plan:read` is the grant; `price:read` alone and no grant are refused.
+    let plan_reader = plan_support::holding(&f.fixture, "plan:read");
+    let price_reader = plan_support::holding(&f.fixture, "price:read");
+    let query = PublishedPlansQuery {
+        catalog,
+        limit: None,
+        cursor: None,
+    };
+    assert_eq!(
+        f.provider
+            .published_plans(&plan_reader, query.clone())
+            .await
+            .unwrap()
+            .items
+            .len(),
+        2
+    );
+    for refused in [&price_reader, &f.denied_ctx] {
+        assert_eq!(
+            f.provider
+                .published_plans(refused, query.clone())
+                .await
+                .unwrap_err()
+                .status_code(),
+            403
+        );
+    }
+}

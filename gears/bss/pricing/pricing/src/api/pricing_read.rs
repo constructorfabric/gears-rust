@@ -23,8 +23,9 @@ use bss_pricing_sdk::{
     digest::{money_digest, template_digest},
     read::{
         AcceptedBinding, BindingSelection, ChargeKind, ImmutablePrice, IncompleteCommercialInputs,
-        PlanQuery, PriceModel, PriceQuery, PriceState, PricingReadV1, ResolveQuery,
-        ResolvedBindings, ResolvedCell, RevisionRef, Tier,
+        PlanQuery, PriceModel, PriceQuery, PriceState, PricingReadV1, PublishedPlan,
+        PublishedPlanPage, PublishedPlansQuery, ResolveQuery, ResolvedBindings, ResolvedCell,
+        RevisionRef, Tier,
     },
     terms::{BillingCycle, BillingTiming, InputSource, InvoiceInputs, Rounding},
 };
@@ -158,6 +159,82 @@ impl PricingReadV1 for PricingReadProvider {
             },
         )
         .await
+    }
+    async fn published_plans(
+        &self,
+        ctx: &SecurityContext,
+        query: PublishedPlansQuery,
+    ) -> Result<PublishedPlanPage, CanonicalError> {
+        if !support::authenticated(ctx) {
+            return Err(CanonicalError::unauthenticated()
+                .with_reason("AUTHENTICATION_REQUIRED")
+                .create());
+        }
+        let tenant = query.catalog.tenant_id;
+        // The same gate as the other reads, without a resource id: `plan:read` in the catalog's
+        // tenant, the explicit tenant a hint the PDP constraints must contain.
+        let scope = authz::access_scope(
+            &self.enforcer,
+            ctx,
+            &resource_types::PLAN,
+            actions::READ,
+            Some(OwnerTenant(tenant)),
+            None,
+        )
+        .await
+        .map_err(pricing_reads::plan_denied)?;
+        let today = self.state.today();
+        let filter = plan_repo::PlanListFilter {
+            text: None,
+            sku: None,
+            selling: Some(true),
+            change: Vec::new(),
+            today,
+        };
+        let mut odata = toolkit_odata::ODataQuery::new();
+        if let Some(limit) = query.limit {
+            odata = odata.with_limit(limit);
+        }
+        if let Some(token) = query.cursor.as_deref() {
+            // A token the list did not issue is refused as the REST list refuses it.
+            odata = odata
+                .with_cursor(toolkit_odata::CursorV1::decode(token).map_err(CanonicalError::from)?);
+        }
+        let backend = self.state.db.db().backend();
+        // The REST list's own read (D-485), narrowed to the plans that sell today (D-484), so the
+        // two answers cannot drift apart.
+        let list = support::transaction_read(&self.state.db.db(), move |tx| {
+            let (scope, filter, odata) = (scope.clone(), filter.clone(), odata.clone());
+            Box::pin(async move {
+                crate::api::rest::authoring::plans::list(
+                    tx, &scope, tenant, backend, &filter, &odata,
+                )
+                .await
+            })
+        })
+        .await?;
+        Ok(PublishedPlanPage {
+            items: list
+                .items
+                .into_iter()
+                .filter_map(|plan| {
+                    // A selling plan always has a revision in effect (D-447); one without is
+                    // skipped rather than offered with nothing to name.
+                    let in_effect = plan.in_effect?;
+                    Some(PublishedPlan {
+                        plan_id: plan.id,
+                        code: plan.code,
+                        name: plan.name,
+                        revision: RevisionRef {
+                            plan_id: plan.id,
+                            revision_id: in_effect.revision_id,
+                            revision_no: in_effect.rev_no,
+                        },
+                    })
+                })
+                .collect(),
+            next_cursor: list.page_info.next_cursor,
+        })
     }
 }
 fn corrupt(detail: impl Into<String>) -> CanonicalError {
