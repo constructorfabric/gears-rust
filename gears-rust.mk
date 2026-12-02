@@ -513,7 +513,7 @@ test-eb-kafka: install-tools
 TOOLKIT_DB_LANES := toolkit-db-sqlite toolkit-db-pg toolkit-db-pgq toolkit-db-mysql
 INTEGRATION_LANES := $(TOOLKIT_DB_LANES) users-info-pg usage-collector-pg usage-collector-ch \
 	types-registry-db oagw-db oagw-cluster cluster-pg cluster-redis rg-pg settings-service-pg credstore-pg construct-pg \
-	pricing-pg coord-pg products-pg ledger-pg orders-pg eb-gear-db quota-enforcement-pg license-enforcement-pg model-registry-pg
+	pricing-pg coord-pg products-pg ledger-pg orders-pg eb-gear-db eb-sdk-db quota-enforcement-pg license-enforcement-pg model-registry-pg
 
 ## toolkit-db on SQLite; the examples must still build after the tests.
 lane_args_toolkit-db-sqlite = -p cf-gears-toolkit-db --features sqlite,integration
@@ -560,6 +560,14 @@ lane_args_types-registry-db = -p cf-gears-types-registry --features integration 
 ## it the PostgreSQL and MySQL tests skip.
 lane_args_eb-gear-db = -p cf-gears-event-broker --features integration -E 'binary(/_backends_test$$/)'
 lane_env_eb-gear-db = EB_TEST_REQUIRE_DOCKER=1
+
+## The event-broker SDK's consumer offset store (`LocalDbOffsetManager`) on
+## SQLite and PostgreSQL: its DDL and a commit/load round trip (Docker
+## required; the test starts its own container). EB_TEST_REQUIRE_DOCKER=1
+## turns an unreachable Docker into a failure; without it the PostgreSQL test
+## skips.
+lane_args_eb-sdk-db = -p cf-gears-event-broker-sdk --features db,integration -E 'binary(/_backends_test$$/)'
+lane_env_eb-sdk-db = EB_TEST_REQUIRE_DOCKER=1
 
 ## OAGW's database tier: the repository conformance suite, the
 ## migration tests and the proxy cache tests on PostgreSQL and MySQL, and the
@@ -1225,6 +1233,19 @@ test-event-broker-cutover-current: py-env e2e-event-broker-build
 	E2E_BINARY=$(EB_E2E_BROKER) E2E_FLIGHT_CONTROL_BINARY=$(EB_E2E_REMOTE_CORE) \
 		E2E_CLUSTER_MODE=remote EB_E2E_BACKEND=memory $(PYTHON) -m pytest \
 		testing/e2e/suites/event_broker/test_consumer_subscriptions.py::test_cold_join_fresh_group_returns_201 -vv
+
+## Build the expense-reports example's four binaries and run its process tests against them
+.PHONY: test-event-broker-expense-reports
+test-event-broker-expense-reports:
+	$(EB_E2E_BUILD_DIR) cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR/ebxr" \
+		-p cf-gears-flight-control -p cf-gears-event-broker-server \
+		-p event-broker-expense-reports-policy -p event-broker-expense-reports-service \
+		--bin flight-control --bin cf-gears-event-broker-server \
+		--bin event-broker-expense-reports-policy --bin event-broker-expense-reports-service \
+		--no-default-features --features cf-gears-flight-control/oidc-authn,cf-gears-event-broker-server/oidc-authn
+	EBXR_BIN_DIR="$$EB_E2E_TARGET_DIR/ebxr/debug" $(EB_E2E_BUILD_DIR) \
+		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/ebxr" \
+		-p event-broker-expense-reports-process-tests --features process-tests
 
 ## Run the full Event Broker E2E suite on the default memory backend
 e2e-event-broker: py-env e2e-event-broker-build

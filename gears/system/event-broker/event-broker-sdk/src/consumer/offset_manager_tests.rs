@@ -256,7 +256,7 @@ async fn an_offset_is_stored_under_its_topics_gts_id() {
     let rows = raw
         .query_all_raw(Statement::from_string(
             raw.get_database_backend(),
-            "SELECT consumer_group_id, topic, partition, offset, updated_at \
+            "SELECT consumer_group_id, topic, partition, committed_offset, updated_at \
              FROM evbk_consumer_offsets"
                 .to_owned(),
         ))
@@ -270,7 +270,8 @@ async fn an_offset_is_stored_under_its_topics_gts_id() {
             .expect("consumer_group_id"),
         row.try_get("", "topic").expect("topic"),
         row.try_get("", "partition").expect("partition"),
-        row.try_get("", "offset").expect("offset"),
+        row.try_get("", "committed_offset")
+            .expect("committed_offset"),
     );
     assert_eq!(
         stored,
@@ -348,11 +349,18 @@ async fn the_offsets_table_keys_topics_by_gts_id() {
                 2
             ),
             (2, "partition".to_owned(), "INTEGER".to_owned(), 1, None, 3),
-            (3, "offset".to_owned(), "BIGINT".to_owned(), 1, None, 0),
+            (
+                3,
+                "committed_offset".to_owned(),
+                "BIGINT".to_owned(),
+                1,
+                None,
+                0
+            ),
             (
                 4,
                 "updated_at".to_owned(),
-                "TIMESTAMP".to_owned(),
+                "TIMESTAMP WITH TIME ZONE".to_owned(),
                 1,
                 None,
                 0

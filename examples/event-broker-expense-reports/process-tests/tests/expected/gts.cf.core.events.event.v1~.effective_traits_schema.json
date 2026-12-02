@@ -1,0 +1,30 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "properties": {
+    "allowed_subject_types": {
+      "default": [],
+      "description": "GTS Type-id patterns describing which subject types an event of this type may declare in subject_type (concrete Type match, wildcard suffix `<prefix>.*`, or bare base Type `<base>~` with implicit derived-type coverage). Enforced at publish time, independent of the subject_type:produce/:consume authorization check.",
+      "items": {
+        "type": "string",
+        "x-gts-pattern-ref": "gts.*"
+      },
+      "type": "array"
+    },
+    "partition_key": {
+      "default": "/subject_tenant",
+      "description": "JSON Pointer naming the member of an event whose value determines its partition. May point into `data`, which a bare field name could not express. Defaults to the event's tenant, so a type declaring nothing partitions per tenant. The broker checks at registration that the pointer names a member this type's resolved schema declares.",
+      "format": "json-pointer",
+      "type": "string"
+    },
+    "topic": {
+      "description": "Full GTS topic identifier of the stream that events of this type are published to. A topic is an instance, so this never ends in `~`.",
+      "type": "string",
+      "x-gts-instance-ref": "gts.cf.core.events.topic.v1~"
+    }
+  },
+  "required": [
+    "topic"
+  ],
+  "type": "object"
+}

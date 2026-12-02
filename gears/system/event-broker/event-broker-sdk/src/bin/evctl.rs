@@ -17,10 +17,17 @@ use event_broker_sdk::api::{
 };
 use event_broker_sdk::models::CreateConsumerGroupRequest;
 use event_broker_sdk::rest::{RestBroker, StreamTransport};
-use event_broker_sdk::{ConsumerGroupId, EventBrokerApi, EventV1, GtsTypeId};
+use event_broker_sdk::{ConsumerGroupId, EventBrokerApi, EventV1, GtsTypeId, gts_id};
 use futures_util::StreamExt;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
+
+/// The seeded demo topic.
+const DEMO_TOPIC: &str = gts_id!("cf.core.events.topic.v1~cf.core.demo.topic.v1");
+/// The seeded demo event type.
+const DEMO_EVENT_TYPE: &str = gts_id!("cf.core.events.event.v1~cf.core.demo.spread.v1~");
+/// The demo events' subject type.
+const DEMO_SUBJECT_TYPE: &str = gts_id!("cf.core.demo.subject.v1~");
 
 #[derive(Parser)]
 #[command(
@@ -99,12 +106,12 @@ struct ProduceArgs {
     /// Event GTS type id (ends with `~`). Defaults to the seeded demo type.
     #[arg(
         long = "type",
-        default_value = "gts.cf.core.events.event.v1~cf.core.demo.spread.v1~"
+        default_value = DEMO_EVENT_TYPE
     )]
     type_id: String,
     #[arg(long, default_value = "hello")]
     subject: String,
-    #[arg(long, default_value = "gts.cf.core.demo.subject.v1~")]
+    #[arg(long, default_value = DEMO_SUBJECT_TYPE)]
     subject_type: String,
     #[arg(long, default_value = "cf-evctl")]
     source: String,
@@ -114,6 +121,7 @@ struct ProduceArgs {
     data: String,
 }
 
+/// The options of `consume` and `demo-consumer`.
 #[derive(clap::Args)]
 struct ConsumeArgs {
     /// Consumer group GTS instance id. Omit to share one via `--group-store`
@@ -129,13 +137,13 @@ struct ConsumeArgs {
     /// Topic GTS instance id. Defaults to the seeded demo topic.
     #[arg(
         long,
-        default_value = "gts.cf.core.events.topic.v1~cf.core.demo.topic.v1"
+        default_value = DEMO_TOPIC
     )]
     topic: String,
     /// Event GTS type id (or pattern). Defaults to the seeded demo type.
     #[arg(
         long = "type",
-        default_value = "gts.cf.core.events.event.v1~cf.core.demo.spread.v1~"
+        default_value = DEMO_EVENT_TYPE
     )]
     type_id: String,
     #[arg(long, value_enum, default_value_t = Framing::Multipart)]

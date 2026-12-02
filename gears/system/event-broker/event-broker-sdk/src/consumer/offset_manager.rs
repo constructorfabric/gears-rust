@@ -31,7 +31,7 @@ mod offset_row {
         pub topic: String,
         #[sea_orm(primary_key, auto_increment = false)]
         pub partition: i32,
-        pub offset: i64,
+        pub committed_offset: i64,
         pub updated_at: DateTimeUtc,
     }
 
@@ -64,18 +64,17 @@ impl From<Fallback> for Position {
 }
 
 /// DDL of the [`LocalDbOffsetManager`] table, keyed by the consumer group, the
-/// topic's GTS id and the partition. It is tested on SQLite; Postgres is not yet
-/// tested (tracked in #5985). On MySQL, which has no `UUID` type, the DDL
-/// does not run as written; the `topic` key column would also need
-/// `CHARACTER SET ascii` to fit the 3,072-byte index limit.
+/// topic's GTS id and the partition. It runs on SQLite and PostgreSQL. On MySQL,
+/// which has no `UUID` type, the DDL does not run as written; the `topic` key
+/// column would also need `CHARACTER SET ascii` to fit the 3,072-byte index limit.
 #[cfg(feature = "db")]
 pub const LOCAL_DB_OFFSET_STORE_MIGRATION_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS evbk_consumer_offsets (
     consumer_group_id UUID NOT NULL,
     topic VARCHAR(1024) NOT NULL,
     partition INTEGER NOT NULL,
-    offset BIGINT NOT NULL,
-    updated_at TIMESTAMP NOT NULL,
+    committed_offset BIGINT NOT NULL,
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
     PRIMARY KEY (consumer_group_id, topic, partition)
 );
 "#;
@@ -203,7 +202,7 @@ impl OffsetStore for LocalDbOffsetManager {
             })?;
 
         if let Some(row) = row {
-            return Ok(Position::Exact(Sequence::assigned(row.offset)));
+            return Ok(Position::Exact(Sequence::assigned(row.committed_offset)));
         }
 
         if let Some(&off) = self.overrides.get(&(topic.clone(), partition)) {
@@ -231,7 +230,7 @@ impl CommitOffsetInTx for LocalDbOffsetManager {
             consumer_group_id: Set(group.as_uuid()),
             topic: Set(topic.to_string()),
             partition: Set(partition_to_i32(partition)?),
-            offset: Set(offset.as_i64()),
+            committed_offset: Set(offset.as_i64()),
             updated_at: Set(chrono::Utc::now()),
         };
 
@@ -247,7 +246,10 @@ impl CommitOffsetInTx for LocalDbOffsetManager {
                     offset_row::Column::Topic,
                     offset_row::Column::Partition,
                 ])
-                .update_columns([offset_row::Column::Offset, offset_row::Column::UpdatedAt])
+                .update_columns([
+                    offset_row::Column::CommittedOffset,
+                    offset_row::Column::UpdatedAt,
+                ])
                 .to_owned(),
             )
             .exec(txn)

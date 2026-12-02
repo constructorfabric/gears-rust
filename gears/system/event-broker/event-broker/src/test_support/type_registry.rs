@@ -32,6 +32,7 @@ use crate::config::EventBrokerConfig;
 
 const TOPIC_BASE: &str = TopicV1::TYPE_ID;
 const EVENT_BASE: &str = EventV1::<()>::TYPE_ID;
+const PLUGIN_BASE: &str = toolkit_gts::PluginV1::<()>::TYPE_ID;
 
 /// The backend every fixture deployment names. A fixture never builds it
 /// through configuration - the harness builds the memory backend directly - but
@@ -58,6 +59,29 @@ struct FixtureEventV1;
 pub fn empty_platform_registry_registration() -> toolkit::runtime::ClientRegistration {
     toolkit::runtime::ClientRegistration::new::<dyn types_registry_sdk::PlatformTypesRegistryApi>(
         Arc::new(MockTypesRegistry::new()),
+    )
+}
+
+/// Supplies a fresh registry holding only the toolkit plugin base
+/// (`gts.cf.toolkit.plugins.plugin.v1~`), so a test host that links a
+/// plugin-resolver gear can publish its plugin schema.
+///
+/// # Panics
+///
+/// Panics if the base is missing from this binary's GTS inventory or its
+/// schema is not valid JSON.
+#[must_use]
+pub fn plugin_base_platform_registry_registration() -> toolkit::runtime::ClientRegistration {
+    let registry = Arc::new(MockTypesRegistry::new());
+    let entry = toolkit_gts::inventory::iter::<toolkit_gts::InventoryTypeSchema>
+        .into_iter()
+        .find(|entry| entry.type_id == PLUGIN_BASE)
+        .unwrap_or_else(|| panic!("the GTS inventory holds no '{PLUGIN_BASE}' type schema"));
+    let schema = serde_json::from_str((entry.schema_fn)().as_str())
+        .unwrap_or_else(|err| panic!("the '{PLUGIN_BASE}' type schema is not valid JSON: {err}"));
+    registry.seed(PLUGIN_BASE, schema);
+    toolkit::runtime::ClientRegistration::new::<dyn types_registry_sdk::PlatformTypesRegistryApi>(
+        registry,
     )
 }
 

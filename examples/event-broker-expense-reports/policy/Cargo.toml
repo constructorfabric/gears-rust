@@ -1,0 +1,54 @@
+[package]
+name = "event-broker-expense-reports-policy"
+version = "0.1.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Expense-reports example: the authorization policy the broker and the reports service ask"
+
+[lib]
+name = "event_broker_expense_reports_policy"
+
+[[bin]]
+name = "event-broker-expense-reports-policy"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+# The plugin contract this gear implements, and the request and answer shapes.
+authz-resolver-sdk = { workspace = true }
+# Publishes the plugin instance through the platform API.
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
+# The broker's resource types and the example's event types the policy names.
+event-broker-sdk = { workspace = true }
+event-broker-expense-reports-events = { path = "../events" }
+
+# Out-of-process bootstrap: `toolkit::bootstrap::oop::run_oop_with_options`
+# drives the whole binary.
+toolkit = { workspace = true, features = ["bootstrap"] }
+toolkit-gts = { workspace = true }
+toolkit-security = { workspace = true }
+
+async-trait = { workspace = true }
+uuid = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+# Required by the `toolkit::gear` macro.
+inventory = { workspace = true }
+
+# The binary: authz-resolver, the gear it runs this plugin under, linked so
+# its `inventory` registration is present; its command line; its runtime.
+authz-resolver = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+toolkit = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["rt", "macros"] }
+tokio-util = { workspace = true }
