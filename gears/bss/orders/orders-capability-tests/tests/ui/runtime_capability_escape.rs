@@ -1,16 +1,18 @@
-// D-184 blocking gate on the RUNTIME capability module (src/infra/maintenance/scope.rs), included
-// unchanged with the production entities. Every misuse below must fail to compile.
+// D-184 blocking gate on the RUNTIME capability module (`orders/src/infra/maintenance/scope.rs`),
+// included unchanged with the production entities. Every misuse below must fail to compile.
 #![allow(dead_code, unused)]
-#[path = "../../src/infra/storage/entity/mod.rs"]
+#[path = "../../../orders/src/infra/storage/entity/mod.rs"]
 mod entity;
-#[path = "../../src/infra/storage/sql.rs"]
+#[path = "../../../orders/src/infra/storage/sql.rs"]
 mod sql;
-#[path = "../../src/infra/storage/status.rs"]
+#[path = "../../../orders/src/infra/storage/status.rs"]
 mod status;
-#[path = "../../src/infra/storage/repo/discovery.rs"]
+#[path = "../../../orders/src/infra/storage/repo/discovery.rs"]
 mod discovery;
-use bss_orders::config::MaintenanceTask;
-#[path = "../../src/infra/maintenance/scope.rs"]
+#[path = "../../../orders/src/config/maintenance_task.rs"]
+mod maintenance_task;
+use maintenance_task::MaintenanceTask;
+#[path = "../../../orders/src/infra/maintenance/scope.rs"]
 mod scope;
 use scope::{DiscoveredOrder, DiscoveryScope, TargetScope};
 use toolkit_security::AccessScope;

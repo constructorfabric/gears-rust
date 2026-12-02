@@ -2170,8 +2170,23 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-test",
- "trybuild",
  "utoipa",
+ "uuid",
+]
+
+[[package]]
+name = "cf-gears-bss-orders-capability-tests"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "cf-gears-toolkit-db",
+ "cf-gears-toolkit-db-macros",
+ "cf-gears-toolkit-security",
+ "sea-orm",
+ "serde",
+ "thiserror 2.0.21",
+ "time",
+ "trybuild",
  "uuid",
 ]
 
