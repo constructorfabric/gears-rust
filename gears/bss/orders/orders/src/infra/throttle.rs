@@ -208,7 +208,7 @@ struct Keyed<K: Hash + Eq + Clone, C: Clock> {
 }
 impl<K: Hash + Eq + Clone, C: Clock> Keyed<K, C> {
     fn new(
-        per_minute: NonZeroU32,
+        quota: Quota,
         max_keys: u64,
         clock: C,
         signals: LimiterSignals,
@@ -216,7 +216,7 @@ impl<K: Hash + Eq + Clone, C: Clock> Keyed<K, C> {
     ) -> Self {
         let store = SharedStore::default();
         Self {
-            limiter: RateLimiter::new(Quota::per_minute(per_minute), store.clone(), clock),
+            limiter: RateLimiter::new(quota, store.clone(), clock),
             store,
             max_keys,
             last_prune: Mutex::new(None),
@@ -328,7 +328,7 @@ impl<C: Clock> PerOrderLimiter<C> {
     pub fn with_clock(settings: ThrottleSettings, clock: C) -> Arc<Self> {
         Arc::new(Self {
             keyed: Keyed::new(
-                settings.per_order_per_minute,
+                Quota::per_minute(settings.per_order_per_minute),
                 settings.per_order_max_keys,
                 clock,
                 LimiterSignals::new(),
@@ -426,15 +426,55 @@ impl PerCallerLimiter {
     pub fn new(which: CallerLimiter, settings: CallerLimitSettings) -> Arc<Self> {
         Self::with_clock(which, settings, DefaultClock::default())
     }
+
+    /// The `which` limiter on the runtime clock admitting `burst` requests per subject and
+    /// refilling none for an hour. A test that counts requests against the budget then passes
+    /// however long those requests take; a per-minute quota refills a token every `60 / n`
+    /// seconds of the real clock.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn without_refill(
+        which: CallerLimiter,
+        burst: NonZeroU32,
+        max_keys: u64,
+    ) -> Arc<Self> {
+        #[allow(clippy::expect_used)]
+        let quota = Quota::with_period(Duration::from_secs(3600))
+            .expect("an hour is a positive period")
+            .allow_burst(burst);
+        Self::with_quota(
+            which,
+            CallerLimitSettings {
+                per_minute: burst,
+                max_keys,
+            },
+            quota,
+            DefaultClock::default(),
+        )
+    }
 }
 impl<C: Clock> PerCallerLimiter<C> {
     /// Build the limiter over an explicit clock (the runtime uses [`PerCallerLimiter::new`]).
     #[must_use]
     pub fn with_clock(which: CallerLimiter, settings: CallerLimitSettings, clock: C) -> Arc<Self> {
+        Self::with_quota(
+            which,
+            settings,
+            Quota::per_minute(settings.per_minute),
+            clock,
+        )
+    }
+
+    fn with_quota(
+        which: CallerLimiter,
+        settings: CallerLimitSettings,
+        quota: Quota,
+        clock: C,
+    ) -> Arc<Self> {
         let name = which.token();
         Arc::new(Self {
             keyed: Keyed::new(
-                settings.per_minute,
+                quota,
                 settings.max_keys,
                 clock,
                 LimiterSignals::named(

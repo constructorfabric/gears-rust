@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dashmap::DashMap;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::builder::QueueBuilder;
@@ -525,11 +525,13 @@ impl OutboxBuilder {
         outbox: &Arc<Outbox>,
         prioritizer: &Arc<SharedPrioritizer>,
         tuning: &WorkerTuning,
-    ) {
+    ) -> watch::Receiver<u64> {
+        let (passes, pass_count) = watch::channel(0);
         let reconciler = super::workers::reconciler::ColdReconciler {
             outbox: Arc::clone(outbox),
             db: ctx.db.clone(),
             prioritizer: Arc::clone(prioritizer),
+            passes,
         };
         let name = "cold-reconciler";
         let (poker_notify, _poker_handle) = poker(tuning.idle_interval, ctx.cancel.clone());
@@ -542,6 +544,7 @@ impl OutboxBuilder {
             .on_panic(PanicPolicy::CatchAndRetry)
             .build(reconciler);
         ctx.task_set.spawn(name, worker.run());
+        pass_count
     }
 
     /// Spawn stats reporter (if enabled).
@@ -690,7 +693,8 @@ impl OutboxBuilder {
         );
 
         // 8. Spawn cold reconciler
-        Self::spawn_cold_reconciler(&mut ctx, &outbox, &shared_prioritizer, &tuning.reconciler);
+        let reconciled =
+            Self::spawn_cold_reconciler(&mut ctx, &outbox, &shared_prioritizer, &tuning.reconciler);
 
         // 8b. Collect completion mail this instance owns
         Self::spawn_notifier(&mut ctx, &outbox, &tuning.notifier);
@@ -730,6 +734,7 @@ impl OutboxBuilder {
         Ok(OutboxHandle {
             outbox,
             tasks: Some(task_set),
+            reconciled,
         })
     }
 }
@@ -749,6 +754,8 @@ impl OutboxBuilder {
 pub struct OutboxHandle {
     outbox: Arc<Outbox>,
     tasks: Option<TaskSet>,
+    /// How many passes the cold reconciler has finished.
+    reconciled: watch::Receiver<u64>,
 }
 
 impl OutboxHandle {
@@ -756,6 +763,21 @@ impl OutboxHandle {
     #[must_use]
     pub fn outbox(&self) -> &Arc<Outbox> {
         &self.outbox
+    }
+
+    /// Waits until the cold reconciler has finished the pass the start gives it.
+    ///
+    /// After that pass a row that no wake was sent for moves only when the
+    /// reconciler's idle period (a minute by default) runs out. A test that
+    /// asserts such a row stays put waits for this first, instead of sleeping
+    /// for a time it hopes is long enough. Returns at once if the workers have
+    /// stopped.
+    pub async fn first_reconcile_pass(&self) {
+        let mut reconciled = self.reconciled.clone();
+        // An error means the reconciler is gone: no pass will come, so stop waiting.
+        if reconciled.wait_for(|passes| *passes > 0).await.is_err() {
+            tracing::debug!("outbox workers stopped before the first cold reconcile pass");
+        }
     }
 
     /// Cancel background tasks and join all handles. Consumes self.

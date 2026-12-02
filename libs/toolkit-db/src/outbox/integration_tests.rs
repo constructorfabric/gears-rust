@@ -5861,6 +5861,28 @@ async fn startup_reconciliation_finds_preexisting_incoming() {
     assert_eq!(read_outgoing(&db, pid).await.len(), 3);
 }
 
+/// `first_reconcile_pass` returns once the cold reconciler has run the pass the start gives it,
+/// long before its idle period (a minute here) would give it another.
+#[tokio::test]
+async fn the_handle_reports_the_first_cold_reconcile_pass() {
+    let db = setup_db("ch13_first_reconcile_pass").await;
+    let handle = Outbox::builder(db.clone())
+        .reconciler_tuning(WorkerTuning::reconciler().idle_interval(Duration::from_mins(1)))
+        .queue("q", Partitions::of(1))
+        .leased(AckAllHandler)
+        .start()
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), handle.first_reconcile_pass())
+        .await
+        .expect("the start gives the cold reconciler its first pass");
+    // Once passed, it answers at once.
+    tokio::time::timeout(Duration::from_millis(100), handle.first_reconcile_pass())
+        .await
+        .expect("the pass already ran");
+    handle.stop().await;
+}
+
 #[tokio::test]
 async fn max_inner_iterations_cap_yields_after_limit() {
     let db = setup_db("ch13_max_iter").await;

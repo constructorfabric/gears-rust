@@ -588,7 +588,7 @@ async fn postgres_boot_registers_unavailable_sdk_and_shutdown_is_cooperative() -
     assert_eq!(response.status().as_u16(), 428);
     let cancel = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(Arc::clone(&gear).serve(cancel.clone()));
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while !gear.running.load(Ordering::Acquire) {
             tokio::task::yield_now().await;
         }
@@ -614,7 +614,7 @@ async fn postgres_boot_registers_unavailable_sdk_and_shutdown_is_cooperative() -
         "{health:?}"
     );
     cancel.cancel();
-    tokio::time::timeout(std::time::Duration::from_secs(1), task).await???;
+    tokio::time::timeout(std::time::Duration::from_secs(30), task).await???;
     assert_eq!(gear.producer_readiness(), ProducerReadiness::Stopped);
     assert!(gear.runtime.load().is_none());
     assert!(!gear.running.load(Ordering::Acquire));

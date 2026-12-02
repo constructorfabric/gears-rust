@@ -624,6 +624,12 @@ impl OutboxProducerHandle {
         &self.producer
     }
 
+    /// Waits until the outbox's cold reconciler has finished the pass the start gives it
+    /// (see [`OutboxHandle::first_reconcile_pass`]).
+    pub async fn first_reconcile_pass(&self) {
+        self.handle.first_reconcile_pass().await;
+    }
+
     /// Stops the outbox's workers.
     pub async fn stop(self) {
         self.handle.stop().await;

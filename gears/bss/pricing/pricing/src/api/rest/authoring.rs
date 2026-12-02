@@ -173,6 +173,16 @@ impl AuthoringState {
     pub fn currency_scales(&self) -> &crate::domain::currency::CurrencyScales {
         &self.currency_scales
     }
+    /// Waits until the outbox's cold reconciler has finished the pass the start gives it. A test
+    /// that asserts a row nobody woke for stays put waits for this first.
+    #[cfg(feature = "test-support")]
+    pub async fn first_reconcile_pass(&self) {
+        match &*self.pipeline.lock().await {
+            Some(Pipeline::Broker(handle)) => handle.first_reconcile_pass().await,
+            Some(Pipeline::Interim(handle)) => handle.first_reconcile_pass().await,
+            None => {}
+        }
+    }
     pub(crate) async fn stop(&self) {
         match self.pipeline.lock().await.take() {
             Some(Pipeline::Broker(handle)) => handle.stop().await,
