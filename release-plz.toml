@@ -37,8 +37,14 @@ git_release_enable = true
 # We keep a single changelog for the repo. release-plz will update it in the release PR.
 changelog_path = "CHANGELOG.md"
 
-# Enable semver checks by default (can be overridden per package if needed later).
-semver_check = true
+# Semver checks are paused. The published cf-gears-toolkit-contract 0.5.2 uses items
+# that the published cf-gears-toolkit-security 0.15.0 lacks, so any baseline that pulls
+# it in (cf-gears-cluster-sdk 0.3.8 first) fails to build, and the release PR job
+# stops before it opens a PR. Until the next release is published, version bumps come
+# from commit messages alone. That release bumps cf-gears-toolkit-security to 0.16 and
+# cf-gears-toolkit-contract to 0.5.3, which makes the baselines build again.
+# TODO: set back to `true` once cf-gears-toolkit-contract 0.5.3 is on crates.io.
+semver_check = false
 
 # Upper bound on each registry lookup (`cargo info`) and on the wait for a published
 # version to appear in the index when `cargo publish` did not confirm it itself. Not a
