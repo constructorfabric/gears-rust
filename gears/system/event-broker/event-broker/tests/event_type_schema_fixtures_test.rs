@@ -5,7 +5,8 @@
 use event_broker::test_support::EventBrokerHarness;
 use event_broker::test_support::type_registry::registry_holding;
 use event_broker_sdk::gts::{EventV1, EventV1Traits};
-use gts::GtsSchema;
+use event_broker_sdk::models::EventTypeQuery;
+use gts::{GtsSchema, GtsTypeId};
 use serde_json::json;
 use toolkit_gts::{gts_id, gts_type_schema};
 use uuid::Uuid;
@@ -40,11 +41,17 @@ async fn a_declared_fixture_preserves_its_payload_contract_and_traits() {
         )
         .build()
         .await;
-    let event_type = harness
+    let page = harness
         .broker()
-        .get_event_type(harness.security_context(), OrderV1::TYPE_ID)
+        .list_event_types(
+            harness.security_context(),
+            EventTypeQuery::new().id(GtsTypeId::try_new(OrderV1::TYPE_ID).unwrap()),
+        )
         .await
         .unwrap();
+    let [event_type] = page.items.as_slice() else {
+        panic!("expected exactly the fixture type, got {:?}", page.items);
+    };
     assert_eq!(event_type.topic.as_ref(), TOPIC);
     assert_eq!(event_type.partition_key, "/data/order_id");
     assert_eq!(

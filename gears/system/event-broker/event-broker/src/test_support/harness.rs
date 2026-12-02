@@ -286,15 +286,6 @@ impl IngestService for FaultInjectingIngest {
     ) -> Result<Vec<event_broker_sdk::models::EventType>, crate::domain::error::DomainError> {
         self.inner.list_event_types(ctx, select).await
     }
-
-    async fn get_event_type(
-        &self,
-        ctx: &SecurityContext,
-        id: &gts::GtsTypeId,
-    ) -> Result<Option<event_broker_sdk::models::EventType>, crate::domain::error::DomainError>
-    {
-        self.inner.get_event_type(ctx, id).await
-    }
 }
 
 /// Fully-wired test environment for `event-broker` integration tests.

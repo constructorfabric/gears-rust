@@ -8,9 +8,9 @@
 
 use event_broker::test_support::EventBrokerHarness;
 use event_broker::test_support::type_registry::registry_holding;
-use event_broker_sdk::EventBrokerError;
 use event_broker_sdk::gts::{EventV1, EventV1Traits, TopicV1};
-use gts::GtsIdPattern;
+use event_broker_sdk::models::{EventTypeQuery, TopicQuery};
+use gts::{GtsIdPattern, GtsTypeId};
 use serde_json::json;
 use toolkit_gts::{GtsSchema, gts_type_schema};
 use toolkit_security::PlatformSecurityContext;
@@ -53,29 +53,37 @@ async fn a_bare_harness_knows_no_gear_contract_linked_into_the_binary() {
     let broker = harness.broker();
     let ctx = harness.security_context();
 
-    let (type_id, detail) = match broker.get_event_type(ctx, PROBE_EVENT_TYPE).await {
-        Err(EventBrokerError::EventTypeUnknown {
-            event_type: type_id,
-            detail,
-        }) => (type_id, detail),
-        other => panic!("the probe event type must be unknown to a bare harness: {other:?}"),
-    };
-    assert_eq!(type_id, PROBE_EVENT_TYPE);
-    assert_eq!(detail, "no such event type");
+    // An id-filtered page that comes back empty stands for "unknown to the
+    // bare harness": the filtered list is the read there is.
+    let probe = broker
+        .list_event_types(
+            ctx,
+            EventTypeQuery::new().id(GtsTypeId::try_new(PROBE_EVENT_TYPE).unwrap()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        probe.items.is_empty(),
+        "the probe event type must be unknown to a bare harness: {:?}",
+        probe.items
+    );
+    assert_eq!(probe.next_cursor, None);
 
     let topics: Vec<String> = broker
-        .list_topics(ctx)
+        .list_topics(ctx, TopicQuery::new())
         .await
         .unwrap()
+        .items
         .into_iter()
         .map(|topic| topic.id.as_ref().to_owned())
         .collect();
     assert_eq!(topics, Vec::<String>::new());
 
     let event_types: Vec<String> = broker
-        .list_event_types(ctx)
+        .list_event_types(ctx, EventTypeQuery::new())
         .await
         .unwrap()
+        .items
         .into_iter()
         .map(|event_type| event_type.id.as_ref().to_owned())
         .collect();
