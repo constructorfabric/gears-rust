@@ -87,8 +87,8 @@ All keys are optional — `api_base_url` falls back to the public GitHub API.
 
 The gear has no GitHub token of its own. A sync request names the token's secret in the
 credential store (`credstore` gear) with `github_token_secret_tenant_id` and
-`github_token_secret_key`. The gear reads the token when that sync starts. Syncs that name
-the same secret at the same time share one client and its rate-limit state. A sync that
+`github_token_secret_key`. The gear reads the token, as the caller, each time a sync starts.
+Syncs running with the same token share one client and its rate-limit state. A sync that
 names no secret calls GitHub with no token (public
 repositories only, at GitHub's anonymous rate limit). A config that still has
 `github_token_secret` is refused at start-up.

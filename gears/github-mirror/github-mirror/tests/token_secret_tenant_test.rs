@@ -15,8 +15,9 @@ struct RecordingFactory {
     asked: Mutex<Vec<GithubTokenSecret>>,
 }
 
+#[async_trait::async_trait]
 impl GithubPortFactory for RecordingFactory {
-    fn with_token_secret(
+    async fn with_token_secret(
         &self,
         _ctx: &SecurityContext,
         secret: &GithubTokenSecret,

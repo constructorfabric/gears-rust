@@ -28,6 +28,7 @@ use crate::domain::service::{ACTIVE_SYNC_TOUCH_EVERY, SWEEP_AGAIN_AFTER, Service
 use crate::domain::sync::SyncPoolRunner;
 use crate::infra::github::cache::HttpCache;
 use crate::infra::github::client::{GithubClient, TokenSource};
+use crate::infra::github::compression::content_hash;
 use crate::infra::storage::fs_cache::FilesystemHttpCache;
 use crate::infra::storage::sea_orm_repo::{
     SeaOrmActiveSyncRepository, SeaOrmArtifactRepository, SeaOrmBranchRepository,
@@ -46,33 +47,14 @@ use crate::infra::storage::sea_orm_repo::{
 use crate::infra::telemetry_sink::JsonlTelemetrySink;
 
 type ConcreteService = Service;
-type ClientsBySecret = HashMap<(Uuid, Uuid, String), Weak<GithubClient>>;
+type ClientsByToken = HashMap<String, Weak<GithubClient>>;
 
-struct CredstoreToken {
-    credstore: Arc<dyn CredStoreClientV1>,
-    reader: SecurityContext,
-    secret: GithubTokenSecret,
-    key: SecretRef,
-}
+struct ReadToken(Option<SecretString>);
 
-impl CredstoreToken {
-    fn new(
-        hub: &ClientHub,
-        caller: &SecurityContext,
-        secret: GithubTokenSecret,
-    ) -> Result<Self, DomainError> {
-        let credstore = hub.get::<dyn CredStoreClientV1>().map_err(|e| {
-            DomainError::internal(format!("failed to get the credential store: {e}"))
-        })?;
-        let key = SecretRef::new(secret.key.clone())
-            .map_err(|e| DomainError::internal(format!("invalid github_token_secret key: {e}")))?;
-        let reader = caller_in_tenant(caller, secret.tenant_id)?;
-        Ok(Self {
-            credstore,
-            reader,
-            secret,
-            key,
-        })
+#[async_trait]
+impl TokenSource for ReadToken {
+    async fn token(&self) -> Result<Option<SecretString>, DomainError> {
+        Ok(self.0.clone())
     }
 }
 
@@ -106,17 +88,32 @@ struct CredstoreGithubPorts {
     http_cache: Arc<dyn HttpCache>,
     request_permits: Arc<Semaphore>,
     max_concurrent_requests: NonZeroUsize,
-    clients: Mutex<ClientsBySecret>,
+    clients: Mutex<ClientsByToken>,
 }
 
+#[async_trait]
 impl GithubPortFactory for CredstoreGithubPorts {
-    fn with_token_secret(
+    async fn with_token_secret(
         &self,
         ctx: &SecurityContext,
         secret: &GithubTokenSecret,
     ) -> Result<Arc<dyn GithubPort>, DomainError> {
-        let key = (ctx.subject_id(), secret.tenant_id, secret.key.clone());
-        if let Some(client) = lock(&self.clients).get(&key).and_then(Weak::upgrade) {
+        let credstore = self.hub.get::<dyn CredStoreClientV1>().map_err(|e| {
+            DomainError::internal(format!("failed to get the credential store: {e}"))
+        })?;
+        let key = SecretRef::new(secret.key.clone())
+            .map_err(|e| DomainError::internal(format!("invalid github_token_secret key: {e}")))?;
+        let reader = caller_in_tenant(ctx, secret.tenant_id)?;
+        let token = github_token(credstore.as_ref(), &reader, secret, &key)
+            .await
+            .map_err(|e| DomainError::internal(e.to_string()))?;
+        let fingerprint = token
+            .as_ref()
+            .map_or_else(String::new, |token| content_hash(token.expose().as_bytes()));
+
+        let mut clients = lock(&self.clients);
+        clients.retain(|_, client| client.strong_count() > 0);
+        if let Some(client) = clients.get(&fingerprint).and_then(Weak::upgrade) {
             return Ok(client);
         }
         let client = GithubClient::with_cache(
@@ -128,33 +125,10 @@ impl GithubPortFactory for CredstoreGithubPorts {
             Arc::clone(&self.request_permits),
             self.max_concurrent_requests,
         );
-        client.set_token_source(Arc::new(CredstoreToken::new(
-            &self.hub,
-            ctx,
-            secret.clone(),
-        )?))?;
+        client.set_token_source(Arc::new(ReadToken(token)))?;
         let client = Arc::new(client);
-        let mut clients = lock(&self.clients);
-        clients.retain(|_, client| client.strong_count() > 0);
-        if let Some(existing) = clients.get(&key).and_then(Weak::upgrade) {
-            return Ok(existing);
-        }
-        clients.insert(key, Arc::downgrade(&client));
+        clients.insert(fingerprint, Arc::downgrade(&client));
         Ok(client)
-    }
-}
-
-#[async_trait]
-impl TokenSource for CredstoreToken {
-    async fn token(&self) -> Result<Option<SecretString>, DomainError> {
-        github_token(
-            self.credstore.as_ref(),
-            &self.reader,
-            &self.secret,
-            &self.key,
-        )
-        .await
-        .map_err(|e| DomainError::internal(e.to_string()))
     }
 }
 

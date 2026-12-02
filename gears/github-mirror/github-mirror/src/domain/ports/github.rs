@@ -31,10 +31,12 @@ pub struct GithubTokenSecret {
     pub key: String,
 }
 
+#[async_trait]
 pub trait GithubPortFactory: Send + Sync {
     /// # Errors
-    /// `Internal` when a client for this secret cannot be built.
-    fn with_token_secret(
+    /// `Internal` when the caller cannot read the secret or a client for it
+    /// cannot be built.
+    async fn with_token_secret(
         &self,
         ctx: &SecurityContext,
         secret: &GithubTokenSecret,

@@ -1039,7 +1039,7 @@ impl Service {
         self
     }
 
-    fn github_for(
+    async fn github_for(
         &self,
         ctx: &SecurityContext,
         secret: Option<&GithubTokenSecret>,
@@ -1053,6 +1053,7 @@ impl Service {
                 DomainError::internal("this gear cannot read a GitHub token from a secret")
             })?
             .with_token_secret(ctx, secret)
+            .await
     }
 
     async fn authorize_token_secret(
@@ -3863,7 +3864,8 @@ impl Service {
         self.sync_access_scope(ctx).await?;
         self.authorize_token_secret(ctx, github_token_secret)
             .await?;
-        self.github_for(ctx, github_token_secret)?
+        self.github_for(ctx, github_token_secret)
+            .await?
             .rate_limit()
             .await
     }
@@ -5482,7 +5484,8 @@ impl Service {
         let watermark = Utc::now();
 
         let worker: Arc<dyn Worker> = Arc::new(MirrorWorker::new(
-            self.github_for(ctx, run.options.github_token_secret.as_ref())?,
+            self.github_for(ctx, run.options.github_token_secret.as_ref())
+                .await?,
             Arc::clone(&self.sync_writer),
             Arc::clone(&self.change_gate),
             Arc::clone(&self.sweep_watermark),
