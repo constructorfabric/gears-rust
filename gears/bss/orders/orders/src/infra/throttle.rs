@@ -717,4 +717,29 @@ mod tests {
         clock.advance(Duration::from_secs(30));
         assert!(limiter.admit(a).is_ok());
     }
+
+    /// The test limiter admits the burst and then holds the next request for about an hour,
+    /// where a per-minute quota of the same size would give a token back within seconds.
+    #[test]
+    fn the_test_limiter_gives_no_token_back_within_the_hour() {
+        let limiter = PerCallerLimiter::without_refill(
+            CallerLimiter::Preview,
+            NonZeroU32::new(2).unwrap(),
+            10,
+        );
+        let a = Uuid::from_u128(1);
+        assert!(limiter.admit(a).is_ok());
+        assert!(limiter.admit(a).is_ok());
+        let Rejection::PerCallerLimit {
+            retry_after_seconds,
+        } = limiter.admit(a).unwrap_err()
+        else {
+            panic!("the third request is refused by the caller's budget");
+        };
+        assert!(
+            (3590..=3600).contains(&retry_after_seconds),
+            "the next token is an hour away, not {retry_after_seconds} s"
+        );
+        assert_eq!(limiter.settings().max_keys, 10);
+    }
 }

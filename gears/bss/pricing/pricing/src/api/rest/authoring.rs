@@ -175,7 +175,12 @@ impl AuthoringState {
     }
     /// Waits until the outbox's cold reconciler has finished the pass the start gives it. A test
     /// that asserts a row nobody woke for stays put waits for this first.
+    ///
+    /// Test scaffolding, compiled only with `test-support`: kept out of coverage, since the
+    /// suites start the broker pipeline only and the other arms would read as untested product
+    /// code.
     #[cfg(feature = "test-support")]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub async fn first_reconcile_pass(&self) {
         match &*self.pipeline.lock().await {
             Some(Pipeline::Broker(handle)) => handle.first_reconcile_pass().await,

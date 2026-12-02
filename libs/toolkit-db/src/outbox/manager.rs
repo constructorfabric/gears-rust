@@ -774,10 +774,9 @@ impl OutboxHandle {
     /// stopped.
     pub async fn first_reconcile_pass(&self) {
         let mut reconciled = self.reconciled.clone();
-        // An error means the reconciler is gone: no pass will come, so stop waiting.
-        if reconciled.wait_for(|passes| *passes > 0).await.is_err() {
-            tracing::debug!("outbox workers stopped before the first cold reconcile pass");
-        }
+        // Either outcome ends the wait: `Ok` is the pass, an error means the
+        // reconciler is gone and no pass will come.
+        drop(reconciled.wait_for(|passes| *passes > 0).await);
     }
 
     /// Cancel background tasks and join all handles. Consumes self.

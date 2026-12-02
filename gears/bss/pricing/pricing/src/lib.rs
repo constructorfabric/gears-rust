@@ -1,4 +1,5 @@
 //! `PriceBook` pricing gear: runtime and transport skeleton.
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 #[doc(hidden)]
 pub mod api;
