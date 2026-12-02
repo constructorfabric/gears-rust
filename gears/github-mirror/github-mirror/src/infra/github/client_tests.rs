@@ -63,7 +63,10 @@ async fn a_body_one_byte_past_the_cap_is_refused() {
 async fn a_backoff_set_while_a_request_waits_for_its_permit_holds_that_request_back() {
     let client = GithubClient::new("https://api.github.com".to_owned(), None)
         .unwrap()
-        .with_max_concurrent_requests(std::num::NonZeroUsize::MIN);
+        .with_shared_request_permits(
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            std::num::NonZeroUsize::MIN,
+        );
     let telemetry = SessionTelemetry::default();
     let cancel = CancellationToken::new();
     let held = client.permits.acquire().await.unwrap();

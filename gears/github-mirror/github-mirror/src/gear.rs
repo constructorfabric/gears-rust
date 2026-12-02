@@ -86,10 +86,8 @@ impl GithubPortFactory for CredstoreGithubPorts {
         &self,
         secret: &GithubTokenSecret,
     ) -> Result<Arc<dyn GithubPort>, DomainError> {
-        let mut clients = lock(&self.clients);
-        clients.retain(|_, client| client.strong_count() > 0);
         let key = (secret.tenant_id, secret.key.clone());
-        if let Some(client) = clients.get(&key).and_then(Weak::upgrade) {
+        if let Some(client) = lock(&self.clients).get(&key).and_then(Weak::upgrade) {
             return Ok(client);
         }
         let client = GithubClient::with_cache(
@@ -103,6 +101,11 @@ impl GithubPortFactory for CredstoreGithubPorts {
         );
         client.set_token_source(Arc::new(CredstoreToken::new(&self.hub, secret.clone())?))?;
         let client = Arc::new(client);
+        let mut clients = lock(&self.clients);
+        clients.retain(|_, client| client.strong_count() > 0);
+        if let Some(existing) = clients.get(&key).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
         clients.insert(key, Arc::downgrade(&client));
         Ok(client)
     }

@@ -74,14 +74,9 @@ async fn control_own_secret_is_accepted() {
     .await
     .expect("own secret must be accepted");
     assert_eq!(pump.drain(&svc).await, 1);
-    assert!(
-        factory
-            .asked
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|s| s.tenant_id == tenant_b)
-    );
+    let asked = factory.asked.lock().unwrap().clone();
+    assert!(!asked.is_empty());
+    assert!(asked.iter().all(|s| s.tenant_id == tenant_b));
 }
 
 #[tokio::test]
@@ -89,7 +84,11 @@ async fn control_deny_all_refuses_foreign_secret() {
     let (tenant_a, tenant_b) = (Uuid::new_v4(), Uuid::new_v4());
     let ctx = common::caller_in(tenant_b);
     let (svc, factory) = service_with(common::deny_enforcer()).await;
-    assert!(svc.rate_limit(&ctx, Some(&secret_of(tenant_a))).await.is_err());
+    assert!(
+        svc.rate_limit(&ctx, Some(&secret_of(tenant_a)))
+            .await
+            .is_err()
+    );
     assert!(
         svc.enqueue_sync_with_token_secret(
             &ctx,
@@ -133,6 +132,9 @@ async fn a_sync_must_not_name_another_tenants_token_secret() {
          factory asked for {:?}",
         rate.is_ok(),
         queued.is_ok(),
-        asked.iter().map(|s| s.tenant_id == tenant_a).collect::<Vec<_>>(),
+        asked
+            .iter()
+            .map(|s| s.tenant_id == tenant_a)
+            .collect::<Vec<_>>(),
     );
 }

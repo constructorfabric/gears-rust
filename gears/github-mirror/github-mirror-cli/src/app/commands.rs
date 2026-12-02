@@ -69,6 +69,7 @@ pub struct SyncFlags<'a> {
     pub force: ForceMode,
     /// Tasks in flight inside this sync.
     pub max_concurrent: Option<NonZeroUsize>,
+    /// The credential-store secret that holds the GitHub token for this sync.
     pub github_token_secret: Option<&'a GithubTokenSecret>,
     /// Only entities updated after this cutoff.
     pub since: Option<&'a str>,

@@ -550,14 +550,6 @@ impl GithubClient {
         self
     }
 
-    /// Cap the requests this client keeps in flight at `max`.
-    #[must_use]
-    pub fn with_max_concurrent_requests(mut self, max: std::num::NonZeroUsize) -> Self {
-        self.permits = Arc::new(Semaphore::new(max.get()));
-        self.max_cap = u32::try_from(max.get()).unwrap_or(u32::MAX);
-        self
-    }
-
     #[must_use]
     pub fn with_shared_request_permits(
         mut self,

@@ -2395,7 +2395,10 @@ async fn a_request_waiting_for_the_only_slot_waits_out_a_cooldown_set_meanwhile(
     let client = std::sync::Arc::new(
         GithubClient::new(server.base_url(), None)
             .expect("client must build")
-            .with_max_concurrent_requests(std::num::NonZeroUsize::MIN),
+            .with_shared_request_permits(
+                std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+                std::num::NonZeroUsize::MIN,
+            ),
     );
     let options = opts(ScopeConfig::default());
 
@@ -2442,7 +2445,10 @@ async fn a_request_waiting_for_a_slot_stops_when_its_run_is_cancelled() {
     let client = std::sync::Arc::new(
         GithubClient::new(server.base_url(), None)
             .expect("client must build")
-            .with_max_concurrent_requests(std::num::NonZeroUsize::MIN),
+            .with_shared_request_permits(
+                std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+                std::num::NonZeroUsize::MIN,
+            ),
     );
     let holder = {
         let client = std::sync::Arc::clone(&client);
