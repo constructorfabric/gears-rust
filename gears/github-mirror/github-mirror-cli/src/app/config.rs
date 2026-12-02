@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use figment::Figment;
 use figment::providers::Serialized;
-use github_mirror::config::GithubTokenSecret;
 use github_mirror::domain::validate::validate_repo_path;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,8 +19,8 @@ pub struct CliConfig {
     pub app: AppConfig,
     /// The tenant the platform token must belong to, when set.
     pub tenant_id: Option<Uuid>,
-    /// The credential-store secret the GitHub token is saved in, when a token is given.
-    pub github_token_secret: Option<GithubTokenSecret>,
+    /// The name of the credential-store secret the GitHub token is saved in, when a token is given.
+    pub github_token_secret: Option<String>,
 }
 
 /// Where the SQLite database file lives.
@@ -83,12 +82,10 @@ pub fn load(path: &Path, has_github_token: bool, storage: StorageFlags<'_>) -> R
             .unwrap_or(DatabasePlacement::PerRepo),
         storage.repo,
     )?;
-    let github_token_secret = if has_github_token {
-        Some(github_token_secret(&merged)?)
-    } else {
-        drop_github_token(&mut merged);
-        None
-    };
+    let github_token_secret = has_github_token
+        .then(|| github_token_secret(&merged))
+        .transpose()?;
+    drop_github_token(&mut merged);
     expand_home_dir(&mut merged)?;
 
     let app: AppConfig = Figment::new()
@@ -201,13 +198,19 @@ fn place_database(
     Ok(())
 }
 
-fn github_token_secret(config: &Value) -> Result<GithubTokenSecret> {
+#[derive(Deserialize)]
+struct GithubTokenSecret {
+    key: String,
+}
+
+fn github_token_secret(config: &Value) -> Result<String> {
     let secret = config
         .pointer("/gears/github-mirror/config/github_token_secret")
         .cloned()
         .ok_or_else(|| anyhow!("gears.github-mirror.config.github_token_secret is missing"))?;
-    serde_json::from_value(secret)
-        .context("gears.github-mirror.config.github_token_secret is not valid")
+    let secret: GithubTokenSecret = serde_json::from_value(secret)
+        .context("gears.github-mirror.config.github_token_secret is not valid")?;
+    Ok(secret.key)
 }
 
 fn drop_github_token(config: &mut Value) {

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::hash_map::Entry;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use toolkit_security::AccessScope;
@@ -304,7 +304,7 @@ impl QuotaProbe for RateLimitProbe {
             .get(&self.url)
             .header("Accept", ACCEPT_JSON)
             .header("X-GitHub-Api-Version", GITHUB_API_VERSION);
-        if let Some(token) = self.token.get().await.ok()? {
+        if let Some(token) = self.token.get() {
             request = request.bearer_auth(token.expose());
         }
         let body: serde_json::Value = request
@@ -391,29 +391,11 @@ fn cache_partition(options: &FetchOptions) -> (AccessScope, uuid::Uuid) {
     }
 }
 
-/// Where the client gets its GitHub token the first time it needs one.
-#[async_trait]
-pub(crate) trait TokenSource: Send + Sync {
-    async fn token(&self) -> Result<Option<SecretString>, DomainError>;
-}
-
-struct Token {
-    value: tokio::sync::OnceCell<Option<SecretString>>,
-    source: OnceLock<Arc<dyn TokenSource>>,
-}
+struct Token(Option<SecretString>);
 
 impl Token {
-    async fn get(&self) -> Result<Option<&SecretString>, DomainError> {
-        let value = self
-            .value
-            .get_or_try_init(|| async {
-                match self.source.get() {
-                    Some(source) => source.token().await,
-                    None => Ok(None),
-                }
-            })
-            .await?;
-        Ok(value.as_ref())
+    fn get(&self) -> Option<&SecretString> {
+        self.0.as_ref()
     }
 }
 
@@ -431,18 +413,20 @@ fn refuse_cleartext(api_base_url: &str, parsed: &url::Url) -> Result<(), DomainE
 /// GitHub REST client for the mirror (gears-rust#4630).
 ///
 /// Conditional requests, `Link`-header pagination and per-token rate-limit
-/// admission (ADR-0003) are in. The token comes from gear config as a
-/// temporary shortcut until credstore integration (#4534).
+/// admission (ADR-0003) are in. One client reads with one token: the gear's
+/// own client with none, and one client per credential a sync names
+/// (gears-rust#5970, see [`crate::infra::github::credentials`]).
 pub struct GithubClient {
     http: reqwest::Client,
     api_base_url: String,
     api_origin: url::Origin,
     token: Arc<Token>,
     cache: Arc<dyn HttpCache>,
-    /// Ceiling on requests in flight, shared by every sync using this client.
+    /// Ceiling on requests in flight, shared by every sync using this client
+    /// and by every client [`Self::with_shared_permits`] handed it to.
     /// GitHub's secondary rate limit reacts to concurrency, so the ceiling is
     /// global rather than per sync.
-    permits: Semaphore,
+    permits: Arc<Semaphore>,
     /// The token's admission controller: every request is admitted here
     /// before it takes a shared permit, so a token that is backing off or out
     /// of budget never occupies capacity another token could use.
@@ -502,10 +486,7 @@ impl GithubClient {
                 redacted_word(&api_base_url)
             )));
         }
-        let token = Arc::new(Token {
-            value: tokio::sync::OnceCell::new_with(token.map(Some)),
-            source: OnceLock::new(),
-        });
+        let token = Arc::new(Token(token));
         let controller = Arc::new(RateLimitController::new());
         controller.set_quota_probe(Arc::new(RateLimitProbe {
             http: http.clone(),
@@ -518,24 +499,13 @@ impl GithubClient {
             api_origin,
             token,
             cache,
-            permits: Semaphore::new(DEFAULT_MAX_CONCURRENT_REQUESTS),
+            permits: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_REQUESTS)),
             controller,
             max_cap: u32::try_from(DEFAULT_MAX_CONCURRENT_REQUESTS).unwrap_or(u32::MAX),
             metrics: GithubRequestMetrics::from_global(),
             upstream_backoff: UPSTREAM_BACKOFF,
             max_retry_sleep: MAX_RETRY_SLEEP,
         })
-    }
-
-    /// Read the token from `source` on the first GitHub request instead of a fixed one.
-    pub(crate) fn set_token_source(&self, source: Arc<dyn TokenSource>) -> Result<(), DomainError> {
-        let parsed = url::Url::parse(&self.api_base_url)
-            .map_err(|e| DomainError::internal(format!("invalid GitHub API base URL: {e}")))?;
-        refuse_cleartext(&self.api_base_url, &parsed)?;
-        self.token
-            .source
-            .set(source)
-            .map_err(|_| DomainError::internal("the GitHub client already has a token source"))
     }
 
     #[must_use]
@@ -552,8 +522,20 @@ impl GithubClient {
 
     /// Cap the requests this client keeps in flight at `max`.
     #[must_use]
-    pub fn with_max_concurrent_requests(mut self, max: std::num::NonZeroUsize) -> Self {
-        self.permits = Semaphore::new(max.get());
+    pub fn with_max_concurrent_requests(self, max: std::num::NonZeroUsize) -> Self {
+        self.with_shared_permits(Arc::new(Semaphore::new(max.get())), max)
+    }
+
+    /// Take request permits from `permits`, which holds `max` of them and
+    /// may be shared with other clients, so the ceiling on requests in
+    /// flight stays one across every token the gear reads with.
+    #[must_use]
+    pub fn with_shared_permits(
+        mut self,
+        permits: Arc<Semaphore>,
+        max: std::num::NonZeroUsize,
+    ) -> Self {
+        self.permits = permits;
         self.max_cap = u32::try_from(max.get()).unwrap_or(u32::MAX);
         self
     }
@@ -818,7 +800,7 @@ impl GithubClient {
         self.check_origin(url)?;
         let key = CacheKey::compute("GET", url, ACCEPT_JSON);
         let cached = self.cached_entry(options, url, &key).await;
-        let token = self.token.get().await?;
+        let token = self.token.get();
         let sent = Sent {
             api: GithubApi::Rest,
             url,
@@ -1158,7 +1140,7 @@ impl GithubClient {
             url: &url,
             etag_used: false,
         };
-        let token = self.token.get().await?;
+        let token = self.token.get();
 
         let mut attempt: u32 = 0;
         let mut upstream_attempt: u32 = 0;
@@ -3622,7 +3604,7 @@ impl GithubPort for GithubClient {
             .get(&url)
             .header("Accept", ACCEPT_JSON)
             .header("X-GitHub-Api-Version", GITHUB_API_VERSION);
-        if let Some(token) = self.token.get().await? {
+        if let Some(token) = self.token.get() {
             request = request.bearer_auth(token.expose());
         }
         let body: serde_json::Value = request

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use async_trait::async_trait;
@@ -10,21 +11,18 @@ use toolkit::{Gear, GearCtx, Healthcheck, HealthcheckResult, RestApiCapability};
 use tracing::{info, warn};
 
 use authz_resolver_sdk::{AuthZResolverApi, PolicyEnforcer};
-use credstore_sdk::{CredStoreClientV1, SecretRef};
+use credstore_sdk::CredStoreClientV1;
 use github_mirror_sdk::GithubMirrorClientV1;
-use toolkit_security::SecurityContext;
-use toolkit_utils::SecretString;
-use uuid::Uuid;
 
 use crate::api::rest::routes;
-use crate::config::{GithubMirrorConfig, GithubTokenSecret};
-use crate::domain::error::DomainError;
+use crate::config::GithubMirrorConfig;
 use crate::domain::local_client::LocalClient;
 use crate::domain::ports::github::GithubPort;
 use crate::domain::service::{ACTIVE_SYNC_TOUCH_EVERY, SWEEP_AGAIN_AFTER, Service, ServiceConfig};
 use crate::domain::sync::SyncPoolRunner;
 use crate::infra::github::cache::HttpCache;
-use crate::infra::github::client::{GithubClient, TokenSource};
+use crate::infra::github::client::GithubClient;
+use crate::infra::github::credentials::{ClientSettings, CredentialClients};
 use crate::infra::storage::fs_cache::FilesystemHttpCache;
 use crate::infra::storage::sea_orm_repo::{
     SeaOrmActiveSyncRepository, SeaOrmArtifactRepository, SeaOrmBranchRepository,
@@ -44,68 +42,6 @@ use crate::infra::telemetry_sink::JsonlTelemetrySink;
 
 type ConcreteService = Service;
 
-const GEAR_ACTOR_ID: Uuid = uuid::uuid!("00000000-0000-cf01-0000-676d73797374");
-const SERVICE_SUBJECT_TYPE: &str = toolkit_gts::gts_id!("cf.core.security.subject_service.v1~");
-
-struct CredstoreToken {
-    credstore: Arc<dyn CredStoreClientV1>,
-    secret: GithubTokenSecret,
-    key: SecretRef,
-}
-
-impl CredstoreToken {
-    fn new(ctx: &GearCtx, secret: GithubTokenSecret) -> anyhow::Result<Self> {
-        let credstore = ctx
-            .client_hub()
-            .get::<dyn CredStoreClientV1>()
-            .map_err(|e| anyhow::anyhow!("failed to get the credential store: {e}"))?;
-        let key = SecretRef::new(secret.key.clone())
-            .map_err(|e| anyhow::anyhow!("invalid github_token_secret key: {e}"))?;
-        Ok(Self {
-            credstore,
-            secret,
-            key,
-        })
-    }
-}
-
-#[async_trait]
-impl TokenSource for CredstoreToken {
-    async fn token(&self) -> Result<Option<SecretString>, DomainError> {
-        github_token(self.credstore.as_ref(), &self.secret, &self.key)
-            .await
-            .map_err(|e| DomainError::internal(e.to_string()))
-    }
-}
-
-async fn github_token(
-    credstore: &dyn CredStoreClientV1,
-    secret: &GithubTokenSecret,
-    key: &SecretRef,
-) -> anyhow::Result<Option<SecretString>> {
-    let system_ctx = SecurityContext::builder()
-        .subject_id(GEAR_ACTOR_ID)
-        .subject_type(SERVICE_SUBJECT_TYPE)
-        .subject_tenant_id(secret.tenant_id)
-        .build()?;
-    let found = credstore
-        .get(&system_ctx, key)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!("failed to read the GitHub token from the credential store: {e}")
-        })?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "the credential store has no secret `{}` for tenant {}",
-                secret.key,
-                secret.tenant_id
-            )
-        })?;
-    let token = std::str::from_utf8(found.value.as_bytes())
-        .map_err(|e| anyhow::anyhow!("the GitHub token secret is not UTF-8: {e}"))?;
-    Ok((!token.is_empty()).then(|| SecretString::new(token)))
-}
-
 // This attribute is the one place the gear's name is written:
 // `service::GEAR_NAME` aliases the `MODULE_NAME` const it generates.
 #[toolkit::gear(
@@ -116,6 +52,8 @@ async fn github_token(
 #[derive(Default)]
 pub struct GithubMirrorGear {
     service: OnceLock<Arc<ConcreteService>>,
+    /// `rest.enabled: false` from the config, read at init.
+    rest_disabled: AtomicBool,
     sync_cancel_token: Mutex<Option<CancellationToken>>,
     sync_handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -182,12 +120,36 @@ impl Gear for GithubMirrorGear {
             Some(dir) => Arc::new(FilesystemHttpCache::new(dir, cfg.cache_compression)),
             None => Arc::new(SeaOrmHttpCache::new(Arc::clone(&db), cfg.cache_compression)),
         };
-        let client = GithubClient::with_cache(cfg.api_base_url.clone(), None, http_cache)?
-            .with_max_concurrent_requests(cfg.max_concurrent_requests);
-        if let Some(secret) = cfg.github_token_secret {
-            client.set_token_source(Arc::new(CredstoreToken::new(ctx, secret)?))?;
-        }
-        let github: Arc<dyn GithubPort> = Arc::new(client);
+        // One ceiling on requests in flight for every token the gear reads
+        // with: GitHub's secondary rate limit reacts to the gear's
+        // concurrency, whichever tokens it spreads over.
+        let permits = Arc::new(tokio::sync::Semaphore::new(
+            cfg.max_concurrent_requests.get(),
+        ));
+        let github: Arc<dyn GithubPort> = Arc::new(
+            GithubClient::with_cache(cfg.api_base_url.clone(), None, Arc::clone(&http_cache))?
+                .with_shared_permits(Arc::clone(&permits), cfg.max_concurrent_requests),
+        );
+        // Credentials named per sync are read from the credential store when
+        // it is there; without it such a sync is refused.
+        let credentials = ctx
+            .client_hub()
+            .get::<dyn CredStoreClientV1>()
+            .ok()
+            .map(|credstore| {
+                Arc::new(CredentialClients::new(
+                    credstore,
+                    ClientSettings {
+                        api_base_url: cfg.api_base_url.clone(),
+                        cache: http_cache,
+                        permits,
+                        max_concurrent_requests: cfg.max_concurrent_requests,
+                    },
+                    cfg.max_credential_clients,
+                ))
+            });
+        self.rest_disabled
+            .store(!cfg.rest.enabled, Ordering::Relaxed);
 
         let authz = ctx
             .client_hub()
@@ -195,7 +157,7 @@ impl Gear for GithubMirrorGear {
             .map_err(|e| anyhow::anyhow!("failed to get AuthZ resolver: {e}"))?;
         let policy_enforcer = PolicyEnforcer::new(authz);
 
-        let service = Arc::new(Service::new(
+        let service = Service::new(
             Arc::clone(&db),
             repo,
             issues,
@@ -253,7 +215,11 @@ impl Gear for GithubMirrorGear {
                     .collect(),
             },
             Arc::new(JsonlTelemetrySink::start()?),
-        ));
+        );
+        let service = Arc::new(match credentials {
+            Some(credentials) => service.with_credentials(credentials),
+            None => service,
+        });
 
         self.service
             .set(service.clone())
@@ -424,6 +390,13 @@ impl RestApiCapability for GithubMirrorGear {
             .ok_or_else(|| anyhow::anyhow!("Service not initialized"))?
             .clone();
 
+        if self.rest_disabled.load(Ordering::Relaxed) {
+            info!(
+                gear = Self::MODULE_NAME,
+                "REST surface turned off by `rest.enabled: false`; serving in process only"
+            );
+            return Ok(router);
+        }
         let router = routes::register_routes(router, openapi, service);
         info!(gear = Self::MODULE_NAME, "REST routes registered");
         Ok(router)
@@ -474,6 +447,6 @@ mod tests {
     fn gear_provides_all_migrations() {
         use toolkit::contracts::DatabaseCapability;
         let gear = GithubMirrorGear::default();
-        assert_eq!(gear.migrations().len(), 2);
+        assert_eq!(gear.migrations().len(), 3);
     }
 }

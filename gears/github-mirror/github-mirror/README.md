@@ -30,9 +30,7 @@ follow-up work — see the PRD's "Increment scope" section.
 
 ## Quickstart
 
-Run the example server with the gear's dev config (set `GITHUB_TOKEN` to sync private
-repositories or to get authenticated rate limits; the dev config hands it to the static
-credential-store plugin, and the gear reads it from there):
+Run the example server with the gear's dev config:
 
 ```bash
 cargo run --bin cf-gears-example-server --features github-mirror,static-tenants,static-authz,static-credstore -- --config config/github-mirror-dev.yaml run
@@ -56,10 +54,35 @@ curl -s http://127.0.0.1:8087/github-mirror/v1/health
 }
 ```
 
+### Store a GitHub token
+
+To sync private repositories or to get authenticated rate limits, save a token in the
+credential store as the secret `github-token`:
+
+```bash
+curl -s -i -X POST http://127.0.0.1:8087/credstore/v1/secrets -H "Content-Type: application/json" -d '{"reference":"github-token","value":"<token>"}'
+```
+
+The dev server's credential store keeps secret values in memory, so write the token again
+after every restart. When the `POST` answers `409` (the record is left from an earlier
+run), replace the value instead:
+
+```bash
+curl -s -i -X PUT http://127.0.0.1:8087/credstore/v1/secrets/github-token -H "If-Match: *" -H "Content-Type: application/json" -d '{"value":"<token>"}'
+```
+
 ### Mirror a repository, then read it back
 
 ```bash
-curl -s -X POST http://127.0.0.1:8087/github-mirror/v1/repos/octocat/hello-world/sync
+curl -s -X POST "http://127.0.0.1:8087/github-mirror/v1/repos/octocat/hello-world/sync?credential_key=github-token"
+```
+
+`credential_key` names the secret saved above. The repository keeps that name, so later
+syncs of it may leave `credential_key` out. A repository that was never synced with a
+secret syncs with no token when `credential_key` is left out:
+
+```bash
+curl -s -X POST http://127.0.0.1:8087/github-mirror/v1/repos/octocat/test-repo1/sync
 ```
 
 ```bash
@@ -73,20 +96,34 @@ gears:
   github-mirror:
     config:
       api_base_url: https://api.github.com
-      github_token_secret:
-        tenant_id: "00000000-df51-5b42-9538-d2b56b7ee953"
-        key: "github-token"
 ```
 
-All keys are optional — `api_base_url` falls back to the public GitHub API and without
-`github_token_secret` the gear syncs unauthenticated (public repositories only, at
-GitHub's anonymous rate limit).
+All keys are optional — `api_base_url` falls back to the public GitHub API.
 
-`github_token_secret` names a secret in the credential store (`credstore` gear): the
-gear reads it on its first request to GitHub, so a replaced token takes effect after a restart. It is a
-single gear-wide credential: every tenant's sync authenticates to GitHub with it, so
-don't point one deployment's token at repositories whose visibility should differ per
-tenant.
+The gear has no GitHub token of its own. A sync names the token's secret in the
+credential store (`credstore` gear): `credential_key` (and optionally
+`credential_tenant_id`, which must be the caller's tenant) on
+`POST /github-mirror/v1/repos/{owner}/{name}/sync`, or
+`GithubMirrorClientV1::sync_repository_with(ctx, owner, name, SyncOptions { credential })`
+in process. The secret is read from the credential store as the caller each time a sync
+is requested, the sync never falls back to another token, and a repository the
+credential read stays bound to it: later syncs and resumes that name no credential keep
+using it. A sync that names no credential, of a repository bound to none, calls GitHub
+with no token (public repositories only, at GitHub's anonymous rate limit). A config
+that still has `github_token_secret` is refused at start-up.
+
+The secret must be shared with the tenant: one with `Private` sharing is refused with
+`400`, because the mirrored data is visible to the whole tenant and another user may
+resume the sync.
+
+```yaml
+      # GitHub clients kept for named credentials, one per token (default 64).
+      max_credential_clients: 64
+      # Leave out every REST route (`/github-mirror/v1/*` and the GitHub-compatible
+      # `/repos/*`, `/user*`); the gear is then reached only through the SDK.
+      rest:
+        enabled: false
+```
 
 ## Documentation
 

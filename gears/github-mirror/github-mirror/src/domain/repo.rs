@@ -1651,6 +1651,9 @@ pub struct RepoSyncStatusRecord {
     pub status: RepoRunStatus,
     pub last_session_id: Option<Uuid>,
     pub last_synced_at: Option<String>,
+    /// The credential-store key of the credential that last read the
+    /// repository; `None` when no credential read it. Its tenant is the row's.
+    pub credential_key: Option<String>,
 }
 
 #[async_trait]
@@ -1675,6 +1678,16 @@ pub trait RepoSyncStatusRepository: Send + Sync {
         session_id: Uuid,
         repo_id: Option<i64>,
         synced_at: &str,
+    ) -> Result<bool, DomainError>;
+
+    /// Bind the repository to the credential that read it (`None`: no
+    /// credential). Only that column changes. `false` when the scope
+    /// sees no row for the repository, so nothing was bound.
+    async fn bind_credential(
+        &self,
+        scope: &AccessScope,
+        repo_full_name: &str,
+        credential_key: Option<&str>,
     ) -> Result<bool, DomainError>;
 
     /// Every repository the scope can see in slug order, optionally narrowed
@@ -1796,6 +1809,8 @@ pub struct ActiveSyncRecord {
     pub owner_id: Uuid,
     pub scope: ScopeConfig,
     pub since: Option<DateTime<Utc>>,
+    /// The credential the run reads with, part of its terms.
+    pub credential_key: Option<String>,
     pub updated_at: String,
 }
 
