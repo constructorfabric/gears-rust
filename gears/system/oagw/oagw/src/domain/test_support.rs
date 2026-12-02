@@ -19,7 +19,7 @@ use authz_resolver_sdk::{
     AuthZResolverApi, EvaluationRequest, EvaluationResponse, EvaluationResponseContext,
     PolicyEnforcer,
 };
-use credstore_sdk::CredStoreClientV1;
+use credstore_sdk::CredStoreClientV2;
 use oagw_sdk::api::ServiceGatewayClientV1;
 use tenant_resolver_sdk::{
     GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsResponse,
@@ -193,7 +193,7 @@ impl AuthZResolverApi for CapturingAuthZResolverClient {
     }
 }
 
-// The `CredStoreClientV1` test double is centralized in the SDK
+// The `CredStoreClientV2` test double is centralized in the SDK
 // (`credstore_sdk::test_util`, behind its `test-util` feature) so every gear
 // shares one configurable mock instead of hand-rolling its own. Modes:
 // `empty()` (all `get` → None), `with_secrets(..)` (keyed store),
@@ -201,7 +201,7 @@ impl AuthZResolverApi for CapturingAuthZResolverClient {
 // `always_failing()` (every op → `Internal`).
 pub use credstore_sdk::test_util::MockCredStoreClient;
 
-/// Re-export for tests that need a `CredStoreClientV1` mock.
+/// Re-export for tests that need a `CredStoreClientV2` mock.
 pub use MockCredStoreClient as TestCredStoreClient;
 
 #[cfg(test)]
@@ -326,37 +326,49 @@ impl crate::domain::ports::OagwMetricsPort for ProvisioningMetrics {
 
 #[cfg(test)]
 /// A credential store answering every call with one error.
-pub struct ErroringCredStore(pub fn() -> credstore_sdk::CredStoreError);
+pub struct ErroringCredStore(pub fn() -> CanonicalError);
 
 #[cfg(test)]
 #[async_trait]
-impl CredStoreClientV1 for ErroringCredStore {
-    async fn get(
+impl CredStoreClientV2 for ErroringCredStore {
+    async fn get_record(
         &self,
         _ctx: &SecurityContext,
         _key: &credstore_sdk::SecretRef,
-    ) -> Result<Option<credstore_sdk::GetSecretResponse>, credstore_sdk::CredStoreError> {
+    ) -> Result<Option<credstore_sdk::Credential>, CanonicalError> {
         Err((self.0)())
     }
-    async fn put_opts(
+    async fn get_secret(
         &self,
         _ctx: &SecurityContext,
         _key: &credstore_sdk::SecretRef,
-        _value: credstore_sdk::SecretValue,
-        _sharing: credstore_sdk::SharingMode,
+    ) -> Result<Option<credstore_sdk::Secret>, CanonicalError> {
+        Err((self.0)())
+    }
+    async fn get_secret_within(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &credstore_sdk::SecretRef,
+        _bound: credstore_sdk::TenantId,
+    ) -> Result<Option<credstore_sdk::Secret>, CanonicalError> {
+        Err((self.0)())
+    }
+    async fn put(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &credstore_sdk::SecretRef,
+        _write: credstore_sdk::CredentialWrite,
+        _precondition: credstore_sdk::PutPrecondition,
+    ) -> Result<credstore_sdk::PutOutcome, CanonicalError> {
+        Err((self.0)())
+    }
+    async fn patch(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &credstore_sdk::SecretRef,
+        _patch: credstore_sdk::CredentialPatch,
         _precondition: credstore_sdk::WritePrecondition,
-        _opts: credstore_sdk::WriteOptions,
-    ) -> Result<(), credstore_sdk::CredStoreError> {
-        Err((self.0)())
-    }
-    async fn create_opts(
-        &self,
-        _ctx: &SecurityContext,
-        _key: &credstore_sdk::SecretRef,
-        _value: credstore_sdk::SecretValue,
-        _sharing: credstore_sdk::SharingMode,
-        _opts: credstore_sdk::WriteOptions,
-    ) -> Result<(), credstore_sdk::CredStoreError> {
+    ) -> Result<credstore_sdk::Validator, CanonicalError> {
         Err((self.0)())
     }
     async fn delete(
@@ -364,7 +376,21 @@ impl CredStoreClientV1 for ErroringCredStore {
         _ctx: &SecurityContext,
         _key: &credstore_sdk::SecretRef,
         _precondition: credstore_sdk::WritePrecondition,
-    ) -> Result<(), credstore_sdk::CredStoreError> {
+    ) -> Result<(), CanonicalError> {
+        Err((self.0)())
+    }
+    async fn list(
+        &self,
+        _ctx: &SecurityContext,
+        _query: &toolkit_odata::ODataQuery,
+    ) -> Result<toolkit_odata::Page<credstore_sdk::Credential>, CanonicalError> {
+        Err((self.0)())
+    }
+    async fn list_secrets(
+        &self,
+        _ctx: &SecurityContext,
+        _query: &toolkit_odata::ODataQuery,
+    ) -> Result<toolkit_odata::Page<credstore_sdk::SecretListItem>, CanonicalError> {
         Err((self.0)())
     }
 }
@@ -375,33 +401,45 @@ pub struct StalledCredStore;
 
 #[cfg(test)]
 #[async_trait]
-impl CredStoreClientV1 for StalledCredStore {
-    async fn get(
+impl CredStoreClientV2 for StalledCredStore {
+    async fn get_record(
         &self,
         _ctx: &SecurityContext,
         _key: &credstore_sdk::SecretRef,
-    ) -> Result<Option<credstore_sdk::GetSecretResponse>, credstore_sdk::CredStoreError> {
+    ) -> Result<Option<credstore_sdk::Credential>, CanonicalError> {
         std::future::pending().await
     }
-    async fn put_opts(
+    async fn get_secret(
         &self,
         _ctx: &SecurityContext,
         _key: &credstore_sdk::SecretRef,
-        _value: credstore_sdk::SecretValue,
-        _sharing: credstore_sdk::SharingMode,
+    ) -> Result<Option<credstore_sdk::Secret>, CanonicalError> {
+        std::future::pending().await
+    }
+    async fn get_secret_within(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &credstore_sdk::SecretRef,
+        _bound: credstore_sdk::TenantId,
+    ) -> Result<Option<credstore_sdk::Secret>, CanonicalError> {
+        std::future::pending().await
+    }
+    async fn put(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &credstore_sdk::SecretRef,
+        _write: credstore_sdk::CredentialWrite,
+        _precondition: credstore_sdk::PutPrecondition,
+    ) -> Result<credstore_sdk::PutOutcome, CanonicalError> {
+        std::future::pending().await
+    }
+    async fn patch(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &credstore_sdk::SecretRef,
+        _patch: credstore_sdk::CredentialPatch,
         _precondition: credstore_sdk::WritePrecondition,
-        _opts: credstore_sdk::WriteOptions,
-    ) -> Result<(), credstore_sdk::CredStoreError> {
-        std::future::pending().await
-    }
-    async fn create_opts(
-        &self,
-        _ctx: &SecurityContext,
-        _key: &credstore_sdk::SecretRef,
-        _value: credstore_sdk::SecretValue,
-        _sharing: credstore_sdk::SharingMode,
-        _opts: credstore_sdk::WriteOptions,
-    ) -> Result<(), credstore_sdk::CredStoreError> {
+    ) -> Result<credstore_sdk::Validator, CanonicalError> {
         std::future::pending().await
     }
     async fn delete(
@@ -409,8 +447,123 @@ impl CredStoreClientV1 for StalledCredStore {
         _ctx: &SecurityContext,
         _key: &credstore_sdk::SecretRef,
         _precondition: credstore_sdk::WritePrecondition,
-    ) -> Result<(), credstore_sdk::CredStoreError> {
+    ) -> Result<(), CanonicalError> {
         std::future::pending().await
+    }
+    async fn list(
+        &self,
+        _ctx: &SecurityContext,
+        _query: &toolkit_odata::ODataQuery,
+    ) -> Result<toolkit_odata::Page<credstore_sdk::Credential>, CanonicalError> {
+        std::future::pending().await
+    }
+    async fn list_secrets(
+        &self,
+        _ctx: &SecurityContext,
+        _query: &toolkit_odata::ODataQuery,
+    ) -> Result<toolkit_odata::Page<credstore_sdk::SecretListItem>, CanonicalError> {
+        std::future::pending().await
+    }
+}
+
+/// Canonical errors as the credential store gear emits them, for the doubles
+/// that fail on purpose.
+#[cfg(test)]
+pub(crate) mod cs_error {
+    use std::time::Duration;
+
+    use credstore_sdk::{field, reason};
+    use toolkit_canonical_errors::{CanonicalError, resource_error};
+
+    #[resource_error(gts_id!("cf.core.credstore.credential.v1~"))]
+    struct CredentialScope;
+
+    pub(crate) fn not_found() -> CanonicalError {
+        CredentialScope::not_found("credential not found")
+            .with_resource("credential")
+            .create()
+    }
+
+    pub(crate) fn permission_denied() -> CanonicalError {
+        CredentialScope::permission_denied()
+            .with_reason(reason::permission_denied::ACCESS_DENIED)
+            .create()
+    }
+
+    pub(crate) fn invalid_ref(detail: &str) -> CanonicalError {
+        CredentialScope::invalid_argument()
+            .with_field_violation("reference", detail, field::INVALID_SECRET_REF)
+            .create()
+    }
+
+    pub(crate) fn bound_not_on_chain() -> CanonicalError {
+        CredentialScope::invalid_argument()
+            .with_field_violation(
+                "bound",
+                "the bound is not on the caller's chain",
+                field::BOUND_NOT_ON_CHAIN,
+            )
+            .create()
+    }
+
+    pub(crate) fn secret_expired() -> CanonicalError {
+        CredentialScope::failed_precondition()
+            .with_precondition_violation(
+                "secret",
+                "the credential's secret has expired",
+                reason::failed_precondition::SECRET_EXPIRED,
+            )
+            .create()
+    }
+
+    pub(crate) fn owner_above_bound() -> CanonicalError {
+        CredentialScope::failed_precondition()
+            .with_precondition_violation(
+                "secret",
+                "the value belongs to a tenant above the bound",
+                reason::failed_precondition::OWNER_ABOVE_BOUND,
+            )
+            .create()
+    }
+
+    pub(crate) fn unsupported_transition() -> CanonicalError {
+        CredentialScope::failed_precondition()
+            .with_precondition_violation(
+                "sharing",
+                "d",
+                reason::failed_precondition::UNSUPPORTED_TRANSITION,
+            )
+            .create()
+    }
+
+    pub(crate) fn precondition_failed() -> CanonicalError {
+        CredentialScope::aborted("credential version precondition failed")
+            .with_reason(reason::aborted::OPTIMISTIC_LOCK_FAILURE)
+            .create()
+    }
+
+    pub(crate) fn type_conflict() -> CanonicalError {
+        CredentialScope::aborted("type differs")
+            .with_reason(reason::aborted::TYPE_IMMUTABLE)
+            .create()
+    }
+
+    pub(crate) fn already_exists() -> CanonicalError {
+        CredentialScope::already_exists("credential already exists")
+            .with_resource("credential")
+            .create()
+    }
+
+    pub(crate) fn unavailable(detail: &str, retry_after: Option<Duration>) -> CanonicalError {
+        let mut builder = CanonicalError::service_unavailable().with_detail(detail);
+        if let Some(retry_after) = retry_after {
+            builder = builder.with_retry_after_seconds(retry_after.as_secs());
+        }
+        builder.create()
+    }
+
+    pub(crate) fn internal(detail: &str) -> CanonicalError {
+        CanonicalError::internal(detail).create()
     }
 }
 
@@ -810,7 +963,7 @@ pub use crate::domain::gts_helpers::{
 /// Builder for a fully-wired Control Plane test environment.
 pub struct TestCpBuilder {
     credentials: Vec<(String, String)>,
-    credstore: Option<Arc<dyn CredStoreClientV1>>,
+    credstore: Option<Arc<dyn CredStoreClientV2>>,
     tenant_resolver: Option<MockTenantResolverClient>,
     circuit_breakers: Option<Arc<CircuitBreakers>>,
 }
@@ -838,7 +991,7 @@ impl TestCpBuilder {
     /// [`Self::with_credentials`] (e.g. a `MockCredStoreClient` the test
     /// keeps to seed secrets and read back the recorded `get`s).
     #[must_use]
-    pub fn with_credstore(mut self, credstore: Arc<dyn CredStoreClientV1>) -> Self {
+    pub fn with_credstore(mut self, credstore: Arc<dyn CredStoreClientV2>) -> Self {
         self.credstore = Some(credstore);
         self
     }
@@ -870,10 +1023,10 @@ impl TestCpBuilder {
             self.tenant_resolver
                 .unwrap_or_else(MockTenantResolverClient::single_tenant),
         );
-        let credstore: Arc<dyn CredStoreClientV1> = self
+        let credstore: Arc<dyn CredStoreClientV2> = self
             .credstore
             .unwrap_or_else(|| Arc::new(MockCredStoreClient::with_secrets(self.credentials)));
-        hub.register::<dyn CredStoreClientV1>(credstore.clone());
+        hub.register::<dyn CredStoreClientV2>(credstore.clone());
 
         let mut cp = ControlPlaneServiceImpl::new(
             upstream_repo,
@@ -902,7 +1055,7 @@ impl Default for TestCpBuilder {
 
 /// Builder for a fully-wired Data Plane test environment.
 ///
-/// Requires that a `CredStoreClientV1` is already registered in the
+/// Requires that a `CredStoreClientV2` is already registered in the
 /// `ClientHub` (e.g., via `TestCpBuilder`).
 pub struct TestDpBuilder {
     request_timeout: Option<Duration>,
@@ -1064,7 +1217,7 @@ impl TestDpBuilder {
         self
     }
 
-    /// Fetch `CredStoreClientV1` from the hub, create a DP service with
+    /// Fetch `CredStoreClientV2` from the hub, create a DP service with
     /// the given CP, and return the trait object.
     pub(crate) fn build_and_register(
         self,
@@ -1085,8 +1238,8 @@ impl TestDpBuilder {
         rate_limiter: Arc<crate::domain::rate_limit::RateLimiter>,
     ) -> (Arc<dyn DataPlaneService>, StreamShutdown) {
         let credstore = hub
-            .get::<dyn CredStoreClientV1>()
-            .expect("CredStoreClientV1 must be registered before building DP");
+            .get::<dyn CredStoreClientV2>()
+            .expect("CredStoreClientV2 must be registered before building DP");
 
         let authz_client = self
             .authz_client

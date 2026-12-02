@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use credstore_sdk::{CredStoreClientV1, SecretRef};
+use credstore_sdk::{CredStoreClientV2, SecretRef};
 use time::{OffsetDateTime, UtcOffset};
 use toolkit_security::SecurityContext;
 use toolkit_security::crypto::sigv4::{CredentialScope, SigningKey, sha256_hex};
@@ -102,12 +102,12 @@ pub(crate) trait AwsCredentialSource: Send + Sync {
 
 /// Credentials from the CredStore references in the auth config.
 pub(crate) struct CredStoreCredentialSource {
-    credstore: Arc<dyn CredStoreClientV1>,
+    credstore: Arc<dyn CredStoreClientV2>,
 }
 
 impl CredStoreCredentialSource {
     /// A source that reads through `credstore`.
-    pub(crate) fn new(credstore: Arc<dyn CredStoreClientV1>) -> Self {
+    pub(crate) fn new(credstore: Arc<dyn CredStoreClientV2>) -> Self {
         Self { credstore }
     }
 
@@ -209,7 +209,7 @@ impl AwsSigV4AuthPlugin {
     /// The plugin reading its credentials from `credstore`, signing with the
     /// system clock.
     #[must_use]
-    pub fn new(credstore: Arc<dyn CredStoreClientV1>) -> Self {
+    pub fn new(credstore: Arc<dyn CredStoreClientV2>) -> Self {
         Self {
             credentials: Arc::new(CredStoreCredentialSource::new(credstore)),
             clock: Arc::new(SystemClock),

@@ -1,7 +1,7 @@
 [package]
 name = "cf-gears-credstore"
 description = "credstore gear module"
-version = "0.8.2"
+version = "0.9.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -20,28 +20,27 @@ workspace = true
 
 [dependencies]
 credstore-sdk = { workspace = true }
+# Audit events for secret reads and writes (`cpt-cf-credstore-nfr-audit`).
+# Resolved lazily from the ClientHub; the broker is never a hard init dependency.
+event-broker-sdk = { workspace = true }
 toolkit = { workspace = true }
 toolkit-macros = { workspace = true }
 toolkit-security = { workspace = true }
 toolkit-db = { workspace = true }
 toolkit-canonical-errors = { workspace = true }
+toolkit-odata = { workspace = true, features = ["with-utoipa"] }
 authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
 tenant-resolver-sdk = { workspace = true }
 tenant-resolver = { workspace = true }
-types-registry-sdk = { workspace = true }
-types-registry = { workspace = true }
+# Consumed, not linked: the registry's local client where it runs in this
+# process, its resolving REST client otherwise (`rest-client`).
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 
 async-trait = { workspace = true }
 axum = { workspace = true }
-# Value-fingerprint fence (docs/features/001-value-fingerprint-fence.md):
-# HMAC-SHA256 over the backend value + fence-key generation via AWS-LC
-# (aws-lc-rs) — the workspace's FIPS-capable crypto backend, so the fence runs
-# through the validated module under a `--features fips` build (RustCrypto's
-# pure-Rust sha2/hmac, banned by the DE0708 FIPS-hasher lint, cannot).
-# Non-crypto retry jitter only (fence-key bootstrap de-sync); not key material.
-rand = { workspace = true }
-# Zeroize the in-process cached fence key on drop (highest-value single secret).
-zeroize = { workspace = true }
+# Bounded-concurrency value reads in a list selecting `secret` (DESIGN §4.6):
+# `stream::iter(...).buffer_unordered(SECRET_READ_CONCURRENCY)`.
+futures = { workspace = true }
 sea-orm = { workspace = true }
 sea-orm-migration = { workspace = true }
 serde = { workspace = true }
@@ -56,17 +55,38 @@ anyhow = { workspace = true }
 time = { workspace = true }
 utoipa = { workspace = true }
 opentelemetry = { workspace = true, features = ["metrics"] }
+# Crate-local GTS declarations (`src/gts/permissions.rs`, the audit topic and
+# event type): AuthzPermissionV1 and event-broker instances declared through
+# `toolkit_gts::local`, published by the gear before `init`.
+toolkit-gts = { workspace = true }
+# Required by the `gts_type_schema` expansion (audit event type declaration).
+schemars = { workspace = true }
+# Direct dep needed because `gts_instance!` expansions reference `::gts::*`
+# paths (the compile-time `<S as GtsSchema>::SCHEMA_ID` prefix asserts).
+# Without this the proc-macro emits `::gts::…` identifiers that cannot be
+# resolved.
+gts = { workspace = true }
+inventory = { workspace = true }
 
 [dev-dependencies]
-authz-resolver-sdk = { workspace = true, features = ["test-util"] }
-toolkit-gts = { workspace = true }
 tower = { workspace = true }
 toolkit-db = { workspace = true, features = ["sqlite"] }
 tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
+authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 types-registry-sdk = { workspace = true, features = ["test-util"] }
+# The PostgreSQL migration suite behind `integration`: a real PostgreSQL in a
+# container, since what SQLite accepts PostgreSQL may refuse.
+testcontainers = { workspace = true }
+testcontainers-modules = { workspace = true }
+test-containers = { workspace = true }
 
 [features]
 test-support = ["dep:opentelemetry_sdk"]
+# `tests/pg_migrations_test.rs`: `m0002_value_versions` on a real PostgreSQL via
+# testcontainers, Docker required (`make test-integration LANE=credstore-pg`).
+# Brings the PostgreSQL driver in for that lane only; the lib leaves the backend
+# to the server that hosts it.
+integration = ["toolkit-db/pg"]
 
 [dependencies.opentelemetry_sdk]
 workspace = true

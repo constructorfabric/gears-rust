@@ -134,10 +134,7 @@ gears:
       vendor: "constructorfabric"
 
   static-credstore-plugin:
-    config:
-      secrets:
-        - key: "azure-openai-key"
-          value: "${AZURE_OPENAI_API_KEY}"
+    config: {}   # values are written through the credstore API
 
   file-parser:
     config:
@@ -232,8 +229,8 @@ gears:
       #           header: "api-key"
       #           prefix: ""
       #           secret_ref: "azure-openai-key-tenant-b"
-      #     # NOTE: tenant secret_ref values need matching entries under
-      #     # gears.static-credstore-plugin.config.secrets
+      #     # NOTE: tenant secret_ref values need matching credentials written
+      #     # through the credstore API
 
   static-mini-chat-audit-plugin:
     config:

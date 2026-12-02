@@ -13,7 +13,7 @@ use crate::domain::ssrf::{SsrfGuard, SsrfPolicy};
 
 use super::*;
 use crate::domain::test_support::{
-    MockCredStoreClient, MockTenantResolverClient, UnavailableStorage, allow_all_enforcer,
+    MockCredStoreClient, MockTenantResolverClient, UnavailableStorage, allow_all_enforcer, cs_error,
 };
 use crate::infra::storage::{InMemoryRouteRepo, InMemoryUpstreamRepo};
 use oagw_sdk::HTTP_PROTOCOL_ID;
@@ -3059,29 +3059,18 @@ async fn bind_maps_not_found_error_to_secret_ref_not_accessible() {
 #[tokio::test]
 #[tracing_test::traced_test]
 async fn secret_ref_check_maps_a_credstore_outage_to_internal() {
-    use credstore_sdk::CredStoreError;
-    type MakeError = fn() -> CredStoreError;
+    use toolkit_canonical_errors::CanonicalError;
+    type MakeError = fn() -> CanonicalError;
 
     let cases: [(MakeError, bool); 5] = [
+        (|| cs_error::internal("store failed reading my-key"), true),
+        (|| cs_error::unavailable("my-key: backend down", None), true),
         (
-            || CredStoreError::Internal("store failed reading my-key".into()),
+            || cs_error::unavailable("no storage plugin registered", None),
             true,
         ),
-        (
-            || CredStoreError::ServiceUnavailable {
-                detail: "my-key: backend down".into(),
-                retry_after: None,
-            },
-            true,
-        ),
-        (|| CredStoreError::NoPluginAvailable, true),
-        (|| CredStoreError::AccessDenied, false),
-        (
-            || CredStoreError::InvalidSecretRef {
-                reason: "my-key is malformed".into(),
-            },
-            false,
-        ),
+        (cs_error::permission_denied, false),
+        (|| cs_error::invalid_ref("my-key is malformed"), false),
     ];
     for (error, outage) in cases {
         let svc = ControlPlaneServiceImpl::new(
@@ -3131,7 +3120,7 @@ async fn malformed_secret_ref_is_rejected_before_the_credstore_is_asked() {
         Arc::new(MockTenantResolverClient::single_tenant()),
         allow_all_enforcer(),
         Arc::new(crate::domain::test_support::ErroringCredStore(|| {
-            credstore_sdk::CredStoreError::NoPluginAvailable
+            cs_error::unavailable("no storage plugin registered", None)
         })),
         Arc::new(SsrfGuard::disabled()),
         None,

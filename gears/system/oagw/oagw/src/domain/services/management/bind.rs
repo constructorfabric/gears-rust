@@ -5,7 +5,7 @@ use crate::domain::plugin::credentials::{CredentialRef, credstore_error_kind};
 use super::authz::BIND_UPSTREAM_RESOURCE;
 use authz_resolver_sdk::PolicyEnforcer;
 use authz_resolver_sdk::pep::AccessRequest;
-use credstore_sdk::CredStoreClientV1;
+use credstore_sdk::CredStoreClientV2;
 use toolkit_security::SecurityContext;
 
 /// Permission action names for ancestor bind checks.
@@ -245,16 +245,19 @@ const SECRET_REF_NOT_ACCESSIBLE: &str =
 /// the secret is not accessible, the request is rejected (fail-closed).
 pub(in crate::domain::services) async fn validate_secret_ref_accessible(
     ctx: &SecurityContext,
-    credstore: &dyn CredStoreClientV1,
+    credstore: &dyn CredStoreClientV2,
     credential: CredentialRef<'_>,
 ) -> Result<(), DomainError> {
     let secret_key = parse_secret_ref(credential)?;
-    // cancel-safe: `get` only reads; dropping it at the deadline leaves no
-    // state behind in OAGW or the store.
+    // cancel-safe: `get_secret` only reads; dropping it at the deadline leaves
+    // no state behind in OAGW or the store.
     // An SDK write has no request deadline of its own: a stalled store
     // must not hold it (or a gear's startup provisioning) forever.
-    let Ok(found) =
-        tokio::time::timeout(CREDSTORE_CHECK_TIMEOUT, credstore.get(ctx, &secret_key)).await
+    let Ok(found) = tokio::time::timeout(
+        CREDSTORE_CHECK_TIMEOUT,
+        credstore.get_secret(ctx, &secret_key),
+    )
+    .await
     else {
         tracing::warn!(
             tenant_id = %ctx.subject_tenant_id(),
@@ -269,7 +272,7 @@ pub(in crate::domain::services) async fn validate_secret_ref_accessible(
         });
     };
 
-    match found {
+    match found.map_err(credstore_sdk::CredStoreError::from) {
         Ok(Some(_)) => Ok(()),
         // Not a malformed argument: the ref parses, the secret just isn't
         // there (yet) or isn't shared. Distinguished from `Validation` so
@@ -281,7 +284,7 @@ pub(in crate::domain::services) async fn validate_secret_ref_accessible(
             instance: String::new(),
         }),
         // Fail-closed: cred_store failure → reject.
-        Err(e @ credstore_sdk::CredStoreError::Internal(_)) => Err(credstore_outage(ctx, &e)),
+        Err(e @ credstore_sdk::CredStoreError::Internal { .. }) => Err(credstore_outage(ctx, &e)),
         // Same state as `Ok(None)`, reported as an error by some client
         // implementations (e.g. a metadata row whose value is still being
         // provisioned): not accessible *yet*, so provisioning callers must be
@@ -329,7 +332,7 @@ pub(in crate::domain::services) fn parse_secret_ref(
 ) -> Result<credstore_sdk::SecretRef, DomainError> {
     crate::domain::plugin::credentials::parse_credential_ref(credential.value).map_err(|e| {
         let reason = match &e {
-            credstore_sdk::CredStoreError::InvalidSecretRef { reason } => reason.as_str(),
+            credstore_sdk::CredStoreError::Invalid { detail, .. } => detail.as_str(),
             other => credstore_error_kind(other),
         };
         DomainError::validation_for(

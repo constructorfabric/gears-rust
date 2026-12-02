@@ -399,7 +399,7 @@ Consumers inside the platform read a secret directly from `ClientHub`
 without going through REST:
 
 ```rust,no_run
-use credstore_sdk::{CredStoreClientV1, SecretRef};
+use credstore_sdk::{CredStoreClientV2, CredStoreError, SecretRef};
 use toolkit::ClientHub;
 use toolkit_security::SecurityContext;
 
@@ -407,18 +407,26 @@ async fn secret_length(
     hub: &ClientHub,
     security: &SecurityContext,
 ) -> Result<Option<usize>, Box<dyn std::error::Error>> {
-    let credstore = hub.get::<dyn CredStoreClientV1>()?;
+    let credstore = hub.get::<dyn CredStoreClientV2>()?;
     let key = SecretRef::new("partner-openai-key")?;
-    let secret = credstore.get_secret(security, &key).await?;
+    let secret = credstore
+        .get_secret(security, &key)
+        .await
+        .map_err(CredStoreError::from)?;
 
     Ok(secret.map(|s| s.secret.as_bytes().len()))
 }
 ```
 
-A missing or inaccessible credential is `Ok(None)`; an explicit denial of
-`read_secret` is `Err(CredStoreError::AccessDenied)`. The record read (metadata
-only, never the value) is `get_record`. A version the backend cannot return is
-`Err(CredStoreError::Internal)` (REST **500**, logged):
+Every method returns `CanonicalError`. `CredStoreError::from(err)` projects it
+onto flat variants for typed dispatch; a consumer that only propagates failures
+needs no projection. A missing or inaccessible credential is `Ok(None)`; an
+explicit denial of `read_secret` is `Err(CredStoreError::PermissionDenied)`,
+and a secret whose expiry has passed is `Err(CredStoreError::SecretExpired)`.
+The record read (metadata only, never the value) is `get_record`;
+`get_secret_within` reads a secret only when its owner is the bound tenant or
+below it. A version the backend cannot return is
+`Err(CredStoreError::Internal { .. })` (REST **500**, logged):
 retrying does not help, rewrite the secret (`PUT`/`PATCH`) or delete the record.
 
 For every endpoint's full parameter and schema reference, see

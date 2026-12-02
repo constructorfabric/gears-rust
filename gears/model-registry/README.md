@@ -47,7 +47,7 @@ Keys of the gear's `config` section; absent keys take the defaults. The gear ref
 | `credstore_deadline_ms` | 1000 | Deadline for one CredStore record read in the `secret_ref` ownership check |
 | `max_pdp_constraint_values` | 1000 | Largest value list in one PDP row-constraint filter; a larger list denies |
 
-Dependencies: `tenant-resolver`, `authz-resolver`, `types-registry`, CredStore (writes that bind a new `secret_ref` only, through `CredStoreClientV2`; until the credstore v2 switch the client is absent and such writes fail with `503`), and the platform database (PostgreSQL in production, SQLite in dev/test).
+Dependencies: `tenant-resolver`, `authz-resolver`, `types-registry`, CredStore (writes that bind a new `secret_ref` only, through `CredStoreClientV2`), and the platform database (PostgreSQL in production, SQLite in dev/test).
 
 ## Development
 

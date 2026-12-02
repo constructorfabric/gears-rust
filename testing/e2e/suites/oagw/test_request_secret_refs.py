@@ -14,6 +14,9 @@ from .helpers import (
 
 SECRET_REF_HEADER = "x-oagw-secret-ref"
 
+# Credential type for a plain opaque secret (ADR-0004).
+_GENERIC_TYPE = "gts.cf.core.credstore.credential.v1~cf.core.credstore.generic.v1~"
+
 
 def _record_mock_requests(monkeypatch) -> list[dict]:
     """Record the headers of every request the in-process mock upstream
@@ -33,13 +36,13 @@ async def _provision_secret(client: httpx.AsyncClient, base_url: str, headers: d
                             reference: str, value: str, sharing: str = "tenant") -> None:
     """Create a secret through the credstore gateway API: tenant-wide by
     default, or ``shared`` with descendant tenants."""
-    resp = await client.post(
-        f"{base_url}/credstore/v1/secrets",
-        headers={**headers, "content-type": "application/json"},
-        json={"reference": reference, "value": value, "sharing": sharing},
+    resp = await client.put(
+        f"{base_url}/credstore/v1/credentials/{reference}",
+        headers={**headers, "content-type": "application/json", "If-None-Match": "*"},
+        json={"type": _GENERIC_TYPE, "sharing": sharing, "secret": value},
     )
     # Report only the reference and status, never the body.
-    assert resp.status_code in (200, 201, 204), (
+    assert resp.status_code == 201, (
         f"could not provision secret {reference!r}: HTTP {resp.status_code}"
     )
 
@@ -47,7 +50,7 @@ async def _provision_secret(client: httpx.AsyncClient, base_url: str, headers: d
 async def _delete_secret(client: httpx.AsyncClient, base_url: str, headers: dict,
                          reference: str) -> None:
     await client.delete(
-        f"{base_url}/credstore/v1/secrets/{reference}",
+        f"{base_url}/credstore/v1/credentials/{reference}",
         headers={**headers, "If-Match": "*"},
     )
 

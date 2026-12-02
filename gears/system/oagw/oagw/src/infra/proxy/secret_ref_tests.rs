@@ -12,9 +12,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use credstore_sdk::{
-    CredStoreClientV1, CredStoreError, SECRET_TYPE_CATALOG, SharingMode as SecretSharing,
-};
+use credstore_sdk::{CredStoreClientV2, SECRET_TYPE_CATALOG};
 use http::{Method, StatusCode};
 use oagw_sdk::reason::permission::DenialReason;
 use oagw_sdk::{
@@ -42,7 +40,7 @@ use crate::domain::ports::OagwMetricsPort;
 use crate::domain::ports::metric_labels::{
     CacheEviction, CacheLookup, CacheMap, CacheStale, RateLimitBucket, StreamOutcome,
 };
-use crate::domain::test_support::{DenyingAuthZResolverClient, MockTenantResolverClient};
+use crate::domain::test_support::{DenyingAuthZResolverClient, MockTenantResolverClient, cs_error};
 use crate::test_support::{
     APIKEY_AUTH_PLUGIN_ID, AppHarness, AppHarnessBuilder, MockBody, MockGuard, MockResponse,
     RecordedRequest,
@@ -80,6 +78,16 @@ impl Tree {
             tenant: Uuid::new_v4(),
             other: Uuid::new_v4(),
         }
+    }
+
+    /// Each tenant's chain, `[self, parent, ..., root]`.
+    fn chains(&self) -> HashMap<Uuid, Vec<Uuid>> {
+        HashMap::from([
+            (self.root, vec![self.root]),
+            (self.partner, vec![self.partner, self.root]),
+            (self.tenant, vec![self.tenant, self.partner, self.root]),
+            (self.other, vec![self.other, self.partner, self.root]),
+        ])
     }
 
     fn resolver(&self) -> MockTenantResolverClient {
@@ -172,9 +180,9 @@ impl Fx {
         store: CredStoreSpy,
         f: impl FnOnce(AppHarnessBuilder) -> AppHarnessBuilder,
     ) -> Self {
-        let store = Arc::new(store);
+        let store = Arc::new(store.with_chains(t.chains()));
         let h = f(AppHarness::builder()
-            .with_credstore(store.clone() as Arc<dyn CredStoreClientV1>)
+            .with_credstore(store.clone() as Arc<dyn CredStoreClientV2>)
             .with_tenant_resolver(t.resolver()))
         .build()
         .await;
@@ -952,6 +960,8 @@ async fn hier_003_enforced_request_ref_default_and_types() {
         fx.store.clear_gets();
         fx.sdk(caller, fx.post(&[])).await.unwrap();
         assert_eq!(fx.gets(), ["platform"]);
+        // Guard 3 runs in CredStore, bounded by the auth owner's tenant.
+        assert!(fx.store.gets().iter().all(|g| g.bound == Some(fx.t.root)));
     }
     let rec = fx.recorded().await;
     assert!(
@@ -1383,7 +1393,6 @@ async fn res_004_own_and_inherited_secret_both_injected() {
     fx.store.add_secret(
         SpySecret::new("k", "sk-partner-shared")
             .owned_by(fx.t.partner)
-            .sharing(SecretSharing::Shared)
             .visible_to([fx.t.other, fx.t.partner]),
     );
     fx.upstream(
@@ -1458,9 +1467,9 @@ async fn res_005_credstore_refusals_identical_to_missing() {
     };
     let stores: [fn() -> CredStoreSpy; 4] = [
         CredStoreSpy::empty,
-        || CredStoreSpy::failing_with(|| CredStoreError::NotFound),
-        || CredStoreSpy::failing_with(|| CredStoreError::AccessDenied),
-        || CredStoreSpy::failing_with(|| CredStoreError::invalid_ref("refused")),
+        || CredStoreSpy::failing_with(cs_error::not_found),
+        || CredStoreSpy::failing_with(cs_error::permission_denied),
+        || CredStoreSpy::failing_with(|| cs_error::invalid_ref("refused")),
     ];
     let mut sdk_bodies = vec![];
     let mut rest_bodies = vec![];
@@ -1703,9 +1712,9 @@ async fn guard_007_no_extra_tenant_resolver_call() {
     let t = Tree::new();
     let resolver = t.resolver();
     let calls = resolver.calls();
-    let store = Arc::new(CredStoreSpy::empty());
+    let store = Arc::new(CredStoreSpy::empty().with_chains(t.chains()));
     let h = AppHarness::builder()
-        .with_credstore(store.clone() as Arc<dyn CredStoreClientV1>)
+        .with_credstore(store.clone() as Arc<dyn CredStoreClientV2>)
         .with_tenant_resolver(resolver)
         .build()
         .await;
@@ -2259,36 +2268,31 @@ async fn err_008_guard_rejection_makes_no_read_and_keeps_debit() {
 async fn err_004_credstore_retry_hint_and_write_errors() {
     /// Case name, the error CredStore returns, the expected status and
     /// `retry_after_seconds`.
-    type Case = (&'static str, fn() -> CredStoreError, u16, Option<u64>);
-    let cases: [Case; 5] = [
+    type Case = (&'static str, fn() -> CanonicalError, u16, Option<u64>);
+    let cases: [Case; 6] = [
         (
             "hint",
-            || CredStoreError::ServiceUnavailable {
-                detail: "down".into(),
-                retry_after: Some(Duration::from_millis(6500)),
-            },
+            || cs_error::unavailable("down", Some(Duration::from_secs(7))),
             503,
             Some(7),
         ),
         (
             "no hint",
-            || CredStoreError::service_unavailable("down"),
+            || cs_error::unavailable("down", None),
             503,
             Some(5),
         ),
+        ("type violation", cs_error::type_conflict, 500, None),
+        ("conflict", cs_error::already_exists, 500, None),
         (
-            "type violation",
-            || CredStoreError::TypeViolation {
-                reason: "r".into(),
-                detail: "d".into(),
-            },
+            "precondition failed",
+            cs_error::precondition_failed,
             500,
             None,
         ),
-        ("conflict", || CredStoreError::Conflict, 500, None),
         (
             "unsupported transition",
-            || CredStoreError::UnsupportedTransition { detail: "d".into() },
+            cs_error::unsupported_transition,
             500,
             None,
         ),
@@ -2756,7 +2760,7 @@ async fn sdk_003_err_005_err_007_parity_table() {
         },
         Row {
             name: "credstore not found",
-            store: || CredStoreSpy::failing_with(|| CredStoreError::NotFound),
+            store: || CredStoreSpy::failing_with(cs_error::not_found),
             auth: |_| Some(request_ref(SharingMode::Private, None, None)),
             kind: Kind::Plain,
             refs: &["own"],
@@ -2765,7 +2769,7 @@ async fn sdk_003_err_005_err_007_parity_table() {
         },
         Row {
             name: "credstore access denied",
-            store: || CredStoreSpy::failing_with(|| CredStoreError::AccessDenied),
+            store: || CredStoreSpy::failing_with(cs_error::permission_denied),
             auth: |_| Some(request_ref(SharingMode::Private, None, None)),
             kind: Kind::Plain,
             refs: &["own"],
@@ -2773,8 +2777,35 @@ async fn sdk_003_err_005_err_007_parity_table() {
             calls: 0,
         },
         Row {
+            name: "credstore secret expired",
+            store: || CredStoreSpy::failing_with(cs_error::secret_expired),
+            auth: |_| Some(request_ref(SharingMode::Private, None, None)),
+            kind: Kind::Plain,
+            refs: &["own"],
+            expected: forbidden(NOT_ACCESSIBLE),
+            calls: 0,
+        },
+        Row {
+            name: "credstore bound not on chain",
+            store: || CredStoreSpy::failing_with(cs_error::bound_not_on_chain),
+            auth: |_| Some(request_ref(SharingMode::Private, None, None)),
+            kind: Kind::Plain,
+            refs: &["own"],
+            expected: forbidden(POLICY_DENIED),
+            calls: 0,
+        },
+        Row {
+            name: "credstore owner above bound",
+            store: || CredStoreSpy::failing_with(cs_error::owner_above_bound),
+            auth: |_| Some(request_ref(SharingMode::Private, None, None)),
+            kind: Kind::Plain,
+            refs: &["own"],
+            expected: forbidden(POLICY_DENIED),
+            calls: 0,
+        },
+        Row {
             name: "credstore service unavailable",
-            store: || CredStoreSpy::failing_with(|| CredStoreError::service_unavailable("down")),
+            store: || CredStoreSpy::failing_with(|| cs_error::unavailable("down", None)),
             auth: |_| Some(request_ref(SharingMode::Private, None, None)),
             kind: Kind::Plain,
             refs: &["own"],
@@ -2783,7 +2814,11 @@ async fn sdk_003_err_005_err_007_parity_table() {
         },
         Row {
             name: "credstore no plugin",
-            store: || CredStoreSpy::failing_with(|| CredStoreError::NoPluginAvailable),
+            store: || {
+                CredStoreSpy::failing_with(|| {
+                    cs_error::unavailable("no storage plugin registered", None)
+                })
+            },
             auth: |_| Some(request_ref(SharingMode::Private, None, None)),
             kind: Kind::Plain,
             refs: &["own"],
@@ -3230,16 +3265,14 @@ async fn obs_001_nothing_secret_leaks() {
 }
 
 /// SREF-OBS-002: a successful request logs the upstream, route and request
-/// IDs with the secret type, and on CredStore v1 also the record ID and
-/// owner tenant.
+/// IDs with the secret type. `CredStore` does not disclose the record ID or the
+/// owner tenant, so neither is logged.
 #[tokio::test]
 #[tracing_test::traced_test]
-async fn obs_002_success_logs_record_and_owner() {
+async fn obs_002_success_logs_ids_and_type() {
     let fx = Fx::new().await;
-    let record_id = Uuid::new_v4();
     fx.store.add_secret(
         SpySecret::new(OBS_REF, OBS_VALUE)
-            .id(record_id)
             .owned_by(fx.t.tenant)
             .secret_type(type_a()),
     );
@@ -3259,8 +3292,8 @@ async fn obs_002_success_logs_record_and_owner() {
     );
     fx.sdk(fx.t.tenant, req).await.unwrap();
     assert!(logs_contain("request_ref secret resolved"));
-    assert!(logs_contain(&format!("record_id={record_id}")));
-    assert!(logs_contain(&format!("owner_tenant_id={}", fx.t.tenant)));
+    assert!(!logs_contain("record_id"));
+    assert!(!logs_contain("owner_tenant_id"));
     assert!(logs_contain(&format!("secret_type={}", type_a())));
     assert!(logs_contain(&format!("upstream_id={upstream_id}")));
     assert!(logs_contain("route_id="));
@@ -3333,7 +3366,7 @@ async fn obs_004_denials_and_failures_carry_request_ids() {
 
     // A read CredStore refuses.
     let fx = Fx::build(
-        CredStoreSpy::failing_with(|| CredStoreError::AccessDenied),
+        CredStoreSpy::failing_with(cs_error::permission_denied),
         |b| b,
     )
     .await;
@@ -3410,7 +3443,7 @@ async fn obs_004_denials_and_failures_carry_request_ids() {
 
     // CredStore failure.
     let fx = Fx::build(
-        CredStoreSpy::failing_with(|| CredStoreError::service_unavailable("down")),
+        CredStoreSpy::failing_with(|| cs_error::unavailable("down", None)),
         |b| b,
     )
     .await;
@@ -3437,18 +3470,14 @@ async fn obs_004_denials_and_failures_carry_request_ids() {
 }
 
 /// SREF-OBS-003: request metrics carry `credential_mode=config|request_ref`
-/// and no reference or record ID label.
+/// and no reference label.
 #[tokio::test]
 async fn obs_003_credential_mode_label() {
     let metrics = Arc::new(LabelRecorder::default());
     let m = metrics.clone();
     let fx = Fx::build(CredStoreSpy::empty(), move |b| b.with_metrics(m)).await;
-    let record_id = Uuid::new_v4();
-    fx.store.add_secret(
-        SpySecret::new(OBS_REF, OBS_VALUE)
-            .id(record_id)
-            .owned_by(fx.t.tenant),
-    );
+    fx.store
+        .add_secret(SpySecret::new(OBS_REF, OBS_VALUE).owned_by(fx.t.tenant));
     fx.upstream(
         fx.t.tenant,
         Some(request_ref(SharingMode::Private, None, None)),
@@ -3502,7 +3531,6 @@ async fn obs_003_credential_mode_label() {
     for row in rows {
         for label in row {
             assert!(!label.contains(OBS_REF), "{label}");
-            assert!(!label.contains(&record_id.to_string()), "{label}");
         }
     }
 }

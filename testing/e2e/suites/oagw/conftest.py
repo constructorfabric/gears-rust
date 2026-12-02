@@ -363,9 +363,9 @@ def _check_oagw_reachable():
 # ---------------------------------------------------------------------------
 
 # Secrets the apikey / oauth2 / aws_sigv4 auth plugins resolve via
-# `cred://<ref>`. The apikey and oauth2 values mirror the historical
-# static-credstore-plugin seed in config/e2e-local.yaml; the AWS ones are the
-# keys the mock's /aws/* verifier accepts, plus a wrong secret.
+# `cred://<ref>`. The apikey and oauth2 values are the fake ones the e2e config
+# used to seed into the static credstore plugin; the AWS ones are the keys the
+# mock's /aws/* verifier accepts, plus a wrong secret.
 _CREDSTORE_SECRETS = {
     "openai-key": "sk-test-e2e-fake-key",
     "test-oauth2-client-id": "test-client-id",
@@ -375,6 +375,9 @@ _CREDSTORE_SECRETS = {
     "test-aws-session-token": "FwoGZXIvYXdzEXAMPLEsessionTOKEN+/=",
     "test-aws-wrong-secret-access-key": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYWRONGKEYXX",
 }
+
+# Credential type for a plain opaque secret (ADR-0004).
+_GENERIC_TYPE = "gts.cf.core.credstore.credential.v1~cf.core.credstore.generic.v1~"
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -387,14 +390,17 @@ def _provision_credstore_secrets(_check_oagw_reachable):
     The credstore gateway is now stateful: a GET resolves the secret's
     metadata from the gateway's own database first, then reads the value from
     the backend plugin. A secret merely pre-seeded in the static plugin config
-    has no gateway metadata row and is therefore unreachable. So we create the
+    has no gateway metadata row and is therefore unreachable; the static
+    plugin's config seeding is gone entirely (ADR-0006). So we create the
     secrets via the gateway API (which writes the metadata row *and* the
     backend value).
 
-    We POST (create-only) and on 409 — a rerun against an already-provisioned
-    rig — PUT with the explicit ``If-Match: *`` overwrite (PUT no longer
-    creates and requires a precondition), with the same token the proxied
-    requests carry (``E2E_AUTH_TOKEN`` -> tenant ``00000000-df51-...``). Sharing is
+    Creation is a single ``PUT`` carrying both the record and the value
+    (ADR-0004); there is no POST. We PUT with ``If-None-Match: *``
+    (create-only), and on 409 (a rerun against an already-provisioned rig)
+    PUT again with the explicit ``If-Match: *`` overwrite (a replace never
+    needs ``type``), with the same token the proxied requests carry
+    (``E2E_AUTH_TOKEN`` -> tenant ``00000000-df51-...``). Sharing is
     ``tenant`` so any subject in that tenant resolves the value — this matches
     the proxied-request context regardless of subject_id (the historical seed
     used owner-bound ``private``; the gateway lookup does not depend on the
@@ -414,22 +420,22 @@ def _provision_credstore_secrets(_check_oagw_reachable):
         "test-aws-wrong-secret-access-key",
     ):
         try:
-            resp = httpx.post(
-                f"{base_url}/credstore/v1/secrets",
-                headers=headers,
+            resp = httpx.put(
+                f"{base_url}/credstore/v1/credentials/{ref}",
+                headers={**headers, "If-None-Match": "*"},
                 json={
-                    "reference": ref,
-                    "value": _CREDSTORE_SECRETS[ref],
+                    "type": _GENERIC_TYPE,
                     "sharing": "tenant",
+                    "secret": _CREDSTORE_SECRETS[ref],
                 },
                 timeout=5.0,
             )
             if resp.status_code == 409:
                 # Already provisioned (rerun): overwrite in place.
                 resp = httpx.put(
-                    f"{base_url}/credstore/v1/secrets/{ref}",
+                    f"{base_url}/credstore/v1/credentials/{ref}",
                     headers={**headers, "If-Match": "*"},
-                    json={"value": _CREDSTORE_SECRETS[ref], "sharing": "tenant"},
+                    json={"sharing": "tenant", "secret": _CREDSTORE_SECRETS[ref]},
                     timeout=5.0,
                 )
         except httpx.RequestError as exc:

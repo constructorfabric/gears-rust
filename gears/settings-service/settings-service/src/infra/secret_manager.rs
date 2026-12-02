@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use credstore_sdk::{
-    CredStoreClientV1, CredStoreError, SecretRef, SecretValue, SharingMode, WritePrecondition,
+    CredStoreClientV2, CredStoreError, CredentialWrite, Fallback, PutPrecondition, SecretRef,
+    SecretType, SecretValue, SecretWrite, SharingMode, WritePrecondition,
 };
 use secrecy::SecretString;
 use serde_json::Value;
@@ -67,7 +68,7 @@ const STORE_SUBJECT_TYPE: &str = toolkit_gts::gts_id!("cf.core.security.subject_
 /// The Secret Manager bound to `credstore`.
 // @cpt-dod:cpt-cf-settings-service-dod-secret-values-manager:p1
 pub struct CredStoreSecretManager {
-    client: Arc<dyn CredStoreClientV1>,
+    client: Arc<dyn CredStoreClientV2>,
     namespace: Uuid,
     principal: Uuid,
 }
@@ -75,7 +76,7 @@ pub struct CredStoreSecretManager {
 impl CredStoreSecretManager {
     /// Bind to the store's client.
     #[must_use]
-    pub fn new(client: Arc<dyn CredStoreClientV1>) -> Self {
+    pub fn new(client: Arc<dyn CredStoreClientV2>) -> Self {
         let namespace = Uuid::new_v5(&Uuid::NAMESPACE_URL, NAMESPACE_NAME);
         let principal = Uuid::new_v5(&namespace, b"principal");
         Self {
@@ -142,7 +143,10 @@ impl CredStoreSecretManager {
 
     fn parse_ref(secret_ref: &str) -> Result<SecretRef, DomainError> {
         SecretRef::new(secret_ref).map_err(|err| DomainError::Internal {
-            diagnostic: format!("stored secret reference does not parse: {err}"),
+            diagnostic: format!(
+                "stored secret reference does not parse: {}",
+                CredStoreError::from(err)
+            ),
         })
     }
 }
@@ -184,15 +188,17 @@ impl SecretManager for CredStoreSecretManager {
         // @cpt-begin:cpt-cf-settings-service-flow-secret-values-set:p1:inst-sv-set-5
         // Create-only under the caller's fresh reference: nothing this write
         // does can touch the entry the row currently holds.
+        let write = CredentialWrite {
+            secret_type: Some(SecretType::generic().into()),
+            sharing: SharingMode::Private,
+            fallback: Fallback::Inherit,
+            expires_at: None,
+            secret: SecretWrite::Set(SecretValue::new(bytes_of(plaintext))),
+        };
         self.client
-            .create(
-                &ctx,
-                &secret_ref,
-                SecretValue::new(bytes_of(plaintext)),
-                SharingMode::Private,
-            )
+            .put(&ctx, &secret_ref, write, PutPrecondition::CreateOnly)
             .await
-            .map_err(|err| unavailable("store the secret", &err))?;
+            .map_err(|err| unavailable("store the secret", &CredStoreError::from(err)))?;
         Ok(())
         // @cpt-end:cpt-cf-settings-service-flow-secret-values-set:p1:inst-sv-set-5
         // @cpt-end:cpt-cf-settings-service-flow-secret-values-set:p1:inst-sv-set-4
@@ -206,9 +212,25 @@ impl SecretManager for CredStoreSecretManager {
     ) -> Result<SecretString, DomainError> {
         let reference = Self::parse_ref(secret_ref)?;
         let ctx = self.context(tenant)?;
-        let found = match self.client.get(&ctx, &reference).await {
+        let found = match self
+            .client
+            .get_secret(&ctx, &reference)
+            .await
+            .map_err(CredStoreError::from)
+        {
             Ok(found) => found,
             Err(CredStoreError::NotFound) => None,
+            // The record exists but its secret has expired: the plaintext is
+            // not usable. Settings secrets are written without an expiry, so
+            // this is not expected; it resolves like an absent value (the
+            // entry cannot be revealed), never to a stale or other value.
+            Err(CredStoreError::SecretExpired) => {
+                tracing::warn!(
+                    operation = "resolve the secret",
+                    "credential store reports the stored secret as expired"
+                );
+                None
+            }
             Err(err) => return Err(unavailable("resolve the secret", &err)),
         };
         let Some(entry) = found else {
@@ -219,7 +241,7 @@ impl SecretManager for CredStoreSecretManager {
         // From the store's wrapper straight into ours: the exact-length copy
         // becomes the boxed str without a second allocation, and the store's
         // value zeroes itself when it drops at the end of this scope.
-        String::from_utf8(entry.value.as_bytes().to_vec())
+        String::from_utf8(entry.secret.as_bytes().to_vec())
             .map(SecretString::from)
             .map_err(|_| DomainError::Internal {
                 diagnostic: "the stored secret is not UTF-8 text".to_owned(),
@@ -238,6 +260,7 @@ impl SecretManager for CredStoreSecretManager {
             .client
             .delete(&ctx, &reference, WritePrecondition::Exists)
             .await
+            .map_err(CredStoreError::from)
         {
             Ok(()) | Err(CredStoreError::NotFound) => Ok(()),
             Err(err) => Err(unavailable("release the secret", &err)),

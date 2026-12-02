@@ -43,6 +43,7 @@ static-license = ["dep:static-license-plugin"]
 tr-authz = ["dep:tr-authz-plugin"]
 tenant-resolver-rg = ["dep:rg-tr-plugin"]
 static-credstore = ["credstore", "dep:static-credstore-plugin"]
+vault-credstore = ["credstore", "dep:vault-credstore-plugin"]
 mini-chat = ["dep:mini-chat"]
 chat-engine = ["dep:chat-engine"]
 k8s = ["mini-chat/k8s", "chat-engine?/k8s"]
@@ -59,7 +60,7 @@ bss-rate-provider = [
     "dep:bss_rate_provider_http_json_plugin",
 ]
 bss-ledger = ["dep:bss_ledger"]
-model-registry = ["dep:model_registry"]
+model-registry = ["dep:model_registry", "credstore"]
 usage-collector = ["dep:usage_collector"]
 timescaledb-usage-collector = ["dep:timescaledb_usage_collector_plugin"]
 clickhouse-usage-collector = ["dep:clickhouse_usage_collector_plugin"]
@@ -132,6 +133,7 @@ static-license-plugin = { package = "cf-gears-static-license-plugin", path = "..
 
 # Optional credstore plugins
 static-credstore-plugin = { package = "cf-gears-static-credstore-plugin", path = "../../gears/credstore/plugins/static-credstore-plugin", optional = true }
+vault-credstore-plugin = { package = "cf-gears-vault-credstore-plugin", path = "../../gears/credstore/plugins/vault-credstore-plugin", optional = true }
 
 resource_group = { package = "cf-gears-resource-group", path = "../../gears/system/resource-group/resource-group", optional = true }
 

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use authz_resolver_sdk::PolicyEnforcer;
 use bytes::Bytes;
-use credstore_sdk::CredStoreClientV1;
+use credstore_sdk::CredStoreClientV2;
 use futures_util::StreamExt;
 use http::{HeaderMap, HeaderValue};
 use oagw_sdk::body::{Body, BodyStream};
@@ -61,7 +61,7 @@ const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 pub struct DataPlaneServiceImpl {
     cp: Arc<dyn ControlPlaneService>,
     /// Reads `request_ref` secrets under the caller's context (ADR-0022).
-    credstore: Arc<dyn CredStoreClientV1>,
+    credstore: Arc<dyn CredStoreClientV2>,
     backend_selector: Arc<dyn EndpointSelector>,
     engine: Arc<ProxyEngine>,
     /// Ends open SSE streams and WebSocket relays at gear stop and runtime
@@ -96,7 +96,7 @@ impl DataPlaneServiceImpl {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         cp: Arc<dyn ControlPlaneService>,
-        credstore: Arc<dyn CredStoreClientV1>,
+        credstore: Arc<dyn CredStoreClientV2>,
         policy_enforcer: PolicyEnforcer,
         token_http_config: Option<toolkit_http::HttpClientConfig>,
         token_cache_config: TokenCacheConfig,
@@ -3266,7 +3266,7 @@ pub(crate) mod tests {
         metrics: Arc<dyn OagwMetricsPort>,
         resolved: Option<(Upstream, crate::domain::model::Route)>,
         allow: bool,
-        credstore: Arc<dyn credstore_sdk::CredStoreClientV1>,
+        credstore: Arc<dyn credstore_sdk::CredStoreClientV2>,
     ) -> DataPlaneServiceImpl {
         use authz_resolver_sdk::{
             AuthZResolverApi, EvaluationRequest, EvaluationResponse, EvaluationResponseContext,
@@ -4508,18 +4508,17 @@ pub(crate) mod tests {
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn proxy_time_secret_failures_do_not_reveal_the_ref() {
-        use crate::domain::test_support::ErroringCredStore;
-        use credstore_sdk::{CredStoreClientV1, CredStoreError};
+        use crate::domain::test_support::{ErroringCredStore, cs_error};
+        use credstore_sdk::CredStoreClientV2;
         use toolkit_canonical_errors::CanonicalError;
 
-        let stores: [Arc<dyn CredStoreClientV1>; 3] = [
+        let stores: [Arc<dyn CredStoreClientV2>; 3] = [
             Arc::new(credstore_sdk::test_util::MockCredStoreClient::empty()),
             Arc::new(ErroringCredStore(|| {
-                CredStoreError::Internal("failed reading leaked-ref-77".into())
+                cs_error::internal("failed reading leaked-ref-77")
             })),
-            Arc::new(ErroringCredStore(|| CredStoreError::ServiceUnavailable {
-                detail: "leaked-ref-77: backend down".into(),
-                retry_after: None,
+            Arc::new(ErroringCredStore(|| {
+                cs_error::unavailable("leaked-ref-77: backend down", None)
             })),
         ];
         for (i, store) in stores.into_iter().enumerate() {

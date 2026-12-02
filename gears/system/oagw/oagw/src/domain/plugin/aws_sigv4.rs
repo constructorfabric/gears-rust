@@ -206,7 +206,7 @@ fn required_ref(value: Option<&str>, field: &'static str) -> Result<SecretRef, A
 fn credential_ref(value: &str, field: &'static str) -> Result<SecretRef, AuthConfigError> {
     parse_credential_ref(value).map_err(|e| {
         let reason = match &e {
-            CredStoreError::InvalidSecretRef { reason } => reason.clone(),
+            CredStoreError::Invalid { detail, .. } => detail.clone(),
             // The store's own text may quote the reference (F0008).
             other => credstore_error_kind(other).to_owned(),
         };

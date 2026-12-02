@@ -126,9 +126,9 @@ sequenceDiagram
     P->>P: CORS and input checks
     P->>P: Debit upstream and route limits
     P->>P: Guard plugins (inbound headers only)
-    P->>S: get(reference) under caller context
-    S-->>P: Value, secret type (v1 also: record ID, owner tenant)
-    P->>P: Owner-chain and type guards; strip auth header
+    P->>S: get_secret_within(reference, auth owner) under caller context
+    S-->>P: Value and secret type, or a denial when the owner is above the bound
+    P->>P: Type guard; strip auth header
     P->>P: Header rules, transforms (no key)
     P->>P: Auth header still unset; select endpoint, set Host
     P->>P: Inject key into auth header
@@ -138,7 +138,7 @@ sequenceDiagram
 
 A CORS preflight never reaches this sequence: the REST handler answers it before the invoke check and routing, so it reads nothing and takes no capacity. The in-process SDK path has no preflight.
 
-OAGW resolves the reference on every request and does not cache the value or record ID. Rotation and deletion in CredStore apply to the next request. There is no pin: the consumer's system of record decides which reference is current, and CredStore decides which record it names.
+OAGW resolves the reference on every request and does not cache the value. Rotation and deletion in CredStore apply to the next request. There is no pin: the consumer's system of record decides which reference is current, and CredStore decides which record it names.
 
 ### SDK
 
@@ -168,10 +168,10 @@ A CredStore outage stays `ServiceGatewayError::Unavailable`: the canonical servi
 ### Guards
 
 1. **Opt-in.** Only an effective auth config in `request_ref` mode accepts the header. The mode comes from the merged hierarchy, so an enforced ancestor decides for its descendants.
-2. **Caller-context read.** OAGW calls CredStore `get` under the invoking caller's security context. CredStore applies its private/tenant/shared visibility and upward resolution. OAGW never reads with elevated authority.
-3. **Owner chain.** The secret's `owner_tenant_id` must be the auth owner's tenant or a descendant of it on the caller's tenant chain. The auth owner is the upstream layer whose auth config is in effect, as already tracked by the merge (`inst-merge-3a0`). CredStore resolves only upward from the caller, so the owner is always the caller or an ancestor; this guard rejects owners above the auth owner. A customer that binds its own upstream to its own host can then use only its own keys there, not a partner's or the platform's shared key. OAGW compares positions in the tenant chain it already builds for alias resolution; no extra call is needed.
+2. **Caller-context read.** OAGW calls CredStore `get_secret_within` under the invoking caller's security context. CredStore applies its private/tenant/shared visibility and upward resolution. OAGW never reads with elevated authority.
+3. **Owner chain.** The secret's owner tenant must be the auth owner's tenant or a descendant of it on the caller's tenant chain. The auth owner is the upstream layer whose auth config is in effect, as already tracked by the merge (`inst-merge-3a0`). CredStore resolves only upward from the caller, so the owner is always the caller or an ancestor; this guard rejects owners above the auth owner. A customer that binds its own upstream to its own host can then use only its own keys there, not a partner's or the platform's shared key. CredStore runs this guard in the same read as the value, so OAGW makes no extra call and no tenant resolver call for it.
 
-   **CredStore v2.** The v2 secret no longer carries `owner_tenant_id` ([CredStore ADR-0009](../../../../credstore/docs/ADR/0009-cpt-cf-credstore-adr-no-ancestor-disclosure.md)): CredStore found the ancestor by reading past a barrier the caller cannot cross, so it must not hand the ancestor's identity on. On v2, CredStore runs this guard in the same read: OAGW calls `get_secret_within(ctx, reference, bound)` ([#5943](https://github.com/constructorfabric/gears-rust/pull/5943)) with `bound` set to the auth owner's tenant, which OAGW already has from the merge and which is on the caller's own chain. The value is served only when its row belongs to `bound` or a tenant below it, and the answer never names a tenant. OAGW maps the results:
+   The secret carries no `owner_tenant_id` ([CredStore ADR-0009](../../../../credstore/docs/ADR/0009-cpt-cf-credstore-adr-no-ancestor-disclosure.md)): CredStore found the ancestor by reading past a barrier the caller cannot cross, so it must not hand the ancestor's identity on. OAGW therefore calls `get_secret_within(ctx, reference, bound)` with `bound` set to the auth owner's tenant, which OAGW already has from the merge and which is on the caller's own chain. The value is served only when its row belongs to `bound` or a tenant below it, and the answer never names a tenant. OAGW maps the results:
 
    | `get_secret_within` result | OAGW |
    |---|---|
@@ -179,8 +179,6 @@ A CredStore outage stays `ServiceGatewayError::Unavailable`: the canonical servi
    | `FailedPrecondition` `OWNER_ABOVE_BOUND` | 403 `SECRET_REF_POLICY_DENIED` |
    | `FailedPrecondition` `SECRET_EXPIRED` | 403 `SECRET_REF_NOT_ACCESSIBLE` (its own arm, not the 503 fallback) |
    | `InvalidArgument` `BOUND_NOT_ON_CHAIN` (the hierarchy changed between the two lookups; arrives as `CredStoreError::Invalid`, matched on the reason) | 403 `SECRET_REF_POLICY_DENIED`, with a warning |
-
-   OAGW switches to this call when #5943 lands. Until then it runs the guard on the v1 `owner_tenant_id`.
 4. **Secret type.** When `request_secret_types` is set, the response's `secret_type` must be in the list. This keeps, for example, a database password from being sent as a provider key.
 5. **No fallback.** When a requested reference fails any check, OAGW returns an error. It never substitutes the default secret or another reference. CredStore's upward resolution of the same name is not a fallback OAGW chooses; see [Consequences](#consequences).
 6. **Late injection.** Header rules and transforms never see the key. After the CredStore read, OAGW removes every value of the configured auth header, a client-supplied one included, then runs header rules and transforms. Guard plugins run before the read and see only the client's inbound headers. If one of them set the auth header, the request stops before forwarding with 500 internal. That is a gateway misconfiguration the caller cannot fix, so it does not use `SECRET_REF_POLICY_DENIED`, which stays for the caller-side guards 3 and 4; the warn names the upstream and route to fix. OAGW injects the key only after the final header setup, once the endpoint is selected and `Host` is set. A transform therefore cannot copy the key into the query, the path or another header. Because the key goes in last, the auth header cannot be one the gateway sets or strips itself; management validation rejects those names.
@@ -243,9 +241,9 @@ A caller that invokes OAGW directly can name any reference it can read in CredSt
 
 ### Confirmation
 
-Each behavior below has an ID. The test, or tests, that prove it name the ID in their doc comment, so `grep -rn SREF-GUARD-003` finds them. Unless a case says otherwise, tests use the OAGW `AppHarness` with its mock upstream as the provider, a CredStore spy that records every `get` and the context it ran under, and the tenant tree Root → Partner → Tenant, with a sibling tenant Other under Partner. "No forward" means the mock provider received no request. The implementation on the review branch includes these tests.
+Each behavior below has an ID. The test, or tests, that prove it name the ID in their doc comment, so `grep -rn SREF-GUARD-003` finds them. Unless a case says otherwise, tests use the OAGW `AppHarness` with its mock upstream as the provider, a CredStore spy that records every secret read and the context it ran under, and the tenant tree Root → Partner → Tenant, with a sibling tenant Other under Partner. "No forward" means the mock provider received no request. The implementation on the review branch includes these tests.
 
-The spy lives in OAGW's own test support, not in `credstore-sdk`: the shared [`MockCredStoreClient`](../../../../credstore/credstore-sdk/src/test_util.rs) returns a nil owner tenant, the generic secret type and `is_inherited=false` for every secret, and records no calls. The OAGW spy accepts a per-secret owner tenant, sharing mode, inheritance flag, secret type and visibility, and records each `get` with its security context.
+The spy lives in OAGW's own test support, not in `credstore-sdk`: the shared [`MockCredStoreClient`](../../../../credstore/credstore-sdk/src/test_util.rs) returns the generic secret type for every secret, does not model the owner bound of `get_secret_within`, and records no calls. The OAGW spy accepts a per-secret owner tenant, secret type and visibility, applies the owner bound over the tenant chains it is given, and records each secret read with its security context and bound.
 
 **Configuration**
 
@@ -278,7 +276,7 @@ The spy lives in OAGW's own test support, not in `credstore-sdk`: the shared [`M
 
 * `SREF-RES-001`: CredStore `get` runs with the invoking caller's security context, never a system or upstream-owner context.
 * `SREF-RES-002`: the provider receives the configured header and prefix followed by the secret value from that same response.
-* `SREF-RES-003`: a rotated value is used on the next request with no OAGW write; no value or record ID is cached between requests.
+* `SREF-RES-003`: a rotated value is used on the next request with no OAGW write; no value is cached between requests.
 * `SREF-RES-004`: a reference resolved to the caller's own secret and the same reference resolved to an ancestor's shared secret both reach the provider when the owner passes the owner-chain guard.
 * `SREF-RES-005`: a secret that is missing, private to another subject, or owned by the sibling Other returns 403 `SECRET_REF_NOT_ACCESSIBLE` with identical bodies and no forward.
 
@@ -290,7 +288,7 @@ The spy lives in OAGW's own test support, not in `credstore-sdk`: the shared [`M
 * `SREF-GUARD-004`: with `request_secret_types` set, a secret of a listed type is injected and one of another type is rejected with `SECRET_REF_POLICY_DENIED`.
 * `SREF-GUARD-005`: a requested reference that fails any check never falls back to the default secret; the CredStore spy shows no read of the default.
 * `SREF-GUARD-006`: the owner-chain and type guards also apply to the default secret in `request_ref` mode.
-* `SREF-GUARD-007`: the owner-chain guard needs no tenant resolver call beyond the one alias resolution already makes.
+* `SREF-GUARD-007`: the owner-chain guard needs no tenant resolver call beyond the one alias resolution already makes, because CredStore runs it.
 
 **Late injection**
 
@@ -328,8 +326,8 @@ These run through `AppHarness::facade()`, the in-process `ServiceGatewayClientV1
 **Observability**
 
 * `SREF-OBS-001`: error bodies, logs and metric labels never contain the secret value, the reference or the auth header, including on guard failures and CredStore errors.
-* `SREF-OBS-002`: a successful request logs the upstream, route and request IDs with the secret type, and on CredStore v1 also the record ID and owner tenant.
-* `SREF-OBS-003`: request metrics carry `credential_mode=config|request_ref` and no reference or record ID label.
+* `SREF-OBS-002`: a successful request logs the upstream, route and request IDs with the secret type; CredStore does not disclose the record ID or the owner tenant, so neither is logged.
+* `SREF-OBS-003`: request metrics carry `credential_mode=config|request_ref` and no reference label.
 * `SREF-OBS-004`: every denial and failure on the read (missing or refused secret, owner-chain and type guards, a value the header cannot carry, a CredStore failure) logs the caller tenant and the upstream, route and request IDs, and never the reference.
 
 **Unchanged behavior**
@@ -365,7 +363,6 @@ The consumer's system of record signs a short-lived grant naming the reference, 
 
 ## Open Questions
 
-- Guard 3 on CredStore v2 uses CredStore's `get_secret_within` (see guard 3), which is pending in [#5943](https://github.com/constructorfabric/gears-rust/pull/5943). OAGW switches once it lands.
 - Should the platform root enforce `request_ref` mode on provider upstreams, or leave the mode to each tenant?
 - In `config` mode, the write-time check confirms only that the configured secret is readable, not who owns it. Should the owner-chain guard also apply there? That is a separate change.
 - Should `request_ref` mode offer a stricter option that accepts only the caller's own secret (rejecting inherited ones), for deployments that do not accept the residual where a deleted own key silently switches the request to an ancestor's key and account?

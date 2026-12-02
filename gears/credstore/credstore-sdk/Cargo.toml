@@ -1,7 +1,7 @@
 [package]
 name = "cf-gears-credstore-sdk"
 description = "SDK for credstore gear: API traits, models, and error definitions"
-version = "0.2.26"
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -32,14 +32,27 @@ schemars = { workspace = true }
 gts = { workspace = true }
 gts-macros = { workspace = true }
 toolkit-gts = { workspace = true }
+toolkit-canonical-errors = { workspace = true }
 
 # ToolKit dependencies
 toolkit = { workspace = true }
 toolkit-security = { workspace = true }
+toolkit-odata = { workspace = true }
 
 # Domain types owned by tenant-resolver
 tenant-resolver-sdk = { workspace = true }
 
+# Plugin conformance suite (`conformance` feature): concurrent calls, skip notices
+futures-util = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }
+
 [features]
-# Centralized `CredStoreClientV1` test double for downstream gears' tests.
+# Centralized `CredStoreClientV2` test double for downstream gears' tests.
 test-util = []
+# Reusable conformance suite for `CredStorePluginClientV2` implementations
+# (`credstore_sdk::conformance`). Enable it in a plugin's dev-dependencies; the
+# generated tests need `tokio` with `rt` and `macros` there too.
+conformance = ["dep:futures-util", "dep:tracing", "uuid/v4"]

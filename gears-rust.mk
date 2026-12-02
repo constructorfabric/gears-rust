@@ -623,21 +623,21 @@ lane_args_rg-pg = -p cf-gears-resource-group --features integration
 ## runs, on the backend it runs it on.
 lane_args_settings-service-pg = -p cf-gears-settings-service --features integration --test pg_migrations_test --test pg_category_delete_test --test pg_declaration_purge_test --test pg_audit_history_test
 
-## The credstore v2 gear's PostgreSQL migration suite (Docker required; spins up
+## The credstore gear's PostgreSQL migration suite (Docker required; spins up
 ## its own postgres container via testcontainers -- see
-## gears/credstore/v2/credstore/tests/pg_migrations_test.rs). The SQLite suite
+## gears/credstore/credstore/tests/pg_migrations_test.rs). The SQLite suite
 ## beside `m0002_value_versions` runs a table rebuild; PostgreSQL gets in-place
 ## DDL (`DO` blocks, `pg_constraint` look-ups) that suite never executes; this
 ## lane runs the migration on the backend it ships on.
 ## CREDSTORE_PG_REQUIRE_DOCKER=1 turns an unreachable Docker into a failure;
 ## otherwise the test skips silently.
-lane_args_credstore-pg = -p cf-gears-credstore-v2 --features integration --test pg_migrations_test
+lane_args_credstore-pg = -p cf-gears-credstore --features integration --test pg_migrations_test
 lane_env_credstore-pg = CREDSTORE_PG_REQUIRE_DOCKER=1
 
-## The credstore v2 Vault plugin's Docker suites: the SDK conformance suite and
+## The credstore Vault plugin's Docker suites: the SDK conformance suite and
 ## the plugin's own behaviour tests against a real `hashicorp/vault` dev server
 ## (Docker required; every test starts its own container via testcontainers --
-## see gears/credstore/v2/plugins/vault-credstore-plugin/docs/TESTING.md).
+## see gears/credstore/plugins/vault-credstore-plugin/docs/TESTING.md).
 ## `--run-ignored ignored-only` because every test in them is ignored by default
 ## (a plain `cargo test` has no Docker); `ignored-only` runs exactly those and
 ## nothing else, as in the pricing-pg and coord-pg lanes.
@@ -647,7 +647,7 @@ lane_env_credstore-pg = CREDSTORE_PG_REQUIRE_DOCKER=1
 ## `--test-threads 4`: under nextest every test is its own process, so the
 ## fixture's semaphore of 4 containers does not apply; the thread limit keeps at
 ## most 4 containers running at once.
-lane_args_credstore-vault = -p cf-gears-vault-credstore-plugin-v2 --run-ignored ignored-only --no-fail-fast --test-threads 4
+lane_args_credstore-vault = -p cf-gears-vault-credstore-plugin --run-ignored ignored-only --no-fail-fast --test-threads 4
 lane_env_credstore-vault = VAULT_CREDSTORE_REQUIRE_DOCKER=1
 
 ## Construct's erasure storage on PostgreSQL (Docker required; spins up its own

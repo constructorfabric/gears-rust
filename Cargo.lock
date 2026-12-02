@@ -2688,71 +2688,13 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-credstore"
-version = "0.8.2"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "axum",
  "cf-gears-authz-resolver-sdk",
  "cf-gears-credstore-sdk",
- "cf-gears-tenant-resolver",
- "cf-gears-tenant-resolver-sdk",
- "cf-gears-toolkit",
- "cf-gears-toolkit-canonical-errors",
- "cf-gears-toolkit-db",
- "cf-gears-toolkit-gts",
- "cf-gears-toolkit-macros",
- "cf-gears-toolkit-security",
- "cf-gears-types-registry",
- "cf-gears-types-registry-sdk",
- "jsonschema 0.60.2",
- "opentelemetry",
- "opentelemetry_sdk",
- "rand 0.10.3",
- "sea-orm",
- "sea-orm-migration",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-util",
- "tower",
- "tracing",
- "utoipa",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "cf-gears-credstore-sdk"
-version = "0.2.26"
-dependencies = [
- "async-trait",
- "cf-gears-tenant-resolver-sdk",
- "cf-gears-toolkit",
- "cf-gears-toolkit-gts",
- "cf-gears-toolkit-security",
- "gts",
- "gts-macros",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "time",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "cf-gears-credstore-v2"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "cf-gears-authz-resolver-sdk",
- "cf-gears-credstore-v2-sdk",
  "cf-gears-event-broker-sdk",
  "cf-gears-tenant-resolver",
  "cf-gears-tenant-resolver-sdk",
@@ -2789,8 +2731,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "cf-gears-credstore-v2-sdk"
-version = "0.1.0"
+name = "cf-gears-credstore-sdk"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "cf-gears-tenant-resolver-sdk",
@@ -3045,6 +2987,7 @@ dependencies = [
  "cf-gears-tr-authz-plugin",
  "cf-gears-types-registry",
  "cf-gears-usage-collector",
+ "cf-gears-vault-credstore-plugin",
  "clap",
  "mimalloc",
  "sea-orm",
@@ -3492,6 +3435,7 @@ dependencies = [
  "cf-gears-credstore",
  "cf-gears-credstore-sdk",
  "cf-gears-toolkit",
+ "cf-gears-toolkit-canonical-errors",
  "cf-gears-toolkit-gts",
  "cf-gears-toolkit-macros",
  "cf-gears-toolkit-odata",
@@ -3794,7 +3738,8 @@ dependencies = [
  "axum",
  "cf-gears-authz-resolver",
  "cf-gears-authz-resolver-sdk",
- "cf-gears-credstore-v2-sdk",
+ "cf-gears-credstore",
+ "cf-gears-credstore-sdk",
  "cf-gears-model-registry",
  "cf-gears-model-registry-sdk",
  "cf-gears-tenant-resolver",
@@ -3964,6 +3909,7 @@ dependencies = [
  "cf-gears-toolkit-http",
  "cf-gears-toolkit-http-proxy",
  "cf-gears-toolkit-macros",
+ "cf-gears-toolkit-odata",
  "cf-gears-toolkit-resilience",
  "cf-gears-toolkit-security",
  "cf-gears-toolkit-utils",
@@ -4733,31 +4679,11 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-static-credstore-plugin"
-version = "0.2.24"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "cf-gears-credstore-sdk",
- "cf-gears-toolkit",
- "cf-gears-toolkit-macros",
- "cf-gears-toolkit-security",
- "cf-gears-types-registry",
- "cf-gears-types-registry-sdk",
- "inventory",
- "serde",
- "serde-saphyr 1.3.0",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "cf-gears-static-credstore-plugin-v2"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "cf-gears-credstore-v2-sdk",
  "cf-gears-toolkit",
  "cf-gears-toolkit-macros",
  "cf-gears-toolkit-security",
@@ -5829,13 +5755,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "cf-gears-vault-credstore-plugin-v2"
+name = "cf-gears-vault-credstore-plugin"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
- "cf-gears-credstore-v2-sdk",
+ "cf-gears-credstore-sdk",
  "cf-gears-test-containers",
  "cf-gears-toolkit",
  "cf-gears-toolkit-http",

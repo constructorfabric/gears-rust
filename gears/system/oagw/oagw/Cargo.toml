@@ -126,6 +126,7 @@ rcgen = { workspace = true, optional = true }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 cf-gears-oagw = { path = ".", features = ["test-utils"] }
 credstore-sdk = { workspace = true, features = ["test-util"] }
+toolkit-odata = { workspace = true }
 toolkit = { workspace = true, features = ["bootstrap"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 types-registry-sdk = { workspace = true, features = ["test-util"] }

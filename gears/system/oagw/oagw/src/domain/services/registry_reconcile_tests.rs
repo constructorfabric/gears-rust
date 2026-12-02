@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use credstore_sdk::CredStoreClientV1;
+use credstore_sdk::CredStoreClientV2;
 use tenant_resolver_sdk::{TenantId, TenantResolverClient};
 use tokio_util::sync::CancellationToken;
 use toolkit_db::test_support::{QueryKind, QueryRecorder};
@@ -36,7 +36,7 @@ use crate::domain::services::{
 use crate::domain::ssrf::SsrfGuard;
 use crate::domain::test_support::{
     ErroringCredStore, MockCredStoreClient, MockTenantResolverClient, ProvisioningMetrics,
-    UnauthorizedTenantResolver, UnavailableStorage, allow_all_enforcer,
+    UnauthorizedTenantResolver, UnavailableStorage, allow_all_enforcer, cs_error,
 };
 use crate::infra::proxy_cache::testing::CacheMetrics;
 use crate::infra::proxy_cache::{
@@ -217,7 +217,7 @@ impl Stores {
 pub(crate) fn planes_over(
     stores: Stores,
     tenants: Arc<dyn TenantResolverClient>,
-    credstore: Arc<dyn CredStoreClientV1>,
+    credstore: Arc<dyn CredStoreClientV2>,
 ) -> (Arc<ControlPlaneServiceImpl>, Arc<RegistryProvisionerImpl>) {
     planes_guarded(stores, tenants, credstore, SsrfGuard::disabled())
 }
@@ -226,7 +226,7 @@ pub(crate) fn planes_over(
 fn planes_guarded(
     stores: Stores,
     tenants: Arc<dyn TenantResolverClient>,
-    credstore: Arc<dyn CredStoreClientV1>,
+    credstore: Arc<dyn CredStoreClientV2>,
     ssrf: SsrfGuard,
 ) -> (Arc<ControlPlaneServiceImpl>, Arc<RegistryProvisionerImpl>) {
     let cp = Arc::new(ControlPlaneServiceImpl::new(
@@ -334,7 +334,7 @@ impl CachedPlanes {
         ttl: Duration,
         max_stale: Duration,
     ) -> Self {
-        let credstore: Arc<dyn CredStoreClientV1> = Arc::new(MockCredStoreClient::empty());
+        let credstore: Arc<dyn CredStoreClientV2> = Arc::new(MockCredStoreClient::empty());
         let metrics = Arc::new(CacheMetrics::default());
         let cache = Arc::new(ProxyConfigCache::new(ttl, max_stale, 100, metrics.clone()));
         let reader = CachedProxyConfigReader::new(
@@ -463,7 +463,7 @@ impl Fixture {
     fn with(
         backend: Backend,
         tenants: Arc<dyn TenantResolverClient>,
-        credstore: Arc<dyn CredStoreClientV1>,
+        credstore: Arc<dyn CredStoreClientV2>,
     ) -> Self {
         Self::over(Stores::new(backend), tenants, credstore)
     }
@@ -471,7 +471,7 @@ impl Fixture {
     fn over(
         stores: Stores,
         tenants: Arc<dyn TenantResolverClient>,
-        credstore: Arc<dyn CredStoreClientV1>,
+        credstore: Arc<dyn CredStoreClientV2>,
     ) -> Self {
         let (cp, provisioner) = planes_over(stores, tenants, credstore);
         Self {
@@ -1669,7 +1669,7 @@ async fn a_credstore_outage_aborts_and_a_refusal_skips(b: Backend) {
         stores.clone(),
         tenants.clone(),
         Arc::new(ErroringCredStore(|| {
-            credstore_sdk::CredStoreError::NoPluginAvailable
+            cs_error::unavailable("no storage plugin registered", None)
         })),
     );
     let root = Uuid::new_v4();
@@ -1683,9 +1683,7 @@ async fn a_credstore_outage_aborts_and_a_refusal_skips(b: Backend) {
     let refusal = Fixture::over(
         stores,
         tenants,
-        Arc::new(ErroringCredStore(|| {
-            credstore_sdk::CredStoreError::AccessDenied
-        })),
+        Arc::new(ErroringCredStore(cs_error::permission_denied)),
     );
     let counts = refusal
         .ok(
