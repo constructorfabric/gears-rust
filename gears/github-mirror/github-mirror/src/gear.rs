@@ -46,30 +46,58 @@ use crate::infra::storage::sea_orm_repo::{
 use crate::infra::telemetry_sink::JsonlTelemetrySink;
 
 type ConcreteService = Service;
-type ClientsBySecret = HashMap<(Uuid, String), Weak<GithubClient>>;
-
-const GEAR_ACTOR_ID: Uuid = uuid::uuid!("00000000-0000-cf01-0000-676d73797374");
-const SERVICE_SUBJECT_TYPE: &str = toolkit_gts::gts_id!("cf.core.security.subject_service.v1~");
+type ClientsBySecret = HashMap<(Uuid, Uuid, String), Weak<GithubClient>>;
 
 struct CredstoreToken {
     credstore: Arc<dyn CredStoreClientV1>,
+    reader: SecurityContext,
     secret: GithubTokenSecret,
     key: SecretRef,
 }
 
 impl CredstoreToken {
-    fn new(hub: &ClientHub, secret: GithubTokenSecret) -> Result<Self, DomainError> {
+    fn new(
+        hub: &ClientHub,
+        caller: &SecurityContext,
+        secret: GithubTokenSecret,
+    ) -> Result<Self, DomainError> {
         let credstore = hub.get::<dyn CredStoreClientV1>().map_err(|e| {
             DomainError::internal(format!("failed to get the credential store: {e}"))
         })?;
         let key = SecretRef::new(secret.key.clone())
             .map_err(|e| DomainError::internal(format!("invalid github_token_secret key: {e}")))?;
+        let reader = caller_in_tenant(caller, secret.tenant_id)?;
         Ok(Self {
             credstore,
+            reader,
             secret,
             key,
         })
     }
+}
+
+fn caller_in_tenant(
+    caller: &SecurityContext,
+    tenant_id: Uuid,
+) -> Result<SecurityContext, DomainError> {
+    if caller.subject_tenant_id() == tenant_id {
+        return Ok(caller.clone());
+    }
+    let mut reader = SecurityContext::builder()
+        .subject_id(caller.subject_id())
+        .subject_tenant_id(tenant_id)
+        .token_scopes(caller.token_scopes().to_vec());
+    if let Some(subject_type) = caller.subject_type() {
+        reader = reader.subject_type(subject_type);
+    }
+    if let Some(token) = caller.bearer_token() {
+        reader = reader.bearer_token(token.clone());
+    }
+    reader.build().map_err(|e| {
+        DomainError::internal(format!(
+            "the caller cannot be placed in the secret's tenant: {e}"
+        ))
+    })
 }
 
 struct CredstoreGithubPorts {
@@ -84,9 +112,10 @@ struct CredstoreGithubPorts {
 impl GithubPortFactory for CredstoreGithubPorts {
     fn with_token_secret(
         &self,
+        ctx: &SecurityContext,
         secret: &GithubTokenSecret,
     ) -> Result<Arc<dyn GithubPort>, DomainError> {
-        let key = (secret.tenant_id, secret.key.clone());
+        let key = (ctx.subject_id(), secret.tenant_id, secret.key.clone());
         if let Some(client) = lock(&self.clients).get(&key).and_then(Weak::upgrade) {
             return Ok(client);
         }
@@ -99,7 +128,11 @@ impl GithubPortFactory for CredstoreGithubPorts {
             Arc::clone(&self.request_permits),
             self.max_concurrent_requests,
         );
-        client.set_token_source(Arc::new(CredstoreToken::new(&self.hub, secret.clone())?))?;
+        client.set_token_source(Arc::new(CredstoreToken::new(
+            &self.hub,
+            ctx,
+            secret.clone(),
+        )?))?;
         let client = Arc::new(client);
         let mut clients = lock(&self.clients);
         clients.retain(|_, client| client.strong_count() > 0);
@@ -114,24 +147,25 @@ impl GithubPortFactory for CredstoreGithubPorts {
 #[async_trait]
 impl TokenSource for CredstoreToken {
     async fn token(&self) -> Result<Option<SecretString>, DomainError> {
-        github_token(self.credstore.as_ref(), &self.secret, &self.key)
-            .await
-            .map_err(|e| DomainError::internal(e.to_string()))
+        github_token(
+            self.credstore.as_ref(),
+            &self.reader,
+            &self.secret,
+            &self.key,
+        )
+        .await
+        .map_err(|e| DomainError::internal(e.to_string()))
     }
 }
 
 async fn github_token(
     credstore: &dyn CredStoreClientV1,
+    reader: &SecurityContext,
     secret: &GithubTokenSecret,
     key: &SecretRef,
 ) -> anyhow::Result<Option<SecretString>> {
-    let system_ctx = SecurityContext::builder()
-        .subject_id(GEAR_ACTOR_ID)
-        .subject_type(SERVICE_SUBJECT_TYPE)
-        .subject_tenant_id(secret.tenant_id)
-        .build()?;
     let found = credstore
-        .get(&system_ctx, key)
+        .get(reader, key)
         .await
         .map_err(|e| {
             anyhow::anyhow!("failed to read the GitHub token from the credential store: {e}")

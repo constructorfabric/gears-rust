@@ -1041,6 +1041,7 @@ impl Service {
 
     fn github_for(
         &self,
+        ctx: &SecurityContext,
         secret: Option<&GithubTokenSecret>,
     ) -> Result<Arc<dyn GithubPort>, DomainError> {
         let Some(secret) = secret else {
@@ -1051,7 +1052,7 @@ impl Service {
             .ok_or_else(|| {
                 DomainError::internal("this gear cannot read a GitHub token from a secret")
             })?
-            .with_token_secret(secret)
+            .with_token_secret(ctx, secret)
     }
 
     async fn authorize_token_secret(
@@ -3862,7 +3863,9 @@ impl Service {
         self.sync_access_scope(ctx).await?;
         self.authorize_token_secret(ctx, github_token_secret)
             .await?;
-        self.github_for(github_token_secret)?.rate_limit().await
+        self.github_for(ctx, github_token_secret)?
+            .rate_limit()
+            .await
     }
 
     /// Hand the service the token the gear cancels on shutdown. Called once,
@@ -5381,7 +5384,7 @@ impl Service {
                 ..options.clone()
             },
         ));
-        let outcome = self.run_phases(&run, progress, cancel).await;
+        let outcome = self.run_phases(ctx, &run, progress, cancel).await;
 
         // Deterministic unlock on the way out; a failed release is only
         // logged — the guard's Drop already queued a best-effort release,
@@ -5468,6 +5471,7 @@ impl Service {
     /// The part of a sync that runs under the lock: phases, then reconciliation.
     async fn run_phases(
         &self,
+        ctx: &SecurityContext,
         run: &Arc<RunState>,
         progress: &SyncProgress,
         cancel: &CancellationToken,
@@ -5478,7 +5482,7 @@ impl Service {
         let watermark = Utc::now();
 
         let worker: Arc<dyn Worker> = Arc::new(MirrorWorker::new(
-            self.github_for(run.options.github_token_secret.as_ref())?,
+            self.github_for(ctx, run.options.github_token_secret.as_ref())?,
             Arc::clone(&self.sync_writer),
             Arc::clone(&self.change_gate),
             Arc::clone(&self.sweep_watermark),

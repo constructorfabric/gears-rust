@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use tokio_util::sync::CancellationToken;
 use toolkit_macros::domain_model;
-use toolkit_security::AccessScope;
+use toolkit_security::{AccessScope, SecurityContext};
 
 use crate::domain::error::DomainError;
 use crate::domain::repo::{
@@ -36,6 +36,7 @@ pub trait GithubPortFactory: Send + Sync {
     /// `Internal` when a client for this secret cannot be built.
     fn with_token_secret(
         &self,
+        ctx: &SecurityContext,
         secret: &GithubTokenSecret,
     ) -> Result<Arc<dyn GithubPort>, DomainError>;
 }

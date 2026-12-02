@@ -7,6 +7,7 @@ use github_mirror::domain::error::DomainError;
 use github_mirror::domain::ports::github::{
     ForceMode, GithubPort, GithubPortFactory, GithubTokenSecret,
 };
+use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -17,6 +18,7 @@ struct RecordingFactory {
 impl GithubPortFactory for RecordingFactory {
     fn with_token_secret(
         &self,
+        _ctx: &SecurityContext,
         secret: &GithubTokenSecret,
     ) -> Result<Arc<dyn GithubPort>, DomainError> {
         self.asked.lock().unwrap().push(secret.clone());
