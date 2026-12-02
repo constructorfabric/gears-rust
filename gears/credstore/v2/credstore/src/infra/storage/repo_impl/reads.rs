@@ -1,14 +1,15 @@
 // Updated: 2026-10-06 by Constructor Tech
-//! Read-only repo methods: `resolve_for_get`, `find_own`, `find_for_write`,
-//! the create-time downward type check
+//! Read-only repo methods: `resolve_candidates`, `resolve_for_get`,
+//! `find_own`, `find_for_write`, the create-time downward type check
 //! (`list_tenants_with_other_type`), and the collection read's candidate queries
 //! (`list_candidate_references`, `list_candidates_for_references` —
 //! ADR-0005, ADR-0010).
 //!
-//! The three queries that read a record row for a secret read or a write
-//! (`resolve_for_get`, `find_own`, `find_for_write`) also return the two heal
-//! flags (ADR-0006, "Heal on access") in the same statement: correlated
-//! `EXISTS` point lookups on `(tenant_id, record_id)`, never a `COUNT`.
+//! The four queries that read a record row for a secret read or a write
+//! (`resolve_candidates`, `resolve_for_get`, `find_own`, `find_for_write`)
+//! also return the two heal flags (ADR-0006, "Heal on access") in the same
+//! statement: correlated `EXISTS` point lookups on `(tenant_id, record_id)`,
+//! never a `COUNT`.
 
 use credstore_sdk::{OwnerId, SecretRef, SharingMode, TenantId};
 use sea_orm::sea_query::{Expr, Query};
@@ -312,17 +313,15 @@ pub(super) async fn resolve_candidates(
     let ancestors: Vec<Uuid> = chain.iter().copied().filter(|t| *t != req).collect();
     let visibility = chain_visibility_condition(req, subject.0, &ancestors);
 
-    let rows = entity::secrets::Entity::find()
+    let select = entity::secrets::Entity::find()
         .secure()
         .scope_with(&AccessScope::allow_all())
         .filter(Condition::all().add(entity::secrets::Column::Reference.eq(key.as_ref())))
         .filter(Condition::all().add(entity::secrets::Column::TenantId.is_in(chain.to_vec())))
-        .filter(visibility)
-        .all(&conn)
-        .await
-        .map_err(map_scope_err)?;
+        .filter(visibility);
+    let rows = rows_with_flags(select, &conn, repo.db.db().backend()).await?;
 
-    Ok(rows.into_iter().map(entity_to_model).collect())
+    Ok(rows.into_iter().map(RowWithFlags::into_row).collect())
 }
 
 /// Row-shape helper for a `SELECT DISTINCT reference` projection.
