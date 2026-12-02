@@ -103,7 +103,6 @@ serde-saphyr = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 # Captured log signals (sanitized PDP and prefetch events); the bss libs/rest precedent.
 tracing-test = { workspace = true, features = ["no-env-filter"] }
-trybuild = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 toolkit-db = { workspace = true, features = ["sqlite"] }
 # The platform registry test double that seeds the link-time GTS inventory.

@@ -1,0 +1,28 @@
+[package]
+name = "cf-gears-bss-orders-capability-tests"
+edition.workspace = true
+license.workspace = true
+description = "D-184 compile-fail gate on the Orders maintenance capability types (not published)"
+publish = false
+
+# Only the `trybuild` cases live here. trybuild builds its generated crate against every
+# dependency of the crate it runs in; inside `cf-gears-bss-orders` that was the whole gear graph
+# (api-gateway, event-broker, rdkafka-sys built from C). The fixtures `#[path]`-include the
+# capability module and the storage files it needs, so this crate carries only their deps.
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+trybuild = { workspace = true }
+# What the included Orders files use: the entities and secure selects, the scopes, the IDs and
+# instants of the discovery rows, their `anyhow` and `thiserror` errors, and the `MaintenanceTask` derive.
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+sea-orm = { workspace = true }
+toolkit-db = { workspace = true }
+toolkit-db-macros = { workspace = true }
+toolkit-security = { workspace = true }
+uuid = { workspace = true }
+time = { workspace = true }
+serde = { workspace = true }

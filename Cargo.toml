@@ -191,6 +191,7 @@ members = [
     "gears/bss/products/products",
     "gears/bss/products/products-sdk",
     "gears/bss/orders/orders",
+    "gears/bss/orders/orders-capability-tests",
     "gears/bss/orders/orders-sdk",
     "gears/bss/orders/test-authz-plugin",
     "gears/bss/approvals/approvals",
