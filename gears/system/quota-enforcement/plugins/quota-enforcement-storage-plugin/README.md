@@ -21,12 +21,14 @@ plugin:
   pipeline that drains it into the gear's dispatcher,
 - the migrations for all of it.
 
-The plugin gear binds to its database, applies the migrations, validates its
-configuration, and publishes the plugin: the `cf.core._.qe_db_storage.v1`
-instance of `QuotaEnforcementStoragePluginSpecV1` in the types registry, under
-the configured `vendor` and `priority`, and the scoped
-`QuotaEnforcementStoragePluginV1` client in `ClientHub`. The gear selects it
-by vendor.
+Before the plugin gear's `init`, the runtime publishes its
+`cf.core._.qe_db_storage.v1` instance of `QuotaEnforcementStoragePluginSpecV1`
+to the types registry, under the configured `vendor` and `priority`. In `init`
+the gear binds to its database (the runtime has applied the migrations),
+validates its configuration, and binds the scoped
+`QuotaEnforcementStoragePluginV1` client in `ClientHub` to that instance. The
+plugin never calls the registry itself, so the registry may run in another
+process. The quota-enforcement gear selects it by vendor.
 
 ## Quota tables
 

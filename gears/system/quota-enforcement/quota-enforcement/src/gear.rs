@@ -68,13 +68,19 @@ pub const RESOLVER_PLUGIN_SEGMENT: &str = "cf.core.quota_enforcement.plugin.v1";
 /// The gear owns no database: persistence lives behind the storage plugin.
 /// It is stateful because the bootstrap runs in the lifecycle entry and later
 /// features host their sweepers there under child cancellation tokens.
+///
+/// The registry is consumed, not linked: `PlatformTypesRegistryApi` is the
+/// registry's own local client where the registry runs in this process, and its
+/// resolving REST client otherwise. The SDK's plugin specs and the resolver
+/// plugin instance are published before `init`.
 // @cpt-dod:cpt-cf-quota-enforcement-dod-workspace-crates:p1
+#[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "quota-enforcement",
-    deps = [authz_resolver, types_registry],
+    deps = [authz_resolver],
     capabilities = [rest, stateful],
     lifecycle(entry = "serve", stop_timeout = "30s", await_ready),
-    gts_publication(entities = Self::resolver_plugin_instance),
+    gts_publication(crates = [quota_enforcement_sdk], entities = Self::resolver_plugin_instance),
 )]
 #[toolkit::provides(
     contract = quota_enforcement_sdk::QuotaManagerApi,
