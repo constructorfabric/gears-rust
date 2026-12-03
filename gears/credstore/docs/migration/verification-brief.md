@@ -285,10 +285,14 @@ line and depend on the front by `path`. The pairs of the recent releases:
 A compile error of the kind "expected `SecurityContext`, found
 `SecurityContext`" in the front means the lines differ.
 
-Build and look at it:
+Build and look at it. The command line is parsed inside `run`, after both
+stores are constructed, so even `--help` needs the constructors to succeed: give
+them their environment. The Vault store's `client_from_config` sends nothing to
+Vault, so placeholder values are enough for the help:
 
 ```bash
 cargo build --release -p credstore-migrate
+export VAULT_ADDR=http://127.0.0.1:8200 VAULT_TOKEN=placeholder   # choice B, help only
 ./target/release/credstore-migrate --help
 ./target/release/credstore-migrate migrate --help
 ./target/release/credstore-migrate cleanup --help
