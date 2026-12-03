@@ -89,10 +89,17 @@ event-broker:
         partitions: 4
 # Orders producer authorization for the e2e policy AuthZ plugin, merged into the E2E host's
 # `bss-orders-test-authz-plugin` block. Event Broker authorizes the concrete event GTS resource.
-# Grant only the delivered submitted event (no wildcard, no allow-all); later lifecycle events
-# need their own grants when delivered. The separate tenant-scope `request` `produce` rule
-# remains confined to the platform root tenant (D-95). A gear test pins both grants to
-# `events.producer_*`.
+# - Delivery: only the delivered submitted event may be produced (no allow-all); later lifecycle
+#   events need their own grants when delivered. Every Orders event is delivered under the
+#   platform root tenant (D-95).
+# - Preparation: the producer prepares all eleven final event types before readiness, and the
+#   broker exposes a type's metadata only to a caller with `produce` on it for an event of the
+#   caller's own tenant. The family rule admits exactly that shape (`owner_tenant_id` = the
+#   producer's tenant), so it never admits delivery under root. No topic `consume`.
+# - Tenant scope: the `request` `produce` rule admits the root tenant (delivery) and the
+#   producer's own tenant, which the broker checks when the producer registers and reads its
+#   cursors.
+# A gear test pins all three to `events.producer_*`.
 bss-orders-test-authz-plugin:
   config:
     unconditional_grants:
@@ -103,6 +110,16 @@ bss-orders-test-authz-plugin:
         resource_type: "gts.cf.core.events.event.v1~cf.bss.orders.event.v1~cf.bss.orders.submitted.v1~"
         action: "produce"
     rules:
+      - id: "orders-producer-event-family-own-tenant-produce"
+        subject:
+          id: "0e0e0000-0000-4000-8000-000000000005"
+          tenant_id: "0e0e0000-0000-4000-8000-0000000000aa"
+        resource_type: "gts.cf.core.events.event.v1~cf.bss.orders.event.v1~*"
+        actions: ["produce"]
+        paths:
+          - predicates:
+              - property: "owner_tenant_id"
+                values: ["0e0e0000-0000-4000-8000-0000000000aa"]
       - id: "orders-producer-root-tenant-produce"
         subject:
           id: "0e0e0000-0000-4000-8000-000000000005"
@@ -112,4 +129,4 @@ bss-orders-test-authz-plugin:
         paths:
           - predicates:
               - property: "owner_tenant_id"
-                values: ["00000000-df51-5b42-9538-d2b56b7ee953"]
+                values: ["00000000-df51-5b42-9538-d2b56b7ee953", "0e0e0000-0000-4000-8000-0000000000aa"]

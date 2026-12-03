@@ -80,8 +80,8 @@ authn-resolver = { workspace = true }
 futures = { workspace = true }
 authz-resolver = { workspace = true }
 authz-resolver-sdk = { workspace = true }
-types-registry = { workspace = true }
-types-registry-sdk = { workspace = true }
+# The publisher `gts_publication(...)` uses (local when co-located, REST otherwise).
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 toolkit = { workspace = true, features = ["db"] }
 toolkit-db = { workspace = true, features = ["pg"] }
 
@@ -105,7 +105,10 @@ opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tracing-test = { workspace = true, features = ["no-env-filter"] }
 tower = { workspace = true, features = ["util"] }
 toolkit-db = { workspace = true, features = ["sqlite"] }
-# The platform registry test double that seeds the link-time GTS inventory.
 types-registry-sdk = { workspace = true, features = ["test-util"] }
+# The real registry the tests admit the Orders and Event Broker publications into.
+types-registry = { workspace = true }
+# `GearCtx::with_gts_publication_manifest_for_test`: init runs over the manifest the runtime admits.
+toolkit = { workspace = true, features = ["db", "test-support"] }
 test-containers = { workspace = true }
 testcontainers-modules = { workspace = true }

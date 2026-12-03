@@ -1966,7 +1966,6 @@ dependencies = [
  "cf-gears-authz-resolver-sdk",
  "cf-gears-toolkit",
  "cf-gears-toolkit-macros",
- "cf-gears-types-registry",
  "cf-gears-types-registry-sdk",
  "inventory",
  "serde",
@@ -1974,6 +1973,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
  "uuid",
 ]

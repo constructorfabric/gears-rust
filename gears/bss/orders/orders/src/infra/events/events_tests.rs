@@ -12,68 +12,52 @@ use bss_orders_sdk::catalog::OrderState;
 use serde_json::{Value, json};
 use toolkit_gts::GtsSchema;
 use toolkit_security::PlatformSecurityContext;
-use types_registry_sdk::testing_platform::MockTypesRegistry;
-use types_registry_sdk::{GtsIdPattern, ListEntitiesRequest, PlatformTypesRegistryApiExt};
+use types_registry_sdk::{
+    AdmissionFailure, AdmissionFailureReason, GtsId, GtsIdPattern, GtsTypeId, ListEntitiesRequest,
+    PlatformTypesRegistryApiExt, ReadOptions, ReconcileOutcome, ReconcileStop,
+};
 
 fn rooted<K: EventKind>(summary: OrderSummary, detail: K) -> OrderEvent<K> {
     OrderEvent::rooted(RootTenant(u(1)), summary, detail)
 }
 
-/// The real registry admits the whole Orders contract in the startup commit and resolves each
-/// final type with the declared topic, subject type and `/subject` routing (DESIGN §4.7).
+/// The Orders publication carries the whole event contract: the topic instance, the abstract
+/// family base and the eleven final types, declared to the crate's collector. A document left out
+/// of the collector would be missing here even while the process-wide inventory still lists it.
+#[test]
+fn the_orders_manifest_carries_the_event_contract() {
+    let manifest = orders_manifest();
+    let ids: Vec<&str> = manifest
+        .documents()
+        .iter()
+        .map(|(id, _)| id.as_ref())
+        .collect();
+    for id in [TOPIC, EVENT_BASE, ORDER_SUBJECT_TYPE]
+        .into_iter()
+        .chain(EVENT_TYPE_IDS)
+    {
+        assert!(ids.contains(&id), "{id} is published: {ids:?}");
+    }
+    assert_eq!(manifest.publisher_name(), "bss-orders");
+}
+
+/// Event Broker and Orders publish concurrently, as the runtime runs their publications, and the
+/// real registry admits the Orders contract on top of the broker's bases: the listed documents are
+/// exactly the ones `schema` builds, with the traits Event Broker reads (DESIGN §4.7).
 #[tokio::test]
-async fn the_real_registry_commits_and_resolves_the_event_contract() {
-    let client = registry_client();
-    let topic = client.get_instance(TOPIC).await.unwrap();
-    assert_eq!(topic.id.as_ref(), TOPIC);
-    let base = client.get_type_schema(EVENT_BASE).await.unwrap();
-    assert!(
-        base.effective_traits().get("topic").is_none(),
-        "the abstract family base declares no publishable traits"
-    );
-    let subject = client.get_type_schema(ORDER_SUBJECT_TYPE).await.unwrap();
-    assert_eq!(subject.type_id.as_ref(), ORDER_SUBJECT_TYPE);
-    let listed = client
-        .list_type_schemas(
-            types_registry_sdk::TypeSchemaQuery::new().with_pattern(format!("{EVENT_BASE}*")),
+async fn the_real_registry_admits_and_resolves_the_event_contract() {
+    let registry = ManagedRegistry::admitted().await;
+    let mock = registry.platform();
+    let ctx = PlatformSecurityContext::outbound_marker();
+    let subject = mock
+        .get_type_schema(
+            &ctx,
+            &GtsTypeId::try_new(ORDER_SUBJECT_TYPE).unwrap(),
+            ReadOptions::default(),
         )
         .await
         .unwrap();
-    let mut finals: Vec<&str> = listed
-        .iter()
-        .map(|s| s.type_id.as_ref())
-        .filter(|id| *id != EVENT_BASE)
-        .collect();
-    finals.sort_unstable();
-    let mut expected = EVENT_TYPE_IDS.to_vec();
-    expected.sort_unstable();
-    assert_eq!(finals, expected, "exactly the eleven final event types");
-    for id in EVENT_TYPE_IDS {
-        let schema = client.get_type_schema(id).await.unwrap();
-        let traits = schema.effective_traits();
-        assert_eq!(traits["topic"], json!(TOPIC), "{id}");
-        assert_eq!(traits["partition_key"], json!(PARTITION_KEY), "{id}");
-        assert_eq!(
-            traits["allowed_subject_types"],
-            json!([ORDER_SUBJECT_TYPE]),
-            "{id}"
-        );
-        let parent = schema
-            .parent
-            .as_ref()
-            .expect("derived from the family base");
-        assert_eq!(parent.type_id.as_ref(), EVENT_BASE, "{id}");
-    }
-}
-
-/// The contract reaches the platform registry API through the link-time inventory alone: the listed
-/// documents are exactly the ones `schema` builds, with the traits Event Broker reads
-/// (DESIGN §4.7).
-#[tokio::test]
-async fn the_platform_registry_lists_the_event_contract_from_the_inventory() {
-    let mock = MockTypesRegistry::new();
-    mock.seed_inventory();
-    let ctx = PlatformSecurityContext::outbound_marker();
+    assert_eq!(subject.type_id.as_ref(), ORDER_SUBJECT_TYPE);
 
     let family = GtsIdPattern::try_new(&format!("{EVENT_BASE}*")).unwrap();
     let schemas = mock
@@ -139,6 +123,36 @@ async fn the_platform_registry_lists_the_event_contract_from_the_inventory() {
             "description": "Orders internal lifecycle events: platform-root tenancy, one partition stream per order (D-95, D-200).",
             "retention": null,
         }))
+    );
+}
+
+/// The real registry validates what a publication carries, which the inventory-seeded double
+/// never did: a topic instance that does not conform to the broker's topic type is refused.
+#[tokio::test]
+async fn the_real_registry_refuses_a_nonconforming_contract() {
+    let registry = ManagedRegistry::admitted().await;
+    let topic = GtsId::try_new("gts.cf.core.events.topic.v1~cf.bss.orders.invalid.v1").unwrap();
+    let error = registry
+        .try_publish(
+            "bss-orders-invalid",
+            vec![(topic.clone(), json!({"id": topic.as_ref(), "retention": 7}))],
+        )
+        .await
+        .expect_err("a nonconforming topic instance is refused");
+    // The refusal is the registry's judgement of this instance, not a deadline or read failure.
+    let report = error
+        .report()
+        .expect("a reconciled refusal carries its report");
+    assert_eq!(report.stop, ReconcileStop::Completed, "{report:?}");
+    let Some(ReconcileOutcome::Rejected(cause)) = report.outcomes.get(&topic) else {
+        panic!("the topic instance is rejected: {report:?}");
+    };
+    let failure = AdmissionFailure::from_canonical(cause)
+        .unwrap_or_else(|| panic!("an admission failure: {cause:?}"));
+    assert_eq!(
+        failure.reason,
+        AdmissionFailureReason::InvalidValue,
+        "{failure:?}"
     );
 }
 

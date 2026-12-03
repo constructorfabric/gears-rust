@@ -1,5 +1,5 @@
-//! Test support: the real `types-registry` startup commit over Orders' registration, and
-//! valid / maximal event instances. Not runtime code.
+//! Test support: the real `types-registry` admitting the Orders and Event Broker publications,
+//! and valid / maximal event instances. Not runtime code.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -9,15 +9,21 @@
 use std::sync::Arc;
 
 use bss_orders_sdk::catalog::OrderState;
+use sea_orm_migration::MigratorTrait;
+use serde_json::Value;
 use tenant_resolver_sdk::{TenantInfo, TenantResolverClient, TenantResolverError, TenantStatus};
 use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
+use toolkit::ConfigProvider;
+use toolkit::gts_publication::{GtsManifest, GtsPublicationCapability};
 use toolkit_security::SecurityContext;
 use types_registry::config::TypesRegistryConfig;
-use types_registry::domain::legacy_local_client::TypesRegistryLocalClient;
-use types_registry::domain::service::TypesRegistryService;
-use types_registry::infra::InMemoryGtsRepository;
-use types_registry_sdk::testing_platform::MockTypesRegistry;
-use types_registry_sdk::{PlatformTypesRegistryApi, RegisterResult, TypesRegistryClient};
+use types_registry::domain::admission::OperationDispatch;
+use types_registry::domain::local_client::LocalClient;
+use types_registry::domain::policy::RegistrationPolicy;
+use types_registry::domain::registry_service::RegistryService;
+use types_registry::infra::outbox::OutboxDispatch;
+use types_registry_sdk::{GtsId, PlatformTypesRegistryApi, Publication, PublisherContext};
 use uuid::Uuid;
 
 use super::OrderSummary;
@@ -30,41 +36,155 @@ use super::payload::{
 };
 use crate::domain::failure::FailureReason;
 
-/// The registry after the process-wide startup commit: every linked inventory type (including
-/// Event Broker's topic/event bases) plus exactly what Orders registers at init.
-pub fn committed_registry() -> Arc<TypesRegistryService> {
-    let service = Arc::new(TypesRegistryService::new(
-        Arc::new(InMemoryGtsRepository::new(
-            TypesRegistryConfig::default().to_gts_config(),
-        )),
-        TypesRegistryConfig::default(),
-    ));
-    let mut entities = toolkit_gts::all_inventory_type_schemas().unwrap();
-    entities.extend(toolkit_gts::all_inventory_instances().unwrap());
-    entities.extend(crate::gts::registration_entities());
-    let results = service.register(entities);
-    let refused: Vec<_> = results
-        .iter()
-        .filter(|r| matches!(r, RegisterResult::Err { .. }))
-        .collect();
-    assert!(refused.is_empty(), "registry refused: {refused:#?}");
-    service
-        .switch_to_ready()
-        .expect("the Orders contract survives the startup commit");
-    service
+/// The platform base type the Orders permission instances conform to; the only document a
+/// managed registry here holds before a gear publishes.
+const PERMISSION_BASE: &str = "gts.cf.toolkit.authz.permission.v1~";
+
+/// A configuration that holds no gear block: neither publication reads one.
+struct NoConfig;
+
+impl ConfigProvider for NoConfig {
+    fn get_gear_config(&self, _: &str) -> Option<&Value> {
+        None
+    }
 }
 
-/// The committed registry as a legacy `TypesRegistryClient`.
-pub fn registry_client() -> Arc<dyn TypesRegistryClient> {
-    Arc::new(TypesRegistryLocalClient::new(committed_registry()))
+/// The manifest the runtime builds for `bss-orders`.
+pub fn orders_manifest() -> GtsManifest {
+    crate::BssOrdersGear::default()
+        .descriptor()
+        .build_gts_manifest(&NoConfig)
+        .expect("the Orders manifest builds")
 }
 
-/// The linked GTS inventory, served as the `PlatformTypesRegistryApi` Event Broker loads topics
-/// and event types from.
-pub fn platform_registry() -> Arc<dyn PlatformTypesRegistryApi> {
-    let registry = MockTypesRegistry::new();
-    registry.seed_inventory();
-    Arc::new(registry)
+/// The manifest the runtime builds for `event-broker`: the topic and event bases Orders'
+/// declarations derive from or conform to.
+pub fn broker_manifest() -> GtsManifest {
+    event_broker::module::EventBrokerModule::default()
+        .descriptor()
+        .build_gts_manifest(&NoConfig)
+        .expect("the Event Broker manifest builds")
+}
+
+/// A real registry over its own in-memory database. It holds only what was published to it,
+/// never the process-wide inventory, so a document is there only through its owner's
+/// publication.
+pub struct ManagedRegistry {
+    client: Arc<LocalClient>,
+    _outbox: toolkit_db::outbox::OutboxHandle,
+}
+
+impl ManagedRegistry {
+    /// A registry holding only the platform permission base.
+    pub async fn new() -> Self {
+        let dsn = format!(
+            "sqlite:file:bss-orders-gts-{}?mode=memory&cache=shared",
+            Uuid::new_v4()
+        );
+        let db = toolkit_db::connect_db(
+            &dsn,
+            toolkit_db::ConnectOpts {
+                max_conns: Some(4),
+                min_conns: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("connect admission database");
+        let mut migrations = types_registry::infra::storage::Migrator::migrations();
+        migrations.extend(
+            toolkit_db::outbox::outbox_migrations_with_prefix(
+                types_registry::infra::outbox::TABLE_PREFIX,
+            )
+            .expect("registry outbox prefix"),
+        );
+        toolkit_db::migration_runner::run_migrations_for_testing(&db, migrations)
+            .await
+            .expect("registry and outbox migrations");
+        let db = toolkit_db::DBProvider::<toolkit_db::DbError>::new(db);
+        let dispatch = Arc::new(OutboxDispatch::new());
+        let service = Arc::new(RegistryService::new(
+            db.db(),
+            Arc::new(types_registry::infra::storage::Repos),
+            RegistrationPolicy::default(),
+            TypesRegistryConfig::default(),
+            Arc::clone(&dispatch) as Arc<dyn OperationDispatch>,
+            Arc::new(types_registry::domain::ports::metrics::NoopMetrics),
+        ));
+        let outbox = types_registry::infra::outbox::start(db.db(), &service, &dispatch)
+            .await
+            .expect("start the admission outbox");
+        let registry = Self {
+            client: Arc::new(LocalClient::new(service)),
+            _outbox: outbox,
+        };
+        let bases: Vec<(GtsId, Value)> = toolkit_gts::all_inventory_type_schemas()
+            .unwrap()
+            .into_iter()
+            .filter_map(|schema| {
+                let id = schema["$id"].as_str()?.strip_prefix("gts://")?.to_owned();
+                (id == PERMISSION_BASE).then(|| (GtsId::try_new(&id).unwrap(), schema))
+            })
+            .collect();
+        assert_eq!(bases.len(), 1, "the permission base type is linked");
+        registry
+            .publish("platform-bases", bases)
+            .await
+            .expect("the permission base type admits");
+        registry
+    }
+
+    /// A registry after the runtime's startup publication: Event Broker and Orders publish
+    /// concurrently, as their publications run, and both are admitted.
+    pub async fn admitted() -> Self {
+        let registry = Self::new().await;
+        let (broker, orders) = (broker_manifest(), orders_manifest());
+        let (broker, orders) = tokio::join!(
+            registry.publish_manifest(&broker),
+            registry.publish_manifest(&orders),
+        );
+        broker.expect("the Event Broker publication admits");
+        orders.expect("the Orders publication admits");
+        registry
+    }
+
+    /// The platform API, as Event Broker consumes it.
+    pub fn platform(&self) -> Arc<dyn PlatformTypesRegistryApi> {
+        Arc::clone(&self.client) as Arc<dyn PlatformTypesRegistryApi>
+    }
+
+    /// Publish `desired` under `name` the way the runtime does (`Publication::publish`, its
+    /// startup budget included).
+    pub async fn publish(&self, name: &str, desired: Vec<(GtsId, Value)>) -> anyhow::Result<()> {
+        self.try_publish(name, desired)
+            .await
+            .map_err(anyhow::Error::new)
+    }
+
+    /// [`Self::publish`], keeping the typed error and its per-identifier report.
+    pub async fn try_publish(
+        &self,
+        name: &str,
+        desired: Vec<(GtsId, Value)>,
+    ) -> Result<(), types_registry_sdk::PublicationError> {
+        Publication::new(
+            self.client.as_ref(),
+            PublisherContext {
+                name: name.to_owned(),
+                version: "0.1.0".parse().expect("version"),
+            },
+            desired,
+        )
+        .publish(&CancellationToken::new())
+        .await
+        .map(|_| ())
+    }
+
+    /// Publish a gear's manifest under its publisher name.
+    pub async fn publish_manifest(&self, manifest: &GtsManifest) -> anyhow::Result<()> {
+        self.publish(manifest.publisher_name(), manifest.documents().to_vec())
+            .await
+    }
 }
 
 pub fn u(n: u128) -> Uuid {
