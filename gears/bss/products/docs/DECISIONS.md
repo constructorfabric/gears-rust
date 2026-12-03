@@ -457,11 +457,12 @@ no lock and claims no key; a draft save asks too, and only a definite unresolved
 
 **Source:** Carried from P-D-121 (backup `3a38f0b28`); decisions cleanup, owner 2026-09-27.
 
-#### P-D-204 [L] Authz label schemas are registered at boot
+#### P-D-204 [L] Authz label schemas are published before boot
 
-`Gear::init` registers a stub type-schema for every authz label (`authz_label_type_schemas`) with the
-types-registry, so RBAC role definitions can target the gear's labels. A `TypesRegistryClient` missing from
-the `ClientHub`, or any refused registration, fails the boot.
+The gear's GTS publication carries a stub type-schema for every authz label (`authz_label_type_schemas`),
+next to its permission catalog, so RBAC role definitions can target the gear's labels. The runtime admits
+the publication before any application `init`; a refused document fails the boot, and `init` refuses to
+run without the admitted manifest.
 
 **Source:** Carried from P-D-134 (backup `3a38f0b28`); decisions cleanup, owner 2026-09-27.
 
