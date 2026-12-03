@@ -1,5 +1,5 @@
 <!-- Created: 2026-08-10 by Virtuozzo International GmbH -->
-<!-- Updated: 2026-09-24 by Virtuozzo International GmbH -->
+<!-- Updated: 2026-12-02 by Virtuozzo International GmbH -->
 
 # Feature: Typed Value Validation
 
@@ -50,6 +50,8 @@ The service consumes GTS types and never authors them; the types registry owns t
 Two guards exist for reasons that are easy to miss and expensive to discover later. The 64 KiB cap on a serialized value keeps the hot read cache, audit pre-images and post-images, and validate-before-set report payloads bounded — a settings value is a configuration datum, not a blob. The IEEE-754 round-trip check rejects integers beyond the double-precision integer range and decimals finer than a double resolves, because activation compares values through a canonical encoding that cannot carry them; a setting needing more range or precision declares a string type instead.
 
 The `setting_values` schema carries two invariants worth reading carefully before writing migrations. Exactly one of `value` and `secret_ref` is set, so a row can be neither doubly-valued nor valueless. And SQL `NULL` in the `value` column means *no inline value here*, which is not the JSON value `null` — a setting whose type admits `null` stores a non-`NULL` column holding JSON `null`, so the exactly-one check reads it as a value like any other.
+
+One kind of declaration names no separate value type. A setting declared by its own published type ([module-contributions.md](module-contributions.md), *Declare Settings by Published Types*) carries its own key as `value_type_id`: the shape of its value is the `payload` of the setting's own type, which its gear published and the types registry holds. For such a key the validator reads the type through the registry's platform contract, checks the value as `{ "payload": <value> }` against the type's resolved schema — reporting a fault's position without the envelope, as `value/<path>` — and takes the trait rules from the type's own traits. Everything else on this page applies to it unchanged, the fail-closed answer for a key no type is published under included.
 
 **Requirements**: `cpt-cf-settings-service-fr-typed-value-validation`, `cpt-cf-settings-service-fr-subject-scoped-values`
 

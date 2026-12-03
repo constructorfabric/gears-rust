@@ -506,7 +506,7 @@ aws-lc-rs = "1.17"
 
 # settings-service
 settings-service-sdk = { package = "cf-gears-settings-service-sdk", version = "0.2.7", path = "gears/settings-service/settings-service-sdk" }
-settings-service = { package = "cf-gears-settings-service", version = "0.4.6", path = "gears/settings-service/settings-service" }
+settings-service = { package = "cf-gears-settings-service", version = "0.4.7", path = "gears/settings-service/settings-service" }
 
 # credstore
 credstore-sdk = { package = "cf-gears-credstore-sdk", version = "0.2.27", path = "gears/credstore/credstore-sdk" }
@@ -996,6 +996,7 @@ ignored = [
     "grpc_hub",
     "oagw",
     "resource-group",
+    "settings-service",
     "tenant-resolver",
     "types-registry",
     "usage-collector",

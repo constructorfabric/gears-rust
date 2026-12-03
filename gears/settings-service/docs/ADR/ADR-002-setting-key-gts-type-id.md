@@ -22,6 +22,7 @@ decision-makers: Constructor Fabric Steering Committee
   - [Admin settings are not GTS-registered; key is a category path](#admin-settings-are-not-gts-registered-key-is-a-category-path)
 - [More Information](#more-information)
 - [Amendment 2026-09-25: module-owned value types](#amendment-2026-09-25-module-owned-value-types)
+- [Amendment 2026-12-02: a setting declared by its own published type](#amendment-2026-12-02-a-setting-declared-by-its-own-published-type)
 - [Traceability](#traceability)
 
 <!-- /toc -->
@@ -124,6 +125,48 @@ vocabulary, and name it as a setting's `value_type_id` (DESIGN §4.7 *Module-own
 that mattered — the service must not become a second type system — holds unchanged: every value type is a GTS type in
 the Registry, and the Type Validator resolves them all the same way. The implementation already resolved any
 registered type; what changed is that this is now the design, not an unenforced gap.
+
+## Amendment 2026-12-02: a setting declared by its own published type
+
+A gear had two things to say about one setting — a declaration, handed over by a call from its own start, and, when
+no catalogue type fitted, a value type registered beforehand — and had to say them in Rust and in two phases of its
+start. The decision is extended, not reversed: a setting is still its own registered GTS type and its key is still
+that type's id. What is added is a second way for that type to come to exist.
+
+1. A **second abstract base**, `gts.cf.core.settings.setting_type.v2~`, is published by the Settings gear beside the
+   first. It carries an `x-gts-traits-schema`: the declaration's own properties (`scope_class`, `mode`,
+   `data_classification`, `requires_step_up`, `anonymous_exposable`, `domain_affinity`, `licence_feature`) and the
+   value traits a catalogue type carries (`secret`, `multiline`, `regex`, `cron_dialect`, `dynamic_enum_source`,
+   `entity_reference`). A new major rather than a revision of `v1`, because the Registry does not let a published
+   base gain a trait vocabulary.
+2. The **owning gear authors the setting's type** as a JSON document derived from that base and publishes it with its
+   GTS manifest: `payload` narrowed to the shape of the value and carrying the Schema Default as `default`, `title`
+   and `description` as the label and the description, and the rest in `x-gts-traits`. The Registry checks the traits
+   against the vocabulary at admission and fills the defaults in.
+3. The **Settings gear reads the declaration off that type**. It lists the types under the second base at its own
+   init — every gear's manifest is admitted before any `init` — and on a timer, and reconciles each as a contributed
+   declaration. No call is made by the owning gear, and nothing is composed or registered by this one.
+4. The **key says which way a setting is declared**: under `setting_type.v2~` by its published type, under
+   `setting_type.v1~` by a call. The same derived half under the two bases is two settings.
+5. For such a setting the declaration's `value_type_id` is **its own key**: the type of its value is the `payload` of
+   its own type. A value is checked as `{ "payload": <value> }` against the type's resolved schema.
+
+The Schema Default of such a setting lives in the type, as `default` on `payload`. The first base's rule — the
+default lives on the declaration alone, never in the type — stays the rule for a type this gear composes: there the
+declaration is the authored statement and the type is derived from it. Here the type is the authored statement and
+the declaration is derived from it, so in both cases the default has one home.
+
+Consequences:
+
+* Good, because a gear states a setting once, in one JSON document, and needs neither a call nor an ordering claim on
+  this gear to declare it.
+* Good, because the value's shape has one authority, the Registry, and the Registry — not this gear — checks the
+  declaration's properties.
+* Bad, because the trait vocabulary is frozen with the base: a new declaration property is a third base.
+* Bad, because a grant on `setting_type.v1~` does not reach a setting under `setting_type.v2~`: a policy that means
+  every setting names both bases.
+* Bad, because a setting does not move from one way of declaring it to the other under the same key; its values are
+  not carried between the two bases.
 
 ## Traceability
 

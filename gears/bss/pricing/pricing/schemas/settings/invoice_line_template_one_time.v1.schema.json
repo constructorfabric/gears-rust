@@ -1,0 +1,27 @@
+{
+  "$id": "gts://gts.cf.core.settings.setting_type.v2~cf.bss.pricing.invoice_line_template_one_time.v1~",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Invoice line template: one-time",
+  "description": "The invoice line text of a one-time SKU when neither its price book entry nor the SKU carries a template: an entry's own template wins, then the SKU's. The text may use the placeholders {sku}, {sku_code}, {unit}, {plan}, {period} and {dimension}. Empty means no default.",
+  "allOf": [
+    {
+      "$ref": "gts://gts.cf.core.settings.setting_type.v2~"
+    }
+  ],
+  "properties": {
+    "payload": {
+      "type": "string",
+      "maxLength": 2000,
+      "pattern": "^(?:[^{}\\x00]|\\{(?:sku|sku_code|unit|plan|period|dimension)\\})*$",
+      "default": ""
+    }
+  },
+  "required": [
+    "payload"
+  ],
+  "x-gts-traits": {
+    "scope_class": "local",
+    "data_classification": "public",
+    "requires_step_up": true
+  }
+}

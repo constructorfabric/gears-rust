@@ -36,6 +36,48 @@ supersedes the retired instance-id decision.
 `derived_half`, `category_slug`, `leaf_slug`, `major`,
 `version_stripped_path`).
 
+## Declaring a setting by publishing its type
+
+A gear that owns a setting can state it once, as a JSON document, and call
+nothing. The document is the setting's own GTS type, derived from the second
+base this SDK publishes, `gts.cf.core.settings.setting_type.v2~`:
+
+```json
+{
+  "$id": "gts://gts.cf.core.settings.setting_type.v2~acme.billing.invoices.default_timing.v1~",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Default billing timing",
+  "description": "Whether a charge is billed in advance or in arrears.",
+  "allOf": [{ "$ref": "gts://gts.cf.core.settings.setting_type.v2~" }],
+  "properties": {
+    "payload": { "type": "string", "enum": ["advance", "arrears"], "default": "advance" }
+  },
+  "required": ["payload"],
+  "x-gts-traits": { "scope_class": "local" }
+}
+```
+
+- `$id` is the setting key. A key under the second base is a setting declared
+  this way (`SettingKey::is_declared_by_type`); the same derived half under the
+  first base is another setting.
+- `payload` is the shape of the value — written in place, or a `$ref` to a
+  catalogue type — and its `default` is the Schema Default, which is mandatory.
+- `title` and `description` are the label and the description.
+- `x-gts-traits` carries the rest of the declaration. Only `scope_class`
+  (`global`, `cascading`, `local`) is required; `mode`, `data_classification`,
+  `requires_step_up`, `anonymous_exposable`, `domain_affinity`,
+  `licence_feature` and the value traits (`secret`, `multiline`, `regex`,
+  `cron_dialect`, `dynamic_enum_source`, `entity_reference`) are optional, with
+  the defaults `gts::setting_traits_schema()` states. The types registry checks
+  them at admission.
+
+The gear publishes the document with its GTS manifest
+(`gts_publication(...)`). The Settings gear finds it in the types registry at
+its own init — every manifest is admitted before any `init` — and declares the
+setting; the owning gear reads it through `SettingsReaderClient` as any other.
+A new major of the setting is a new document with the next `.vN~`; the stored
+values are carried across.
+
 ## Traits
 
 `SettingsReaderClient` — what a consuming gear resolves from `ClientHub`:
@@ -46,10 +88,10 @@ supersedes the retired instance-id decision.
 - `resolve_secret` — the sole path to a secret's plaintext, over the opaque
   `SecretHandle` a read hands out, authorized per setting and audited.
 
-`SettingsContributionClient` — what a gear contributing its own settings calls
-in its init: `register_declarations` (an idempotent reconcile, run on every
+`SettingsContributionClient` — what a gear contributing its own settings by a
+call uses: `register_declarations` (an idempotent reconcile, run on every
 start) and `retire_declarations`, both per-item so one bad entry does not sink
-the set.
+the set. A setting declared by publishing its type (above) needs neither.
 
 Both return `Result<_, CanonicalError>` on the wire; `SettingsError` is the
 typed projection a consumer matches on — `Unavailable`, `Retired`, `NotFound`,

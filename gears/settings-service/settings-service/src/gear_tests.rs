@@ -143,7 +143,28 @@ fn gear_with_writes(
         ))
         .map_err(|_| "already set")
         .expect("a fresh gear");
+    // The lifecycle also repeats the pass over the published setting types;
+    // here nothing is published.
+    gear.published
+        .set(std::sync::Arc::new(NothingPublished))
+        .map_err(|_| "already set")
+        .expect("a fresh gear");
     std::sync::Arc::new(gear)
+}
+
+/// A pass over the published setting types that finds none.
+struct NothingPublished;
+
+#[async_trait::async_trait]
+impl crate::infra::contribution_client::PublishedSettingsPass for NothingPublished {
+    async fn run(
+        &self,
+    ) -> Result<
+        settings_service_sdk::models::ReconcileResult,
+        toolkit_canonical_errors::CanonicalError,
+    > {
+        Ok(settings_service_sdk::models::ReconcileResult::default())
+    }
 }
 
 /// Stage an expired secret directly, the way an abandoned stage leaves one.
@@ -345,16 +366,48 @@ impl ConfigProvider for FixedConfig {
     }
 }
 
-/// A hub holding the two clients init resolves.
-fn wired_hub() -> Arc<ClientHub> {
+/// A hub holding the clients init resolves, the registry's platform contract
+/// answering from `platform`.
+fn hub_over(
+    platform: &Arc<types_registry_sdk::testing_platform::MockTypesRegistry>,
+) -> Arc<ClientHub> {
     let hub = Arc::new(ClientHub::new());
     hub.register::<dyn types_registry_sdk::TypesRegistryClient>(Arc::new(
         types_registry_sdk::testing::MockTypesRegistryClient::new(),
     ));
+    platform.install(&hub);
     hub.register::<dyn credstore_sdk::CredStoreClientV1>(Arc::new(
         credstore_sdk::test_util::MockCredStoreClient::empty(),
     ));
     hub
+}
+
+/// A registry holding what this gear publishes and nothing of another gear's.
+fn published_registry() -> Arc<types_registry_sdk::testing_platform::MockTypesRegistry> {
+    let registry = Arc::new(types_registry_sdk::testing_platform::MockTypesRegistry::new());
+    registry.seed_inventory();
+    registry
+}
+
+/// A hub holding the clients init resolves.
+fn wired_hub() -> Arc<ClientHub> {
+    hub_over(&published_registry())
+}
+
+/// A setting type an owning gear published under the second base.
+fn published_setting(derived: &str, payload: &Value) -> (String, Value) {
+    let base = settings_service_sdk::gts::SETTING_TYPE_BASE_V2;
+    let id = format!("{base}{derived}");
+    let document = json!({
+        "$id": format!("gts://{id}"),
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "Default billing timing",
+        "allOf": [{ "$ref": format!("gts://{base}") }],
+        "properties": { "payload": payload },
+        "required": ["payload"],
+        "x-gts-traits": { "scope_class": "local" }
+    });
+    (id, document)
 }
 
 /// A context over a migrated in-memory database, a wired hub, and the given
@@ -532,12 +585,87 @@ async fn init_refuses_to_start_without_the_credential_store() {
     hub.register::<dyn types_registry_sdk::TypesRegistryClient>(Arc::new(
         types_registry_sdk::testing::MockTypesRegistryClient::new(),
     ));
+    published_registry().install(&hub);
     let ctx = context_with(json!({}), hub).await;
     let err = SettingsService::default()
         .init(&ctx)
         .await
         .expect_err("no credential store");
     assert!(err.to_string().contains("credstore"), "got `{err}`");
+}
+
+#[tokio::test]
+async fn init_refuses_to_start_without_the_registry_contract_it_lists_published_settings_through() {
+    // The settings declared by their own types are found through the
+    // registry's platform contract, at init. Without it they would silently
+    // never be declared.
+    let hub = Arc::new(ClientHub::new());
+    hub.register::<dyn types_registry_sdk::TypesRegistryClient>(Arc::new(
+        types_registry_sdk::testing::MockTypesRegistryClient::new(),
+    ));
+    hub.register::<dyn credstore_sdk::CredStoreClientV1>(Arc::new(
+        credstore_sdk::test_util::MockCredStoreClient::empty(),
+    ));
+    let ctx = context_with(json!({}), hub).await;
+    let err = SettingsService::default()
+        .init(&ctx)
+        .await
+        .expect_err("no platform contract");
+    assert!(err.to_string().contains("platform API"), "got `{err}`");
+}
+
+#[tokio::test]
+async fn init_declares_every_setting_a_gear_published_as_a_type() {
+    // The runtime admits every gear's publication before any `init`, so by the
+    // time this gear is up the settings are declared, and a gear that reads
+    // one from its own `init` finds it.
+    let registry = published_registry();
+    let (key, document) = published_setting(
+        "cf.bss.pricing.default_timing.v1~",
+        &json!({ "type": "string", "enum": ["advance", "arrears"], "default": "advance" }),
+    );
+    registry.seed(&key, document);
+    let ctx = context_with(json!({}), hub_over(&registry)).await;
+    let gear = SettingsService::default();
+
+    gear.init(&ctx).await.expect("init");
+
+    let db = gear.db().expect("database");
+    let conn = db.conn().expect("connection");
+    let declared = crate::domain::declaration::DeclarationRepository::find_by_key(
+        &crate::infra::storage::declaration_repo::DeclarationRepo,
+        &conn,
+        &toolkit_security::AccessScope::allow_all(),
+        &key,
+    )
+    .await
+    .expect("lookup")
+    .expect("the published setting is declared");
+    assert_eq!(declared.default_value, json!("advance"));
+    assert_eq!(declared.source, "module_contributed");
+    assert!(gear.published().is_ok());
+}
+
+#[tokio::test]
+async fn init_refuses_to_start_over_a_published_type_that_makes_no_declaration() {
+    // The owning gear would run with a setting nobody can read. The fault is
+    // in what was built, so it stops the start rather than a later read.
+    let registry = published_registry();
+    let (key, document) = published_setting(
+        "cf.bss.pricing.no_default.v1~",
+        &json!({ "type": "string" }),
+    );
+    registry.seed(&key, document);
+    let ctx = context_with(json!({}), hub_over(&registry)).await;
+
+    let err = SettingsService::default()
+        .init(&ctx)
+        .await
+        .expect_err("a type with no Schema Default");
+
+    let text = err.to_string();
+    assert!(text.contains(&key), "got `{text}`");
+    assert!(text.contains("default_missing"), "got `{text}`");
 }
 
 // ── The REST capability ──────────────────────────────────────────────────────

@@ -33,7 +33,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-pub use crate::gts::SETTING_TYPE_BASE;
+pub use crate::gts::{SETTING_TYPE_BASE, SETTING_TYPE_BASE_V2};
 
 /// Terminator that marks the end of a GTS **type** segment.
 pub const TYPE_TERMINATOR: char = '~';
@@ -53,8 +53,10 @@ pub enum SettingKeyError {
         count: usize,
     },
 
-    /// The first segment is not the setting base type this gear owns.
-    #[error("a setting key derives from `{SETTING_TYPE_BASE}`, not from `{found}`")]
+    /// The first segment is neither of the setting base types this gear owns.
+    #[error(
+        "a setting key derives from `{SETTING_TYPE_BASE}` or `{SETTING_TYPE_BASE_V2}`, not from `{found}`"
+    )]
     WrongBaseType {
         /// The base segment the candidate actually carried.
         found: String,
@@ -181,8 +183,10 @@ impl SettingKey {
 
         // @cpt-begin:cpt-cf-settings-service-algo-gear-foundation-key-parse:p1:inst-gf-key-4
         // The base is fixed, not merely "some type": every setting derives from
-        // the one abstract type this gear registers at init, and a key rooted
-        // anywhere else is not a setting whatever else it may be.
+        // one of the two abstract types this gear publishes — the first for a
+        // setting declared by a call, the second for one declared by its own
+        // published type — and a key rooted anywhere else is not a setting
+        // whatever else it may be.
         //
         // Compared on the candidate's own bytes rather than on the parsed
         // segment: `gts-id` renders a segment without its `gts.` prefix, and the
@@ -192,7 +196,7 @@ impl SettingKey {
             .find(TYPE_TERMINATOR)
             .ok_or(SettingKeyError::DerivedNotAType)?;
         let found = &raw[..=separator];
-        if found != SETTING_TYPE_BASE {
+        if found != SETTING_TYPE_BASE && found != SETTING_TYPE_BASE_V2 {
             return Err(SettingKeyError::WrongBaseType {
                 found: found.to_owned(),
             });
@@ -367,11 +371,22 @@ impl SettingKey {
 
     /// The base-type half, including its trailing `~`.
     ///
-    /// Always [`SETTING_TYPE_BASE`]; exposed so a caller can slice the key
-    /// without re-deriving the split.
+    /// [`SETTING_TYPE_BASE`] or [`SETTING_TYPE_BASE_V2`]; exposed so a caller
+    /// can slice the key without re-deriving the split.
     #[must_use]
     pub fn base_type(&self) -> &str {
         &self.raw[..=self.separator]
+    }
+
+    /// Whether the setting is declared by its own published type: the key
+    /// derives from [`SETTING_TYPE_BASE_V2`].
+    ///
+    /// Such a key names a type its owning gear publishes with its GTS
+    /// manifest, and the service reads the declaration off that type. Any
+    /// other key is declared by a call, and the service composes its type.
+    #[must_use]
+    pub fn is_declared_by_type(&self) -> bool {
+        self.base_type() == SETTING_TYPE_BASE_V2
     }
 
     /// The derived half — the setting's own type, including its trailing `~`.
