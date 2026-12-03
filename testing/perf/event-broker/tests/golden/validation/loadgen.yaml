@@ -1,0 +1,36 @@
+services:
+  loadgen-0:
+    image: eb-perf/loadgen:test
+    build:
+      context: ../../..
+      dockerfile: testing/perf/event-broker/loadgen/Dockerfile
+    volumes:
+    - ./phases:/phases
+    - ./auth.json:/auth.json:ro
+    - ./keycloak/certs/ca.pem:/keycloak-ca.pem:ro
+    environment:
+      EB_PERF_AUTH: /auth.json
+      EB_PERF_IDP_CA: /keycloak-ca.pem
+      EB_PERF_WORKER_A_SECRET: ${EB_PERF_WORKER_A_SECRET:?}
+      EB_PERF_WORKER_B_SECRET: ${EB_PERF_WORKER_B_SECRET:?}
+      EB_PERF_WORKER_C_SECRET: ${EB_PERF_WORKER_C_SECRET:?}
+      EB_PERF_WORKER_D_SECRET: ${EB_PERF_WORKER_D_SECRET:?}
+      EB_PERF_USER_1_1: ${EB_PERF_USER_1_1:?}
+      EB_PERF_USER_1_2: ${EB_PERF_USER_1_2:?}
+      EB_PERF_USER_1_3: ${EB_PERF_USER_1_3:?}
+      EB_PERF_USER_1_4: ${EB_PERF_USER_1_4:?}
+      EB_PERF_USER_2_1: ${EB_PERF_USER_2_1:?}
+      EB_PERF_USER_2_2: ${EB_PERF_USER_2_2:?}
+      EB_PERF_USER_2_3: ${EB_PERF_USER_2_3:?}
+      EB_PERF_USER_2_4: ${EB_PERF_USER_2_4:?}
+      EB_PERF_USER_3_1: ${EB_PERF_USER_3_1:?}
+      EB_PERF_USER_3_2: ${EB_PERF_USER_3_2:?}
+      EB_PERF_USER_3_3: ${EB_PERF_USER_3_3:?}
+      EB_PERF_USER_3_4: ${EB_PERF_USER_3_4:?}
+      EB_PERF_USER_4_1: ${EB_PERF_USER_4_1:?}
+      EB_PERF_USER_4_2: ${EB_PERF_USER_4_2:?}
+      EB_PERF_USER_4_3: ${EB_PERF_USER_4_3:?}
+      EB_PERF_USER_4_4: ${EB_PERF_USER_4_4:?}
+    stop_grace_period: 30s
+    cpus: 2
+    mem_limit: 1073741824

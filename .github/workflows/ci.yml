@@ -89,6 +89,8 @@ jobs:
               - 'apps/**'
               - 'examples/**'
               - 'testing/e2e/test-flight-control/**'
+              - 'testing/perf/event-broker/loadgen/**'
+              - 'testing/perf/event-broker/pdp/**'
               - 'testing/rest-contract-parity/**'
               - 'tools/gts-analyze/**'
               - 'tools/xtask/**'

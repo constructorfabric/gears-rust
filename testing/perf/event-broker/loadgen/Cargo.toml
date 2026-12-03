@@ -1,0 +1,45 @@
+[package]
+name = "eb-perf-loadgen"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Event-broker perf suite load generator: REST publish, delivery consume, correctness tallies"
+publish = false
+
+[lib]
+name = "eb_perf_loadgen"
+
+[[bin]]
+name = "eb-perf-loadgen"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+# The raw REST client (`RestBroker`), not the SDK producer: the loadgen sends
+# exactly what the phase file asks for, with no client-side validation.
+event-broker-sdk = { workspace = true, features = ["rest-client"] }
+toolkit-gts = { workspace = true }
+base64 = { workspace = true }
+toolkit-security = { workspace = true }
+toolkit-http = { workspace = true }
+secrecy = { workspace = true }
+async-trait = { workspace = true }
+
+chrono = { workspace = true, features = ["clock"] }
+clap = { workspace = true, features = ["derive"] }
+futures-util = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "sync", "signal"] }
+uuid = { workspace = true, features = ["v4", "v5"] }
+
+[dev-dependencies]
+jsonschema = { workspace = true }
+tokio-rustls = { workspace = true }
+rcgen = { workspace = true }

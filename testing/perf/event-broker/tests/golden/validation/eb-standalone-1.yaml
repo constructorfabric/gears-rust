@@ -1,0 +1,73 @@
+server:
+  home_dir: /app/data
+oop_http:
+  listen_addr: 0.0.0.0:8081
+  advertise_uri: http://eb-standalone-1:8081
+  auth_disabled: false
+  internal_auth:
+    provider: shared_secret
+    peer_name: platform
+database:
+  servers: {}
+gears:
+  event-broker:
+    clients:
+      consumes:
+        types-registry:
+          endpoint: http://flight-control:8087
+        authz-resolver:
+          endpoint: http://policy:8082
+    database:
+      engine: postgres
+      dsn: postgres://postgres:postgres@postgres:5432/eb_perf
+    config:
+      mode: standalone
+      process:
+        cluster:
+          mode: memory
+      batch:
+        max_size: 100
+        max_payload_bytes: 1048576
+      backends:
+        main:
+          type: gts.cf.core.events.backend.v1~cf.core.backend.postgres.v1~
+          url: postgres://postgres:postgres@postgres:5432/eb_perf
+          schema: evbk_perf
+      backend_routing:
+        gts.cf.core.events.topic.v1~: main
+      topics:
+        gts.cf.core.events.topic.v1~: {}
+        gts.cf.core.events.topic.v1~cf.perf.t0001.topic.v1:
+          partitions: 8
+        gts.cf.core.events.topic.v1~cf.perf.t0002.topic.v1:
+          partitions: 8
+        gts.cf.core.events.topic.v1~cf.perf.t0003.topic.v1:
+          partitions: 8
+        gts.cf.core.events.topic.v1~cf.perf.t0004.topic.v1:
+          partitions: 8
+  authn-resolver:
+    config:
+      vendor: eb-perf
+  oidc-authn-plugin:
+    config:
+      vendor: eb-perf
+      jwt:
+        clock_skew_leeway: 60s
+        require_audience: true
+        expected_audience:
+        - event-broker
+        trusted_issuers:
+        - issuer: https://keycloak:8443/realms/eb-perf
+          discovery_url: https://keycloak:8443/realms/eb-perf
+        claim_mapping:
+          subject_id: sub
+          subject_tenant_id: tenant_id
+          subject_type: sub_type
+          token_scopes: scope
+      http_client:
+        request_timeout: 5s
+        custom_ca_certificate_paths:
+        - /app/certs/ca.pem
+      s2s_oauth:
+        discovery_url: https://keycloak:8443/realms/eb-perf
+        default_subject_type: gts.cf.perf.identity.worker.v1~
