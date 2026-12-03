@@ -54,7 +54,7 @@
 | P-D-219 | M | The submitter's note travels with the approval unit (twin of pricing D-445) | DECIDED 2026-09-28 · Owner, 2026-09-28; phase 7 plan rev 2; amends P-D-213; its Pricing bullet amended by pricing D-464 |
 | P-D-220 | M | A retired category is never the default; retiring the default clears it | DECIDED 2026-09-28 · Owner, 2026-09-28; amends P-D-218 |
 | P-D-221 | M | The outbox wakes its sequencer after the commit (twin of pricing D-455) | DECIDED 2026-09-29 · Main sync of 2026-09-29 (toolkit-db 2bfc76aec); pricing phase 8 plan rev 2 (run 8.2b) |
-| P-D-222 | H | The registry trusts pricing's system actor in-process only; no REST door serves that actor | DECIDED 2026-09-29 · Owner, 2026-09-29 (dispositions O1, "ok"); whole-branch review RS-02 (fix run W1b); second review of W1b M1 (fix run W1c); keeps pricing D-424; amended by P-D-245 |
+| P-D-222 | H | The registry trusts pricing's system actor in-process only; no REST door serves that actor | DECIDED 2026-09-29 · Owner, 2026-09-29 (dispositions O1, "ok"); whole-branch review RS-02 (fix run W1b); second review of W1b M1 (fix run W1c); keeps pricing D-424; amended by P-D-245, P-D-283 |
 | P-D-223 | M | A refusal keeps its class and names its resource | DECIDED 2026-09-29 · Whole-branch review RS-06, RS-07, RS-09, RS-25, RS-32 and W1a's `UnitNotFound` note (fix run W1b) |
 | P-D-224 | M | The approval-unit list pages and reads its page set-based (twin of pricing D-458) | DECIDED 2026-09-29 · Owner, 2026-09-29 (dispositions O2, "ok"); whole-branch review RS-03 (fix run W1b); amended by P-D-227, P-D-228; extended by P-D-262 |
 | P-D-225 | M | Every text a request writes has an explicit length cap (twin of pricing D-457) | DECIDED 2026-09-29 · Whole-branch review RS-10, RS-11, RS-37, RS-38 (fix run W1b); the dispositions' "Length caps" |
@@ -84,7 +84,8 @@
 | P-D-262 | M | Every actor id a read shows carries its current name (twin of pricing D-519) | DECIDED 2026-10-03 · Owner, 2026-10-02 (ask 32: names on the server, through AM); extends P-D-213, P-D-224, P-D-231; amended 2026-10-03 (one lookup per inbox card); amended 2026-10-04 (a resolved name is reused for five minutes per caller) |
 | P-D-263 | M | A retired SKU or category can be archived, and its list hides it by default (twin of pricing D-522) | DECIDED 2026-10-03 · Owner, 2026-10-03 ("archived"; ask 58b); extends P-D-208, P-D-210, P-D-211, P-D-215; amended 2026-10-03 (branch review) |
 | P-D-264 | M | A text function on `lifecycle` filters by the lifecycles it matches | DECIDED 2026-10-03 · Owner, 2026-10-03 ("yes, add it"); amends P-D-249 |
-| P-D-265 | M | The PEP gate asks the PDP for the caller's tenant only (twin of pricing D-523) | DECIDED 2026-10-04 · Owner, 2026-10-04 (the approval lists under a root tenant) |
+| P-D-265 | M | The PEP gate asks the PDP for the caller's tenant only (twin of pricing D-523) | DECIDED 2026-10-04 · Owner, 2026-10-04 (the approval lists under a root tenant); amended by P-D-283 |
+| P-D-283 | M | A service principal reads SKU heads in another tenant through the in-process registry (`service_read`) | DECIDED 2026-12-03 · Owner, 2026-12-03 (service credentials: pricing's fulfilment check reads the SKUs as its caller); amends P-D-222, P-D-265 |
 
 ## Entries
 
@@ -1087,8 +1088,10 @@ review asked whether a caller could assert it (RS-02). The owner kept the trust 
 
 P-D-245 amends this entry: `skus_for_write` judges the caller once for the whole call. A 403 or a 503 fails the call. An id the tenant does not hold, or the caller's scope does not admit, is left out, which is that id's 404, and does not fail the others.
 
+P-D-283 amends this entry: on the two SKU-head reads, `sku_for_write` and `skus_for_write`, a platform service subject of another tenant is not refused as an owner mismatch. The PDP judges it on `sku × service_read` in the tenant the call names. Nothing new is trusted in-process, and pricing's system actor keeps its trust in its own tenant.
+
 **Source:** Owner, 2026-09-29 (the dispositions' O1, answered "ok"); whole-branch review RS-02 (fix run W1b); the second review of
-W1b, M1 (fix run W1c). Keeps pricing D-424. Amended by P-D-245.
+W1b, M1 (fix run W1c). Keeps pricing D-424. Amended by P-D-245, P-D-283.
 
 #### P-D-223 [M] A refusal keeps its class and names its resource
 
@@ -2195,3 +2198,18 @@ P-D-215. Amended by the branch review, 2026-10-03.
 - **The tests.** `authz_tests::every_request_asks_for_the_callers_tenant_only`: a read and a write each ask for `RootOnly`.
 
 **Source:** Owner, 2026-10-04, after the approval lists measured 1.5–4 s under a root tenant. Twin of pricing D-523.
+
+#### P-D-283 [M] A service principal reads SKU heads in another tenant through the in-process registry (`service_read`)
+
+**Status:** DECIDED 2026-12-03.
+
+- **The gap.** Pricing's fulfilment check (pricing D-555) reads the live SKU heads of a receipt in the seller's catalog tenant, as its caller. That caller can be a platform service principal homed at the platform root. The in-process registry refused every caller whose tenant is not the one the call names (P-D-222), so the check could pass only if Pricing read the SKUs as its own system actor: an in-process identity that Products trusts without the PDP. The owner ruled that a gear acts as a service principal whose rights come only from role assignments that the PDP judges, never as an in-process identity that another gear trusts.
+- **The path.** On the two SKU-head reads, `ReferenceRegistryV1::sku_for_write` and `skus_for_write`, a caller whose subject type is a platform service subject (`gts.cf.core.security.subject_service.v1~`, or its pre-rename spelling `…subject_service_principal.v1~`, the two types pricing D-555 accepts) and whose tenant is not the named tenant passes the owner check. The PDP then judges it once per call, on `sku × service_read`, with the named tenant as the decision's context tenant and as its single target (`OWNER_TENANT_ID`), under `RootOnly` (`authz::access_scope_in`). The returned scope must hold the named tenant, else 403. The read then filters by that scope and the named tenant, as every read does, so a row constraint still leaves a SKU out (P-D-245). A nil subject, subject tenant or named tenant is 403 `REFERENCE_OWNER_MISMATCH` before the PDP is asked.
+- **Nothing trusted in-process.** The subject type only chooses which question the PDP is asked; it grants nothing. A service subject without the grant in the named tenant is refused, and a PDP that cannot answer is 503, as on every read.
+- **A permission of its own.** `service_read` is registered as `cf.bss.products.sku_service_read.v1`, so a deployment grants it to a service principal deliberately. A role that names only `read` does not reach it. A role that names only `service_read` does not reach `read`: a service subject of the named tenant asks `read` there, as before.
+- **Granted at each seller's tenant.** As pricing D-555 found for its own service read, the PDP materializes a `RootOnly` scope at the tenant of the matching role assignment. So a deployment assigns the role at each seller's tenant; an assignment at the platform root answers `EQ(root)` and is refused.
+- **Unchanged.** Every other caller of another tenant keeps 403 `REFERENCE_OWNER_MISMATCH` before the PDP: a user, another gear's system subject, and a service subject on the four reference methods (`reserve`, `confirm`, `release`, `states`) and on the dated version read `sku_version_as_of`. Pricing's system actor keeps its in-process trust in its own tenant (P-D-222); pricing's resolve and its recovery ticker still use it (pricing D-424). A caller of the named tenant keeps the `read` or `reference` gate there.
+- **The REST doors.** No REST door takes this path. The registry is reached only through the `ClientHub`, and every Products door, `GET /skus` and `GET /skus/{id}` included, keeps its gate in the caller's own tenant (P-D-265). Pricing's doors hand the registry their caller's context with their caller's own tenant, so their calls never take the path. If one did, the path still asks the PDP: it adds no trust that a token's subject type could claim (compare the relay in P-D-222).
+- **The tests.** `infra/reference_registry_tests.rs`: `a_service_principal_of_another_tenant_reads_the_skus_on_one_service_read_decision` (both reads and both subject types, one decision `(sku, service_read, context = seller, RootOnly, target seller)` per call), `a_service_path_scope_without_the_named_tenant_is_refused` (a root assignment's `In([root])` is 403), `a_caller_of_another_tenant_that_is_not_a_service_subject_is_an_owner_mismatch` (a user and another gear's system subject, and no PDP call), `a_service_principal_of_another_tenant_keeps_the_owner_check_on_every_other_method`, `a_nil_subject_or_tenant_on_the_service_path_is_refused_before_the_pdp` and `the_system_actor_and_an_own_tenant_service_subject_keep_their_paths`. `authz_tests`: `a_read_in_a_named_tenant_asks_that_tenant_and_must_hold_it` and `eighteen_permissions_cover_exactly_the_declared_pairs_and_inventory`.
+
+**Source:** Owner, 2026-12-03 (the platform moves to service credentials; pricing's fulfilment check reads the SKUs as its caller). Answers the SKU read of pricing D-555. Amends P-D-222, P-D-265.

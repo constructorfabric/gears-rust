@@ -40,6 +40,10 @@ pub mod actions {
     pub const SUBMIT: &str = "submit";
     pub const APPROVE: &str = "approve";
     pub const SETTINGS: &str = "settings";
+    /// A service principal's read of one acceptance receipt, or fulfilment check of it, in an
+    /// explicit tenant's catalog, with that catalog tenant as the decision's context tenant
+    /// (D-555).
+    pub const SERVICE_READ: &str = "service_read";
 }
 /// Resource descriptors retain tenant and resource constraints.
 pub mod resource_types {
@@ -235,11 +239,81 @@ pub async fn access_scope(
     owner_tenant_id: Option<OwnerTenant>,
     resource_id: Option<ResourceRef>,
 ) -> Result<AccessScope, AuthzError> {
+    scope_in(
+        enforcer,
+        ctx,
+        rt,
+        action,
+        owner_tenant_id,
+        resource_id,
+        None,
+    )
+    .await
+}
+
+/// The service read path (D-555): a service principal's single-target decision in the
+/// catalog of `catalog`, a tenant that is not its own. The request names `catalog` as the
+/// decision's context tenant, under [`TenantMode::RootOnly`], with the resource and its
+/// owner, so a root-homed principal is decided in the catalog's tenant rather than its own
+/// (where D-523 would scope it). The returned scope must hold `catalog`, as a write's must
+/// hold its target: a scope without it is refused here.
+///
+/// # Errors
+///
+/// As [`access_scope`].
+pub async fn service_access_scope(
+    enforcer: &PolicyEnforcer,
+    ctx: &SecurityContext,
+    rt: &ResourceType,
+    action: &str,
+    catalog: OwnerTenant,
+    resource_id: ResourceRef,
+) -> Result<AccessScope, AuthzError> {
+    scope_in(
+        enforcer,
+        ctx,
+        rt,
+        action,
+        Some(catalog),
+        Some(resource_id),
+        Some(catalog.0),
+    )
+    .await
+}
+
+/// Whether `ctx` is a platform service subject: the platform's service subject type, or its
+/// pre-rename spelling, which an account provisioned before the rename may still carry.
+#[must_use]
+pub fn is_service_subject(ctx: &SecurityContext) -> bool {
+    ctx.subject_type()
+        .is_some_and(|t| SERVICE_SUBJECT_TYPES.contains(&t))
+}
+
+/// The platform service subject types (D-555).
+pub const SERVICE_SUBJECT_TYPES: [&str; 2] = [
+    toolkit_gts::gts_id!("cf.core.security.subject_service.v1~"),
+    toolkit_gts::gts_id!("cf.core.security.subject_service_principal.v1~"),
+];
+
+/// [`access_scope`] and [`service_access_scope`]: `context_tenant`, when given, is the
+/// decision's context tenant.
+async fn scope_in(
+    enforcer: &PolicyEnforcer,
+    ctx: &SecurityContext,
+    rt: &ResourceType,
+    action: &str,
+    owner_tenant_id: Option<OwnerTenant>,
+    resource_id: Option<ResourceRef>,
+    context_tenant: Option<Uuid>,
+) -> Result<AccessScope, AuthzError> {
     let owner_tenant_id = owner_tenant_id.map(|t| t.0);
     let resource_id = resource_id.map(|r| r.0);
     let mut request = AccessRequest::new()
         .require_constraints(true)
         .tenant_mode(TenantMode::RootOnly);
+    if let Some(tenant) = context_tenant {
+        request = request.context_tenant_id(tenant);
+    }
     if let Some(tenant) = owner_tenant_id {
         request = request.resource_property(pep_properties::OWNER_TENANT_ID, tenant);
     }
