@@ -399,7 +399,7 @@ so `m0002` has nothing to guard.
 
 | Crate | Where | What it is |
 |---|---|---|
-| `cf-gears-credstore-value-migration` | `gears/credstore/credstore-value-migration`, **in the workspace** (built against `cf-gears-credstore` 0.9.0 and `cf-gears-credstore-sdk` 0.3.0) | the engine: the phases, the progress tables, the commands and exit codes, and a small interface to the old store (`LegacyStore`: `get` the current value at an old address, `delete` it) |
+| `cf-gears-credstore-value-migration` | `gears/credstore/credstore-value-migration`, **in the workspace** (built against `cf-gears-credstore` 0.10.0 and `cf-gears-credstore-sdk` 0.3.0) | the engine: the phases, the progress tables, the commands and exit codes, and a small interface to the old store (`LegacyStore`: `get` the current value at an old address, `delete` it) |
 | `credstore-value-migration-v1` | `gears/credstore/credstore-value-migration-v1`, **outside the workspace** | the operator-facing front for an old plugin that implements the published `CredStorePluginClientV1` (`cf-gears-credstore-sdk` 0.2): it accepts that existing implementation **directly** (`V1Store` bridges it to the engine's interface), and brings the reference Vault layout of the old store and the Docker rehearsal |
 
 Neither is part of the gear, and neither is linked into it. The front lives outside

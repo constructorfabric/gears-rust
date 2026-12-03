@@ -184,7 +184,7 @@ garbage (never a dangling pointer or wrong bytes) are described in
 
 ## Upgrading an existing v1 installation
 
-An installation that ran `cf-gears-credstore` 0.8 or earlier keeps its values in
+An installation that ran `cf-gears-credstore` 0.9 or earlier (v1) keeps its values in
 the old store under the old key shape, and its rows carry the v1 type ids. This
 version does not start on such a database until the one-off value-migration tool
 has moved the values: the `m0002` migration refuses to run before that. The move
@@ -192,7 +192,11 @@ is done in one downtime window; the procedure, the exit codes and the rollback
 are in the runbook, [`value-migration.md`](../docs/migration/value-migration.md).
 An installation with its own storage plugin also needs a v2 implementation of that
 plugin; [`agent-brief.md`](../docs/migration/agent-brief.md) describes the whole
-move as a task for a coding agent.
+move as a task for a coding agent,
+[`verification-brief.md`](../docs/migration/verification-brief.md) gives the
+commands and the checks step by step, and
+[`rollout-plan.md`](../docs/migration/rollout-plan.md) the order of the stages
+for the installation and for us.
 
 ## License
 

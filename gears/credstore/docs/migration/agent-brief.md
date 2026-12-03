@@ -10,17 +10,20 @@ are public; the plugin source is not, and nothing here needs it to be.
 
 ## The goal
 
-The installation runs the CredStore gear v1 (`cf-gears-credstore` 0.8 and below)
+The installation runs the CredStore gear v1 (`cf-gears-credstore` 0.9 and below)
 with its own storage plugin, which implements `CredStorePluginClientV1` of the
 published `cf-gears-credstore-sdk` 0.2. Move it to CredStore v2 without losing a
 stored secret value, first on a development environment. Afterwards the server
-runs the v2 gear (`cf-gears-credstore` 0.9.0, SDK 0.3.0) on the same database,
+runs the v2 gear (`cf-gears-credstore` 0.10.0, SDK 0.3.0) on the same database,
 its values are served by a v2 storage plugin, and the old store is retired.
 
 ## What the branch holds
 
 Repository `https://github.com/constructorfabric/gears-rust`, branch
-`credstore-v2-migration`. It is not merged into `main` and is not meant to be:
+`credstore-v2-migration`: `main` with the switch to v2 applied ahead of time.
+`main` gets the same switch later, after the installation's development run
+([rollout-plan.md](rollout-plan.md)); the names and versions below are the
+final ones. It holds:
 
 - **v2 in place of v1.** `gears/credstore/credstore` (the gear),
   `gears/credstore/credstore-sdk` (the SDK with the plugin contract
@@ -36,7 +39,9 @@ Repository `https://github.com/constructorfabric/gears-rust`, branch
 - **The runbook** `gears/credstore/docs/migration/value-migration.md`: the
   procedure, the exit codes, the rollback and the rehearsal.
 
-Read these before changing anything, in this order: the runbook; the READMEs of
+Read these before changing anything, in this order: the rollout plan
+([rollout-plan.md](rollout-plan.md)) and the step-by-step brief with the exact
+commands and checks ([verification-brief.md](verification-brief.md)); the runbook; the READMEs of
 both tool crates; `gears/credstore/docs/DESIGN.md` §8; ADR-0006 (immutable value
 versions) and ADR-0010 (the credential type and its six actions) in
 `gears/credstore/docs/ADR/`; the contract in
@@ -80,10 +85,11 @@ Ask the operator which one before writing code.
   `cf-gears-credstore-sdk` with the `conformance` feature and
   `credstore_plugin_conformance!(...)` (see the SDK README). It must pass in full.
 - Keep the old V1 implementation compiling against the published 0.2 SDK. The
-  migration's operator binary is its only user from now on. The front depends
-  on `cf-gears-credstore-sdk` `^0.2.17`, and the V1 implementation must resolve
-  to the same 0.2 release in the binary's `Cargo.lock`; if the plugin pins an
-  older patch release exactly, relax the pin rather than the front's.
+  migration's operator binary is its only user from now on. The front is set to
+  the last v1 line, `cf-gears-credstore-sdk` 0.2.27 with
+  `cf-gears-toolkit-security` 0.16, and the V1 implementation must be on the
+  same line in the binary; how to move either side is in
+  [verification-brief.md](verification-brief.md), step 5.
 
 ### 3. The operator binary
 
@@ -125,8 +131,9 @@ sets work; the old grants can be removed once v2 runs.
 
 ### 6. The server build and its configuration
 
-Build the server from this branch with the v2 plugin of step 2 linked in (or the
-Vault plugin, choice B). In the configuration: the `credstore` gear section
+Build the server against this branch with the v2 plugin of step 2 linked in (or the
+Vault plugin, choice B): every `cf-gears-*` crate from the same commit
+([verification-brief.md](verification-brief.md), step 3). In the configuration: the `credstore` gear section
 (see `gears/credstore/credstore/README.md`) and the plugin's own section with
 the `vendor` the gear selects. The static plugin keeps values in memory only and
 must not be configured on the environment being migrated; a
@@ -136,6 +143,9 @@ comes only from `token` (in production `${VAULT_TOKEN}` from a secret), see its
 README.
 
 ### 7. Rehearsal, then the development environment
+
+The commands, the checks after each step and the rollback rehearsal are in
+[verification-brief.md](verification-brief.md), steps 6 and 7.
 
 1. Restore a copy of the development database and of the old store into a
    scratch environment, with an empty new store. Run `migrate` until it exits

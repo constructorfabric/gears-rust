@@ -7,7 +7,7 @@ One-off, stop-the-world operator tool that moves the secret values of an existin
 `CredStore` installation into the immutable-versions store introduced by ADR-0006
 (`CredStorePluginClientV2`). It stays an isolated crate and is **deleted from the
 repository once every installation has migrated**. It builds against the gear
-`cf-gears-credstore` 0.9.0 and the SDK `cf-gears-credstore-sdk` 0.3.0 of the same tree.
+`cf-gears-credstore` 0.10.0 and the SDK `cf-gears-credstore-sdk` 0.3.0 of the same tree.
 
 It works for any old store whose values can only be read through its own Rust code
 (for example in-process AES-GCM encryption): you link your **old plugin** and your
