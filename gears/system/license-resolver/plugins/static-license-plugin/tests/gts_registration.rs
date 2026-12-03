@@ -1,12 +1,9 @@
-//! Reproduces the server's startup GTS commit in-process.
+//! Validates the licensing surface against an in-process types-registry: the
+//! licensing types and the plugin instance register and commit together.
 //!
-//! At boot types-registry seeds every linked crate's link-time inventory, adds
-//! whatever gears register during `init()`, then commits the lot in one
-//! all-or-nothing pass. That pass is process-global: a licensing type or a
-//! plugin instance that fails it does not degrade licensing, it stops the whole
-//! server from binding. This test runs that same sequence over the licensing
-//! surface alone, so the failure shows up here rather than as an unexplained
-//! boot timeout in every E2E suite.
+//! This is not the server's startup path: there the runtime publishes each
+//! gear's documents through platform admission. That path is covered by
+//! `testing/e2e/gears/license_resolver`.
 
 #![allow(clippy::expect_used)]
 

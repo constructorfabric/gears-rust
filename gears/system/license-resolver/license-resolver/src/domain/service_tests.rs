@@ -127,7 +127,7 @@ async fn plugin_selection_is_memoized_across_checks() {
             .expect("conforming check succeeds");
     }
     assert_eq!(
-        registry.list_instance_calls(),
+        registry.calls(types_registry_sdk::testing_platform::Call::List),
         1,
         "discovery must be memoized after the first resolution"
     );
@@ -579,4 +579,61 @@ async fn an_unresolvable_principal_mapping_fails_closed() {
     );
     assert_eq!(metrics.checks().len(), 1);
     assert_eq!(metrics.latency_count(), 1);
+}
+
+/// In a shared registry another host's instance can outrank this host's own.
+/// It has no client here, so it is not a candidate.
+#[tokio::test]
+async fn a_better_ranked_instance_without_a_local_client_is_skipped() {
+    let ours = test_instance_id();
+    let foreign = format!(
+        "{}test.license_resolver.foreign.instance.v1",
+        LicenseResolverPluginSpecV1::gts_type_id()
+    );
+    let (hub, registry) = counting_hub_with_registry_only(&ours, VENDOR);
+    registry.seed(
+        &foreign,
+        json!({ "id": foreign, "vendor": VENDOR, "priority": -5, "properties": {} }),
+    );
+    let plugin = MockPlugin::granting();
+    hub.register_scoped::<dyn LicenseResolverPluginClient>(
+        ClientScope::gts_id(&ours),
+        plugin.clone() as Arc<dyn LicenseResolverPluginClient>,
+    );
+    let svc = service_with(
+        hub,
+        FakeContractRegistry::with_test_contracts(),
+        Arc::new(RecordingMetrics::default()),
+    );
+
+    svc.is_licensed(conforming_request())
+        .await
+        .expect("the locally bound instance answers");
+    assert_eq!(plugin.seen().len(), 1, "the local instance was chosen");
+}
+
+/// Another host's malformed instance must not hide that this host's own one
+/// is not bound yet.
+#[tokio::test]
+async fn a_malformed_foreign_instance_does_not_hide_a_missing_binding() {
+    let foreign = format!(
+        "{}test.license_resolver.foreign.instance.v1",
+        LicenseResolverPluginSpecV1::gts_type_id()
+    );
+    let (hub, registry) = counting_hub_with_registry_only(&test_instance_id(), VENDOR);
+    registry.seed(&foreign, json!({ "id": foreign, "vendor": 7 }));
+    let svc = service_with(
+        hub,
+        FakeContractRegistry::with_test_contracts(),
+        Arc::new(RecordingMetrics::default()),
+    );
+
+    let err = svc
+        .is_licensed(conforming_request())
+        .await
+        .expect_err("nothing is bound");
+    assert!(
+        matches!(&err, DomainError::PluginUnavailable { gts_id, .. } if *gts_id == test_instance_id()),
+        "got: {err:?}"
+    );
 }

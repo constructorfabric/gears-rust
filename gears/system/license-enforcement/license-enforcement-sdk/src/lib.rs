@@ -14,6 +14,10 @@
 //! - [`RecipientProjectionV1`] — the GTS type that recipient rules address.
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+// `license-enforcement` publishes these declarations
+// (`gts_publication(crates = [license_enforcement_sdk])`).
+toolkit_gts::declare_gts_inventory!();
+
 pub mod admission;
 pub mod contract;
 pub mod dto;

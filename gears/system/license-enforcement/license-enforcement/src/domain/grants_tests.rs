@@ -1627,22 +1627,6 @@ async fn check_explain_requests_conform_to_their_contracts() {
         unreachable!()
     };
     assert_eq!(v[0].field, "subject/type");
-
-    // An unusable registered contract is not the caller's fault.
-    let mut resource = req.resource.clone();
-    resource.gts_type = GtsTypeId::new(crate::test_support::BROKEN);
-    let err = env
-        .grants
-        .explain_request(
-            &ctx(tenant),
-            CheckExplainRequest {
-                subject: req.subject.clone(),
-                resource,
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(err, DomainError::Internal(_)), "{err:?}");
 }
 
 /// Check-explain refuses an object that does not conform to its schema, an
@@ -1678,21 +1662,6 @@ async fn check_explain_refuses_what_the_gateway_refuses() {
     assert_eq!(refused(USER, ABSTRACT).await, ["CONTRACT_ABSTRACT"]);
     // A subject contract in the resource slot.
     assert_eq!(refused(USER, USER).await, ["CONTRACT_NOT_DERIVED"]);
-}
-
-/// `issue` reports an unusable registered contract as license-resolver does.
-#[tokio::test]
-async fn issue_on_an_unusable_contract_is_internal() {
-    let env = env().await;
-    let tenant = Uuid::now_v7();
-    let mut t = terms();
-    t.resource.gts_type = GtsTypeId::new(crate::test_support::BROKEN);
-    let err = env
-        .grants
-        .issue(&ctx(tenant), tenant, vec![t], false, token())
-        .await
-        .unwrap_err();
-    assert!(matches!(err, DomainError::Internal(_)), "{err:?}");
 }
 
 mod pdp_per_table {

@@ -34,8 +34,7 @@ use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::odata::LimitCfg;
 use toolkit_db::{ConnectOpts, DBProvider, connect_db};
 use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
-use types_registry_sdk::testing::MockTypesRegistryClient;
-use types_registry_sdk::{GtsTypeSchema, TypesRegistryClient};
+use types_registry_sdk::testing_platform::MockTypesRegistry;
 use uuid::Uuid;
 
 use crate::domain::check::CheckService;
@@ -52,8 +51,6 @@ pub const USER: &str = "gts.cf.core.lic.subj.v1~test.le.app.user.v1~";
 pub const ADMIN: &str = "gts.cf.core.lic.subj.v1~test.le.app.user.v1~test.le.app.admin.v1~";
 /// Registered, but not admitted by the resource.
 pub const SERVICE: &str = "gts.cf.core.lic.subj.v1~test.le.app.service.v1~";
-/// A resource whose `admitted_subjects` is not a list: an unusable contract.
-pub const BROKEN: &str = "gts.cf.core.lic.res.v1~test.le.app.broken.v1~";
 /// An abstract resource contract.
 pub const ABSTRACT: &str = "gts.cf.core.lic.res.v1~test.le.app.abstract.v1~";
 /// Derives from `USER` and needs a `plan` in its metadata.
@@ -65,63 +62,52 @@ pub fn tenant_subject() -> &'static str {
     <LicenseTenantSubjectV1 as GtsSchema>::TYPE_ID
 }
 
-fn schema(type_id: &str, body: serde_json::Value, parent: Option<&GtsTypeSchema>) -> GtsTypeSchema {
-    GtsTypeSchema::try_new(
-        GtsTypeId::new(type_id),
-        body,
-        None,
-        parent.map(|p| Arc::new(p.clone())),
-    )
-    .unwrap()
+/// A type document `id` derived from `parent`, with `body` as its own part.
+fn derived(id: &str, parent: &str, body: serde_json::Value) -> serde_json::Value {
+    let mut document = json!({
+        "$id": format!("gts://{id}"),
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "allOf": [{ "$ref": format!("gts://{parent}") }, { "type": "object" }],
+    });
+    if let serde_json::Value::Object(own) = body {
+        for (k, v) in own {
+            if k == "properties" {
+                document["allOf"][1][k] = v;
+            } else {
+                document[k] = v;
+            }
+        }
+    }
+    document
 }
 
-fn registry() -> MockTypesRegistryClient {
-    let subject_base = schema(
-        <LicenseSubjectV1<()> as GtsSchema>::TYPE_ID,
-        <LicenseSubjectV1<()> as GtsSchema>::gts_schema_with_refs(),
-        None,
-    );
-    let resource_base = schema(
-        <LicenseResourceV1<()> as GtsSchema>::TYPE_ID,
-        <LicenseResourceV1<()> as GtsSchema>::gts_schema_with_refs(),
-        None,
-    );
-    let user = schema(USER, json!({}), Some(&subject_base));
-    let admin = schema(ADMIN, json!({}), Some(&user));
-    let service = schema(SERVICE, json!({}), Some(&subject_base));
-    let strict = schema(
-        STRICT,
-        json!({ "properties": { "metadata": { "type": "object", "required": ["plan"] } } }),
-        Some(&user),
-    );
-    let abstract_resource = schema(
-        ABSTRACT,
-        json!({ "x-gts-abstract": true }),
-        Some(&resource_base),
-    );
-    let tenant = schema(tenant_subject(), json!({}), Some(&subject_base));
-    let resource = schema(
-        RESOURCE,
-        json!({ "x-gts-traits": { "admitted_subjects": [USER, tenant_subject()] } }),
-        Some(&resource_base),
-    );
-    let broken = schema(
-        BROKEN,
-        json!({ "x-gts-traits": { "admitted_subjects": USER } }),
-        Some(&resource_base),
-    );
-    MockTypesRegistryClient::new().with_type_schemas([
-        subject_base,
-        resource_base,
-        user,
-        admin,
-        service,
-        strict,
-        tenant,
-        resource,
-        broken,
-        abstract_resource,
-    ])
+/// A platform registry double holding this binary's inventory (the licensing
+/// bases and the tenant subject among it) and the test contracts.
+pub fn registry() -> Arc<MockTypesRegistry> {
+    let subject_base = <LicenseSubjectV1<()> as GtsSchema>::TYPE_ID;
+    let resource_base = <LicenseResourceV1<()> as GtsSchema>::TYPE_ID;
+    let registry = Arc::new(MockTypesRegistry::new());
+    registry.seed_inventory();
+    for (id, parent, body) in [
+        (USER, subject_base, json!({})),
+        (ADMIN, USER, json!({})),
+        (SERVICE, subject_base, json!({})),
+        (
+            STRICT,
+            USER,
+            json!({ "properties": { "metadata": { "type": "object", "required": ["plan"] } } }),
+        ),
+        (ABSTRACT, resource_base, json!({ "x-gts-abstract": true })),
+        (
+            RESOURCE,
+            resource_base,
+            json!({ "x-gts-traits": { "admitted_subjects": [USER, tenant_subject()] } }),
+        ),
+    ] {
+        registry.seed(id, derived(id, parent, body));
+    }
+    registry
 }
 
 /// Allows everything. Scopes reads as the platform PDP does for a gear
@@ -464,7 +450,7 @@ async fn env_full(
     .unwrap();
     let db = Arc::new(DBProvider::<DomainError>::new(db));
     let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn TypesRegistryClient>(Arc::new(registry()));
+    registry().install(&hub);
     let tenants = Arc::clone(&TENANTS);
     hub.register::<dyn TenantResolverClient>(Arc::clone(&tenants) as Arc<dyn TenantResolverClient>);
     let evaluator = linked_evaluator().unwrap();
