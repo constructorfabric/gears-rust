@@ -38,14 +38,19 @@ use crate::domain::{Service, UsageCollectorLocalClient};
 /// both live in the bound storage plugin's backend, so the gateway hosts no
 /// database of its own and declares no `db` capability.
 ///
-/// The `UsageCollectorPluginSpecV1` schema itself reaches `types-registry`
-/// automatically via the `toolkit-gts` link-time inventory — no per-init
-/// registration is needed.
+/// The runtime publishes the SDK's declarations (the storage-plugin spec) and
+/// this crate's permission catalogue before `init` (`gts_publication(...)`).
+/// The registry is consumed, not linked: `PlatformTypesRegistryApi` is the
+/// registry's own local client where it runs in this process, and its REST
+/// client otherwise. It is read only to select the storage plugin, lazily, on
+/// the first dispatch.
+#[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "usage-collector",
-    deps = [types_registry, authz_resolver],
+    deps = [authz_resolver],
     capabilities = [rest, stateful],
-    lifecycle(entry = "serve", stop_timeout = "30s")
+    lifecycle(entry = "serve", stop_timeout = "30s"),
+    gts_publication(crates = [crate, usage_collector_sdk]),
 )]
 #[derive(Default)]
 pub struct UsageCollectorModule {

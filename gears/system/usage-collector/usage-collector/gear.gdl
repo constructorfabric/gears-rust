@@ -5,11 +5,15 @@ gdl_version = "1.0"
 # Gearbox product metadata for the Usage Collector.
 #
 # Projected from #[toolkit::gear]: id, runtime_caps (rest, stateful),
-# colocated_deps (types-registry, authz-resolver), and the lifecycle
-# (entry `serve`, stop timeout 30s). Storage is a plugin, chosen by `vendor`.
+# colocated_deps (authz-resolver), and the lifecycle (entry `serve`, stop
+# timeout 30s). The registry is consumed, not a colocated dep. Storage is a
+# plugin, chosen by `vendor`.
+
+TR_SDK = cargo(crate_name = "cf-gears-types-registry-sdk", lib = "types_registry_sdk", path = "../../types-registry/types-registry-sdk", features = ["rest-client"])
 
 gear(
-    deps = ["authz-resolver", "types-registry"],
+    deps = ["authz-resolver"],
+    consumes = [consume(contract = "PlatformTypesRegistryApi", rust = "types_registry_sdk::PlatformTypesRegistryApi", sdk = TR_SDK)],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/system/usage-collector/usage-collector"),
     maturity = "preview",
     implementation = "in-progress",

@@ -1590,7 +1590,7 @@ detail lives in [§3.5](#35-external-dependencies). Call sites are visible in th
 | Dependency Gear | Interface Used | Purpose |
 | --- | --- | --- |
 | `authz-resolver` | SDK client (`PolicyEnforcer`) via ClientHub, realising `cpt-cf-usage-collector-contract-authz-resolver` | PDP permit/deny plus the constraint set it compiles into an `AccessScope`, for every ingestion, query, and feed operation. |
-| `types-registry` | SDK client (`TypesRegistryClient`) via ClientHub, realising `cpt-cf-usage-collector-contract-types-registry` | **Two distinct uses**: resolving GTS type *declarations* on the ingestion and query paths, and resolving the configured GTS selector to the bound storage-plugin *instance*. |
+| `types-registry` | SDK clients via ClientHub, realising `cpt-cf-usage-collector-contract-types-registry`: `TypesRegistryApi` with the caller's `SecurityContext` while serving a caller, `PlatformTypesRegistryApi` for work with no caller | **Two distinct uses**: resolving GTS type *declarations* on the ingestion and query paths (the caller's plane), and resolving the configured GTS selector to the bound storage-plugin *instance* (the platform plane). |
 
 The double role of `types-registry` is deliberate and worth naming. A
 declaration outage degrades the introduction of new meters. A plugin-instance
@@ -1621,7 +1621,7 @@ versus cached binding).
 | Aspect | Detail |
 | --- | --- |
 | Direction | Consumed (declaration resolution and plugin identity resolution). One write: the restore registers a lost declaration back, carrying no principal and replaying only a document the registry returned earlier (statement 1 of `cpt-cf-usage-collector-adr-declaration-rehydration`) |
-| Driver | `TypesRegistryClient`. Declarations by `gts_type_id`, plugin instances by `UsageCollectorPluginSpecV1::gts_type_id()` plus configured vendor (lowest `PluginV1.priority` wins) |
+| Driver | `TypesRegistryApi` (caller's plane) for declarations by `gts_type_id`; `PlatformTypesRegistryApi` for plugin instances by `UsageCollectorPluginSpecV1::gts_type_id()` plus configured vendor (lowest `PluginV1.priority` among instances bound in this process wins) |
 | Data | GTS type declarations (fold, unit, metadata schema, retention, optional sampling interval). GTS instance identifiers |
 | Availability | **Declarations**: steady state served from the resolver cache. Cached declarations remain usable while the registry is unreachable, so an outage degrades the introduction of new types rather than ingestion of existing ones. An unresolvable reference is rejected fail-closed. **Plugin instance**: resolved and cached per [§3.3](#33-api-contracts) Lazy plugin binding, so no registry round-trip runs per call and a later registry outage does not disturb dispatch. A call that reaches no plugin is answered `ServiceUnavailable` ([§3.3](#33-api-contracts) Error Contract). |
 | Compatibility | Declaration shape and selector identifiers follow platform GTS protocol. Breaking changes require coordinated release |

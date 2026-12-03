@@ -1,8 +1,9 @@
-//! Usage-collector's link-time GTS content.
+//! Usage-collector's GTS content.
 //!
-//! Everything declared here reaches `types-registry` automatically through the
-//! process-wide `toolkit-gts` inventory — no registration code in the gear's
-//! `init` path is needed. One file per content kind keeps this directory
-//! navigable (permissions today).
+//! Everything declared here goes to this crate's collector
+//! (`gts_declarations()`), which the gear publishes through its
+//! `gts_publication(...)`: the runtime admits it before any application
+//! `init`. One file per content kind keeps this directory navigable
+//! (permissions today).
 
 mod permissions;

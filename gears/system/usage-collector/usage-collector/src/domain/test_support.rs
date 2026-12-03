@@ -1,8 +1,8 @@
 //! Shared test infrastructure for domain-layer unit tests.
 //!
-//! GTS registry: use `MockTypesRegistryClient` and `make_test_instance` from
-//! `types_registry_sdk::testing` directly (gated on the `test-util`
-//! dev-dependency feature).
+//! GTS registry: use `MockTypesRegistry` from
+//! `types_registry_sdk::testing_platform` (gated on the `test-util`
+//! dev-dependency feature); [`hub_registry_only`] seeds one plugin instance.
 //!
 //! PDP: this module exposes `AuthZResolverApi` fakes plus `PolicyEnforcer`
 //! constructors that let tests pin every outcome (permit + constraints, deny,
@@ -558,8 +558,7 @@ pub fn enforcer_for(authz: Arc<dyn AuthZResolverApi>) -> PolicyEnforcer {
 
 use toolkit::client_hub::{ClientHub, ClientScope};
 use toolkit_security::SecurityContext;
-use types_registry_sdk::TypesRegistryClient;
-use types_registry_sdk::testing::{MockTypesRegistryClient, make_test_instance};
+use types_registry_sdk::testing_platform::MockTypesRegistry;
 use usage_collector_sdk::UsageCollectorPluginSpecV1;
 
 use crate::domain::Service;
@@ -581,21 +580,17 @@ fn plugin_instance_content(gts_id: &str, vendor: &str) -> serde_json::Value {
     })
 }
 
-/// Wire a fresh [`ClientHub`] with a `MockTypesRegistryClient` advertising
-/// one usage-collector plugin instance and a scoped client binding the
-/// supplied `plugin` under that instance id.
+/// Wire a fresh [`ClientHub`] with a [`MockTypesRegistry`] advertising one
+/// usage-collector plugin instance and a scoped client binding the supplied
+/// `plugin` under that instance id.
 #[must_use]
 pub fn hub_with_plugin(
     plugin: Arc<dyn UsageCollectorPluginV1>,
     suffix: &str,
     vendor: &str,
 ) -> Arc<ClientHub> {
-    let hub = Arc::new(ClientHub::default());
+    let hub = hub_registry_only(suffix, vendor);
     let instance_id = usage_collector_instance_id(suffix);
-    let instance = make_test_instance(&instance_id, plugin_instance_content(&instance_id, vendor));
-    let registry: Arc<dyn TypesRegistryClient> =
-        Arc::new(MockTypesRegistryClient::new().with_instances([instance]));
-    hub.register::<dyn TypesRegistryClient>(registry);
     hub.register_scoped::<dyn UsageCollectorPluginV1>(ClientScope::gts_id(&instance_id), plugin);
     hub
 }
@@ -690,10 +685,9 @@ pub fn service_with_metrics(
 pub fn hub_registry_only(suffix: &str, vendor: &str) -> Arc<ClientHub> {
     let hub = Arc::new(ClientHub::default());
     let instance_id = usage_collector_instance_id(suffix);
-    let instance = make_test_instance(&instance_id, plugin_instance_content(&instance_id, vendor));
-    let registry: Arc<dyn TypesRegistryClient> =
-        Arc::new(MockTypesRegistryClient::new().with_instances([instance]));
-    hub.register::<dyn TypesRegistryClient>(registry);
+    let registry = Arc::new(MockTypesRegistry::new());
+    registry.seed(&instance_id, plugin_instance_content(&instance_id, vendor));
+    registry.install(&hub);
     hub
 }
 
