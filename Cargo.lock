@@ -1671,7 +1671,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-account-management"
-version = "0.15.1"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1731,7 +1731,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-account-management-sdk"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "async-trait",
  "cf-gears-tenant-resolver-sdk",
@@ -1896,7 +1896,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-authz-resolver"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1923,7 +1923,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-authz-resolver-sdk"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2082,7 +2082,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-bss-ledger-sdk"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "cf-gears-bss-money",
@@ -2170,8 +2170,23 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-test",
- "trybuild",
  "utoipa",
+ "uuid",
+]
+
+[[package]]
+name = "cf-gears-bss-orders-capability-tests"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "cf-gears-toolkit-db",
+ "cf-gears-toolkit-db-macros",
+ "cf-gears-toolkit-security",
+ "sea-orm",
+ "serde",
+ "thiserror 2.0.21",
+ "time",
+ "trybuild",
  "uuid",
 ]
 
@@ -2574,7 +2589,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-cluster-sdk"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2688,7 +2703,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-credstore"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2880,7 +2895,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-event-broker-sdk"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -3060,7 +3075,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-file-parser-sdk"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3121,7 +3136,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-file-storage-sdk"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "cf-gears-toolkit-canonical-errors",
  "cf-gears-toolkit-gts",
@@ -3287,6 +3302,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -3343,7 +3359,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-graph-storage-onnx-embedding-plugin"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "cf-gears-graph-storage-sdk",
@@ -3360,7 +3376,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-graph-storage-remote-embedding-plugin"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "cf-gears-graph-storage-sdk",
@@ -3378,7 +3394,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-graph-storage-sdk"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "async-trait",
  "cf-gears-toolkit-canonical-errors",
@@ -3426,7 +3442,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-kafka-event-broker-plugin"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "cf-gears-event-broker-backend-bench",
@@ -3542,7 +3558,6 @@ dependencies = [
  "cf-gears-toolkit-macros",
  "cf-gears-toolkit-odata",
  "cf-gears-toolkit-security",
- "cf-gears-types-registry",
  "cf-gears-types-registry-sdk",
  "gts",
  "hex",
@@ -3604,7 +3619,6 @@ dependencies = [
  "cf-gears-toolkit-gts",
  "cf-gears-toolkit-macros",
  "cf-gears-toolkit-security",
- "cf-gears-types-registry",
  "cf-gears-types-registry-sdk",
  "gts",
  "inventory",
@@ -3666,7 +3680,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-memory-event-broker-plugin"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "cf-gears-event-broker-backend-bench",
@@ -3804,7 +3818,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-model-registry-sdk"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "async-trait",
  "cf-gears-toolkit-canonical-errors",
@@ -3823,7 +3837,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-mysql-event-broker-plugin"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "cf-gears-event-broker-backend-bench",
@@ -3871,7 +3885,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-nodes-registry-sdk"
-version = "0.1.34"
+version = "0.1.35"
 dependencies = [
  "async-trait",
  "cf-gears-toolkit-canonical-errors",
@@ -3988,7 +4002,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-oagw-sdk"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-openai",
  "async-trait",
@@ -4123,7 +4137,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-postgres-event-broker-plugin"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "cf-gears-event-broker-backend-bench",
@@ -4176,7 +4190,6 @@ dependencies = [
  "cf-gears-toolkit-macros",
  "cf-gears-toolkit-odata",
  "cf-gears-toolkit-security",
- "cf-gears-types-registry",
  "cf-gears-types-registry-sdk",
  "chrono",
  "criterion",
@@ -4266,7 +4279,6 @@ dependencies = [
  "cf-gears-toolkit-db-macros",
  "cf-gears-toolkit-macros",
  "cf-gears-toolkit-security",
- "cf-gears-types-registry",
  "cf-gears-types-registry-sdk",
  "gts",
  "inventory",
@@ -4298,7 +4310,6 @@ dependencies = [
  "cf-gears-toolkit-gts",
  "cf-gears-toolkit-macros",
  "cf-gears-toolkit-security",
- "cf-gears-types-registry",
  "cf-gears-types-registry-sdk",
  "chrono",
  "gts",
@@ -4342,7 +4353,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-resource-group"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4382,7 +4393,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-resource-group-sdk"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "cf-gears-toolkit-canonical-errors",
@@ -4543,7 +4554,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-settings-service-sdk"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "async-trait",
  "cf-gears-toolkit-canonical-errors",
@@ -4626,7 +4637,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-sqlite-event-broker-plugin"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "async-trait",
  "cf-gears-event-broker-backend-bench",
@@ -4792,7 +4803,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-system-sdk-directory"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4807,14 +4818,14 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-system-sdks"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "cf-gears-system-sdk-directory",
 ]
 
 [[package]]
 name = "cf-gears-tenant-resolver"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4836,7 +4847,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-tenant-resolver-sdk"
-version = "0.4.14"
+version = "0.4.15"
 dependencies = [
  "async-trait",
  "cf-gears-toolkit",
@@ -4895,7 +4906,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-toolkit"
-version = "0.15.1"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4966,7 +4977,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-toolkit-auth"
-version = "0.9.2"
+version = "0.10.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4996,7 +5007,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-toolkit-canonical-errors"
-version = "0.10.3"
+version = "0.11.0"
 dependencies = [
  "axum",
  "cf-gears-toolkit-canonical-errors-macro",
@@ -5013,7 +5024,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-toolkit-canonical-errors-macro"
-version = "0.6.6"
+version = "0.7.0"
 dependencies = [
  "gts-id",
  "proc-macro-crate",
@@ -5024,7 +5035,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-toolkit-contract"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -5067,7 +5078,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-toolkit-contract-macros"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "heck 0.5.0",
  "proc-macro-crate",
@@ -5106,7 +5117,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-toolkit-db"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5166,7 +5177,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-toolkit-durable-execution"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "apalis",
@@ -5202,7 +5213,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-toolkit-gateway"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -5270,7 +5281,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-toolkit-http"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "bytes",
  "cf-gears-toolkit-security",
@@ -5311,7 +5322,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-toolkit-http-middleware"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "axum",
  "cf-gears-toolkit-canonical-errors",
@@ -5327,7 +5338,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-toolkit-http-proxy"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -5360,7 +5371,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-toolkit-k8s-auth"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "cf-gears-toolkit-security",
  "k8s-openapi",
@@ -5421,7 +5432,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-toolkit-odata"
-version = "0.10.5"
+version = "0.10.6"
 dependencies = [
  "base64 0.22.1",
  "bigdecimal",
@@ -5440,7 +5451,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-toolkit-odata-macros"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "cf-gears-toolkit-odata",
  "heck 0.5.0",
@@ -5493,7 +5504,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-toolkit-sdk"
-version = "0.7.19"
+version = "0.7.20"
 dependencies = [
  "cf-gears-toolkit-odata",
  "cf-gears-toolkit-odata-macros",
@@ -5515,7 +5526,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-toolkit-security"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -5567,7 +5578,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-toolkit-trace-context"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "http",
  "opentelemetry",
@@ -5580,7 +5591,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-toolkit-transport-grpc"
-version = "0.9.5"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "cf-gears-toolkit-security",
@@ -5639,7 +5650,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-types-registry"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5688,7 +5699,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-types-registry-sdk"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",

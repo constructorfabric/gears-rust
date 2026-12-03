@@ -16,9 +16,8 @@ use credstore_sdk::{
 };
 use figment::Figment;
 use figment::providers::Serialized;
-use github_mirror::config::GithubTokenSecret;
 use github_mirror::domain::ports::github::ForceMode;
-use github_mirror::domain::service::{Service, SyncRequest};
+use github_mirror::domain::service::{CredentialRef, Service, SyncRequest};
 use serde_json::Value;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -315,7 +314,7 @@ async fn run(cli: Cli) -> Result<()> {
         loaded.tenant_id,
         loaded
             .github_token_secret
-            .as_ref()
+            .as_deref()
             .zip(github_token.as_ref()),
         database_file.as_deref(),
     )
@@ -333,7 +332,7 @@ async fn execute(
     command: Command,
     platform_token: &SecretString,
     tenant_id: Option<Uuid>,
-    github_token: Option<(&GithubTokenSecret, &SecretString)>,
+    github_token: Option<(&str, &SecretString)>,
     database_file: Option<&Path>,
 ) -> Result<Value> {
     let service = runtime.service().await?;
@@ -346,9 +345,13 @@ async fn execute(
             ctx.subject_tenant_id()
         );
     }
-    if let Some((secret, token)) = github_token {
-        runtime.save_github_token(&ctx, secret, token).await?;
+    if let Some((key, token)) = github_token {
+        runtime.save_github_token(&ctx, key, token).await?;
     }
+    let credential = github_token.map(|(key, _)| CredentialRef {
+        tenant_id: ctx.subject_tenant_id(),
+        key: key.to_owned(),
+    });
     match command {
         Command::Sync {
             repo,
@@ -369,6 +372,7 @@ async fn execute(
                 &commands::SyncFlags {
                     force: ForceMode::from_flags(force, force_full),
                     max_concurrent,
+                    credential: credential.as_ref(),
                     since: since.as_deref(),
                     include: include.as_deref(),
                     exclude: exclude.as_deref(),
@@ -388,6 +392,7 @@ async fn execute(
         } => {
             let request = SyncRequest {
                 force: ForceMode::from_flags(force, force_full),
+                credential: credential.clone(),
                 ..SyncRequest::default()
             };
             commands::sync(&service, &ctx, &repo, request, database_file).await
@@ -418,7 +423,9 @@ async fn execute(
         }
         Command::Status { repo } => commands::status(&service, &ctx, &repo, database_file).await,
         Command::ClearCache { repo } => commands::clear_cache(&service, &ctx, &repo).await,
-        Command::CheckRateLimit => commands::check_rate_limit(&service, &ctx).await,
+        Command::CheckRateLimit => {
+            commands::check_rate_limit(&service, &ctx, credential.as_ref()).await
+        }
     }
 }
 
@@ -493,13 +500,13 @@ impl Runtime {
     async fn save_github_token(
         &self,
         ctx: &SecurityContext,
-        secret: &GithubTokenSecret,
+        key: &str,
         token: &SecretString,
     ) -> Result<()> {
         let credstore = self
             .wait_for(ClientHub::try_get::<dyn CredStoreClientV2>)
             .await?;
-        let key = SecretRef::new(secret.key.clone())?;
+        let key = SecretRef::new(key.to_owned())?;
         let write = || CredentialWrite {
             secret_type: Some(SecretType::generic().into()),
             sharing: SharingMode::Tenant,

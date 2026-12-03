@@ -18,8 +18,9 @@ workspace = true
 
 [dependencies]
 quota-resolver-sdk = { workspace = true, features = ["rest-client", "rest-server"] }
-types-registry-sdk = { workspace = true }
-types-registry = { workspace = true }
+# The registry is consumed (`#[toolkit::consumes]`), never linked: `rest-client`
+# lets the runtime wire a remote registry when none runs in this process.
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 
 toolkit = { workspace = true }
 toolkit-canonical-errors = { workspace = true }

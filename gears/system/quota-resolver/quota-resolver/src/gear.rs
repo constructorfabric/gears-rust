@@ -22,9 +22,13 @@ use crate::infra::metrics;
 /// publication. The gear always wires both contracts `Local`: a remote
 /// `clients.provides` entry for either is a boot error
 /// ([`refuse_remote_wiring`]).
+///
+/// The registry is consumed, not linked: `PlatformTypesRegistryApi` is the
+/// registry's own local client where the registry runs in this process, and its
+/// resolving REST client otherwise.
+#[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "quota-resolver",
-    deps = [types_registry],
     capabilities = [rest],
     gts_publication(crates = [quota_resolver_sdk]),
 )]

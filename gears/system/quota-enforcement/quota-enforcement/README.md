@@ -12,19 +12,34 @@ surface in `api-gateway`.
   `AccessScope` through unchanged. Denial, compile failure, and an unreachable
   PDP all fail closed. QE keeps no decision cache.
 - **Plugin binding.** The storage plugin is selected by vendor through the
-  types registry and resolved as a scoped `ClientHub` client. Nothing is
-  cached before bootstrap succeeds.
+  types registry, among the instances bound in this process, and resolved as a
+  scoped `ClientHub` client. Nothing is cached before bootstrap succeeds.
+- **Registry.** The gear consumes `PlatformTypesRegistryApi`; it does not link
+  types-registry, so the registry may run in this process or in another. The
+  runtime publishes the SDK's plugin specs and the resolver plugin instance
+  before `init`, and the storage plugin's instance before its `init`.
+  - A storage or sink plugin must publish its instance the same way
+    (`gts_publication`). An instance registered through the legacy
+    `TypesRegistryClient` lands only in an in-process registry's legacy
+    catalogue, which the gear does not read: such a storage plugin is not
+    found, and such a sink receives nothing.
+  - Plugin instance ids are fixed per plugin (`cf.core._.qe_db_storage.v1`,
+    `cf.core.quota_enforcement.plugin.v1`), and the document carries the
+    configured vendor and priority. Deployments that share one registry must
+    configure the same vendor and priority for the same plugin; replicas of one
+    deployment publish identical documents.
 - **Client contracts.** The gear provides `QuotaManagerApi`,
   `QuotaEnforcementApi` and `QuotaOperatorApi` through `#[toolkit::provides]`:
   in process by default, or a REST client when `clients.provides.<contract>` says
   so. It also hosts their internal REST routes under `/quota-enforcement/v1`,
   served from its own domain service beside the public API.
-- **Quota Resolver backend.** The gear publishes a plugin instance of the
-  Quota Resolver (`gts.cf.toolkit.plugins.plugin.v1~cf.core.quota_resolver.plugin.v1~`)
-  at `init`, so the resolver's gateway, which runs in the same process, finds QE
-  by vendor and priority. The plugin type, the quota subject base types and the
-  metric base type are published by the resolver gear, so a host that links QE
-  links `quota-resolver` too; the two have no start order. Metric types, derived
+- **Quota Resolver backend.** The runtime publishes the gear's plugin instance
+  of the Quota Resolver (`gts.cf.toolkit.plugins.plugin.v1~cf.core.quota_resolver.plugin.v1~`)
+  before `init`, and `init` binds its client, so the resolver's gateway, which
+  runs in the same process, finds QE by vendor and priority. The plugin type,
+  the quota subject base types and the metric base type are published by the
+  resolver gear, so a host that links QE links `quota-resolver` too; the two have
+  no start order. Metric types, derived
   from `gts.cf.core.quota.metric.v1~`, and quota subject types, derived from
   `gts.cf.core.quota.subj.v1~`, are registered in the types registry by the
   modules that own them; QE reads them there.
@@ -97,8 +112,9 @@ tier, readiness gating from the SDK-submitted consumer registration.
 
 ## Runtime state of the foundation
 
-The SQL storage plugin publishes its `QuotaEnforcementStoragePluginV1`
-client and plugin instance at `init`, and bootstrap selects it by vendor. The
+The runtime publishes the SQL storage plugin's instance before its `init`, the
+plugin binds its `QuotaEnforcementStoragePluginV1` client in `init`, and
+bootstrap selects it by vendor. The
 bootstrap path is exercised in tests against the SDK's complete in-memory
 storage double, against the published SQL plugin over SQLite, and against a
 real cluster over the standalone backend.

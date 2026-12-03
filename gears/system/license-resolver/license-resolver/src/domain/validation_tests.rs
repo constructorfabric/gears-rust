@@ -2,6 +2,7 @@
 
 use gts::GtsTypeId;
 use serde_json::json;
+use types_registry_sdk::GtsTypeSchema;
 
 use super::*;
 use crate::domain::test_support::{

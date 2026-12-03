@@ -535,7 +535,7 @@ read-only, there are no mutation / "not found" write errors.
 
 | Dependency Module   | Interface Used                        | Purpose                                                                                                                                                         |
 |---------------------|---------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `types-registry`    | SDK client (`TypesRegistryClient`)    | Discover and select backend plugin instances by GTS plugin spec (vendor + priority); resolve licensing contract schemas and `admitted_subjects` traits (cached); resolve the ancestors of a principal type |
+| `types-registry`    | SDK client (`PlatformTypesRegistryApi`), in this process or remote | Discover and select backend plugin instances by GTS plugin spec (vendor + priority), among those bound in this process; resolve licensing contract schemas and `admitted_subjects` traits (cached); check that a principal type is registered |
 | ToolKit `ClientHub` | scoped client registration/resolution | Resolve the selected plugin as a scoped `LicenseResolverPluginClient`                                                                                           |
 
 **Dependency Rules** (per project conventions):

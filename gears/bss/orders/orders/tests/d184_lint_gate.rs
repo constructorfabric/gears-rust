@@ -58,7 +58,7 @@ fn crate_local_clippy_configs_carry_the_workspace_file_and_the_allow_all_ban() {
 fn allow_all_appears_only_in_the_permitted_discovery_constructors() {
     let parent = root().join("..");
     let mut files = vec![];
-    for krate in ["orders", "orders-sdk"] {
+    for krate in ["orders", "orders-sdk", "orders-capability-tests"] {
         for dir in ["src", "tests"] {
             let path = parent.join(krate).join(dir);
             if path.exists() {

@@ -12,14 +12,15 @@ use sea_orm_migration::MigrationTrait;
 use time::Duration;
 use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
-use toolkit::client_hub::ClientScope;
 use toolkit::gts::PluginV1;
+use toolkit::gts_publication::GtsPublicationInputs;
 use toolkit::lifecycle::ReadySignal;
+use toolkit::plugins::bind_plugin_instances;
 use toolkit::{DatabaseCapability, Gear, GearCtx, RestApiCapability};
 use toolkit_db::DBProvider;
 use toolkit_db::odata::LimitCfg;
 use tracing::info;
-use types_registry_sdk::{RegisterResult, TypesRegistryClient};
+use types_registry_sdk::GtsId;
 
 use crate::config::LicenseEnforcementConfig;
 use crate::domain::check::CheckService;
@@ -38,15 +39,19 @@ pub const INSTANCE_SUFFIX: &str = "cf.builtin.license_enforcement.plugin.v1";
 /// License Enforcement gear.
 ///
 /// The binary links exactly one admission plugin and one evaluator; init fails
-/// otherwise. The gear registers its management contract in `ClientHub` and
-/// itself as a license-resolver backend. `start` fails when a type that the
-/// evaluator names is not registered: types-registry serves types only after
-/// every gear finished `init`.
+/// otherwise. The runtime publishes the SDK's types and the gear's
+/// license-resolver plugin instance before `init`; `init` registers the
+/// management contract in `ClientHub` and binds the backend client to that
+/// instance. The registry is consumed, not linked, so it may run in another
+/// process. `start` fails when a type that the evaluator names is not
+/// registered.
+#[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "license-enforcement",
-    deps = [types_registry, authz_resolver, tenant_resolver],
+    deps = [authz_resolver, tenant_resolver],
     capabilities = [db, rest, stateful],
-    lifecycle(entry = "serve", stop_timeout = "30s", await_ready)
+    lifecycle(entry = "serve", stop_timeout = "30s", await_ready),
+    gts_publication(crates = [license_enforcement_sdk], entities = Self::resolver_plugin_instance),
 )]
 #[derive(Default)]
 pub struct LicenseEnforcement {
@@ -111,23 +116,15 @@ impl Gear for LicenseEnforcement {
             Arc::clone(&check),
         )));
 
-        let (instance_id, instance_json) =
-            PluginV1::<LicenseResolverPluginSpecV1>::build_registration(
-                INSTANCE_SUFFIX,
-                cfg.vendor.clone(),
-                cfg.priority,
-            )?;
-        let registry = hub.get::<dyn TypesRegistryClient>()?;
-        RegisterResult::ensure_all_ok(&registry.register(vec![instance_json]).await?)?;
         let adapter: Arc<dyn LicenseResolverPluginClient> = Arc::new(ResolverAdapter::new(check));
-        hub.register_scoped::<dyn LicenseResolverPluginClient>(
-            ClientScope::gts_id(&instance_id),
-            adapter,
-        );
+        bind_plugin_instances::<LicenseResolverPluginSpecV1, _>(
+            &hub,
+            ctx.gts_publication_manifest()?.documents(),
+            &adapter,
+        )?;
 
         let info = plugin.info();
         info!(
-            %instance_id,
             vendor = %cfg.vendor,
             plugin_id = info.id,
             verifies_evidence = info.verifies_evidence,
@@ -138,6 +135,20 @@ impl Gear for LicenseEnforcement {
 }
 
 impl LicenseEnforcement {
+    /// The publication's license-resolver plugin instance, from the config.
+    fn resolver_plugin_instance(
+        inputs: &GtsPublicationInputs<'_>,
+    ) -> anyhow::Result<Vec<(GtsId, serde_json::Value)>> {
+        let cfg: LicenseEnforcementConfig = inputs.config_or_default()?;
+        cfg.validate().map_err(anyhow::Error::msg)?;
+        let (id, document) = PluginV1::<LicenseResolverPluginSpecV1>::build_registration(
+            INSTANCE_SUFFIX,
+            cfg.vendor,
+            cfg.priority,
+        )?;
+        Ok(vec![(GtsId::try_new(id.as_ref())?, document)])
+    }
+
     /// The lifecycle entry: ready once the types that the evaluator names are
     /// registered, then the retention sweeper until `cancel`. A cancelled
     /// sweep rolls its transaction back.
@@ -211,3 +222,8 @@ impl RestApiCapability for LicenseEnforcement {
         ))
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "gear_tests.rs"]
+mod gear_tests;

@@ -45,15 +45,8 @@ use toolkit::client_hub::{ClientHub, ClientScope};
 use toolkit::gts::PluginV1;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
-use types_registry::config::TypesRegistryConfig;
-use types_registry::domain::TypesRegistryService;
-use types_registry::domain::legacy_local_client::TypesRegistryLocalClient;
-use types_registry::infra::InMemoryGtsRepository;
-use types_registry_sdk::testing::{MockTypesRegistryClient, make_test_instance};
+use types_registry_sdk::PlatformTypesRegistryApi;
 use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
-use types_registry_sdk::{
-    GtsInstance, PlatformTypesRegistryApi, RegisterResult, TypesRegistryClient,
-};
 use uuid::Uuid;
 
 use crate::domain::catalog::MetricCatalog;
@@ -753,8 +746,8 @@ impl QeMetrics for RecordingMetrics {
 pub struct PluginFixture {
     /// Full GTS instance id.
     pub instance_id: String,
-    /// Registry entity.
-    pub entity: GtsInstance,
+    /// The instance document the registry stores.
+    pub document: Value,
 }
 
 /// A storage plugin instance.
@@ -765,7 +758,7 @@ pub fn storage_instance(segment: &str, vendor: &str, priority: i16) -> PluginFix
     .expect("registration payload");
     PluginFixture {
         instance_id: id.to_string(),
-        entity: make_test_instance(id.as_ref(), payload),
+        document: payload,
     }
 }
 
@@ -778,7 +771,7 @@ pub fn sink_instance(segment: &str, vendor: &str) -> PluginFixture {
         .expect("registration payload");
     PluginFixture {
         instance_id: id.to_string(),
-        entity: make_test_instance(id.as_ref(), payload),
+        document: payload,
     }
 }
 
@@ -793,7 +786,7 @@ impl PluginFixture {
         let broken = json!({ "id": id.to_string(), "vendor": 7 });
         Self {
             instance_id: id.to_string(),
-            entity: make_test_instance(id.as_ref(), broken),
+            document: broken,
         }
     }
 
@@ -805,29 +798,23 @@ impl PluginFixture {
         let broken = json!({ "id": id.to_string(), "priority": "not-a-number" });
         Self {
             instance_id: id.to_string(),
-            entity: make_test_instance(id.as_ref(), broken),
+            document: broken,
         }
     }
 }
 
-/// A hub whose legacy types registry lists `fixtures` and whose platform
-/// registry is [`platform_registry`].
+/// A hub whose platform registry is [`platform_registry`] plus the instances
+/// of `fixtures`. No legacy registry client is registered.
 pub fn hub_with(fixtures: &[&PluginFixture]) -> Arc<ClientHub> {
-    let registry =
-        MockTypesRegistryClient::new().with_instances(fixtures.iter().map(|f| f.entity.clone()));
-    let hub = Arc::new(ClientHub::new());
-    let client: Arc<dyn TypesRegistryClient> = Arc::new(registry);
-    hub.register::<dyn TypesRegistryClient>(client);
-    platform_registry().install(&hub);
-    hub
+    hub_with_documents(fixtures.iter().map(|f| f.document.clone()).collect())
 }
 
-/// A hub whose types registry fails every listing with `err`.
+/// A hub whose platform registry fails every listing with `err`.
 pub fn hub_with_failing_registry(err: CanonicalError) -> Arc<ClientHub> {
-    let registry = MockTypesRegistryClient::new().with_list_error(err);
+    let registry = platform_registry();
+    registry.inject(Fault::on(Call::List).fail(err));
     let hub = Arc::new(ClientHub::new());
-    let client: Arc<dyn TypesRegistryClient> = Arc::new(registry);
-    hub.register::<dyn TypesRegistryClient>(client);
+    registry.install(&hub);
     hub
 }
 
@@ -1141,36 +1128,27 @@ pub fn registry_reads(registry: &MockTypesRegistry) -> u32 {
     registry.platform_calls(Call::BatchGet)
 }
 
-/// A real in-process `types-registry` behind the legacy client the plugin
-/// binding reads, seeded in configuration phase with the process inventory
-/// plus `extra`, then switched to ready mode.
-pub fn in_process_registry(extra: Vec<Value>) -> Arc<dyn TypesRegistryClient> {
-    let config = TypesRegistryConfig::default();
-    let repository = Arc::new(InMemoryGtsRepository::new(config.to_gts_config()));
-    let service = Arc::new(TypesRegistryService::new(repository, config));
-    let mut entries = toolkit::gts::all_inventory_type_schemas().expect("inventory type schemas");
-    entries.extend(toolkit::gts::all_inventory_instances().expect("inventory instances"));
-    entries.extend(extra);
-    let results = service.register(entries);
-    RegisterResult::ensure_all_ok(&results).expect("fixture entities register");
-    service
-        .switch_to_ready()
-        .expect("fixture registry switches to ready");
-    Arc::new(TypesRegistryLocalClient::new(service))
-}
-
-/// A hub whose legacy types registry is `registry` and whose platform
-/// registry is [`platform_registry`].
-pub fn hub_with_registry(registry: Arc<dyn TypesRegistryClient>) -> Arc<ClientHub> {
+/// A hub whose platform registry is [`platform_registry`] plus `documents`
+/// (plugin instances). No legacy registry client is registered: the gear
+/// reads only `PlatformTypesRegistryApi`, which a remote registry also serves.
+pub fn hub_with_documents(documents: Vec<Value>) -> Arc<ClientHub> {
+    let registry = platform_registry();
+    for document in documents {
+        // An instance names itself by `id` (a type document by `$id`).
+        let id = match document["id"].as_str() {
+            Some(id) => id.to_owned(),
+            None => document_id(&document),
+        };
+        registry.seed(&id, document);
+    }
     let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn TypesRegistryClient>(registry);
-    platform_registry().install(&hub);
+    registry.install(&hub);
     hub
 }
 
 /// The plugin instance document of `fixture` as the registry accepts it.
 pub fn plugin_instance_document(fixture: &PluginFixture) -> Value {
-    fixture.entity.object.clone()
+    fixture.document.clone()
 }
 
 // ---------------------------------------------------------------------------

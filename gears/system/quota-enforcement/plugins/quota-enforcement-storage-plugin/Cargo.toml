@@ -36,10 +36,9 @@ toolkit-db = { workspace = true, features = ["sqlite"] }
 toolkit-db-macros = { workspace = true }
 toolkit-macros = { workspace = true }
 toolkit-security = { workspace = true }
-# Registers the plugin instance the gear selects storage by.
-types-registry-sdk = { workspace = true }
-# The `deps = [types_registry]` edge of the gear macro names this crate.
-types-registry = { workspace = true }
+# The published instance's id type. `rest-client` lets the runtime publish to a
+# remote registry when none runs in this process.
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 
 sea-orm = { workspace = true }
 sea-orm-migration = { workspace = true }
@@ -63,6 +62,8 @@ tokio = { workspace = true, features = ["time"] }
 inventory = { workspace = true }
 
 [dev-dependencies]
+# `GearCtx::with_gts_publication_manifest_for_test`: `init` as the runtime runs it.
+toolkit = { workspace = true, features = ["test-support"] }
 # The SQL recorder that proves a warm acquisition reads no configuration table.
 toolkit-db = { workspace = true, features = ["sqlite", "test-support"] }
 # Cargo unifies this edge with the lib under test into one `test-util = on`
