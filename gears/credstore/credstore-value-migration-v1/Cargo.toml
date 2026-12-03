@@ -52,7 +52,7 @@ toolkit-db = { package = "cf-gears-toolkit-db", path = "../../../libs/toolkit-db
 sea-orm = { version = "2.0", default-features = false, features = ["runtime-tokio", "with-uuid", "macros", "sqlite-use-returning-for-3_35"] }
 tempfile = "3"
 tokio = { version = "1.54", features = ["full"] }
-# Docker-backed manual tests (`#[ignore]`, never run in CI).
+# Docker-backed manual tests (ignored by default, never run in CI).
 testcontainers = { version = "0.27", default-features = false, features = ["aws-lc-rs"] }
 testcontainers-modules = { version = "0.15", default-features = false, features = ["aws-lc-rs", "postgres"] }
 test-containers = { package = "cf-gears-test-containers", path = "../../../libs/test-containers" }

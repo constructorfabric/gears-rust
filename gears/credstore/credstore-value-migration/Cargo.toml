@@ -23,6 +23,8 @@ credstore-sdk = { workspace = true }
 # the platform runner) and the constants the `m0002` guard shares with the tool.
 credstore = { workspace = true }
 toolkit-security = { workspace = true }
+# `gts_id!` for the v1 type ids of the built-in table.
+toolkit-gts = { workspace = true }
 # Platform migration runner and the `Db` handle it takes; Postgres and SQLite drivers
 # (with the workspace TLS stack) for `sea-orm`, which the tool uses with raw statements.
 toolkit-db = { workspace = true, features = ["pg", "sqlite"] }
@@ -41,7 +43,7 @@ clap = { workspace = true, features = ["env"] }
 toolkit = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }
-# Docker-backed manual tests (`#[ignore]`, never run in CI): a PostgreSQL container from the
+# Docker-backed manual tests (ignored by default, never run in CI): a PostgreSQL container from the
 # workspace's pinned tag.
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true }

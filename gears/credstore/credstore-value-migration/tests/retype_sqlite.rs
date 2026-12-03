@@ -16,10 +16,12 @@ use std::path::Path;
 use common::{Fixture, Row, expect_exit, tenant, type_a, type_a_v2, type_b, type_b_v2};
 use credstore_value_migration::Exit;
 use credstore_value_migration::types::{builtin_pairs, parse_type_map};
+use toolkit_gts::gts_id;
 use uuid::Uuid;
 
-const CUSTOM_OLD: &str = "gts.cf.core.credstore.secret.v1~example.app.creds.custom.v1~";
-const CUSTOM_NEW: &str = "gts.cf.core.credstore.credential.v1~example.app.creds.custom.v1~";
+const CUSTOM_OLD: &str = gts_id!("cf.core.credstore.secret.v1~example.app.creds.custom.v1~");
+const CUSTOM_NEW: &str = gts_id!("cf.core.credstore.credential.v1~example.app.creds.custom.v1~");
+const OTHER_NEW: &str = gts_id!("cf.core.credstore.credential.v1~example.app.creds.other.v1~");
 
 fn custom() -> (Uuid, Uuid) {
     let pair =
@@ -249,12 +251,7 @@ async fn the_mapping_can_change_until_activating_and_not_after() {
     f.new.fail_destroy_from(None);
 
     // Another mapping is refused, and changes nothing.
-    let other = write_map(
-        dir.path(),
-        &format!(
-            "{CUSTOM_OLD} = gts.cf.core.credstore.credential.v1~example.app.creds.other.v1~\n"
-        ),
-    );
+    let other = write_map(dir.path(), &format!("{CUSTOM_OLD} = {OTHER_NEW}\n"));
     let refused = f.run(&["migrate", "--type-map", &other]).await;
     expect_exit(&refused, Exit::Failure);
     assert!(

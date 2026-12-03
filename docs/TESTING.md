@@ -222,7 +222,7 @@ An unset *or empty* variable means "use the pinned constant".
 | `GEARS_TEST_MARIADB_TAG` | `MARIADB_TAG` |
 | `GEARS_TEST_CLICKHOUSE_TAG` | `CLICKHOUSE_TAG` |
 | `GEARS_TEST_REDIS_TAG` | `REDIS_TAG` |
-| `GEARS_TEST_VAULT_TAG` | `VAULT_TAG` (manual `#[ignore]` suites only) |
+| `GEARS_TEST_VAULT_TAG` | `VAULT_TAG` (manual ignored suites only) |
 
 ```bash
 GEARS_TEST_PG_TAG=16-alpine cargo nextest run -p cf-gears-toolkit-db --features pg,integration

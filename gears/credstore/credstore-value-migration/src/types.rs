@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 
 use credstore_sdk::SecretType;
 use credstore_sdk::types::type_uuid;
+use toolkit_gts::gts_id;
 use uuid::Uuid;
 
 use crate::error::MigrationError;
@@ -28,43 +29,43 @@ use crate::error::MigrationError;
 pub const BUILTIN_V1: [(&str, &str); 10] = [
     (
         "generic",
-        "gts.cf.core.credstore.secret.v1~cf.core.credstore.generic.v1~",
+        gts_id!("cf.core.credstore.secret.v1~cf.core.credstore.generic.v1~"),
     ),
     (
         "api-key",
-        "gts.cf.core.credstore.secret.v1~cf.core.credstore.api_key.v1~",
+        gts_id!("cf.core.credstore.secret.v1~cf.core.credstore.api_key.v1~"),
     ),
     (
         "personal-token",
-        "gts.cf.core.credstore.secret.v1~cf.core.credstore.personal_token.v1~",
+        gts_id!("cf.core.credstore.secret.v1~cf.core.credstore.personal_token.v1~"),
     ),
     (
         "oauth2-client",
-        "gts.cf.core.credstore.secret.v1~cf.core.credstore.oauth2_client.v1~",
+        gts_id!("cf.core.credstore.secret.v1~cf.core.credstore.oauth2_client.v1~"),
     ),
     (
         "basic-auth",
-        "gts.cf.core.credstore.secret.v1~cf.core.credstore.basic_auth.v1~",
+        gts_id!("cf.core.credstore.secret.v1~cf.core.credstore.basic_auth.v1~"),
     ),
     (
         "bearer-token",
-        "gts.cf.core.credstore.secret.v1~cf.core.credstore.bearer_token.v1~",
+        gts_id!("cf.core.credstore.secret.v1~cf.core.credstore.bearer_token.v1~"),
     ),
     (
         "certificate",
-        "gts.cf.core.credstore.secret.v1~cf.core.credstore.certificate.v1~",
+        gts_id!("cf.core.credstore.secret.v1~cf.core.credstore.certificate.v1~"),
     ),
     (
         "ssh-key",
-        "gts.cf.core.credstore.secret.v1~cf.core.credstore.ssh_key.v1~",
+        gts_id!("cf.core.credstore.secret.v1~cf.core.credstore.ssh_key.v1~"),
     ),
     (
         "webhook-hmac",
-        "gts.cf.core.credstore.secret.v1~cf.core.credstore.webhook_hmac.v1~",
+        gts_id!("cf.core.credstore.secret.v1~cf.core.credstore.webhook_hmac.v1~"),
     ),
     (
         "connection-string",
-        "gts.cf.core.credstore.secret.v1~cf.core.credstore.connection_string.v1~",
+        gts_id!("cf.core.credstore.secret.v1~cf.core.credstore.connection_string.v1~"),
     ),
 ];
 
@@ -236,67 +237,75 @@ mod tests {
 
     const PINNED: [(&str, &str, &str, &str); 10] = [
         (
-            "gts.cf.core.credstore.secret.v1~cf.core.credstore.generic.v1~",
+            gts_id!("cf.core.credstore.secret.v1~cf.core.credstore.generic.v1~"),
             "2a8aac98-cf09-58ed-acd6-f599f35cb5bf",
-            "gts.cf.core.credstore.credential.v1~cf.core.credstore.generic.v1~",
+            gts_id!("cf.core.credstore.credential.v1~cf.core.credstore.generic.v1~"),
             "c57822de-3aae-58b7-b712-71d907c999e2",
         ),
         (
-            "gts.cf.core.credstore.secret.v1~cf.core.credstore.api_key.v1~",
+            gts_id!("cf.core.credstore.secret.v1~cf.core.credstore.api_key.v1~"),
             "789928f7-1999-51ee-90c2-43583fc3bc18",
-            "gts.cf.core.credstore.credential.v1~cf.core.credstore.api_key.v1~",
+            gts_id!("cf.core.credstore.credential.v1~cf.core.credstore.api_key.v1~"),
             "97a1787e-e008-5698-8f45-789feb911376",
         ),
         (
-            "gts.cf.core.credstore.secret.v1~cf.core.credstore.personal_token.v1~",
+            gts_id!("cf.core.credstore.secret.v1~cf.core.credstore.personal_token.v1~"),
             "658a4a8a-1d31-5b00-b0a3-699a99d283fd",
-            "gts.cf.core.credstore.credential.v1~cf.core.credstore.personal_token.v1~",
+            gts_id!("cf.core.credstore.credential.v1~cf.core.credstore.personal_token.v1~"),
             "121bc992-aa98-5dcb-9047-c768c12cda46",
         ),
         (
-            "gts.cf.core.credstore.secret.v1~cf.core.credstore.oauth2_client.v1~",
+            gts_id!("cf.core.credstore.secret.v1~cf.core.credstore.oauth2_client.v1~"),
             "2e278a08-c622-50c3-bd35-fb49d7cdb7c2",
-            "gts.cf.core.credstore.credential.v1~cf.core.credstore.oauth2_client.v1~",
+            gts_id!("cf.core.credstore.credential.v1~cf.core.credstore.oauth2_client.v1~"),
             "5398a328-de05-5518-bf6a-e6185353ec0a",
         ),
         (
-            "gts.cf.core.credstore.secret.v1~cf.core.credstore.basic_auth.v1~",
+            gts_id!("cf.core.credstore.secret.v1~cf.core.credstore.basic_auth.v1~"),
             "e2541e0a-d33a-591c-a3d7-114ead513ddc",
-            "gts.cf.core.credstore.credential.v1~cf.core.credstore.basic_auth.v1~",
+            gts_id!("cf.core.credstore.credential.v1~cf.core.credstore.basic_auth.v1~"),
             "af954d78-3a55-5c2c-b37e-4137e9f17d24",
         ),
         (
-            "gts.cf.core.credstore.secret.v1~cf.core.credstore.bearer_token.v1~",
+            gts_id!("cf.core.credstore.secret.v1~cf.core.credstore.bearer_token.v1~"),
             "6f7bc146-4571-559a-98d9-db7256bb7ee7",
-            "gts.cf.core.credstore.credential.v1~cf.core.credstore.bearer_token.v1~",
+            gts_id!("cf.core.credstore.credential.v1~cf.core.credstore.bearer_token.v1~"),
             "db4d4e80-f9f8-52d8-8907-9c79b2983a20",
         ),
         (
-            "gts.cf.core.credstore.secret.v1~cf.core.credstore.certificate.v1~",
+            gts_id!("cf.core.credstore.secret.v1~cf.core.credstore.certificate.v1~"),
             "5e29b286-7fbe-57b9-a802-e1fce4565fd7",
-            "gts.cf.core.credstore.credential.v1~cf.core.credstore.certificate.v1~",
+            gts_id!("cf.core.credstore.credential.v1~cf.core.credstore.certificate.v1~"),
             "382aa4a5-446e-5911-93f6-c6f9d08e76b0",
         ),
         (
-            "gts.cf.core.credstore.secret.v1~cf.core.credstore.ssh_key.v1~",
+            gts_id!("cf.core.credstore.secret.v1~cf.core.credstore.ssh_key.v1~"),
             "b68d3494-6144-5d65-9c56-08345e36c0d6",
-            "gts.cf.core.credstore.credential.v1~cf.core.credstore.ssh_key.v1~",
+            gts_id!("cf.core.credstore.credential.v1~cf.core.credstore.ssh_key.v1~"),
             "6b1be542-7fb1-5870-b4e0-91750a9cb173",
         ),
         (
-            "gts.cf.core.credstore.secret.v1~cf.core.credstore.webhook_hmac.v1~",
+            gts_id!("cf.core.credstore.secret.v1~cf.core.credstore.webhook_hmac.v1~"),
             "b06663cd-89b8-5ca5-8f50-4867cd44e827",
-            "gts.cf.core.credstore.credential.v1~cf.core.credstore.webhook_hmac.v1~",
+            gts_id!("cf.core.credstore.credential.v1~cf.core.credstore.webhook_hmac.v1~"),
             "cfd7c60c-3d9d-5f7d-af5a-6cb4160b0d05",
         ),
         (
-            "gts.cf.core.credstore.secret.v1~cf.core.credstore.connection_string.v1~",
+            gts_id!("cf.core.credstore.secret.v1~cf.core.credstore.connection_string.v1~"),
             "8291b7d8-ca0c-5e3a-aa60-ef7b9464e81a",
-            "gts.cf.core.credstore.credential.v1~cf.core.credstore.connection_string.v1~",
+            gts_id!("cf.core.credstore.credential.v1~cf.core.credstore.connection_string.v1~"),
             "00707b32-6f53-5809-b5bc-0112eb013234",
         ),
     ];
     const OLD_GENERIC_UUID: &str = "2a8aac98-cf09-58ed-acd6-f599f35cb5bf";
+    const V1_BASE: &str = gts_id!("cf.core.credstore.secret.v1~");
+    const V2_BASE: &str = gts_id!("cf.core.credstore.credential.v1~");
+    const OLD_GENERIC: &str = gts_id!("cf.core.credstore.secret.v1~cf.core.credstore.generic.v1~");
+    const OLD_X: &str = gts_id!("cf.core.credstore.secret.v1~example.app.creds.type_x.v1~");
+    const NEW_X: &str = gts_id!("cf.core.credstore.credential.v1~example.app.creds.type_x.v1~");
+    const NEW_Y: &str = gts_id!("cf.core.credstore.credential.v1~example.app.creds.type_y.v1~");
+    const OLD_Z: &str = gts_id!("cf.core.credstore.secret.v1~example.app.creds.type_z.v1~");
+    const NEW_W: &str = gts_id!("cf.core.credstore.credential.v1~example.app.creds.type_w.v1~");
 
     fn uuid(text: &str) -> Uuid {
         Uuid::parse_str(text).unwrap_or_else(|e| panic!("{text}: {e}"))
@@ -331,19 +340,13 @@ mod tests {
                 .find(|(name, _)| *name == descriptor.name)
                 .unwrap_or_else(|| panic!("{} has no v1 id", descriptor.name));
             assert_eq!(
-                descriptor
-                    .gts_id
-                    .replace("gts.cf.core.credstore.credential.v1~", ""),
-                old_id.replace("gts.cf.core.credstore.secret.v1~", ""),
+                descriptor.gts_id.replace(V2_BASE, ""),
+                old_id.replace(V1_BASE, ""),
                 "{}: the derived part differs",
                 descriptor.name
             );
-            assert!(
-                descriptor
-                    .gts_id
-                    .starts_with("gts.cf.core.credstore.credential.v1~")
-            );
-            assert!(old_id.starts_with("gts.cf.core.credstore.secret.v1~"));
+            assert!(descriptor.gts_id.starts_with(V2_BASE));
+            assert!(old_id.starts_with(V1_BASE));
         }
     }
 
@@ -358,38 +361,24 @@ mod tests {
 
     #[test]
     fn a_type_map_file_parses_with_comments_and_blank_lines() {
-        let text = "# own types\n\n  gts.cf.core.credstore.secret.v1~example.app.creds.type_x.v1~ = \
-                    gts.cf.core.credstore.credential.v1~example.app.creds.type_x.v1~  \n";
-        let pairs = parse_type_map(text).unwrap_or_else(|e| panic!("{e}"));
+        let text = format!("# own types\n\n  {OLD_X} = {NEW_X}  \n");
+        let pairs = parse_type_map(&text).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(pairs.len(), 1);
-        assert_eq!(
-            pairs[0].old,
-            type_uuid("gts.cf.core.credstore.secret.v1~example.app.creds.type_x.v1~")
-                .unwrap_or_default()
-        );
+        assert_eq!(pairs[0].old, type_uuid(OLD_X).unwrap_or_default());
         assert_ne!(pairs[0].old, pairs[0].new);
     }
 
     #[test]
     fn type_map_errors_name_the_line() {
-        let ok = "gts.cf.core.credstore.secret.v1~example.app.creds.type_x.v1~ = \
-                  gts.cf.core.credstore.credential.v1~example.app.creds.type_x.v1~";
+        let ok = format!("{OLD_X} = {NEW_X}");
         let cases = [
-            ("no equals sign\n", "line 1"),
-            ("# c\nnot-a-gts-id = also-not\n", "line 2"),
-            (
-                "gts.cf.core.credstore.secret.v1~cf.core.credstore.generic.v1~ = \
-                 gts.cf.core.credstore.credential.v1~example.app.creds.type_y.v1~\n",
-                "built-in",
-            ),
-            (
-                "gts.cf.core.credstore.secret.v1~example.app.creds.type_z.v1~ = \
-                 gts.cf.core.credstore.secret.v1~example.app.creds.type_z.v1~\n",
-                "itself",
-            ),
+            ("no equals sign\n".to_owned(), "line 1"),
+            ("# c\nnot-a-gts-id = also-not\n".to_owned(), "line 2"),
+            (format!("{OLD_GENERIC} = {NEW_Y}\n"), "built-in"),
+            (format!("{OLD_Z} = {OLD_Z}\n"), "itself"),
         ];
         for (text, needle) in cases {
-            let e = parse_type_map(text).unwrap_err().to_string();
+            let e = parse_type_map(&text).unwrap_err().to_string();
             assert!(e.contains(needle), "{needle} not in {e}");
         }
         let twice = format!("{ok}\n{ok}\n");
@@ -398,21 +387,15 @@ mod tests {
             e.contains("line 2") && e.contains("already mapped on line 1"),
             "{e}"
         );
-        let chain = format!(
-            "{ok}\ngts.cf.core.credstore.credential.v1~example.app.creds.type_x.v1~ = \
-             gts.cf.core.credstore.credential.v1~example.app.creds.type_w.v1~\n"
-        );
+        let chain = format!("{ok}\n{NEW_X} = {NEW_W}\n");
         let e = parse_type_map(&chain).unwrap_err().to_string();
         assert!(e.contains("line 2") && e.contains("line 1"), "{e}");
     }
 
     #[test]
     fn a_type_is_resolved_by_its_uuid() {
-        let pairs = parse_type_map(
-            "gts.cf.core.credstore.secret.v1~example.app.creds.type_x.v1~ = \
-             gts.cf.core.credstore.credential.v1~example.app.creds.type_x.v1~\n",
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
+        let pairs =
+            parse_type_map(&format!("{OLD_X} = {NEW_X}\n")).unwrap_or_else(|e| panic!("{e}"));
         let map = TypeMap::new(pairs.clone());
         let builtin = builtin_pairs();
         assert_eq!(
