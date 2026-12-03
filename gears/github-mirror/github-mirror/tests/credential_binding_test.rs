@@ -17,12 +17,14 @@ use github_mirror::domain::error::DomainError;
 use github_mirror::domain::local_client::LocalClient;
 use github_mirror::domain::ports::credentials::GithubCredentials;
 use github_mirror::domain::ports::github::{FetchedRepository, ForceMode, GithubPort};
-use github_mirror::domain::repo::{ListingFilter, PageWindow};
+use github_mirror::domain::repo::{ListingFilter, PageWindow, RepoSyncStatusRepository};
 use github_mirror::domain::service::{Service, SyncRequest};
+use github_mirror::infra::storage::sea_orm_repo::SeaOrmRepoSyncStatusRepository;
 use github_mirror_sdk::{CredentialRef, GithubMirrorClientV1, SyncOptions};
 use toolkit::api::OpenApiRegistryImpl;
+use toolkit_db::{DBProvider, Db, DbError};
 use toolkit_odata::ODataQuery;
-use toolkit_security::SecurityContext;
+use toolkit_security::{AccessScope, SecurityContext};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -90,9 +92,13 @@ impl GithubCredentials for FakeCredentials {
 
 /// A service whose own client, which has no token, sees `anonymous`, with `credentials`.
 async fn service_with(credentials: Arc<FakeCredentials>) -> Arc<Service> {
+    service_over(common::inmem_db().await, credentials)
+}
+
+fn service_over(db: Db, credentials: Arc<FakeCredentials>) -> Arc<Service> {
     Arc::new(
         common::build_service(
-            common::inmem_db().await,
+            db,
             "https://api.github.com",
             github_seeing("anonymous"),
             common::enforcer(),
@@ -386,6 +392,46 @@ async fn a_sync_stopped_before_discovery_resumes_with_the_credential_it_named() 
     assert_eq!(
         credentials.asked(),
         vec![credential(tenant, "github"), credential(tenant, "github")]
+    );
+}
+
+#[tokio::test]
+async fn a_resume_does_not_replace_a_binding_written_after_it_picked_its_credential() {
+    let tenant = Uuid::new_v4();
+    let credentials =
+        Arc::new(FakeCredentials::default().with(tenant, "github", github_seeing("A")));
+    let db = common::inmem_db().await;
+    let service = service_over(db.clone(), Arc::clone(&credentials));
+    let mut pump = common::SyncPump::take(&service).await;
+    let ctx = common::caller_in(tenant);
+
+    service
+        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential(tenant, "github"))
+        .await
+        .unwrap();
+    assert_eq!(pump.interrupt(&service).await, 1);
+    service
+        .resume_incomplete_syncs(&ctx, None, ForceMode::None)
+        .await
+        .unwrap();
+
+    let bound_meanwhile =
+        SeaOrmRepoSyncStatusRepository::new(Arc::new(DBProvider::<DbError>::new(db)))
+            .save_credential_key(
+                &AccessScope::for_tenant(tenant),
+                &format!("{OWNER}/{NAME}"),
+                Some("newer"),
+                false,
+            )
+            .await
+            .unwrap();
+    assert!(bound_meanwhile, "another sync binds the repository first");
+    assert_eq!(pump.drain(&service).await, 1);
+
+    assert_eq!(
+        bound_key(&service, &ctx).await.as_deref(),
+        Some("newer"),
+        "the resume must not put its older credential over the newer binding"
     );
 }
 

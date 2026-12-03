@@ -1657,7 +1657,7 @@ pub struct RepoSyncStatusRecord {
     /// The credential-store key the last accepted sync reads with, saved
     /// when it is accepted; a resume uses it while `credential_key` is
     /// still `None` (gears-rust#6210).
-    pub requested_credential_key: Option<String>,
+    pub credential_key_pending: Option<String>,
 }
 
 #[async_trait]
@@ -1685,13 +1685,15 @@ pub trait RepoSyncStatusRepository: Send + Sync {
     ) -> Result<bool, DomainError>;
 
     /// Bind the repository to the credential that read it (`None`: no
-    /// credential). Only that column changes. `false` when the scope
-    /// sees no row for the repository, so nothing was bound.
-    async fn bind_credential(
+    /// credential). Only that column changes. With `only_if_empty`, only a
+    /// row whose `credential_key` is still `None` changes. `false` when no
+    /// row changed, so nothing was bound.
+    async fn save_credential_key(
         &self,
         scope: &AccessScope,
         repo_full_name: &str,
         credential_key: Option<&str>,
+        only_if_empty: bool,
     ) -> Result<bool, DomainError>;
 
     /// Every repository the scope can see in slug order, optionally narrowed

@@ -867,7 +867,7 @@ pub mod repo_sync_status {
         /// Credential-store key the last accepted sync reads with, written
         /// when it is accepted, so a resume finds it before Discovery has
         /// bound it (gears-rust#6210).
-        pub requested_credential_key: Option<String>,
+        pub credential_key_pending: Option<String>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

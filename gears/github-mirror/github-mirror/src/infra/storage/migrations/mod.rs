@@ -4,7 +4,7 @@ use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseBackend};
 pub mod m0001_initial;
 pub mod m0002_artifacts;
 pub mod m0003_credential_binding;
-pub mod m0004_requested_credential;
+pub mod m0004_credential_key_pending;
 
 async fn run_schema(
     manager: &SchemaManager<'_>,
@@ -51,7 +51,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0001_initial::Migration),
             Box::new(m0002_artifacts::Migration),
             Box::new(m0003_credential_binding::Migration),
-            Box::new(m0004_requested_credential::Migration),
+            Box::new(m0004_credential_key_pending::Migration),
         ]
     }
 }

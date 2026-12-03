@@ -234,6 +234,9 @@ pub struct CredentialBinding {
     pub scope: AccessScope,
     /// The credential-store key the repository is bound to.
     pub key: String,
+    /// Bind only while the repository is unbound, leaving a binding another
+    /// sync wrote meanwhile (gears-rust#6210).
+    pub only_if_empty: bool,
 }
 
 impl CredentialBinding {
@@ -243,19 +246,24 @@ impl CredentialBinding {
     /// As the run-status table answers, and `Internal` when it holds no row
     /// for the repository: the sync was claimed with one, so a missing row
     /// is a bug or a concurrent delete, and the run must not go on as if the
-    /// repository were bound.
+    /// repository were bound. With `only_if_empty`, no row changed means
+    /// another sync bound the repository meanwhile, and its binding stays.
     pub async fn write(&self, repo_full_name: &str) -> Result<(), DomainError> {
         let bound = self
             .repo_sync_status
-            .bind_credential(&self.scope, repo_full_name, Some(&self.key))
+            .save_credential_key(
+                &self.scope,
+                repo_full_name,
+                Some(&self.key),
+                self.only_if_empty,
+            )
             .await?;
-        if bound {
-            Ok(())
-        } else {
-            Err(DomainError::internal(format!(
-                "no run status for {repo_full_name} to bind its credential to"
-            )))
+        if bound || self.only_if_empty {
+            return Ok(());
         }
+        Err(DomainError::internal(format!(
+            "no run status for {repo_full_name} to bind its credential to"
+        )))
     }
 }
 

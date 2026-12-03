@@ -1,4 +1,4 @@
-//! The nullable `requested_credential_key` column on `gm_repo_sync_status`
+//! The nullable `credential_key_pending` column on `gm_repo_sync_status`
 //! (gears-rust#6210).
 
 use sea_orm_migration::prelude::*;
@@ -8,7 +8,7 @@ use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseBackend};
 pub struct Migration;
 
 const TABLE: &str = "gm_repo_sync_status";
-const COLUMN: &str = "requested_credential_key";
+const COLUMN: &str = "credential_key_pending";
 
 fn column_type(backend: DatabaseBackend) -> Result<&'static str, DbErr> {
     match backend {

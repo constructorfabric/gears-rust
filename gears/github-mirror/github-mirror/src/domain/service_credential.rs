@@ -15,9 +15,10 @@
 //! credential, a resume included, keeps using the bound one, so a repository
 //! a tenant bound to its own credential is never read without it. A
 //! repository not bound yet uses the credential the last accepted sync asked
-//! for (`gm_repo_sync_status.requested_credential_key`), so a sync stopped
-//! before Discovery resumes with it (gears-rust#6210); one that never had a
-//! credential syncs without a token.
+//! for (`gm_repo_sync_status.credential_key_pending`), so a sync stopped
+//! before Discovery resumes with it (gears-rust#6210), and binds it only
+//! while no other sync has bound the repository meanwhile; one that never had
+//! a credential syncs without a token.
 
 use std::sync::Arc;
 
@@ -44,6 +45,9 @@ pub struct SyncCredential {
     /// stopped before Discovery. A credential taken from the repository's
     /// binding is already saved and is not written again.
     pub(crate) named_by_request: bool,
+    /// Whether it was taken from `credential_key_pending`: Discovery then
+    /// binds it only while the repository is still unbound.
+    pub(crate) from_pending_key: bool,
 }
 
 /// Only the reference is shown: the client holds the token.
@@ -115,7 +119,7 @@ impl Service {
             credential.named_by_request = true;
             return Ok(credential);
         }
-        let Some((key, named_by_request)) = self
+        let Some((key, from_pending_key)) = self
             .find_credential_key(&scopes.repo_status, repo_full_name)
             .await?
         else {
@@ -126,7 +130,8 @@ impl Service {
             key,
         };
         let mut credential = self.named_credential(ctx, Some(reference)).await?;
-        credential.named_by_request = named_by_request;
+        credential.named_by_request = from_pending_key;
+        credential.from_pending_key = from_pending_key;
         Ok(credential)
     }
 
@@ -159,6 +164,7 @@ impl Service {
             reference: Some(reference),
             github: Some(github),
             named_by_request: false,
+            from_pending_key: false,
         })
     }
 
@@ -176,7 +182,7 @@ impl Service {
         Ok(match status.credential_key {
             Some(bound) => Some((bound, false)),
             None => status
-                .requested_credential_key
+                .credential_key_pending
                 .map(|requested| (requested, true)),
         })
     }
@@ -199,16 +205,17 @@ impl Service {
         ctx: &SecurityContext,
         credential: Option<&SyncCredential>,
     ) -> Result<Option<CredentialBinding>, DomainError> {
-        let Some(key) = credential
-            .filter(|credential| credential.named_by_request)
-            .and_then(SyncCredential::key)
-        else {
+        let Some(credential) = credential.filter(|credential| credential.named_by_request) else {
+            return Ok(None);
+        };
+        let Some(key) = credential.key() else {
             return Ok(None);
         };
         Ok(Some(CredentialBinding {
             repo_sync_status: Arc::clone(&self.repo_sync_status),
             scope: self.repo_status_scope(ctx, actions::UPSERT).await?,
             key: key.to_owned(),
+            only_if_empty: credential.from_pending_key,
         }))
     }
 }
@@ -270,6 +277,7 @@ mod tests {
             }),
             github: None,
             named_by_request: true,
+            from_pending_key: false,
         };
 
         let shown = format!("{credential:?}");

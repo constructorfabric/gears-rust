@@ -238,10 +238,10 @@ async fn the_credential_binding_columns_come_and_go_with_their_migration() {
     }
     assert!(
         manager
-            .has_column("gm_repo_sync_status", "requested_credential_key")
+            .has_column("gm_repo_sync_status", "credential_key_pending")
             .await
             .unwrap(),
-        "gm_repo_sync_status.requested_credential_key must exist after up()"
+        "gm_repo_sync_status.credential_key_pending must exist after up()"
     );
 
     Migrator::down(&conn, Some(1))
@@ -249,10 +249,10 @@ async fn the_credential_binding_columns_come_and_go_with_their_migration() {
         .expect("m0004 must roll back");
     assert!(
         !manager
-            .has_column("gm_repo_sync_status", "requested_credential_key")
+            .has_column("gm_repo_sync_status", "credential_key_pending")
             .await
             .unwrap(),
-        "gm_repo_sync_status.requested_credential_key must be gone after m0004's down()"
+        "gm_repo_sync_status.credential_key_pending must be gone after m0004's down()"
     );
     assert!(
         manager

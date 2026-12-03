@@ -3986,7 +3986,7 @@ impl Service {
         session_id: Uuid,
         status: RepoRunStatus,
         synced_at: Option<String>,
-        requested_credential_key: Option<&str>,
+        credential_key_pending: Option<&str>,
     ) -> Result<(), DomainError> {
         let tenant_id = ctx.subject_tenant_id();
 
@@ -4003,7 +4003,7 @@ impl Service {
             last_synced_at: synced_at
                 .or_else(|| previous.as_ref().and_then(|p| p.last_synced_at.clone())),
             credential_key: previous.and_then(|p| p.credential_key),
-            requested_credential_key: requested_credential_key.map(ToOwned::to_owned),
+            credential_key_pending: credential_key_pending.map(ToOwned::to_owned),
         };
         self.repo_sync_status
             .upsert(scope, tenant_id, record)
