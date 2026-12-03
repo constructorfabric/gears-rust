@@ -864,6 +864,10 @@ pub mod repo_sync_status {
         /// Credential-store key of the credential that last read the
         /// repository, in this row's tenant; `NULL` when no credential read it.
         pub credential_key: Option<String>,
+        /// The candidate: credential-store key a sync named, written when it
+        /// is accepted and cleared once Discovery binds it, so a resume
+        /// finds it before Discovery has bound it (gears-rust#6210).
+        pub credential_key_pending: Option<String>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

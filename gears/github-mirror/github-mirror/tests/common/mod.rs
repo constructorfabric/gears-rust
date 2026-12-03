@@ -699,6 +699,16 @@ impl SyncPump {
         ran
     }
 
+    /// Drop every queued job before it starts, as the pool does at shutdown.
+    pub async fn interrupt(&mut self, service: &ConcreteService) -> usize {
+        let mut dropped = 0;
+        while let Ok(job) = self.rx.try_recv() {
+            service.interrupt_unstarted_job(job).await;
+            dropped += 1;
+        }
+        dropped
+    }
+
     /// Run every queued job under `cancel`, so a test can interrupt a sync.
     pub async fn drain_under(
         &mut self,

@@ -236,10 +236,35 @@ async fn the_credential_binding_columns_come_and_go_with_their_migration() {
             "{table}.credential_key must exist after up()"
         );
     }
+    assert!(
+        manager
+            .has_column("gm_repo_sync_status", "credential_key_pending")
+            .await
+            .unwrap(),
+        "gm_repo_sync_status.credential_key_pending must exist after up()"
+    );
 
     Migrator::down(&conn, Some(1))
         .await
-        .expect("the last migration must roll back");
+        .expect("m0004 must roll back");
+    assert!(
+        !manager
+            .has_column("gm_repo_sync_status", "credential_key_pending")
+            .await
+            .unwrap(),
+        "gm_repo_sync_status.credential_key_pending must be gone after m0004's down()"
+    );
+    assert!(
+        manager
+            .has_column("gm_repo_sync_status", "credential_key")
+            .await
+            .unwrap(),
+        "m0004's down() must leave m0003's column"
+    );
+
+    Migrator::down(&conn, Some(1))
+        .await
+        .expect("m0003 must roll back");
     for table in ["gm_repo_sync_status", "gm_active_syncs"] {
         assert!(
             !manager.has_column(table, "credential_key").await.unwrap(),

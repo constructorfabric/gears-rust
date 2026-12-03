@@ -7,14 +7,19 @@
 //! with that token only: a token that cannot read the repository fails the
 //! sync, and no other token is tried.
 //!
-//! A sync whose Discovery read the repository binds it to the credential its
-//! request named (`gm_repo_sync_status.credential_key`) before any later phase
-//! runs; a binding that cannot be written fails the sync. A sync that took its
-//! credential from the binding writes nothing, so a run that started before a
-//! newer binding cannot put the older one back. A later sync that names no
-//! credential, a resume included, keeps using the bound one, so a repository
-//! a tenant bound to its own credential is never read without it. A
-//! repository that was never bound syncs without a token.
+//! A credential a request names is the repository's candidate
+//! (`gm_repo_sync_status.credential_key_pending`) until Discovery has read the
+//! repository with it. Discovery then binds it
+//! (`gm_repo_sync_status.credential_key`) and clears the candidate before any
+//! later phase runs; a binding that cannot be written fails the sync. A sync
+//! that took its credential from the binding writes nothing, so a run that
+//! started before a newer binding cannot put the older one back. A later sync
+//! that names no credential keeps using the bound one, so a repository a
+//! tenant bound to its own credential is never read without it, and one not
+//! bound syncs without a token, so a secret GitHub refused is not tried again.
+//! A resume tests the candidate first, so a sync stopped before Discovery
+//! resumes with the credential it named, a switch to a new one included
+//! (gears-rust#6210), and binds it only while it is still the candidate.
 
 use std::sync::Arc;
 
@@ -37,9 +42,13 @@ pub struct SyncCredential {
     pub reference: Option<CredentialRef>,
     /// The client that reads with it; `None` for the service's own client.
     pub(crate) github: Option<Arc<dyn GithubPort>>,
-    /// Whether the sync's request named it. A credential taken from the
-    /// repository's binding is already saved and is not written again.
+    /// Whether a sync's request named it, this one's or that of a sync
+    /// stopped before Discovery: it is the candidate Discovery binds. A
+    /// credential taken from the repository's binding is already saved and
+    /// is not written again.
     pub(crate) named_by_request: bool,
+    /// Whether a resume took it from `credential_key_pending`.
+    pub(crate) from_pending_key: bool,
 }
 
 /// Only the reference is shown: the client holds the token.
@@ -57,6 +66,20 @@ impl SyncCredential {
     #[must_use]
     pub fn key(&self) -> Option<&str> {
         self.reference.as_ref().map(|r| r.key.as_str())
+    }
+
+    /// What `credential_key_pending` holds once this sync is accepted, given
+    /// the `current` candidate: the key the request names; for a resume, the
+    /// candidate as it stands, so one another sync bound or replaced
+    /// meanwhile is not put back; else none.
+    pub(crate) fn pending_key(&self, current: Option<String>) -> Option<String> {
+        if self.from_pending_key {
+            current
+        } else if self.named_by_request {
+            self.key().map(ToOwned::to_owned)
+        } else {
+            None
+        }
     }
 }
 
@@ -90,9 +113,9 @@ impl Service {
     }
 
     /// The credential a sync of `repo_full_name` reads with: the one the
-    /// request names, else the one the repository is bound to, else no
-    /// token. A named or bound credential is read from the store now, once
-    /// for this sync.
+    /// request names; for a `resume`, the candidate the stopped sync named;
+    /// else the one the repository is bound to; else no token. A named or
+    /// saved credential is read from the store now, once for this sync.
     ///
     /// # Errors
     /// `Validation` when the reference names another tenant or a secret the
@@ -105,20 +128,27 @@ impl Service {
         scopes: &EnqueueScopes,
         repo_full_name: &str,
         requested: Option<CredentialRef>,
+        resume: bool,
     ) -> Result<SyncCredential, DomainError> {
         if requested.is_some() {
             let mut credential = self.named_credential(ctx, requested).await?;
             credential.named_by_request = true;
             return Ok(credential);
         }
-        let bound = self
-            .bound_credential(&scopes.repo_status, repo_full_name)
+        let Some((key, from_pending_key)) = self
+            .find_credential_key(&scopes.repo_status, repo_full_name, resume)
             .await?
-            .map(|key| CredentialRef {
-                tenant_id: ctx.subject_tenant_id(),
-                key,
-            });
-        self.named_credential(ctx, bound).await
+        else {
+            return Ok(SyncCredential::default());
+        };
+        let reference = CredentialRef {
+            tenant_id: ctx.subject_tenant_id(),
+            key,
+        };
+        let mut credential = self.named_credential(ctx, Some(reference)).await?;
+        credential.named_by_request = from_pending_key;
+        credential.from_pending_key = from_pending_key;
+        Ok(credential)
     }
 
     /// The credential `reference` names, read from the store now; the
@@ -150,20 +180,26 @@ impl Service {
             reference: Some(reference),
             github: Some(github),
             named_by_request: false,
+            from_pending_key: false,
         })
     }
 
-    /// The credential key the repository is bound to in the caller's tenant.
-    async fn bound_credential(
+    /// The credential key saved for the repository in the caller's tenant:
+    /// for a `resume`, the candidate, which Discovery still has to bind
+    /// (`true`); else the bound one.
+    async fn find_credential_key(
         &self,
         scope: &AccessScope,
         repo_full_name: &str,
-    ) -> Result<Option<String>, DomainError> {
-        Ok(self
-            .repo_sync_status
-            .find(scope, repo_full_name)
-            .await?
-            .and_then(|status| status.credential_key))
+        resume: bool,
+    ) -> Result<Option<(String, bool)>, DomainError> {
+        let Some(status) = self.repo_sync_status.find(scope, repo_full_name).await? else {
+            return Ok(None);
+        };
+        Ok(match status.credential_key_pending.filter(|_| resume) {
+            Some(candidate) => Some((candidate, true)),
+            None => status.credential_key.map(|bound| (bound, false)),
+        })
     }
 
     /// The client a sync reads GitHub with.
@@ -184,10 +220,10 @@ impl Service {
         ctx: &SecurityContext,
         credential: Option<&SyncCredential>,
     ) -> Result<Option<CredentialBinding>, DomainError> {
-        let Some(key) = credential
-            .filter(|credential| credential.named_by_request)
-            .and_then(SyncCredential::key)
-        else {
+        let Some(credential) = credential.filter(|credential| credential.named_by_request) else {
+            return Ok(None);
+        };
+        let Some(key) = credential.key() else {
             return Ok(None);
         };
         Ok(Some(CredentialBinding {
@@ -255,6 +291,7 @@ mod tests {
             }),
             github: None,
             named_by_request: true,
+            from_pending_key: false,
         };
 
         let shown = format!("{credential:?}");

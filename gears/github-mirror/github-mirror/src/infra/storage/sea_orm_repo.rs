@@ -5880,6 +5880,7 @@ fn repo_sync_status_active_model(
         last_session_id: ActiveValue::Set(r.last_session_id),
         last_synced_at: ActiveValue::Set(r.last_synced_at.clone()),
         credential_key: ActiveValue::Set(r.credential_key.clone()),
+        credential_key_pending: ActiveValue::Set(r.credential_key_pending.clone()),
     }
 }
 
@@ -5894,6 +5895,7 @@ impl TryFrom<repo_sync_status::Model> for RepoSyncStatusRecord {
             last_session_id: m.last_session_id,
             last_synced_at: m.last_synced_at,
             credential_key: m.credential_key,
+            credential_key_pending: m.credential_key_pending,
         })
     }
 }
@@ -5917,6 +5919,7 @@ impl RepoSyncStatusRepository for SeaOrmRepoSyncStatusRepository {
             repo_sync_status::Column::LastSessionId,
             repo_sync_status::Column::LastSyncedAt,
             repo_sync_status::Column::CredentialKey,
+            repo_sync_status::Column::CredentialKeyPending,
         ])
         .map_err(map_scope_error)?;
 
@@ -5984,11 +5987,11 @@ impl RepoSyncStatusRepository for SeaOrmRepoSyncStatusRepository {
         Ok(result.rows_affected > 0)
     }
 
-    async fn bind_credential(
+    async fn save_credential_key(
         &self,
         scope: &AccessScope,
         repo_full_name: &str,
-        credential_key: Option<&str>,
+        credential_key: &str,
     ) -> Result<bool, DomainError> {
         let conn = self.db.conn()?;
         let result = RepoSyncStatusEntity::update_many()
@@ -5996,11 +5999,16 @@ impl RepoSyncStatusRepository for SeaOrmRepoSyncStatusRepository {
             .scope_with(scope)
             .filter(
                 sea_orm::Condition::all()
-                    .add(repo_sync_status::Column::RepoFullName.eq(repo_full_name)),
+                    .add(repo_sync_status::Column::RepoFullName.eq(repo_full_name))
+                    .add(repo_sync_status::Column::CredentialKeyPending.eq(credential_key)),
             )
             .col_expr(
                 repo_sync_status::Column::CredentialKey,
-                Expr::value(credential_key.map(ToOwned::to_owned)),
+                Expr::value(credential_key.to_owned()),
+            )
+            .col_expr(
+                repo_sync_status::Column::CredentialKeyPending,
+                Expr::value(Option::<String>::None),
             )
             .exec(&conn)
             .await
