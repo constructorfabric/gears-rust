@@ -1,6 +1,7 @@
 //! Domain errors for the license resolver gear.
 
 use license_resolver_sdk::{FieldViolation, LicenseResolverError};
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_macros::domain_model;
 
 /// Internal domain errors.
@@ -37,6 +38,12 @@ pub enum DomainError {
     #[error("unauthorized")]
     Unauthorized,
 
+    /// Types-registry refused the caller of a tenant-plane check (401 or 403).
+    /// The caller gets the registry's refusal as it answered it, as other
+    /// gears return a refusal of their request's caller.
+    #[error("types registry refused the caller: {0}")]
+    RegistryRefusedCaller(CanonicalError),
+
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -62,6 +69,19 @@ impl DomainError {
             )),
             LicenseResolverError::Internal(reason) => Self::Internal(reason),
             other => Self::Internal(format!("plugin '{instance_id}' failed: {other}")),
+        }
+    }
+}
+
+impl DomainError {
+    /// The canonical answer of the public contracts: a registry refusal of the
+    /// caller as the registry answered it, everything else through
+    /// [`LicenseResolverError`].
+    #[must_use]
+    pub fn into_canonical(self) -> CanonicalError {
+        match self {
+            Self::RegistryRefusedCaller(refusal) => refusal,
+            other => LicenseResolverError::from(other).into(),
         }
     }
 }
@@ -98,7 +118,10 @@ impl From<DomainError> for LicenseResolverError {
             DomainError::ContractUnusable { type_id, reason } => Self::Internal(format!(
                 "registered contract '{type_id}' is unusable: {reason}"
             )),
-            DomainError::Unauthorized => Self::Unauthorized,
+            // The SDK error has no 401: the local client answers a registry
+            // refusal itself (`DomainError::into_canonical`); this is the
+            // fallback.
+            DomainError::Unauthorized | DomainError::RegistryRefusedCaller(_) => Self::Unauthorized,
             DomainError::Internal(reason) => Self::Internal(reason),
         }
     }

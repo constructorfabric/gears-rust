@@ -27,7 +27,7 @@ use types_registry_sdk::{
 use uuid::Uuid;
 
 use super::error::DomainError;
-use super::ports::{CheckOutcome, LicenseMetrics, ViolationKind};
+use super::ports::{CheckOutcome, LicenseMetrics, RegistryCaller, ViolationKind};
 use super::principal::PrincipalMapper;
 use super::validation::ContractValidator;
 
@@ -97,7 +97,8 @@ impl Service {
         &self,
         request: LicenseCheckRequest,
     ) -> Result<LicenseDecision, DomainError> {
-        self.check(request, Instant::now()).await
+        self.check(RegistryCaller::Platform, request, Instant::now())
+            .await
     }
 
     /// [`is_licensed`](Self::is_licensed) with the resolver latency measured
@@ -111,13 +112,14 @@ impl Service {
     )]
     async fn check(
         &self,
+        caller: RegistryCaller<'_>,
         request: LicenseCheckRequest,
         started: Instant,
     ) -> Result<LicenseDecision, DomainError> {
         // Validation gates selection: a non-conforming request is refused on its
         // own terms, so the answer cannot depend on a backend being reachable.
         // The label is owned because the delegated call takes `request`.
-        let (label, selected) = match self.validator.validate(&request).await {
+        let (label, selected) = match self.validator.validate(caller, &request).await {
             Ok(()) => (
                 request.resource.gts_type.as_ref().to_owned(),
                 self.select_plugin().await,
@@ -170,9 +172,13 @@ impl Service {
     /// # Errors
     ///
     /// [`DomainError::TypesRegistryUnavailable`] when the mapping cannot be
-    /// determined, otherwise as [`is_licensed`](Self::is_licensed).
+    /// determined, [`DomainError::RegistryRefusedCaller`] when types-registry
+    /// refuses a request's caller, otherwise as [`is_licensed`](Self::is_licensed).
+    /// Types-registry is read as `caller`; the plugin is selected as the
+    /// platform either way.
     pub async fn is_principal_licensed(
         &self,
+        caller: RegistryCaller<'_>,
         tenant_id: Uuid,
         principal: PrincipalSubject,
         resource: Resource,
@@ -186,7 +192,7 @@ impl Service {
         let subject_type = if principal_id.is_nil() || tenant_id.is_nil() {
             Ok(None)
         } else {
-            self.principals.subject_type(&principal_type).await
+            self.principals.subject_type(caller, &principal_type).await
         };
         if !matches!(subject_type, Ok(Some(_))) {
             self.metrics
@@ -205,6 +211,7 @@ impl Service {
         };
         let result = self
             .check(
+                caller,
                 LicenseCheckRequest::new(tenant_id, subject, resource, context),
                 started,
             )

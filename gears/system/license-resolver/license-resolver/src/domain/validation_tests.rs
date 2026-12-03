@@ -25,7 +25,7 @@ async fn violations_of(
     validator: &ContractValidator,
     req: &LicenseCheckRequest,
 ) -> Vec<FieldViolation> {
-    match validator.validate(req).await {
+    match validator.validate(RegistryCaller::Platform, req).await {
         Err(DomainError::ContractViolation { violations }) => violations,
         other => panic!("expected ContractViolation, got: {other:?}"),
     }
@@ -44,7 +44,9 @@ fn find<'a>(violations: &'a [FieldViolation], reason: &str) -> &'a FieldViolatio
 
 #[tokio::test]
 async fn conforming_request_passes() {
-    let result = conforming_validator().validate(&conforming_request()).await;
+    let result = conforming_validator()
+        .validate(RegistryCaller::Platform, &conforming_request())
+        .await;
     assert!(result.is_ok(), "expected Ok, got: {result:?}");
 }
 
@@ -60,7 +62,9 @@ async fn both_identity_forms_pass() {
             json!({ "model_vendor": "openai", "model_name": "gpt-4o" }),
         ),
     );
-    let result = conforming_validator().validate(&req).await;
+    let result = conforming_validator()
+        .validate(RegistryCaller::Platform, &req)
+        .await;
     assert!(result.is_ok(), "id-less check must validate: {result:?}");
 }
 
@@ -69,7 +73,7 @@ async fn each_contract_is_resolved_once_per_check() {
     let registry = Arc::new(FakeContractRegistry::with_test_contracts());
     let validator = ContractValidator::new(registry.clone());
     validator
-        .validate(&conforming_request())
+        .validate(RegistryCaller::Platform, &conforming_request())
         .await
         .expect("conforming request");
     assert_eq!(registry.calls(), 2, "one lookup per contract object");
@@ -231,7 +235,7 @@ async fn subject_derived_from_an_admitted_type_is_admitted() {
             json!({ "model_vendor": "openai", "model_name": "gpt-4o" }),
         ),
     );
-    let result = validator.validate(&req).await;
+    let result = validator.validate(RegistryCaller::Platform, &req).await;
     assert!(
         result.is_ok(),
         "derived subject must be admitted: {result:?}"
@@ -283,7 +287,7 @@ async fn malformed_admitted_subjects_trait_is_catalog_drift() {
     let validator =
         validator(FakeContractRegistry::new().with_contracts([user_subject_schema(), drifted]));
     let err = validator
-        .validate(&conforming_request())
+        .validate(RegistryCaller::Platform, &conforming_request())
         .await
         .expect_err("a drifted trait must not pass");
     assert!(
@@ -311,7 +315,7 @@ fn admitted_subjects_trait_matches_the_published_base() {
 async fn registry_unavailable_is_not_a_violation() {
     let validator = validator(FakeContractRegistry::failing(FailureKind::Unavailable));
     let err = validator
-        .validate(&conforming_request())
+        .validate(RegistryCaller::Platform, &conforming_request())
         .await
         .expect_err("an unreachable registry must fail the check");
     assert!(
@@ -405,7 +409,7 @@ async fn uncompilable_contract_schema_is_catalog_drift() {
     let validator =
         validator(FakeContractRegistry::new().with_contracts([user_subject_schema(), drifted]));
     let err = validator
-        .validate(&conforming_request())
+        .validate(RegistryCaller::Platform, &conforming_request())
         .await
         .expect_err("an uncompilable schema must not pass");
     assert!(
@@ -447,7 +451,7 @@ async fn non_string_admitted_subjects_entry_is_catalog_drift() {
     let validator =
         validator(FakeContractRegistry::new().with_contracts([user_subject_schema(), drifted]));
     let err = validator
-        .validate(&conforming_request())
+        .validate(RegistryCaller::Platform, &conforming_request())
         .await
         .expect_err("a non-string entry must not pass");
     assert!(

@@ -12,7 +12,12 @@ TR_SDK = cargo(crate_name = "cf-gears-types-registry-sdk", lib = "types_registry
 
 gear(
     deps = ["authz-resolver", "tenant-resolver"],
-    consumes = [consume(contract = "PlatformTypesRegistryApi", rust = "types_registry_sdk::PlatformTypesRegistryApi", sdk = TR_SDK)],
+    # The start check reads the registry as the platform; a grant request reads
+    # its types as the request's caller.
+    consumes = [
+        consume(contract = "PlatformTypesRegistryApi", rust = "types_registry_sdk::PlatformTypesRegistryApi", sdk = TR_SDK),
+        consume(contract = "TypesRegistryApi", rust = "types_registry_sdk::TypesRegistryApi", sdk = TR_SDK),
+    ],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/system/license-enforcement/license-enforcement"),
     maturity = "preview",
     implementation = "in-progress",

@@ -16,7 +16,7 @@ use toolkit_macros::domain_model;
 use types_registry_sdk::TypeSchema;
 
 use super::error::DomainError;
-use super::ports::{ContractRegistry, ContractRegistryError};
+use super::ports::{ContractRegistry, ContractRegistryError, RegistryCaller};
 
 /// Trait key a derived Resource contract declares its admitted Subject contracts
 /// under. Mirrors the `admitted_subjects` field of the SDK's `ResourceTraits`.
@@ -81,20 +81,27 @@ impl ContractValidator {
     /// - [`DomainError::TypesRegistryUnavailable`] — a contract could not be
     ///   resolved, so conformance cannot be determined.
     /// - [`DomainError::ContractUnusable`] — a registered contract is unusable.
+    /// - [`DomainError::RegistryRefusedCaller`] — the registry refused a
+    ///   request's caller.
     /// - [`DomainError::Internal`] — a contract object failed to serialize.
-    pub async fn validate(&self, request: &LicenseCheckRequest) -> Result<(), DomainError> {
+    pub async fn validate(
+        &self,
+        caller: RegistryCaller<'_>,
+        request: &LicenseCheckRequest,
+    ) -> Result<(), DomainError> {
         let mut violations = Vec::new();
         let subject_type = request.subject.gts_type.as_ref();
 
         let resource_contract = self
             .resolve(
+                caller,
                 Role::Resource,
                 request.resource.gts_type.as_ref(),
                 &mut violations,
             )
             .await?;
         let subject_contract = self
-            .resolve(Role::Subject, subject_type, &mut violations)
+            .resolve(caller, Role::Subject, subject_type, &mut violations)
             .await?;
 
         if let Some(contract) = resource_contract.as_ref() {
@@ -122,11 +129,12 @@ impl ContractValidator {
     /// validated further; `Err` is reserved for cannot-determine conditions.
     async fn resolve(
         &self,
+        caller: RegistryCaller<'_>,
         role: Role,
         type_id: &str,
         violations: &mut Vec<FieldViolation>,
     ) -> Result<Option<TypeSchema>, DomainError> {
-        let contract = match self.registry.contract_schema(type_id).await {
+        let contract = match self.registry.contract_schema(caller, type_id).await {
             Ok(contract) => contract,
             Err(ContractRegistryError::Unregistered) => {
                 violations.push(FieldViolation::new(
@@ -146,6 +154,9 @@ impl ContractValidator {
             }
             Err(ContractRegistryError::Unavailable(reason)) => {
                 return Err(DomainError::TypesRegistryUnavailable(reason));
+            }
+            Err(ContractRegistryError::RefusedCaller(refusal)) => {
+                return Err(DomainError::RegistryRefusedCaller(refusal));
             }
         };
 
