@@ -5,11 +5,16 @@ gdl_version = "1.0"
 # Gearbox product metadata for the Billing Ledger.
 #
 # Projected from #[toolkit::gear]: id, runtime_caps (db, rest, stateful),
-# colocated_deps (types-registry, authz-resolver, account-management), and the
+# colocated_deps (authz-resolver, account-management, tenant-resolver), and the
 # lifecycle (entry `serve`, stop timeout 30s).
 
+TR_SDK = cargo(crate_name = "cf-gears-types-registry-sdk", lib = "types_registry_sdk", path = "../../../system/types-registry/types-registry-sdk", features = ["rest-client"])
+
 gear(
-    deps = ["account-management", "authz-resolver", "tenant-resolver", "types-registry"],
+    deps = ["account-management", "authz-resolver", "tenant-resolver"],
+    # The types registry's platform API is consumed, not linked: local when
+    # co-located, REST with the platform token otherwise.
+    consumes = [consume(contract = "PlatformTypesRegistryApi", rust = "types_registry_sdk::PlatformTypesRegistryApi", sdk = TR_SDK)],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/bss/ledger/ledger"),
     maturity = "preview",
     implementation = "in-progress",

@@ -17,9 +17,9 @@ workspace = true
 [dependencies]
 bss-rate-provider-sdk = { workspace = true }
 bss-ledger-sdk = { workspace = true }
-# The `deps = [types_registry]` gear-macro edge re-exports `::types_registry`, so
-# the gear crate must be a direct dependency (init-ordering; not used in code).
-types-registry = { workspace = true }
+# `gts_publication(...)` publishes through the registry SDK's publisher, over the
+# consumed platform client (local when co-located, REST otherwise).
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 toolkit = { workspace = true }
 toolkit-security = { workspace = true }
 toolkit-http = { workspace = true, features = ["otel"] }

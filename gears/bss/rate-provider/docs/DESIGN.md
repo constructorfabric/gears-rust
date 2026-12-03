@@ -564,11 +564,13 @@ There is no `build_source` factory and no `kind` field — each source is its ow
 implementing `RateProviderV1` directly, and "assembly" is types-registry discovery, not a
 config-driven factory loop:
 
-- Each source-plugin gear's `init()` registers a `PluginV1<RateProviderSourcePluginSpecV1>`
-  instance (carrying its own `vendor` + `priority` in the instance JSON) and a scoped
-  `RateProviderV1` client keyed by that instance's GTS id
-  (`bss_rate_provider_sdk::registration::register_rate_provider_plugin`, shared by every
-  plugin gear including the core gear itself).
+- Each source-plugin gear publishes a `PluginV1<RateProviderSourcePluginSpecV1>` instance
+  (carrying its own `vendor` + `priority` in the instance JSON) through
+  `gts_publication(entities = ..)` — the runtime admits it before any application `init()` —
+  and its `init()` binds a scoped `RateProviderV1` client to that instance's GTS id
+  (`bss_rate_provider_sdk::publication::{config_gate, plugin_instance}` +
+  `toolkit::plugins::bind_plugin_instances`, shared by every plugin gear including the core
+  gear itself).
 - The core gear's `DiscoveringRateProvider` (built at `init()`, discovery deferred to the
   first `fetch_latest`) lists all `RateProviderSourcePluginSpecV1` instances, **keeps only
   the ones whose `vendor` matches its own configured `source_vendor`**, sorts the survivors
@@ -663,7 +665,8 @@ common base type):**
 - *Simple REST feed* → deploy/configure `bss-rate-provider-http-json-plugin` with a
   `mapping` and a `vendor` matching the core gear's `source_vendor`. **No code.**
 - *New family (quirky format/auth)* → implement `RateProviderV1` in a new plugin crate,
-  register it the same way (`register_rate_provider_plugin`), give it a matching `vendor`.
+  publish and bind it the same way (`bss_rate_provider_sdk::publication`), give it a matching
+  `vendor`.
 
 #### `CompositeRateProvider`
 
@@ -877,15 +880,15 @@ Three separate `#[toolkit::gear(...)]`-macro gears, each with its own `init()` a
 workspace/module registration — not one `init()` running a factory:
 
 - **`bss-rate-provider-ecb-plugin`** / **`bss-rate-provider-http-json-plugin`**: build their
-  own `toolkit_http::HttpClient`, construct their source, then call the shared
-  `bss_rate_provider_sdk::registration::register_rate_provider_plugin` helper to publish a
-  `PluginV1<RateProviderSourcePluginSpecV1>` instance + scoped `RateProviderV1` client.
+  own `toolkit_http::HttpClient` and construct their source; the configuration that builds it
+  also yields the `PluginV1<RateProviderSourcePluginSpecV1>` instance their
+  `gts_publication(entities = ..)` publishes (a configuration that cannot build its source
+  publishes nothing), and `init()` binds the scoped `RateProviderV1` client to it.
 - **`bss-rate-provider`** (core): builds a `DiscoveringRateProvider` (no HTTP client of its
-  own — discovery only) and registers it via the *same* shared helper, keyed by
-  `RateProviderPluginSpecV1` instead.
-- All three share the `deps = [types_registry]` gear-macro edge (the types-registry gear
-  must exist as a dependency for the `#[toolkit::gear]` macro's init-ordering, though the
-  registration calls happen against `ClientHub` at runtime, not via that edge).
+  own — discovery only) and publishes and binds it the *same* way, keyed by
+  `RateProviderPluginSpecV1` instead; it also publishes the source-plugin spec it owns.
+- None of the three declares a types-registry dependency: publication runs before any
+  application `init()`, and the core gear consumes `PlatformTypesRegistryApi` for discovery.
 
 Bank / PSP settlement feed: onboard via the generic `bss-rate-provider-http-json-plugin` if
 it is a plain REST feed, else a dedicated new plugin crate for signed/settlement auth
@@ -955,8 +958,8 @@ An optional debug/liveness HTTP endpoint is deferred (O-6: metrics only for v1).
 ### 3.4 Internal Dependencies
 
 - **`bss-ledger-sdk`** — the `RateProviderV1` trait and its types (`rate_provider.rs`); the fixed contract this gear implements.
-- **`bss-rate-provider-sdk`** — this gear's own shared internal crate: the source-plugin GTS spec, exact-decimal conversion, the ISO-4217 currency-shape gate, HTTP-error mapping, fetch metrics, the shared HTTP-client builder, and the `register_rate_provider_plugin` registration helper used by all four crates.
-- **`types-registry-sdk` / `types-registry`** — every plugin gear (including the core gear) registers a `PluginV1` instance here and the core gear queries it (`list_instances`) to discover source plugins; not used in the pre-plugin-pattern design.
+- **`bss-rate-provider-sdk`** — this gear's own shared internal crate: the source-plugin GTS spec, exact-decimal conversion, the ISO-4217 currency-shape gate, HTTP-error mapping, fetch metrics, the shared HTTP-client builder, and the `publication` helpers (config gate + plugin-instance builder) used by all three gear crates. Its source-plugin spec is a local declaration the core gear publishes.
+- **`types-registry-sdk`** — every plugin gear (including the core gear) publishes a `PluginV1` instance through `gts_publication`, and the core gear lists them through the consumed `PlatformTypesRegistryApi` (outbound platform context, bounded) to discover source plugins. The registry gear is not linked: the client is local when co-located, REST otherwise. The composite's type `RateProviderPluginSpecV1` belongs to the ledger, which publishes it: a configured core gear is admitted only where the ledger's publication is.
 - **ToolKit `ClientHub`** — cross-gear registry; each gear `register_scoped`s its `RateProviderV1` under its own GTS instance id (never an unscoped registration).
 - **`toolkit-http`** — outbound HTTPS client (hyper + rustls under the hood); each source plugin builds its **own** instance via the shared builder helper — not one client shared by all sources.
 - **`secrecy`** — `SecretString` for the http-json plugin's `api_key` (ECB has no credential).
@@ -1186,7 +1189,7 @@ exercises real cross-gear wiring.
 | Level | Database | Network | What is real | What is mocked |
 |---|---|---|---|---|
 | **Unit** | None | None | Parser (`parse_ecb_xml`), field mapping (`map_json_document`/`json_lookup`), exact `parse_rate`, HTTP-error mapping, `provider_id` | Nothing — pure functions called directly with fixture bytes/JSON, no transport abstraction |
-| **Component integration** (`tests/discovery.rs`) | None | None | A real `ClientHub` + `DiscoveringRateProvider`; fake `RateProviderV1` sources registered scoped | `TypesRegistryClient` — `types-registry-sdk::testing::MockTypesRegistryClient`, a real test-util the SDK ships |
+| **Component integration** (`tests/discovery.rs`) | None | None | A real `ClientHub` + `DiscoveringRateProvider`; fake `RateProviderV1` sources registered scoped | `PlatformTypesRegistryApi` — `types-registry-sdk::testing_platform::MockTypesRegistry`, a real test-util the SDK ships |
 | **HTTP integration** (`tests/ecb_integration.rs`, `tests/http_json_integration.rs`) | None | Real in-process `axum` server over loopback | `EcbRateProvider` / `HttpJsonRateProvider` end-to-end, incl. auth headers, timeouts, connection failure | The real external ECB / bank endpoint |
 | **API** | N/A | In-process | Trait-level: `fetch_latest`/`health` contract behavior | — (no REST surface) |
 | **E2E** | Real (ledger) | Real HTTPS | Adapter registered in ClientHub; ledger `RateSyncJob` populates `ledger_fx_rate`; an EUR-invoice-under-USD post locks a rate | Optionally the live ECB feed (gated) |

@@ -175,7 +175,21 @@ pub(crate) struct LedgerRuntime {
 // discovers it lazily from the types-registry each tick (see `resolve_rate_provider`),
 // so a late-registered adapter self-heals and the ledger stays decoupled from
 // (and schedulable without) the external `bss-rate-provider` gear.
-#[toolkit::gear(name = "bss-ledger", capabilities = [db, rest, stateful], deps = [types_registry, authz_resolver, account_management, tenant_resolver], lifecycle(entry = "serve", stop_timeout = "30s"))]
+//
+// GTS: the runtime publishes the ledger's own declarations before any
+// application `init` — the permission catalog (this crate's collector), the
+// rate-provider plugin spec (`bss_ledger_sdk`'s collector) and the authz-label
+// stub Type Schemas (`entities`). The platform registry API is consumed, not
+// linked: local when co-located, REST otherwise; the rate-sync tick lists
+// plugin instances through it.
+#[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
+#[toolkit::gear(
+    name = "bss-ledger",
+    capabilities = [db, rest, stateful],
+    deps = [authz_resolver, account_management, tenant_resolver],
+    lifecycle(entry = "serve", stop_timeout = "30s"),
+    gts_publication(crates = [crate, bss_ledger_sdk], entities = Self::authz_label_entities),
+)]
 pub struct BssLedgerGear {
     /// Typed runtime built inside [`Gear::init`] and consumed by
     /// [`RestApiCapability::register_rest`] and [`BssLedgerGear::serve`].
@@ -192,19 +206,43 @@ impl Default for BssLedgerGear {
     }
 }
 
+/// Budget for the registry listing that discovers the FX rate-provider plugin:
+/// a registry that never answers must not stall the rate-sync tick.
+const RATE_PROVIDER_DISCOVERY_DEADLINE: Duration = Duration::from_secs(10);
+
 /// Discover the FX rate-provider plugin from the types-registry (the composite
-/// the external `bss-rate-provider` core gear registers), selecting the instance
-/// by `vendor` + `priority`. Called fresh each rate-sync tick, so a
-/// late-registered adapter is picked up on the next tick — no init-ordering
-/// dependency. Falls back to the fail-safe
+/// the external `bss-rate-provider` core gear publishes), selecting the instance
+/// by `vendor` + `priority` among the instances whose scoped client is bound in
+/// this process (a shared registry also lists other hosts' instances). Called
+/// fresh each rate-sync tick, so a late adapter is picked up on the next tick —
+/// no init-ordering dependency. The tick has no caller, so it lists through the
+/// platform plane (`PlatformTypesRegistryApi`). Falls back to the fail-safe
 /// [`UnconfiguredRateProviderV1`](bss_ledger_sdk::UnconfiguredRateProviderV1)
-/// whenever the registry is unavailable or no plugin is registered, so a missing
+/// whenever the registry is unavailable or no plugin is published, so a missing
 /// adapter is a benign deployment state (the sync job logs at debug, no alarm),
 /// never a books defect.
 async fn resolve_rate_provider(
     hub: &toolkit::client_hub::ClientHub,
     vendor: &str,
 ) -> Arc<dyn RateProviderV1> {
+    resolve_rate_provider_within(hub, vendor, RATE_PROVIDER_DISCOVERY_DEADLINE).await
+}
+
+/// [`resolve_rate_provider`] with an explicit listing budget.
+async fn resolve_rate_provider_within(
+    hub: &toolkit::client_hub::ClientHub,
+    vendor: &str,
+    deadline: Duration,
+) -> Arc<dyn RateProviderV1> {
+    use bss_ledger_sdk::RateProviderPluginSpecV1;
+    use toolkit::client_hub::ClientScope;
+    use toolkit::plugins::{
+        ChoosePluginError, choose_plugin_instance, choose_registered_plugin_instance,
+    };
+    use types_registry_sdk::{
+        GtsIdPattern, ListEntitiesRequest, PlatformTypesRegistryApi, PlatformTypesRegistryApiExt,
+    };
+
     let fallback = || Arc::new(UnconfiguredRateProviderV1) as Arc<dyn RateProviderV1>;
     // Every branch below logs before falling back. Silently returning the
     // fail-safe made a types-registry outage or a malformed plugin instance
@@ -212,27 +250,42 @@ async fn resolve_rate_provider(
     // rates would go stale with nothing to diagnose from. Levels split by
     // meaning: `warn` for something broken, `debug` for the expected
     // not-configured case (the sync job already reports that one).
-    let registry = match hub.get::<dyn types_registry_sdk::TypesRegistryClient>() {
+    let registry = match hub.get::<dyn PlatformTypesRegistryApi>() {
         Ok(registry) => registry,
         Err(e) => {
             tracing::warn!(
                 vendor,
                 error = %e,
-                "bss-ledger: types-registry client unavailable; using the fail-safe FX \
-                 rate provider (rates will go stale)"
+                "bss-ledger: types-registry platform client unavailable; using the fail-safe \
+                 FX rate provider (rates will go stale)"
             );
             return fallback();
         }
     };
-    let type_id = bss_ledger_sdk::RateProviderPluginSpecV1::gts_type_id();
-    let instances = match registry
-        .list_instances(
-            types_registry_sdk::InstanceQuery::new().with_pattern(format!("{type_id}*")),
-        )
-        .await
-    {
-        Ok(instances) => instances,
+    let type_id = <RateProviderPluginSpecV1 as gts::GtsSchema>::TYPE_ID;
+    let pattern = match GtsIdPattern::try_new(type_id) {
+        Ok(pattern) => pattern,
         Err(e) => {
+            tracing::warn!(
+                vendor,
+                error = %e,
+                "bss-ledger: invalid FX rate-provider plugin type pattern; using the \
+                 fail-safe FX rate provider (rates will go stale)"
+            );
+            return fallback();
+        }
+    };
+    let listing = tokio::time::timeout(
+        deadline,
+        registry.list_instances(
+            &toolkit_security::PlatformSecurityContext::outbound_marker(),
+            ListEntitiesRequest::matching(pattern),
+        ),
+    )
+    .await;
+    let mut instances = match listing {
+        Ok(Ok(instances)) => instances,
+        Ok(Err(e)) => {
             tracing::warn!(
                 vendor,
                 error = %e,
@@ -241,19 +294,30 @@ async fn resolve_rate_provider(
             );
             return fallback();
         }
+        Err(_elapsed) => {
+            tracing::warn!(
+                vendor,
+                deadline = ?deadline,
+                "bss-ledger: listing FX rate-provider plugin instances timed out; using the \
+                 fail-safe FX rate provider (rates will go stale)"
+            );
+            return fallback();
+        }
     };
-    match toolkit::plugins::choose_plugin_instance::<bss_ledger_sdk::RateProviderPluginSpecV1>(
-        vendor,
-        instances.iter().map(|e| (e.id.as_ref(), &e.object)),
+    // A type id as a pattern also matches every id derived from it; the prefix
+    // filter keeps the result correct against a registry that ignores it.
+    instances.retain(|e| e.id.as_ref().starts_with(type_id));
+    let listed = instances
+        .iter()
+        .map(|e| (e.id.as_ref(), e.content.as_ref()));
+    match choose_registered_plugin_instance::<RateProviderPluginSpecV1, dyn RateProviderV1>(
+        hub, vendor, listed,
     ) {
         Ok(gts_id) => hub
-            .try_get_scoped::<dyn RateProviderV1>(&toolkit::client_hub::ClientScope::gts_id(
-                &gts_id,
-            ))
+            .try_get_scoped::<dyn RateProviderV1>(&ClientScope::gts_id(&gts_id))
             .unwrap_or_else(|| {
-                // Partial registration: the plugin published its instance but
-                // never registered (or failed before registering) its scoped
-                // client. Not the benign unconfigured state — warn.
+                // Chosen among bound instances, so only a concurrent unbind
+                // gets here.
                 tracing::warn!(
                     vendor,
                     instance_id = %gts_id,
@@ -262,19 +326,65 @@ async fn resolve_rate_provider(
                 );
                 fallback()
             }),
-        Err(e) => {
-            tracing::debug!(
+        Err(e @ ChoosePluginError::InvalidPluginInstance { .. }) => {
+            tracing::warn!(
                 vendor,
                 error = %e,
-                "bss-ledger: no FX rate-provider plugin instance matched; using the \
-                 fail-safe default"
+                "bss-ledger: FX rate-provider plugin instance is malformed; using the \
+                 fail-safe FX rate provider (rates will go stale)"
             );
+            fallback()
+        }
+        Err(e @ ChoosePluginError::PluginNotFound { .. }) => {
+            // The instance the registry would pick for this vendor, bound or
+            // not: if there is one, it has no client here — a plugin that
+            // published without binding, or another host's instance.
+            let unbound = choose_plugin_instance::<RateProviderPluginSpecV1>(
+                vendor,
+                instances
+                    .iter()
+                    .filter_map(|e| e.content.as_ref().map(|c| (e.id.as_ref(), c))),
+            );
+            if let Ok(instance_id) = unbound {
+                tracing::warn!(
+                    vendor,
+                    instance_id = %instance_id,
+                    "bss-ledger: FX rate-provider plugin instance has no scoped client \
+                     registered in this process; using the fail-safe FX rate provider"
+                );
+            } else {
+                tracing::debug!(
+                    vendor,
+                    error = %e,
+                    "bss-ledger: no FX rate-provider plugin instance matched; using the \
+                     fail-safe default"
+                );
+            }
             fallback()
         }
     }
 }
 
 impl BssLedgerGear {
+    /// The publication's built documents: the authz-label stub Type Schemas
+    /// (mandatory — a custom billing role can target a ledger label only once
+    /// its type is admitted).
+    fn authz_label_entities(
+        _inputs: &toolkit::gts_publication::GtsPublicationInputs<'_>,
+    ) -> Result<Vec<(types_registry_sdk::GtsId, serde_json::Value)>> {
+        crate::authz::authz_label_type_schemas()
+            .into_iter()
+            .map(|schema| {
+                let id = schema
+                    .get("$id")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|uri| uri.strip_prefix("gts://"))
+                    .context("bss-ledger: authz label schema without a gts:// $id")?;
+                Ok((types_registry_sdk::GtsId::try_new(id)?, schema))
+            })
+            .collect()
+    }
+
     /// Lifecycle entry (`stateful` capability). Spawns the daily tie-out,
     /// fiscal-period-open, and chain-verifier tickers under a child of `cancel`.
     /// A tick failure is logged and the loop continues (a transient job error
@@ -906,6 +1016,14 @@ impl Gear for BssLedgerGear {
             Err(e) => return Err(e).context("bss-ledger: invalid `bss-ledger` config section"),
         }
 
+        // The runtime published the gear's declarations before `init` — the
+        // permission catalog, the rate-provider plugin spec and the authz-label
+        // stub schemas (RBAC role-defs referencing the ledger labels need them
+        // for target-type validation): refuse to run without the admitted
+        // manifest.
+        ctx.gts_publication_manifest()
+            .context("bss-ledger: GTS declarations must be admitted before init")?;
+
         // Bind the config after the control-flow match above: the `Ok` and
         // `MissingConfigSection` arms both fall through here, so
         // `unwrap_or_default()` yields the parsed config or the all-defaults
@@ -960,30 +1078,6 @@ impl Gear for BssLedgerGear {
                  authz-resolver module must be registered",
             )?;
         let enforcer = Arc::new(authz_resolver_sdk::PolicyEnforcer::new(authz_client));
-
-        // Register the authz-label stub schemas so RBAC role-defs referencing
-        // the ledger labels pass target-type validation. Mandatory (hard-fail),
-        // unlike the graceful event-schema registration in
-        // `build_event_publisher`.
-        let registry = ctx
-            .client_hub()
-            .get::<dyn types_registry_sdk::TypesRegistryClient>()
-            .context(
-                "bss-ledger: TypesRegistryClient absent from ClientHub; \
-                 types-registry module must be registered",
-            )?;
-        let results = registry
-            .register(crate::authz::authz_label_type_schemas())
-            .await
-            .context("bss-ledger: register authz label schemas")?;
-        for r in results {
-            if let types_registry_sdk::RegisterResult::Err { gts_id, error } = r {
-                anyhow::bail!(
-                    "bss-ledger: failed to register authz label {}: {error}",
-                    gts_id.as_deref().unwrap_or("?")
-                );
-            }
-        }
 
         // Capture clones for the `LedgerRuntime` BEFORE `db` / `publisher` /
         // `enforcer` / `metrics` are moved into the client: `db` is moved into
@@ -1579,8 +1673,9 @@ impl Gear for BssLedgerGear {
 /// gears-rust. Until it lands this returns a **broker-free** publisher — it
 /// mirrors the invariant-alarm counter into metrics and logs would-be events,
 /// but publishes nothing. When the broker arrives, restore here: obtain
-/// `hub.get::<dyn event_broker_sdk::EventBroker>()`, register the event-type
-/// schemas (`crate::infra::events::schemas::register_event_schemas`), build one
+/// `hub.get::<dyn event_broker_sdk::EventBroker>()`, publish the event-type
+/// schemas (`crate::infra::events::schemas::event_schema_documents`) with the
+/// gear's `gts_publication` entities, build one
 /// `AsyncProducer` per event type via `broker.producer_builder()...build_async()`,
 /// and return `LedgerEventPublisher::new(<producers>, db, metrics)`.
 async fn build_event_publisher(

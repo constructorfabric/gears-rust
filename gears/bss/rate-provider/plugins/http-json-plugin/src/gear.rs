@@ -1,6 +1,5 @@
-//! http-json source-plugin gear: build the source, register a `PluginV1`
-//! instance in the types-registry, and register the scoped `RateProviderV1`
-//! client keyed by the GTS instance id.
+//! http-json source-plugin gear: publish a `PluginV1` instance of the
+//! source-plugin spec and bind the scoped `RateProviderV1` client to it.
 
 use std::sync::Arc;
 
@@ -8,12 +7,15 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use bss_ledger_sdk::RateProviderV1;
 use bss_rate_provider_sdk::RateProviderSourcePluginSpecV1;
-use bss_rate_provider_sdk::http_client::build_source_http_client;
+use bss_rate_provider_sdk::http_client::{build_source_http_client, validate_source_endpoint};
 use bss_rate_provider_sdk::metrics::{OtelFetchMetrics, SharedFetchMetrics};
-use bss_rate_provider_sdk::registration::register_rate_provider_plugin;
+use bss_rate_provider_sdk::publication::{config_gate, plugin_instance};
 use toolkit::Gear;
 use toolkit::config::ConfigError;
 use toolkit::context::GearCtx;
+use toolkit::gts_publication::GtsPublicationInputs;
+use toolkit::plugins::bind_plugin_instances;
+use toolkit::var_expand::ExpandVars;
 use tracing::info;
 
 use crate::config::HttpJsonPluginConfig;
@@ -24,13 +26,88 @@ use crate::infra::source::{HttpJsonRateProvider, HttpJsonSourceSettings};
 const INSTANCE_SEGMENT: &str = "cf.bss.rate_provider_http_json.plugin.v1";
 
 /// The http-json source-plugin gear.
-#[toolkit::gear(name = "bss-rate-provider-http-json-plugin", deps = [types_registry])]
+///
+/// The runtime publishes the plugin instance built from the configuration
+/// (`entities`) and calls `init` only once it is admitted; `init` binds the
+/// scoped client to it. The source-plugin spec belongs to the core
+/// `bss-rate-provider` gear, which publishes it. The plugin never calls the
+/// registry itself.
+#[toolkit::gear(
+    name = "bss-rate-provider-http-json-plugin",
+    gts_publication(entities = Self::plugin_instance),
+)]
 pub struct HttpJsonRateProviderPlugin;
 
 impl Default for HttpJsonRateProviderPlugin {
     fn default() -> Self {
         Self
     }
+}
+
+impl HttpJsonRateProviderPlugin {
+    /// The publication's config-only document: the plugin instance, once the
+    /// configuration builds a working source (a mapping, an https endpoint and
+    /// resolvable `${VAR}` credentials). Absent from `gears:` => inert, nothing
+    /// published.
+    fn plugin_instance(
+        inputs: &GtsPublicationInputs<'_>,
+    ) -> Result<Vec<(types_registry_sdk::GtsId, serde_json::Value)>> {
+        let loaded = inputs.config::<HttpJsonPluginConfig>().and_then(|mut cfg| {
+            cfg.expand_vars().map_err(|cause| ConfigError::VarExpand {
+                gear: Self::MODULE_NAME.to_owned(),
+                cause,
+            })?;
+            Ok(cfg)
+        });
+        let Some(cfg) = config_gate(Self::MODULE_NAME, loaded)? else {
+            return Ok(Vec::new());
+        };
+        // A configuration that cannot build its source publishes nothing. The
+        // checks are pure: no client is built until `init`.
+        validate(&cfg)?;
+        Ok(vec![plugin_instance::<RateProviderSourcePluginSpecV1>(
+            INSTANCE_SEGMENT,
+            cfg.vendor,
+            cfg.priority,
+        )?])
+    }
+}
+
+/// The configuration checks building the source applies, without building it:
+/// a field mapping and an https endpoint within the timeout bounds.
+fn validate(cfg: &HttpJsonPluginConfig) -> Result<()> {
+    anyhow::ensure!(
+        cfg.mapping.is_some(),
+        "bss-rate-provider-http-json-plugin: `mapping` is required"
+    );
+    validate_source_endpoint(&cfg.base_url, cfg.timeout_ms)
+        .context("bss-rate-provider-http-json-plugin: build HTTP client")
+}
+
+/// The http-json source the configuration describes.
+///
+/// Required, source-specific config: a field mapping and an https endpoint.
+/// (An auth kind that needs a credential without one is impossible to
+/// express — `config::Auth` carries the key in the variant, so serde rejects
+/// it at config load; no runtime check belongs here.)
+fn source(cfg: &HttpJsonPluginConfig) -> Result<Arc<dyn RateProviderV1>> {
+    validate(cfg)?;
+    let mapping = cfg.mapping.clone().ok_or_else(|| {
+        anyhow::anyhow!("bss-rate-provider-http-json-plugin: `mapping` is required")
+    })?;
+    let client = build_source_http_client(&cfg.base_url, cfg.timeout_ms)
+        .context("bss-rate-provider-http-json-plugin: build HTTP client")?;
+    let metrics: SharedFetchMetrics = Arc::new(OtelFetchMetrics::from_global());
+    Ok(Arc::new(HttpJsonRateProvider::new(
+        HttpJsonSourceSettings {
+            id: cfg.id.clone(),
+            base_url: cfg.base_url.clone(),
+            auth: cfg.auth.clone(),
+            mapping,
+        },
+        client,
+        metrics,
+    )))
 }
 
 #[async_trait]
@@ -41,55 +118,30 @@ impl Gear for HttpJsonRateProviderPlugin {
         //
         // `config_expanded` (not `config`) so a `${VAR}` credential is resolved
         // from the environment here — that is what lets the raw key stay out of
-        // the config file. An unresolvable variable lands in the catch-all arm
-        // below and aborts init, rather than the source coming up and sending the
-        // literal placeholder as its credential.
-        let cfg: HttpJsonPluginConfig = match ctx.config_expanded::<HttpJsonPluginConfig>() {
-            Ok(cfg) => cfg,
-            Err(ConfigError::MissingConfigSection { .. }) => HttpJsonPluginConfig::default(),
-            Err(ConfigError::GearNotFound { .. }) => {
-                info!("bss-rate-provider-http-json-plugin: not configured; skipping registration");
-                return Ok(());
-            }
-            Err(e) => return Err(e).context("bss-rate-provider-http-json-plugin: invalid config"),
+        // the config file. An unresolvable variable aborts init, rather than the
+        // source coming up and sending the literal placeholder as its credential.
+        let Some(cfg) = config_gate(
+            Self::MODULE_NAME,
+            ctx.config_expanded::<HttpJsonPluginConfig>(),
+        )?
+        else {
+            info!("bss-rate-provider-http-json-plugin: not configured; nothing published or bound");
+            return Ok(());
         };
+        let source = source(&cfg)?;
 
-        // Required, source-specific config: a field mapping and an https endpoint.
-        // (An auth kind that needs a credential without one is impossible to
-        // express — `config::Auth` carries the key in the variant, so serde
-        // rejects it at config load; no runtime check belongs here.)
-        let mapping = cfg.mapping.clone().ok_or_else(|| {
-            anyhow::anyhow!("bss-rate-provider-http-json-plugin: `mapping` is required")
-        })?;
-
-        let client = build_source_http_client(&cfg.base_url, cfg.timeout_ms)
-            .context("bss-rate-provider-http-json-plugin: build HTTP client")?;
-        let metrics: SharedFetchMetrics = Arc::new(OtelFetchMetrics::from_global());
-        let source: Arc<dyn RateProviderV1> = Arc::new(HttpJsonRateProvider::new(
-            HttpJsonSourceSettings {
-                id: cfg.id.clone(),
-                base_url: cfg.base_url.clone(),
-                auth: cfg.auth.clone(),
-                mapping,
-            },
-            client,
-            metrics,
-        ));
-
-        let instance_id = register_rate_provider_plugin::<RateProviderSourcePluginSpecV1>(
-            ctx,
-            INSTANCE_SEGMENT,
-            cfg.vendor.clone(),
-            cfg.priority,
-            source,
-        )
-        .await?;
+        // The instance (priority = fallback order) was admitted before `init`:
+        // bind the scoped client the core gear resolves via the instance id.
+        bind_plugin_instances::<RateProviderSourcePluginSpecV1, _>(
+            &ctx.client_hub(),
+            ctx.gts_publication_manifest()?.documents(),
+            &source,
+        )?;
 
         info!(
             provider = %cfg.id,
-            instance_id = %instance_id,
             priority = cfg.priority,
-            "bss-rate-provider-http-json-plugin: registered http-json source plugin"
+            "bss-rate-provider-http-json-plugin: bound http-json source plugin"
         );
         Ok(())
     }
@@ -98,7 +150,7 @@ impl Gear for HttpJsonRateProviderPlugin {
 #[cfg(test)]
 mod gts_id_tests {
     use bss_rate_provider_sdk::RateProviderSourcePluginSpecV1;
-    use bss_rate_provider_sdk::registration::assert_registration_builds_valid_gts_id;
+    use bss_rate_provider_sdk::publication::assert_registration_builds_valid_gts_id;
 
     /// The built plugin instance id must parse as a valid GTS id.
     #[test]
@@ -117,6 +169,7 @@ mod init_tests {
 
     use tokio_util::sync::CancellationToken;
     use toolkit::config::ConfigProvider;
+    use toolkit::gts_publication::GtsPublicationInputs;
     use toolkit::{ClientHub, Gear, GearCtx};
     use uuid::Uuid;
 
@@ -142,6 +195,68 @@ mod init_tests {
     /// is the `mapping` check — and the error must name the field. The auth
     /// half of the old runtime validation is covered at the config-parse level
     /// in `config_tests.rs` (invalid combinations are unrepresentable).
+    /// The same `mapping` check runs before anything is published: the
+    /// publication's `entities` refuse the configuration, so the runtime never
+    /// publishes an instance no source can serve.
+    #[test]
+    fn publication_without_mapping_fails_naming_the_field() {
+        let provider = StaticConfigProvider {
+            root: serde_json::json!({
+                "bss-rate-provider-http-json-plugin": {
+                    "config": {
+                        "id": "bank-x",
+                        "vendor": "cf.bss",
+                        "priority": 210,
+                        "base_url": "https://feed.example/rates",
+                    }
+                }
+            }),
+        };
+        let inputs = GtsPublicationInputs::new(HttpJsonRateProviderPlugin::MODULE_NAME, &provider);
+        let err = HttpJsonRateProviderPlugin::plugin_instance(&inputs)
+            .expect_err("a present config without `mapping` must publish nothing");
+        assert!(err.to_string().contains("mapping"), "got: {err}");
+    }
+
+    /// A plain (non-Tokio) test: a configured plugin's manifest is built
+    /// synchronously, without a runtime or a live HTTP client.
+    #[test]
+    fn a_configured_plugin_builds_its_manifest_outside_a_runtime() {
+        use toolkit::gts_publication::GtsPublicationCapability as _;
+        let provider = StaticConfigProvider {
+            root: serde_json::json!({
+                "bss-rate-provider-http-json-plugin": {
+                    "config": {
+                        "id": "bank-x",
+                        "vendor": "cf.bss",
+                        "priority": 210,
+                        "base_url": "https://feed.example/rates",
+                        "mapping": { "base": "EUR", "rates": "rates", "rate": "value", "as_of": "date" },
+                    }
+                }
+            }),
+        };
+        let manifest = HttpJsonRateProviderPlugin
+            .descriptor()
+            .build_gts_manifest(&provider)
+            .expect("the manifest builds");
+        assert_eq!(manifest.documents().len(), 1);
+    }
+
+    /// An unconfigured plugin is inert: no instance to publish.
+    #[test]
+    fn an_absent_plugin_publishes_nothing() {
+        let provider = StaticConfigProvider {
+            root: serde_json::json!({}),
+        };
+        let inputs = GtsPublicationInputs::new(HttpJsonRateProviderPlugin::MODULE_NAME, &provider);
+        assert!(
+            HttpJsonRateProviderPlugin::plugin_instance(&inputs)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn init_without_mapping_fails_naming_the_field() {
         let root = serde_json::json!({

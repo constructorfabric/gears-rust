@@ -19,10 +19,9 @@ use bss_rate_provider_sdk::RateProviderSourcePluginSpecV1;
 use time::OffsetDateTime;
 use toolkit::client_hub::{ClientHub, ClientScope};
 use toolkit::gts::PluginV1;
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
-use types_registry_sdk::GtsInstance;
-use types_registry_sdk::TypesRegistryClient;
-use types_registry_sdk::testing::{MockTypesRegistryClient, make_test_instance};
+use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
 
 /// The core gear's own configured id (what `provider_id()` reports).
 const COMPOSITE_ID: &str = "bss-rate-provider";
@@ -121,7 +120,7 @@ impl<'a> SourceSpec<'a> {
 /// The wiring under test plus the handles a test needs to poke it mid-run.
 struct Harness {
     provider: DiscoveringRateProvider,
-    mock: Arc<MockTypesRegistryClient>,
+    mock: Arc<MockTypesRegistry>,
     hub: Arc<ClientHub>,
 }
 
@@ -162,28 +161,32 @@ fn setup(sources: &[SourceSpec<'_>], discover_vendor: &str) -> Harness {
 /// standing in for a types-registry outage.
 fn build(
     sources: &[SourceSpec<'_>],
-    extra_instances: Vec<GtsInstance>,
+    extra_instances: Vec<(String, serde_json::Value)>,
     registry_unreachable: bool,
     discover_vendor: &str,
 ) -> Harness {
     let hub = Arc::new(ClientHub::default());
-    let mut instances: Vec<GtsInstance> = Vec::new();
+    let mock = Arc::new(MockTypesRegistry::new());
     for spec in sources {
         let (id_str, json) = registration(spec);
         if spec.register_client {
             register_scoped_client(&hub, spec);
         }
-        instances.push(make_test_instance(&id_str, json));
+        mock.seed(&id_str, json);
     }
-    instances.extend(extra_instances);
-    let mut mock = MockTypesRegistryClient::new().with_instances(instances);
+    for (id, json) in extra_instances {
+        mock.seed(&id, json);
+    }
     if registry_unreachable {
-        mock = mock.with_list_error(types_registry_sdk::testing::internal(
-            "types-registry is down",
-        ));
+        mock.inject(
+            Fault::on(Call::List).fail(
+                CanonicalError::service_unavailable()
+                    .with_detail("types-registry is down")
+                    .create(),
+            ),
+        );
     }
-    let mock = Arc::new(mock);
-    hub.register::<dyn TypesRegistryClient>(mock.clone());
+    mock.install(&hub);
     let provider = DiscoveringRateProvider::new(
         Arc::clone(&hub),
         discover_vendor.to_owned(),
@@ -333,7 +336,7 @@ async fn discovery_reruns_every_tick_so_priority_changes_take_effect_without_res
     // Never cached across calls: a second fetch re-lists instances, so a plugin
     // that registers, deregisters, or changes `priority` is picked up on the very
     // next tick, not only after a restart.
-    assert_eq!(h.mock.list_instance_calls(), 2);
+    assert_eq!(h.mock.calls(Call::List), 2);
 }
 
 #[tokio::test]
@@ -355,7 +358,7 @@ async fn a_failed_tick_self_heals_once_the_source_finishes_registering() {
     let rates = h.provider.fetch_latest(&ctx, &[], "req").await.unwrap();
     assert_eq!(rates[0].provider, "ecb");
     assert_eq!(
-        h.mock.list_instance_calls(),
+        h.mock.calls(Call::List),
         2,
         "the retry must re-query the registry, not reuse a cached failure"
     );
@@ -373,7 +376,7 @@ async fn concurrent_first_fetches_each_discover_independently() {
     );
     a.unwrap();
     b.unwrap();
-    assert_eq!(h.mock.list_instance_calls(), 2);
+    assert_eq!(h.mock.calls(Call::List), 2);
 }
 
 #[tokio::test]
@@ -412,10 +415,7 @@ async fn an_instance_that_is_not_a_plugin_envelope_is_excluded_not_fatal() {
     let (broken_id, _json) = registration(&broken);
     let h = build(
         &[SourceSpec::ok("ecb", "cf.bss", 100)],
-        vec![make_test_instance(
-            &broken_id,
-            serde_json::json!({ "unexpected": true }),
-        )],
+        vec![(broken_id, serde_json::json!({ "unexpected": true }))],
         false,
         "cf.bss",
     );
@@ -440,4 +440,31 @@ async fn health_probes_the_discovered_sources() {
     // The composite probes in priority order and short-circuits on the first
     // reachable source: ecb is down, bank answers, so the composite is reachable.
     assert!(h.provider.health(&ctx, "req").await.is_ok());
+}
+
+#[tokio::test]
+async fn discovery_lists_through_the_platform_plane_whatever_the_fetch_context() {
+    let h = setup(&[SourceSpec::ok("ecb", "cf.bss", 100)], "cf.bss");
+    let ctx = SecurityContext::anonymous();
+    h.provider.fetch_latest(&ctx, &[], "req").await.unwrap();
+    assert_eq!(h.mock.platform_calls(Call::List), h.mock.calls(Call::List));
+}
+
+#[tokio::test]
+async fn a_registry_that_never_answers_fails_the_tick_within_its_budget() {
+    let h = setup(&[SourceSpec::ok("ecb", "cf.bss", 100)], "cf.bss");
+    h.mock
+        .inject(Fault::on(Call::List).delay(std::time::Duration::from_secs(5)));
+    let provider = DiscoveringRateProvider::new(
+        Arc::clone(&h.hub),
+        "cf.bss".to_owned(),
+        COMPOSITE_ID.to_owned(),
+    )
+    .with_deadline(std::time::Duration::from_millis(50));
+    let ctx = SecurityContext::anonymous();
+    let err = provider.fetch_latest(&ctx, &[], "req").await.unwrap_err();
+    assert!(
+        matches!(&err, RateProviderError::Unreachable(msg) if msg.contains("no answer within")),
+        "{err:?}"
+    );
 }

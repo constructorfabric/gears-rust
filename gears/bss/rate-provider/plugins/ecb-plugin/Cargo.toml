@@ -19,9 +19,9 @@ workspace = true
 bss-rate-provider-sdk = { workspace = true }
 # The RateProviderV1 contract this source implements + its types.
 bss-ledger-sdk = { workspace = true }
-# The `deps = [types_registry]` gear-macro edge re-exports `::types_registry`, so
-# the gear crate must be a direct dependency (init-ordering; not used in code).
-types-registry = { workspace = true }
+# `gts_publication(...)` publishes through the registry SDK's publisher, over the
+# consumed platform client (local when co-located, REST otherwise).
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 # Gear macro, GearCtx, ClientHub/ClientScope, gts::PluginV1, config.
 toolkit = { workspace = true }
 # SecurityContext in the fetch_latest signature.
@@ -33,6 +33,7 @@ inventory = { workspace = true }
 
 async-trait = { workspace = true }
 anyhow = { workspace = true }
+serde_json = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
 # NaiveDate for the ECB cube's civil date; midnight UTC is `time::OffsetDateTime`.
