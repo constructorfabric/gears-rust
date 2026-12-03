@@ -39,7 +39,7 @@ SDK reads and managed declaration publication are separate migration steps:
 | Resource-group; oagw; quota-enforcement and storage; license-resolver/static-license; license-enforcement; usage-collector and noop/ClickHouse/TimescaleDB plugins | Legacy registry call sites remain | SDK + managed publication migration (T38b) |
 | Event broker | Reads through `PlatformTypesRegistryApi`; SDK declarations still use global inventory | Managed declaration ownership/publication (T38b) |
 | Cluster SDK | Declarations still use the global collector; no direct registry SDK calls | Managed declaration ownership/publication (T38b) |
-| Domain BSS: ledger, orders, pricing, products, rate-provider (+ ECB/HTTP JSON source plugins) | Legacy reads and/or registration remain; rate-provider plugins use the SDK's shared registration helper | SDK + managed publication migration (T38c) |
+| Domain BSS: ledger, orders, pricing, products, rate-provider (+ ECB/HTTP JSON source plugins), orders test-authz plugin | Platform discovery (bounded); owned declarations and configured instances published before application init; plugin clients bind from admitted manifests; no runtime legacy client | Changed-configuration regression; fleet/remote checkpoint verification (T38c) |
 | Other service gears: construct; credstore (+ static plugin); mini-chat (+ static-audit/static-model-policy plugins); settings-service | Legacy runtime reads and/or registration remain | SDK + managed publication migration (T38b) |
 
 The remaining-consumer rows name runtime call sites, not legacy test fixtures retained by migrated gears. AuthN/AuthZ/tenant discovery shares toolkit's bounded selection and outage classification; its timeout includes the single-flight lock wait and catalogue pages. Gear tests cover owned/configured manifests, initialization and client binding, caller-context propagation and domain handling of catalogue reads. Publication reconciliation, retries, deadlines and cancellation belong to the SDK and toolkit/runtime suites; single-flight locking, caching and the complete outage-category matrix belong to toolkit. Resolver tests check that their discovery budget and domain error mapping are wired correctly. These code changes do not close the fleet, remote-process or backend verification gates.
@@ -3168,16 +3168,26 @@ Rust API; REST contracts and dependency versions are unchanged.
 **Description:** Migrate `gears/bss` through the same complete path, after required system providers. Keep BSS business behavior and declaration ownership explicit.
 
 **Slices:**
-- [ ] Ledger (including its owned rate-provider plugin schema), then rate-provider and ECB/HTTP JSON plugins; replace the shared `registration.rs` startup helper with calling-gear publication
-- [ ] Products and pricing, including their registry-backed meter/validation and discovery flows
-- [ ] Orders + test-authz plugin and shared BSS test/application compositions
+- [x] Ledger (including its owned rate-provider plugin schema), then rate-provider and ECB/HTTP JSON plugins; replace the shared `registration.rs` startup helper with calling-gear publication
+- [x] Products and pricing, including their registry-backed meter/validation and discovery flows
+- [x] Orders + test-authz plugin and shared BSS test/application compositions
 
 **Acceptance criteria:**
-- [ ] Each family uses the appropriate new contract, projections and bounded discovery; no runtime `TypesRegistryClient` or init-time registration remains.
-- [ ] Owned declarations and configured instances use local collectors and managed publication; shared helpers forward the calling gear's publisher context. SDK dependency does not transfer declaration ownership.
+- [x] Each family uses the appropriate new contract, projections and bounded discovery; no runtime `TypesRegistryClient` or init-time registration remains.
+- [x] Owned declarations and configured instances use local collectors and managed publication; shared helpers forward the calling gear's publisher context. SDK dependency does not transfer declaration ownership.
 - [ ] Existing BSS behavior tests and startup/restart/configuration scenarios pass; cross-family references admit under concurrent publication, and refused publication prevents application init.
 
 **Verification:** Record package-specific `cargo test -p <package>` and `cargo check -p <package> --all-targets` commands for each migrated family and plugins; run its existing business/integration suites and the supported BSS application cold-start/restart flow. Audit `gears/bss` runtime and fixtures for legacy symbols before T38.
+
+**Recorded verification (2026-12-04).** For each of `cf-gears-bss-ledger-sdk`, `cf-gears-bss-ledger`, `cf-gears-bss-rate-provider-sdk`, `cf-gears-bss-rate-provider`, `cf-gears-bss-rate-provider-ecb-plugin`, `cf-gears-bss-rate-provider-http-json-plugin`, `cf-gears-bss-products`, `cf-gears-bss-pricing`, `cf-gears-bss-orders` and `cf-gears-bss-orders-test-authz-plugin`: `cargo check -p <package> --all-targets` and `cargo test -p <package>` pass (passed/ignored: ledger-sdk 39/0, ledger 1417/389, rate-provider-sdk 55/0, rate-provider 28/0, ECB 43/0, HTTP JSON 60/0, products 454/45, pricing 1129/101, orders 575/197, test-authz 64/0; ignored tests need Docker). `cargo clippy` over all ten with `--all-targets -- -D warnings` is clean. Docker-backed Orders runs: `cargo test -p cf-gears-bss-orders --lib -- --ignored gear::tests infra::storage::tests::events` passes 18/18 against a real registry. The example server `products_config`, `products_wiring` and `schema_guard_boot` tests pass with `--features bss-products,bss-pricing,bss-ledger,bss-rate-provider`. `make e2e-orders` passes 49/49: cold boot with the policy plugin selected, submit with one delivered event, and `test_readiness_is_real_and_reads_survive_a_restart` (same-database restart).
+
+Real-admission evidence, each on an isolated registry seeded with platform bases only:
+- `cf-gears-bss-ledger` `tests/gts_publication.rs`: the ledger manifest admits on its own.
+- `cf-gears-bss-rate-provider` `tests/gts_publication.rs`: the ledger, rate-provider core and both source-plugin manifests admit under concurrent publication. A configured core gear without the ledger stalls Pending(Dependency) on the ledger-owned composite spec.
+- `cf-gears-bss-pricing` `tests/gts_publication.rs`: the Pricing and Products manifests admit concurrently.
+- `cf-gears-bss-orders` events tests: the Event Broker and Orders manifests admit concurrently, and a nonconforming topic instance is Rejected (`invalid_value`).
+
+Each gear's `init` refuses to run without the admitted manifest and registers nothing first; the runtime keeps a refused publication from reaching application init. On the Orders e2e host the test-authz plugin is now selected over the static plugin, and the e2e producer policy grants every prepared event type for the producer's own tenant, with root delivery limited to `submitted`. The audit of `gears/bss` runtime and fixtures finds no `TypesRegistryClient`, legacy local client or inventory-seeded registry mock; only the rating design documents still name `TypesRegistryClient`. Changed-configuration publication has no dedicated regression yet.
 
 **Dependencies:** T38a; T35a/T36, verified T37/T39 and required T38b system providers; T40 ownership rules. No dependency on legacy deletion.
 **Files likely touched:** `gears/bss/{ledger,rate-provider,products,pricing,orders}/`, plugin SDK helpers, tests and consuming application configurations.
