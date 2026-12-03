@@ -29,11 +29,14 @@ credstore-value-migration = { package = "cf-gears-credstore-value-migration", pa
 credstore-sdk = { package = "cf-gears-credstore-sdk", path = "../credstore-sdk" }
 # The OLD store contract, as published: `CredStorePluginClientV1` (get/put/delete by tenant,
 # reference and owner). Renamed so both SDK generations coexist; an out-of-tree plugin's existing
-# V1 implementation plugs in without an adapter of its own.
-credstore-sdk-v02 = { package = "cf-gears-credstore-sdk", version = "0.2.17" }
+# V1 implementation plugs in without an adapter of its own. Pinned to the last v1 release, so
+# that a later 0.2 cannot bring another `cf-gears-toolkit-security` line than the one below.
+credstore-sdk-v02 = { package = "cf-gears-credstore-sdk", version = "=0.2.27" }
 # The old contract's `SecurityContext`: the published SDK depends on the REGISTRY
-# `cf-gears-toolkit-security`, so the V1 methods take that crate's type.
-toolkit-security-v02 = { package = "cf-gears-toolkit-security", version = "0.11.0" }
+# `cf-gears-toolkit-security`, so the V1 methods take that crate's type. It must be the line the
+# SDK above uses (0.2.27 uses 0.16); the pairs of older releases are in
+# `docs/migration/verification-brief.md`, step 5.
+toolkit-security-v02 = { package = "cf-gears-toolkit-security", version = "0.16" }
 
 async-trait = "0.1"
 anyhow = "1.0"

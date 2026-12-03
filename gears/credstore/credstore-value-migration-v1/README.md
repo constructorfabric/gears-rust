@@ -69,8 +69,11 @@ async fn main() -> anyhow::Result<ExitCode> {
 
 Depend on this crate (by path or git, it is not published), the current
 `cf-gears-credstore-sdk` 0.3 (the V2 contract) and your plugins; your old plugin keeps
-compiling against the published SDK, which Cargo unifies with the one this crate
-uses (`cf-gears-credstore-sdk` 0.2.17 or a compatible 0.2). `examples/migrate.rs`
+compiling against the published SDK on the line this crate is set to: the last v1
+release, `cf-gears-credstore-sdk` 0.2.27 with `cf-gears-toolkit-security` 0.16. The old
+plugin, the old SDK and this crate must be on one line in the binary; how to move an
+older plugin, or this crate, to a common line is in
+`gears/credstore/docs/migration/verification-brief.md` (step 5). `examples/migrate.rs`
 is a compilable skeleton: a placeholder for the old plugin, and the new store built
 with `cf-gears-vault-credstore-plugin`'s public `client_from_config`. The old plugin is only called through `get` (verify and
 copy) and `delete` (`cleanup`).
