@@ -79,13 +79,15 @@ where
     L: LicenseState,
 {
     fn page_params(self) -> Self {
-        self.query_param_typed(
-            "limit",
-            false,
-            "Page size; absent means the configured default page size (20 unless configured), \
-             larger values are lowered to the configured maximum (100 unless configured); \
-             alias `$top`",
-            "integer",
+        self.param(
+            ParamSpec::query("limit")
+                .description(
+                    "Page size; absent means the configured default page size (20 unless \
+                     configured), larger values are lowered to the configured maximum (100 \
+                     unless configured); alias `$top`",
+                )
+                .param_type("integer")
+                .minimum(1.0),
         )
         .query_param(
             "cursor",

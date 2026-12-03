@@ -62656,6 +62656,7 @@
             "name": "limit",
             "required": false,
             "schema": {
+              "minimum": 1,
               "type": "integer"
             }
           },
@@ -63245,6 +63246,7 @@
             "name": "limit",
             "required": false,
             "schema": {
+              "minimum": 1,
               "type": "integer"
             }
           },
@@ -64235,6 +64237,7 @@
             "name": "limit",
             "required": false,
             "schema": {
+              "minimum": 1,
               "type": "integer"
             }
           },
