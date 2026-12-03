@@ -462,6 +462,7 @@ async fn sessions_and_run_statuses_page_past_the_first_page() {
                     last_session_id: Some(id),
                     last_synced_at: None,
                     credential_key: None,
+                    requested_credential_key: None,
                 },
             )
             .await

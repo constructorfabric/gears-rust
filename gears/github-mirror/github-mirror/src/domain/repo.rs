@@ -1654,6 +1654,10 @@ pub struct RepoSyncStatusRecord {
     /// The credential-store key of the credential that last read the
     /// repository; `None` when no credential read it. Its tenant is the row's.
     pub credential_key: Option<String>,
+    /// The credential-store key the last accepted sync reads with, saved
+    /// when it is accepted; a resume uses it while `credential_key` is
+    /// still `None` (gears-rust#6210).
+    pub requested_credential_key: Option<String>,
 }
 
 #[async_trait]

@@ -16,7 +16,7 @@ use github_mirror::api::rest::routes::register_routes;
 use github_mirror::domain::error::DomainError;
 use github_mirror::domain::local_client::LocalClient;
 use github_mirror::domain::ports::credentials::GithubCredentials;
-use github_mirror::domain::ports::github::{FetchedRepository, GithubPort};
+use github_mirror::domain::ports::github::{FetchedRepository, ForceMode, GithubPort};
 use github_mirror::domain::repo::{ListingFilter, PageWindow};
 use github_mirror::domain::service::{Service, SyncRequest};
 use github_mirror_sdk::{CredentialRef, GithubMirrorClientV1, SyncOptions};
@@ -351,6 +351,41 @@ async fn a_queued_sync_and_its_resume_use_the_credential() {
     assert_eq!(
         description(&service, &ctx).await.as_deref(),
         Some("seen by A")
+    );
+}
+
+#[tokio::test]
+async fn a_sync_stopped_before_discovery_resumes_with_the_credential_it_named() {
+    let tenant = Uuid::new_v4();
+    let credentials =
+        Arc::new(FakeCredentials::default().with(tenant, "github", github_seeing("A")));
+    let service = service_with(Arc::clone(&credentials)).await;
+    let mut pump = common::SyncPump::take(&service).await;
+    let ctx = common::caller_in(tenant);
+
+    service
+        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential(tenant, "github"))
+        .await
+        .unwrap();
+    assert_eq!(pump.interrupt(&service).await, 1);
+    assert_eq!(bound_key(&service, &ctx).await, None, "Discovery never ran");
+
+    let resumed = service
+        .resume_incomplete_syncs(&ctx, None, ForceMode::None)
+        .await
+        .unwrap();
+    assert_eq!(resumed.session_ids.len(), 1);
+    assert_eq!(pump.drain(&service).await, 1);
+
+    assert_eq!(
+        description(&service, &ctx).await.as_deref(),
+        Some("seen by A"),
+        "the resume read with the credential the stopped sync named"
+    );
+    assert_eq!(bound_key(&service, &ctx).await.as_deref(), Some("github"));
+    assert_eq!(
+        credentials.asked(),
+        vec![credential(tenant, "github"), credential(tenant, "github")]
     );
 }
 

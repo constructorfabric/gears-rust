@@ -14,7 +14,10 @@
 //! newer binding cannot put the older one back. A later sync that names no
 //! credential, a resume included, keeps using the bound one, so a repository
 //! a tenant bound to its own credential is never read without it. A
-//! repository that was never bound syncs without a token.
+//! repository not bound yet uses the credential the last accepted sync asked
+//! for (`gm_repo_sync_status.requested_credential_key`), so a sync stopped
+//! before Discovery resumes with it (gears-rust#6210); one that never had a
+//! credential syncs without a token.
 
 use std::sync::Arc;
 
@@ -37,8 +40,9 @@ pub struct SyncCredential {
     pub reference: Option<CredentialRef>,
     /// The client that reads with it; `None` for the service's own client.
     pub(crate) github: Option<Arc<dyn GithubPort>>,
-    /// Whether the sync's request named it. A credential taken from the
-    /// repository's binding is already saved and is not written again.
+    /// Whether a sync's request named it, this one's or that of a sync
+    /// stopped before Discovery. A credential taken from the repository's
+    /// binding is already saved and is not written again.
     pub(crate) named_by_request: bool,
 }
 
@@ -90,9 +94,9 @@ impl Service {
     }
 
     /// The credential a sync of `repo_full_name` reads with: the one the
-    /// request names, else the one the repository is bound to, else no
-    /// token. A named or bound credential is read from the store now, once
-    /// for this sync.
+    /// request names, else the one the repository is bound to, else the one
+    /// the last accepted sync asked for, else no token. A named or saved
+    /// credential is read from the store now, once for this sync.
     ///
     /// # Errors
     /// `Validation` when the reference names another tenant or a secret the
@@ -111,14 +115,19 @@ impl Service {
             credential.named_by_request = true;
             return Ok(credential);
         }
-        let bound = self
-            .bound_credential(&scopes.repo_status, repo_full_name)
+        let Some((key, named_by_request)) = self
+            .find_credential_key(&scopes.repo_status, repo_full_name)
             .await?
-            .map(|key| CredentialRef {
-                tenant_id: ctx.subject_tenant_id(),
-                key,
-            });
-        self.named_credential(ctx, bound).await
+        else {
+            return Ok(SyncCredential::default());
+        };
+        let reference = CredentialRef {
+            tenant_id: ctx.subject_tenant_id(),
+            key,
+        };
+        let mut credential = self.named_credential(ctx, Some(reference)).await?;
+        credential.named_by_request = named_by_request;
+        Ok(credential)
     }
 
     /// The credential `reference` names, read from the store now; the
@@ -153,17 +162,23 @@ impl Service {
         })
     }
 
-    /// The credential key the repository is bound to in the caller's tenant.
-    async fn bound_credential(
+    /// The credential key saved for the repository in the caller's tenant:
+    /// the bound one, else the one the last accepted sync asked for, which
+    /// Discovery still has to bind (`true`).
+    async fn find_credential_key(
         &self,
         scope: &AccessScope,
         repo_full_name: &str,
-    ) -> Result<Option<String>, DomainError> {
-        Ok(self
-            .repo_sync_status
-            .find(scope, repo_full_name)
-            .await?
-            .and_then(|status| status.credential_key))
+    ) -> Result<Option<(String, bool)>, DomainError> {
+        let Some(status) = self.repo_sync_status.find(scope, repo_full_name).await? else {
+            return Ok(None);
+        };
+        Ok(match status.credential_key {
+            Some(bound) => Some((bound, false)),
+            None => status
+                .requested_credential_key
+                .map(|requested| (requested, true)),
+        })
     }
 
     /// The client a sync reads GitHub with.

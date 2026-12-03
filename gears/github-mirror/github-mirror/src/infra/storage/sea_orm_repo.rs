@@ -5880,6 +5880,7 @@ fn repo_sync_status_active_model(
         last_session_id: ActiveValue::Set(r.last_session_id),
         last_synced_at: ActiveValue::Set(r.last_synced_at.clone()),
         credential_key: ActiveValue::Set(r.credential_key.clone()),
+        requested_credential_key: ActiveValue::Set(r.requested_credential_key.clone()),
     }
 }
 
@@ -5894,6 +5895,7 @@ impl TryFrom<repo_sync_status::Model> for RepoSyncStatusRecord {
             last_session_id: m.last_session_id,
             last_synced_at: m.last_synced_at,
             credential_key: m.credential_key,
+            requested_credential_key: m.requested_credential_key,
         })
     }
 }
@@ -5917,6 +5919,7 @@ impl RepoSyncStatusRepository for SeaOrmRepoSyncStatusRepository {
             repo_sync_status::Column::LastSessionId,
             repo_sync_status::Column::LastSyncedAt,
             repo_sync_status::Column::CredentialKey,
+            repo_sync_status::Column::RequestedCredentialKey,
         ])
         .map_err(map_scope_error)?;
 
