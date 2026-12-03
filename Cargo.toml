@@ -53,6 +53,10 @@ members = [
     "apps/cf-gears-example-server",
     "apps/cf-gears-flight-control",
     "testing/e2e/test-flight-control",
+    # pdp: derived from PR #6172 (eb-oop-showcase); keep on merge (the trimmed perf-pdp is the deliverable).
+    "testing/perf/event-broker/pdp",
+    # loadgen: this suite's own crate (test-9 port), not a #6172 copy.
+    "testing/perf/event-broker/loadgen",
     "tools/gts-analyze",
     "tools/xtask",
     "libs/toolkit",

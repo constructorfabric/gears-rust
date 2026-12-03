@@ -48,6 +48,8 @@ rest-client = [
     "dep:http-body-util",
     "dep:tracing-subscriber",
     "dep:rusqlite",
+# Copied from PR #6172 (eb-oop-showcase). temporary: replaced when #6172 merges.
+    "dep:toolkit-auth",
 ]
 
 [dependencies]
@@ -90,6 +92,8 @@ secrecy = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
+# Copied from PR #6172 (eb-oop-showcase). temporary: replaced when #6172 merges.
+toolkit-auth = { workspace = true, optional = true }
 
 [[bin]]
 name = "cf-evctl"

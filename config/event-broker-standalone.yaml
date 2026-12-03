@@ -1,9 +1,14 @@
+# Copied from PR #6172 (eb-oop-showcase). temporary: replaced when #6172 merges.
 # Standalone Event Broker worker configuration.
 #
 # The ordinary cf-gears-event-broker-server run wires no tenant authenticator.
 # With a reachable Directory and auth enabled it exits 1 before serving tenant
 # routes, including a fixture-enabled build run without its opt-in flag.
 # Remote production tenant authentication is tracked in #5764.
+# The performance suite builds the broker image with --features oidc-authn
+# (runner/render.py) and mounts a rendered config that carries the realm's
+# gears.authn-resolver and gears.oidc-authn-plugin sections. This baked copy
+# has neither section and is only the image fallback; the render mounts over it.
 #
 # For the local authenticated demo, run from the repository root with the
 # default Make target paths. The build enables e2e-flight-control on the

@@ -1,0 +1,463 @@
+{
+  "realm": "eb-perf",
+  "enabled": true,
+  "sslRequired": "external",
+  "attributes": {
+    "frontendUrl": "https://keycloak:8443"
+  },
+  "accessTokenLifespan": 300,
+  "clients": [
+    {
+      "clientId": "eb-perf-worker-a",
+      "publicClient": false,
+      "serviceAccountsEnabled": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "clientAuthenticatorType": "client-secret",
+      "protocolMappers": [
+        {
+          "name": "tenant_id",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-hardcoded-claim-mapper",
+          "config": {
+            "claim.name": "tenant_id",
+            "claim.value": "00000000-0000-0000-0000-00000000000a",
+            "access.token.claim": "true"
+          }
+        },
+        {
+          "name": "sub_type",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-hardcoded-claim-mapper",
+          "config": {
+            "claim.name": "sub_type",
+            "claim.value": "gts.cf.perf.identity.worker.v1~",
+            "access.token.claim": "true"
+          }
+        },
+        {
+          "name": "event-broker-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "event-broker",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "eb-perf-worker-b",
+      "publicClient": false,
+      "serviceAccountsEnabled": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "clientAuthenticatorType": "client-secret",
+      "protocolMappers": [
+        {
+          "name": "tenant_id",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-hardcoded-claim-mapper",
+          "config": {
+            "claim.name": "tenant_id",
+            "claim.value": "00000000-0000-0000-0000-00000000000b",
+            "access.token.claim": "true"
+          }
+        },
+        {
+          "name": "sub_type",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-hardcoded-claim-mapper",
+          "config": {
+            "claim.name": "sub_type",
+            "claim.value": "gts.cf.perf.identity.worker.v1~",
+            "access.token.claim": "true"
+          }
+        },
+        {
+          "name": "event-broker-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "event-broker",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "eb-perf-worker-c",
+      "publicClient": false,
+      "serviceAccountsEnabled": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "clientAuthenticatorType": "client-secret",
+      "protocolMappers": [
+        {
+          "name": "tenant_id",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-hardcoded-claim-mapper",
+          "config": {
+            "claim.name": "tenant_id",
+            "claim.value": "00000000-0000-0000-0000-00000000000c",
+            "access.token.claim": "true"
+          }
+        },
+        {
+          "name": "sub_type",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-hardcoded-claim-mapper",
+          "config": {
+            "claim.name": "sub_type",
+            "claim.value": "gts.cf.perf.identity.worker.v1~",
+            "access.token.claim": "true"
+          }
+        },
+        {
+          "name": "event-broker-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "event-broker",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "eb-perf-worker-d",
+      "publicClient": false,
+      "serviceAccountsEnabled": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "clientAuthenticatorType": "client-secret",
+      "protocolMappers": [
+        {
+          "name": "tenant_id",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-hardcoded-claim-mapper",
+          "config": {
+            "claim.name": "tenant_id",
+            "claim.value": "00000000-0000-0000-0000-00000000000d",
+            "access.token.claim": "true"
+          }
+        },
+        {
+          "name": "sub_type",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-hardcoded-claim-mapper",
+          "config": {
+            "claim.name": "sub_type",
+            "claim.value": "gts.cf.perf.identity.worker.v1~",
+            "access.token.claim": "true"
+          }
+        },
+        {
+          "name": "event-broker-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "event-broker",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "eb-perf-cli",
+      "publicClient": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "serviceAccountsEnabled": false,
+      "protocolMappers": [
+        {
+          "name": "tenant_id",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "config": {
+            "user.attribute": "tenant_id",
+            "claim.name": "tenant_id",
+            "access.token.claim": "true"
+          }
+        },
+        {
+          "name": "sub_type",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "config": {
+            "user.attribute": "sub_type",
+            "claim.name": "sub_type",
+            "access.token.claim": "true"
+          }
+        },
+        {
+          "name": "event-broker-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "event-broker",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "eb-perf-u1-1",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "eb-perf-u1-1@eb-perf.test",
+      "firstName": "Perf",
+      "lastName": "User",
+      "attributes": {
+        "tenant_id": [
+          "00000000-0000-0000-0000-00000000000a"
+        ],
+        "sub_type": [
+          "gts.cf.perf.identity.user.v1~"
+        ]
+      }
+    },
+    {
+      "username": "eb-perf-u1-2",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "eb-perf-u1-2@eb-perf.test",
+      "firstName": "Perf",
+      "lastName": "User",
+      "attributes": {
+        "tenant_id": [
+          "00000000-0000-0000-0000-00000000000a"
+        ],
+        "sub_type": [
+          "gts.cf.perf.identity.user.v1~"
+        ]
+      }
+    },
+    {
+      "username": "eb-perf-u1-3",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "eb-perf-u1-3@eb-perf.test",
+      "firstName": "Perf",
+      "lastName": "User",
+      "attributes": {
+        "tenant_id": [
+          "00000000-0000-0000-0000-00000000000a"
+        ],
+        "sub_type": [
+          "gts.cf.perf.identity.user.v1~"
+        ]
+      }
+    },
+    {
+      "username": "eb-perf-u1-4",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "eb-perf-u1-4@eb-perf.test",
+      "firstName": "Perf",
+      "lastName": "User",
+      "attributes": {
+        "tenant_id": [
+          "00000000-0000-0000-0000-00000000000a"
+        ],
+        "sub_type": [
+          "gts.cf.perf.identity.user.v1~"
+        ]
+      }
+    },
+    {
+      "username": "eb-perf-u2-1",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "eb-perf-u2-1@eb-perf.test",
+      "firstName": "Perf",
+      "lastName": "User",
+      "attributes": {
+        "tenant_id": [
+          "00000000-0000-0000-0000-00000000000b"
+        ],
+        "sub_type": [
+          "gts.cf.perf.identity.user.v1~"
+        ]
+      }
+    },
+    {
+      "username": "eb-perf-u2-2",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "eb-perf-u2-2@eb-perf.test",
+      "firstName": "Perf",
+      "lastName": "User",
+      "attributes": {
+        "tenant_id": [
+          "00000000-0000-0000-0000-00000000000b"
+        ],
+        "sub_type": [
+          "gts.cf.perf.identity.user.v1~"
+        ]
+      }
+    },
+    {
+      "username": "eb-perf-u2-3",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "eb-perf-u2-3@eb-perf.test",
+      "firstName": "Perf",
+      "lastName": "User",
+      "attributes": {
+        "tenant_id": [
+          "00000000-0000-0000-0000-00000000000b"
+        ],
+        "sub_type": [
+          "gts.cf.perf.identity.user.v1~"
+        ]
+      }
+    },
+    {
+      "username": "eb-perf-u2-4",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "eb-perf-u2-4@eb-perf.test",
+      "firstName": "Perf",
+      "lastName": "User",
+      "attributes": {
+        "tenant_id": [
+          "00000000-0000-0000-0000-00000000000b"
+        ],
+        "sub_type": [
+          "gts.cf.perf.identity.user.v1~"
+        ]
+      }
+    },
+    {
+      "username": "eb-perf-u3-1",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "eb-perf-u3-1@eb-perf.test",
+      "firstName": "Perf",
+      "lastName": "User",
+      "attributes": {
+        "tenant_id": [
+          "00000000-0000-0000-0000-00000000000c"
+        ],
+        "sub_type": [
+          "gts.cf.perf.identity.user.v1~"
+        ]
+      }
+    },
+    {
+      "username": "eb-perf-u3-2",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "eb-perf-u3-2@eb-perf.test",
+      "firstName": "Perf",
+      "lastName": "User",
+      "attributes": {
+        "tenant_id": [
+          "00000000-0000-0000-0000-00000000000c"
+        ],
+        "sub_type": [
+          "gts.cf.perf.identity.user.v1~"
+        ]
+      }
+    },
+    {
+      "username": "eb-perf-u3-3",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "eb-perf-u3-3@eb-perf.test",
+      "firstName": "Perf",
+      "lastName": "User",
+      "attributes": {
+        "tenant_id": [
+          "00000000-0000-0000-0000-00000000000c"
+        ],
+        "sub_type": [
+          "gts.cf.perf.identity.user.v1~"
+        ]
+      }
+    },
+    {
+      "username": "eb-perf-u3-4",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "eb-perf-u3-4@eb-perf.test",
+      "firstName": "Perf",
+      "lastName": "User",
+      "attributes": {
+        "tenant_id": [
+          "00000000-0000-0000-0000-00000000000c"
+        ],
+        "sub_type": [
+          "gts.cf.perf.identity.user.v1~"
+        ]
+      }
+    },
+    {
+      "username": "eb-perf-u4-1",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "eb-perf-u4-1@eb-perf.test",
+      "firstName": "Perf",
+      "lastName": "User",
+      "attributes": {
+        "tenant_id": [
+          "00000000-0000-0000-0000-00000000000d"
+        ],
+        "sub_type": [
+          "gts.cf.perf.identity.user.v1~"
+        ]
+      }
+    },
+    {
+      "username": "eb-perf-u4-2",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "eb-perf-u4-2@eb-perf.test",
+      "firstName": "Perf",
+      "lastName": "User",
+      "attributes": {
+        "tenant_id": [
+          "00000000-0000-0000-0000-00000000000d"
+        ],
+        "sub_type": [
+          "gts.cf.perf.identity.user.v1~"
+        ]
+      }
+    },
+    {
+      "username": "eb-perf-u4-3",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "eb-perf-u4-3@eb-perf.test",
+      "firstName": "Perf",
+      "lastName": "User",
+      "attributes": {
+        "tenant_id": [
+          "00000000-0000-0000-0000-00000000000d"
+        ],
+        "sub_type": [
+          "gts.cf.perf.identity.user.v1~"
+        ]
+      }
+    },
+    {
+      "username": "eb-perf-u4-4",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "eb-perf-u4-4@eb-perf.test",
+      "firstName": "Perf",
+      "lastName": "User",
+      "attributes": {
+        "tenant_id": [
+          "00000000-0000-0000-0000-00000000000d"
+        ],
+        "sub_type": [
+          "gts.cf.perf.identity.user.v1~"
+        ]
+      }
+    }
+  ]
+}
