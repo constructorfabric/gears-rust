@@ -19,7 +19,12 @@ delegates. It holds no quota data and decides no quota question; the backend doe
 - **Plugin discovery.** Backends are plugin instances of
   `gts.cf.toolkit.plugins.plugin.v1~cf.core.quota_resolver.plugin.v1~`. The gateway keeps
   those with a registered client and the configured `vendor`, picks the lowest
-  `priority` and memoizes the choice.
+  `priority` and memoizes the choice. Discovery is the platform's on both planes.
+- **Registry planes.** The gear consumes `PlatformTypesRegistryApi` and
+  `TypesRegistryApi`. Whether a principal type is registered is read as the
+  operation's caller: on the tenant plane through `TypesRegistryApi` under the
+  request's `SecurityContext`, on the platform plane through
+  `PlatformTypesRegistryApi`. Only global types are memoized.
 - **GTS publication.** The gear publishes the SDK's GTS types (plugin spec,
   quota subject base, tenant subject type, metric base), so a host that runs a
   backend runs this gear too; the two have no start order.

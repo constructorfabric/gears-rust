@@ -22,6 +22,7 @@ use crate::domain::admission::Admission;
 use crate::domain::catalog::MetricCatalog;
 use crate::domain::error::{DomainError, ResourceKind};
 use crate::domain::ports::metrics::{DenialReason, ValidationReason, ValidationSurface};
+use crate::domain::ports::type_registry::RegistryCaller;
 use crate::domain::quotas::request::{
     CreateQuotaRequest, ListQuotasRequest, Presence, UpdateQuotaRequest,
 };
@@ -1173,6 +1174,7 @@ async fn with_the_registry_down_a_create_checks_admission_and_the_metric_before_
     for metric in [METRIC_TOKENS, broken] {
         h.catalog
             .served(
+                RegistryCaller::Platform,
                 &quota_enforcement_sdk::MetricId::parse(metric).expect("metric"),
                 ValidationSurface::QuotaWrite,
             )
@@ -1217,6 +1219,7 @@ async fn a_create_on_a_held_metric_reads_its_subject_type_with_one_read() {
     let h = Harness::new().await;
     h.catalog
         .served(
+            RegistryCaller::Platform,
             &quota_enforcement_sdk::MetricId::parse(METRIC_TOKENS).expect("metric"),
             ValidationSurface::QuotaWrite,
         )

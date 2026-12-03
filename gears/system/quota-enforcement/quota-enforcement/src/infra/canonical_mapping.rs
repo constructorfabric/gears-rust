@@ -9,7 +9,7 @@
 use quota_enforcement_sdk::QuotaMetadataViolation;
 use toolkit_canonical_errors::{CanonicalError, resource_error};
 
-use crate::domain::error::{DomainError, ResourceKind};
+use crate::domain::error::{DomainError, RegistryRefusal, ResourceKind};
 
 /// A Quota, the resource a canonical error names.
 #[resource_error(gts_id!("cf.core.qe.quota.v1~"))]
@@ -176,6 +176,9 @@ impl From<DomainError> for CanonicalError {
             DomainError::PdpDenied { .. } => QuotaResource::permission_denied()
                 .with_reason(reason::AUTHZ)
                 .create(),
+
+            // --- 401 / 403 as types-registry answered the caller ---
+            DomainError::RegistryRefusedCaller(RegistryRefusal(refusal)) => *refusal,
 
             // --- 404 NotFound ---
             DomainError::NotFound { kind, id } => not_found(kind, id),

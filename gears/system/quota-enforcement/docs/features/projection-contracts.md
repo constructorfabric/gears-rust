@@ -202,7 +202,7 @@ itself is owned by the quota-lifecycle feature)
 
 **Steps**:
 1. [ ] - `p1` - API: at start, read by id from `types-registry` the metric types that the active Quotas and the active Policies name; `types-registry` remains authoritative and the catalogue is only a checked local copy; a read at start that fails or reaches its time limit fails the bootstrap attempt, which is repeated until the registry answers; no later catalogue read changes readiness - `inst-cat-start`
-2. [ ] - `p1` - API: when a request or a Quota or Policy write names a metric type the catalogue does not hold, check the form of the id first (an id that does not start with `gts.cf.core.quota.metric.v1~` is canonical `InvalidArgument` with no registry call), then read that type by its id, once and with a time limit, through `PlatformTypesRegistryApi`, asking the registry itself and not the client's cached copy; a type with the deleted status is treated as deleted; the memory of unknown ids has a size limit and drops the entry that was used least recently, and the catalogue has none, because it holds only registered types - `inst-cat-resolve`
+2. [ ] - `p1` - API: when a request or a Quota or Policy write names a metric type the catalogue does not hold, check the form of the id first (an id that does not start with `gts.cf.core.quota.metric.v1~` is canonical `InvalidArgument` with no registry call), then read that type by its id, once and with a time limit, through `TypesRegistryApi` under the caller's `SecurityContext` for a request of QE's API and through `PlatformTypesRegistryApi` otherwise, asking the registry itself and not the client's cached copy; a type with the deleted status is treated as deleted; the memory of unknown ids has a size limit and drops the entry that was used least recently, and the catalogue has none, because it holds only registered types - `inst-cat-resolve`
 3. [ ] - `p1` - **IF** the registry does not know the type - `inst-cat-unknown-if`
    1. [ ] - `p1` - **RETURN** canonical `InvalidArgument` and remember the answer for a short time, so repeated requests for an unknown metric do not call the registry each time; no entry is built - `inst-cat-unknown`
 4. [ ] - `p1` - **IF** the read fails or reaches its time limit - `inst-cat-read-failed-if`
@@ -303,8 +303,9 @@ order with the quota resolver. The module that owns a metric registers its metri
 **Constraints**: `cpt-cf-quota-enforcement-constraint-types-registry-delegation`
 
 **Touches**:
-- API: `PlatformTypesRegistryApi` (platform `types-registry-sdk`, obtained from ClientHub; reads of metric and subject
-  types only)
+- API: `TypesRegistryApi` (requests of QE's API, under the caller's context) and `PlatformTypesRegistryApi` (start,
+  schedule, resolver plugin path), both from `types-registry-sdk`, obtained from ClientHub; reads of metric and subject
+  types only
 - Entities: `MetricCatalog`
 
 ### Metric Catalogue
@@ -332,7 +333,7 @@ registry-resident; no QE-side table exists.
 **Constraints**: `cpt-cf-quota-enforcement-constraint-types-registry-delegation`
 
 **Touches**:
-- API: `PlatformTypesRegistryApi` (catalogue reads; never for a request whose metric the catalogue holds)
+- API: `TypesRegistryApi` / `PlatformTypesRegistryApi` (catalogue reads; never for a request whose metric the catalogue holds)
 - Entities: `MetricCatalog`
 
 ### Gateway Ingress Validation

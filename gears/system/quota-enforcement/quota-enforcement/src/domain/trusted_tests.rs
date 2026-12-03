@@ -19,8 +19,9 @@ use crate::domain::error::DomainError;
 use crate::domain::service::Service;
 use crate::test_support::{
     METRIC_TOKENS, PermitTenantsPdp, USER_SUBJECT_TYPE, UncallablePdp, actor, bound_service_over,
-    caller, mrw_storage, tenant,
+    bound_service_with_registry, caller, mrw_storage, platform_registry, tenant,
 };
+use types_registry_sdk::testing_platform::Call;
 
 fn other_tenant() -> TenantId {
     TenantId::new(Uuid::from_u128(0x7e57_0000_0000_0000_0000_0000_0000_0002))
@@ -373,4 +374,39 @@ async fn the_api_admits_the_same_operations_through_the_pdp_and_records_the_call
         "{:?}",
         storage.operation_log_actors()
     );
+}
+
+/// A call of QE's API reads the metric and subject types it misses as its
+/// caller, through the registry's tenant API; a call through the resolver
+/// plugin is a platform-plane call and reads through the platform API.
+#[tokio::test]
+async fn the_api_reads_types_as_its_caller_and_the_trusted_path_as_the_platform() {
+    let storage = mrw_storage().await;
+    quota(&storage).await;
+    let registry = platform_registry();
+    let pdp = Arc::new(PermitTenantsPdp::new(vec![tenant().as_uuid()]));
+    let service = bound_service_with_registry(pdp, Arc::clone(&storage), &registry).await;
+    service
+        .operations(caller())
+        .expect("bound")
+        .debit(debit("d-1"))
+        .await
+        .expect("debit");
+    assert_eq!(registry.platform_calls(Call::BatchGet), 0);
+    let contexts = registry.caller_contexts(Call::BatchGet);
+    assert!(!contexts.is_empty());
+    assert!(
+        contexts
+            .iter()
+            .all(|seen| seen.subject_id() == caller().subject_id())
+    );
+
+    let registry = platform_registry();
+    let service = bound_service_with_registry(Arc::new(UncallablePdp), storage, &registry).await;
+    TrustedOperations::new(service)
+        .debit(tenant(), Some(resolver_caller()), debit("d-2"))
+        .await
+        .expect("debit");
+    assert!(registry.platform_calls(Call::BatchGet) > 0);
+    assert!(registry.caller_contexts(Call::BatchGet).is_empty());
 }

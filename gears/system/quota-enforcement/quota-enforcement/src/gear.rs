@@ -34,7 +34,7 @@ use toolkit::plugins::bind_plugin_instances;
 use toolkit::{Gear, Healthcheck, RestApiCapability};
 use toolkit_contract::policy::PolicyStack;
 use tracing::{info, warn};
-use types_registry_sdk::{GtsId, PlatformTypesRegistryApi};
+use types_registry_sdk::{GtsId, PlatformTypesRegistryApi, TypesRegistryApi};
 
 use crate::api::healthcheck::ReadinessCheck;
 use crate::api::in_process::{
@@ -54,7 +54,7 @@ use crate::infra::lease_backlog::LeaseBacklogCell;
 use crate::infra::lifecycle_gauges::LifecycleGaugeCell;
 use crate::infra::metrics;
 use crate::infra::pdp_probe::PdpReachability;
-use crate::infra::types_registry::PlatformTypeRegistry;
+use crate::infra::types_registry::TypesRegistryReader;
 
 const LOG_TARGET: &str = "qe.lifecycle";
 const BOOTSTRAP_RETRY_MIN: Duration = Duration::from_secs(1);
@@ -69,12 +69,15 @@ pub const RESOLVER_PLUGIN_SEGMENT: &str = "cf.core.quota_enforcement.plugin.v1";
 /// It is stateful because the bootstrap runs in the lifecycle entry and later
 /// features host their sweepers there under child cancellation tokens.
 ///
-/// The registry is consumed, not linked: `PlatformTypesRegistryApi` is the
-/// registry's own local client where the registry runs in this process, and its
-/// resolving REST client otherwise. The SDK's plugin specs and the resolver
+/// The registry is consumed, not linked: `PlatformTypesRegistryApi` and
+/// `TypesRegistryApi` are the registry's own local clients where the registry
+/// runs in this process, and its resolving REST clients otherwise. A request of
+/// QE's API reads types through `TypesRegistryApi` under its caller's context;
+/// everything else reads through `PlatformTypesRegistryApi`. The SDK's plugin specs and the resolver
 /// plugin instance are published before `init`.
 // @cpt-dod:cpt-cf-quota-enforcement-dod-workspace-crates:p1
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "quota-enforcement",
     deps = [authz_resolver],
@@ -416,6 +419,14 @@ impl Gear for QuotaEnforcementGear {
                 )
             })?;
 
+        let tenant_registry: Arc<dyn TypesRegistryApi> =
+            hub.get::<dyn TypesRegistryApi>().with_context(|| {
+                format!(
+                    "{} requires the types-registry tenant client",
+                    Self::MODULE_NAME
+                )
+            })?;
+
         let gauge_cell = Arc::new(LifecycleGaugeCell::default());
         let lease_backlog = Arc::new(LeaseBacklogCell::default());
         let charge_backlog = Arc::new(ChargeBacklogCell::default());
@@ -427,8 +438,9 @@ impl Gear for QuotaEnforcementGear {
         );
         let readiness = Arc::new(Readiness::new());
         let catalog = Arc::new(MetricCatalog::new(
-            Arc::new(PlatformTypeRegistry::new(
+            Arc::new(TypesRegistryReader::new(
                 registry,
+                tenant_registry,
                 cfg.catalog.read_timeout(),
             )),
             Arc::clone(&metrics),

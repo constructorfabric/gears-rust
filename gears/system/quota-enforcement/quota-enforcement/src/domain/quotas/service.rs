@@ -163,7 +163,11 @@ impl<'a> QuotaManagement<'a> {
         // @cpt-begin:cpt-cf-quota-enforcement-flow-quota-create:p1:inst-qcr-metric
         let served = self
             .catalog
-            .served(&draft.metric, ValidationSurface::QuotaWrite)
+            .served(
+                self.admission.registry_caller(),
+                &draft.metric,
+                ValidationSurface::QuotaWrite,
+            )
             .await?;
         // @cpt-begin:cpt-cf-quota-enforcement-algo-metric-validation:p1:inst-qmv-classify
         let taken = match served.kind() {
@@ -205,7 +209,11 @@ impl<'a> QuotaManagement<'a> {
         // @cpt-begin:cpt-cf-quota-enforcement-algo-catalog-membership:p1:inst-mem-pass
         if !draft.subject.is_tenant() {
             self.catalog
-                .check_subject(&draft.subject, ValidationSurface::QuotaWrite)
+                .check_subject(
+                    self.admission.registry_caller(),
+                    &draft.subject,
+                    ValidationSurface::QuotaWrite,
+                )
                 .await?;
         }
         // @cpt-end:cpt-cf-quota-enforcement-algo-catalog-membership:p1:inst-mem-pass
@@ -349,7 +357,11 @@ impl<'a> QuotaManagement<'a> {
         // admission is not, it was checked at create.
         let served = self
             .catalog
-            .served(&current.metric, ValidationSurface::QuotaWrite)
+            .served(
+                self.admission.registry_caller(),
+                &current.metric,
+                ValidationSurface::QuotaWrite,
+            )
             .await?;
         // @cpt-end:cpt-cf-quota-enforcement-flow-quota-update:p1:inst-qup-validate
 
@@ -545,7 +557,10 @@ impl<'a> QuotaManagement<'a> {
         // `kind` is a display field: a registry outage must not fail the read.
         let loaded = self
             .catalog
-            .load(metrics.iter().map(MetricId::as_gts))
+            .load(
+                self.admission.registry_caller(),
+                metrics.iter().map(MetricId::as_gts),
+            )
             .await;
         let mut kinds = HashMap::new();
         for metric in metrics {

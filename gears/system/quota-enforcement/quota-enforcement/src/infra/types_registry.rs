@@ -1,6 +1,10 @@
-//! `PlatformTypeRegistry`: the [`TypeRegistry`] port over the platform-plane
-//! contract of `types-registry` (ADR-0012). Every read asks the registry
-//! itself, never the client's cached copy, and is bounded by a time limit.
+//! `TypesRegistryReader`: the [`TypeRegistry`] port over the two contracts of
+//! `types-registry` (ADR-0012). A read for a request of QE's API goes through
+//! `TypesRegistryApi` under the caller's `SecurityContext`; every other read
+//! (start, scheduled reads, gauges, the resolver plugin path) goes through
+//! `PlatformTypesRegistryApi`. Every read asks the registry itself, never the
+//! client's cached copy, and is bounded by a time limit. Only global types
+//! are answered: the catalogue is shared by every caller.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,31 +14,42 @@ use async_trait::async_trait;
 use gts::{GtsId, GtsTypeId};
 use parking_lot::Mutex;
 use serde_json::Value;
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::PlatformSecurityContext;
 use types_registry_sdk::models::MAX_BATCH_GET_KEYS;
 use types_registry_sdk::{
     BatchGetEntitiesRequest, BatchGetItem, EntityField, EntityKey, EntityLookup, FieldSelection,
-    LifecycleStatus, PlatformTypesRegistryApi, Projection, TypeSchema, Validator,
+    LifecycleStatus, Ownership, PlatformTypesRegistryApi, Projection, TypeSchema, TypesRegistryApi,
+    Validator,
 };
 
-use crate::domain::error::DomainError;
-use crate::domain::ports::type_registry::{RegisteredType, TypeEtag, TypeRead, TypeRegistry};
+use crate::domain::error::{DomainError, RegistryRefusal};
+use crate::domain::ports::type_registry::{
+    RegisteredType, RegistryCaller, TypeEtag, TypeRead, TypeRegistry,
+};
 
-/// The adapter over the platform registry client `init` resolved from the hub.
-pub struct PlatformTypeRegistry {
-    registry: Arc<dyn PlatformTypesRegistryApi>,
+/// The adapter over the two registry clients `init` resolved from the hub.
+pub struct TypesRegistryReader {
+    platform: Arc<dyn PlatformTypesRegistryApi>,
+    tenant: Arc<dyn TypesRegistryApi>,
     deadline: Duration,
     /// The last answer the registry gave for each type: the registry
     /// revalidates a read against the answer itself, not its etag alone.
     found: Mutex<HashMap<GtsTypeId, EntityLookup>>,
 }
 
-impl PlatformTypeRegistry {
-    /// Bind to `registry`, bounding each read by `deadline`.
+impl TypesRegistryReader {
+    /// Bind to the platform and tenant clients, bounding each read by
+    /// `deadline`.
     #[must_use]
-    pub fn new(registry: Arc<dyn PlatformTypesRegistryApi>, deadline: Duration) -> Self {
+    pub fn new(
+        platform: Arc<dyn PlatformTypesRegistryApi>,
+        tenant: Arc<dyn TypesRegistryApi>,
+        deadline: Duration,
+    ) -> Self {
         Self {
-            registry,
+            platform,
+            tenant,
             deadline,
             found: Mutex::new(HashMap::new()),
         }
@@ -43,6 +58,7 @@ impl PlatformTypeRegistry {
     /// One batch read of at most [`MAX_BATCH_GET_KEYS`] keys.
     async fn read_chunk(
         &self,
+        caller: RegistryCaller<'_>,
         chunk: &[(GtsTypeId, Option<TypeEtag>)],
         out: &mut HashMap<GtsTypeId, TypeRead>,
     ) -> Result<(), DomainError> {
@@ -74,10 +90,27 @@ impl PlatformTypeRegistry {
                 EntityField::EffectiveTraits,
             ])))
             .with_fresh(true);
-        let ctx = PlatformSecurityContext::outbound_marker();
-        let read = self.registry.batch_get_entities(&ctx, request);
+        let read = async {
+            match caller {
+                RegistryCaller::Platform => {
+                    let ctx = PlatformSecurityContext::outbound_marker();
+                    self.platform.batch_get_entities(&ctx, request).await
+                }
+                RegistryCaller::Request(ctx) => self.tenant.batch_get_entities(ctx, request).await,
+            }
+        };
         let mut answers = match tokio::time::timeout(self.deadline, read).await {
             Ok(Ok(answers)) => answers.0,
+            // The registry refused the request's caller: its refusal, not an
+            // outage, and it answers this caller only.
+            Ok(Err(
+                refusal @ (CanonicalError::Unauthenticated { .. }
+                | CanonicalError::PermissionDenied { .. }),
+            )) if matches!(caller, RegistryCaller::Request(_)) => {
+                return Err(DomainError::RegistryRefusedCaller(RegistryRefusal(
+                    Box::new(refusal),
+                )));
+            }
             Ok(Err(error)) => {
                 return Err(DomainError::TypesRegistryUnavailable(format!(
                     "reading {} type(s) failed: {error}",
@@ -96,7 +129,10 @@ impl PlatformTypeRegistry {
             let read = match answers.remove(&key) {
                 Some(EntityLookup::Found { entity, etag }) => {
                     match TypeSchema::try_from((*entity).clone()) {
-                        Ok(schema) if schema.lifecycle_status != LifecycleStatus::Deleted => {
+                        Ok(schema)
+                            if schema.lifecycle_status != LifecycleStatus::Deleted
+                                && schema.ownership == Ownership::Global =>
+                        {
                             let read = TypeRead::Found(Box::new(registered(schema, &etag)));
                             self.found
                                 .lock()
@@ -167,14 +203,15 @@ fn leave_id_optional(schema: &mut Value) {
 }
 
 #[async_trait]
-impl TypeRegistry for PlatformTypeRegistry {
+impl TypeRegistry for TypesRegistryReader {
     async fn read_types(
         &self,
+        caller: RegistryCaller<'_>,
         reads: Vec<(GtsTypeId, Option<TypeEtag>)>,
     ) -> Result<HashMap<GtsTypeId, TypeRead>, DomainError> {
         let mut out = HashMap::with_capacity(reads.len());
         for chunk in reads.chunks(MAX_BATCH_GET_KEYS) {
-            self.read_chunk(chunk, &mut out).await?;
+            self.read_chunk(caller, chunk, &mut out).await?;
         }
         Ok(out)
     }

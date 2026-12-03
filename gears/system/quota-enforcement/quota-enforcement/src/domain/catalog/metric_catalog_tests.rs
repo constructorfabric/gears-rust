@@ -9,18 +9,20 @@ use quota_enforcement_sdk::{MetricId, MetricKind, SubjectRef};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use toolkit_canonical_errors::CanonicalError;
-use types_registry_sdk::PlatformTypesRegistryApi;
 use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry, Seed};
+use types_registry_sdk::{PlatformTypesRegistryApi, TypesRegistryApi};
 
 use super::{MetricCatalog, UnknownMemory};
 use crate::domain::catalog::{CatalogEntry, MetricMode};
 use crate::domain::error::DomainError;
 use crate::domain::ports::metrics::{CatalogReadPhase, ValidationReason, ValidationSurface};
-use crate::infra::types_registry::PlatformTypeRegistry;
+use crate::domain::ports::type_registry::RegistryCaller;
+use crate::infra::canonical_mapping::QuotaResource;
+use crate::infra::types_registry::TypesRegistryReader;
 use crate::test_support::{
     METRIC_OTHER, METRIC_REQUESTS, METRIC_TOKENS, RecordingMetrics, USER_SUBJECT_TYPE,
-    catalog_over, fail_registry_reads, metric_type_document, platform_registry, registry_reads,
-    subject_type_document,
+    catalog_over, ctx, fail_registry_reads, metric_type_document, platform_registry,
+    registry_reads, subject_type_document,
 };
 
 const LATE_METRIC: &str = "gts.cf.core.quota.metric.v1~cf.qetest.metric.late.v1~";
@@ -45,7 +47,7 @@ async fn a_metric_registered_after_start_is_served_on_its_first_request() {
     registry.seed(LATE_METRIC, counter(LATE_METRIC));
 
     let served = catalog
-        .served(&metric(LATE_METRIC), SURFACE)
+        .served(RegistryCaller::Platform, &metric(LATE_METRIC), SURFACE)
         .await
         .expect("served on first use");
     assert_eq!(served.id().as_str(), LATE_METRIC);
@@ -53,7 +55,7 @@ async fn a_metric_registered_after_start_is_served_on_its_first_request() {
     assert_eq!(reads, 1);
 
     catalog
-        .served(&metric(LATE_METRIC), SURFACE)
+        .served(RegistryCaller::Platform, &metric(LATE_METRIC), SURFACE)
         .await
         .expect("served again");
     assert_eq!(
@@ -73,7 +75,7 @@ async fn an_invalid_metric_type_is_unavailable_while_others_are_served() {
     registry.seed(ABSTRACT_METRIC, family);
 
     let err = catalog
-        .served(&metric(ABSTRACT_METRIC), SURFACE)
+        .served(RegistryCaller::Platform, &metric(ABSTRACT_METRIC), SURFACE)
         .await
         .expect_err("unavailable");
     assert!(
@@ -92,7 +94,7 @@ async fn an_invalid_metric_type_is_unavailable_while_others_are_served() {
             .contains(&(ValidationSurface::Bootstrap, ValidationReason::Abstract))
     );
     catalog
-        .served(&metric(METRIC_TOKENS), SURFACE)
+        .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
         .await
         .expect("another metric is served");
 }
@@ -104,7 +106,7 @@ async fn a_metric_type_of_major_zero_is_unavailable() {
     registry.seed(DRAFT_METRIC, counter(DRAFT_METRIC));
 
     let err = catalog
-        .served(&metric(DRAFT_METRIC), SURFACE)
+        .served(RegistryCaller::Platform, &metric(DRAFT_METRIC), SURFACE)
         .await
         .expect_err("unavailable");
     assert!(
@@ -121,7 +123,7 @@ async fn an_unregistered_metric_is_invalid_and_nothing_is_held() {
 
     for _ in 0..2 {
         let err = catalog
-            .served(&metric(METRIC_OTHER), SURFACE)
+            .served(RegistryCaller::Platform, &metric(METRIC_OTHER), SURFACE)
             .await
             .expect_err("unregistered");
         assert!(
@@ -153,7 +155,7 @@ async fn a_deleted_metric_type_is_unregistered() {
     registry.seed_entity(Seed::new(LATE_METRIC, counter(LATE_METRIC)).deleted());
 
     let err = catalog
-        .served(&metric(LATE_METRIC), SURFACE)
+        .served(RegistryCaller::Platform, &metric(LATE_METRIC), SURFACE)
         .await
         .expect_err("deleted");
     assert!(
@@ -168,7 +170,11 @@ async fn an_id_outside_the_metric_base_is_invalid_without_a_registry_call() {
     let catalog = catalog_over(&registry, Arc::new(RecordingMetrics::default()));
 
     let err = catalog
-        .served(&metric(USER_SUBJECT_TYPE), SURFACE)
+        .served(
+            RegistryCaller::Platform,
+            &metric(USER_SUBJECT_TYPE),
+            SURFACE,
+        )
         .await
         .expect_err("not a metric type id");
     assert!(
@@ -189,13 +195,13 @@ async fn a_registry_that_does_not_answer_fails_a_first_use_but_not_a_held_metric
     let metrics = Arc::new(RecordingMetrics::default());
     let catalog = catalog_over(&registry, metrics.clone());
     catalog
-        .served(&metric(METRIC_TOKENS), SURFACE)
+        .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
         .await
         .expect("held");
     fail_registry_reads(&registry);
 
     let err = catalog
-        .served(&metric(METRIC_REQUESTS), SURFACE)
+        .served(RegistryCaller::Platform, &metric(METRIC_REQUESTS), SURFACE)
         .await
         .expect_err("first use while the registry is down");
     assert!(
@@ -208,7 +214,7 @@ async fn a_registry_that_does_not_answer_fails_a_first_use_but_not_a_held_metric
     ));
     assert!(catalog.peek(&metric(METRIC_REQUESTS)).is_none());
     catalog
-        .served(&metric(METRIC_TOKENS), SURFACE)
+        .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
         .await
         .expect("a held metric needs no registry");
     assert_eq!(
@@ -230,19 +236,23 @@ async fn after_a_failed_first_read_the_next_ones_fail_at_once_for_a_moment_and_t
     );
 
     assert!(matches!(
-        catalog.served(&metric(METRIC_TOKENS), SURFACE).await,
+        catalog
+            .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
+            .await,
         Err(DomainError::TypesRegistryUnavailable(_))
     ));
     let reads = registry_reads(&registry);
     assert!(matches!(
-        catalog.served(&metric(METRIC_REQUESTS), SURFACE).await,
+        catalog
+            .served(RegistryCaller::Platform, &metric(METRIC_REQUESTS), SURFACE)
+            .await,
         Err(DomainError::TypesRegistryUnavailable(_))
     ));
     assert_eq!(registry_reads(&registry), reads, "no read a moment later");
 
     tokio::time::advance(Duration::from_secs(2)).await;
     catalog
-        .served(&metric(METRIC_TOKENS), SURFACE)
+        .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
         .await
         .expect("served after the registry answers");
 }
@@ -255,9 +265,9 @@ async fn requests_that_miss_the_same_metric_together_make_one_registry_read() {
 
     let tokens = metric(METRIC_TOKENS);
     let (one, two, three) = tokio::join!(
-        catalog.served(&tokens, SURFACE),
-        catalog.served(&tokens, SURFACE),
-        catalog.served(&tokens, SURFACE),
+        catalog.served(RegistryCaller::Platform, &tokens, SURFACE),
+        catalog.served(RegistryCaller::Platform, &tokens, SURFACE),
+        catalog.served(RegistryCaller::Platform, &tokens, SURFACE),
     );
 
     assert!(one.is_ok() && two.is_ok() && three.is_ok());
@@ -274,12 +284,12 @@ async fn a_registered_subject_type_is_checked_once_and_cached() {
     };
 
     catalog
-        .check_subject(&subject, SURFACE)
+        .check_subject(RegistryCaller::Platform, &subject, SURFACE)
         .await
         .expect("registered");
     let reads = registry_reads(&registry);
     catalog
-        .check_subject(&subject, SURFACE)
+        .check_subject(RegistryCaller::Platform, &subject, SURFACE)
         .await
         .expect("cached");
     assert_eq!(registry_reads(&registry), reads);
@@ -299,6 +309,7 @@ async fn an_unregistered_abstract_or_misfit_subject_is_rejected() {
 
     let unregistered = catalog
         .check_subject(
+            RegistryCaller::Platform,
             &subject("gts.cf.core.quota.subj.v1~acme.core.quota.robot.v1~", "r1"),
             SURFACE,
         )
@@ -309,7 +320,11 @@ async fn an_unregistered_abstract_or_misfit_subject_is_rejected() {
         "{unregistered:?}"
     );
     let misfit = catalog
-        .check_subject(&subject(UUID_SUBJECT_TYPE, "not-a-uuid"), SURFACE)
+        .check_subject(
+            RegistryCaller::Platform,
+            &subject(UUID_SUBJECT_TYPE, "not-a-uuid"),
+            SURFACE,
+        )
         .await
         .expect_err("the id does not fit");
     assert!(
@@ -318,6 +333,7 @@ async fn an_unregistered_abstract_or_misfit_subject_is_rejected() {
     );
     catalog
         .check_subject(
+            RegistryCaller::Platform,
             &subject(UUID_SUBJECT_TYPE, "5f0b8e0e-1c1d-4a52-9d8e-2f6f0f3e4b11"),
             SURFACE,
         )
@@ -325,6 +341,7 @@ async fn an_unregistered_abstract_or_misfit_subject_is_rejected() {
         .expect("fits");
     let abstract_base = catalog
         .check_subject(
+            RegistryCaller::Platform,
             &subject(quota_resolver_sdk::QUOTA_SUBJECT_TYPE_ID, "x"),
             SURFACE,
         )
@@ -341,7 +358,7 @@ async fn a_registration_by_another_module_that_names_a_metric_changes_nothing() 
     let registry = platform_registry();
     let catalog = catalog_over(&registry, Arc::new(RecordingMetrics::default()));
     let before = catalog
-        .served(&metric(METRIC_TOKENS), SURFACE)
+        .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
         .await
         .expect("served");
     let intruder = "gts.cf.core.quota.metric.v1~cf.intruder.quota.copy.v1~";
@@ -356,7 +373,7 @@ async fn a_registration_by_another_module_that_names_a_metric_changes_nothing() 
     let fresh = catalog_over(&registry, Arc::new(RecordingMetrics::default()));
     for catalog in [&catalog, &fresh] {
         let served = catalog
-            .served(&metric(METRIC_TOKENS), SURFACE)
+            .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
             .await
             .expect("still served");
         assert_eq!(served.kind(), before.kind());
@@ -371,8 +388,9 @@ fn catalog_remembering(
     memory: UnknownMemory,
 ) -> MetricCatalog {
     MetricCatalog::new(
-        Arc::new(PlatformTypeRegistry::new(
+        Arc::new(TypesRegistryReader::new(
             Arc::clone(registry) as Arc<dyn PlatformTypesRegistryApi>,
+            Arc::clone(registry) as Arc<dyn TypesRegistryApi>,
             Duration::from_secs(5),
         )),
         metrics,
@@ -400,17 +418,25 @@ async fn an_unknown_metric_is_read_again_after_the_remember_time() {
     };
     let catalog = catalog_remembering(&registry, Arc::new(RecordingMetrics::default()), memory);
 
-    assert!(catalog.served(&metric(LATE_METRIC), SURFACE).await.is_err());
+    assert!(
+        catalog
+            .served(RegistryCaller::Platform, &metric(LATE_METRIC), SURFACE)
+            .await
+            .is_err()
+    );
     registry.seed(LATE_METRIC, counter(LATE_METRIC));
     assert!(
-        catalog.served(&metric(LATE_METRIC), SURFACE).await.is_err(),
+        catalog
+            .served(RegistryCaller::Platform, &metric(LATE_METRIC), SURFACE)
+            .await
+            .is_err(),
         "still remembered as unknown"
     );
     assert_eq!(registry_reads(&registry), 1);
 
     tokio::time::advance(Duration::from_secs(11)).await;
     catalog
-        .served(&metric(LATE_METRIC), SURFACE)
+        .served(RegistryCaller::Platform, &metric(LATE_METRIC), SURFACE)
         .await
         .expect("read again and served");
     assert_eq!(registry_reads(&registry), 2);
@@ -427,15 +453,20 @@ async fn the_memory_of_unknown_ids_drops_the_least_recently_used() {
 
     assert!(
         catalog
-            .served(&metric(METRIC_OTHER), SURFACE)
+            .served(RegistryCaller::Platform, &metric(METRIC_OTHER), SURFACE)
             .await
             .is_err()
     );
-    assert!(catalog.served(&metric(LATE_METRIC), SURFACE).await.is_err());
+    assert!(
+        catalog
+            .served(RegistryCaller::Platform, &metric(LATE_METRIC), SURFACE)
+            .await
+            .is_err()
+    );
     assert_eq!(registry_reads(&registry), 2);
     assert!(
         catalog
-            .served(&metric(METRIC_OTHER), SURFACE)
+            .served(RegistryCaller::Platform, &metric(METRIC_OTHER), SURFACE)
             .await
             .is_err()
     );
@@ -455,21 +486,33 @@ async fn a_request_naming_several_types_not_held_reads_them_with_one_batch_read(
     let subject = GtsTypeId::new(USER_SUBJECT_TYPE);
 
     catalog
-        .load([
-            tokens.as_gts(),
-            requests.as_gts(),
-            &subject,
-            tokens.as_gts(),
-        ])
+        .load(
+            RegistryCaller::Platform,
+            [
+                tokens.as_gts(),
+                requests.as_gts(),
+                &subject,
+                tokens.as_gts(),
+            ],
+        )
         .await
         .expect("read");
     assert_eq!(registry_reads(&registry), 1);
 
-    catalog.served(&tokens, SURFACE).await.expect("held");
-    catalog.served(&requests, SURFACE).await.expect("held");
-    catalog.check_subject(&user(), SURFACE).await.expect("held");
     catalog
-        .load([tokens.as_gts(), &subject])
+        .served(RegistryCaller::Platform, &tokens, SURFACE)
+        .await
+        .expect("held");
+    catalog
+        .served(RegistryCaller::Platform, &requests, SURFACE)
+        .await
+        .expect("held");
+    catalog
+        .check_subject(RegistryCaller::Platform, &user(), SURFACE)
+        .await
+        .expect("held");
+    catalog
+        .load(RegistryCaller::Platform, [tokens.as_gts(), &subject])
         .await
         .expect("held");
     assert_eq!(registry_reads(&registry), 1, "held types need no read");
@@ -482,7 +525,7 @@ async fn a_revision_reaches_a_running_replica_at_the_next_scheduled_read_as_a_fr
     let metrics = Arc::new(RecordingMetrics::default());
     let running = catalog_over(&registry, metrics.clone());
     let before = running
-        .served(&metric(METRIC_TOKENS), SURFACE)
+        .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
         .await
         .expect("served");
     assert_eq!(before.mode(), MetricMode::QuotaGated);
@@ -497,7 +540,7 @@ async fn a_revision_reaches_a_running_replica_at_the_next_scheduled_read_as_a_fr
         2,
     );
     let held = running
-        .served(&metric(METRIC_TOKENS), SURFACE)
+        .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
         .await
         .expect("still the held entry");
     assert_eq!(
@@ -510,11 +553,11 @@ async fn a_revision_reaches_a_running_replica_at_the_next_scheduled_read_as_a_fr
 
     let fresh = catalog_over(&registry, Arc::new(RecordingMetrics::default()));
     let revised = running
-        .served(&metric(METRIC_TOKENS), SURFACE)
+        .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
         .await
         .expect("served");
     let restarted = fresh
-        .served(&metric(METRIC_TOKENS), SURFACE)
+        .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
         .await
         .expect("served");
     assert_eq!(revised.mode(), MetricMode::Direct);
@@ -546,24 +589,29 @@ async fn a_reread_serves_a_revision_before_the_schedule() {
     );
     let document = json!({ "type": LATE_METRIC, "metadata": { "region": "eu" } });
     let before = catalog
-        .served(&metric(LATE_METRIC), SURFACE)
+        .served(RegistryCaller::Platform, &metric(LATE_METRIC), SURFACE)
         .await
         .expect("served");
     assert!(before.validate(&document).is_err(), "no such attribute yet");
     assert!(
-        catalog.reread(&metric(LATE_METRIC)).await.is_none(),
+        catalog
+            .reread(RegistryCaller::Platform, &metric(LATE_METRIC))
+            .await
+            .expect("not refused")
+            .is_none(),
         "the type did not change"
     );
 
     revise(&registry, LATE_METRIC, with_region(LATE_METRIC), 2);
 
     let revised = catalog
-        .reread(&metric(LATE_METRIC))
+        .reread(RegistryCaller::Platform, &metric(LATE_METRIC))
         .await
+        .expect("not refused")
         .expect("the revision");
     assert!(revised.validate(&document).is_ok());
     let served = catalog
-        .served(&metric(LATE_METRIC), SURFACE)
+        .served(RegistryCaller::Platform, &metric(LATE_METRIC), SURFACE)
         .await
         .expect("served");
     assert!(Arc::ptr_eq(&revised, &served), "the catalogue holds it");
@@ -575,15 +623,25 @@ async fn a_metric_is_reread_once_in_the_remember_time() {
     registry.seed(LATE_METRIC, counter(LATE_METRIC));
     let catalog = catalog_over(&registry, Arc::new(RecordingMetrics::default()));
     catalog
-        .served(&metric(LATE_METRIC), SURFACE)
+        .served(RegistryCaller::Platform, &metric(LATE_METRIC), SURFACE)
         .await
         .expect("served");
     let reads = registry_reads(&registry);
 
-    assert!(catalog.reread(&metric(LATE_METRIC)).await.is_none());
+    assert!(
+        catalog
+            .reread(RegistryCaller::Platform, &metric(LATE_METRIC))
+            .await
+            .expect("not refused")
+            .is_none()
+    );
     revise(&registry, LATE_METRIC, with_region(LATE_METRIC), 2);
     assert!(
-        catalog.reread(&metric(LATE_METRIC)).await.is_none(),
+        catalog
+            .reread(RegistryCaller::Platform, &metric(LATE_METRIC))
+            .await
+            .expect("not refused")
+            .is_none(),
         "read a moment ago"
     );
 
@@ -595,14 +653,14 @@ async fn an_unchanged_type_is_not_rebuilt_by_a_scheduled_read() {
     let registry = platform_registry();
     let catalog = catalog_over(&registry, Arc::new(RecordingMetrics::default()));
     let before = catalog
-        .served(&metric(METRIC_TOKENS), SURFACE)
+        .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
         .await
         .expect("served");
 
     catalog.refresh().await.expect("scheduled read");
 
     let after = catalog
-        .served(&metric(METRIC_TOKENS), SURFACE)
+        .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
         .await
         .expect("served");
     assert!(Arc::ptr_eq(&before, &after));
@@ -613,7 +671,7 @@ async fn a_revision_that_stops_admitting_a_subject_type_leaves_the_metric_served
     let registry = platform_registry();
     let catalog = catalog_over(&registry, Arc::new(RecordingMetrics::default()));
     let before = catalog
-        .served(&metric(METRIC_TOKENS), SURFACE)
+        .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
         .await
         .expect("served");
     assert!(before.admits(&GtsTypeId::new(USER_SUBJECT_TYPE)));
@@ -631,7 +689,7 @@ async fn a_revision_that_stops_admitting_a_subject_type_leaves_the_metric_served
     catalog.refresh().await.expect("scheduled read");
 
     let after = catalog
-        .served(&metric(METRIC_TOKENS), SURFACE)
+        .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
         .await
         .expect("still served");
     assert!(!after.admits(&GtsTypeId::new(USER_SUBJECT_TYPE)));
@@ -646,7 +704,9 @@ async fn an_unavailable_metric_is_served_after_its_type_becomes_valid() {
     family["x-gts-abstract"] = json!(true);
     registry.seed(LATE_METRIC, family);
     assert!(matches!(
-        catalog.served(&metric(LATE_METRIC), SURFACE).await,
+        catalog
+            .served(RegistryCaller::Platform, &metric(LATE_METRIC), SURFACE)
+            .await,
         Err(DomainError::ProjectionNotResolvable { .. })
     ));
     assert_eq!(metrics.catalog_unavailable(), Some(1));
@@ -660,7 +720,7 @@ async fn an_unavailable_metric_is_served_after_its_type_becomes_valid() {
     catalog.refresh().await.expect("scheduled read");
 
     catalog
-        .served(&metric(LATE_METRIC), SURFACE)
+        .served(RegistryCaller::Platform, &metric(LATE_METRIC), SURFACE)
         .await
         .expect("served after the revision");
     assert_eq!(metrics.catalog_unavailable(), Some(0));
@@ -671,11 +731,11 @@ async fn a_deleted_metric_type_and_a_deleted_subject_type_leave_the_catalogue() 
     let registry = platform_registry();
     let catalog = catalog_over(&registry, Arc::new(RecordingMetrics::default()));
     catalog
-        .served(&metric(METRIC_TOKENS), SURFACE)
+        .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
         .await
         .expect("served");
     catalog
-        .check_subject(&user(), SURFACE)
+        .check_subject(RegistryCaller::Platform, &user(), SURFACE)
         .await
         .expect("cached");
     registry.seed_entity(
@@ -699,11 +759,15 @@ async fn a_deleted_metric_type_and_a_deleted_subject_type_leave_the_catalogue() 
 
     assert!(catalog.peek(&metric(METRIC_TOKENS)).is_none());
     assert!(matches!(
-        catalog.served(&metric(METRIC_TOKENS), SURFACE).await,
+        catalog
+            .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
+            .await,
         Err(DomainError::MetricNotRegistered { .. })
     ));
     assert!(matches!(
-        catalog.check_subject(&user(), SURFACE).await,
+        catalog
+            .check_subject(RegistryCaller::Platform, &user(), SURFACE)
+            .await,
         Err(DomainError::ProjectionNotRegistered { .. })
     ));
 }
@@ -714,7 +778,7 @@ async fn a_failed_scheduled_read_changes_nothing_and_is_counted() {
     let metrics = Arc::new(RecordingMetrics::default());
     let catalog = catalog_over(&registry, metrics.clone());
     catalog
-        .served(&metric(METRIC_TOKENS), SURFACE)
+        .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
         .await
         .expect("served");
     revise(
@@ -731,7 +795,7 @@ async fn a_failed_scheduled_read_changes_nothing_and_is_counted() {
     ));
 
     let served = catalog
-        .served(&metric(METRIC_TOKENS), SURFACE)
+        .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
         .await
         .expect("still served");
     assert_eq!(served.kind(), MetricKind::Counter);
@@ -753,7 +817,7 @@ async fn a_read_at_start_fills_the_catalogue_and_a_failed_one_is_an_error() {
         .expect("read");
     assert_eq!(registry_reads(&registry), 1);
     catalog
-        .served(&metric(METRIC_REQUESTS), SURFACE)
+        .served(RegistryCaller::Platform, &metric(METRIC_REQUESTS), SURFACE)
         .await
         .expect("held");
     assert_eq!(registry_reads(&registry), 1);
@@ -789,7 +853,7 @@ async fn a_stored_id_outside_the_metric_base_is_unavailable_without_a_registry_r
         .await
         .expect("no registry read is needed");
     let entry = catalog
-        .entry(&metric(UUID_SUBJECT_TYPE))
+        .entry(RegistryCaller::Platform, &metric(UUID_SUBJECT_TYPE))
         .await
         .expect("no registry read to fail");
 
@@ -801,7 +865,7 @@ async fn a_stored_id_outside_the_metric_base_is_unavailable_without_a_registry_r
         [(ValidationSurface::Bootstrap, ValidationReason::NotDerived); 2]
     );
     let again = catalog
-        .entry(&metric(UUID_SUBJECT_TYPE))
+        .entry(RegistryCaller::Platform, &metric(UUID_SUBJECT_TYPE))
         .await
         .expect("held");
     assert!(not_derived(again));
@@ -815,7 +879,7 @@ async fn the_scheduled_read_runs_every_interval_until_cancelled() {
     let metrics = Arc::new(RecordingMetrics::default());
     let catalog = catalog_over(&registry, metrics.clone());
     catalog
-        .served(&metric(METRIC_TOKENS), SURFACE)
+        .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
         .await
         .expect("served");
     let cancel = CancellationToken::new();
@@ -845,7 +909,7 @@ async fn a_reread_does_not_overwrite_a_newer_revision_stored_meanwhile() {
     let held = HeldRead::idle(&registry, LATE_METRIC);
     let catalog = catalog_on(Arc::clone(&held));
     catalog
-        .served(&metric(LATE_METRIC), SURFACE)
+        .served(RegistryCaller::Platform, &metric(LATE_METRIC), SURFACE)
         .await
         .expect("served");
 
@@ -855,7 +919,12 @@ async fn a_reread_does_not_overwrite_a_newer_revision_stored_meanwhile() {
     held.hold_next_answer();
     let reread = tokio::spawn({
         let catalog = Arc::clone(&catalog);
-        async move { catalog.reread(&metric(LATE_METRIC)).await }
+        async move {
+            catalog
+                .reread(RegistryCaller::Platform, &metric(LATE_METRIC))
+                .await
+                .expect("not refused")
+        }
     });
     held.entered.notified().await;
     // ...while a scheduled read stores revision 3.
@@ -870,7 +939,7 @@ async fn a_reread_does_not_overwrite_a_newer_revision_stored_meanwhile() {
     reread.await.expect("reread");
 
     let served = catalog
-        .served(&metric(LATE_METRIC), SURFACE)
+        .served(RegistryCaller::Platform, &metric(LATE_METRIC), SURFACE)
         .await
         .expect("served");
     let zoned = json!({ "type": LATE_METRIC, "metadata": { "zone": "a" } });
@@ -886,7 +955,7 @@ async fn a_scheduled_read_does_not_overwrite_a_newer_revision_stored_meanwhile()
     let held = HeldRead::idle(&registry, LATE_METRIC);
     let catalog = catalog_on(Arc::clone(&held));
     catalog
-        .served(&metric(LATE_METRIC), SURFACE)
+        .served(RegistryCaller::Platform, &metric(LATE_METRIC), SURFACE)
         .await
         .expect("served");
 
@@ -907,14 +976,15 @@ async fn a_scheduled_read_does_not_overwrite_a_newer_revision_stored_meanwhile()
     );
     revise(&registry, LATE_METRIC, zone, 3);
     catalog
-        .reread(&metric(LATE_METRIC))
+        .reread(RegistryCaller::Platform, &metric(LATE_METRIC))
         .await
+        .expect("not refused")
         .expect("revision 3");
     held.release.notify_one();
     refresh.await.expect("joined").expect("scheduled read");
 
     let served = catalog
-        .served(&metric(LATE_METRIC), SURFACE)
+        .served(RegistryCaller::Platform, &metric(LATE_METRIC), SURFACE)
         .await
         .expect("served");
     let zoned = json!({ "type": LATE_METRIC, "metadata": { "zone": "a" } });
@@ -932,7 +1002,7 @@ async fn a_scheduled_read_whose_answer_is_dropped_reads_the_type_again() {
     let held = HeldRead::idle(&registry, LATE_METRIC);
     let catalog = catalog_on(Arc::clone(&held));
     catalog
-        .served(&metric(LATE_METRIC), SURFACE)
+        .served(RegistryCaller::Platform, &metric(LATE_METRIC), SURFACE)
         .await
         .expect("served");
 
@@ -946,8 +1016,9 @@ async fn a_scheduled_read_whose_answer_is_dropped_reads_the_type_again() {
     // A reread stores revision 3, and the owner publishes revision 4.
     revise(&registry, LATE_METRIC, counter(LATE_METRIC), 3);
     catalog
-        .reread(&metric(LATE_METRIC))
+        .reread(RegistryCaller::Platform, &metric(LATE_METRIC))
         .await
+        .expect("not refused")
         .expect("revision 3");
     let zone = metric_type_document(
         LATE_METRIC,
@@ -959,7 +1030,7 @@ async fn a_scheduled_read_whose_answer_is_dropped_reads_the_type_again() {
     refresh.await.expect("joined").expect("scheduled read");
 
     let served = catalog
-        .served(&metric(LATE_METRIC), SURFACE)
+        .served(RegistryCaller::Platform, &metric(LATE_METRIC), SURFACE)
         .await
         .expect("served");
     let zoned = json!({ "type": LATE_METRIC, "metadata": { "zone": "a" } });
@@ -983,7 +1054,7 @@ async fn a_scheduled_read_whose_second_read_fails_is_not_recorded_as_succeeded()
         },
     ));
     catalog
-        .served(&metric(LATE_METRIC), SURFACE)
+        .served(RegistryCaller::Platform, &metric(LATE_METRIC), SURFACE)
         .await
         .expect("served");
 
@@ -996,8 +1067,9 @@ async fn a_scheduled_read_whose_second_read_fails_is_not_recorded_as_succeeded()
     held.entered.notified().await;
     revise(&registry, LATE_METRIC, counter(LATE_METRIC), 3);
     catalog
-        .reread(&metric(LATE_METRIC))
+        .reread(RegistryCaller::Platform, &metric(LATE_METRIC))
         .await
+        .expect("not refused")
         .expect("revision 3");
     fail_registry_reads(&registry);
     held.release.notify_one();
@@ -1019,7 +1091,7 @@ async fn a_scheduled_read_does_not_remove_a_revision_stored_after_the_deletion()
     let held = HeldRead::idle(&registry, LATE_METRIC);
     let catalog = catalog_on(Arc::clone(&held));
     catalog
-        .served(&metric(LATE_METRIC), SURFACE)
+        .served(RegistryCaller::Platform, &metric(LATE_METRIC), SURFACE)
         .await
         .expect("served");
 
@@ -1036,8 +1108,9 @@ async fn a_scheduled_read_does_not_remove_a_revision_stored_after_the_deletion()
     held.entered.notified().await;
     revise(&registry, LATE_METRIC, with_region(LATE_METRIC), 3);
     catalog
-        .reread(&metric(LATE_METRIC))
+        .reread(RegistryCaller::Platform, &metric(LATE_METRIC))
         .await
+        .expect("not refused")
         .expect("revision 3");
     held.release.notify_one();
     refresh.await.expect("joined").expect("scheduled read");
@@ -1057,7 +1130,7 @@ async fn a_reread_whose_answer_is_dropped_reads_the_type_again() {
     let held = HeldRead::idle(&registry, LATE_METRIC);
     let catalog = catalog_on(Arc::clone(&held));
     catalog
-        .served(&metric(LATE_METRIC), SURFACE)
+        .served(RegistryCaller::Platform, &metric(LATE_METRIC), SURFACE)
         .await
         .expect("served");
 
@@ -1065,7 +1138,12 @@ async fn a_reread_whose_answer_is_dropped_reads_the_type_again() {
     held.hold_next_answer();
     let reread = tokio::spawn({
         let catalog = Arc::clone(&catalog);
-        async move { catalog.reread(&metric(LATE_METRIC)).await }
+        async move {
+            catalog
+                .reread(RegistryCaller::Platform, &metric(LATE_METRIC))
+                .await
+                .expect("not refused")
+        }
     });
     held.entered.notified().await;
     // A scheduled read stores revision 3, and the owner publishes revision 4.
@@ -1088,7 +1166,7 @@ async fn a_reread_whose_answer_is_dropped_reads_the_type_again() {
 /// counts the reads of each type. It can instead hold back the answer of one
 /// read: the read is made, and its answer waits until released.
 struct HeldRead {
-    inner: PlatformTypeRegistry,
+    inner: TypesRegistryReader,
     held: GtsTypeId,
     first: std::sync::atomic::AtomicBool,
     answer: std::sync::atomic::AtomicBool,
@@ -1100,8 +1178,9 @@ struct HeldRead {
 impl HeldRead {
     fn over(registry: &Arc<MockTypesRegistry>, held: &str) -> Arc<Self> {
         Arc::new(Self {
-            inner: PlatformTypeRegistry::new(
+            inner: TypesRegistryReader::new(
                 Arc::clone(registry) as Arc<dyn PlatformTypesRegistryApi>,
+                Arc::clone(registry) as Arc<dyn TypesRegistryApi>,
                 Duration::from_secs(5),
             ),
             held: GtsTypeId::new(held),
@@ -1138,6 +1217,7 @@ impl HeldRead {
 impl crate::domain::ports::type_registry::TypeRegistry for HeldRead {
     async fn read_types(
         &self,
+        caller: RegistryCaller<'_>,
         reads: Vec<(
             GtsTypeId,
             Option<crate::domain::ports::type_registry::TypeEtag>,
@@ -1156,7 +1236,7 @@ impl crate::domain::ports::type_registry::TypeRegistry for HeldRead {
             self.release.notified().await;
         }
         let names_held = reads.iter().any(|(id, _)| *id == self.held);
-        let answers = self.inner.read_types(reads).await;
+        let answers = self.inner.read_types(caller, reads).await;
         if names_held && self.answer.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.entered.notify_one();
             self.release.notified().await;
@@ -1184,7 +1264,7 @@ async fn a_read_of_another_type_does_not_wait_for_one_in_progress() {
         let catalog = Arc::clone(&catalog);
         async move {
             catalog
-                .served(&metric(METRIC_TOKENS), SURFACE)
+                .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
                 .await
                 .map(|_| ())
         }
@@ -1193,7 +1273,7 @@ async fn a_read_of_another_type_does_not_wait_for_one_in_progress() {
 
     tokio::time::timeout(
         Duration::from_secs(1),
-        catalog.served(&metric(METRIC_REQUESTS), SURFACE),
+        catalog.served(RegistryCaller::Platform, &metric(METRIC_REQUESTS), SURFACE),
     )
     .await
     .expect("not queued behind the held read")
@@ -1211,7 +1291,7 @@ async fn a_request_waits_for_the_read_of_a_type_it_shares_and_reads_the_rest_its
         let catalog = Arc::clone(&catalog);
         async move {
             catalog
-                .served(&metric(METRIC_TOKENS), SURFACE)
+                .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
                 .await
                 .map(|_| ())
         }
@@ -1225,7 +1305,7 @@ async fn a_request_waits_for_the_read_of_a_type_it_shares_and_reads_the_rest_its
                 GtsTypeId::new(METRIC_TOKENS),
                 GtsTypeId::new(METRIC_REQUESTS),
             ];
-            catalog.load(ids.iter()).await
+            catalog.load(RegistryCaller::Platform, ids.iter()).await
         }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1253,7 +1333,7 @@ async fn a_read_whose_leader_is_dropped_is_made_again_by_its_waiter() {
         let catalog = Arc::clone(&catalog);
         async move {
             catalog
-                .served(&metric(METRIC_TOKENS), SURFACE)
+                .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
                 .await
                 .map(|_| ())
         }
@@ -1263,7 +1343,7 @@ async fn a_read_whose_leader_is_dropped_is_made_again_by_its_waiter() {
         let catalog = Arc::clone(&catalog);
         async move {
             catalog
-                .served(&metric(METRIC_TOKENS), SURFACE)
+                .served(RegistryCaller::Platform, &metric(METRIC_TOKENS), SURFACE)
                 .await
                 .map(|_| ())
         }
@@ -1277,4 +1357,186 @@ async fn a_read_whose_leader_is_dropped_is_made_again_by_its_waiter() {
         .expect("join")
         .expect("served by its own read");
     assert_eq!(held.reads_of(METRIC_TOKENS), 2);
+}
+
+// ---------------------------------------------------------------------------
+// Whose read: the request's caller or the platform
+// ---------------------------------------------------------------------------
+
+fn refused() -> CanonicalError {
+    QuotaResource::permission_denied()
+        .with_reason("FORBIDDEN")
+        .create()
+}
+
+fn is_refused(err: &DomainError) -> bool {
+    matches!(err, DomainError::RegistryRefusedCaller(_))
+}
+
+#[tokio::test]
+async fn a_request_reads_a_missing_type_as_its_caller() {
+    let registry = platform_registry();
+    let catalog = catalog_over(&registry, Arc::new(RecordingMetrics::default()));
+    let caller = ctx();
+    catalog
+        .served(
+            RegistryCaller::Request(&caller),
+            &metric(METRIC_TOKENS),
+            SURFACE,
+        )
+        .await
+        .expect("served");
+    catalog
+        .check_subject(RegistryCaller::Request(&caller), &user(), SURFACE)
+        .await
+        .expect("registered");
+    assert_eq!(registry.platform_calls(Call::BatchGet), 0);
+    let contexts = registry.caller_contexts(Call::BatchGet);
+    assert_eq!(contexts.len(), 2);
+    assert!(
+        contexts
+            .iter()
+            .all(|seen| seen.subject_id() == caller.subject_id())
+    );
+}
+
+#[tokio::test]
+async fn start_and_scheduled_reads_are_the_platforms() {
+    let registry = platform_registry();
+    let catalog = catalog_over(&registry, Arc::new(RecordingMetrics::default()));
+    catalog
+        .read_at_start(&[metric(METRIC_TOKENS)])
+        .await
+        .expect("read");
+    catalog.refresh().await.expect("refreshed");
+    assert_eq!(registry.platform_calls(Call::BatchGet), 2);
+    assert!(registry.caller_contexts(Call::BatchGet).is_empty());
+}
+
+/// A refusal answers its caller only: it is not a registry failure, so the
+/// next request is not failed at once and no read failure is counted.
+#[tokio::test]
+async fn a_refused_caller_does_not_fail_the_next_request() {
+    let registry = platform_registry();
+    let metrics = Arc::new(RecordingMetrics::default());
+    let catalog = catalog_over(&registry, metrics.clone());
+    let caller = ctx();
+    registry.inject(Fault::on(Call::BatchGet).first(1).fail(refused()));
+
+    let err = catalog
+        .served(
+            RegistryCaller::Request(&caller),
+            &metric(METRIC_TOKENS),
+            SURFACE,
+        )
+        .await
+        .expect_err("refused");
+    assert!(is_refused(&err), "{err:?}");
+    catalog
+        .served(
+            RegistryCaller::Request(&caller),
+            &metric(METRIC_TOKENS),
+            SURFACE,
+        )
+        .await
+        .expect("the next request reads and is served");
+    assert!(metrics.catalog_read_failures().is_empty());
+}
+
+/// A reread refused for the request's caller answers that caller with the
+/// refusal, not with the old schema's verdict, and does not hold back the next
+/// caller's reread.
+#[tokio::test]
+async fn a_refused_reread_answers_its_caller_and_spares_the_next() {
+    let registry = platform_registry();
+    registry.seed(LATE_METRIC, counter(LATE_METRIC));
+    let metrics = Arc::new(RecordingMetrics::default());
+    let catalog = catalog_over(&registry, metrics.clone());
+    let late = metric(LATE_METRIC);
+    catalog
+        .served(RegistryCaller::Platform, &late, SURFACE)
+        .await
+        .expect("served");
+    revise(&registry, LATE_METRIC, with_region(LATE_METRIC), 2);
+    let (refused_caller, next_caller) = (ctx(), ctx());
+    registry.inject(Fault::on(Call::BatchGet).first(1).fail(refused()));
+
+    let err = catalog
+        .reread(RegistryCaller::Request(&refused_caller), &late)
+        .await
+        .expect_err("refused");
+    assert!(is_refused(&err), "{err:?}");
+    let revised = catalog
+        .reread(RegistryCaller::Request(&next_caller), &late)
+        .await
+        .expect("not refused")
+        .expect("the next caller reads the revision");
+    let document = json!({ "type": LATE_METRIC, "metadata": { "region": "eu" } });
+    assert!(revised.validate(&document).is_ok());
+    assert!(metrics.catalog_read_failures().is_empty());
+}
+
+/// A reread that fails for another reason keeps the cooldown: the next
+/// request does not read again at once.
+#[tokio::test]
+async fn a_failed_reread_keeps_the_cooldown() {
+    let registry = platform_registry();
+    registry.seed(LATE_METRIC, counter(LATE_METRIC));
+    let catalog = catalog_over(&registry, Arc::new(RecordingMetrics::default()));
+    let late = metric(LATE_METRIC);
+    catalog
+        .served(RegistryCaller::Platform, &late, SURFACE)
+        .await
+        .expect("served");
+    revise(&registry, LATE_METRIC, with_region(LATE_METRIC), 2);
+    registry.inject(
+        Fault::on(Call::BatchGet).first(1).fail(
+            CanonicalError::service_unavailable()
+                .with_detail("registry down")
+                .create(),
+        ),
+    );
+    let reads = registry_reads(&registry);
+
+    assert!(
+        catalog
+            .reread(RegistryCaller::Platform, &late)
+            .await
+            .expect("a failure is not a refusal")
+            .is_none()
+    );
+    assert!(
+        catalog
+            .reread(RegistryCaller::Platform, &late)
+            .await
+            .expect("not refused")
+            .is_none(),
+        "read a moment ago"
+    );
+    assert_eq!(registry_reads(&registry), reads + 1);
+}
+
+/// A request waiting for another caller's read of the same type does not take
+/// that caller's refusal: it reads the type again as itself.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_request_does_not_take_another_callers_refusal() {
+    let registry = platform_registry();
+    let catalog = catalog_over(&registry, Arc::new(RecordingMetrics::default()));
+    let (refused_caller, waiting_caller) = (ctx(), ctx());
+    registry.inject(
+        Fault::on(Call::BatchGet)
+            .first(1)
+            .delay(Duration::from_secs(1))
+            .fail(refused()),
+    );
+
+    let tokens = metric(METRIC_TOKENS);
+    let (first, second) = tokio::join!(
+        catalog.served(RegistryCaller::Request(&refused_caller), &tokens, SURFACE),
+        catalog.served(RegistryCaller::Request(&waiting_caller), &tokens, SURFACE),
+    );
+    let err = first.expect_err("refused");
+    assert!(is_refused(&err), "{err:?}");
+    second.expect("the waiting request reads again and is served");
+    assert_eq!(registry_reads(&registry), 2);
 }

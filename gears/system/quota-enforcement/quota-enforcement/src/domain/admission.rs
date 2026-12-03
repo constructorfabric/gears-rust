@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 use super::error::DomainError;
 use super::ports::metrics::{DenialReason, QeMetrics};
+use super::ports::type_registry::RegistryCaller;
 
 /// The admission phase of one operation: every PDP call it makes, covering `item_count` items.
 #[must_use]
@@ -183,6 +184,16 @@ impl<'a> Gate<'a> {
             Mode::Trusted { caller } => Actor::Platform {
                 identity: caller.clone(),
             },
+        }
+    }
+
+    /// On whose behalf this call reads types-registry: the authenticated
+    /// caller in PDP mode, QE itself on the platform plane in trusted mode.
+    #[must_use]
+    pub fn registry_caller(&self) -> RegistryCaller<'a> {
+        match &self.mode {
+            Mode::Pdp { ctx, .. } => RegistryCaller::Request(ctx),
+            Mode::Trusted { .. } => RegistryCaller::Platform,
         }
     }
 

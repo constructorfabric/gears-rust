@@ -16,6 +16,26 @@ use toolkit_macros::domain_model;
 
 use super::tokens;
 
+/// A refusal of a request's caller by types-registry, kept as the registry
+/// answered it. Two refusals are equal when they read the same.
+#[domain_model]
+#[derive(Debug, Clone)]
+pub struct RegistryRefusal(pub Box<toolkit_canonical_errors::CanonicalError>);
+
+impl PartialEq for RegistryRefusal {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_string() == other.0.to_string()
+    }
+}
+
+impl Eq for RegistryRefusal {}
+
+impl fmt::Display for RegistryRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// Which plugin family a binding error is about.
 ///
 /// Singleton coordination is not a plugin family: the gear consumes the
@@ -120,6 +140,10 @@ pub enum DomainError {
     /// The PDP could not be reached. Fail closed.
     #[error("authorization service unavailable: {0}")]
     PdpUnavailable(String),
+    /// types-registry refused the request's caller (`Unauthenticated` or
+    /// `PermissionDenied`). Answered to the client as the registry gave it.
+    #[error("types registry refused the caller: {0}")]
+    RegistryRefusedCaller(RegistryRefusal),
     /// A public request-shape violation, found before the PDP call.
     #[error("invalid argument {field}: {reason}")]
     InvalidArgument {

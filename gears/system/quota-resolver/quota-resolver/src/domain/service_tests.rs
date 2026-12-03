@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use quota_resolver_sdk::QUOTA_TENANT_SUBJECT_TYPE_ID;
@@ -13,7 +14,11 @@ use toolkit::client_hub::ClientScope;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::{PlatformIdentity, SecurityContext};
 
-use types_registry_sdk::testing_platform::{Call, Fault};
+use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
+use types_registry_sdk::{
+    BatchGetEntitiesRequest, BatchGetEntitiesResponse, EntityIdentity, EntityKey, EntityLookup,
+    ListEntitiesRequest, ListEntitiesResponse, Ownership, TypesRegistryApi,
+};
 use uuid::Uuid;
 
 use super::Service;
@@ -1035,4 +1040,160 @@ async fn a_rejection_that_does_not_name_the_subjects_does_not_warn_about_the_map
         .unwrap_err();
 
     assert!(!logs_contain("principal_type"));
+}
+
+#[tokio::test]
+async fn the_tenant_plane_reads_the_principal_type_as_its_caller() {
+    let env = Env::new();
+    seed_type(&env.registry, ADMIN_TYPE);
+    let ctx = user_ctx(Some(ADMIN_TYPE), principal_id(), tenant());
+
+    let page = env
+        .service_with(&[(PRINCIPAL_BASE, ADMIN_SUBJECT)])
+        .tenant_quota_state(&ctx, tenant_state_request())
+        .await
+        .unwrap();
+
+    assert_eq!(page.items.len(), 1);
+    let callers = env.registry.caller_contexts(Call::BatchGet);
+    assert_eq!(callers.len(), 1, "one read, as the request's caller");
+    assert_eq!(callers[0].subject_id(), ctx.subject_id());
+    assert_eq!(callers[0].subject_tenant_id(), ctx.subject_tenant_id());
+    assert_eq!(env.registry.platform_calls(Call::BatchGet), 0);
+    assert_eq!(
+        env.registry.platform_calls(Call::List),
+        1,
+        "the plugin is selected by the platform"
+    );
+    assert!(env.registry.caller_contexts(Call::List).is_empty());
+}
+
+#[tokio::test]
+async fn the_platform_plane_reads_the_principal_type_as_the_platform() {
+    let env = Env::new();
+    seed_type(&env.registry, ADMIN_TYPE);
+
+    env.service_with(&[(PRINCIPAL_BASE, ADMIN_SUBJECT)])
+        .debit(debit_request(vec![principal(ADMIN_TYPE)]), None)
+        .await
+        .unwrap();
+
+    assert_eq!(env.registry.platform_calls(Call::BatchGet), 1);
+    assert!(env.registry.caller_contexts(Call::BatchGet).is_empty());
+}
+
+#[tokio::test]
+async fn a_registry_refusal_of_the_tenant_caller_is_answered_as_given_and_not_memoized() {
+    for refusal in [
+        RegistryResource::permission_denied()
+            .with_reason("FORBIDDEN")
+            .create(),
+        CanonicalError::unauthenticated()
+            .with_reason("TOKEN_EXPIRED")
+            .create(),
+    ] {
+        let env = Env::new();
+        seed_type(&env.registry, ADMIN_TYPE);
+        env.registry
+            .inject(Fault::on(Call::BatchGet).first(1).fail(refusal.clone()));
+        let svc = env.service_with(&[(PRINCIPAL_BASE, ADMIN_SUBJECT)]);
+        let ctx = user_ctx(Some(ADMIN_TYPE), principal_id(), tenant());
+
+        let err = svc
+            .tenant_quota_state(&ctx, tenant_state_request())
+            .await
+            .unwrap_err();
+        // Answered as the registry gave it: a 401 stays a 401.
+        assert_eq!(err.status_code(), refusal.status_code());
+        assert_eq!(err.to_string(), refusal.to_string());
+        assert_eq!(env.plugin.calls(), 0);
+
+        let page = svc
+            .tenant_quota_state(&ctx, tenant_state_request())
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1, "the next caller is asked again");
+        assert_eq!(env.registry.calls(Call::BatchGet), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_registry_refusal_of_the_platform_is_a_fault_not_a_denial() {
+    let env = Env::new();
+    seed_type(&env.registry, ADMIN_TYPE);
+    env.registry.inject(
+        Fault::on(Call::BatchGet).fail(
+            RegistryResource::permission_denied()
+                .with_reason("FORBIDDEN")
+                .create(),
+        ),
+    );
+
+    let err = env
+        .service_with(&[(PRINCIPAL_BASE, ADMIN_SUBJECT)])
+        .debit(debit_request(vec![principal(ADMIN_TYPE)]), None)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, CanonicalError::Internal { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_type_that_is_not_global_maps_for_its_caller_but_is_not_memoized() {
+    let env = Env::new();
+    seed_type(&env.registry, ADMIN_TYPE);
+    env.hub
+        .register::<dyn TypesRegistryApi>(Arc::new(TenantOwned(env.registry.clone())));
+    let svc = env.service_with(&[(PRINCIPAL_BASE, ADMIN_SUBJECT)]);
+    let ctx = user_ctx(Some(ADMIN_TYPE), principal_id(), tenant());
+
+    for _ in 0..2 {
+        let page = svc
+            .tenant_quota_state(&ctx, tenant_state_request())
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+    }
+    assert_eq!(env.registry.calls(Call::BatchGet), 2);
+}
+
+#[toolkit_canonical_errors::resource_error(gts_id!("cf.core.types_registry.entity.v1~"))]
+struct RegistryResource;
+
+/// The mock's tenant reads, with every entity reported as owned by the
+/// caller's tenant.
+struct TenantOwned(Arc<MockTypesRegistry>);
+
+#[async_trait::async_trait]
+impl TypesRegistryApi for TenantOwned {
+    async fn batch_get_entities(
+        &self,
+        ctx: &SecurityContext,
+        request: BatchGetEntitiesRequest,
+    ) -> Result<BatchGetEntitiesResponse, CanonicalError> {
+        let mut answers =
+            TypesRegistryApi::batch_get_entities(self.0.as_ref(), ctx, request).await?;
+        for lookup in answers.0.values_mut() {
+            if let EntityLookup::Found { entity, .. } = lookup {
+                entity.ownership = Ownership::ContextTenant;
+            }
+        }
+        Ok(answers)
+    }
+
+    async fn list_entities(
+        &self,
+        ctx: &SecurityContext,
+        request: ListEntitiesRequest,
+    ) -> Result<ListEntitiesResponse, CanonicalError> {
+        TypesRegistryApi::list_entities(self.0.as_ref(), ctx, request).await
+    }
+
+    async fn batch_resolve_identities(
+        &self,
+        ctx: &SecurityContext,
+        keys: Vec<EntityKey>,
+    ) -> Result<HashMap<EntityKey, Option<EntityIdentity>>, CanonicalError> {
+        TypesRegistryApi::batch_resolve_identities(self.0.as_ref(), ctx, keys).await
+    }
 }

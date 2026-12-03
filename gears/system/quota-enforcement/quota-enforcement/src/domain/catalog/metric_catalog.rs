@@ -29,7 +29,9 @@ use crate::domain::error::DomainError;
 use crate::domain::ports::metrics::{
     CatalogReadPhase, QeMetrics, ValidationReason, ValidationSurface,
 };
-use crate::domain::ports::type_registry::{RegisteredType, TypeEtag, TypeRead, TypeRegistry};
+use crate::domain::ports::type_registry::{
+    RegisteredType, RegistryCaller, TypeEtag, TypeRead, TypeRegistry,
+};
 use crate::domain::tokens;
 
 const LOG_TARGET: &str = "qe.catalog";
@@ -153,6 +155,7 @@ impl MetricCatalog {
     ///   unavailable.
     pub async fn served(
         &self,
+        caller: RegistryCaller<'_>,
         metric: &MetricId,
         surface: ValidationSurface,
     ) -> Result<Arc<ServedMetric>, DomainError> {
@@ -163,7 +166,7 @@ impl MetricCatalog {
             });
         }
         // @cpt-begin:cpt-cf-quota-enforcement-flow-ingress-validation:p1:inst-ing-lookup
-        let entry = self.entry(metric).await?;
+        let entry = self.entry(caller, metric).await?;
         // @cpt-end:cpt-cf-quota-enforcement-flow-ingress-validation:p1:inst-ing-lookup
         match entry {
             // @cpt-begin:cpt-cf-quota-enforcement-algo-catalog-bootstrap:p1:inst-cat-unknown-if
@@ -204,7 +207,11 @@ impl MetricCatalog {
     /// [`DomainError::TypesRegistryUnavailable`] when the first read fails or
     /// reaches its time limit.
     // @cpt-begin:cpt-cf-quota-enforcement-algo-catalog-bootstrap:p1:inst-cat-resolve
-    pub async fn entry(&self, metric: &MetricId) -> Result<Option<CatalogEntry>, DomainError> {
+    pub async fn entry(
+        &self,
+        caller: RegistryCaller<'_>,
+        metric: &MetricId,
+    ) -> Result<Option<CatalogEntry>, DomainError> {
         if let Some(entry) = self.peek(metric) {
             return Ok(Some(entry));
         }
@@ -214,7 +221,7 @@ impl MetricCatalog {
         if self.is_unknown(metric.as_gts()) {
             return Ok(None);
         }
-        self.read_on_first_use(vec![metric.as_gts().clone()])
+        self.read_on_first_use(caller, vec![metric.as_gts().clone()])
             .await?;
         Ok(self.peek(metric))
     }
@@ -227,22 +234,48 @@ impl MetricCatalog {
     /// the metric was read this way within the time an unknown id is
     /// remembered, so rejected requests cannot turn into a stream of registry
     /// reads.
-    pub async fn reread(&self, metric: &MetricId) -> Option<Arc<ServedMetric>> {
+    ///
+    /// # Errors
+    ///
+    /// [`DomainError::RegistryRefusedCaller`] when the registry refuses the
+    /// request's caller. The refusal answers that caller only: the metric is
+    /// not marked as read, so the next request may read it again.
+    pub async fn reread(
+        &self,
+        caller: RegistryCaller<'_>,
+        metric: &MetricId,
+    ) -> Result<Option<Arc<ServedMetric>>, DomainError> {
         let etag = match self.entries.read().get(metric) {
             Some((CatalogEntry::Served(_), etag)) => etag.clone(),
-            _ => return None,
+            _ => return Ok(None),
         };
-        {
+        let deadline = {
             let now = Instant::now();
             let mut rereads = self.rereads.lock();
             if rereads.get(metric).is_some_and(|next| *next > now) {
-                return None;
+                return Ok(None);
             }
-            rereads.insert(metric.clone(), now + self.unknown_ttl);
+            let deadline = now + self.unknown_ttl;
+            rereads.insert(metric.clone(), deadline);
+            deadline
+        };
+        let outcome = self.reread_held(caller, metric, etag).await;
+        if outcome.is_err() {
+            self.release_reread(metric, deadline);
         }
+        outcome
+    }
+
+    /// The reads of [`Self::reread`], after it reserved the metric.
+    async fn reread_held(
+        &self,
+        caller: RegistryCaller<'_>,
+        metric: &MetricId,
+        etag: TypeEtag,
+    ) -> Result<Option<Arc<ServedMetric>>, DomainError> {
         let id = metric.as_gts().clone();
-        let TypeRead::Found(registered) = self.read_changed(&id, &etag).await? else {
-            return None;
+        let Some(TypeRead::Found(registered)) = self.read_changed(caller, &id, &etag).await? else {
+            return Ok(None);
         };
         // The read ran outside any lock: a scheduled read may have stored
         // another revision meanwhile, newer or older than this answer. The
@@ -250,29 +283,52 @@ impl MetricCatalog {
         // revision held now.
         if !self.hold(id.clone(), *registered, &Hold::IfUnchangedFrom(etag))
             && let Some(held) = self.held_etag(&id)
-            && let Some(TypeRead::Found(registered)) = self.read_changed(&id, &held).await
+            && let Some(TypeRead::Found(registered)) = self.read_changed(caller, &id, &held).await?
         {
             self.hold(id, *registered, &Hold::IfUnchangedFrom(held));
         }
         self.publish_unavailable();
-        match self.peek(metric) {
+        Ok(match self.peek(metric) {
             Some(CatalogEntry::Served(served)) => Some(served),
             _ => None,
+        })
+    }
+
+    /// Drop the reservation [`Self::reread`] made with `deadline`, unless a
+    /// later reread has replaced it.
+    fn release_reread(&self, metric: &MetricId, deadline: Instant) {
+        let mut rereads = self.rereads.lock();
+        if rereads.get(metric) == Some(&deadline) {
+            rereads.remove(metric);
         }
     }
 
-    /// One conditional read of a held type outside the schedule; `None` when
-    /// it fails.
-    async fn read_changed(&self, id: &GtsTypeId, etag: &TypeEtag) -> Option<TypeRead> {
-        self.registry
-            .read_types(vec![(id.clone(), Some(etag.clone()))])
+    /// One conditional read of a held type outside the schedule; `Ok(None)`
+    /// when it fails.
+    ///
+    /// # Errors
+    ///
+    /// [`DomainError::RegistryRefusedCaller`] when the registry refuses the
+    /// caller.
+    async fn read_changed(
+        &self,
+        caller: RegistryCaller<'_>,
+        id: &GtsTypeId,
+        etag: &TypeEtag,
+    ) -> Result<Option<TypeRead>, DomainError> {
+        match self
+            .registry
+            .read_types(caller, vec![(id.clone(), Some(etag.clone()))])
             .await
-            .inspect_err(|_| {
+        {
+            Ok(mut reads) => Ok(reads.remove(id)),
+            Err(error) if is_refusal(&error) => Err(error),
+            Err(_) => {
                 self.metrics
                     .record_catalog_read_failure(CatalogReadPhase::FirstUse);
-            })
-            .ok()?
-            .remove(id)
+                Ok(None)
+            }
+        }
     }
 
     /// Read, with one batch read, every type of `ids` the catalogue neither
@@ -285,10 +341,11 @@ impl MetricCatalog {
     /// reaches its time limit.
     pub async fn load<'a>(
         &self,
+        caller: RegistryCaller<'_>,
         ids: impl IntoIterator<Item = &'a GtsTypeId>,
     ) -> Result<(), DomainError> {
         let missing = self.missing(ids);
-        self.read_on_first_use(missing).await
+        self.read_on_first_use(caller, missing).await
     }
 
     /// Read the metric types the active Quotas and Policies name, so a
@@ -307,7 +364,8 @@ impl MetricCatalog {
             self.hold_not_derived(metric);
         }
         let missing = self.missing(derived.into_iter().map(MetricId::as_gts));
-        self.read(missing, CatalogReadPhase::Start).await
+        self.read(RegistryCaller::Platform, missing, CatalogReadPhase::Start)
+            .await
     }
     // @cpt-end:cpt-cf-quota-enforcement-algo-catalog-bootstrap:p1:inst-cat-start
 
@@ -339,15 +397,19 @@ impl MetricCatalog {
             // The read runs outside any lock: a reread may store a newer
             // revision meanwhile, which this answer must not overwrite.
             let asked: HashMap<_, _> = reads.iter().cloned().collect();
-            let answers = self.registry.read_types(reads).await.inspect_err(|err| {
-                self.metrics
-                    .record_catalog_read_failure(CatalogReadPhase::Scheduled);
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    error = %err,
-                    "the scheduled catalogue read failed; every entry stays as it is"
-                );
-            })?;
+            let answers = self
+                .registry
+                .read_types(RegistryCaller::Platform, reads)
+                .await
+                .inspect_err(|err| {
+                    self.metrics
+                        .record_catalog_read_failure(CatalogReadPhase::Scheduled);
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        error = %err,
+                        "the scheduled catalogue read failed; every entry stays as it is"
+                    );
+                })?;
             // An answer is dropped when a reread stored another revision
             // meanwhile, and that one may be the older of the two: such a
             // type is read once more, from the revision held now.
@@ -361,15 +423,19 @@ impl MetricCatalog {
                 let asked: HashMap<_, _> = again.iter().cloned().collect();
                 // A failure leaves these entries to the next scheduled read,
                 // and this one is not recorded as a read that succeeded.
-                let second = self.registry.read_types(again).await.inspect_err(|err| {
-                    self.metrics
-                        .record_catalog_read_failure(CatalogReadPhase::Scheduled);
-                    tracing::warn!(
-                        target: LOG_TARGET,
-                        error = %err,
-                        "the second read of the scheduled catalogue read failed"
-                    );
-                });
+                let second = self
+                    .registry
+                    .read_types(RegistryCaller::Platform, again)
+                    .await
+                    .inspect_err(|err| {
+                        self.metrics
+                            .record_catalog_read_failure(CatalogReadPhase::Scheduled);
+                        tracing::warn!(
+                            target: LOG_TARGET,
+                            error = %err,
+                            "the second read of the scheduled catalogue read failed"
+                        );
+                    });
                 match second {
                     Ok(answers) => {
                         self.store_scheduled(&asked, answers);
@@ -464,10 +530,11 @@ impl MetricCatalog {
     // @cpt-begin:cpt-cf-quota-enforcement-algo-subject-resolution:p1:inst-res-registered
     pub async fn check_subject(
         &self,
+        caller: RegistryCaller<'_>,
         subject: &SubjectRef,
         surface: ValidationSurface,
     ) -> Result<(), DomainError> {
-        self.load([&subject.subject_type]).await?;
+        self.load(caller, [&subject.subject_type]).await?;
         let Some(registered) = self.subjects.read().get(&subject.subject_type).cloned() else {
             self.metrics
                 .record_contract_validation_failure(surface, ValidationReason::Unregistered);
@@ -546,7 +613,14 @@ impl MetricCatalog {
     /// that failed, the next ones fail at once for [`FAILURE_MEMORY`], so a
     /// registry that does not answer costs the reads already in progress, not
     /// every later one.
-    async fn read_on_first_use(&self, ids: Vec<GtsTypeId>) -> Result<(), DomainError> {
+    ///
+    /// A registry refusal of the leader's caller answers that caller only:
+    /// a request waiting for its read reads the types again as itself.
+    async fn read_on_first_use(
+        &self,
+        caller: RegistryCaller<'_>,
+        ids: Vec<GtsTypeId>,
+    ) -> Result<(), DomainError> {
         let mut ids = ids;
         loop {
             ids = self.missing(&ids);
@@ -555,7 +629,7 @@ impl MetricCatalog {
             }
             let (lead, joined) = self.join_or_lead(&ids);
             if let Some(lead) = lead {
-                let outcome = self.read_led(&lead.ids).await;
+                let outcome = self.read_led(caller, &lead.ids).await;
                 lead.finish(outcome.clone());
                 outcome?;
             }
@@ -564,11 +638,11 @@ impl MetricCatalog {
             let mut abandoned = false;
             for mut flight in joined {
                 match flight.wait_for(Option::is_some).await {
-                    Ok(outcome) => {
-                        if let Some(Err(error)) = &*outcome {
-                            return Err(error.clone());
-                        }
-                    }
+                    Ok(outcome) => match &*outcome {
+                        Some(Err(error)) if is_refusal(error) => abandoned = true,
+                        Some(Err(error)) => return Err(error.clone()),
+                        _ => {}
+                    },
                     Err(_) => abandoned = true,
                 }
             }
@@ -612,7 +686,11 @@ impl MetricCatalog {
 
     /// The read a leader makes. A read that finished between the caller's
     /// check and its lead already holds its types, so they are checked again.
-    async fn read_led(&self, ids: &[GtsTypeId]) -> Result<(), DomainError> {
+    async fn read_led(
+        &self,
+        caller: RegistryCaller<'_>,
+        ids: &[GtsTypeId],
+    ) -> Result<(), DomainError> {
         let ids = self.missing(ids);
         if ids.is_empty() {
             return Ok(());
@@ -622,8 +700,9 @@ impl MetricCatalog {
                 "a read of types-registry failed a moment ago".to_owned(),
             ));
         }
-        let read = self.read(ids, CatalogReadPhase::FirstUse).await;
-        if read.is_err() {
+        let read = self.read(caller, ids, CatalogReadPhase::FirstUse).await;
+        // A refusal of this caller says nothing of the registry's health.
+        if read.as_ref().is_err_and(|error| !is_refusal(error)) {
             *self.registry_failed_until.lock() = Some(Instant::now() + FAILURE_MEMORY);
         }
         read
@@ -631,7 +710,12 @@ impl MetricCatalog {
 
     /// Read `ids` unconditionally with one batch read and hold what the
     /// registry returns.
-    async fn read(&self, ids: Vec<GtsTypeId>, phase: CatalogReadPhase) -> Result<(), DomainError> {
+    async fn read(
+        &self,
+        caller: RegistryCaller<'_>,
+        ids: Vec<GtsTypeId>,
+        phase: CatalogReadPhase,
+    ) -> Result<(), DomainError> {
         if ids.is_empty() {
             return Ok(());
         }
@@ -639,9 +723,13 @@ impl MetricCatalog {
         // @cpt-begin:cpt-cf-quota-enforcement-algo-catalog-bootstrap:p1:inst-cat-read-failed
         let answers = self
             .registry
-            .read_types(ids.into_iter().map(|id| (id, None)).collect())
+            .read_types(caller, ids.into_iter().map(|id| (id, None)).collect())
             .await
-            .inspect_err(|_| self.metrics.record_catalog_read_failure(phase))?;
+            .inspect_err(|error| {
+                if !is_refusal(error) {
+                    self.metrics.record_catalog_read_failure(phase);
+                }
+            })?;
         // @cpt-end:cpt-cf-quota-enforcement-algo-catalog-bootstrap:p1:inst-cat-read-failed
         // @cpt-end:cpt-cf-quota-enforcement-algo-catalog-bootstrap:p1:inst-cat-read-failed-if
         let mut held_metric = false;
@@ -775,6 +863,11 @@ impl MetricCatalog {
         self.metrics
             .set_catalog_unavailable_metrics(u64::try_from(count).unwrap_or(u64::MAX));
     }
+}
+
+/// Whether `error` is the registry's refusal of a request's caller.
+fn is_refusal(error: &DomainError) -> bool {
+    matches!(error, DomainError::RegistryRefusedCaller(_))
 }
 
 fn is_metric_type(id: &GtsTypeId) -> bool {

@@ -345,10 +345,14 @@ It turns the two planes and the two subject forms into one plugin call.
   1. it uses the entry for the type itself;
   2. otherwise, when the configuration has no entry at all, the type is not mapped and types-registry is not asked;
   3. otherwise it asks types-registry whether the type is registered and active, and takes the nearest ancestor
-     that has an entry; the ancestors are read from the type id, not from the registry;
+     that has an entry; the ancestors are read from the type id, not from the registry. It asks as the caller of the
+     operation: a tenant-plane request through `TypesRegistryApi` under the request's `SecurityContext`, so that
+     types-registry can authorize that caller; a platform-plane request through `PlatformTypesRegistryApi`;
   4. it memoizes the answer per type for the life of the process. The ancestors of a type are part of its GTS type
-     id, so they never change. A type that is not registered is not memoized, so a type registered later is mapped on
-     its next call. A type that is deleted after its answer was memoized stays mapped until the process restarts.
+     id, so they never change. The memo serves every caller, so only a global type is memoized; a type that the
+     registry reports as owned by a tenant is mapped for its caller and asked again on the next call. A type that is
+     not registered is not memoized, so a type registered later is mapped on its next call. A type that is deleted
+     after its answer was memoized stays mapped until the process restarts.
 * **Not mapped**: an absent, malformed, or unregistered type is not mapped (a type that types-registry returns as
   deleted on its first lookup is an unregistered type), and so is a nil principal id or, on the
   tenant plane, a nil tenant. The result:
@@ -357,7 +361,8 @@ It turns the two planes and the two subject forms into one plugin call.
     refuses the work instead of skipping the charge;
   * a quota state read returns an empty page.
 * **Plugin selector**: resolves the plugin instance from types-registry by vendor and priority, memoizes it, and calls
-  it through scoped ClientHub.
+  it through scoped ClientHub. The selection is the platform's on either plane: it lists instances through
+  `PlatformTypesRegistryApi`, never as a request's caller.
 * **Metrics**: records every operation (see §4.2).
 
 ##### Responsibility boundaries
@@ -440,7 +445,8 @@ reads are `SafeRead`.
 | No metric item in a debit or lease acquisition request, or a metric object without `type` or `metadata` | `InvalidArgument` |
 | No metric, or more than 100 metrics, in a quota state request | `InvalidArgument` |
 | No plugin, types-registry unavailable or not answering in time | `ServiceUnavailable`          |
-| Another types-registry error (a refused credential, a malformed answer), or a malformed plugin instance | `Internal` |
+| types-registry refuses the caller of a tenant-plane request (unauthenticated or denied) | The registry's `Unauthenticated` or `PermissionDenied`, as given |
+| Another types-registry error (a refused platform credential, a malformed answer), or a malformed plugin instance | `Internal` |
 | Any plugin error                                     | passed through unchanged                |
 | Plugin error `Aborted`: the backend could not take a lock in time, for example while an earlier attempt of the call runs. A backend uses it only when a repeat with the same key can succeed | passed through unchanged; the caller may retry with the same key |
 | Plugin error `AlreadyExists`: the idempotency key is in use for another request | passed through unchanged; the caller must not retry and needs a new key |
@@ -456,7 +462,8 @@ A denial is a successful call; only a failure to decide is an error.
 
 | Dependency Gear | Interface Used                                           | Purpose                                              |
 |-----------------|----------------------------------------------------------|------------------------------------------------------|
-| types-registry  | `PlatformTypesRegistryApi`                               | Plugin discovery; whether a principal type is registered |
+| types-registry  | `PlatformTypesRegistryApi`                               | Plugin discovery; whether a principal type is registered, on the platform plane |
+| types-registry  | `TypesRegistryApi`                                       | Whether a principal type is registered, on the tenant plane, under the caller's context |
 | quota backend   | `QuotaResolverPluginClient` (implemented by the backend) | Quota operations                                     |
 | api-gateway     | `rest_contract` route registration                       | REST routes and edge publication                     |
 

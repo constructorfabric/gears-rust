@@ -158,7 +158,11 @@ impl<'a> Attribution<'a> {
 
         let mut served = self
             .catalog
-            .served(&metric, ValidationSurface::RequestMetric)
+            .served(
+                self.admission.registry_caller(),
+                &metric,
+                ValidationSurface::RequestMetric,
+            )
             .await?;
 
         // @cpt-begin:cpt-cf-quota-enforcement-algo-subject-resolution:p1:inst-res-each
@@ -200,11 +204,18 @@ impl<'a> Attribution<'a> {
             .iter()
             .filter(|subject| !subject.is_tenant());
         self.catalog
-            .load(registered.clone().map(|subject| &subject.subject_type))
+            .load(
+                self.admission.registry_caller(),
+                registered.clone().map(|subject| &subject.subject_type),
+            )
             .await?;
         for subject in registered {
             self.catalog
-                .check_subject(subject, ValidationSurface::RequestSubject)
+                .check_subject(
+                    self.admission.registry_caller(),
+                    subject,
+                    ValidationSurface::RequestSubject,
+                )
                 .await?;
         }
         // @cpt-end:cpt-cf-quota-enforcement-algo-subject-resolution:p1:inst-res-each
@@ -214,7 +225,10 @@ impl<'a> Attribution<'a> {
         let mut fit = served.validate(&document);
         // The owner may have revised the type since the last scheduled read.
         if fit.is_err()
-            && let Some(revised) = self.catalog.reread(&metric).await
+            && let Some(revised) = self
+                .catalog
+                .reread(self.admission.registry_caller(), &metric)
+                .await?
         {
             served = revised;
             admitted(&served)?;

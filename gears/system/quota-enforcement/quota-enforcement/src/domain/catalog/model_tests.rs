@@ -6,19 +6,24 @@ use serde_json::{Value, json};
 
 use super::{CatalogEntry, MetricMode, build_entry, derives_from};
 use crate::domain::ports::metrics::ValidationReason;
+use crate::domain::ports::type_registry::RegistryCaller;
 use crate::domain::ports::type_registry::{RegisteredType, TypeRead, TypeRegistry};
-use crate::infra::types_registry::PlatformTypeRegistry;
+use crate::infra::types_registry::TypesRegistryReader;
 use crate::test_support::{
     DEVICE_SUBJECT_TYPE, METRIC_TOKENS, TENANT_SUBJECT_TYPE, USER_SUBJECT_TYPE, platform_registry,
 };
 
 async fn registered(id: &str) -> RegisteredType {
     let id = GtsTypeId::new(id);
-    let mut answers =
-        PlatformTypeRegistry::new(platform_registry(), std::time::Duration::from_secs(5))
-            .read_types(vec![(id.clone(), None)])
-            .await
-            .expect("read");
+    let registry = platform_registry();
+    let mut answers = TypesRegistryReader::new(
+        registry.clone(),
+        registry,
+        std::time::Duration::from_secs(5),
+    )
+    .read_types(RegistryCaller::Platform, vec![(id.clone(), None)])
+    .await
+    .expect("read");
     match answers.remove(&id) {
         Some(TypeRead::Found(registered)) => *registered,
         other => panic!("expected a registered type, got {other:?}"),

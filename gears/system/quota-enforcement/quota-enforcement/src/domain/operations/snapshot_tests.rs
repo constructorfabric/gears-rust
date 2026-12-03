@@ -16,6 +16,7 @@ use super::super::harness_tests::{Harness, type_id};
 use crate::domain::catalog::MetricMode;
 use crate::domain::error::DomainError;
 use crate::domain::ports::metrics::DenialReason;
+use crate::domain::ports::type_registry::RegistryCaller;
 use crate::domain::tokens;
 use crate::test_support::{
     DEVICE_SUBJECT_TYPE, METRIC_OTHER, METRIC_TOKENS, PermitFiltersPdp, PermitTenantsPdp,
@@ -724,6 +725,7 @@ async fn with_the_registry_down_an_unavailable_metric_is_a_failed_precondition()
     });
     h.catalog
         .served(
+            RegistryCaller::Platform,
             &quota_enforcement_sdk::MetricId::parse(broken).expect("metric"),
             crate::domain::ports::metrics::ValidationSurface::RequestMetric,
         )

@@ -23,10 +23,13 @@ use crate::infra::metrics;
 /// `clients.provides` entry for either is a boot error
 /// ([`refuse_remote_wiring`]).
 ///
-/// The registry is consumed, not linked: `PlatformTypesRegistryApi` is the
-/// registry's own local client where the registry runs in this process, and its
-/// resolving REST client otherwise.
+/// The registry is consumed, not linked: each contract is the registry's own
+/// local client where the registry runs in this process, and its resolving REST
+/// client otherwise. Plugin discovery and the platform plane read through
+/// `PlatformTypesRegistryApi`; the tenant plane reads a principal type through
+/// `TypesRegistryApi` under the request's context.
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "quota-resolver",
     capabilities = [rest],

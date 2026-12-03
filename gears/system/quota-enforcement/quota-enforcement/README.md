@@ -14,8 +14,12 @@ surface in `api-gateway`.
 - **Plugin binding.** The storage plugin is selected by vendor through the
   types registry, among the instances bound in this process, and resolved as a
   scoped `ClientHub` client. Nothing is cached before bootstrap succeeds.
-- **Registry.** The gear consumes `PlatformTypesRegistryApi`; it does not link
-  types-registry, so the registry may run in this process or in another. The
+- **Registry.** The gear consumes `TypesRegistryApi` and
+  `PlatformTypesRegistryApi`; it does not link types-registry, so the registry
+  may run in this process or in another. A request of QE's API reads the
+  metric and subject types it misses through `TypesRegistryApi` under its
+  caller's context; start, scheduled reads, gauges, plugin discovery and the
+  resolver plugin path read through `PlatformTypesRegistryApi`. The
   runtime publishes the SDK's plugin specs and the resolver plugin instance
   before `init`, and the storage plugin's instance before its `init`.
   - A storage or sink plugin must publish its instance the same way

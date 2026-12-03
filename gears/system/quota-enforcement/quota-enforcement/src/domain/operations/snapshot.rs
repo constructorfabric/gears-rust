@@ -243,7 +243,10 @@ impl Operations<'_> {
         targets: &[Target],
     ) -> Result<Vec<ApplicableQuotas>, DomainError> {
         self.catalog
-            .load(targets.iter().map(|target| target.metric.as_gts()))
+            .load(
+                self.admission.registry_caller(),
+                targets.iter().map(|target| target.metric.as_gts()),
+            )
             .await?;
         // Every metric is served before any subject is checked, so an
         // unavailable metric wins over a subject type it would not admit,
@@ -252,7 +255,11 @@ impl Operations<'_> {
         for target in targets {
             served.push(
                 self.catalog
-                    .served(&target.metric, ValidationSurface::RequestMetric)
+                    .served(
+                        self.admission.registry_caller(),
+                        &target.metric,
+                        ValidationSurface::RequestMetric,
+                    )
                     .await?,
             );
         }
@@ -264,7 +271,10 @@ impl Operations<'_> {
                 let mut fit = served.validate_without_id(&document);
                 // The owner may have revised the type since the last scheduled read.
                 if fit.is_err()
-                    && let Some(revised) = self.catalog.reread(&target.metric).await
+                    && let Some(revised) = self
+                        .catalog
+                        .reread(self.admission.registry_caller(), &target.metric)
+                        .await?
                 {
                     fit = revised.validate_without_id(&document);
                 }
@@ -297,6 +307,7 @@ impl Operations<'_> {
         }
         self.catalog
             .load(
+                self.admission.registry_caller(),
                 admitted
                     .iter()
                     .map(|&index| &targets[index].subject.subject_type),
@@ -305,7 +316,11 @@ impl Operations<'_> {
         for index in admitted {
             let subject = &targets[index].subject;
             self.catalog
-                .check_subject(subject, ValidationSurface::RequestSubject)
+                .check_subject(
+                    self.admission.registry_caller(),
+                    subject,
+                    ValidationSurface::RequestSubject,
+                )
                 .await?;
             pairs[index].subjects.push(subject.clone());
         }
