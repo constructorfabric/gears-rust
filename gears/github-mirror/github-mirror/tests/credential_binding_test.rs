@@ -415,23 +415,90 @@ async fn a_resume_does_not_replace_a_binding_written_after_it_picked_its_credent
         .await
         .unwrap();
 
-    let bound_meanwhile =
-        SeaOrmRepoSyncStatusRepository::new(Arc::new(DBProvider::<DbError>::new(db)))
-            .save_credential_key(
-                &AccessScope::for_tenant(tenant),
-                &format!("{OWNER}/{NAME}"),
-                Some("newer"),
-                false,
-            )
-            .await
-            .unwrap();
-    assert!(bound_meanwhile, "another sync binds the repository first");
+    let statuses = SeaOrmRepoSyncStatusRepository::new(Arc::new(DBProvider::<DbError>::new(db)));
+    let scope = AccessScope::for_tenant(tenant);
+    let mut bound_meanwhile = statuses
+        .find(&scope, &format!("{OWNER}/{NAME}"))
+        .await
+        .unwrap()
+        .unwrap();
+    bound_meanwhile.credential_key = Some("newer".to_owned());
+    bound_meanwhile.credential_key_pending = None;
+    statuses
+        .upsert(&scope, tenant, bound_meanwhile)
+        .await
+        .unwrap();
     assert_eq!(pump.drain(&service).await, 1);
 
     assert_eq!(
         bound_key(&service, &ctx).await.as_deref(),
         Some("newer"),
         "the resume must not put its older credential over the newer binding"
+    );
+}
+
+#[tokio::test]
+async fn a_switch_of_credential_stopped_before_discovery_resumes_with_the_new_one() {
+    let tenant = Uuid::new_v4();
+    let credentials = Arc::new(
+        FakeCredentials::default()
+            .with(tenant, "old", github_seeing("old"))
+            .with(tenant, "new", github_seeing("new")),
+    );
+    let service = service_with(Arc::clone(&credentials)).await;
+    let mut pump = common::SyncPump::take(&service).await;
+    let ctx = common::caller_in(tenant);
+    service
+        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential(tenant, "old"))
+        .await
+        .unwrap();
+    assert_eq!(pump.drain(&service).await, 1);
+    assert_eq!(bound_key(&service, &ctx).await.as_deref(), Some("old"));
+
+    service
+        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential(tenant, "new"))
+        .await
+        .unwrap();
+    assert_eq!(pump.interrupt(&service).await, 1);
+    service
+        .resume_incomplete_syncs(&ctx, None, ForceMode::None)
+        .await
+        .unwrap();
+    assert_eq!(pump.drain(&service).await, 1);
+
+    assert_eq!(
+        description(&service, &ctx).await.as_deref(),
+        Some("seen by new"),
+        "the resume read with the credential the stopped sync switched to"
+    );
+    assert_eq!(bound_key(&service, &ctx).await.as_deref(), Some("new"));
+}
+
+#[tokio::test]
+async fn a_sync_naming_no_credential_does_not_reuse_a_refused_one() {
+    let tenant = Uuid::new_v4();
+    let credentials = Arc::new(FakeCredentials::default().with(tenant, "bad", github_refusing()));
+    let service = service_with(Arc::clone(&credentials)).await;
+    let ctx = common::caller_in(tenant);
+    service
+        .sync_now(&ctx, OWNER, NAME, None, with_credential(tenant, "bad"))
+        .await
+        .expect_err("GitHub refuses `bad`");
+
+    service
+        .sync_now(&ctx, OWNER, NAME, None, SyncRequest::default())
+        .await
+        .expect("a public repository is read without a token");
+
+    assert_eq!(
+        description(&service, &ctx).await.as_deref(),
+        Some("seen by anonymous")
+    );
+    assert_eq!(bound_key(&service, &ctx).await, None);
+    assert_eq!(
+        credentials.asked(),
+        vec![credential(tenant, "bad")],
+        "the refused secret is not read again"
     );
 }
 

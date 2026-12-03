@@ -5991,22 +5991,24 @@ impl RepoSyncStatusRepository for SeaOrmRepoSyncStatusRepository {
         &self,
         scope: &AccessScope,
         repo_full_name: &str,
-        credential_key: Option<&str>,
-        only_if_empty: bool,
+        credential_key: &str,
     ) -> Result<bool, DomainError> {
         let conn = self.db.conn()?;
-        let mut condition = sea_orm::Condition::all()
-            .add(repo_sync_status::Column::RepoFullName.eq(repo_full_name));
-        if only_if_empty {
-            condition = condition.add(repo_sync_status::Column::CredentialKey.is_null());
-        }
         let result = RepoSyncStatusEntity::update_many()
             .secure()
             .scope_with(scope)
-            .filter(condition)
+            .filter(
+                sea_orm::Condition::all()
+                    .add(repo_sync_status::Column::RepoFullName.eq(repo_full_name))
+                    .add(repo_sync_status::Column::CredentialKeyPending.eq(credential_key)),
+            )
             .col_expr(
                 repo_sync_status::Column::CredentialKey,
-                Expr::value(credential_key.map(ToOwned::to_owned)),
+                Expr::value(credential_key.to_owned()),
+            )
+            .col_expr(
+                repo_sync_status::Column::CredentialKeyPending,
+                Expr::value(Option::<String>::None),
             )
             .exec(&conn)
             .await

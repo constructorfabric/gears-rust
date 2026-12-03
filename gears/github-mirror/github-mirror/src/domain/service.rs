@@ -3986,7 +3986,7 @@ impl Service {
         session_id: Uuid,
         status: RepoRunStatus,
         synced_at: Option<String>,
-        credential_key_pending: Option<&str>,
+        credential: &SyncCredential,
     ) -> Result<(), DomainError> {
         let tenant_id = ctx.subject_tenant_id();
 
@@ -3995,6 +3995,11 @@ impl Service {
             Some(id) => Some(id),
             None => self.stored_repo_id(ctx, repo_full_name).await?,
         };
+        let credential_key_pending = credential.pending_key(
+            previous
+                .as_ref()
+                .and_then(|p| p.credential_key_pending.clone()),
+        );
         let record = RepoSyncStatusRecord {
             repo_full_name: repo_full_name.to_owned(),
             repo_id,
@@ -4003,7 +4008,7 @@ impl Service {
             last_synced_at: synced_at
                 .or_else(|| previous.as_ref().and_then(|p| p.last_synced_at.clone())),
             credential_key: previous.and_then(|p| p.credential_key),
-            credential_key_pending: credential_key_pending.map(ToOwned::to_owned),
+            credential_key_pending,
         };
         self.repo_sync_status
             .upsert(scope, tenant_id, record)
@@ -4184,7 +4189,7 @@ impl Service {
                 continue;
             };
             match self
-                .enqueue_sync_scoped(ctx, &scopes, owner, name, None, force, None, None)
+                .enqueue_sync_scoped(ctx, &scopes, owner, name, None, force, None, None, true)
                 .await
             {
                 Ok(queued) => outcome.session_ids.push(queued.session_id),
@@ -4276,6 +4281,7 @@ impl Service {
             request.force,
             request.since,
             request.credential,
+            false,
         )
         .await
     }
@@ -4308,10 +4314,11 @@ impl Service {
         force: ForceMode,
         since: Option<DateTime<Utc>>,
         credential: Option<CredentialRef>,
+        resume: bool,
     ) -> Result<QueuedSync, DomainError> {
         let (job, session) = match self
             .prepare_sync(
-                ctx, scopes, owner, name, sync_scope, force, since, credential,
+                ctx, scopes, owner, name, sync_scope, force, since, credential, resume,
             )
             .await?
         {
@@ -4418,6 +4425,7 @@ impl Service {
                 request.force,
                 request.since,
                 request.credential,
+                false,
             )
             .await?
         {
@@ -4449,6 +4457,7 @@ impl Service {
         force: ForceMode,
         since: Option<DateTime<Utc>>,
         credential: Option<CredentialRef>,
+        resume: bool,
     ) -> Result<PreparedSync, DomainError> {
         let sync_scope = sync_scope.unwrap_or(self.config.scope);
         sync_scope.validate()?;
@@ -4458,7 +4467,7 @@ impl Service {
         // Read before anything is claimed or written: a credential the
         // caller cannot use is refused here, with no session left behind.
         let credential = self
-            .sync_credential(ctx, scopes, &key.1, credential)
+            .sync_credential(ctx, scopes, &key.1, credential, resume)
             .await?;
         let id = Uuid::new_v4();
         let now = now_rfc3339();
@@ -4517,7 +4526,7 @@ impl Service {
                 id,
                 RepoRunStatus::InProgress,
                 None,
-                credential.key(),
+                &credential,
             )
             .await?;
             self.sync_sessions

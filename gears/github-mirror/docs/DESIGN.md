@@ -414,7 +414,7 @@ Transitions: `queued` → `in_progress` when a worker (or `sync_now`) starts the
 | `last_session_id` | The session that last touched it; used to tell whether its holder is still alive |
 | `last_synced_at` | When a run last completed |
 | `credential_key` | Credential-store key, in the row's tenant, of the credential that last read the repository; `NULL` when no credential read it. Later syncs naming no credential read with it |
-| `credential_key_pending` | Credential-store key the last accepted sync reads with, written when the sync is accepted. A sync naming no credential reads with it while `credential_key` is `NULL`, so a sync stopped before Discovery resumes with its credential (gears-rust#6210); Discovery then binds it only while `credential_key` is still `NULL`, so a binding another sync wrote meanwhile stays |
+| `credential_key_pending` | The candidate: credential-store key a sync named, written when the sync is accepted and `NULL` for a sync that names none. Discovery moves it into `credential_key` and clears it in one update, only while it is still the candidate, so one another sync bound or replaced meanwhile stays. A resume reads with it before `credential_key`, so a sync stopped before Discovery resumes with the credential it named, a switch to a new one included (gears-rust#6210); any other sync naming no credential never reads it, so a secret GitHub refused is not tried again |
 
 #### Table: gm_active_syncs
 

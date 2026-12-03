@@ -234,36 +234,41 @@ pub struct CredentialBinding {
     pub scope: AccessScope,
     /// The credential-store key the repository is bound to.
     pub key: String,
-    /// Bind only while the repository is unbound, leaving a binding another
-    /// sync wrote meanwhile (gears-rust#6210).
-    pub only_if_empty: bool,
 }
 
 impl CredentialBinding {
-    /// Bind `repo_full_name` to the credential.
+    /// Bind `repo_full_name` to the credential and clear it as the
+    /// candidate. A candidate another sync bound or replaced meanwhile is
+    /// left as it is (gears-rust#6210).
     ///
     /// # Errors
     /// As the run-status table answers, and `Internal` when it holds no row
     /// for the repository: the sync was claimed with one, so a missing row
     /// is a bug or a concurrent delete, and the run must not go on as if the
-    /// repository were bound. With `only_if_empty`, no row changed means
-    /// another sync bound the repository meanwhile, and its binding stays.
+    /// repository were bound.
     pub async fn write(&self, repo_full_name: &str) -> Result<(), DomainError> {
         let bound = self
             .repo_sync_status
-            .save_credential_key(
-                &self.scope,
-                repo_full_name,
-                Some(&self.key),
-                self.only_if_empty,
-            )
+            .save_credential_key(&self.scope, repo_full_name, &self.key)
             .await?;
-        if bound || self.only_if_empty {
+        if bound {
             return Ok(());
         }
-        Err(DomainError::internal(format!(
-            "no run status for {repo_full_name} to bind its credential to"
-        )))
+        if self
+            .repo_sync_status
+            .find(&self.scope, repo_full_name)
+            .await?
+            .is_none()
+        {
+            return Err(DomainError::internal(format!(
+                "no run status for {repo_full_name} to bind its credential to"
+            )));
+        }
+        tracing::info!(
+            repository = repo_full_name,
+            "another sync bound or replaced this credential meanwhile; leaving it as it is"
+        );
+        Ok(())
     }
 }
 
