@@ -9,6 +9,100 @@ release-plz updates this file in the Release PR.
 
 ## [Unreleased]
 
+## [0.1.6](https://github.com/constructorfabric/gears-rust/compare/cf-gears-le-issue-admission-plugin-v0.1.5...cf-gears-le-issue-admission-plugin-v0.1.6) - 2026-12-03
+
+### Other
+
+- updated the following local packages: cf-gears-license-enforcement-sdk
+
+## [0.2.2](https://github.com/constructorfabric/gears-rust/compare/cf-gears-le-default-evaluator-v0.2.1...cf-gears-le-default-evaluator-v0.2.2) - 2026-12-03
+
+### Other
+
+- updated the following local packages: cf-gears-license-resolver-sdk, cf-gears-license-enforcement-sdk
+
+## [0.3.2](https://github.com/constructorfabric/gears-rust/compare/cf-gears-license-enforcement-v0.3.1...cf-gears-license-enforcement-v0.3.2) - 2026-12-03
+
+### Added
+
+- *(licensing)* switch license enforcement and resolver to new Type Registry SDK (by @nonameffh)
+
+### Contributors
+
+* @nonameffh
+
+## [0.3.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-license-enforcement-sdk-v0.3.2...cf-gears-license-enforcement-sdk-v0.3.3) - 2026-12-03
+
+### Added
+
+- *(licensing)* switch license enforcement and resolver to new Type Registry SDK (by @nonameffh)
+
+### Contributors
+
+* @nonameffh
+
+## [0.2.2](https://github.com/constructorfabric/gears-rust/compare/cf-gears-static-license-plugin-v0.2.1...cf-gears-static-license-plugin-v0.2.2) - 2026-12-03
+
+### Added
+
+- *(licensing)* fix dev dependency (by @nonameffh)
+- *(licensing)* switch license enforcement and resolver to new Type Registry SDK (by @nonameffh)
+
+### Contributors
+
+* @nonameffh
+
+## [0.3.2](https://github.com/constructorfabric/gears-rust/compare/cf-gears-license-resolver-v0.3.1...cf-gears-license-resolver-v0.3.2) - 2026-12-03
+
+### Added
+
+- *(licensing)* switch license enforcement and resolver to new Type Registry SDK (by @nonameffh)
+
+### Contributors
+
+* @nonameffh
+
+## [0.3.2](https://github.com/constructorfabric/gears-rust/compare/cf-gears-license-resolver-sdk-v0.3.1...cf-gears-license-resolver-sdk-v0.3.2) - 2026-12-03
+
+### Added
+
+- *(licensing)* switch license enforcement and resolver to new Type Registry SDK (by @nonameffh)
+
+### Contributors
+
+* @nonameffh
+
+## [0.4.0](https://github.com/constructorfabric/gears-rust/compare/cf-gears-github-mirror-v0.3.2...cf-gears-github-mirror-v0.4.0) - 2026-12-03
+
+### Added
+
+- *(github-mirror)* [**breaking**] name the token's secret per sync, drop the gear-wide token (by @AndIConstructor)
+- *(github-mirror)* [**breaking**] read the GitHub token from the secret a sync names, not from config ([#4534](https://github.com/constructorfabric/gears-rust/pull/4534)) (by @AndIConstructor)
+
+### Fixed
+
+- *(github-mirror)* refuse private secrets and fix the CLI secret tenant (by @AndIConstructor)
+- *(github-mirror)* read the token as the caller before sharing a client (by @AndIConstructor)
+- *(github-mirror)* read the token secret as the caller, not as the gear (by @AndIConstructor)
+- *(github-mirror)* document the CLI sync flag and format the tenant test (by @AndIConstructor)
+- *(github-mirror)* refuse a token secret of a tenant outside the caller's sync scope (by @AndIConstructor)
+- *(github-mirror)* pass clippy, the docs lint and the API contract check, add token secret tests (by @AndIConstructor)
+- *(github-mirror)* share the request limit and the client per secret (by @AndIConstructor)
+
+### Contributors
+
+* @AndIConstructor
+
+## [0.4.0](https://github.com/constructorfabric/gears-rust/compare/cf-gears-github-mirror-sdk-v0.3.4...cf-gears-github-mirror-sdk-v0.4.0) - 2026-12-03
+
+### Added
+
+- *(github-mirror)* [**breaking**] name the token's secret per sync, drop the gear-wide token (by @AndIConstructor)
+
+### Contributors
+
+* @AndIConstructor
+
 ## [0.1.35](https://github.com/constructorfabric/gears-rust/compare/cf-gears-nodes-registry-sdk-v0.1.34...cf-gears-nodes-registry-sdk-v0.1.35) - 2026-12-02
 
 ### Other

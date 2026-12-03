@@ -966,12 +966,12 @@ gts-id = "0.17.2"
 gts = "0.17.2"
 gts-macros = "0.17.2"
 
-license-resolver-sdk = { package = "cf-gears-license-resolver-sdk", version = "0.3.1", path = "gears/system/license-resolver/license-resolver-sdk" }
-license-resolver = { package = "cf-gears-license-resolver", version = "0.3.1", path = "gears/system/license-resolver/license-resolver" }
-static-license-plugin = { package = "cf-gears-static-license-plugin", version = "0.2.1", path = "gears/system/license-resolver/plugins/static-license-plugin" }
-license-enforcement-sdk = { package = "cf-gears-license-enforcement-sdk", version = "0.3.2", path = "gears/system/license-enforcement/license-enforcement-sdk" }
-le-default-evaluator = { package = "cf-gears-le-default-evaluator", version = "0.2.1", path = "gears/system/license-enforcement/plugins/default-evaluator" }
-le-issue-admission-plugin = { package = "cf-gears-le-issue-admission-plugin", version = "0.1.5", path = "gears/system/license-enforcement/plugins/issue-admission-plugin" }
+license-resolver-sdk = { package = "cf-gears-license-resolver-sdk", version = "0.3.2", path = "gears/system/license-resolver/license-resolver-sdk" }
+license-resolver = { package = "cf-gears-license-resolver", version = "0.3.2", path = "gears/system/license-resolver/license-resolver" }
+static-license-plugin = { package = "cf-gears-static-license-plugin", version = "0.2.2", path = "gears/system/license-resolver/plugins/static-license-plugin" }
+license-enforcement-sdk = { package = "cf-gears-license-enforcement-sdk", version = "0.3.3", path = "gears/system/license-enforcement/license-enforcement-sdk" }
+le-default-evaluator = { package = "cf-gears-le-default-evaluator", version = "0.2.2", path = "gears/system/license-enforcement/plugins/default-evaluator" }
+le-issue-admission-plugin = { package = "cf-gears-le-issue-admission-plugin", version = "0.1.6", path = "gears/system/license-enforcement/plugins/issue-admission-plugin" }
 
 # Admission control + policy engine
 admission-control-sdk = { package = "cf-gears-admission-control-sdk", version = "0.1.0", path = "gears/system/admission-control/admission-control-sdk" }
