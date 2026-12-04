@@ -222,10 +222,15 @@ async fn fans_rates_out_to_every_provisioned_tenant() {
     let job = RateSyncJob::new(dbp.clone(), provider, repo.clone(), publisher);
 
     let report = job.run().await.expect("fan-out run is Ok");
-    assert!(report.fetched);
-    assert_eq!(report.rates, 2);
-    assert_eq!(report.tenants, 2);
-    assert_eq!(report.failed_tenants, 0);
+    assert_eq!(
+        report,
+        RateSyncReport {
+            fetched: true,
+            rates: 2,
+            tenants: 2,
+            failed_tenants: 0
+        }
+    );
 
     // Each tenant's store now carries both pairs under the provider id.
     for t in [tenant_a, tenant_b] {

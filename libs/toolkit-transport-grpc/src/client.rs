@@ -25,7 +25,7 @@ fn duration_to_i64_ms(duration: Duration) -> i64 {
 /// Retry-related fields (`max_retries`, `backoff_base_ms`, `backoff_factor`,
 /// `max_backoff`) are stored here for convenience but are used by the
 /// [`crate::rpc_retry`] gear, not by the transport layer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub struct GrpcClientConfig {
     /// Timeout for establishing the initial connection.

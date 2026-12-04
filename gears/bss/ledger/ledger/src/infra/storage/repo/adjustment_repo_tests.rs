@@ -82,21 +82,21 @@ async fn first_write_caps_metadata_and_stale_cas() {
                 r.read_exposure_in(tx, &s, tenant, "i").await?.unwrap(),
                 before
             );
-            assert!(matches!(
+            assert_eq!(
                 r.seed_exposure_first_touch(tx, &s, tenant, "i", &specified("1", "EUR", 3))
                     .await,
                 Err(RepoError::Money(MoneyError::ScaleMismatch))
-            ));
+            );
             assert!(matches!(
                 r.add_credit_note_total(tx, &s, tenant, "i", &money("0.01"))
                     .await,
                 Err(RepoError::MoneyOutCapExceeded(_))
             ));
-            assert!(matches!(
+            assert_eq!(
                 r.add_debit_note_total(tx, &s, tenant, "i", &specified("1", "USD", 2))
                     .await,
                 Err(RepoError::Money(MoneyError::CurrencyMismatch))
-            ));
+            );
             r.add_debit_note_total(tx, &s, tenant, "i", &money("0.1"))
                 .await?;
             assert!(matches!(
@@ -199,10 +199,10 @@ async fn inclusive_tax_notes_refund_pages_and_corruption() {
             let mut bad = note(tenant);
             bad.credit_note_id = "bad".into();
             bad.deferred_part = specified("0.6", "EUR", 3);
-            assert!(matches!(
+            assert_eq!(
                 r.insert_credit_note(tx, &s, &bad).await,
                 Err(RepoError::Money(MoneyError::ScaleMismatch))
-            ));
+            );
             assert_eq!(
                 r.read_refund_by_psp_phase_in(tx, &s, tenant, "psp", "initiated")
                     .await?
@@ -304,11 +304,11 @@ async fn exact_wide_headroom_overflow_and_corrupt_existing_cap() {
                 .await?;
             r.add_debit_note_total(tx, &s, tenant, "i", &max).await?;
             r.add_credit_note_total(tx, &s, tenant, "i", &max).await?;
-            assert!(matches!(
+            assert_eq!(
                 r.add_debit_note_total(tx, &s, tenant, "i", &money("0.01"))
                     .await,
                 Err(RepoError::Money(MoneyError::AmountOutOfRange))
-            ));
+            );
             assert_eq!(
                 r.read_exposure_in(tx, &s, tenant, "i")
                     .await?

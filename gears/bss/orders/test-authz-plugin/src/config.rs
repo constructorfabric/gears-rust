@@ -168,7 +168,7 @@ pub struct Delegation {
 }
 
 /// A policy the evaluator refuses to load.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
     /// Two rules or grants share an id.
     #[error("policy id `{0}` is declared more than once across rules and grants")]

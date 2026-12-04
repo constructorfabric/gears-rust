@@ -21,7 +21,7 @@ pub struct OutboxMessage {
 }
 
 /// The result of a handler invocation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HandlerResult {
     /// All messages processed successfully. The processor advances the cursor
     /// past the last message. Processed outgoing and body rows are cleaned up
@@ -36,7 +36,7 @@ pub enum HandlerResult {
 }
 
 /// Result of a per-message leased handler invocation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MessageResult {
     /// Message processed successfully.
     Ok,
@@ -253,7 +253,7 @@ mod tests {
         let mut batch = Batch::new(&msgs, deadline, tokio_util::sync::CancellationToken::new());
 
         let result = LeasedHandler::handle(&handler, &mut batch).await;
-        assert!(matches!(result, HandlerResult::Success));
+        assert_eq!(result, HandlerResult::Success);
         assert_eq!(batch.processed(), 5);
         assert_eq!(handler.count.load(Ordering::Relaxed), 5);
     }
@@ -287,7 +287,7 @@ mod tests {
 
         let result = LeasedHandler::handle(&handler, &mut batch).await;
         // Reject at msg 2 (index 1), but blanket impl continues with rest
-        assert!(matches!(result, HandlerResult::Success));
+        assert_eq!(result, HandlerResult::Success);
         assert_eq!(batch.processed(), 5);
         assert_eq!(batch.rejections().len(), 1);
         assert_eq!(batch.rejections()[0].index, 1);

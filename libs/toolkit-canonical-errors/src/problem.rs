@@ -229,7 +229,7 @@ fn default_context() -> serde_json::Value {
 /// parsing (`enrich_problem_response`, `map_http_error`); SSE has none and
 /// preserves the absence. `Serialize` is unaffected - `from_error` always
 /// populates every field, so wire output is unchanged.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Problem {
     #[serde(rename = "type", default = "default_problem_type")]
     pub problem_type: String,

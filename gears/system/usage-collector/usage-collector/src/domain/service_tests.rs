@@ -3309,18 +3309,12 @@ mod private_helpers_tests {
         for scope in [AccessScope::deny_all(), all_empty] {
             let bare = compose_query_with_scope(&ODataQuery::new(), &scope)
                 .expect("an empty scope composes");
-            assert_eq!(
-                format!("{:?}", bare.filter()),
-                format!("{:?}", Some(&contradiction))
-            );
+            assert_eq!(bare.filter(), Some(&contradiction));
             let composed =
                 compose_query_with_scope(&user_query, &scope).expect("an empty scope composes");
             assert_eq!(
-                format!("{:?}", composed.filter()),
-                format!(
-                    "{:?}",
-                    Some(&user_filter.clone().and(contradiction.clone()))
-                ),
+                composed.filter(),
+                Some(&user_filter.clone().and(contradiction.clone())),
                 "the user filter is AND-ed with the contradiction, never replaced"
             );
         }
@@ -4192,10 +4186,9 @@ mod aggregate_op_kind_enforcement_tests {
         let forwarded = plugin
             .last_query_aggregated_usage_records_input()
             .expect("storage was called");
-        // `Expr` has no `PartialEq`; its derived `Debug` is a faithful rendering.
         assert_eq!(
-            format!("{:?}", forwarded.filter()),
-            format!("{:?}", Some(&window.and(contradiction))),
+            forwarded.filter(),
+            Some(&window.and(contradiction)),
             "forwarded filter must AND the empty-scope contradiction"
         );
     }

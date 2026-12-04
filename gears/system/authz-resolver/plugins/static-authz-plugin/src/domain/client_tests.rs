@@ -102,10 +102,7 @@ async fn batch_results_equal_single_evaluations() {
     assert_eq!(batch.len(), 5);
     for (request, result) in mixed_requests().into_iter().zip(&batch) {
         let single = plugin.evaluate(request).await.unwrap();
-        assert_eq!(
-            serde_json::to_value(result).unwrap(),
-            serde_json::to_value(&single).unwrap()
-        );
+        assert_eq!(result, &single);
     }
     let decisions: Vec<bool> = batch.iter().map(|r| r.decision).collect();
     assert_eq!(decisions, [true, false, false, false, true]);

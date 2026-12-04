@@ -276,14 +276,12 @@ async fn a_declaration_outside_the_callers_domain_is_absent_to_every_permission_
     let outside = within("commercial");
 
     let absent = |result: Result<(), DomainError>, what: &str| {
-        assert!(
-            matches!(
-                result,
-                Err(DomainError::NotFound {
-                    resource: "declaration"
-                })
-            ),
-            "{what}: {result:?}"
+        assert_eq!(
+            result,
+            Err(DomainError::NotFound {
+                resource: "declaration"
+            }),
+            "{what}"
         );
     };
     absent(

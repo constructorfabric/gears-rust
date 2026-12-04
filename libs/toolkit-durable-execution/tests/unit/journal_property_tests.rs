@@ -63,9 +63,9 @@ proptest! {
             prop_assert_eq!(serde_json::to_value(&journal).unwrap(), encoded);
             for &old in &claims {
                 if !journal.owns(old, now) {
-                    let before = serde_json::to_value(&journal).unwrap();
+                    let before = journal.clone();
                     prop_assert!(matches!(journal.complete(old, Value::Null, now), Err(DomainError::LeaseLost)));
-                    prop_assert_eq!(serde_json::to_value(&journal).unwrap(), before);
+                    prop_assert_eq!(&journal, &before);
                 }
             }
         }

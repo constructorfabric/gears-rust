@@ -15,7 +15,7 @@
     clippy::panic
 )]
 
-use bss_ledger::infra::jobs::period_open::PeriodOpenJob;
+use bss_ledger::infra::jobs::period_open::{PeriodOpenJob, PeriodOpenReport};
 use bss_ledger::infra::storage::migrations::Migrator;
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement};
 use sea_orm_migration::MigratorTrait;
@@ -84,7 +84,11 @@ async fn period_open_creates_current_and_next_and_is_idempotent() {
         .run()
         .await
         .expect("period-open run must succeed");
-    assert_eq!(report.periods_created, 2, "current + next period created");
+    assert_eq!(
+        report,
+        PeriodOpenReport { periods_created: 2 },
+        "current + next period created"
+    );
 
     // Both periods exist, OPEN, for this (tenant, le).
     let open_count = count(
@@ -113,7 +117,11 @@ async fn period_open_creates_current_and_next_and_is_idempotent() {
         .run()
         .await
         .expect("second period-open run must succeed");
-    assert_eq!(report2.periods_created, 0, "re-run creates no periods");
+    assert_eq!(
+        report2,
+        PeriodOpenReport { periods_created: 0 },
+        "re-run creates no periods"
+    );
 
     let total_after = count(
         &db,

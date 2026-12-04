@@ -770,9 +770,11 @@ async fn a_hung_load_times_out_and_the_next_miss_loads_again() {
             .await
             .expect("the hung load times out")
             .unwrap();
-        assert!(
-            matches!(&answer, Err(RepositoryError::Internal(detail)) if detail == "proxy cache load timed out (keys: 1)"),
-            "{answer:?}"
+        assert_eq!(
+            answer,
+            Err(RepositoryError::Internal(
+                "proxy cache load timed out (keys: 1)".to_owned()
+            ))
         );
     }
     assert_eq!((section.len(), section.loads()), (0, 0));

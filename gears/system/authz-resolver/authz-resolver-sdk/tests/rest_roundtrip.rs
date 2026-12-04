@@ -499,10 +499,7 @@ async fn rest_batch_entries_equal_single_rest_evaluations() {
             AuthZResolverApi::evaluate(&client, PlatformSecurityContext::outbound_marker(), item)
                 .await
                 .unwrap();
-        assert_eq!(
-            serde_json::to_value(entry).unwrap(),
-            serde_json::to_value(&single).unwrap()
-        );
+        assert_eq!(entry, &single);
     }
     let decisions: Vec<bool> = results.iter().map(|r| r.decision).collect();
     assert_eq!(decisions, [true, true, false, true]);

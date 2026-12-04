@@ -14,7 +14,7 @@ use super::error::DomainError;
 /// fail closed on. Collapsing them would report a registry outage as a bad
 /// request, or a caller's typo as an outage.
 #[domain_model]
-#[derive(thiserror::Error, Debug)]
+#[derive(thiserror::Error, Debug, PartialEq, Eq)]
 pub enum ContractRegistryError {
     /// No type-schema is registered under this id.
     #[error("contract type is not registered")]

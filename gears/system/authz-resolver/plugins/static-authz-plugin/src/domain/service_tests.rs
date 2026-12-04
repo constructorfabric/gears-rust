@@ -1,7 +1,10 @@
 // Created: 2026-04-14 by Constructor Tech
 use super::*;
 use authz_resolver_sdk::pep::{ConstraintCompileError, IntoPropertyValue, compile_to_access_scope};
-use authz_resolver_sdk::{Action, EvaluationRequestContext, Resource, Subject, TenantContext};
+use authz_resolver_sdk::{
+    Action, EvaluationRequestContext, InPredicate, InTenantSubtreePredicate, Resource, Subject,
+    TenantContext,
+};
 use std::collections::HashMap;
 use toolkit_gts::gts_id;
 
@@ -222,8 +225,9 @@ fn empty_constraint_set_is_denied_by_the_pep_compiler_when_constraints_are_requi
 
     let err = compile_to_access_scope(&response, true, &[]).expect_err("fails closed");
 
-    assert!(
-        matches!(err, ConstraintCompileError::ConstraintsRequiredButAbsent),
+    assert_eq!(
+        err,
+        ConstraintCompileError::ConstraintsRequiredButAbsent,
         "expected ConstraintsRequiredButAbsent, got: {err:?}"
     );
 }
@@ -243,13 +247,13 @@ fn require_constraints_false_still_clamps_when_owner_tenant_id_binds() {
 
     assert!(response.decision);
     assert_eq!(response.context.constraints.len(), 1);
-    match &response.context.constraints[0].predicates[0] {
-        Predicate::In(in_pred) => {
-            assert_eq!(in_pred.property, pep_properties::OWNER_TENANT_ID);
-            assert_eq!(in_pred.values, vec![tenant_id.into_filter_value()]);
-        }
-        other => panic!("Expected In predicate, got: {other:?}"),
-    }
+    assert_eq!(
+        response.context.constraints[0].predicates[0],
+        Predicate::In(InPredicate::new(
+            pep_properties::OWNER_TENANT_ID,
+            [tenant_id]
+        ))
+    );
 }
 
 #[test]
@@ -270,13 +274,13 @@ fn require_constraints_false_still_clamps_when_only_the_subtree_predicate_binds(
     // No baseline clamp: the compiler would have failed it anyway. The subtree
     // predicate carries the narrowing on its own.
     assert_eq!(response.context.constraints.len(), 1);
-    match &response.context.constraints[0].predicates[0] {
-        Predicate::InTenantSubtree(sub_pred) => {
-            assert_eq!(sub_pred.property, pep_properties::RESOURCE_ID);
-            assert_eq!(sub_pred.root_tenant_id, tenant_id.into_filter_value());
-        }
-        other => panic!("Expected InTenantSubtree predicate, got: {other:?}"),
-    }
+    assert_eq!(
+        response.context.constraints[0].predicates[0],
+        Predicate::InTenantSubtree(InTenantSubtreePredicate::new(
+            pep_properties::RESOURCE_ID,
+            tenant_id
+        ))
+    );
 
     // Composition guard: dropping the dead baseline must not widen the compiled
     // scope to `allow_all`.
@@ -353,29 +357,29 @@ fn tenant_hierarchy_capability_emits_in_tenant_subtree_for_both_supported_proper
     // constraints that actually bind.
     assert_eq!(response.context.constraints.len(), 3);
 
-    match &response.context.constraints[0].predicates[0] {
-        Predicate::In(in_pred) => {
-            assert_eq!(in_pred.property, pep_properties::OWNER_TENANT_ID);
-            assert_eq!(in_pred.values, vec![tenant_id.into_filter_value()]);
-        }
-        other => panic!("Expected In predicate, got: {other:?}"),
-    }
+    assert_eq!(
+        response.context.constraints[0].predicates[0],
+        Predicate::In(InPredicate::new(
+            pep_properties::OWNER_TENANT_ID,
+            [tenant_id]
+        ))
+    );
 
-    match &response.context.constraints[1].predicates[0] {
-        Predicate::InTenantSubtree(sub_pred) => {
-            assert_eq!(sub_pred.property, pep_properties::OWNER_TENANT_ID);
-            assert_eq!(sub_pred.root_tenant_id, tenant_id.into_filter_value());
-        }
-        other => panic!("Expected InTenantSubtree predicate, got: {other:?}"),
-    }
+    assert_eq!(
+        response.context.constraints[1].predicates[0],
+        Predicate::InTenantSubtree(InTenantSubtreePredicate::new(
+            pep_properties::OWNER_TENANT_ID,
+            tenant_id
+        ))
+    );
 
-    match &response.context.constraints[2].predicates[0] {
-        Predicate::InTenantSubtree(sub_pred) => {
-            assert_eq!(sub_pred.property, pep_properties::RESOURCE_ID);
-            assert_eq!(sub_pred.root_tenant_id, tenant_id.into_filter_value());
-        }
-        other => panic!("Expected InTenantSubtree predicate, got: {other:?}"),
-    }
+    assert_eq!(
+        response.context.constraints[2].predicates[0],
+        Predicate::InTenantSubtree(InTenantSubtreePredicate::new(
+            pep_properties::RESOURCE_ID,
+            tenant_id
+        ))
+    );
 }
 
 #[test]

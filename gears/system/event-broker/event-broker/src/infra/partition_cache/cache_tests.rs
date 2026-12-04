@@ -1012,12 +1012,6 @@ fn absorb_events(cache: &PartitionCache, from: i64, through: i64, events: &[Even
     cache.absorb(AbsorbedFetch::builder(segment).build());
 }
 
-/// `events` as JSON, every field included, since an event has no equality of
-/// its own.
-fn as_json<'a>(events: impl IntoIterator<Item = &'a Event>) -> serde_json::Value {
-    serde_json::to_value(events.into_iter().collect::<Vec<_>>()).expect("an event serializes")
-}
-
 /// A reader moved back below a span that reclamation took once the reader had
 /// passed it. The read answers `Unknown`, the scan asks for one backfill at the
 /// reader's position, and the fetch that answers it serves the span again.
@@ -1038,7 +1032,10 @@ fn a_reader_seeked_back_over_a_reclaimed_span_backfills_it() {
     else {
         panic!("the span serves the reader");
     };
-    assert_eq!(as_json(events.iter()), as_json(&span));
+    assert_eq!(
+        events.iter().collect::<Vec<_>>(),
+        span.iter().collect::<Vec<_>>()
+    );
     assert_eq!(accounted_through, Sequence::assigned(199));
     assert_eq!(reader.position(), Sequence::assigned(199));
 
@@ -1071,7 +1068,10 @@ fn a_reader_seeked_back_over_a_reclaimed_span_backfills_it() {
     else {
         panic!("the backfill serves the reader");
     };
-    assert_eq!(as_json(events.iter()), as_json(&span));
+    assert_eq!(
+        events.iter().collect::<Vec<_>>(),
+        span.iter().collect::<Vec<_>>()
+    );
     assert_eq!(accounted_through, Sequence::assigned(199));
     assert_eq!(reader.position(), Sequence::assigned(199));
 }
@@ -1102,6 +1102,9 @@ fn a_reader_seeked_back_before_reclamation_keeps_its_span() {
     else {
         panic!("the kept span serves the reader");
     };
-    assert_eq!(as_json(events.iter()), as_json(&span));
+    assert_eq!(
+        events.iter().collect::<Vec<_>>(),
+        span.iter().collect::<Vec<_>>()
+    );
     assert_eq!(accounted_through, Sequence::assigned(199));
 }

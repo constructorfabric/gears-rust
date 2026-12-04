@@ -713,7 +713,7 @@ pub struct VariantInfo {
 
 /// Per-session memory strategy controlling how much conversation history is
 /// sent to the backend plugin on each call.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MemoryStrategy {
     /// Send the entire active path.
@@ -731,7 +731,7 @@ pub enum MemoryStrategy {
 }
 
 /// Message retention policy — when messages in a session should be cleaned up.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RetentionPolicy {
     /// Keep messages forever (default).

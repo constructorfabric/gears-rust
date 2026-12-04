@@ -45,18 +45,14 @@ fn an_event_round_trips_with_the_records_position() {
         at(1_800_000_000),
     )
     .unwrap();
-    // `Event` has no `PartialEq`: its debug form shows every field.
     assert_eq!(
-        format!("{decoded:?}"),
-        format!(
-            "{:?}",
-            Event {
-                partition: Some(3),
-                sequence: Some(Sequence::assigned(42)),
-                sequence_time: Some(at(1_800_000_000)),
-                ..event()
-            }
-        )
+        decoded,
+        Event {
+            partition: Some(3),
+            sequence: Some(Sequence::assigned(42)),
+            sequence_time: Some(at(1_800_000_000)),
+            ..event()
+        }
     );
 }
 
