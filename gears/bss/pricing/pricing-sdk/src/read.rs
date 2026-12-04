@@ -284,6 +284,9 @@ pub struct PublishedPlan {
     pub name: String,
     /// The published revision in effect today.
     pub revision: RevisionRef,
+    /// The ISO 4217 code of the book that revision prices on (D-542): every price it sells is in
+    /// this currency. Not the book of a draft, pending or scheduled revision still to come.
+    pub currency: String,
 }
 
 /// `PublishedPlanPage` value in the versioned pricing read contract.
@@ -293,6 +296,43 @@ pub struct PublishedPlanPage {
     pub items: Vec<PublishedPlan>,
     /// The cursor of the next page; `None` on the last page.
     pub next_cursor: Option<String>,
+}
+
+/// The most plan ids one [`PricingReadV1::plan_labels`] call may name; a longer list is refused
+/// with `invalid_argument`.
+pub const PLAN_LABELS_MAX: usize = 200;
+
+/// `PlanLabelsQuery` value in the versioned pricing read contract: the labels of named plans of
+/// one catalog, whatever their state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanLabelsQuery {
+    /// The catalog the plans belong to.
+    pub catalog: CatalogRef,
+    /// The plans, at most [`PLAN_LABELS_MAX`].
+    pub plan_ids: Vec<Uuid>,
+}
+
+/// `PlanLabel` value in the versioned pricing read contract: what a consumer that stores a plan
+/// id shows for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanLabel {
+    /// Plan id.
+    pub plan_id: Uuid,
+    /// The plan's code.
+    pub code: String,
+    /// The plan's display name.
+    pub name: String,
+    /// Whether the plan sells today: the rule of [`PricingReadV1::published_plans`] and
+    /// `GET /plans?selling=true`.
+    pub selling: bool,
+}
+
+/// `PlanLabels` value in the versioned pricing read contract: one label per named plan the
+/// catalog holds; a plan it does not hold is absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanLabels {
+    /// The labels, in no particular order.
+    pub items: Vec<PlanLabel>,
 }
 
 /// Authorized read capability. Every method is a `SafeRead` with no idempotency key.
@@ -344,6 +384,27 @@ pub trait PricingReadV1: Send + Sync {
         )
         .create())
     }
+    /// The code, name and selling state of the named plans of `query.catalog`, whatever their
+    /// state; a plan the catalog does not hold is absent from the answer. It reads only, under
+    /// the same `plan:read` authorization in the catalog tenant as [`Self::published_plans`].
+    ///
+    /// The default answers `UNIMPLEMENTED`, so an implementation written before this method
+    /// keeps compiling and tells its caller it has no labels.
+    /// # Errors
+    /// `invalid_argument` above [`PLAN_LABELS_MAX`] ids; `permission_denied` without `plan:read`
+    /// in the catalog tenant; unavailable storage; `unimplemented` from an implementation
+    /// without it.
+    async fn plan_labels(
+        &self,
+        ctx: &SecurityContext,
+        query: PlanLabelsQuery,
+    ) -> Result<PlanLabels, CanonicalError> {
+        let _ = (ctx, query);
+        Err(
+            PlanResource::unimplemented("this PricingReadV1 implementation has no plan labels")
+                .create(),
+        )
+    }
 }
 
 #[toolkit_canonical_errors::resource_error(gts_id!("cf.bss.pricing.plan.v1~"))]
@@ -382,6 +443,7 @@ pub fn pricing_read_v1_ir() -> toolkit_contract::ir::contract::ContractIr {
                 "PublishedPlanPage",
                 false,
             ),
+            ("plan_labels", "PlanLabelsQuery", "PlanLabels", false),
         ],
     )
 }
