@@ -254,6 +254,13 @@ pub fn is_due(revision: &StoredRevision, today: Date) -> bool {
     revision.state == RevisionState::Scheduled
         && revision.available_from.is_some_and(|from| from <= today)
 }
+/// The `selling` rule (D-484) on the two stored facts it reads: a plan sells when it has a
+/// published revision, or a scheduled one whose day has come ([`is_due`]'s date half). The plan
+/// list's SQL form is `plan_repo::selling_flag`; every Rust reader applies this one.
+#[must_use]
+pub fn sells_on(published: bool, scheduled_from: Option<Date>, today: Date) -> bool {
+    published || scheduled_from.is_some_and(|from| from <= today)
+}
 /// The instant a due revision reads as published at: 00:00 UTC of its sale date.
 #[must_use]
 pub fn published_from(from: Date) -> OffsetDateTime {
