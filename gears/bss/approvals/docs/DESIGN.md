@@ -1,5 +1,5 @@
 Created:  2026-10-01 by Virtuozzo International GmbH
-Updated:  2026-10-02 by Virtuozzo International GmbH
+Updated:  2026-12-04 by Virtuozzo International GmbH
 
 # DESIGN — BSS Approvals Inbox
 
@@ -64,11 +64,13 @@ The gear has no tables. Startup does not call `db_required`. A missing configura
 
 ### 3.1 Domain Model
 
-`InboxUnit` is the unit the inbox serves. It has no version. Concurrency is the generation in the vote body. `subject_live` is the products card's live SKU head; pricing serves null. `impact` is the live impact, or null when the caller skips it.
+`InboxUnit` is the unit the inbox serves. It has no version. Concurrency is the generation in the vote body. `subject_live` is the products card's live SKU head; pricing serves null. `impact` is the live impact, or null when the caller skips it. `escalates_at` is when the unit escalates if it is still undecided then; it is null when its source has no escalation or the escalation clock is paused. Pricing and products serve null; a door unit without the field reads as null (AP-D-12).
 
 The kind is the closed set `order`, `prices`, `plan_revision`, `sku_publish`, `sku_change`, `sku_retire`.
 
-A `SortKey` is `(submitted_at, id)`. The id order is the lower-case hex order.
+A `SortKey` is `(submitted_at, id)` and, read only under the `escalates_at` sort, `escalates_at`. The id order is the lower-case hex order. A `SortField` names the sort: `submitted_at` orders by `(submitted_at, id)`; `escalates_at` orders by `(escalates_at, submitted_at, id)`, every key in the asked direction, with a null `escalates_at` last in both directions. `SortKey::cmp_in` is that order, for the merge and for any source that pages in memory (AP-D-12).
+
+`SourceNarrowing` carries `q`: a unit is kept when `q` occurs, case-insensitively, in a string value of its snapshot at any depth. Keys, numbers and booleans are not searched, nor are names. Each source filters its own units in its page and in its counts; pricing and products do it in the statement those two already read (`bss_approval::search::snapshot_contains`).
 
 ### 3.2 Component Model
 
@@ -78,7 +80,7 @@ The facade reads `sources` from its configuration, resolves each name as a scope
 
 ### 3.3 API Contracts
 
-`ApprovalSourceV1` has `page`, `counts`, `get`, one `vote`, and `system_actors`: the actors its gear names "System", none by default (AP-D-11). `page` takes the narrowing, the order, the limit, the source's own key and whether to fill impact. `vote` takes the body bytes and the idempotency key and returns status, headers and body.
+`ApprovalSourceV1` has `page`, `counts`, `get`, one `vote`, and `system_actors`: the actors its gear names "System", none by default (AP-D-11). `page` takes the narrowing (`q` included), the sort, the order, the limit, the source's own key and whether to fill impact, and keysets on the asked sort. `vote` takes the body bytes and the idempotency key and returns status, headers and body.
 
 The HTTP doors are:
 
@@ -89,7 +91,7 @@ The HTTP doors are:
 - `POST /bss-approvals/v1/approval-units/{id}/reject`
 - `POST /bss-approvals/v1/approval-units/{id}/withdraw`
 
-`limit` defaults to 50 and is clamped at 200. The list defaults to newest first. `$orderby` beside a cursor is 400 `ORDER_WITH_CURSOR`. A changed narrowing is 400 `FILTER_MISMATCH`.
+`limit` defaults to 50 and is clamped at 200. The list defaults to newest first. `$orderby` takes one key, `submitted_at` or `escalates_at`, `asc` or `desc`; any other is 400 `INVALID_ORDERBY_FIELD`. The list and the counts take `q`: trimmed, absent when blank, and 400 `INVALID_QUERY_PARAMS` when longer than 200 characters. The cursor carries its sort, its order and the narrowing's hash, which includes `q` only when it is present, so a cursor minted before `q` and the sort existed still continues as `submitted_at`. `$orderby` beside a cursor is 400 `ORDER_WITH_CURSOR`, so a continuation never switches the sort or the direction. A changed narrowing, `q` included, is 400 `FILTER_MISMATCH` (AP-D-12). Each unit carries `escalates_at`, null when it has none.
 
 The list and the counts answer a weak `ETag` of the JSON body they serve, `sources` included, and `Cache-Control: private, no-cache`. An `If-None-Match` that matches it is 304 with an empty body and the same two headers. A source that changes status, for example from `ok` to `unavailable`, changes the body and so the tag. The card and the votes are not conditional (AP-D-10).
 
@@ -99,7 +101,7 @@ Declared vote codes: 400 `GENERATION_REQUIRED`, `GENERATION_MISMATCH`, `UNIT_STA
 
 ### 3.4 Internal Dependencies
 
-The gear depends on the SDK, ClientHub, the canonical error types and the OData error codes `ORDER_WITH_CURSOR`, `FILTER_MISMATCH`, `INVALID_CURSOR`, `INVALID_ORDERBY_FIELD` and `INVALID_LIMIT`.
+The gear depends on the SDK, ClientHub, the canonical error types and the OData error codes `ORDER_WITH_CURSOR`, `FILTER_MISMATCH`, `INVALID_CURSOR`, `INVALID_ORDERBY_FIELD`, `INVALID_LIMIT` and `INVALID_QUERY_PARAMS`.
 
 ### 3.5 External Dependencies
 
@@ -110,9 +112,9 @@ Each configured source is another gear's `ApprovalSourceV1`, registered under `C
 - [ ] `p1` - **ID**: `cpt-cf-bss-approvals-seq-list-page`
 
 1. The caller sends the list query. `$orderby` with a cursor is refused before the token is read.
-2. The facade decodes the cursor, checks the narrowing hash, and asks every configured source for up to `limit` units after that source's key.
+2. The facade decodes the cursor, checks the narrowing hash, and asks every configured source for up to `limit` units after that source's key, in the cursor's sort and order (or the `$orderby` of a first page), under the narrowing and `q`.
 3. A 403 source is omitted and named `forbidden`. A 503 or a missing registration is named `unavailable` and omitted (AP-D-5). The read is 503 `SOURCE_UNAVAILABLE` only when every configured source is down, and 403 only when every configured source is forbidden. Any other door error is returned as that error. A cursor records the sources that were down when it was cut, and a continuation does not ask them.
-4. The remaining pages are merged by `(submitted_at, id)`. Each source's key becomes the last unit taken from it, or stays. The next cursor is present when any source had more, or returned a unit that was not taken.
+4. The remaining pages are merged in the page's sort: `(submitted_at, id)`, or `(escalates_at, submitted_at, id)` with a null `escalates_at` last (AP-D-12). Each source's key becomes the last unit taken from it, or stays. The next cursor is present when any source had more, or returned a unit that was not taken.
 
 The card asks every source. One `Some` wins. Two `Some`s are 500 naming both. Otherwise a 503 or a missing source is 503. Otherwise a 403 is 403 whose body names no gear. Otherwise the card is 404. A vote uses that same resolution and then calls `vote` on the owner. The caller sends `Idempotency-Key`; the inbox refuses the vote without it and never mints a key (AP-D-6).
 
