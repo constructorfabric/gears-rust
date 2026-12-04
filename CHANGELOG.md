@@ -9,6 +9,482 @@ release-plz updates this file in the Release PR.
 
 ## [Unreleased]
 
+## [0.1.7](https://github.com/constructorfabric/gears-rust/compare/cf-gears-le-issue-admission-plugin-v0.1.6...cf-gears-le-issue-admission-plugin-v0.1.7) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-license-enforcement-sdk
+
+## [0.2.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-le-default-evaluator-v0.2.2...cf-gears-le-default-evaluator-v0.2.3) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-license-resolver-sdk, cf-gears-license-enforcement-sdk
+
+## [0.3.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-license-enforcement-v0.3.2...cf-gears-license-enforcement-v0.3.3) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-tenant-resolver-sdk, cf-gears-authz-resolver-sdk, cf-gears-types-registry-sdk, cf-gears-authz-resolver, cf-gears-tenant-resolver, cf-gears-license-resolver-sdk, cf-gears-license-enforcement-sdk
+
+## [0.3.4](https://github.com/constructorfabric/gears-rust/compare/cf-gears-license-enforcement-sdk-v0.3.3...cf-gears-license-enforcement-sdk-v0.3.4) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-license-resolver-sdk
+
+## [0.3.5](https://github.com/constructorfabric/gears-rust/compare/cf-gears-llm-gateway-sdk-v0.3.4...cf-gears-llm-gateway-sdk-v0.3.5) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit
+
+## [0.2.9](https://github.com/constructorfabric/gears-rust/compare/cf-gears-noop-usage-collector-plugin-v0.2.8...cf-gears-noop-usage-collector-plugin-v0.2.9) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-types-registry-sdk, cf-gears-types-registry, cf-gears-usage-collector-sdk
+
+## [0.2.6](https://github.com/constructorfabric/gears-rust/compare/cf-gears-firebase-authn-plugin-v0.2.5...cf-gears-firebase-authn-plugin-v0.2.6) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-types-registry-sdk, cf-gears-authn-resolver-sdk
+
+## [0.2.10](https://github.com/constructorfabric/gears-rust/compare/cf-gears-keycloak-idp-plugin-v0.2.9...cf-gears-keycloak-idp-plugin-v0.2.10) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-account-management-sdk, cf-gears-types-registry-sdk, cf-gears-credstore-sdk, cf-gears-credstore
+
+## [0.1.10](https://github.com/constructorfabric/gears-rust/compare/cf-gears-flight-control-v0.1.9...cf-gears-flight-control-v0.1.10) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-types-registry, cf-gears-authn-resolver, cf-gears-grpc-hub, cf-gears-api-gateway, cf-gears-service-discovery, cf-gears-static-authn-plugin, cf-gears-oidc-authn-plugin
+
+## [0.6.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-oidc-authn-plugin-v0.6.2...cf-gears-oidc-authn-plugin-v0.6.3) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit
+
+## [0.3.18](https://github.com/constructorfabric/gears-rust/compare/cf-gears-cluster-conformance-v0.3.17...cf-gears-cluster-conformance-v0.3.18) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-cluster-sdk
+
+## [0.1.31](https://github.com/constructorfabric/gears-rust/compare/cf-gears-tr-authz-plugin-v0.1.30...cf-gears-tr-authz-plugin-v0.1.31) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-tenant-resolver-sdk, cf-gears-authz-resolver-sdk, cf-gears-types-registry-sdk, cf-gears-tenant-resolver
+
+## [0.4.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-timescaledb-usage-collector-plugin-v0.4.2...cf-gears-timescaledb-usage-collector-plugin-v0.4.3) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-types-registry-sdk, cf-gears-types-registry, cf-gears-usage-collector-sdk
+
+## [0.2.5](https://github.com/constructorfabric/gears-rust/compare/cf-gears-static-tr-plugin-v0.2.4...cf-gears-static-tr-plugin-v0.2.5) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-tenant-resolver-sdk, cf-gears-types-registry-sdk
+
+## [0.2.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-static-license-plugin-v0.2.2...cf-gears-static-license-plugin-v0.2.3) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-types-registry-sdk, cf-gears-license-resolver-sdk
+
+## [0.1.28](https://github.com/constructorfabric/gears-rust/compare/cf-gears-static-idp-plugin-v0.1.27...cf-gears-static-idp-plugin-v0.1.28) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-account-management-sdk, cf-gears-types-registry-sdk
+
+## [0.2.25](https://github.com/constructorfabric/gears-rust/compare/cf-gears-static-credstore-plugin-v0.2.24...cf-gears-static-credstore-plugin-v0.2.25) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-types-registry-sdk, cf-gears-credstore-sdk, cf-gears-types-registry
+
+## [0.2.5](https://github.com/constructorfabric/gears-rust/compare/cf-gears-static-authz-plugin-v0.2.4...cf-gears-static-authz-plugin-v0.2.5) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-authz-resolver-sdk, cf-gears-types-registry-sdk
+
+## [0.4.5](https://github.com/constructorfabric/gears-rust/compare/cf-gears-static-authn-plugin-v0.4.4...cf-gears-static-authn-plugin-v0.4.5) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-types-registry-sdk, cf-gears-authn-resolver-sdk
+
+## [0.1.50](https://github.com/constructorfabric/gears-rust/compare/cf-gears-single-tenant-tr-plugin-v0.1.49...cf-gears-single-tenant-tr-plugin-v0.1.50) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-tenant-resolver-sdk, cf-gears-types-registry-sdk
+
+## [0.4.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-simple-user-settings-v0.4.2...cf-gears-simple-user-settings-v0.4.3) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-authz-resolver-sdk, cf-gears-authz-resolver, cf-gears-simple-user-settings-sdk
+
+## [0.2.9](https://github.com/constructorfabric/gears-rust/compare/cf-gears-simple-user-settings-sdk-v0.2.8...cf-gears-simple-user-settings-sdk-v0.2.9) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit
+
+## [0.4.7](https://github.com/constructorfabric/gears-rust/compare/cf-gears-settings-service-v0.4.6...cf-gears-settings-service-v0.4.7) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-tenant-resolver-sdk, cf-gears-account-management-sdk, cf-gears-authz-resolver-sdk, cf-gears-types-registry-sdk, cf-gears-credstore-sdk, cf-gears-types-registry, cf-gears-credstore, cf-gears-authn-resolver-sdk
+
+## [0.4.6](https://github.com/constructorfabric/gears-rust/compare/cf-gears-service-discovery-v0.4.5...cf-gears-service-discovery-v0.4.6) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit
+
+## [0.3.2](https://github.com/constructorfabric/gears-rust/compare/cf-gears-rg-tr-plugin-v0.3.1...cf-gears-rg-tr-plugin-v0.3.2) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-tenant-resolver-sdk, cf-gears-types-registry-sdk, cf-gears-resource-group
+
+## [0.1.1](https://github.com/constructorfabric/gears-rust/compare/cf-gears-quota-resolver-v0.1.0...cf-gears-quota-resolver-v0.1.1) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-types-registry-sdk, cf-gears-quota-resolver-sdk
+
+## [0.4.6](https://github.com/constructorfabric/gears-rust/compare/cf-gears-quota-enforcement-storage-plugin-v0.4.5...cf-gears-quota-enforcement-storage-plugin-v0.4.6) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-types-registry-sdk, cf-gears-quota-enforcement-sdk
+
+## [0.6.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-quota-enforcement-v0.6.2...cf-gears-quota-enforcement-v0.6.3) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-authz-resolver-sdk, cf-gears-types-registry-sdk, cf-gears-authz-resolver, cf-gears-cluster-sdk, cf-gears-quota-resolver-sdk, cf-gears-quota-enforcement-sdk, cf-gears-quota-enforcement-engine-cel, cf-gears-quota-enforcement-engine-most-restrictive
+
+## [0.1.9](https://github.com/constructorfabric/gears-rust/compare/cf-gears-quota-enforcement-engine-most-restrictive-v0.1.8...cf-gears-quota-enforcement-engine-most-restrictive-v0.1.9) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-quota-enforcement-sdk
+
+## [0.1.9](https://github.com/constructorfabric/gears-rust/compare/cf-gears-quota-enforcement-engine-cel-v0.1.8...cf-gears-quota-enforcement-engine-cel-v0.1.9) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-quota-enforcement-sdk
+
+## [0.5.6](https://github.com/constructorfabric/gears-rust/compare/cf-gears-quota-enforcement-sdk-v0.5.5...cf-gears-quota-enforcement-sdk-v0.5.6) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-quota-resolver-sdk
+
+## [0.1.1](https://github.com/constructorfabric/gears-rust/compare/cf-gears-quota-resolver-sdk-v0.1.0...cf-gears-quota-resolver-sdk-v0.1.1) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit
+
+## [0.1.53](https://github.com/constructorfabric/gears-rust/compare/cf-gears-nodes-registry-v0.1.52...cf-gears-nodes-registry-v0.1.53) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit
+
+## [0.6.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-mini-chat-v0.6.2...cf-gears-mini-chat-v0.6.3) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-authz-resolver-sdk, cf-gears-types-registry-sdk, cf-gears-authz-resolver, cf-gears-types-registry, cf-gears-oagw, cf-gears-authn-resolver-sdk, cf-gears-authn-resolver, cf-gears-mini-chat-sdk
+
+## [0.10.35](https://github.com/constructorfabric/gears-rust/compare/cf-gears-mini-chat-sdk-v0.10.34...cf-gears-mini-chat-sdk-v0.10.35) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit
+
+## [0.3.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-license-resolver-v0.3.2...cf-gears-license-resolver-v0.3.3) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-types-registry-sdk, cf-gears-license-resolver-sdk
+
+## [0.3.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-license-resolver-sdk-v0.3.2...cf-gears-license-resolver-sdk-v0.3.3) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit
+
+## [0.4.1](https://github.com/constructorfabric/gears-rust/compare/cf-gears-github-mirror-sdk-v0.4.0...cf-gears-github-mirror-sdk-v0.4.1) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit
+
+## [0.5.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-file-storage-v0.5.2...cf-gears-file-storage-v0.5.3) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-authz-resolver-sdk, cf-gears-authz-resolver
+
+## [0.2.9](https://github.com/constructorfabric/gears-rust/compare/cf-gears-file-parser-v0.2.8...cf-gears-file-parser-v0.2.9) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit
+
+## [0.2.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-construct-v0.2.2...cf-gears-construct-v0.2.3) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-tenant-resolver-sdk, cf-gears-authz-resolver-sdk, cf-gears-types-registry-sdk, cf-gears-authz-resolver, cf-gears-cluster-sdk, cf-gears-types-registry, cf-gears-construct-sdk, cf-gears-graph-storage
+
+## [0.4.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-graph-storage-v0.4.2...cf-gears-graph-storage-v0.4.3) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-tenant-resolver-sdk, cf-gears-authz-resolver-sdk, cf-gears-types-registry-sdk, cf-gears-authz-resolver
+
+## [0.2.6](https://github.com/constructorfabric/gears-rust/compare/cf-gears-construct-sdk-v0.2.5...cf-gears-construct-sdk-v0.2.6) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit
+
+## [0.4.8](https://github.com/constructorfabric/gears-rust/compare/cf-gears-cluster-v0.4.7...cf-gears-cluster-v0.4.8) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-cluster-sdk, cf-gears-grpc-hub, cf-gears-standalone-cluster-plugin, cf-k8s-cluster-plugin, cf-postgres-cluster-plugin, cf-redis-cluster-plugin
+
+## [0.2.7](https://github.com/constructorfabric/gears-rust/compare/cf-redis-cluster-plugin-v0.2.6...cf-redis-cluster-plugin-v0.2.7) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-cluster-sdk
+
+## [0.5.9](https://github.com/constructorfabric/gears-rust/compare/cf-postgres-cluster-plugin-v0.5.8...cf-postgres-cluster-plugin-v0.5.9) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-cluster-sdk
+
+## [0.1.12](https://github.com/constructorfabric/gears-rust/compare/cf-k8s-cluster-plugin-v0.1.11...cf-k8s-cluster-plugin-v0.1.12) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-cluster-sdk
+
+## [0.2.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-clickhouse-usage-collector-plugin-v0.2.2...cf-gears-clickhouse-usage-collector-plugin-v0.2.3) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-types-registry-sdk, cf-gears-types-registry, cf-gears-usage-collector-sdk
+
+## [0.4.3](https://github.com/constructorfabric/gears-rust/compare/cf-chat-engine-v0.4.2...cf-chat-engine-v0.4.3) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-authz-resolver-sdk, cf-gears-authz-resolver
+
+## [0.2.9](https://github.com/constructorfabric/gears-rust/compare/cf-gears-bss-rate-provider-http-json-plugin-v0.2.8...cf-gears-bss-rate-provider-http-json-plugin-v0.2.9) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-types-registry, cf-gears-bss-rate-provider-sdk
+
+## [0.2.9](https://github.com/constructorfabric/gears-rust/compare/cf-gears-bss-rate-provider-ecb-plugin-v0.2.8...cf-gears-bss-rate-provider-ecb-plugin-v0.2.9) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-types-registry, cf-gears-bss-rate-provider-sdk
+
+## [0.2.9](https://github.com/constructorfabric/gears-rust/compare/cf-gears-bss-rate-provider-v0.2.8...cf-gears-bss-rate-provider-v0.2.9) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-types-registry-sdk, cf-gears-types-registry, cf-gears-bss-rate-provider-sdk
+
+## [0.2.9](https://github.com/constructorfabric/gears-rust/compare/cf-gears-bss-rate-provider-sdk-v0.2.8...cf-gears-bss-rate-provider-sdk-v0.2.9) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-types-registry-sdk
+
+## [0.7.2](https://github.com/constructorfabric/gears-rust/compare/cf-gears-usage-collector-v0.7.1...cf-gears-usage-collector-v0.7.2) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-authz-resolver-sdk, cf-gears-types-registry-sdk, cf-gears-authz-resolver, cf-gears-types-registry, cf-gears-usage-collector-sdk
+
+## [0.3.24](https://github.com/constructorfabric/gears-rust/compare/cf-gears-usage-collector-sdk-v0.3.23...cf-gears-usage-collector-sdk-v0.3.24) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit
+
+## [0.7.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-event-broker-v0.7.2...cf-gears-event-broker-v0.7.3) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-tenant-resolver-sdk, cf-gears-authz-resolver-sdk, cf-gears-types-registry-sdk, cf-gears-cluster-sdk, cf-gears-standalone-cluster-plugin
+
+## [0.2.18](https://github.com/constructorfabric/gears-rust/compare/cf-gears-standalone-cluster-plugin-v0.2.17...cf-gears-standalone-cluster-plugin-v0.2.18) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-cluster-sdk
+
+## [0.7.8](https://github.com/constructorfabric/gears-rust/compare/cf-gears-api-gateway-v0.7.7...cf-gears-api-gateway-v0.7.8) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-authn-resolver-sdk, cf-gears-authn-resolver, cf-gears-grpc-hub
+
+## [0.5.6](https://github.com/constructorfabric/gears-rust/compare/cf-gears-grpc-hub-v0.5.5...cf-gears-grpc-hub-v0.5.6) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit
+
+## [0.3.6](https://github.com/constructorfabric/gears-rust/compare/cf-gears-authn-resolver-v0.3.5...cf-gears-authn-resolver-v0.3.6) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-types-registry-sdk, cf-gears-authn-resolver-sdk
+
+## [0.3.47](https://github.com/constructorfabric/gears-rust/compare/cf-gears-authn-resolver-sdk-v0.3.46...cf-gears-authn-resolver-sdk-v0.3.47) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit
+
+## [0.10.2](https://github.com/constructorfabric/gears-rust/compare/cf-gears-oagw-v0.10.1...cf-gears-oagw-v0.10.2) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-tenant-resolver-sdk, cf-gears-authz-resolver-sdk, cf-gears-types-registry-sdk, cf-gears-tenant-resolver, cf-gears-cluster-sdk, cf-gears-credstore-sdk, cf-gears-types-registry, cf-gears-credstore
+
+## [0.9.1](https://github.com/constructorfabric/gears-rust/compare/cf-gears-credstore-v0.9.0...cf-gears-credstore-v0.9.1) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-tenant-resolver-sdk, cf-gears-authz-resolver-sdk, cf-gears-types-registry-sdk, cf-gears-tenant-resolver, cf-gears-credstore-sdk, cf-gears-types-registry
+
+## [0.9.1](https://github.com/constructorfabric/gears-rust/compare/cf-gears-types-registry-v0.9.0...cf-gears-types-registry-v0.9.1) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-types-registry-sdk
+
+## [0.2.28](https://github.com/constructorfabric/gears-rust/compare/cf-gears-credstore-sdk-v0.2.27...cf-gears-credstore-sdk-v0.2.28) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-tenant-resolver-sdk
+
+## [0.3.10](https://github.com/constructorfabric/gears-rust/compare/cf-gears-cluster-sdk-v0.3.9...cf-gears-cluster-sdk-v0.3.10) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit
+
+## [0.16.1](https://github.com/constructorfabric/gears-rust/compare/cf-gears-account-management-v0.16.0...cf-gears-account-management-v0.16.1) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-tenant-resolver-sdk, cf-gears-account-management-sdk, cf-gears-authz-resolver-sdk, cf-gears-types-registry-sdk, cf-gears-authz-resolver, cf-gears-resource-group, cf-gears-tenant-resolver
+
+## [0.2.7](https://github.com/constructorfabric/gears-rust/compare/cf-gears-tenant-resolver-v0.2.6...cf-gears-tenant-resolver-v0.2.7) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-tenant-resolver-sdk, cf-gears-types-registry-sdk
+
+## [0.7.1](https://github.com/constructorfabric/gears-rust/compare/cf-gears-resource-group-v0.7.0...cf-gears-resource-group-v0.7.1) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-authz-resolver-sdk, cf-gears-types-registry-sdk
+
+## [0.6.1](https://github.com/constructorfabric/gears-rust/compare/cf-gears-authz-resolver-v0.6.0...cf-gears-authz-resolver-v0.6.1) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-authz-resolver-sdk, cf-gears-types-registry-sdk
+
+## [0.7.1](https://github.com/constructorfabric/gears-rust/compare/cf-gears-types-registry-sdk-v0.7.0...cf-gears-types-registry-sdk-v0.7.1) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit
+
+## [0.8.1](https://github.com/constructorfabric/gears-rust/compare/cf-gears-authz-resolver-sdk-v0.8.0...cf-gears-authz-resolver-sdk-v0.8.1) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-tenant-resolver-sdk
+
+## [0.10.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-account-management-sdk-v0.10.2...cf-gears-account-management-sdk-v0.10.3) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit, cf-gears-tenant-resolver-sdk
+
+## [0.4.16](https://github.com/constructorfabric/gears-rust/compare/cf-gears-tenant-resolver-sdk-v0.4.15...cf-gears-tenant-resolver-sdk-v0.4.16) - 2026-12-04
+
+### Other
+
+- updated the following local packages: cf-gears-toolkit
+
+## [0.5.0](https://github.com/constructorfabric/gears-rust/compare/cf-gears-github-mirror-v0.4.0...cf-gears-github-mirror-v0.5.0) - 2026-12-04
+
+### Fixed
+
+- *(github-mirror)* treat the pending key as a candidate that only a resume reads (by @AndIConstructor)
+- *(github-mirror)* keep a newer secret binding when a resume saves its pending one (by @AndIConstructor)
+- *(github-mirror)* resume a sync stopped before Discovery with its secret ([#6210](https://github.com/constructorfabric/gears-rust/pull/6210)) (by @AndIConstructor)
+
+### Other
+
+- Merge pull request #6212 from AndIConstructor/andrei-i/6210-loosing-secret (by @MikeFalcon77) - #6212
+
+### Contributors
+
+* @MikeFalcon77
+* @AndIConstructor
+
+## [0.16.1](https://github.com/constructorfabric/gears-rust/compare/cf-gears-toolkit-v0.16.0...cf-gears-toolkit-v0.16.1) - 2026-12-04
+
+### Fixed
+
+- *(toolkit)* honour OTEL_RESOURCE_ATTRIBUTES (by @Jotunhei)
+
+### Other
+
+- Merge pull request #6163 from Jotunhei/Jotunhei/vhp-3876-platform-monitoring-core-server-otlp-me (by @diffora) - #6163
+
+### Contributors
+
+* @diffora
+* @Jotunhei
+
 ## [0.1.6](https://github.com/constructorfabric/gears-rust/compare/cf-gears-le-issue-admission-plugin-v0.1.5...cf-gears-le-issue-admission-plugin-v0.1.6) - 2026-12-03
 
 ### Other
