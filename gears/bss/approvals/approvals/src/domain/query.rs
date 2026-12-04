@@ -126,7 +126,7 @@ pub fn narrowing_of(params: &ListParams) -> Result<SourceNarrowing, CanonicalErr
 ///
 /// # Errors
 /// 400 `INVALID_QUERY_PARAMS` on `q` when the trimmed text is longer than [`MAX_Q_CHARS`]
-/// characters.
+/// characters, or contains a NUL character.
 pub fn search_text(raw: Option<&str>) -> Result<Option<String>, CanonicalError> {
     let Some(text) = raw.map(str::trim).filter(|text| !text.is_empty()) else {
         return Ok(None);
@@ -136,6 +136,17 @@ pub fn search_text(raw: Option<&str>) -> Result<Option<String>, CanonicalError> 
             .with_field_violation(
                 "q",
                 format!("q is longer than {MAX_Q_CHARS} characters"),
+                "INVALID_QUERY_PARAMS",
+            )
+            .create());
+    }
+    // Postgres refuses U+0000 in a text parameter, which would surface as a storage failure and
+    // a 500 for the whole list; it is never a useful search, so it is refused here.
+    if text.contains('\u{0}') {
+        return Err(OdataError::invalid_argument()
+            .with_field_violation(
+                "q",
+                "q must not contain a NUL character",
                 "INVALID_QUERY_PARAMS",
             )
             .create());

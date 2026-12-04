@@ -30,13 +30,22 @@ pub struct DecodedCursor {
     pub unavailable: Vec<String>,
 }
 
+/// The default sort is left out of a token, so a plain `submitted_at` walk mints the same token
+/// shape as before the inbox could sort by anything else, and a pod that predates the sort (it
+/// refuses unknown fields) still accepts it during a rolling deploy. Decode accepts both forms.
+// serde's `skip_serializing_if` hands the field by reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_sort(sort: &SortField) -> bool {
+    *sort == SortField::default()
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredCursor {
     v: u32,
     /// Absent on a token minted before the inbox could sort by anything else, which was cut by
     /// `submitted_at`; the field's default is that sort, so such a token still continues.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default_sort")]
     sort: SortField,
     order: Order,
     narrowing_hash: String,
