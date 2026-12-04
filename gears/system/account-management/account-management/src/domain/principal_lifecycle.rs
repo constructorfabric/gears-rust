@@ -2,24 +2,18 @@
 //!
 //! The contract hooks implement lives in the SDK
 //! ([`account_management_sdk::principal_lifecycle`]); this module is AM's
-//! side of it: the [`PrincipalLifecycleNotifier`] port the domain calls, the
-//! mapping of hook failures onto AM's own error shapes, and the bridge that
-//! delivers [`PrincipalLifecycleEvent::TenantHardDelete`] from the
-//! hard-delete pipeline. The production notifier, which discovers hooks
+//! side of it: the [`PrincipalLifecycleNotifier`] port the domain calls, and
+//! the mapping of hook failures onto AM's own error shapes. A tenant's hard
+//! delete reaches other gears through the tenant-lifecycle hooks instead
+//! ([`crate::infra::tenant_lifecycle`]). The production notifier, which discovers hooks
 //! through the types registry and `ClientHub`, is
 //! [`crate::infra::principal_lifecycle::HookDispatcher`].
 
-use std::sync::Arc;
-
 use account_management_sdk::{PrincipalLifecycleEvent, PrincipalLifecycleHookError};
 use async_trait::async_trait;
-use futures::FutureExt;
 use toolkit_security::SecurityContext;
-use uuid::Uuid;
 
 use crate::domain::error::DomainError;
-use crate::domain::system_actor::for_principal_lifecycle_tenant_hook;
-use crate::domain::tenant::hooks::{HookError, TenantHardDeleteHook};
 
 /// Delivers one event to every registered principal-lifecycle hook.
 #[async_trait]
@@ -59,34 +53,6 @@ pub(crate) fn into_domain_error(
             event.kind()
         )),
     }
-}
-
-/// Build the hard-delete hook that delivers
-/// [`PrincipalLifecycleEvent::TenantHardDelete`] before AM tears a tenant
-/// down. Retryable failures defer the tenant to the next retention tick and
-/// terminal ones park it, exactly as for any other hard-delete hook.
-pub(crate) fn build_tenant_hard_delete_hook(
-    notifier: Arc<dyn PrincipalLifecycleNotifier>,
-) -> TenantHardDeleteHook {
-    Arc::new(move |tenant_id: Uuid| {
-        let notifier = Arc::clone(&notifier);
-        async move {
-            let ctx = for_principal_lifecycle_tenant_hook(tenant_id);
-            let event = PrincipalLifecycleEvent::TenantHardDelete { tenant_id };
-            notifier
-                .notify(&ctx, &event)
-                .await
-                .map_err(|err| match err {
-                    PrincipalLifecycleHookError::Terminal { detail } => HookError::Terminal {
-                        detail: format!("principal-lifecycle hook: {detail}"),
-                    },
-                    other => HookError::Retryable {
-                        detail: format!("principal-lifecycle hook: {other}"),
-                    },
-                })
-        }
-        .boxed()
-    })
 }
 
 #[cfg(test)]

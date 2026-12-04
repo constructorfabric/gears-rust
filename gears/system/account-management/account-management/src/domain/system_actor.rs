@@ -48,10 +48,6 @@
 //!   the provisioning-reaper batch on rows stuck in retry.
 //! * [`for_retention_sweep`] — `deprovision_tenant` from the
 //!   hard-delete retention sweep on rows past their retention window.
-//! * [`for_user_groups_cascade`] — RG cascade-cleanup hook fired
-//!   when a tenant is hard-deleted.
-//! * [`for_principal_lifecycle_tenant_hook`] — delivery of the tenant
-//!   hard-delete event to other gears' principal-lifecycle hooks.
 //!
 //! `delete_user`'s RG membership cleanup used to mint a `for_user_cleanup`
 //! system actor here; VHP-190 moved it to run under the caller's context
@@ -136,51 +132,6 @@ pub(crate) fn for_retention_sweep(tenant_id: Uuid) -> SecurityContext {
     build_inner(Some(tenant_id))
 }
 
-/// User-groups cascade-cleanup hook — fired when a tenant is
-/// hard-deleted and AM must walk its user-group memberships in RG.
-/// `tenant_id` is the tenant being deleted; it rides the audit log
-/// line only.
-///
-/// Platform-scoped, NOT scoped to `tenant_id`: the subject
-/// tenant here is by definition a `Deleted` row mid-purge, and the
-/// `AuthZ` resolver's system-actor grant would root a tenant-subtree
-/// scope at it — deleted roots are clamped out of scope
-/// materialization, the subtree resolves to zero tenants, and every
-/// RG cascade call fails closed. The reaper then defers the whole
-/// backlog forever. Platform scope (nil tenant → Global grant) is
-/// honest for this flow: the cascade addresses explicit group ids of
-/// a tenant that is being erased, not a live tenant's data.
-#[must_use]
-pub(crate) fn for_user_groups_cascade(tenant_id: Uuid) -> SecurityContext {
-    tracing::info!(
-        target: "am.system_actor",
-        site = "user_groups_cascade",
-        tenant_id = %tenant_id,
-        "am system actor constructed",
-    );
-    build_inner(None)
-}
-
-/// Principal-lifecycle tenant hook — delivers the tenant hard-delete event
-/// to the principal-lifecycle hooks other gears register. `tenant_id` is
-/// the tenant being deleted; it rides the audit log line only.
-///
-/// Platform-scoped for the same reason as [`for_user_groups_cascade`]: the
-/// tenant is a `Deleted` row mid-purge, so a context rooted at it would
-/// resolve to an empty subtree. Hooks treat the context as audit identity
-/// only and never authorize against it (see
-/// [`account_management_sdk::principal_lifecycle`]).
-#[must_use]
-pub(crate) fn for_principal_lifecycle_tenant_hook(tenant_id: Uuid) -> SecurityContext {
-    tracing::info!(
-        target: "am.system_actor",
-        site = "principal_lifecycle_tenant_hook",
-        tenant_id = %tenant_id,
-        "am system actor constructed",
-    );
-    build_inner(None)
-}
-
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -220,31 +171,5 @@ mod tests {
                 "{label}: subject_tenant_id MUST carry the supplied tenant"
             );
         }
-    }
-
-    // The cascade hook's subject tenant is a Deleted row
-    // mid-purge — a subtree grant rooted at it materializes to zero
-    // tenants and fails the whole reaper closed. The factory MUST be
-    // platform-scoped (nil tenant → Global grant at the resolver).
-    #[test]
-    fn user_groups_cascade_is_platform_scoped() {
-        let ctx = for_user_groups_cascade(Uuid::from_u128(0xDEAD_BEEF_FACE_CAFE));
-        assert_eq!(ctx.subject_id(), AM_SYSTEM_ACTOR_UUID);
-        assert_eq!(ctx.subject_type(), Some(AM_SYSTEM_SUBJECT_TYPE));
-        assert_eq!(
-            ctx.subject_tenant_id(),
-            Uuid::nil(),
-            "cascade context must be platform-scoped, not scoped to the deleted tenant"
-        );
-    }
-
-    // Same reasoning as the cascade: the tenant is a `Deleted` row
-    // mid-purge, so the context MUST be platform-scoped.
-    #[test]
-    fn principal_lifecycle_tenant_hook_is_platform_scoped() {
-        let ctx = for_principal_lifecycle_tenant_hook(Uuid::from_u128(0xDEAD_BEEF_FACE_CAFE));
-        assert_eq!(ctx.subject_id(), AM_SYSTEM_ACTOR_UUID);
-        assert_eq!(ctx.subject_type(), Some(AM_SYSTEM_SUBJECT_TYPE));
-        assert_eq!(ctx.subject_tenant_id(), Uuid::nil());
     }
 }

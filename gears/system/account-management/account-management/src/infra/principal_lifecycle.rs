@@ -7,15 +7,8 @@
 //! types registry is a hook, and each one receives each event through the
 //! scoped `ClientHub` client registered under its instance id.
 //!
-//! Hooks are resolved on every delivery, never cached. Deletions are rare,
-//! so the extra registry listing costs nothing that matters, and resolving
-//! late keeps the relative init order of AM and the hooks' gears irrelevant:
-//! a snapshot taken at AM's init could miss a hook whose gear starts later.
-//!
-//! The listing is a platform read (types-registry SPEC §8.4), like `IdP`
-//! plugin selection: which gears hook into AM is a process-wide fact, not
-//! something the caller who triggered the deletion is entitled to see or
-//! to narrow.
+//! Hooks are resolved on every delivery through
+//! [`crate::infra::hook_discovery`], never cached.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -28,15 +21,12 @@ use account_management_sdk::{
 use async_trait::async_trait;
 use futures::FutureExt;
 use toolkit::ClientHub;
-use toolkit::client_hub::ClientScope;
-use toolkit::gts::PluginV1;
-use toolkit_security::{PlatformSecurityContext, SecurityContext};
-use types_registry_sdk::{
-    GtsId, GtsIdPattern, ListEntitiesRequest, PlatformTypesRegistryApi, PlatformTypesRegistryApiExt,
-};
+use toolkit_security::SecurityContext;
+use types_registry_sdk::PlatformTypesRegistryApi;
 
 use crate::domain::metrics::{AM_DEPENDENCY_HEALTH, MetricKind, emit_metric};
 use crate::domain::principal_lifecycle::PrincipalLifecycleNotifier;
+use crate::infra::hook_discovery::{DiscoveryFailure, discover_hooks};
 
 /// Budget for the registry listing that discovers the hooks.
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -63,88 +53,22 @@ impl HookDispatcher {
         Self { hub, registry }
     }
 
-    /// Every registered hook, in instance-id order so delivery order is
-    /// deterministic.
-    ///
-    /// Fails — rather than skipping — on any hook it cannot reach: a hook
-    /// that silently stopped receiving events would leave exactly the
-    /// orphans hooks exist to remove. How it fails depends on whether time
-    /// can fix the cause:
-    ///
-    /// * **Retryable** — the registry is unavailable or slow, or an
-    ///   instance has no scoped client yet (its gear is typically still
-    ///   starting). A later attempt can succeed.
-    /// * **Terminal** — an instance that comes without its document, does
-    ///   not parse as a hook instance, or whose content id disagrees with its
-    ///   registry id. That is a broken deployment or broken data; retrying
-    ///   cannot fix it, and it must reach an operator (a 500 on a user
-    ///   delete, a parked tenant on a hard-delete) instead of being retried
-    ///   forever.
+    /// Every registered hook (see [`discover_hooks`]), its failure mapped onto
+    /// the hook error: a terminal discovery failure is a 500 on a user delete,
+    /// a retryable one a 503.
     async fn resolve(
         &self,
     ) -> Result<Vec<(String, Arc<dyn PrincipalLifecycleHookV1>)>, PrincipalLifecycleHookError> {
-        let type_id = PrincipalLifecycleHookSpecV1::gts_type_id();
-        // The pattern is built from the spec's own static type id, so a
-        // rejection is a defect in this crate, not a passing condition.
-        let pattern = GtsIdPattern::try_new(type_id.as_ref()).map_err(|err| {
-            terminal(format!(
-                "hook spec type id {type_id} is not a valid pattern: {err}"
-            ))
-        })?;
-        let ctx = PlatformSecurityContext::outbound_marker();
-        let listing = self
-            .registry
-            .list_instances(&ctx, ListEntitiesRequest::matching(pattern.clone()));
-        let mut instances = match tokio::time::timeout(DISCOVERY_TIMEOUT, listing).await {
-            Ok(Ok(instances)) => instances,
-            Ok(Err(err)) => {
-                return Err(retryable(format!("types-registry unavailable: {err}")));
-            }
-            Err(_elapsed) => {
-                return Err(retryable(format!(
-                    "types-registry gave no answer within {DISCOVERY_TIMEOUT:?}"
-                )));
-            }
-        };
-        // Guard against a registry that ignores the pattern: a foreign
-        // instance must not be mistaken for a hook. The guard must apply the
-        // registry's own GTS matching, not a string prefix: the pattern
-        // `…principal_lifecycle_hook.v1~` also matches compatible minor
-        // versions such as `…principal_lifecycle_hook.v1.0~…`, which a
-        // `starts_with` would drop silently — and a dropped hook is a
-        // deletion that skips that hook's cleanup.
-        instances.retain(|instance| {
-            GtsId::try_new(instance.id.as_ref()).is_ok_and(|id| id.matches_pattern(&pattern))
-        });
-        instances.sort_by(|a, b| a.id.as_ref().cmp(b.id.as_ref()));
-
-        let mut hooks = Vec::with_capacity(instances.len());
-        for instance in instances {
-            let gts_id = instance.id.as_ref().to_owned();
-            // The typed list helper asks for documents, so an instance
-            // without one is a registry defect, not an empty hook.
-            let document = instance.content.ok_or_else(|| {
-                terminal(format!("hook instance {gts_id} came without its document"))
-            })?;
-            let content: PluginV1<PrincipalLifecycleHookSpecV1> = serde_json::from_value(document)
-                .map_err(|err| terminal(format!("hook instance {gts_id} does not parse: {err}")))?;
-            if content.id.as_ref() != gts_id {
-                return Err(terminal(format!(
-                    "hook instance {gts_id} carries mismatched content id {}",
-                    content.id.as_ref()
-                )));
-            }
-            let hook = self
-                .hub
-                .try_get_scoped::<dyn PrincipalLifecycleHookV1>(&ClientScope::gts_id(&gts_id))
-                .ok_or_else(|| {
-                    retryable(format!(
-                        "hook instance {gts_id} is registered but has no scoped client"
-                    ))
-                })?;
-            hooks.push((gts_id, hook));
-        }
-        Ok(hooks)
+        discover_hooks::<PrincipalLifecycleHookSpecV1, dyn PrincipalLifecycleHookV1>(
+            &self.hub,
+            self.registry.as_ref(),
+            DISCOVERY_TIMEOUT,
+        )
+        .await
+        .map_err(|failure| match failure {
+            DiscoveryFailure::Retryable(detail) => retryable(detail),
+            DiscoveryFailure::Terminal(detail) => terminal(detail),
+        })
     }
 }
 

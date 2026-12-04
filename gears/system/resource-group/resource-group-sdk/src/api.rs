@@ -3,7 +3,7 @@
 //! SDK trait contracts for the resource-group gear.
 
 use async_trait::async_trait;
-use toolkit_security::SecurityContext;
+use toolkit_security::{PlatformSecurityContext, SecurityContext};
 
 use toolkit_odata::{ODataQuery, Page};
 use uuid::Uuid;
@@ -180,9 +180,11 @@ pub trait ResourceGroupClient: Send + Sync {
 }
 
 // @cpt-dod:cpt-cf-resource-group-dod-integration-auth-read-service:p1
-/// Narrow read-only trait for group data, used by in-process plugin consumers
-/// (`AuthZ` resolver plugin, tenant-resolver RG plugin, and an in-process
-/// `AuthZ` PDP).
+/// Narrow read-only trait for group data, used by in-process consumers that
+/// must see groups regardless of any caller's tenant scope: the `AuthZ`
+/// resolver plugin, the tenant-resolver RG plugin and an in-process `AuthZ`
+/// PDP. Account-management's tenant soft-delete check uses the narrower
+/// [`ResourceGroupTenantOwnership`] instead.
 ///
 /// Scope is deliberately "reads only": hierarchy walks anchored at a reference
 /// group (ancestors / descendants with depth), flat OData-filtered group
@@ -260,4 +262,122 @@ pub trait ResourceGroupReadHierarchy: Send + Sync {
         ctx: &SecurityContext,
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroupMembership>, CanonicalError>;
+}
+
+/// Narrow, deliberately un-gated trait for tenant-lifecycle cleanup: removes
+/// the groups a tenant owns when that tenant is hard-deleted.
+///
+/// # Why this bypasses the `PolicyEnforcer`
+///
+/// Its callers are tenant-lifecycle paths that run after the owning tenant
+/// has been soft-deleted: account-management's hard-delete pipeline and the
+/// hooks it drives in other gears. That cleanup must not depend on how a
+/// deployment's PDP treats a deleted tenant. A PDP may leave non-active
+/// tenants out of a subtree grant, or bound how many tenants it expands into
+/// an explicit id list; either would leave the tenant's groups behind without
+/// any access-control decision having been made. The work is addressed by
+/// tenant id and group type, not by any caller's visibility, so there is
+/// nothing for an `AccessScope` to narrow.
+///
+/// It MUST NOT be reachable from the tenant plane: no bearer-authenticated
+/// route and nothing the API gateway publishes. Today its only callers are
+/// in-process tenant-lifecycle paths that resolve it from `ClientHub`. If RG
+/// runs out of process, its remote form is a platform-plane route
+/// (`.platform_authenticated()`) with an SDK client implementing this trait,
+/// resolved through `#[toolkit::consumes]`; none exists yet.
+///
+/// # Platform plane
+///
+/// Cleanup of a tenant that is already soft-deleted is non-tenant work, so
+/// the trait takes a [`PlatformSecurityContext`] rather than a tenant
+/// `SecurityContext` (`cpt-cf-adr-two-plane-auth`): no tenant-plane caller
+/// exists for a deleted tenant. In-process callers pass
+/// [`PlatformSecurityContext::outbound_marker`]. RG never consults it for an
+/// authorization decision.
+///
+/// # Error envelope
+///
+/// Like [`ResourceGroupClient`], every fallible method returns
+/// `Result<_, CanonicalError>` per [ADR 0005].
+///
+/// [ADR 0005]: https://github.com/constructorfabric/gears-rust/blob/main/docs/arch/errors/ADR/0005-cpt-cf-adr-sdk-canonical-projection.md
+#[async_trait]
+pub trait ResourceGroupTenantCleanup: Send + Sync {
+    /// Delete every group of type `type_code` owned by `tenant_id`, together
+    /// with each group's subtree, memberships and closure rows, without
+    /// `AuthZ` enforcement.
+    ///
+    /// Only groups of the named type are selected, but each goes with its
+    /// whole subtree, whatever the types below it: a group another gear
+    /// nested under a selected group is removed too. A gear that names its
+    /// own type therefore removes its own groups and anything placed beneath
+    /// them, and never another gear's group that is not beneath one of its
+    /// own. Idempotent: a tenant with no remaining groups of that type is a
+    /// successful no-op, and so is a type no stored group has ever used.
+    ///
+    /// Returns the number of groups removed by this call (descendants removed
+    /// through a parent's subtree included).
+    ///
+    /// # Errors
+    ///
+    /// A `CanonicalError` when the storage operation fails. An unknown
+    /// `type_code` is not an error; it selects nothing.
+    async fn delete_tenant_groups(
+        &self,
+        ctx: &PlatformSecurityContext,
+        tenant_id: Uuid,
+        type_code: &str,
+    ) -> Result<u64, CanonicalError>;
+}
+
+/// Narrow, deliberately un-gated read for tenant-lifecycle checks: whether a
+/// tenant still owns a group that keeps it from being deleted.
+///
+/// A group blocks unless its type sets the
+/// [`blocks_tenant_deletion`](crate::gts::ResourceGroupTypeTraitsV1::blocks_tenant_deletion)
+/// trait to `false` and the types registry resolves that type as a global type.
+/// A type the registry does not resolve (deleted, tenant-owned, unknown) blocks,
+/// so an unreadable answer never lets a tenant go.
+///
+/// # Why this bypasses the `PolicyEnforcer`
+///
+/// The question is asked before a tenant is soft-deleted, and its answer must
+/// be the same whoever deletes the tenant: a check under the deleting caller's
+/// scope would let a caller who cannot see the tenant's groups delete it, and
+/// refuse one who can. The answer is a yes or no and names no group.
+///
+/// It MUST NOT be reachable from the tenant plane: no bearer-authenticated
+/// route and nothing the API gateway publishes. Today its only callers are
+/// in-process tenant-lifecycle paths that resolve it from `ClientHub`. If RG
+/// runs out of process, its remote form is a platform-plane route
+/// (`.platform_authenticated()`) with an SDK client implementing this trait,
+/// resolved through `#[toolkit::consumes]`; none exists yet.
+///
+/// # Platform plane
+///
+/// The answer does not depend on a caller, so the trait takes a
+/// [`PlatformSecurityContext`] (`cpt-cf-adr-two-plane-auth`). In-process
+/// callers pass [`PlatformSecurityContext::outbound_marker`]. RG never
+/// consults it for an authorization decision.
+///
+/// # Error envelope
+///
+/// Like [`ResourceGroupClient`], every fallible method returns
+/// `Result<_, CanonicalError>` per [ADR 0005].
+///
+/// [ADR 0005]: https://github.com/constructorfabric/gears-rust/blob/main/docs/arch/errors/ADR/0005-cpt-cf-adr-sdk-canonical-projection.md
+#[async_trait]
+pub trait ResourceGroupTenantOwnership: Send + Sync {
+    /// Whether `tenant_id` owns at least one group whose type blocks tenant
+    /// deletion, without `AuthZ` enforcement.
+    ///
+    /// # Errors
+    ///
+    /// A `CanonicalError` when the storage read or the types-registry read
+    /// fails; the caller must then refuse the deletion rather than guess.
+    async fn has_blocking_groups(
+        &self,
+        ctx: &PlatformSecurityContext,
+        tenant_id: Uuid,
+    ) -> Result<bool, CanonicalError>;
 }

@@ -334,9 +334,11 @@ impl<R: TenantRepo> TenantService<R> {
         // 1. Cascade hooks — run all, surface the strongest non-ok outcome.
         let mut strongest: Option<HookError> = None;
         for hook in hooks {
-            let fut = hook(row.id);
             // Spawn into its own task so a panicking hook cannot kill
-            // the retention loop. A panic is operator-action-required
+            // the retention loop. The hook is called inside the task,
+            // not before it, so a panic in its synchronous body is
+            // contained the same way as a panic while its future runs.
+            // A panic is operator-action-required
             // (the dominant case is a deterministic bug in the hook
             // impl, where retrying just panics again forever), so
             // surface as `Terminal` rather than `Retryable`. The
@@ -351,11 +353,15 @@ impl<R: TenantRepo> TenantService<R> {
             // cancelled variant); we only hold the handle across
             // the immediate `.await`. Panic is therefore the only
             // meaningful case.
-            let result = tokio::spawn(fut).await.unwrap_or_else(|e| {
-                Err(HookError::Terminal {
-                    detail: format!("hook panicked: {e}"),
-                })
-            });
+            let hook = std::sync::Arc::clone(hook);
+            let tenant_id = row.id;
+            let result = tokio::spawn(async move { hook(tenant_id).await })
+                .await
+                .unwrap_or_else(|e| {
+                    Err(HookError::Terminal {
+                        detail: format!("hook panicked: {e}"),
+                    })
+                });
             match result {
                 Ok(()) => {}
                 Err(HookError::Retryable { detail }) => {
