@@ -112,7 +112,15 @@ async fn price(&self, ctx: &SecurityContext, query: PriceQuery)
     -> Result<ImmutablePrice, CanonicalError>;
 async fn current_revision(&self, ctx: &SecurityContext, query: PlanQuery)
     -> Result<RevisionRef, CanonicalError>;
+async fn published_plans(&self, ctx: &SecurityContext, query: PublishedPlansQuery)
+    -> Result<PublishedPlanPage, CanonicalError>;
+async fn plan_labels(&self, ctx: &SecurityContext, query: PlanLabelsQuery)
+    -> Result<PlanLabels, CanonicalError>;
 ```
+
+`published_plans` (D-540) lists the plans a catalog sells today, and `plan_labels` (D-541) names
+plans by id in any state. Both authorize `plan:read` in the catalog's tenant with no resource id,
+and the compiled scope narrows the storage read.
 
 Every query carries `catalog: CatalogRef { tenant_id }`. This is the target catalog, not an
 assertion of permission or a replacement for the caller's tenant. The provider authenticates the
@@ -294,8 +302,8 @@ commercial endpoint or partially implemented success response is introduced by p
 
 ### Commercial provider boundary — Task 5b (D-506)
 
-ClientHub now registers three independent SDK capabilities. PricingReadV1 keeps only
-resolve/price/current_revision. SellabilityProvider and PricingAcceptanceProvider share one
+ClientHub now registers three independent SDK capabilities. PricingReadV1 keeps the reads
+(resolve, price, current_revision, published_plans, plan_labels) and no write. SellabilityProvider and PricingAcceptanceProvider share one
 CommercialTermsService with AuthoringState, PolicyEnforcer, Clock and SellerHoldPolicy. Explicit
 Contract IR marks check/hold IdempotentWrite; every other C01 method is SafeRead.
 
