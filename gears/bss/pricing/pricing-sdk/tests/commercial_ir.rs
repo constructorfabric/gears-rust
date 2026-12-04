@@ -1,4 +1,4 @@
-//! Contract IR pins all eight methods and keeps read capability command-free.
+//! Contract IR pins every method and keeps read capability command-free.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 #[test]
 fn commercial_classifications_and_read_only_capability_are_exact() {
@@ -13,13 +13,19 @@ fn commercial_classifications_and_read_only_capability_are_exact() {
             .iter()
             .map(|m| m.name.as_str())
             .collect::<Vec<_>>(),
-        ["resolve", "price", "current_revision", "published_plans"]
+        [
+            "resolve",
+            "price",
+            "current_revision",
+            "published_plans",
+            "plan_labels"
+        ]
     );
     let methods: Vec<_> = [read, pricing_acceptance_v1_ir(), sellability_v1_ir()]
         .into_iter()
         .flat_map(|i| i.methods)
         .collect();
-    assert_eq!(methods.len(), 8);
+    assert_eq!(methods.len(), 9);
     assert_eq!(
         methods.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
         [
@@ -27,6 +33,7 @@ fn commercial_classifications_and_read_only_capability_are_exact() {
             "price",
             "current_revision",
             "published_plans",
+            "plan_labels",
             "acceptance",
             "hold",
             "check",
