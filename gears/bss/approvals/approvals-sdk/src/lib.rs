@@ -139,6 +139,11 @@ pub enum SortField {
     /// `(escalates_at, submitted_at, id)`, a unit whose `escalates_at` is null last in both
     /// directions. A source that has no escalation answers null on every unit, so its order under
     /// this sort is its `(submitted_at, id)` order.
+    ///
+    /// Unlike `submitted_at`, `escalates_at` can change while a walk is in progress: a unit is
+    /// decided, its escalation clock is paused, or it is re-armed with a new deadline. The keyset
+    /// is cut on a value that moved, so a walk by this sort may repeat a unit or skip one whose
+    /// `escalates_at` changed between pages. A client de-duplicates the rows of a walk by `id`.
     EscalatesAt,
 }
 
