@@ -158,6 +158,16 @@ impl Census {
     }
     /// Units written straight through the gear's own store, `submitted_at` as given.
     async fn stored(&self, units: Vec<(&'static str, OffsetDateTime)>) -> Vec<Uuid> {
+        self.stored_with(
+            units
+                .into_iter()
+                .map(|(kind, at)| (kind, at, json!({"stored":true})))
+                .collect(),
+        )
+        .await
+    }
+    /// Units written straight through the gear's own store, `submitted_at` and snapshot as given.
+    async fn stored_with(&self, units: Vec<(&'static str, OffsetDateTime, Value)>) -> Vec<Uuid> {
         let tenant = self.f.ctx.subject_tenant_id();
         let store = PricingApprovalStore {
             scope: AccessScope::for_tenant(tenant),
@@ -165,7 +175,7 @@ impl Census {
         };
         let units: Vec<Unit> = units
             .into_iter()
-            .map(|(kind, at)| Unit {
+            .map(|(kind, at, snapshot)| Unit {
                 id: Uuid::new_v4(),
                 tenant_id: tenant,
                 kind: kind.to_owned(),
@@ -188,7 +198,7 @@ impl Census {
                 submit_note: Some("stored".into()),
                 decided_at: None,
                 decided_note: None,
-                snapshot: json!({"stored":true}),
+                snapshot,
                 snapshot_hash: "h".into(),
                 version: 1,
             })
@@ -1073,3 +1083,137 @@ async fn the_page_and_the_counts_read_fixed_statements() {
 /// The page's statements on pricing's tables (D-458): the page, its units' items, their
 /// decisions. These units carry no item, so their impact names no entry and no plan is read.
 const PAGE_STATEMENTS: usize = 3;
+
+/// The inbox's `q` (approvals AP-D-12) through the source: the ids of the page under `q` (none
+/// when `None`) in `sort` and `order`, read two at a time after each last key, and the counts'
+/// total.
+async fn searched(
+    c: &Census,
+    q: Option<&str>,
+    sort: bss_approvals_sdk::SortField,
+    order: Order,
+) -> (Vec<Uuid>, u64) {
+    let narrowing = SourceNarrowing {
+        q: q.map(str::to_owned),
+        ..SourceNarrowing::default()
+    };
+    let mut ids = Vec::new();
+    let mut after = None;
+    loop {
+        let page = c
+            .source
+            .page(
+                &c.f.ctx,
+                &SourcePageQuery {
+                    narrowing: narrowing.clone(),
+                    sort,
+                    order,
+                    limit: 2,
+                    after,
+                    impact: false,
+                },
+            )
+            .await
+            .unwrap();
+        for unit in &page.units {
+            assert_eq!(unit.escalates_at, None, "pricing has no escalation");
+        }
+        ids.extend(page.units.iter().map(|unit| unit.id));
+        if !page.has_more {
+            break;
+        }
+        after = page.units.last().map(SortKey::of);
+    }
+    let total = c.source.counts(&c.f.ctx, &narrowing).await.unwrap().total;
+    (ids, total)
+}
+
+#[tokio::test]
+async fn q_keeps_the_units_with_a_string_value_containing_it_in_the_page_and_the_counts() {
+    let c = census(1).await;
+    let base = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap() - time::Duration::days(1);
+    let at = |secs| base + time::Duration::seconds(secs);
+    let ids = c
+        .stored_with(vec![
+            ("prices", at(0), json!({"plan": {"name": "Gold Plan"}})),
+            (
+                "plan_revision",
+                at(1),
+                json!({"items": [{"label": "GOLDEN"}]}),
+            ),
+            // A key, a number and a boolean are not searched.
+            (
+                "prices",
+                at(2),
+                json!({"gold": 1, "rate": 42, "goldish": true}),
+            ),
+            ("prices", at(3), json!({"note": "save 100%_off \\ now"})),
+            ("prices", at(4), json!({"note": "save 1000 off"})),
+        ])
+        .await;
+    // The third unit (keys, a number and a boolean only) and the fifth (no `%`, `_` or `\`)
+    // match none of the searches below.
+    let (gold, plan_revision, literal) = (ids[0], ids[1], ids[3]);
+    for (q, expected) in [
+        ("gold", vec![gold, plan_revision]),
+        ("GoLd PLAN", vec![gold]),
+        ("42", vec![]),
+        // `%`, `_` and `\` are matched literally, never as wildcards.
+        ("100%", vec![literal]),
+        ("%_", vec![literal]),
+        ("_", vec![literal]),
+        ("\\", vec![literal]),
+        ("100%_off \\ now", vec![literal]),
+        ("nowhere", vec![]),
+    ] {
+        let (asc, total) = searched(
+            &c,
+            Some(q),
+            bss_approvals_sdk::SortField::SubmittedAt,
+            Order::Asc,
+        )
+        .await;
+        assert_eq!(asc, expected, "{q:?}");
+        assert_eq!(
+            total,
+            expected.len() as u64,
+            "{q:?}: the counts keep the page's units"
+        );
+        let (desc, _) = searched(
+            &c,
+            Some(q),
+            bss_approvals_sdk::SortField::SubmittedAt,
+            Order::Desc,
+        )
+        .await;
+        assert_eq!(
+            desc,
+            expected.iter().rev().copied().collect::<Vec<_>>(),
+            "{q:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn escalates_at_is_served_as_the_submitted_order_with_every_key_null() {
+    let c = census(1).await;
+    for from in ["2031-03-01", "2031-04-01"] {
+        c.unit(from).await;
+    }
+    let base = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap() - time::Duration::days(1);
+    c.stored(vec![
+        ("plan_revision", base),
+        ("prices", base + time::Duration::seconds(1)),
+        ("plan_revision", base + time::Duration::seconds(2)),
+    ])
+    .await;
+    for order in [Order::Asc, Order::Desc] {
+        let (submitted, n) =
+            searched(&c, None, bss_approvals_sdk::SortField::SubmittedAt, order).await;
+        let (escalating, _) =
+            searched(&c, None, bss_approvals_sdk::SortField::EscalatesAt, order).await;
+        assert_eq!(n, 5);
+        assert_eq!(submitted.len(), 5);
+        assert_eq!(escalating, submitted, "{order:?}");
+    }
+}
