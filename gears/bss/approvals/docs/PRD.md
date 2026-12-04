@@ -97,7 +97,9 @@ The list orders by `submitted_at` as an instant and then by the unit id, in the 
 
 Each unit carries `escalates_at`: when it escalates if it is still undecided then, or null when its gear has no escalation or the escalation clock is paused. Pricing and products have no escalation and answer null.
 
-The list and the count take `q`, a free-text search: a unit is kept when the text occurs, case-insensitively, in a string value of its snapshot. The text is trimmed, a blank one is absent, and one longer than 200 characters is refused. Each gear filters its own units, so the list and the count keep the same units. Submitter and voter names are not searched (AP-D-12). A gear the caller may not read is omitted and named forbidden. A gear that does not answer is omitted and named unavailable; the list and the counts still answer the gears that did, and fail only when every gear is down or every gear forbids the caller (AP-D-5). A continuation does not resume a gear the cursor recorded as down. The count includes only the readable sources.
+The list and the count take `q`, a free-text search: a unit is kept when the text occurs, case-insensitively, in a string value of its snapshot. The text is trimmed, a blank one is absent, and one longer than 200 characters is refused. Each gear filters its own units, so the list and the count keep the same units. Submitter and voter names are not searched (AP-D-12).
+
+A gear the caller may not read is omitted and named forbidden. A gear that does not answer is omitted and named unavailable; the list and the counts still answer the gears that did, and fail only when every gear is down or every gear forbids the caller (AP-D-5). A continuation does not resume a gear the cursor recorded as down. The count includes only the readable sources.
 
 The card asks every configured source. One hit wins. Two hits are an error naming both. A vote is that gear's own answer: status, headers and body, unchanged. The caller sends `Idempotency-Key` on approve, reject and withdraw; the inbox never mints one (AP-D-6).
 
@@ -122,7 +124,7 @@ The approver opens one unit and votes. The inbox finds the single source that ho
 ## 9. Acceptance Criteria
 
 - A walk of a mixed set of units, in either order, returns every unit once.
-- A walk by `escalates_at`, in either direction, puts every unit without one last and returns every unit once.
+- A walk by `escalates_at`, in either direction, puts every unit without one last and, while no unit's `escalates_at` changes during the walk, returns every unit once. A unit whose `escalates_at` changes mid-walk (decided, paused, re-armed) may be repeated or skipped, so a client de-duplicates by id.
 - A search keeps the same units in the list and in the count, and a continuation that drops or changes the search is refused.
 - A forbidden source is named and contributes nothing. A source that does not answer is named unavailable and contributes nothing; the read fails only when every source is down.
 - The card distinguishes one holder, two holders, a refusal, an unavailable source and a miss.

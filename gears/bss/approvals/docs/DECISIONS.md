@@ -226,8 +226,12 @@ escalation.
   after every unit that has one, in both directions: the units that will never escalate are never the urgent end of
   the list. Under `submitted_at` nothing changes. `SortKey` carries `escalates_at` (absent on an old key, which reads
   as null), and `SortKey::cmp_in` is the order; the merge and `ApprovalSourceV1::page`'s keyset both follow it.
+- **`escalates_at`, a moving key.** Unlike `submitted_at`, `escalates_at` changes during a walk: a unit is decided, its
+  escalation clock is paused, or it is re-armed with a new deadline. The keyset is cut on a value that moved, so a
+  walk by `escalates_at` may repeat a unit or skip one whose `escalates_at` changed between pages. Clients de-duplicate
+  the rows of a walk by `id`; the inbox does not freeze the order. A walk by `submitted_at` is unaffected.
 - **`escalates_at`, the cursor.** The cursor records its sort; a token without one, minted before this decision,
-  reads as `submitted_at`. As with the direction (AP-D-2), `$orderby` beside a cursor is 400 `ORDER_WITH_CURSOR`, so
+  reads as `submitted_at`. The default sort is not written into a token, so a plain walk's cursor is still accepted by a pod that predates the sort during a rolling deploy; an `escalates_at` token fails closed there. As with the direction (AP-D-2), `$orderby` beside a cursor is 400 `ORDER_WITH_CURSOR`, so
   a cursor cut under one sort is never read under another.
 - **`escalates_at`, the door.** `$orderby` takes `escalates_at` and `escalates_at asc|desc` beside `submitted_at`;
   `InboxOrderField` publishes both through `.with_odata_orderby` (AP-D-8). Any other field is still 400
