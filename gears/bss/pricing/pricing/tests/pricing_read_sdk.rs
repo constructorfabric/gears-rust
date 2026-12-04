@@ -806,3 +806,97 @@ async fn published_plans_list_the_selling_plans_with_their_revision_in_effect() 
         );
     }
 }
+
+#[tokio::test]
+async fn plan_labels_name_every_held_plan_and_say_whether_it_sells() {
+    use bss_pricing_sdk::read::{PLAN_LABELS_MAX, PlanLabelsQuery};
+    use uuid::Uuid;
+    let f = ReadFixture::new().await;
+    let catalog = f.price_query.catalog.clone();
+    let book = plan_support::book(&f.fixture, "labels").await;
+    // ALPHA is only drafted: it is labelled, but does not sell.
+    let (alpha, _) = plan_support::plan(&f.fixture, "alpha", book).await;
+    let alpha_id = plan_support::id_of(&alpha["id"]);
+    // BRAVO is published: it sells today.
+    let (bravo, bravo_rev) = plan_support::plan(&f.fixture, "bravo", book).await;
+    let bravo_id = plan_support::id_of(&bravo["id"]);
+    plan_support::publish(&f.fixture, bravo_id, bravo_rev).await;
+    // A plan the catalog does not hold.
+    let stranger = Uuid::new_v4();
+    let labels_of = |plan_ids: Vec<Uuid>| PlanLabelsQuery {
+        catalog: catalog.clone(),
+        plan_ids,
+    };
+
+    let labels = f
+        .provider
+        .plan_labels(&f.ctx, labels_of(vec![alpha_id, bravo_id, stranger]))
+        .await
+        .unwrap();
+    let mut got: Vec<(Uuid, &str, &str, bool)> = labels
+        .items
+        .iter()
+        .map(|l| (l.plan_id, l.code.as_str(), l.name.as_str(), l.selling))
+        .collect();
+    got.sort_unstable();
+    let mut want = vec![
+        (alpha_id, "ALPHA", "Plan alpha", false),
+        (bravo_id, "BRAVO", "Plan bravo", true),
+    ];
+    want.sort_unstable();
+    assert_eq!(got, want, "the unknown plan is absent");
+
+    // No ids name no plans.
+    assert!(
+        f.provider
+            .plan_labels(&f.ctx, labels_of(Vec::new()))
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+
+    // The bound is the caller's mistake; at the bound the call is answered.
+    assert_eq!(
+        f.provider
+            .plan_labels(&f.ctx, labels_of(vec![Uuid::new_v4(); PLAN_LABELS_MAX + 1]))
+            .await
+            .unwrap_err()
+            .status_code(),
+        400
+    );
+    let mut at_bound = vec![Uuid::new_v4(); PLAN_LABELS_MAX - 1];
+    at_bound.push(bravo_id);
+    assert_eq!(
+        f.provider
+            .plan_labels(&f.ctx, labels_of(at_bound))
+            .await
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+
+    // `plan:read` is the grant; `price:read` alone and no grant are refused.
+    let plan_reader = plan_support::holding(&f.fixture, "plan:read");
+    let price_reader = plan_support::holding(&f.fixture, "price:read");
+    assert_eq!(
+        f.provider
+            .plan_labels(&plan_reader, labels_of(vec![alpha_id, bravo_id]))
+            .await
+            .unwrap()
+            .items
+            .len(),
+        2
+    );
+    for refused in [&price_reader, &f.denied_ctx] {
+        assert_eq!(
+            f.provider
+                .plan_labels(refused, labels_of(vec![alpha_id]))
+                .await
+                .unwrap_err()
+                .status_code(),
+            403
+        );
+    }
+}

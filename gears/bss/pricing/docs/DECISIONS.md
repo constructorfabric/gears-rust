@@ -161,6 +161,7 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-538 | M | A field violation names the refused decimal's path | DECIDED 2026-10-21 · Owner, 2026-10-21 (a client parsed the prose); extends D-528 |
 | D-539 | M | Snapshot prices carry their currency spec | DECIDED 2026-10-21 · Owner, 2026-10-21 (a review rendered money without its scale); extends D-531 |
 | D-540 | M | The read contract lists the plans a catalog sells | DECIDED 2026-12-01 · Orders, 2026-12-01 (a buyer authors a line from the seller's offer); extends D-501, D-484, D-523 |
+| D-541 | M | The read contract names plans by id | DECIDED 2026-12-02 · Orders, 2026-12-02 (an order line stores a plan id and shows its code, name and whether it still sells); extends D-540, D-484, D-501 |
 | D-555 | M | A service principal reads an acceptance receipt and checks its fulfilment in the catalog's tenant (`service_read`) | DECIDED 2026-11-19 · Owner, 2026-11-19 (Subscriptions' root-homed principal could not read a receipt); extended 2026-12-03 (the fulfilment check; its SKU read judged by products P-D-283); amends D-523, D-506 (the receipt gate), D-511 (the price read) |
 
 ## Entries
@@ -2517,6 +2518,19 @@ Pricing rates the actual quantity. No tariff field says "per started hour" or "w
 - **Other implementations.** The trait's default answers `UNIMPLEMENTED`, so an implementation written before this method (test doubles) keeps compiling and its caller learns it has no list.
 
 **Source:** Orders, 2026-12-01 (the buyer's line dialog read the seller's plans and got an empty list). Extends D-501, D-484, D-523.
+
+#### D-541 [M] The read contract names plans by id
+
+**Status:** DECIDED 2026-12-02.
+
+- **The method.** `PricingReadV1::plan_labels(ctx, PlanLabelsQuery{catalog, plan_ids}) -> PlanLabels{items}`: one `PlanLabel{plan_id, code, name, selling}` per named plan the catalog's tenant holds, in any state (draft-only, scheduled, published); a plan it does not hold is absent, not an error. The items come in no promised order. It is a `SafeRead`.
+- **`selling`.** D-484's rule on the stored row (`plan_repo::sells`, the in-Rust form of the list's `selling_flag`): a published revision, or a scheduled one whose day has come by the authoring clock. It persists nothing, as `published_plans` does not (D-540).
+- **One statement, bounded.** The plans are read by `plan_repo::find_many`, one statement whatever the number of ids. A call naming more than `PLAN_LABELS_MAX` ids is `invalid_argument` (`plan_ids`, `TOO_MANY_IDS`), judged before the PDP is asked; no ids name no plans.
+- **Authorization.** `plan:read` in the catalog's tenant, through the shared gate with no resource id, as `published_plans` (D-540, D-501). The compiled scope narrows the storage read, so a plan outside it is absent like an unknown one.
+- **Why.** Consumers that store a plan id (Orders lines) need the plan's code and name, and whether it still sells, for plans in any state; `published_plans` lists only the plans that sell, and a per-id `current_revision` would be one round trip per line and refuses an unpublished plan.
+- **Other implementations.** The trait's default answers `UNIMPLEMENTED`, as `published_plans`' does.
+
+**Source:** Orders, 2026-12-02 (order lines show the plan they name). Extends D-540, D-484, D-501.
 
 #### D-555 [M] A service principal reads an acceptance receipt and checks its fulfilment in the catalog's tenant (`service_read`)
 

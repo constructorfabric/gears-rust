@@ -303,6 +303,18 @@ fn selling_flag(today: time::Date) -> Expr {
     .into()
 }
 
+/// [`selling_flag`]'s rule on one stored plan (D-484): it has a published revision, or a
+/// scheduled one whose day has come. The in-Rust form of the flag, for a read that already holds
+/// the row.
+#[must_use]
+pub fn sells(plan: &e::Model, today: time::Date) -> bool {
+    crate::infra::plan_summary::sells_on(
+        plan.published_revision_id.is_some(),
+        plan.scheduled_from,
+        today,
+    )
+}
+
 /// `change` from the stored columns and the request's day (D-484).
 fn change_expr(today: time::Date) -> Expr {
     Func::coalesce([

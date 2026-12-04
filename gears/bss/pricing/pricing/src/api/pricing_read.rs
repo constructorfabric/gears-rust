@@ -23,9 +23,9 @@ use bss_pricing_sdk::{
     digest::{money_digest, template_digest},
     read::{
         AcceptedBinding, BindingSelection, ChargeKind, ImmutablePrice, IncompleteCommercialInputs,
-        PlanQuery, PriceModel, PriceQuery, PriceState, PricingReadV1, PublishedPlan,
-        PublishedPlanPage, PublishedPlansQuery, ResolveQuery, ResolvedBindings, ResolvedCell,
-        RevisionRef, Tier,
+        PLAN_LABELS_MAX, PlanLabel, PlanLabels, PlanLabelsQuery, PlanQuery, PriceModel, PriceQuery,
+        PriceState, PricingReadV1, PublishedPlan, PublishedPlanPage, PublishedPlansQuery,
+        ResolveQuery, ResolvedBindings, ResolvedCell, RevisionRef, Tier,
     },
     terms::{BillingCycle, BillingTiming, InputSource, InvoiceInputs, Rounding},
 };
@@ -234,6 +234,64 @@ impl PricingReadV1 for PricingReadProvider {
                 })
                 .collect(),
             next_cursor: list.page_info.next_cursor,
+        })
+    }
+    async fn plan_labels(
+        &self,
+        ctx: &SecurityContext,
+        query: PlanLabelsQuery,
+    ) -> Result<PlanLabels, CanonicalError> {
+        if !support::authenticated(ctx) {
+            return Err(CanonicalError::unauthenticated()
+                .with_reason("AUTHENTICATION_REQUIRED")
+                .create());
+        }
+        // The bound keeps the read to one statement of a known size; it is checked before the
+        // PDP is asked, so an oversized call costs no authorization round trip.
+        if query.plan_ids.len() > PLAN_LABELS_MAX {
+            return Err(pricing_reads::PlanResource::invalid_argument()
+                .with_field_violation(
+                    "plan_ids",
+                    format!("at most {PLAN_LABELS_MAX} ids"),
+                    "TOO_MANY_IDS",
+                )
+                .create());
+        }
+        let tenant = query.catalog.tenant_id;
+        // The published list's gate (D-540): `plan:read` in the catalog's tenant, with no
+        // resource id, the explicit tenant a hint the PDP constraints must contain. The scope it
+        // compiles narrows the storage read, so a plan the caller may not read is absent rather
+        // than refused.
+        let scope = authz::access_scope(
+            &self.enforcer,
+            ctx,
+            &resource_types::PLAN,
+            actions::READ,
+            Some(OwnerTenant(tenant)),
+            None,
+        )
+        .await
+        .map_err(pricing_reads::plan_denied)?;
+        let today = self.state.today();
+        let ids = query.plan_ids;
+        // One `find_many` statement whatever the number of ids; an id the tenant does not hold
+        // has no row. Reading only, a due scheduled revision is reported as selling before its
+        // switch is persisted, as the REST list and `published_plans` report it.
+        let plans = support::transaction_read(&self.state.db.db(), move |tx| {
+            let (scope, ids) = (scope.clone(), ids.clone());
+            Box::pin(async move { Ok(plan_repo::find_many(tx, &scope, tenant, &ids).await?) })
+        })
+        .await?;
+        Ok(PlanLabels {
+            items: plans
+                .into_iter()
+                .map(|plan| PlanLabel {
+                    selling: plan_repo::sells(&plan, today),
+                    plan_id: plan.id,
+                    code: plan.code,
+                    name: plan.name,
+                })
+                .collect(),
         })
     }
 }

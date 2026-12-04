@@ -96,8 +96,20 @@ pub fn summarize(
 /// and a plan with no revisions are false.
 #[must_use]
 pub fn selling(summary: &Summary, today: Date) -> bool {
-    summary.published_revision_id.is_some()
-        || summary.scheduled_from.is_some_and(|from| from <= today)
+    sells_on(
+        summary.published_revision_id.is_some(),
+        summary.scheduled_from,
+        today,
+    )
+}
+
+/// The `selling` rule itself (D-484), on the two stored facts it reads: a plan sells when it has
+/// a published revision, or a scheduled one whose day has come. [`selling`] and
+/// [`crate::infra::storage::repo::plan_repo::sells`] both apply it, so the rule lives once in Rust
+/// beside its SQL form in `plan_repo`.
+#[must_use]
+pub fn sells_on(published: bool, scheduled_from: Option<Date>, today: Date) -> bool {
+    published || scheduled_from.is_some_and(|from| from <= today)
 }
 
 /// `change` from the stored summary and the request's day: the work state, else `scheduled` while
