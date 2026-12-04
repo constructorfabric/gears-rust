@@ -70,6 +70,39 @@ fn the_cursor_round_trips() {
 }
 
 #[test]
+fn the_default_sort_is_not_written_into_the_token_but_escalates_at_is() {
+    let fields = |token: &str| -> serde_json::Value {
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token).unwrap()).unwrap()
+    };
+    let cursor = sample();
+    let plain = cursor::encode(
+        SortField::SubmittedAt,
+        cursor.order,
+        &cursor.narrowing_hash,
+        &cursor.keys,
+        &cursor.unavailable,
+    )
+    .unwrap();
+    // No `sort` field, so a pod that predates the sort still accepts the token.
+    assert!(fields(&plain).get("sort").is_none());
+    assert_eq!(cursor::decode(&plain).unwrap().sort, SortField::SubmittedAt);
+
+    let escalating = cursor::encode(
+        SortField::EscalatesAt,
+        cursor.order,
+        &cursor.narrowing_hash,
+        &cursor.keys,
+        &cursor.unavailable,
+    )
+    .unwrap();
+    assert_eq!(fields(&escalating)["sort"], "escalates_at");
+    assert_eq!(
+        cursor::decode(&escalating).unwrap().sort,
+        SortField::EscalatesAt
+    );
+}
+
+#[test]
 fn a_different_version_is_rejected() {
     let token = cursor::encode(
         SortField::SubmittedAt,

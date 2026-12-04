@@ -1555,6 +1555,19 @@ async fn q_is_trimmed_an_empty_one_is_absent_and_a_long_one_is_refused() {
     }
     let exact = "a".repeat(crate::domain::query::MAX_Q_CHARS);
     get_json(&app, &format!("{units}?q=%20{exact}%20"), StatusCode::OK).await;
+
+    // A NUL character is refused the same way, on the list and on the counts.
+    for uri in [
+        format!("{units}?q=a%00b"),
+        format!("{units}/counts?q=a%00b"),
+    ] {
+        let body = get_json(&app, &uri, StatusCode::BAD_REQUEST).await;
+        assert_eq!(
+            violation_reasons(&body),
+            vec!["INVALID_QUERY_PARAMS".to_owned()],
+            "{uri}"
+        );
+    }
 }
 
 #[tokio::test]
