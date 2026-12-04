@@ -549,6 +549,47 @@ pub(super) async fn cancel_pending_on_tenant_delete_tx(
     Ok(res.rows_affected)
 }
 
+/// Replace the tenant name carried on every conversion request of
+/// `tenant_id` with `erased_name`, INSIDE the caller's transaction.
+/// Called by the tenant repo's `erase_tenant_name` SERIALIZABLE TX so
+/// the tenant row and this copy of its name are erased together: once
+/// the child is deleted, the parent-side conversion reads can no longer
+/// resolve its live name and fall back to this copy.
+///
+/// Every row keyed by `tenant_id = :id` is rewritten, whatever its
+/// status, including resolved rows the retention job has already
+/// soft-deleted: they stay in the table until the tenant's hard delete
+/// removes them. Rows where the tenant is the parent
+/// (`parent_id = :id`) carry a child's name and are left alone.
+///
+/// `allow_all`: a structural cascade inside an already-authorized
+/// erasure (PDP gate at the service layer), same rationale as
+/// [`cancel_pending_on_tenant_delete_tx`]. The
+/// `child_tenant_name <> erased_name` fence makes a repeated erasure
+/// affect zero rows. Returns `rows_affected`.
+pub(super) async fn erase_child_tenant_name_tx(
+    tx: &DbTx<'_>,
+    tenant_id: Uuid,
+    erased_name: &str,
+) -> Result<u64, TxError> {
+    let res = conversion_requests::Entity::update_many()
+        .col_expr(
+            conversion_requests::Column::ChildTenantName,
+            Expr::value(erased_name.to_owned()),
+        )
+        .filter(
+            Condition::all()
+                .add(conversion_requests::Column::TenantId.eq(tenant_id))
+                .add(conversion_requests::Column::ChildTenantName.ne(erased_name)),
+        )
+        .secure()
+        .scope_with(&AccessScope::allow_all())
+        .exec(tx)
+        .await
+        .map_err(map_scope_to_tx)?;
+    Ok(res.rows_affected)
+}
+
 async fn run_guarded_transition<F>(
     repo: &ConversionRepoImpl,
     scope: &AccessScope,
