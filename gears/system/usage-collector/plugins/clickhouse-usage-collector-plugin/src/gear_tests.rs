@@ -4,6 +4,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use toolkit::gts_publication::GtsPublicationCapability as _;
 use toolkit::{ClientHub, ConfigProvider, Gear, GearCtx};
 
 use super::ClickHouseUsageCollectorPlugin;
@@ -18,6 +19,23 @@ impl ConfigProvider for StaticConfig {
     fn get_gear_config(&self, _gear_name: &str) -> Option<&serde_json::Value> {
         Some(&self.0)
     }
+}
+
+/// A gear context over `provider` carrying the manifest the runtime admits
+/// from it before `init`.
+fn admitted_ctx(provider: Arc<StaticConfig>, id: u128, cancel: CancellationToken) -> GearCtx {
+    let manifest = ClickHouseUsageCollectorPlugin
+        .descriptor()
+        .build_gts_manifest(provider.as_ref())
+        .expect("manifest");
+    GearCtx::new(
+        "clickhouse-usage-collector-plugin",
+        Uuid::from_u128(id),
+        provider,
+        Arc::new(ClientHub::default()),
+        cancel,
+    )
+    .with_gts_publication_manifest_for_test(Arc::new(manifest))
 }
 
 /// Install a rustls `CryptoProvider` for this test process.
@@ -111,13 +129,7 @@ async fn init_aborts_before_startup_io_when_already_cancelled() {
     let cancel = CancellationToken::new();
     cancel.cancel();
 
-    let ctx = GearCtx::new(
-        "clickhouse-usage-collector-plugin",
-        Uuid::from_u128(10),
-        provider,
-        Arc::new(ClientHub::default()),
-        cancel,
-    );
+    let ctx = admitted_ctx(provider, 10, cancel);
 
     let err = ClickHouseUsageCollectorPlugin
         .init(&ctx)
@@ -150,13 +162,7 @@ async fn init_fails_at_the_migration_step_when_the_backend_is_unreachable() {
         }
     })));
 
-    let ctx = GearCtx::new(
-        "clickhouse-usage-collector-plugin",
-        Uuid::from_u128(7),
-        provider,
-        Arc::new(ClientHub::default()),
-        CancellationToken::new(),
-    );
+    let ctx = admitted_ctx(provider, 7, CancellationToken::new());
 
     // Step A (build_client) needs an installed provider, or `init` fails there
     // and never reaches the migration this test is about.
@@ -170,8 +176,8 @@ async fn init_fails_at_the_migration_step_when_the_backend_is_unreachable() {
     let msg = format!("{err:#}");
     assert!(
         msg.contains("probing the migration tracking table"),
-        "the failure must come from the migration step, not from config validation \
-         or the registry handshake, got: {msg}"
+        "the failure must come from the migration step, not from config validation, \
+         got: {msg}"
     );
 }
 
@@ -179,31 +185,26 @@ async fn init_fails_at_the_migration_step_when_the_backend_is_unreachable() {
 //
 // `database_url` points at a `clickhouse::test::Mock`: `build_client` runs
 // unchanged, and the mock answers the startup statements in the order `init`
-// sends them (an extra or a missing request fails the test). The types
-// registry is a stub registered in the `ClientHub`.
+// sends them (an extra or a missing request fails the test). The context
+// carries the manifest the runtime admits before `init`; no registry client is
+// in the `ClientHub`.
 
 mod mocked {
-    use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
 
-    use async_trait::async_trait;
     use clickhouse::test::Mock;
     use serde_json::json;
     use tokio_util::sync::CancellationToken;
     use toolkit::client_hub::ClientScope;
     use toolkit::gts::PluginV1;
-    use toolkit_canonical_errors::CanonicalError;
-    use types_registry_sdk::{
-        GtsInstance, GtsTypeSchema, InstanceQuery, RegisterResult, TypeSchemaQuery,
-        TypesRegistryClient,
-    };
+    use toolkit::gts_publication::GtsPublicationCapability as _;
     use usage_collector_sdk::{UsageCollectorPluginSpecV1, UsageCollectorPluginV1};
     use uuid::Uuid;
 
     use toolkit::{ClientHub, Gear, GearCtx};
 
-    use super::super::ClickHouseUsageCollectorPlugin;
+    use super::super::{ClickHouseUsageCollectorPlugin, INSTANCE_SUFFIX};
     use super::{StaticConfig, install_test_crypto_provider};
     use crate::config::ClickHousePluginConfig;
     use crate::infra::storage::migrator::migration_names;
@@ -211,114 +212,12 @@ mod mocked {
 
     const RETENTION: u64 = 31_536_000;
 
-    /// Answers `register` with one result per entity; `init` calls nothing
-    /// else.
-    struct RegistryStub {
-        reject: bool,
+    fn hub() -> Arc<ClientHub> {
+        Arc::new(ClientHub::default())
     }
 
-    #[async_trait]
-    impl TypesRegistryClient for RegistryStub {
-        async fn register(
-            &self,
-            entities: Vec<serde_json::Value>,
-        ) -> Result<Vec<RegisterResult>, CanonicalError> {
-            Ok(entities
-                .iter()
-                .map(|e| {
-                    let gts_id = e["id"].as_str().unwrap_or_default().to_owned();
-                    if self.reject {
-                        RegisterResult::Err {
-                            gts_id: Some(gts_id),
-                            error: CanonicalError::internal("rejected by the stub").create(),
-                        }
-                    } else {
-                        RegisterResult::Ok { gts_id }
-                    }
-                })
-                .collect())
-        }
-        async fn register_type_schemas(
-            &self,
-            _type_schemas: Vec<serde_json::Value>,
-        ) -> Result<Vec<RegisterResult>, CanonicalError> {
-            unreachable!()
-        }
-        async fn get_type_schema(&self, _type_id: &str) -> Result<GtsTypeSchema, CanonicalError> {
-            unreachable!()
-        }
-        async fn get_type_schema_by_uuid(
-            &self,
-            _type_uuid: Uuid,
-        ) -> Result<GtsTypeSchema, CanonicalError> {
-            unreachable!()
-        }
-        async fn get_type_schemas(
-            &self,
-            _type_ids: Vec<String>,
-        ) -> HashMap<String, Result<GtsTypeSchema, CanonicalError>> {
-            unreachable!()
-        }
-        async fn get_type_schemas_by_uuid(
-            &self,
-            _type_uuids: Vec<Uuid>,
-        ) -> HashMap<Uuid, Result<GtsTypeSchema, CanonicalError>> {
-            unreachable!()
-        }
-        async fn list_type_schemas(
-            &self,
-            _query: TypeSchemaQuery,
-        ) -> Result<Vec<GtsTypeSchema>, CanonicalError> {
-            unreachable!()
-        }
-        async fn register_instances(
-            &self,
-            _instances: Vec<serde_json::Value>,
-        ) -> Result<Vec<RegisterResult>, CanonicalError> {
-            unreachable!()
-        }
-        async fn get_instance(&self, _id: &str) -> Result<GtsInstance, CanonicalError> {
-            unreachable!()
-        }
-        async fn get_instance_by_uuid(&self, _uuid: Uuid) -> Result<GtsInstance, CanonicalError> {
-            unreachable!()
-        }
-        async fn get_instances(
-            &self,
-            _ids: Vec<String>,
-        ) -> HashMap<String, Result<GtsInstance, CanonicalError>> {
-            unreachable!()
-        }
-        async fn get_instances_by_uuid(
-            &self,
-            _uuids: Vec<Uuid>,
-        ) -> HashMap<Uuid, Result<GtsInstance, CanonicalError>> {
-            unreachable!()
-        }
-        async fn list_instances(
-            &self,
-            _query: InstanceQuery,
-        ) -> Result<Vec<GtsInstance>, CanonicalError> {
-            unreachable!()
-        }
-    }
-
-    /// A hub holding the registry stub, or none at all for `registry: None`.
-    fn hub(registry: Option<RegistryStub>) -> Arc<ClientHub> {
-        let hub = Arc::new(ClientHub::default());
-        if let Some(stub) = registry {
-            hub.register::<dyn TypesRegistryClient>(Arc::new(stub));
-        }
-        hub
-    }
-
-    /// A gear context over `database_url` with `extra` merged into the config.
-    fn ctx(
-        database_url: &str,
-        extra: &serde_json::Value,
-        hub: Arc<ClientHub>,
-        cancel: CancellationToken,
-    ) -> GearCtx {
+    /// The plugin's configuration over `database_url` with `extra` merged in.
+    fn config(database_url: &str, extra: &serde_json::Value) -> StaticConfig {
         let mut config = json!({
             "database_url": database_url,
             "allow_insecure_http": true,
@@ -327,10 +226,36 @@ mod mocked {
         if let (Some(config), Some(extra)) = (config.as_object_mut(), extra.as_object()) {
             config.extend(extra.clone());
         }
+        StaticConfig(json!({ "config": config }))
+    }
+
+    /// A gear context over `database_url` with `extra` merged into the config,
+    /// carrying the manifest the runtime admits from that same configuration.
+    fn ctx(
+        database_url: &str,
+        extra: &serde_json::Value,
+        hub: Arc<ClientHub>,
+        cancel: CancellationToken,
+    ) -> GearCtx {
+        let manifest = ClickHouseUsageCollectorPlugin
+            .descriptor()
+            .build_gts_manifest(&config(database_url, extra))
+            .expect("manifest");
+        unadmitted_ctx(database_url, extra, hub, cancel)
+            .with_gts_publication_manifest_for_test(Arc::new(manifest))
+    }
+
+    /// A gear context with no admitted manifest attached.
+    fn unadmitted_ctx(
+        database_url: &str,
+        extra: &serde_json::Value,
+        hub: Arc<ClientHub>,
+        cancel: CancellationToken,
+    ) -> GearCtx {
         GearCtx::new(
             "clickhouse-usage-collector-plugin",
             Uuid::from_u128(20),
-            Arc::new(StaticConfig(json!({ "config": config }))),
+            Arc::new(config(database_url, extra)),
             hub,
             cancel,
         )
@@ -349,7 +274,7 @@ mod mocked {
     fn adapter_scope() -> ClientScope {
         let cfg = ClickHousePluginConfig::default();
         let (instance_id, _) = PluginV1::<UsageCollectorPluginSpecV1>::build_registration(
-            "cf.core._.clickhouse_usage_collector.v1",
+            INSTANCE_SUFFIX,
             cfg.vendor,
             cfg.priority,
         )
@@ -365,12 +290,44 @@ mod mocked {
         rows(mock, [create_sql(&ttl(RETENTION), None)]);
     }
 
+    /// The runtime publishes exactly the configured instance, before `init`.
+    #[test]
+    fn the_manifest_is_the_configured_instance() {
+        let manifest = ClickHouseUsageCollectorPlugin
+            .descriptor()
+            .build_gts_manifest(&config(
+                "http://127.0.0.1:1",
+                &json!({ "vendor": "acme", "priority": 7 }),
+            ))
+            .expect("manifest");
+        let (id, expected) =
+            PluginV1::<UsageCollectorPluginSpecV1>::build_registration(INSTANCE_SUFFIX, "acme", 7)
+                .expect("instance");
+        assert_eq!(
+            manifest.documents(),
+            [(
+                types_registry_sdk::GtsId::try_new(id.as_ref()).expect("id"),
+                expected
+            )]
+        );
+    }
+
+    /// An invalid configuration fails the publication, so nothing reaches the
+    /// registry.
+    #[test]
+    fn an_invalid_config_fails_the_manifest() {
+        ClickHouseUsageCollectorPlugin
+            .descriptor()
+            .build_gts_manifest(&config("", &json!({})))
+            .expect_err("an invalid configuration must not be published");
+    }
+
     #[tokio::test]
     async fn init_on_a_single_node_registers_the_adapter() {
         install_test_crypto_provider();
         let mock = Mock::new();
         up_to_date_single_node(&mock);
-        let hub = hub(Some(RegistryStub { reject: false }));
+        let hub = hub();
         let cancel = CancellationToken::new();
 
         ClickHouseUsageCollectorPlugin
@@ -403,7 +360,7 @@ mod mocked {
             .init(&ctx(
                 mock.url(),
                 &cluster(false),
-                hub(Some(RegistryStub { reject: false })),
+                hub(),
                 CancellationToken::new(),
             ))
             .await
@@ -425,7 +382,7 @@ mod mocked {
             .init(&ctx(
                 mock.url(),
                 &cluster(true),
-                hub(Some(RegistryStub { reject: false })),
+                hub(),
                 CancellationToken::new(),
             ))
             .await
@@ -439,18 +396,25 @@ mod mocked {
         rows(&mock, [1_u64]);
         rows(&mock, migration_names().into_iter().map(str::to_owned));
         fail(&mock);
+        let hub = hub();
 
         let err = ClickHouseUsageCollectorPlugin
             .init(&ctx(
                 mock.url(),
                 &json!({}),
-                hub(Some(RegistryStub { reject: false })),
+                Arc::clone(&hub),
                 CancellationToken::new(),
             ))
             .await
             .expect_err("an unreconciled TTL fails init");
 
         assert!(format!("{err:#}").contains("create_table_query"), "{err:#}");
+        assert!(
+            hub.try_get_scoped::<dyn UsageCollectorPluginV1>(&adapter_scope())
+                .is_none(),
+            "a plugin that failed provisioning must not expose its adapter, \
+             though its instance was admitted"
+        );
     }
 
     #[tokio::test]
@@ -464,7 +428,7 @@ mod mocked {
             .init(&ctx(
                 mock.url(),
                 &cluster(false),
-                hub(Some(RegistryStub { reject: false })),
+                hub(),
                 CancellationToken::new(),
             ))
             .await
@@ -476,53 +440,33 @@ mod mocked {
         );
     }
 
-    /// `types_registry` is the gear's dependency; without it in the hub the
-    /// handshake cannot start.
+    /// The runtime admits the instance before `init`; without the admitted
+    /// manifest there is nothing to bind, and `init` fails before any startup
+    /// I/O (the mock expects no request).
     #[tokio::test]
-    async fn init_fails_without_a_types_registry_client() {
+    async fn init_fails_without_an_admitted_manifest() {
         install_test_crypto_provider();
         let mock = Mock::new();
-        up_to_date_single_node(&mock);
-        let hub = hub(None);
+        let hub = hub();
 
-        ClickHouseUsageCollectorPlugin
-            .init(&ctx(
+        let err = ClickHouseUsageCollectorPlugin
+            .init(&unadmitted_ctx(
                 mock.url(),
                 &json!({}),
                 Arc::clone(&hub),
                 CancellationToken::new(),
             ))
             .await
-            .expect_err("no registry, no registration");
+            .expect_err("nothing to bind before publication");
 
         assert!(
-            hub.try_get_scoped::<dyn UsageCollectorPluginV1>(&adapter_scope())
-                .is_none(),
-            "an unregistered plugin must not expose its adapter"
+            err.to_string().contains("no admitted GTS manifest"),
+            "{err:#}"
         );
-    }
-
-    #[tokio::test]
-    async fn init_fails_when_the_registry_rejects_the_instance() {
-        install_test_crypto_provider();
-        let mock = Mock::new();
-        up_to_date_single_node(&mock);
-        let hub = hub(Some(RegistryStub { reject: true }));
-
-        ClickHouseUsageCollectorPlugin
-            .init(&ctx(
-                mock.url(),
-                &json!({}),
-                Arc::clone(&hub),
-                CancellationToken::new(),
-            ))
-            .await
-            .expect_err("a rejected registration fails init");
-
         assert!(
             hub.try_get_scoped::<dyn UsageCollectorPluginV1>(&adapter_scope())
                 .is_none(),
-            "a rejected plugin must not expose its adapter"
+            "an unadmitted plugin must not expose its adapter"
         );
     }
 
@@ -554,7 +498,7 @@ mod mocked {
             ClickHouseUsageCollectorPlugin.init(&ctx(
                 &format!("http://{addr}"),
                 &json!({}),
-                hub(Some(RegistryStub { reject: false })),
+                hub(),
                 cancel,
             )),
         )

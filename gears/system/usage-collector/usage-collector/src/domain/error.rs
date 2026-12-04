@@ -118,20 +118,10 @@ pub enum DomainError {
     Internal(String),
 }
 
-// NOTE(DE1302): `DomainError::Internal` / `TypesRegistryUnavailable` only carry
-// a String, so these From impls intentionally stringify the source error.
-//
-// A `TypesRegistryClient::list_instances` failure is a registry-availability
-// failure on the lazy storage-plugin resolution path, so it maps to
-// `TypesRegistryUnavailable` (not `Internal`): the selector cache stays empty
-// and the next dispatch retries the resolve, per the Plugin Host binding algo.
-#[allow(unknown_lints, de1302_error_from_to_string)]
-impl From<types_registry_sdk::TypesRegistryError> for DomainError {
-    fn from(e: types_registry_sdk::TypesRegistryError) -> Self {
-        Self::TypesRegistryUnavailable(e.to_string())
-    }
-}
-
+// NOTE(DE1302): `DomainError::Internal` only carries a String, so these From
+// impls intentionally stringify the source error. Registry read failures on
+// the lazy storage-plugin resolution path are classified in
+// `Service::resolve_plugin` (`registry_failure`), not here.
 #[allow(unknown_lints, de1302_error_from_to_string)]
 impl From<toolkit::client_hub::ClientHubError> for DomainError {
     fn from(e: toolkit::client_hub::ClientHubError) -> Self {

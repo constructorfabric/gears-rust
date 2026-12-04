@@ -61,8 +61,10 @@ bss-rate-provider = [
 bss-ledger = ["dep:bss_ledger"]
 model-registry = ["dep:model_registry"]
 usage-collector = ["dep:usage_collector"]
-timescaledb-usage-collector = ["dep:timescaledb_usage_collector_plugin"]
-clickhouse-usage-collector = ["dep:clickhouse_usage_collector_plugin"]
+# A storage backend brings its host: usage-collector publishes the plugin spec
+# the backend's instance is admitted under.
+timescaledb-usage-collector = ["usage-collector", "dep:timescaledb_usage_collector_plugin"]
+clickhouse-usage-collector = ["usage-collector", "dep:clickhouse_usage_collector_plugin"]
 # Quota Resolver gateway; runs without a backend, quota operations then fail
 # until a plugin is registered.
 quota-resolver = ["dep:quota_resolver"]

@@ -17,6 +17,10 @@
 //! `usage_type_catalog` migration, and no host-local catalog table.
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+// The gear publishes this crate's GTS declarations through its
+// `gts_publication(...)`; see `gts`.
+toolkit_gts::declare_gts_inventory!();
+
 pub mod api;
 pub mod config;
 pub mod domain;

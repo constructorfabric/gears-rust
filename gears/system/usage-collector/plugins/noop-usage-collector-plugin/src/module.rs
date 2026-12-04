@@ -2,27 +2,51 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use toolkit::Gear;
-use toolkit::client_hub::ClientScope;
 use toolkit::context::GearCtx;
 use toolkit::gts::PluginV1;
+use toolkit::gts_publication::GtsPublicationInputs;
+use toolkit::plugins::bind_plugin_instances;
 use tracing::{info, warn};
-use types_registry_sdk::{RegisterResult, TypesRegistryClient};
+use types_registry_sdk::GtsId;
 use usage_collector_sdk::{UsageCollectorPluginSpecV1, UsageCollectorPluginV1};
 
 use crate::config::NoopUsageCollectorPluginConfig;
 use crate::plugin::NoopBackend;
 
+/// GTS instance segment of this plugin's registration.
+pub const INSTANCE_SUFFIX: &str = "cf.core._.noop_usage_collector.v1";
+
 /// No-op Usage Collector storage backend plugin module.
 ///
-/// Conforms to the storage Plugin SPI and performs the full GTS registration
-/// handshake, but persists nothing. It exists so the plugin-host binding
-/// resolves end-to-end in development and testing without a real DB backend.
+/// Conforms to the storage Plugin SPI but persists nothing. It exists so the
+/// plugin-host binding resolves end-to-end in development and testing without
+/// a real DB backend.
+///
+/// The runtime publishes the plugin instance built from the configuration
+/// (vendor + priority) before `init`; `init` binds the scoped client to it.
+/// The gear never calls the registry itself, so the registry may run in
+/// another process.
 #[toolkit::gear(
     name = "noop-usage-collector-plugin",
-    deps = [types_registry]
+    gts_publication(entities = Self::plugin_instance),
 )]
 #[derive(Default)]
 pub struct NoopUsageCollectorPlugin;
+
+impl NoopUsageCollectorPlugin {
+    /// The publication's config-only document: the plugin instance.
+    fn plugin_instance(
+        inputs: &GtsPublicationInputs<'_>,
+    ) -> anyhow::Result<Vec<(GtsId, serde_json::Value)>> {
+        let cfg: NoopUsageCollectorPluginConfig = inputs.config_expanded_or_default()?;
+        let (id, document) = PluginV1::<UsageCollectorPluginSpecV1>::build_registration(
+            INSTANCE_SUFFIX,
+            cfg.vendor,
+            cfg.priority,
+        )?;
+        Ok(vec![(GtsId::try_new(id.as_ref())?, document)])
+    }
+}
 
 #[async_trait]
 impl Gear for NoopUsageCollectorPlugin {
@@ -43,34 +67,21 @@ impl Gear for NoopUsageCollectorPlugin {
         );
 
         // @cpt-begin:cpt-cf-usage-collector-flow-foundation-plugin-host-binding:p1:inst-binding-clienthub-register
-        // Build registration payload and instance id for this plugin.
-        let (instance_id, instance_json) =
-            PluginV1::<UsageCollectorPluginSpecV1>::build_registration(
-                "cf.core._.noop_usage_collector.v1",
-                cfg.vendor.clone(),
-                cfg.priority,
-            )?;
-
-        // Publish to types-registry.
-        let registry = ctx.client_hub().get::<dyn TypesRegistryClient>()?;
-        let results = registry.register(vec![instance_json]).await?;
-        RegisterResult::ensure_all_ok(&results)?;
-
-        // Register the scoped no-op backend client in ClientHub under the GTS
-        // instance scope so the plugin host resolves it on first dispatch.
-        ctx.client_hub()
-            .register_scoped::<dyn UsageCollectorPluginV1>(
-                ClientScope::gts_id(&instance_id),
-                Arc::new(NoopBackend::new()) as Arc<dyn UsageCollectorPluginV1>,
-            );
+        // Bind the scoped no-op backend client in ClientHub under the admitted
+        // instance so the plugin host resolves it on first dispatch.
+        let backend: Arc<dyn UsageCollectorPluginV1> = Arc::new(NoopBackend::new());
+        bind_plugin_instances::<UsageCollectorPluginSpecV1, _>(
+            &ctx.client_hub(),
+            ctx.gts_publication_manifest()?.documents(),
+            &backend,
+        )?;
         // @cpt-end:cpt-cf-usage-collector-flow-foundation-plugin-host-binding:p1:inst-binding-clienthub-register
 
-        info!(
-            instance_id = %instance_id,
-            vendor = %cfg.vendor,
-            priority = cfg.priority,
-            "Registered noop usage-collector plugin instance"
-        );
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "module_tests.rs"]
+mod module_tests;
