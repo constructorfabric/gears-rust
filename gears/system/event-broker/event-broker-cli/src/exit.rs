@@ -7,6 +7,7 @@ use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContextBuildError;
 
 use crate::context::ResolveError;
+use crate::produce::event_input::InputError;
 use crate::signals::Signal;
 
 /// The process exit code a script branches on.
@@ -17,7 +18,8 @@ impl ExitCode {
     /// The command did what it was asked, or stdout's reader stopped reading.
     pub const SUCCESS: Self = Self(0);
     /// `internal`, `unknown`, `data_loss`, `cancelled`, or a local failure
-    /// (the output cannot be written).
+    /// (an output that cannot be written, or a `produce` pipe read that
+    /// failed).
     pub const FAILURE: Self = Self(1);
     /// Bad flags or a missing or invalid local setting.
     pub const USAGE: Self = Self(2);
@@ -36,6 +38,8 @@ impl ExitCode {
     pub const UNAVAILABLE: Self = Self(8);
     /// `unimplemented`.
     pub const UNIMPLEMENTED: Self = Self(9);
+    /// A `consume --count` run whose idle timeout reached before the count.
+    pub const IDLE_BEFORE_COUNT: Self = Self(10);
 
     /// Ended by `signal`: 128 plus its number (130 SIGINT, 143 SIGTERM, 129
     /// SIGHUP).
@@ -207,6 +211,13 @@ impl BrokerFailure {
             _ => self.canonical.detail(),
         }
     }
+
+    /// The broker error the failure was built from, for a caller that
+    /// decides on its kind.
+    #[must_use]
+    pub fn error(&self) -> &EventBrokerError {
+        &self.source
+    }
 }
 
 impl From<EventBrokerError> for BrokerFailure {
@@ -270,6 +281,30 @@ pub enum CliError {
     /// GTS id, so the line names nothing but what the caller typed.
     #[error("not_found: no topic {0}")]
     NotFound(String),
+    /// A local refusal of an event body or a `produce` flag: the member and
+    /// the rule, never a value from the body.
+    #[error(transparent)]
+    Input(#[from] InputError),
+    /// A `type validate` run whose rows reported a failing event. The rows on
+    /// stdout name every failure; this line is only what the exit means.
+    #[error("the validation reported a failing event")]
+    ValidateMismatch,
+    /// A `produce` flag was refused on its own: no `--data`, or an event body
+    /// file that cannot be read or is over the cap.
+    #[error("{0}")]
+    Usage(String),
+    /// A `consume` flag value was refused on its own: the flag and the rule
+    /// are named, never the value.
+    #[error(transparent)]
+    ConsumeArgs(#[from] crate::consume::ConsumeArgsError),
+    /// `consume --type` named no event type the broker lists for the caller:
+    /// the type is not registered, is not loaded yet, or the caller may not
+    /// read it, so no topic for the JOIN is known.
+    #[error(
+        "not registered, not loaded yet (up to 60 s), or not visible to you; \
+         use --topic to see the broker's answer to a JOIN"
+    )]
+    TypeUnresolved,
     #[error("cannot build the security context: {0}")]
     SecurityContext(#[from] SecurityContextBuildError),
     #[error("cannot render the output: {0}")]
@@ -277,6 +312,11 @@ pub enum CliError {
     /// Writing or flushing stdout failed.
     #[error("cannot write the output: {0}")]
     Output(#[from] StdoutWriteError),
+    /// A `produce` pipe read that failed without a refusal to name: stdin
+    /// could not be read, or the reader task ended without an answer. The
+    /// text says what failed, never a value from the stream.
+    #[error("{0}")]
+    Reader(String),
 }
 
 impl From<EventBrokerError> for CliError {
@@ -303,8 +343,12 @@ impl CliError {
         match self {
             Self::Resolve(error) => error.exit_code(),
             Self::Broker(failure) => failure.exit_code(),
-            Self::NotFound(_) => ExitCode::NOT_FOUND,
-            Self::SecurityContext(_) | Self::Render(_) | Self::Output(_) => ExitCode::FAILURE,
+            Self::NotFound(_) | Self::TypeUnresolved => ExitCode::NOT_FOUND,
+            Self::Input(_) | Self::ValidateMismatch => ExitCode::INVALID,
+            Self::Usage(_) | Self::ConsumeArgs(_) => ExitCode::USAGE,
+            Self::SecurityContext(_) | Self::Render(_) | Self::Output(_) | Self::Reader(_) => {
+                ExitCode::FAILURE
+            }
         }
     }
 
@@ -345,14 +389,28 @@ impl CliError {
                 resource_type: None,
                 resource_name: None,
             },
-            Self::SecurityContext(_) | Self::Render(_) | Self::Output(_) => ErrorObject {
-                category: local_category(ExitCode::FAILURE).to_owned(),
+            Self::Input(_)
+            | Self::Usage(_)
+            | Self::ConsumeArgs(_)
+            | Self::TypeUnresolved
+            | Self::ValidateMismatch => ErrorObject {
+                category: local_category(self.exit_code()).to_owned(),
                 status: None,
                 code: None,
                 detail: self.to_string(),
                 resource_type: None,
                 resource_name: None,
             },
+            Self::SecurityContext(_) | Self::Render(_) | Self::Output(_) | Self::Reader(_) => {
+                ErrorObject {
+                    category: local_category(ExitCode::FAILURE).to_owned(),
+                    status: None,
+                    code: None,
+                    detail: self.to_string(),
+                    resource_type: None,
+                    resource_name: None,
+                }
+            }
         };
         // Serialization of this struct cannot fail; the plain line is the
         // fallback if a serde_json change ever makes it.
@@ -361,11 +419,14 @@ impl CliError {
 }
 
 /// The category name of a local failure, by the exit code it ends the run
-/// with: `usage` (2), `unauthenticated` (3), `internal` (1).
+/// with: `usage` (2), `unauthenticated` (3), `not_found` (5),
+/// `invalid_argument` (7), `internal` (1).
 const fn local_category(exit: ExitCode) -> &'static str {
     match exit {
         ExitCode::USAGE => "usage",
         ExitCode::UNAUTHENTICATED => "unauthenticated",
+        ExitCode::NOT_FOUND => "not_found",
+        ExitCode::INVALID => "invalid_argument",
         _ => "internal",
     }
 }

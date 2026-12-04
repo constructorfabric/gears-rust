@@ -34,15 +34,6 @@ struct SlotHandle {
 /// mailbox. Stays inside the SDK: `run_blocking` consumes it, nothing re-exports it.
 #[derive(Debug)]
 pub(crate) struct SlotFailure {
-    /// The index of the slot whose run failed.
-    // The failure mailbox is internal and `run_blocking` reports only the error, so
-    // the index has no in-crate reader yet; it is carried as the posting slot's
-    // identity for the consumer's own diagnostics.
-    #[expect(
-        dead_code,
-        reason = "diagnostic field of an internal mailbox; the caller reports only `error`"
-    )]
-    pub slot: usize,
     /// The error the slot's run ended with.
     pub error: EventBrokerError,
 }
@@ -369,10 +360,7 @@ impl Consumer {
             let failure_sender = failure_sender.clone();
             let join = tokio::spawn(async move {
                 if let Err(error) = dispatcher.run(task_ctx, task_cancel).await {
-                    let _ = failure_sender.try_send(SlotFailure {
-                        slot: idx as usize,
-                        error,
-                    });
+                    let _ = failure_sender.try_send(SlotFailure { error });
                 }
             });
 
@@ -496,10 +484,7 @@ impl Consumer {
             let failure_sender = failure_sender.clone();
             let join = tokio::spawn(async move {
                 if let Err(error) = dispatcher.run(task_ctx, task_cancel).await {
-                    let _ = failure_sender.try_send(SlotFailure {
-                        slot: idx as usize,
-                        error,
-                    });
+                    let _ = failure_sender.try_send(SlotFailure { error });
                 }
             });
 

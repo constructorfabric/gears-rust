@@ -3,6 +3,7 @@ use toolkit_canonical_errors::{CanonicalError, Problem};
 
 use super::{BrokerFailure, Category, CliError, ExitCode};
 use crate::context::ResolveError;
+use crate::produce::event_input::InputError;
 use crate::signals::Signal;
 use crate::signin::{SignInError, TokenSource};
 
@@ -169,4 +170,36 @@ fn each_handled_signal_has_its_exit_code() {
     let codes = rows.map(|(signal, _)| (signal, ExitCode::signal(signal).code()));
 
     assert_eq!(codes, rows);
+}
+
+#[test]
+fn an_input_refusal_exits_7_and_names_invalid_argument() {
+    let error = CliError::Input(InputError::ReadOnly {
+        member: "partition",
+    });
+
+    assert_eq!(error.exit_code(), ExitCode::INVALID);
+    assert_eq!(
+        error.error_object(),
+        concat!(
+            r#"{"error":{"category":"invalid_argument","status":null,"code":null,"#,
+            r#""detail":"`partition` is filled by the broker on publish; remove it from the body","#,
+            r#""resource_type":null,"resource_name":null}}"#
+        )
+    );
+}
+
+#[test]
+fn a_usage_refusal_of_the_produce_flags_names_usage() {
+    let error = CliError::Usage("no event: pass --data with an inline body or @FILE".to_owned());
+
+    assert_eq!(error.exit_code(), ExitCode::USAGE);
+    assert_eq!(
+        error.error_object(),
+        concat!(
+            r#"{"error":{"category":"usage","status":null,"code":null,"#,
+            r#""detail":"no event: pass --data with an inline body or @FILE","#,
+            r#""resource_type":null,"resource_name":null}}"#
+        )
+    );
 }
