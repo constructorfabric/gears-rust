@@ -316,6 +316,7 @@ fn narrowing(query: &[(&str, &str)]) -> SourceNarrowing {
         kind: get("kind"),
         ref_id: get("ref_id").map(|v| v.parse().unwrap()),
         book_id: get("book_id").map(|v| v.parse().unwrap()),
+        q: get("q"),
     }
 }
 
@@ -335,6 +336,7 @@ fn key_of(item: &Value) -> SortKey {
         )
         .unwrap(),
         id: item["id"].as_str().unwrap().parse().unwrap(),
+        escalates_at: None,
     }
 }
 
@@ -370,6 +372,7 @@ async fn walk(c: &Census, query: &[(&str, &str)], order: Order, impact: bool) ->
                 &c.f.ctx,
                 &SourcePageQuery {
                     narrowing: narrowing(query),
+                    sort: bss_approvals_sdk::SortField::SubmittedAt,
                     order,
                     limit: 2,
                     after,
@@ -443,6 +446,7 @@ async fn the_list_and_counts_refusals_are_the_doors() {
                         &c.f.ctx,
                         &SourcePageQuery {
                             narrowing: narrowing(&query),
+                            sort: bss_approvals_sdk::SortField::SubmittedAt,
                             order: Order::Asc,
                             limit: 2,
                             after: None,
@@ -470,6 +474,7 @@ async fn the_list_and_counts_refusals_are_the_doors() {
                     &c.f.ctx,
                     &SourcePageQuery {
                         narrowing: SourceNarrowing::default(),
+                        sort: bss_approvals_sdk::SortField::SubmittedAt,
                         order: Order::Asc,
                         limit: 2,
                         after: None,
@@ -512,6 +517,7 @@ async fn a_kind_pricing_does_not_record_is_empty_not_the_doors_400() {
                 &c.f.ctx,
                 &SourcePageQuery {
                     narrowing: n.clone(),
+                    sort: bss_approvals_sdk::SortField::SubmittedAt,
                     order: Order::Desc,
                     limit: 50,
                     after: None,
@@ -1010,6 +1016,7 @@ async fn the_page_and_the_counts_read_fixed_statements() {
                 &c.f.ctx,
                 &SourcePageQuery {
                     narrowing: SourceNarrowing::default(),
+                    sort: bss_approvals_sdk::SortField::SubmittedAt,
                     order: Order::Desc,
                     limit: 200,
                     after: None,

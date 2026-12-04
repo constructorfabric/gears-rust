@@ -139,6 +139,12 @@ pub struct InboxUnitDto {
     #[schema(value_type = Option<String>)]
     pub decided_at: Option<OffsetDateTime>,
     pub decided_note: Option<String>,
+    /// When the unit escalates if it is still undecided then; null when its source has no
+    /// escalation or the escalation clock is paused. `$orderby=escalates_at` sorts by it, a null
+    /// last in both directions.
+    #[serde(with = "time::serde::rfc3339::option")]
+    #[schema(value_type = Option<String>)]
+    pub escalates_at: Option<OffsetDateTime>,
     pub snapshot: serde_json::Value,
     pub decisions: Vec<InboxDecisionDto>,
     /// Whether the caller may approve this unit now. The owning gear judges the engine's rule
@@ -172,6 +178,7 @@ impl From<InboxUnit> for InboxUnitDto {
             submit_note: unit.submit_note,
             decided_at: unit.decided_at,
             decided_note: unit.decided_note,
+            escalates_at: unit.escalates_at,
             snapshot: unit.snapshot,
             decisions: unit.decisions.into_iter().map(Into::into).collect(),
             caller_can_approve: unit.caller_can_approve,

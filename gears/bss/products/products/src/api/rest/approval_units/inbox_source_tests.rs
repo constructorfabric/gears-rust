@@ -297,6 +297,7 @@ pub(super) fn narrowing(query: &[(&str, &str)]) -> SourceNarrowing {
         kind: get("kind"),
         ref_id: get("ref_id").map(|v| v.parse().unwrap()),
         book_id: get("book_id").map(|v| v.parse().unwrap()),
+        q: get("q"),
     }
 }
 
@@ -316,6 +317,7 @@ pub(super) fn key_of(item: &Value) -> SortKey {
         )
         .unwrap(),
         id: item["id"].as_str().unwrap().parse().unwrap(),
+        escalates_at: None,
     }
 }
 
@@ -342,6 +344,7 @@ async fn walk(c: &Census, query: &[(&str, &str)], order: Order) -> usize {
                 &c.author,
                 &SourcePageQuery {
                     narrowing: narrowing(query),
+                    sort: bss_approvals_sdk::SortField::SubmittedAt,
                     order,
                     limit: 2,
                     after,
@@ -412,6 +415,7 @@ async fn the_list_and_counts_refusals_are_the_doors() {
                     &c.author,
                     &SourcePageQuery {
                         narrowing: n,
+                        sort: bss_approvals_sdk::SortField::SubmittedAt,
                         order: Order::Asc,
                         limit: 2,
                         after: None,
@@ -433,6 +437,7 @@ async fn the_list_and_counts_refusals_are_the_doors() {
                     &c.author,
                     &SourcePageQuery {
                         narrowing: SourceNarrowing::default(),
+                        sort: bss_approvals_sdk::SortField::SubmittedAt,
                         order: Order::Asc,
                         limit: 2,
                         after: None,
@@ -486,6 +491,7 @@ async fn a_foreign_kind_and_a_book_are_empty_not_the_doors_answer() {
                 &c.author,
                 &SourcePageQuery {
                     narrowing: n.clone(),
+                    sort: bss_approvals_sdk::SortField::SubmittedAt,
                     order: Order::Desc,
                     limit: 50,
                     after: None,
@@ -518,6 +524,7 @@ async fn a_foreign_narrowing_still_refuses_an_unknown_state() {
                 &c.author,
                 &SourcePageQuery {
                     narrowing: n.clone(),
+                    sort: bss_approvals_sdk::SortField::SubmittedAt,
                     order: Order::Desc,
                     limit: 50,
                     after: None,
@@ -974,6 +981,7 @@ async fn the_page_and_the_counts_read_fixed_statements() {
                 &c.author,
                 &SourcePageQuery {
                     narrowing: SourceNarrowing::default(),
+                    sort: bss_approvals_sdk::SortField::SubmittedAt,
                     order: Order::Desc,
                     limit: 200,
                     after: None,
