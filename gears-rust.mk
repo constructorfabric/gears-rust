@@ -957,7 +957,7 @@ check-windows-fips:
 
 # -------- Benchmarks --------
 
-.PHONY: bench-toolkit-db-outbox bench-eb-memory bench-eb-pg bench-eb-sqlite bench-eb-mysql bench-eb-kafka longhaul-eb-pg
+.PHONY: bench-toolkit-db-outbox bench-eb-memory bench-eb-pg bench-eb-sqlite bench-eb-mysql bench-eb-kafka longhaul-eb-pg perf-eb
 
 # Outbox throughput benchmarks of cf-gears-toolkit-db, per database engine:
 # the Cargo feature that enables the engine and the benchmark filter.
@@ -1058,6 +1058,20 @@ longhaul-eb-pg:
 	test -n "$$bin" || { echo "longhaul-eb-pg: the longhaul binary was not built" >&2; exit 1; }; \
 	exec env EB_LONGHAUL_URL=$(EB_LONGHAUL_URL) $(BENCH_SCOPE) "$$bin" \
 		--out $(CURDIR)/target/eb-longhaul/report.json $(LONGHAUL_ARGS)
+
+HELP_PARAMS += PERF_EB_ARGS
+PERF_EB_ARGS ?=
+
+## Event-broker performance suite tests in testing/perf/event-broker: the profile schema,
+## the validator, the render goldens and the runner. Extra pytest arguments go in PERF_EB_ARGS.
+perf-eb: py-env
+	$(call print_target_banner)
+	$(PYTHON) -m pip install --quiet -r testing/perf/event-broker/requirements.txt
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m pytest testing/perf/event-broker/tests -q -p no:cacheprovider $(PERF_EB_ARGS)
+
+help.PERF_EB_ARGS.usage := PERF_EB_ARGS="<args>"
+help.PERF_EB_ARGS.targets := perf-eb
+help.PERF_EB_ARGS.text = Extra pytest arguments for the event-broker performance suite.
 
 # -------- E2E tests --------
 

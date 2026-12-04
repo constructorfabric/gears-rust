@@ -2935,6 +2935,7 @@ dependencies = [
  "axum",
  "bytes",
  "cf-gears-event-broker",
+ "cf-gears-toolkit-auth",
  "cf-gears-toolkit-canonical-errors",
  "cf-gears-toolkit-db",
  "cf-gears-toolkit-gts",
@@ -2971,10 +2972,12 @@ version = "0.5.2"
 dependencies = [
  "anyhow",
  "bytes",
+ "cf-gears-authn-resolver",
  "cf-gears-cluster-conformance",
  "cf-gears-cluster-sdk",
  "cf-gears-event-broker",
  "cf-gears-event-broker-sdk",
+ "cf-gears-oidc-authn-plugin",
  "cf-gears-toolkit",
  "cf-gears-toolkit-security",
  "cf-gears-toolkit-stable-hash",
@@ -7001,6 +7004,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
+name = "eb-perf-loadgen"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "cf-gears-event-broker-sdk",
+ "cf-gears-toolkit-gts",
+ "cf-gears-toolkit-http",
+ "cf-gears-toolkit-security",
+ "chrono",
+ "clap",
+ "futures-util",
+ "jsonschema 0.60.2",
+ "rcgen",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "uuid",
+]
+
+[[package]]
 name = "ecb"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10531,6 +10558,29 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+
+[[package]]
+name = "perf-pdp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "cf-gears-authz-resolver",
+ "cf-gears-authz-resolver-sdk",
+ "cf-gears-event-broker-sdk",
+ "cf-gears-toolkit",
+ "cf-gears-toolkit-gts",
+ "cf-gears-toolkit-security",
+ "cf-gears-types-registry-sdk",
+ "clap",
+ "inventory",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "pest"
