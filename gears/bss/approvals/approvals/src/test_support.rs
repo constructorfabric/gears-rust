@@ -4,7 +4,7 @@
 
 use std::cmp::Ordering;
 
-use bss_approvals_sdk::{InboxUnit, Order, SortKey, UnitState};
+use bss_approvals_sdk::{InboxUnit, Order, SortField, SortKey, UnitState};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -44,6 +44,7 @@ pub fn unit_at(source: &str, submitted_at: OffsetDateTime, id: u128) -> InboxUni
         submit_note: None,
         decided_at: None,
         decided_note: None,
+        escalates_at: None,
         snapshot: serde_json::json!({}),
         decisions: Vec::new(),
         caller_can_approve: true,
@@ -54,45 +55,30 @@ pub fn unit_at(source: &str, submitted_at: OffsetDateTime, id: u128) -> InboxUni
     }
 }
 
-/// The units strictly after `after`, in `order`, at most `limit`, and whether any remain.
+/// The units strictly after `after`, in `sort` and `order`, at most `limit`, and whether any
+/// remain: a source's keyset page, as [`SortKey::cmp_in`] orders it.
 #[must_use]
 pub fn page_after(
     units: &[InboxUnit],
+    sort: SortField,
     order: Order,
     limit: u32,
     after: Option<SortKey>,
 ) -> (Vec<InboxUnit>, bool) {
     let mut rows: Vec<InboxUnit> = units
         .iter()
-        .filter(|unit| strictly_after(unit, after, order))
+        .filter(|unit| {
+            after.is_none_or(|after| {
+                SortKey::of(unit).cmp_in(&after, sort, order) == Ordering::Greater
+            })
+        })
         .cloned()
         .collect();
-    rows.sort_by(|left, right| cmp_order(left, right, order));
+    rows.sort_by(|left, right| SortKey::of(left).cmp_in(&SortKey::of(right), sort, order));
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
     let has_more = rows.len() > limit;
     rows.truncate(limit);
     (rows, has_more)
-}
-
-fn strictly_after(unit: &InboxUnit, after: Option<SortKey>, order: Order) -> bool {
-    let Some(after) = after else {
-        return true;
-    };
-    let key = (unit.submitted_at, unit.id);
-    let bound = (after.submitted_at, after.id);
-    match order {
-        Order::Asc => key > bound,
-        Order::Desc => key < bound,
-    }
-}
-
-fn cmp_order(left: &InboxUnit, right: &InboxUnit, order: Order) -> Ordering {
-    let left_key = (left.submitted_at, left.id);
-    let right_key = (right.submitted_at, right.id);
-    match order {
-        Order::Asc => left_key.cmp(&right_key),
-        Order::Desc => right_key.cmp(&left_key),
-    }
 }
 
 /// # Panics

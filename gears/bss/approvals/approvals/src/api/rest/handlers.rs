@@ -31,6 +31,8 @@ pub(super) struct ListQuery {
     kind: Option<String>,
     ref_id: Option<Uuid>,
     book_id: Option<Uuid>,
+    /// Free-text search over the units' snapshots; see [`query::search_text`].
+    q: Option<String>,
     limit: Option<u64>,
     cursor: Option<String>,
     impact: Option<bool>,
@@ -63,6 +65,8 @@ pub(super) struct CountsQuery {
     kind: Option<String>,
     ref_id: Option<Uuid>,
     book_id: Option<Uuid>,
+    /// The list's `q`: the counts are of the same narrowing.
+    q: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -85,6 +89,7 @@ pub(super) async fn list_units(
         kind: query.kind,
         ref_id: query.ref_id,
         book_id: query.book_id,
+        q: query.q,
         limit: query.limit,
         cursor: query.cursor,
         orderby,
@@ -115,12 +120,14 @@ pub(super) async fn count_units(
 ) -> Result<Response, CanonicalError> {
     let ctx = caller(ctx)?;
     let Query(query) = bad_query(query)?;
-    let narrowing = bss_approvals_sdk::SourceNarrowing {
+    let narrowing = query::narrowing_of(&ListParams {
         state: query.state,
         kind: query.kind,
         ref_id: query.ref_id,
         book_id: query.book_id,
-    };
+        q: query.q,
+        ..ListParams::default()
+    })?;
     let counted = read::count_all(&state.hub, &state.sources, &ctx, &narrowing).await?;
     let body = InboxCountsDto::from_counts(counted.counts, counted.sources);
     // AP-D-10: a weak tag of the summed counts, sources included; a match is 304.

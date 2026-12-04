@@ -16,7 +16,11 @@ use uuid::Uuid;
 /// functions. The inbox never copies those doors.
 #[async_trait]
 pub trait ApprovalSourceV1: Send + Sync {
-    /// Up to `q.limit` units strictly after `q.after` in `q.order`, keyset on `(submitted_at, id)`.
+    /// Up to `q.limit` units strictly after `q.after`, keyset on the asked sort (`q.sort`) in the
+    /// asked direction (`q.order`): `(submitted_at, id)` under [`SortField::SubmittedAt`], and
+    /// `(escalates_at, submitted_at, id)` under [`SortField::EscalatesAt`] with a null
+    /// `escalates_at` last in both directions. [`SortKey::cmp_in`] is that order. Only units
+    /// [`SourceNarrowing`] keeps, `q` included, are on the page.
     ///
     /// # Errors
     /// The gear's own door error. A kind outside the gear's closed set, and `book_id` on a gear
@@ -115,17 +119,36 @@ pub struct VoteResponse {
     pub body: Vec<u8>,
 }
 
-/// Keyset direction. The unit id breaks a tie in the same direction.
+/// Keyset direction. Every key of the sort, the unit id last, goes in this one direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Order {
-    /// Oldest `submitted_at` first.
+    /// Earliest first.
     Asc,
-    /// Newest `submitted_at` first.
+    /// Latest first.
     Desc,
 }
 
-/// One position in the `(submitted_at, id)` order.
+/// What a page is sorted by. The direction is [`Order`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortField {
+    /// `(submitted_at, id)`.
+    #[default]
+    SubmittedAt,
+    /// `(escalates_at, submitted_at, id)`, a unit whose `escalates_at` is null last in both
+    /// directions. A source that has no escalation answers null on every unit, so its order under
+    /// this sort is its `(submitted_at, id)` order.
+    ///
+    /// Unlike `submitted_at`, `escalates_at` can change while a walk is in progress: a unit is
+    /// decided, its escalation clock is paused, or it is re-armed with a new deadline. The keyset
+    /// is cut on a value that moved, so a walk by this sort may repeat a unit or skip one whose
+    /// `escalates_at` changed between pages. A client de-duplicates the rows of a walk by `id`.
+    EscalatesAt,
+}
+
+/// One position in a sort. Which fields count depends on the [`SortField`]; see
+/// [`SortKey::cmp_in`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SortKey {
     /// When the unit was submitted. Compared as an instant.
@@ -133,6 +156,14 @@ pub struct SortKey {
     pub submitted_at: OffsetDateTime,
     /// The unit id. Its byte order is the lower-case hex order.
     pub id: Uuid,
+    /// When the unit escalates; read only under [`SortField::EscalatesAt`]. Absent on a key
+    /// written before the inbox could sort by it, which reads as null.
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub escalates_at: Option<OffsetDateTime>,
 }
 
 impl SortKey {
@@ -142,6 +173,37 @@ impl SortKey {
         Self {
             submitted_at: unit.submitted_at,
             id: unit.id,
+            escalates_at: unit.escalates_at,
+        }
+    }
+
+    /// Where `self` sits against `other` in `sort` and `order`: [`Ordering::Less`] when `self`
+    /// is shown first.
+    ///
+    /// Under [`SortField::SubmittedAt`] the keys compare by `(submitted_at, id)` in `order`;
+    /// `escalates_at` is not read. Under [`SortField::EscalatesAt`] a key with an `escalates_at`
+    /// comes before every key without one, in both directions; two keys that both have one
+    /// compare by `(escalates_at, submitted_at, id)` in `order`, and two keys without one by
+    /// `(submitted_at, id)` in `order`.
+    ///
+    /// [`Ordering::Less`]: std::cmp::Ordering::Less
+    #[must_use]
+    pub fn cmp_in(&self, other: &Self, sort: SortField, order: Order) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let directed = |ordering: Ordering| match order {
+            Order::Asc => ordering,
+            Order::Desc => ordering.reverse(),
+        };
+        let submitted =
+            || directed((self.submitted_at, self.id).cmp(&(other.submitted_at, other.id)));
+        match sort {
+            SortField::SubmittedAt => submitted(),
+            SortField::EscalatesAt => match (self.escalates_at, other.escalates_at) {
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => submitted(),
+                (Some(left), Some(right)) => directed(left.cmp(&right)).then_with(submitted),
+            },
         }
     }
 }
@@ -157,6 +219,12 @@ pub struct SourceNarrowing {
     pub ref_id: Option<Uuid>,
     /// On pricing, the alias of `ref_id` (prices of that book, no plan revision). On products, empty.
     pub book_id: Option<Uuid>,
+    /// Free-text search. A unit is kept when this text occurs, case-insensitively, in a string
+    /// value of its `snapshot`, at any depth; object keys, numbers and booleans are not searched,
+    /// and nor are the submitter's or the voters' names. Each source filters its own units, in
+    /// [`ApprovalSourceV1::page`] and in [`ApprovalSourceV1::counts`]. The inbox sends it trimmed
+    /// and non-empty, or `None`.
+    pub q: Option<String>,
 }
 
 /// One page asked of one source.
@@ -164,7 +232,9 @@ pub struct SourceNarrowing {
 pub struct SourcePageQuery {
     /// Which units the page keeps.
     pub narrowing: SourceNarrowing,
-    /// `submitted_at` direction. The id breaks a tie the same way.
+    /// What the page is sorted by. [`SortKey::cmp_in`] is the order.
+    pub sort: SortField,
+    /// The direction of every key of `sort`, the unit id included.
     pub order: Order,
     /// At most this many units.
     pub limit: u32,
@@ -394,6 +464,10 @@ pub struct InboxUnit {
     pub decided_at: Option<OffsetDateTime>,
     /// The deciding note.
     pub decided_note: Option<String>,
+    /// When the unit escalates if it is still undecided then. Null when its source has no
+    /// escalation, or the escalation clock is paused. [`SortField::EscalatesAt`] sorts by it.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub escalates_at: Option<OffsetDateTime>,
     /// The snapshot the reviewers see.
     pub snapshot: serde_json::Value,
     /// Decisions of every generation.
@@ -452,5 +526,92 @@ mod kind_counts_tests {
             serde_json::from_str::<KindCounts>(r#"{"prices":1,"other":2}"#).is_err(),
             "an unknown kind must not decode"
         );
+    }
+}
+
+#[cfg(test)]
+mod sort_key_tests {
+    use std::cmp::Ordering;
+
+    use time::OffsetDateTime;
+    use uuid::Uuid;
+
+    use super::{Order, SortField, SortKey};
+
+    fn key(submitted: i64, id: u128, escalates: Option<i64>) -> SortKey {
+        let at = |secs| OffsetDateTime::from_unix_timestamp(secs).expect("instant");
+        SortKey {
+            submitted_at: at(submitted),
+            id: Uuid::from_u128(id),
+            escalates_at: escalates.map(at),
+        }
+    }
+
+    #[test]
+    fn a_key_written_before_escalates_at_decodes_as_null_and_a_null_is_not_written() {
+        let old: SortKey = serde_json::from_str(
+            r#"{"submitted_at":"1970-01-01T00:00:05Z","id":"00000000-0000-0000-0000-000000000007"}"#,
+        )
+        .expect("an old key decodes");
+        assert_eq!(old, key(5, 7, None));
+        let written = serde_json::to_value(old).expect("encodes");
+        assert!(written.get("escalates_at").is_none(), "{written}");
+    }
+
+    #[test]
+    fn escalates_at_puts_a_null_last_in_both_directions_and_submitted_at_ignores_it() {
+        let soon = key(9, 1, Some(10));
+        let never = key(1, 2, None);
+        for order in [Order::Asc, Order::Desc] {
+            assert_eq!(
+                soon.cmp_in(&never, SortField::EscalatesAt, order),
+                Ordering::Less
+            );
+            assert_eq!(
+                never.cmp_in(&soon, SortField::EscalatesAt, order),
+                Ordering::Greater
+            );
+        }
+        assert_eq!(
+            never.cmp_in(&soon, SortField::SubmittedAt, Order::Asc),
+            Ordering::Less
+        );
+        // Equal escalation: `submitted_at`, then the id, in the asked direction.
+        let tied = key(3, 5, Some(10));
+        assert_eq!(
+            tied.cmp_in(&soon, SortField::EscalatesAt, Order::Asc),
+            Ordering::Less
+        );
+        assert_eq!(
+            tied.cmp_in(&soon, SortField::EscalatesAt, Order::Desc),
+            Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn a_door_unit_without_escalates_at_reads_as_null() {
+        let unit = super::InboxUnit::from_door(
+            "pricing",
+            serde_json::json!({
+                "id": Uuid::from_u128(1),
+                "kind": "prices",
+                "ref_type": "price_book",
+                "ref_id": Uuid::from_u128(2),
+                "state": "pending",
+                "generation": 1,
+                "quorum_required": 1,
+                "common_effective_date": null,
+                "submitted_by": Uuid::from_u128(3),
+                "submitted_at": "2026-12-01T00:00:00Z",
+                "submit_note": null,
+                "decided_at": null,
+                "decided_note": null,
+                "snapshot": {},
+                "decisions": [],
+                "caller_can_approve": false
+            }),
+        )
+        .expect("a door unit reads");
+        assert_eq!(unit.escalates_at, None);
     }
 }

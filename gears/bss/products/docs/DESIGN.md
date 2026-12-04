@@ -499,7 +499,7 @@ the source declares this gear's system actors to it (P-D-262, approvals AP-D-11)
 platform's error layer, so the grant, the replay endpoint and the answer's bytes are the door's. A `sku_change` or
 `sku_retire` unit's impact is pricing's `SkuUsage` of its SKU, from ONE `SkuUsageV1::usage` call per page, null when
 the port refuses, cannot answer or is absent; never `usage_sets`. A kind products does not record, and any `book_id`,
-are an empty page and zero counts, after `state` has been accepted (P-D-252). An unknown state is the list door's 400.
+are an empty page and zero counts, after `state` has been accepted (P-D-252). An unknown state is the list door's 400. The inbox's `q` (approvals AP-D-12) is a condition of the page's and the counts' one statement, so both keep the same units: a string value of the unit's snapshot contains it, case-insensitively, the text matched literally (`bss_approval::search::snapshot_contains`); this gear's own list and counts doors take no `q`. Products has no escalation: every unit's `escalates_at` is null, so the inbox's `escalates_at` order of its units is their `(submitted_at, id)` order and the source serves both sorts with the same page.
 
 ### 3.6 Interactions & Sequences
 

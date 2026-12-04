@@ -1497,6 +1497,7 @@ async fn list_approval_units(
         impact: query.impact.unwrap_or(true),
         approve_scope,
         submit_scope,
+        backend: state.db.db().backend(),
     };
     let caller = ctx.clone();
     let body = transaction_read(&state.db.db(), move |tx| {
@@ -1531,6 +1532,7 @@ fn unit_narrowing(
         state,
         kind,
         ref_id: reference,
+        text: None,
     })
 }
 /// The one field the unit list's `$orderby` takes (D-470): `submitted_at`, ascending or descending.
@@ -1674,7 +1676,14 @@ async fn count_approval_units(
     // doors' serializable transaction, whose read locks over the scanned units would push
     // concurrent submits and votes into serialization failures (the phase 9 review's R32).
     let conn = state.db.conn().map_err(support::DoorError::from)?;
-    Ok(approvals::count_units(&conn, &scope, ctx.subject_tenant_id(), &filter).await?)
+    Ok(approvals::count_units(
+        &conn,
+        state.db.db().backend(),
+        &scope,
+        ctx.subject_tenant_id(),
+        &filter,
+    )
+    .await?)
 }
 async fn get_approval_unit(
     Extension(state): Extension<Arc<AuthoringState>>,

@@ -16,6 +16,7 @@
   - [AP-D-8 The inbox publishes `$orderby` through the toolkit](#ap-d-8-the-inbox-publishes-orderby-through-the-toolkit)
   - [AP-D-10 The list and the counts answer 304](#ap-d-10-the-list-and-the-counts-answer-304)
   - [AP-D-11 The inbox names its submitters and voters](#ap-d-11-the-inbox-names-its-submitters-and-voters)
+  - [AP-D-12 The inbox searches with `q`, sorts by `escalates_at`, and serves `escalates_at`](#ap-d-12-the-inbox-searches-with-q-sorts-by-escalates_at-and-serves-escalates_at)
 
 <!-- /toc -->
 
@@ -24,15 +25,16 @@
 | ID | Priority | Decision | Status / source |
 | --- | --- | --- | --- |
 | AP-D-1 | H | The inbox is a facade and has no authorization resource | DECIDED 2026-10-01 |
-| AP-D-2 | H | The merge, the cursor, the narrowing and `book_id` | DECIDED 2026-10-01 · amended by Run 2 (pricing D-490, products P-D-250); amended by AP-D-5, AP-D-8; amended 2026-10-02 (source names, kind counts); extended by AP-D-10 |
+| AP-D-2 | H | The merge, the cursor, the narrowing and `book_id` | DECIDED 2026-10-01 · amended by Run 2 (pricing D-490, products P-D-250); amended by AP-D-5, AP-D-8; amended 2026-10-02 (source names, kind counts); extended by AP-D-10, AP-D-12 |
 | AP-D-3 | H | Grants and owner resolution | DECIDED 2026-10-01 · amended by AP-D-5 |
 | AP-D-4 | H | Votes and idempotency | DECIDED 2026-10-01 · amended by Run 2 (pricing D-490, products P-D-250); amended by AP-D-6 |
 | AP-D-5 | H | A down source is omitted and the walk does not resume it | DECIDED 2026-10-02 · Owner, 2026-10-02 (ask 60); amends AP-D-2, AP-D-3 |
 | AP-D-6 | H | The inbox requires the caller's Idempotency-Key | DECIDED 2026-10-02 · Owner, 2026-10-02 (ask 61); amends AP-D-4 |
 | AP-D-7 | M | The inbox unit carries whether the caller may reject or withdraw it | DECIDED 2026-10-02 · Owner, 2026-10-02 (ask 63); extended by AP-D-11 |
-| AP-D-8 | M | The inbox publishes `$orderby` through the toolkit | DECIDED 2026-10-02 · amends AP-D-2 |
+| AP-D-8 | M | The inbox publishes `$orderby` through the toolkit | DECIDED 2026-10-02 · amends AP-D-2; extended by AP-D-12 |
 | AP-D-10 | M | The list and the counts answer 304 | DECIDED 2026-10-03 · Owner, 2026-10-03 (asks 56, 57); extends AP-D-2; amended 2026-10-04 (`no-cache`, not `no-store`) |
 | AP-D-11 | M | The inbox names its submitters and voters | DECIDED 2026-10-03 · Owner, 2026-10-02 (ask 32: names on the server, through AM); extends AP-D-7, AP-D-10; amended 2026-10-03 (one lookup per card, declared system actors); amended 2026-10-04 (a resolved name is reused for five minutes per caller) |
+| AP-D-12 | M | The inbox searches with `q`, sorts by `escalates_at`, and serves `escalates_at` | DECIDED 2026-12-04 · Owner, 2026-12-04 (delegated: the Orders Workflow inbox row needs search, the escalation order and the escalation time); extends AP-D-2, AP-D-8 |
 
 ## Entries
 
@@ -194,3 +196,59 @@ an Account Management read per id of its own.
 **Source:** Owner, 2026-10-02 (ask 32: "there was already code that resolves the names through AM; do it that way on
 the server"). Twin of pricing D-519 and products P-D-262. Extends AP-D-7 and AP-D-10. Amended by the branch review,
 2026-10-03.
+
+### AP-D-12 The inbox searches with `q`, sorts by `escalates_at`, and serves `escalates_at`
+
+**Status:** DECIDED 2026-12-04.
+
+The inbox row needs a free-text search, an order by when a unit escalates, and that time. Orders Workflow (a gear
+outside this repository, registered as an `ApprovalSourceV1`) fills `escalates_at`; pricing and products have no
+escalation.
+
+- **`q`, the meaning.** `SourceNarrowing.q`: a unit is kept when the text occurs, case-insensitively, in a string
+  value of its `snapshot`, at any depth. Object keys, numbers, booleans and nulls are not searched, so a search for a
+  field's name does not keep every unit that merely has that field. The text is literal: `%`, `_` and `\` are not
+  wildcards. Each source filters its own units, in `page` and in `counts`, so the counts stay "under the narrowing".
+  Pricing and products add it to the one condition their page and their counts already share
+  (`bss_approval::search::snapshot_contains`: `jsonb_path_query` over the snapshot with the ICU root fold on
+  Postgres, `json_tree` with `lower()` on `SQLite`, which folds ASCII only). Their own list and counts doors take no
+  `q`.
+- **`q`, out of scope.** Submitter and voter names are not searched: the inbox resolves them after the merge
+  (AP-D-11), and a source does not hold them, so a source cannot filter by them.
+- **`q`, the door.** The list and the counts take `q`. It is trimmed; a blank one is absent; one longer than
+  `MAX_Q_CHARS` (200) characters after trimming is 400 `INVALID_QUERY_PARAMS` on `q`.
+- **`q`, the cursor.** The narrowing hash includes `q` only when it is present, so every cursor minted before this
+  decision still matches its narrowing. A continuation repeats `q`; one that drops or changes it is 400
+  `FILTER_MISMATCH`, as for any narrowing.
+- **`escalates_at`, the order.** `SortField` is `submitted_at` (the default) or `escalates_at`, and
+  `SourcePageQuery.sort` carries it beside the direction. Under `escalates_at` the order is
+  `(escalates_at, submitted_at, id)`, every key in the asked direction, and a unit whose `escalates_at` is null comes
+  after every unit that has one, in both directions: the units that will never escalate are never the urgent end of
+  the list. Under `submitted_at` nothing changes. `SortKey` carries `escalates_at` (absent on an old key, which reads
+  as null), and `SortKey::cmp_in` is the order; the merge and `ApprovalSourceV1::page`'s keyset both follow it.
+- **`escalates_at`, a moving key.** Unlike `submitted_at`, `escalates_at` changes during a walk: a unit is decided, its
+  escalation clock is paused, or it is re-armed with a new deadline. The keyset is cut on a value that moved, so a
+  walk by `escalates_at` may repeat a unit or skip one whose `escalates_at` changed between pages. Clients de-duplicate
+  the rows of a walk by `id`; the inbox does not freeze the order. A walk by `submitted_at` is unaffected.
+- **`escalates_at`, the cursor.** The cursor records its sort; a token without one, minted before this decision,
+  reads as `submitted_at`. The default sort is not written into a token, so a plain walk's cursor is still accepted by a pod that predates the sort during a rolling deploy; an `escalates_at` token fails closed there. As with the direction (AP-D-2), `$orderby` beside a cursor is 400 `ORDER_WITH_CURSOR`, so
+  a cursor cut under one sort is never read under another.
+- **`escalates_at`, the door.** `$orderby` takes `escalates_at` and `escalates_at asc|desc` beside `submitted_at`;
+  `InboxOrderField` publishes both through `.with_odata_orderby` (AP-D-8). Any other field is still 400
+  `INVALID_ORDERBY_FIELD`.
+- **`escalates_at`, the unit.** `InboxUnit.escalates_at` and the wire's `escalates_at`: when the unit escalates if it
+  is still undecided then; null when the source has no escalation or the escalation clock is paused. The wire
+  serves null rather than omitting it, as it does `decided_at`. A door unit without the field reads as null.
+- **Sources without escalation.** Pricing and products set no `escalates_at`. Under `escalates_at` all their keys are
+  null, and the order of null keys is `(submitted_at, id)` in the asked direction, so they serve that sort with the
+  page they already serve.
+- **The tests.** `domain/merge_tests.rs`: the escalation order, nulls last in both directions, mixed sources, and a
+  page that continues across two rounds. `domain/cursor_tests.rs`: an old cursor decodes as `submitted_at` and still
+  matches; `q` is in the hash only when present; a cursor keeps its sort and `$orderby` beside it is refused; `q`'s
+  trimming and limit. `api/rest/doors_tests.rs`: `q` at the door, `$orderby=escalates_at`, `escalates_at` on the
+  wire, the declared contract. Pricing `tests/approvals_inbox_source.rs` and products
+  `approval_units/inbox_source_tests.rs` (`SQLite`), and products `tests/postgres_approvals_inbox.rs` (Postgres, both
+  gears through the facade).
+
+**Source:** Owner, 2026-12-04 (delegated decisions for the Orders Workflow inbox row). Extends AP-D-2 (the merge, the
+cursor and the narrowing) and AP-D-8 (the published `$orderby`).

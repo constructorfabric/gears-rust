@@ -486,12 +486,25 @@ pub struct UnitListFilter {
     /// A kind products records: the door refuses any other before it builds the filter.
     pub kind: Option<ApprovalKind>,
     pub ref_id: Option<Uuid>,
+    /// The approvals inbox's `q` (P-D-250, approvals AP-D-12): keeps a unit whose snapshot has a
+    /// string value containing this text, case-insensitively
+    /// ([`bss_approval::search::snapshot_contains`]). Only the inbox's source sets it; the
+    /// gear's own list and counts doors take no `q`.
+    pub text: Option<String>,
 }
 impl UnitListFilter {
     /// The tenant's units this narrowing keeps: the one condition the list's page and the counts
-    /// read by, so the two cannot count different sets (P-D-227).
-    fn condition(&self, tenant_id: Uuid) -> Condition {
+    /// read by, so the two cannot count different sets (P-D-227). `backend` spells the snapshot
+    /// search, the one part that differs between the two databases.
+    fn condition(&self, tenant_id: Uuid, backend: sea_orm::DbBackend) -> Condition {
         let mut c = Condition::all().add(approval_unit::Column::TenantId.eq(tenant_id));
+        if let Some(text) = self.text.as_deref() {
+            c = c.add(bss_approval::search::snapshot_contains(
+                backend,
+                Expr::col((approval_unit::Entity, approval_unit::Column::Snapshot)),
+                text,
+            ));
+        }
         if let Some(s) = self.state {
             c = c.add(approval_unit::Column::State.eq(s.as_str()));
         }
@@ -535,6 +548,7 @@ pub fn submission_order(direction: SortDir) -> ODataOrderBy {
 /// and a stored row outside its closed sets.
 pub async fn page_units(
     runner: &impl DBRunner,
+    backend: sea_orm::DbBackend,
     scope: &AccessScope,
     tenant_id: Uuid,
     filter: &UnitListFilter,
@@ -548,7 +562,7 @@ pub async fn page_units(
     let select = approval_unit::Entity::find()
         .secure()
         .scope_with(scope)
-        .filter(filter.condition(tenant_id));
+        .filter(filter.condition(tenant_id, backend));
     paginate_odata_try::<
         UnitListField,
         UnitListMapping,
@@ -601,6 +615,7 @@ pub struct UnitCount {
 /// count, is a corrupt row.
 pub async fn count_units(
     runner: &impl DBRunner,
+    backend: sea_orm::DbBackend,
     scope: &AccessScope,
     tenant_id: Uuid,
     filter: &UnitListFilter,
@@ -609,7 +624,7 @@ pub async fn count_units(
     approval_unit::Entity::find()
         .secure()
         .scope_with(scope)
-        .filter(filter.condition(tenant_id))
+        .filter(filter.condition(tenant_id, backend))
         .project_all(runner, |q| {
             q.select_only()
                 .column(approval_unit::Column::State)
