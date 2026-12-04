@@ -162,6 +162,7 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-539 | M | Snapshot prices carry their currency spec | DECIDED 2026-10-21 · Owner, 2026-10-21 (a review rendered money without its scale); extends D-531 |
 | D-540 | M | The read contract lists the plans a catalog sells | DECIDED 2026-12-01 · Orders, 2026-12-01 (a buyer authors a line from the seller's offer); extends D-501, D-484, D-523 |
 | D-541 | M | The read contract names plans by id | DECIDED 2026-12-02 · Orders, 2026-12-02 (an order line stores a plan id and shows its code, name and whether it still sells); extends D-540, D-484, D-501 |
+| D-542 | L | A listed plan names the currency of its revision in effect | DECIDED 2026-12-04 · Orders, 2026-12-04 (the buyer's plan picker shows and checks the currency); extends D-540 |
 | D-555 | M | A service principal reads an acceptance receipt and checks its fulfilment in the catalog's tenant (`service_read`) | DECIDED 2026-11-19 · Owner, 2026-11-19 (Subscriptions' root-homed principal could not read a receipt); extended 2026-12-03 (the fulfilment check; its SKU read judged by products P-D-283); amends D-523, D-506 (the receipt gate), D-511 (the price read) |
 
 ## Entries
@@ -2532,6 +2533,16 @@ Pricing rates the actual quantity. No tariff field says "per started hour" or "w
 - **Other implementations.** The trait's default answers `UNIMPLEMENTED`, as `published_plans`' does.
 
 **Source:** Orders, 2026-12-02 (order lines show the plan they name). Extends D-540, D-484, D-501.
+
+#### D-542 [L] A listed plan names the currency of its revision in effect
+
+**Status:** DECIDED 2026-12-04.
+
+- **The field.** `PublishedPlan` (D-540) carries `currency`: the ISO 4217 code of the book the revision in effect prices on, as that revision's header names it (D-515). Every price the plan sells today is in it (D-531).
+- **Not the current book.** The plan row's stored `current_currency` and the list's `current.book` follow the current revision (`work ?? scheduled ?? published`, D-460), which may be a draft on another book. An offer names what sells today, so the field reads the in-effect revision's header instead; it costs no extra read, since the list already loads every revision's header with its book.
+- **Why.** The buyer's plan picker shows `rev 3 · USD` and greys out a plan in a currency the order cannot take before the buyer picks it. Without the field, Orders would have to resolve each listed plan's prices to learn their currency.
+
+**Source:** Orders, 2026-12-04 (the buyer's offers list carries the plan's currency). Extends D-540.
 
 #### D-555 [M] A service principal reads an acceptance receipt and checks its fulfilment in the catalog's tenant (`service_read`)
 
