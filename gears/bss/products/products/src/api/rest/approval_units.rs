@@ -408,6 +408,7 @@ async fn page_of(
     submit_scope: AccessScope,
 ) -> Result<UnitList, CanonicalError> {
     let (tenant, reader) = (ctx.subject_tenant_id(), ctx.subject_id());
+    let backend = state.db.db().backend();
     state
         .db
         .db()
@@ -417,7 +418,7 @@ async fn page_of(
             Box::pin(async move {
                 // One page, all its units' decisions and all their items, one read each
                 // (P-D-224, P-D-228): the same statements whatever the page's size.
-                let page = repo::page_units(tx, &scope, tenant, &filter, &page)
+                let page = repo::page_units(tx, backend, &scope, tenant, &filter, &page)
                     .await
                     .map_err(|e| match e {
                         repo::UnitListError::Query(e) => TxError::OData(e),
@@ -484,6 +485,7 @@ fn narrowing(
         state,
         kind,
         ref_id,
+        text: None,
     })
 }
 /// The one field the unit list's `$orderby` takes (P-D-227): `submitted_at`, ascending or
@@ -591,9 +593,21 @@ async fn counts(
     ctx: Option<Extension<SecurityContext>>,
     query: Result<Query<UnitCountsQuery>, QueryRejection>,
 ) -> Result<Response, CanonicalError> {
+    Ok(Json(counted(&state, &enforcer, ctx, query, None).await?).into_response())
+}
+/// The counts door's read: the caller, the list's grant, the narrowing and the one grouped
+/// statement. `text` is the approvals inbox's `q` (P-D-250, approvals AP-D-12), which only the
+/// inbox's source passes; the door itself takes no `q` and passes `None`.
+pub(super) async fn counted(
+    state: &ApiState,
+    enforcer: &PolicyEnforcer,
+    ctx: Option<Extension<SecurityContext>>,
+    query: Result<Query<UnitCountsQuery>, QueryRejection>,
+    text: Option<String>,
+) -> Result<ProductsApprovalUnitCounts, CanonicalError> {
     let ctx = require_authenticated(ctx)?;
     let scope = g::scope(
-        &enforcer,
+        enforcer,
         &ctx,
         &resource_types::APPROVAL_UNIT,
         actions::READ,
@@ -601,15 +615,24 @@ async fn counts(
     .await?;
     let Query(q) =
         query.map_err(|e| CanonicalError::from(g::validation("query", e.to_string())))?;
-    let filter = narrowing(q.state.as_deref(), q.kind.as_deref(), q.ref_id)?;
+    let filter = repo::UnitListFilter {
+        text,
+        ..narrowing(q.state.as_deref(), q.kind.as_deref(), q.ref_id)?
+    };
     // One grouped statement is its own snapshot: it runs on the plain connection, never in the
     // serializable transaction category writes take, whose read locks over the scanned units
     // would push concurrent submits and votes into serialization failures (the phase 9 review's
     // R32).
     let conn = state.db.conn().map_err(|e| tx_to_canonical(e.into()))?;
-    let rows = repo::count_units(&conn, &scope, ctx.subject_tenant_id(), &filter)
-        .await
-        .map_err(|e| tx_to_canonical(TxError::Repo(e)))?;
+    let rows = repo::count_units(
+        &conn,
+        state.db.db().backend(),
+        &scope,
+        ctx.subject_tenant_id(),
+        &filter,
+    )
+    .await
+    .map_err(|e| tx_to_canonical(TxError::Repo(e)))?;
     let mut by_state = ProductsApprovalUnitStateCounts::default();
     let mut by_kind = ProductsApprovalUnitKindCounts::default();
     let mut total = 0_u64;
@@ -627,12 +650,11 @@ async fn counts(
         } += row.units;
         total += row.units;
     }
-    Ok(Json(ProductsApprovalUnitCounts {
+    Ok(ProductsApprovalUnitCounts {
         by_state,
         by_kind,
         total,
     })
-    .into_response())
 }
 /// A unit as `reader` reads it in a receipt: the decisions actually stored for all generations, and
 /// whether `reader` may approve it over its stored items' authors (P-D-228), one statement each;

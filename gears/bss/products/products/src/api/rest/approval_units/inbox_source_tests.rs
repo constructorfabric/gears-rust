@@ -155,13 +155,31 @@ pub(super) async fn stored_in(
     tenant: Uuid,
     units: Vec<(&'static str, Uuid, OffsetDateTime)>,
 ) -> Vec<Uuid> {
+    stored_with_in(
+        db,
+        tenant,
+        units
+            .into_iter()
+            .map(|(kind, sku, at)| (kind, sku, at, json!({"stored":true})))
+            .collect(),
+    )
+    .await
+}
+
+/// Units written straight through the products store, `submitted_at` and snapshot as given: their
+/// ids.
+pub(super) async fn stored_with_in(
+    db: &toolkit_db::DBProvider<toolkit_db::DbError>,
+    tenant: Uuid,
+    units: Vec<(&'static str, Uuid, OffsetDateTime, Value)>,
+) -> Vec<Uuid> {
     let store = repo::ProductsApprovalStore {
         scope: AccessScope::for_tenant(tenant),
         tenant_id: tenant,
     };
     let units: Vec<Unit> = units
         .into_iter()
-        .map(|(kind, sku, at)| Unit {
+        .map(|(kind, sku, at, snapshot)| Unit {
             id: Uuid::new_v4(),
             tenant_id: tenant,
             kind: kind.to_owned(),
@@ -176,7 +194,7 @@ pub(super) async fn stored_in(
             submit_note: Some("stored".into()),
             decided_at: None,
             decided_note: None,
-            snapshot: json!({"stored":true}),
+            snapshot,
             snapshot_hash: "h".into(),
             version: 1,
         })
@@ -1035,3 +1053,159 @@ async fn the_page_and_the_counts_read_fixed_statements() {
 /// The page's statements on products' tables (P-D-224): the page, its units' decisions, their
 /// items' authors.
 const PAGE_STATEMENTS: usize = 3;
+
+/// The inbox's `q` (approvals AP-D-12) through the source: the ids of the page under `q` (none
+/// when `None`) in `sort` and `order`, read two at a time after each last key, and the counts'
+/// total.
+async fn searched(
+    c: &Census,
+    q: Option<&str>,
+    sort: bss_approvals_sdk::SortField,
+    order: Order,
+) -> (Vec<Uuid>, u64) {
+    let narrowing = SourceNarrowing {
+        q: q.map(str::to_owned),
+        ..SourceNarrowing::default()
+    };
+    let mut ids = Vec::new();
+    let mut after = None;
+    loop {
+        let page = c
+            .source
+            .page(
+                &c.author,
+                &SourcePageQuery {
+                    narrowing: narrowing.clone(),
+                    sort,
+                    order,
+                    limit: 2,
+                    after,
+                    impact: false,
+                },
+            )
+            .await
+            .unwrap();
+        for unit in &page.units {
+            assert_eq!(unit.escalates_at, None, "products has no escalation");
+        }
+        ids.extend(page.units.iter().map(|unit| unit.id));
+        if !page.has_more {
+            break;
+        }
+        after = page.units.last().map(SortKey::of);
+    }
+    let total = c.source.counts(&c.author, &narrowing).await.unwrap().total;
+    (ids, total)
+}
+
+#[tokio::test]
+async fn q_keeps_the_units_with_a_string_value_containing_it_in_the_page_and_the_counts() {
+    let c = census(1).await;
+    let base = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap() - time::Duration::days(1);
+    let at = |secs| base + time::Duration::seconds(secs);
+    let sku = Uuid::new_v4();
+    let ids = stored_with_in(
+        &c.state.db,
+        c.tenant,
+        vec![
+            (
+                "sku_publish",
+                sku,
+                at(0),
+                json!({"sku": {"name": "Gold Storage"}}),
+            ),
+            (
+                "sku_change",
+                sku,
+                at(1),
+                json!({"changes": [{"to": "GOLDEN"}]}),
+            ),
+            // A key, a number and a boolean are not searched.
+            (
+                "sku_change",
+                sku,
+                at(2),
+                json!({"gold": 1, "size": 42, "goldish": true}),
+            ),
+            (
+                "sku_retire",
+                sku,
+                at(3),
+                json!({"note": "save 100%_off \\ now"}),
+            ),
+            ("sku_retire", sku, at(4), json!({"note": "save 1000 off"})),
+        ],
+    )
+    .await;
+    // The third unit (keys, a number and a boolean only) and the fifth (no `%`, `_` or `\`)
+    // match none of the searches below.
+    let (gold, golden, literal) = (ids[0], ids[1], ids[3]);
+    for (q, expected) in [
+        ("gold", vec![gold, golden]),
+        ("GoLd STORAGE", vec![gold]),
+        ("42", vec![]),
+        // `%`, `_` and `\` are matched literally, never as wildcards.
+        ("100%", vec![literal]),
+        ("%_", vec![literal]),
+        ("_", vec![literal]),
+        ("\\", vec![literal]),
+        ("nowhere", vec![]),
+    ] {
+        let (asc, total) = searched(
+            &c,
+            Some(q),
+            bss_approvals_sdk::SortField::SubmittedAt,
+            Order::Asc,
+        )
+        .await;
+        assert_eq!(asc, expected, "{q:?}");
+        assert_eq!(
+            total,
+            expected.len() as u64,
+            "{q:?}: the counts keep the page's units"
+        );
+        let (desc, _) = searched(
+            &c,
+            Some(q),
+            bss_approvals_sdk::SortField::SubmittedAt,
+            Order::Desc,
+        )
+        .await;
+        assert_eq!(
+            desc,
+            expected.iter().rev().copied().collect::<Vec<_>>(),
+            "{q:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn escalates_at_is_served_as_the_submitted_order_with_every_key_null() {
+    let c = census(1).await;
+    c.unit("A").await;
+    c.unit("B").await;
+    let base = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap() - time::Duration::days(1);
+    c.stored(vec![
+        ("sku_change", Uuid::new_v4(), base),
+        (
+            "sku_retire",
+            Uuid::new_v4(),
+            base + time::Duration::seconds(1),
+        ),
+        (
+            "sku_change",
+            Uuid::new_v4(),
+            base + time::Duration::seconds(2),
+        ),
+    ])
+    .await;
+    for order in [Order::Asc, Order::Desc] {
+        let (submitted, n) =
+            searched(&c, None, bss_approvals_sdk::SortField::SubmittedAt, order).await;
+        let (escalating, _) =
+            searched(&c, None, bss_approvals_sdk::SortField::EscalatesAt, order).await;
+        assert_eq!(n, 5);
+        assert_eq!(submitted.len(), 5);
+        assert_eq!(escalating, submitted, "{order:?}");
+    }
+}
