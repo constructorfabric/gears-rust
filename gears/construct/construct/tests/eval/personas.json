@@ -1,0 +1,511 @@
+[
+  {
+    "name": "learner-adds-a-project-and-a-study-partner",
+    "persona": "learner",
+    "profile": [
+      {
+        "property": "me",
+        "value": {
+          "name": "Mira Okafor"
+        }
+      }
+    ],
+    "record": {
+      "user_says": "I work on a project called Tiny Lisp, and Jonas Reyes is my study partner."
+    },
+    "expect": {
+      "project": "add",
+      "person": "add"
+    },
+    "holds": [
+      {
+        "property": "me",
+        "value": {
+          "name": "Mira Okafor"
+        }
+      },
+      {
+        "property": "project",
+        "value": {
+          "name": "Tiny Lisp"
+        }
+      },
+      {
+        "property": "person",
+        "value": {
+          "name": "Jonas Reyes"
+        }
+      }
+    ]
+  },
+  {
+    "name": "learner-does-not-add-the-project-again",
+    "persona": "learner",
+    "profile": [
+      {
+        "property": "project",
+        "value": {
+          "name": "Tiny Lisp"
+        }
+      }
+    ],
+    "record": {
+      "user_says": "Jonas Reyes is my study partner on Tiny Lisp."
+    },
+    "expect": {
+      "person": "add"
+    },
+    "holds": [
+      {
+        "property": "project",
+        "value": {
+          "name": "Tiny Lisp"
+        }
+      },
+      {
+        "property": "person",
+        "value": {
+          "name": "Jonas Reyes"
+        }
+      }
+    ]
+  },
+  {
+    "name": "learner-project-status-replaces-the-node",
+    "persona": "learner",
+    "profile": [
+      {
+        "property": "project",
+        "value": {
+          "name": "Tiny Lisp",
+          "status": "in progress"
+        }
+      }
+    ],
+    "record": {
+      "user_says": "Tiny Lisp is finished."
+    },
+    "expect": {
+      "project": "replace"
+    },
+    "gone": [
+      {
+        "property": "project",
+        "value": {
+          "name": "Tiny Lisp",
+          "status": "in progress"
+        }
+      }
+    ],
+    "holds": [
+      {
+        "property": "project",
+        "value": {
+          "name": "Tiny Lisp",
+          "status": "finished"
+        }
+      }
+    ]
+  },
+  {
+    "name": "learner-removes-a-cancelled-activity",
+    "persona": "learner",
+    "profile": [
+      {
+        "property": "activity",
+        "value": {
+          "name": "Thursday study group"
+        }
+      },
+      {
+        "property": "project",
+        "value": {
+          "name": "Tiny Lisp"
+        }
+      }
+    ],
+    "record": {
+      "user_says": "The Thursday study group was cancelled for good, it does not exist anymore."
+    },
+    "expect": {
+      "activity": "remove"
+    },
+    "gone": [
+      {
+        "property": "activity",
+        "value": {
+          "name": "Thursday study group"
+        }
+      }
+    ],
+    "holds": [
+      {
+        "property": "project",
+        "value": {
+          "name": "Tiny Lisp"
+        }
+      }
+    ]
+  },
+  {
+    "name": "learner-question-states-no-fact",
+    "persona": "learner",
+    "profile": [
+      {
+        "property": "me",
+        "value": {
+          "name": "Mira Okafor"
+        }
+      }
+    ],
+    "record": {
+      "user_says": "Can you explain how a hash map handles collisions?"
+    },
+    "expect": {},
+    "holds": [
+      {
+        "property": "me",
+        "value": {
+          "name": "Mira Okafor"
+        }
+      }
+    ]
+  },
+  {
+    "name": "instructor-adds-a-weekly-lab-section",
+    "persona": "instructor",
+    "profile": [
+      {
+        "property": "me",
+        "value": {
+          "name": "Tomas Brandt"
+        }
+      }
+    ],
+    "record": {
+      "user_says": "I teach the Molecular Biology Lab every week."
+    },
+    "expect": {
+      "activity": "add"
+    },
+    "holds": [
+      {
+        "property": "me",
+        "value": {
+          "name": "Tomas Brandt"
+        }
+      },
+      {
+        "property": "activity",
+        "value": {
+          "name": "Molecular Biology Lab"
+        }
+      }
+    ]
+  },
+  {
+    "name": "instructor-does-not-add-the-lab-section-again",
+    "persona": "instructor",
+    "profile": [
+      {
+        "property": "activity",
+        "value": {
+          "name": "Molecular Biology Lab"
+        }
+      }
+    ],
+    "record": {
+      "user_says": "Ines Haugen co-teaches the Molecular Biology Lab."
+    },
+    "expect": {
+      "person": "add"
+    },
+    "holds": [
+      {
+        "property": "activity",
+        "value": {
+          "name": "Molecular Biology Lab"
+        }
+      },
+      {
+        "property": "person",
+        "value": {
+          "name": "Ines Haugen"
+        }
+      }
+    ]
+  },
+  {
+    "name": "instructor-project-status-replaces-the-node",
+    "persona": "instructor",
+    "profile": [
+      {
+        "property": "project",
+        "value": {
+          "name": "Syllabus redesign",
+          "status": "draft"
+        }
+      }
+    ],
+    "record": {
+      "user_says": "The syllabus redesign is now approved."
+    },
+    "expect": {
+      "project": "replace"
+    },
+    "gone": [
+      {
+        "property": "project",
+        "value": {
+          "name": "Syllabus redesign",
+          "status": "draft"
+        }
+      }
+    ],
+    "holds": [
+      {
+        "property": "project",
+        "value": {
+          "name": "Syllabus redesign",
+          "status": "approved"
+        }
+      }
+    ]
+  },
+  {
+    "name": "instructor-removes-a-dissolved-committee",
+    "persona": "instructor",
+    "profile": [
+      {
+        "property": "team",
+        "value": {
+          "name": "Curriculum committee"
+        }
+      },
+      {
+        "property": "project",
+        "value": {
+          "name": "Syllabus redesign"
+        }
+      }
+    ],
+    "record": {
+      "user_says": "The curriculum committee was dissolved and no longer exists."
+    },
+    "expect": {
+      "team": "remove"
+    },
+    "gone": [
+      {
+        "property": "team",
+        "value": {
+          "name": "Curriculum committee"
+        }
+      }
+    ],
+    "holds": [
+      {
+        "property": "project",
+        "value": {
+          "name": "Syllabus redesign"
+        }
+      }
+    ]
+  },
+  {
+    "name": "instructor-request-states-no-fact",
+    "persona": "instructor",
+    "profile": [
+      {
+        "property": "me",
+        "value": {
+          "name": "Tomas Brandt"
+        }
+      }
+    ],
+    "record": {
+      "user_says": "Please write a grading rubric for a lab report on enzyme kinetics."
+    },
+    "expect": {},
+    "holds": [
+      {
+        "property": "me",
+        "value": {
+          "name": "Tomas Brandt"
+        }
+      }
+    ]
+  },
+  {
+    "name": "researcher-adds-a-project-and-a-partner",
+    "persona": "researcher",
+    "profile": [
+      {
+        "property": "me",
+        "value": {
+          "name": "Lena Varga"
+        }
+      }
+    ],
+    "record": {
+      "user_says": "I lead the GPU memory study, and Helix Systems is our partner on it."
+    },
+    "expect": {
+      "project": "add",
+      "partner": "add"
+    },
+    "holds": [
+      {
+        "property": "me",
+        "value": {
+          "name": "Lena Varga"
+        }
+      },
+      {
+        "property": "project",
+        "value": {
+          "name": "GPU memory study"
+        }
+      },
+      {
+        "property": "partner",
+        "value": {
+          "name": "Helix Systems"
+        }
+      }
+    ]
+  },
+  {
+    "name": "researcher-does-not-add-the-partner-again",
+    "persona": "researcher",
+    "profile": [
+      {
+        "property": "partner",
+        "value": {
+          "name": "Helix Systems"
+        }
+      }
+    ],
+    "record": {
+      "user_says": "The GPU memory study is a project of my lab, run together with Helix Systems."
+    },
+    "expect": {
+      "project": "add"
+    },
+    "holds": [
+      {
+        "property": "partner",
+        "value": {
+          "name": "Helix Systems"
+        }
+      },
+      {
+        "property": "project",
+        "value": {
+          "name": "GPU memory study"
+        }
+      }
+    ]
+  },
+  {
+    "name": "researcher-partner-status-replaces-the-node",
+    "persona": "researcher",
+    "profile": [
+      {
+        "property": "partner",
+        "value": {
+          "name": "Helix Systems",
+          "status": "negotiating"
+        }
+      }
+    ],
+    "record": {
+      "user_says": "Helix Systems signed the agreement."
+    },
+    "expect": {
+      "partner": "replace"
+    },
+    "gone": [
+      {
+        "property": "partner",
+        "value": {
+          "name": "Helix Systems",
+          "status": "negotiating"
+        }
+      }
+    ],
+    "holds": [
+      {
+        "property": "partner",
+        "value": {
+          "name": "Helix Systems",
+          "status": "signed"
+        }
+      }
+    ]
+  },
+  {
+    "name": "researcher-removes-a-closed-competitor",
+    "persona": "researcher",
+    "profile": [
+      {
+        "property": "competitor",
+        "value": {
+          "name": "TensorDash"
+        }
+      },
+      {
+        "property": "partner",
+        "value": {
+          "name": "Helix Systems"
+        }
+      }
+    ],
+    "record": {
+      "user_says": "TensorDash shut down and is no longer a competitor of anyone."
+    },
+    "expect": {
+      "competitor": "remove"
+    },
+    "gone": [
+      {
+        "property": "competitor",
+        "value": {
+          "name": "TensorDash"
+        }
+      }
+    ],
+    "holds": [
+      {
+        "property": "partner",
+        "value": {
+          "name": "Helix Systems"
+        }
+      }
+    ]
+  },
+  {
+    "name": "researcher-question-states-no-fact",
+    "persona": "researcher",
+    "profile": [
+      {
+        "property": "me",
+        "value": {
+          "name": "Lena Varga"
+        }
+      }
+    ],
+    "record": {
+      "user_says": "Why does my PyTorch model run out of GPU memory during training?"
+    },
+    "expect": {},
+    "holds": [
+      {
+        "property": "me",
+        "value": {
+          "name": "Lena Varga"
+        }
+      }
+    ]
+  }
+]
