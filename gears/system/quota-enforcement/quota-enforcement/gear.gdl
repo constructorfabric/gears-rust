@@ -18,7 +18,13 @@ TR_SDK = cargo(crate_name = "cf-gears-types-registry-sdk", lib = "types_registry
 
 gear(
     deps = ["authz-resolver"],
-    consumes = [consume(contract = "PlatformTypesRegistryApi", rust = "types_registry_sdk::PlatformTypesRegistryApi", sdk = TR_SDK)],
+    # The platform API serves start, scheduled reads, gauges, plugin discovery
+    # and the resolver plugin path; the tenant API serves the requests of QE's
+    # own API under the caller's context.
+    consumes = [
+        consume(contract = "PlatformTypesRegistryApi", rust = "types_registry_sdk::PlatformTypesRegistryApi", sdk = TR_SDK),
+        consume(contract = "TypesRegistryApi", rust = "types_registry_sdk::TypesRegistryApi", sdk = TR_SDK),
+    ],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/system/quota-enforcement/quota-enforcement"),
     maturity = "experimental",
     implementation = "in-progress",

@@ -15,7 +15,7 @@ use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
 use super::{GaugeTiming, LifecycleGaugeRefresher, RefreshError};
 use crate::domain::catalog::MetricCatalog;
 use crate::domain::ports::lifecycle_gauges::{LifecycleCounts, LifecycleGaugeSink};
-use crate::infra::types_registry::PlatformTypeRegistry;
+use crate::infra::types_registry::TypesRegistryReader;
 use crate::test_support::{
     METRIC_OTHER, METRIC_REQUESTS, METRIC_TOKENS, RecordingGaugeSink, RecordingMetrics, actor,
     fail_registry_reads, metric_type_document, platform_registry, tenant,
@@ -55,7 +55,8 @@ impl Harness {
             ),
         );
         let catalog = Arc::new(MetricCatalog::new(
-            Arc::new(PlatformTypeRegistry::new(
+            Arc::new(TypesRegistryReader::new(
+                registry.clone(),
                 registry.clone(),
                 Duration::from_secs(3600),
             )),

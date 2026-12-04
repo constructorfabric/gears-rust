@@ -15,7 +15,7 @@ pub use error::DomainError;
 pub use local_client::LicenseResolverLocalClient;
 pub use ports::{
     CheckOutcome, ContractRegistry, ContractRegistryError, LicenseMetrics, NoopMetrics,
-    ViolationKind,
+    RegistryCaller, ViolationKind,
 };
 pub use principal::PrincipalMapper;
 pub use service::Service;

@@ -7,7 +7,7 @@ use gts::GtsTypeId;
 use toolkit_macros::domain_model;
 
 use super::error::DomainError;
-use super::ports::{ContractRegistry, ContractRegistryError};
+use super::ports::{ContractRegistry, ContractRegistryError, RegistryCaller};
 
 #[domain_model]
 pub struct PrincipalMapper {
@@ -36,9 +36,11 @@ impl PrincipalMapper {
     /// # Errors
     ///
     /// [`DomainError::TypesRegistryUnavailable`] — the ancestors could not be
-    /// resolved.
+    /// resolved; [`DomainError::RegistryRefusedCaller`] — the registry refused
+    /// a request's caller.
     pub async fn subject_type(
         &self,
+        caller: RegistryCaller<'_>,
         principal_type: &str,
     ) -> Result<Option<GtsTypeId>, DomainError> {
         if principal_type.is_empty() {
@@ -50,7 +52,7 @@ impl PrincipalMapper {
         if self.subject_types.is_empty() {
             return Ok(None);
         }
-        match self.registry.contract_schema(principal_type).await {
+        match self.registry.contract_schema(caller, principal_type).await {
             // A registered type's chain is registered, so its id names the
             // ancestors: every `~` but the last ends one, nearest first.
             Ok(_) => Ok(principal_type
@@ -64,6 +66,9 @@ impl PrincipalMapper {
             ) => Ok(None),
             Err(ContractRegistryError::Unavailable(reason)) => {
                 Err(DomainError::TypesRegistryUnavailable(reason))
+            }
+            Err(ContractRegistryError::RefusedCaller(refusal)) => {
+                Err(DomainError::RegistryRefusedCaller(refusal))
             }
         }
     }

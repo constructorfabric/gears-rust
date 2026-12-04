@@ -20,6 +20,7 @@ use toolkit_macros::domain_model;
 
 use crate::domain::catalog::{CatalogEntry, MetricCatalog, MetricMode};
 use crate::domain::ports::metrics::{LeaseBacklogSink, MetricLabel};
+use crate::domain::ports::type_registry::RegistryCaller;
 
 const LOG_TARGET: &str = "qe.lease-sweeper";
 
@@ -120,7 +121,7 @@ impl LeaseSweeper {
     /// sample. A read that fails leaves them out.
     async fn hold_metrics(&self, counts: &[(quota_enforcement_sdk::MetricId, u64)]) {
         let metrics = counts.iter().map(|(metric, _)| metric.as_gts());
-        if let Err(error) = self.catalog.load(metrics).await {
+        if let Err(error) = self.catalog.load(RegistryCaller::Platform, metrics).await {
             tracing::warn!(
                 target: LOG_TARGET,
                 error = %error,

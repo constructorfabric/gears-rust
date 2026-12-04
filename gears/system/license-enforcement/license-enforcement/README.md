@@ -8,8 +8,10 @@ The binary links exactly one admission plugin and one evaluator; the gear does n
 otherwise. The defaults are [`issue-admission-plugin`](../plugins/issue-admission-plugin) and
 [`default-evaluator`](../plugins/default-evaluator).
 
-The gear consumes `PlatformTypesRegistryApi` and does not link types-registry, so the registry may
-run in this process or in another. Before `init` the runtime publishes the SDK's types and the
+The gear consumes `PlatformTypesRegistryApi` and `TypesRegistryApi` and does not link
+types-registry, so the registry may run in this process or in another. A request reads the types it
+names through `TypesRegistryApi` under its caller's `SecurityContext`; the start check reads through
+`PlatformTypesRegistryApi`. Before `init` the runtime publishes the SDK's types and the
 gear's license-resolver plugin instance (`gts_publication`); `init` binds the backend client to
 that instance.
 

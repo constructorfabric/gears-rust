@@ -9,6 +9,7 @@ use super::{check, violations};
 use crate::domain::catalog::ServedMetric;
 use crate::domain::error::DomainError;
 use crate::domain::ports::metrics::{ValidationReason, ValidationSurface};
+use crate::domain::ports::type_registry::RegistryCaller;
 use crate::domain::tokens;
 use crate::test_support::{METRIC_TOKENS, RecordingMetrics, test_catalog};
 
@@ -21,6 +22,7 @@ async fn tokens() -> Arc<ServedMetric> {
     test_catalog()
         .0
         .served(
+            RegistryCaller::Platform,
             &MetricId::parse(METRIC_TOKENS).expect("metric"),
             ValidationSurface::QuotaWrite,
         )

@@ -8,6 +8,7 @@ use super::engines::{EngineRegistry, PolicyArtifactCache};
 use super::error::DomainError;
 use super::pep::actions;
 use super::ports::metrics::{PolicyTransition, QeMetrics};
+use super::ports::type_registry::RegistryCaller;
 use crate::domain::admission::admission_span;
 use async_trait::async_trait;
 use quota_enforcement_sdk::{
@@ -35,6 +36,7 @@ pub trait PolicySchemas: Send + Sync {
     /// the configured bounds.
     async fn snapshot(
         &self,
+        caller: RegistryCaller<'_>,
         scope: &PolicyScope,
         engine: &str,
         inputs: EnvironmentInputs,
@@ -118,7 +120,12 @@ impl PolicyManagement<'_> {
         // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-write:p1:inst-pw-snapshot
         let full = self
             .schemas
-            .snapshot(&spec.scope, &spec.engine_id, EnvironmentInputs::ALL)
+            .snapshot(
+                self.admission.registry_caller(),
+                &spec.scope,
+                &spec.engine_id,
+                EnvironmentInputs::ALL,
+            )
             .await?;
         // @cpt-end:cpt-cf-quota-enforcement-flow-policy-write:p1:inst-pw-snapshot
         // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-write:p1:inst-pw-validate
@@ -127,7 +134,12 @@ impl PolicyManagement<'_> {
             .await?;
         let snapshot = self
             .schemas
-            .snapshot(&spec.scope, &spec.engine_id, compiled.inputs())
+            .snapshot(
+                self.admission.registry_caller(),
+                &spec.scope,
+                &spec.engine_id,
+                compiled.inputs(),
+            )
             .await?;
         let artifact = self
             .rebuild(&admitted, &spec.engine_id, &spec.engine_config, &snapshot)
@@ -198,12 +210,22 @@ impl PolicyManagement<'_> {
         self.require_engine(&engine_id)?;
         let full = self
             .schemas
-            .snapshot(&current.scope, &engine_id, EnvironmentInputs::ALL)
+            .snapshot(
+                self.admission.registry_caller(),
+                &current.scope,
+                &engine_id,
+                EnvironmentInputs::ALL,
+            )
             .await?;
         let compiled = self.compile(&admitted, &engine_id, &config, &full).await?;
         let snapshot = self
             .schemas
-            .snapshot(&current.scope, &engine_id, compiled.inputs())
+            .snapshot(
+                self.admission.registry_caller(),
+                &current.scope,
+                &engine_id,
+                compiled.inputs(),
+            )
             .await?;
         let artifact = self
             .rebuild(&admitted, &engine_id, &config, &snapshot)

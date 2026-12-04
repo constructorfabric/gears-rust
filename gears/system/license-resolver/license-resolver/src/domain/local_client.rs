@@ -5,14 +5,14 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use license_resolver_sdk::{
     IsLicensedRequest, LicenseCheckRequest, LicenseDecision, LicenseResolverApi,
-    LicenseResolverError, PlatformIsLicensedRequest, PlatformLicenseResolverApi, PrincipalSubject,
-    SubjectInput,
+    PlatformIsLicensedRequest, PlatformLicenseResolverApi, PrincipalSubject, SubjectInput,
 };
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_macros::domain_model;
 use toolkit_security::{PlatformSecurityContext, SecurityContext};
 
 use super::Service;
+use super::ports::RegistryCaller;
 
 /// Both public contracts over the license resolver service.
 ///
@@ -53,15 +53,22 @@ impl PlatformLicenseResolverApi for LicenseResolverLocalClient {
             }
             SubjectInput::Principal(principal) => {
                 self.svc
-                    .is_principal_licensed(tenant_id, principal, resource, context)
+                    .is_principal_licensed(
+                        RegistryCaller::Platform,
+                        tenant_id,
+                        principal,
+                        resource,
+                        context,
+                    )
                     .await
             }
         }
-        .map_err(|e| LicenseResolverError::from(e).into())
+        .map_err(super::DomainError::into_canonical)
     }
 }
 
-/// The caller's principal in the caller's tenant, checked as on the platform plane.
+/// The caller's principal in the caller's tenant, checked as on the platform
+/// plane, except that types-registry is read under the caller's context.
 #[async_trait]
 impl LicenseResolverApi for LicenseResolverLocalClient {
     async fn is_licensed(
@@ -74,13 +81,14 @@ impl LicenseResolverApi for LicenseResolverLocalClient {
         } = request;
         self.svc
             .is_principal_licensed(
+                RegistryCaller::Request(&ctx),
                 ctx.subject_tenant_id(),
                 PrincipalSubject::from_security_context(&ctx),
                 resource,
                 context,
             )
             .await
-            .map_err(|e| LicenseResolverError::from(e).into())
+            .map_err(super::DomainError::into_canonical)
     }
 }
 

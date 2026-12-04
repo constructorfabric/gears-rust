@@ -513,6 +513,8 @@ contract's major version.
 **Error model — `LicenseResolverError`**: the plugin trait returns this typed enum, and the gateway maps its own
 failures to it. Both public contracts return the canonical error that the SDK mapping in the table below produces from
 it. Canonical categories and their GTS error type ids come from the platform error catalog (`toolkit-canonical-errors`).
+One answer bypasses the enum: when types-registry refuses the caller of a tenant-plane check (401 or 403), the caller
+gets that refusal unchanged, as other gears return a registry refusal of their request's caller.
 
 | Variant                      | Meaning                                                                                                                  | Default canonical error — GTS error type id                                            |
 |------------------------------|--------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------|
@@ -535,7 +537,7 @@ read-only, there are no mutation / "not found" write errors.
 
 | Dependency Module   | Interface Used                        | Purpose                                                                                                                                                         |
 |---------------------|---------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `types-registry`    | SDK client (`PlatformTypesRegistryApi`), in this process or remote | Discover and select backend plugin instances by GTS plugin spec (vendor + priority), among those bound in this process; resolve licensing contract schemas and `admitted_subjects` traits (cached); check that a principal type is registered |
+| `types-registry`    | SDK clients, in this process or remote: `TypesRegistryApi` under the caller's context for a tenant-plane check's contract and principal-type reads; `PlatformTypesRegistryApi` for plugin selection and the platform plane | Discover and select backend plugin instances by GTS plugin spec (vendor + priority), among those bound in this process; resolve licensing contract schemas and `admitted_subjects` traits (cached); check that a principal type is registered |
 | ToolKit `ClientHub` | scoped client registration/resolution | Resolve the selected plugin as a scoped `LicenseResolverPluginClient`                                                                                           |
 
 **Dependency Rules** (per project conventions):

@@ -16,6 +16,7 @@ use crate::domain::catalog::MetricCatalog;
 use crate::domain::error::DomainError;
 use crate::domain::pep::{actions, properties, resources};
 use crate::domain::ports::metrics::{DenialReason, ValidationReason, ValidationSurface};
+use crate::domain::ports::type_registry::RegistryCaller;
 use crate::domain::tokens;
 use crate::test_support::{
     DEVICE_SUBJECT_TYPE, DenyAllPdp, METRIC_OTHER, METRIC_REQUESTS, METRIC_TOKENS,
@@ -773,6 +774,7 @@ async fn with_the_registry_down_an_unavailable_metric_is_a_failed_precondition()
     };
     h.catalog
         .served(
+            RegistryCaller::Platform,
             &quota_enforcement_sdk::MetricId::parse(broken).expect("metric"),
             ValidationSurface::RequestMetric,
         )
@@ -793,7 +795,11 @@ async fn a_held_metric_reads_the_subject_types_not_cached_with_one_read() {
     let h = Harness::with_pdp(permitting());
     let requests = quota_enforcement_sdk::MetricId::parse(METRIC_REQUESTS).expect("metric");
     h.catalog
-        .served(&requests, ValidationSurface::RequestMetric)
+        .served(
+            RegistryCaller::Platform,
+            &requests,
+            ValidationSurface::RequestMetric,
+        )
         .await
         .expect("held");
     let reads = registry_reads(&h.registry);

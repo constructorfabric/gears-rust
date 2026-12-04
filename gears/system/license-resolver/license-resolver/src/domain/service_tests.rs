@@ -413,6 +413,7 @@ async fn a_mapped_principal_reaches_the_plugin_as_a_subject() {
 
     let decision = svc
         .is_principal_licensed(
+            RegistryCaller::Platform,
             test_tenant(),
             PrincipalSubject::new(OPERATOR_PRINCIPAL, principal_id),
             model_usage(),
@@ -440,6 +441,7 @@ async fn an_unmapped_principal_is_not_granted_without_the_plugin() {
 
     let decision = svc
         .is_principal_licensed(
+            RegistryCaller::Platform,
             test_tenant(),
             PrincipalSubject::new("app", Uuid::from_u128(7)),
             model_usage(),
@@ -475,6 +477,7 @@ async fn an_anonymous_principal_is_not_mapped() {
 
         let decision = svc
             .is_principal_licensed(
+                RegistryCaller::Platform,
                 tenant_id,
                 PrincipalSubject::new(OPERATOR_PRINCIPAL, principal_id),
                 model_usage(),
@@ -509,6 +512,7 @@ async fn a_backend_rejection_of_a_mapped_subject_is_not_logged_as_misconfigurati
 
     let err = svc
         .is_principal_licensed(
+            RegistryCaller::Platform,
             test_tenant(),
             PrincipalSubject::new(OPERATOR_PRINCIPAL, Uuid::from_u128(7)),
             model_usage(),
@@ -532,6 +536,7 @@ async fn a_mapped_type_that_requires_metadata_is_an_invalid_request() {
 
     let err = svc
         .is_principal_licensed(
+            RegistryCaller::Platform,
             test_tenant(),
             PrincipalSubject::new(METADATA_PRINCIPAL, Uuid::from_u128(7)),
             model_usage(),
@@ -565,6 +570,7 @@ async fn an_unresolvable_principal_mapping_fails_closed() {
 
     let err = svc
         .is_principal_licensed(
+            RegistryCaller::Platform,
             test_tenant(),
             PrincipalSubject::new(OPERATOR_PRINCIPAL, Uuid::from_u128(7)),
             model_usage(),

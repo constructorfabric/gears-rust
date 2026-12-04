@@ -75,9 +75,16 @@ Chosen option: (b).
   changes no counter, and counts the rejection in telemetry. The operator then writes a Policy that fits the current schema.
 * QE reads a metric type from the registry by its id. It keeps no listing and no index: a request and a Quota name
   the metric type, and no other registered object decides how a metric is served.
-* QE reads through the platform-plane contract of types-registry, `PlatformTypesRegistryApi`, as other platform gears
-  do. That contract has the conditional read; the older `TypesRegistryClient` does not. Every read asks the registry
-  itself, not the cached copy of the registry client.
+* QE reads through the types-registry contracts, which have the conditional read; the older `TypesRegistryClient` does
+  not. A read for a request of QE's own API (a debit, lease or snapshot call, a Quota or Policy write) goes through
+  the tenant-plane contract, `TypesRegistryApi`, under the caller's `SecurityContext`, so the registry can authorize
+  the caller. Every other read (at start, on the schedule, for gauges and sweepers, and for a call through the
+  resolver plugin, which is a platform-plane call) goes through the platform-plane contract,
+  `PlatformTypesRegistryApi`. A refusal of the caller is answered to that caller as the registry gave it (401 or
+  403), not as an outage of the registry, and does not fail another request waiting for the same read. Every read asks the registry itself, not the
+  cached copy of the registry client.
+* The catalogue is shared by every caller, so it holds global types only: a type that a tenant owns is treated as
+  unknown. A request that finds its type in the catalogue makes no registry call, whatever its caller.
 * The catalogue does not use the cache that types-registry designs for its SDK client, for two reasons. That cache is
   not implemented. And by its design it confirms an entry with the registry on the request path after a freshness
   window and fails the read when the registry does not answer, while QE must keep serving a metric it holds (below).

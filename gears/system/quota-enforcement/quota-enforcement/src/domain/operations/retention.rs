@@ -23,6 +23,7 @@ use crate::domain::catalog::{CatalogEntry, MetricCatalog, MetricMode};
 use crate::domain::ports::metrics::{
     ChargeBacklogSink, HeldCharges, MetricLabel, QeMetrics, RetentionTable,
 };
+use crate::domain::ports::type_registry::RegistryCaller;
 
 const LOG_TARGET: &str = "qe.retention";
 
@@ -191,7 +192,10 @@ impl RetentionSweeper {
     ) {
         if let Err(error) = self
             .catalog
-            .load(metrics.map(quota_enforcement_sdk::MetricId::as_gts))
+            .load(
+                RegistryCaller::Platform,
+                metrics.map(quota_enforcement_sdk::MetricId::as_gts),
+            )
             .await
         {
             tracing::warn!(

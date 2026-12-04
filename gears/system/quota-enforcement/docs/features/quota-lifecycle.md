@@ -386,8 +386,8 @@ auto-deactivated.
 **Constraints**: `cpt-cf-quota-enforcement-constraint-types-registry-delegation`
 
 **Touches**:
-- API: `PlatformTypesRegistryApi` (platform `types-registry-sdk`, obtained from ClientHub; called by the catalogue read,
-  never inside the storage transaction)
+- API: `TypesRegistryApi` under the caller's context, and `PlatformTypesRegistryApi` for gauges (`types-registry-sdk`,
+  obtained from ClientHub; called by the catalogue read, never inside the storage transaction)
 - Entities: `MetricCatalog` (the `kind` trait and the `QuotaGated`/`Direct` mode of the metric's catalogue entry)
 
 ### Quota Metadata Check

@@ -21,6 +21,7 @@ use crate::domain::error::{Dependency, DomainError, PluginKind};
 use crate::domain::plugins::PluginBinding;
 use crate::domain::ports::coordination::SingletonScope;
 use crate::domain::ports::metrics::{CatalogReadPhase, EngineLabel, ValidationReason};
+use crate::domain::ports::type_registry::RegistryCaller;
 use crate::domain::readiness::{Readiness, ReadinessState};
 use crate::infra::pdp_probe::PdpReachability;
 use crate::test_support::{
@@ -278,7 +279,7 @@ async fn a_wrong_or_unregistered_metric_type_of_active_quotas_and_policies_does_
     assert!(
         bound
             .catalog
-            .entry(&metric(METRIC_OTHER))
+            .entry(RegistryCaller::Platform, &metric(METRIC_OTHER))
             .await
             .expect("remembered")
             .is_none()

@@ -5,6 +5,7 @@ use super::{PolicySchemas, invalid};
 use crate::domain::DomainError;
 use crate::domain::catalog::MetricCatalog;
 use crate::domain::ports::metrics::ValidationSurface;
+use crate::domain::ports::type_registry::RegistryCaller;
 use async_trait::async_trait;
 use quota_enforcement_sdk::{EnvironmentInputs, PolicySchemaSnapshot, PolicyScope};
 use serde_json::Value;
@@ -70,6 +71,7 @@ impl CatalogPolicySchemas {
 impl PolicySchemas for CatalogPolicySchemas {
     async fn snapshot(
         &self,
+        caller: RegistryCaller<'_>,
         scope: &PolicyScope,
         engine: &str,
         inputs: EnvironmentInputs,
@@ -86,7 +88,7 @@ impl PolicySchemas for CatalogPolicySchemas {
         // @cpt-begin:cpt-cf-quota-enforcement-algo-catalog-membership:p1:inst-mem-entry
         let served = self
             .catalog
-            .served(metric, ValidationSurface::Policy)
+            .served(caller, metric, ValidationSurface::Policy)
             .await?;
         // @cpt-end:cpt-cf-quota-enforcement-algo-catalog-membership:p1:inst-mem-entry
         // @cpt-end:cpt-cf-quota-enforcement-algo-catalog-membership:p1:inst-mem-entry-if

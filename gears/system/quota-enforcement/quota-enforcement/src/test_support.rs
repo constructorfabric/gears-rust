@@ -45,8 +45,8 @@ use toolkit::client_hub::{ClientHub, ClientScope};
 use toolkit::gts::PluginV1;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
-use types_registry_sdk::PlatformTypesRegistryApi;
 use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
+use types_registry_sdk::{PlatformTypesRegistryApi, TypesRegistryApi};
 use uuid::Uuid;
 
 use crate::domain::catalog::MetricCatalog;
@@ -59,7 +59,7 @@ use crate::domain::ports::metrics::{
     DenialReason, MetricLabel, QeMetrics, SinkLabel, ValidationReason, ValidationSurface,
 };
 use crate::infra::cluster_coordination::QuotaEnforcementProfile;
-use crate::infra::types_registry::PlatformTypeRegistry;
+use crate::infra::types_registry::TypesRegistryReader;
 
 /// The tenant every fixture belongs to.
 pub fn tenant() -> TenantId {
@@ -1096,8 +1096,9 @@ pub fn catalog_over(
     metrics: Arc<dyn QeMetrics>,
 ) -> Arc<MetricCatalog> {
     Arc::new(MetricCatalog::new(
-        Arc::new(PlatformTypeRegistry::new(
+        Arc::new(TypesRegistryReader::new(
             Arc::clone(registry) as Arc<dyn PlatformTypesRegistryApi>,
+            Arc::clone(registry) as Arc<dyn TypesRegistryApi>,
             std::time::Duration::from_secs(5),
         )),
         metrics,
@@ -1125,7 +1126,7 @@ pub fn fail_registry_reads(registry: &MockTypesRegistry) {
 
 /// Registry reads made so far.
 pub fn registry_reads(registry: &MockTypesRegistry) -> u32 {
-    registry.platform_calls(Call::BatchGet)
+    registry.calls(Call::BatchGet)
 }
 
 /// A hub whose platform registry is [`platform_registry`] plus `documents`

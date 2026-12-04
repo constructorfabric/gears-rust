@@ -24,4 +24,4 @@ pub use metrics::{
     QeMetricsMeter, build_default_adapter,
 };
 pub use pdp_probe::{PROBE_SUBJECT, PdpReachability};
-pub use types_registry::PlatformTypeRegistry;
+pub use types_registry::TypesRegistryReader;

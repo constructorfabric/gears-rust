@@ -6,6 +6,7 @@ use serde_json::json;
 use super::{CatalogPolicySchemas, SnapshotLimits};
 use crate::domain::error::DomainError;
 use crate::domain::policies::PolicySchemas;
+use crate::domain::ports::type_registry::RegistryCaller;
 use crate::test_support::{
     METRIC_OTHER, METRIC_TOKENS, metric_type_document, platform_registry, policy_limits,
     test_catalog,
@@ -35,7 +36,12 @@ fn reason_of(err: DomainError) -> &'static str {
 #[tokio::test]
 async fn a_metric_policy_reading_request_keeps_only_its_metric_type_schema() {
     let snapshot = schemas(limits())
-        .snapshot(&scope(METRIC_TOKENS), "cel", EnvironmentInputs::ALL)
+        .snapshot(
+            RegistryCaller::Platform,
+            &scope(METRIC_TOKENS),
+            "cel",
+            EnvironmentInputs::ALL,
+        )
         .await
         .expect("snapshot");
     assert_eq!(snapshot.inputs, EnvironmentInputs::ALL);
@@ -50,18 +56,29 @@ async fn a_policy_that_reads_no_request_or_a_global_policy_keeps_no_schema() {
     let no_request = EnvironmentInputs { request: false };
     let schemas = schemas(limits());
     let narrowed = schemas
-        .snapshot(&scope(METRIC_TOKENS), "cel", no_request)
+        .snapshot(
+            RegistryCaller::Platform,
+            &scope(METRIC_TOKENS),
+            "cel",
+            no_request,
+        )
         .await
         .expect("snapshot");
     assert_eq!(narrowed.inputs, no_request);
     assert!(narrowed.schemas.is_empty());
     let global = schemas
-        .snapshot(&PolicyScope::Global, "cel", EnvironmentInputs::ALL)
+        .snapshot(
+            RegistryCaller::Platform,
+            &PolicyScope::Global,
+            "cel",
+            EnvironmentInputs::ALL,
+        )
         .await
         .expect("global");
     assert!(global.schemas.is_empty());
     let mrw = schemas
         .snapshot(
+            RegistryCaller::Platform,
             &scope(METRIC_TOKENS),
             "most-restrictive-wins",
             EnvironmentInputs::ALL,
@@ -77,7 +94,12 @@ async fn a_metric_policy_needs_a_served_catalogue_entry_whatever_its_engine() {
     let schemas = schemas(limits());
     for engine in ["cel", "most-restrictive-wins"] {
         let err = schemas
-            .snapshot(&scope(METRIC_OTHER), engine, EnvironmentInputs::ALL)
+            .snapshot(
+                RegistryCaller::Platform,
+                &scope(METRIC_OTHER),
+                engine,
+                EnvironmentInputs::ALL,
+            )
             .await
             .expect_err("unregistered");
         assert!(
@@ -97,6 +119,7 @@ async fn a_metric_policy_needs_a_served_catalogue_entry_whatever_its_engine() {
     );
     let err = CatalogPolicySchemas::new(catalog, limits())
         .snapshot(
+            RegistryCaller::Platform,
             &scope(broken),
             "most-restrictive-wins",
             EnvironmentInputs::ALL,
@@ -137,7 +160,12 @@ async fn each_snapshot_bound_refuses_with_its_own_reason() {
     ];
     for (bounds, expected) in cases {
         let err = schemas(bounds)
-            .snapshot(&scope(METRIC_TOKENS), "cel", EnvironmentInputs::ALL)
+            .snapshot(
+                RegistryCaller::Platform,
+                &scope(METRIC_TOKENS),
+                "cel",
+                EnvironmentInputs::ALL,
+            )
             .await
             .expect_err(expected);
         assert_eq!(reason_of(err), expected);

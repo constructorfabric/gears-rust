@@ -29,7 +29,7 @@ use types_registry_sdk::{
 };
 use uuid::Uuid;
 
-use super::mapper::PrincipalMapper;
+use super::mapper::{PrincipalMapper, RegistryCaller};
 use super::ports::{Operation, Outcome, Plane, QuotaMetrics};
 
 const MAX_STATE_METRICS: usize = 100;
@@ -126,7 +126,10 @@ impl Service {
         let started = Instant::now();
         let result = async {
             check_charge(&request.subjects, &request.items, request.tenant_id)?;
-            let Some(mapped) = self.map_subjects(request.subjects).await? else {
+            let Some(mapped) = self
+                .map_subjects(RegistryCaller::Platform, request.subjects)
+                .await?
+            else {
                 self.metrics.record_overhead_ms(elapsed_ms(started));
                 return Ok((
                     QuotaDecision::denied(DenialReason::PrincipalNotMapped),
@@ -167,7 +170,10 @@ impl Service {
         let started = Instant::now();
         let result = async {
             check_charge(&request.subjects, &request.items, request.tenant_id)?;
-            let Some(mapped) = self.map_subjects(request.subjects).await? else {
+            let Some(mapped) = self
+                .map_subjects(RegistryCaller::Platform, request.subjects)
+                .await?
+            else {
                 self.metrics.record_overhead_ms(elapsed_ms(started));
                 return Ok((
                     LeaseOutcome::Denied {
@@ -285,7 +291,8 @@ impl Service {
         let started = Instant::now();
         let result = async {
             check_state_metrics(&request.metrics)?;
-            self.read_state(request, caller, started).await
+            self.read_state(RegistryCaller::Platform, request, caller, started)
+                .await
         }
         .await;
         self.finish(Operation::QuotaState, Plane::Platform, result)
@@ -314,7 +321,8 @@ impl Service {
                         limit: request.limit,
                         cursor: request.cursor,
                     };
-                    self.read_state(request, None, started).await
+                    self.read_state(RegistryCaller::Request(ctx), request, None, started)
+                        .await
                 }
                 _ => {
                     self.metrics.record_overhead_ms(elapsed_ms(started));
@@ -328,12 +336,16 @@ impl Service {
 
     async fn read_state(
         &self,
+        registry_caller: RegistryCaller<'_>,
         request: PlatformQuotaStateRequest,
         caller: Option<PlatformIdentity>,
         started: Instant,
     ) -> Result<(Page<QuotaState>, Outcome), CanonicalError> {
         check_subject(&request.subject, request.tenant_id, "subject.id")?;
-        let Some(mut mapped) = self.map_subjects(vec![request.subject]).await? else {
+        let Some(mut mapped) = self
+            .map_subjects(registry_caller, vec![request.subject])
+            .await?
+        else {
             self.metrics.record_overhead_ms(elapsed_ms(started));
             return Ok((empty_page(request.limit), Outcome::PrincipalNotMapped));
         };
@@ -369,6 +381,7 @@ impl Service {
     /// Map every subject; `None` when a principal has no quota subject type.
     async fn map_subjects(
         &self,
+        registry_caller: RegistryCaller<'_>,
         inputs: Vec<SubjectInput>,
     ) -> Result<Option<Mapped>, CanonicalError> {
         let mut subjects = Vec::with_capacity(inputs.len());
@@ -382,7 +395,7 @@ impl Service {
                     }
                     let Some(subject_type) = self
                         .mapper
-                        .map(&self.hub, Some(p.subject_type.as_str()))
+                        .map(&self.hub, registry_caller, Some(p.subject_type.as_str()))
                         .await?
                     else {
                         return Ok(None);

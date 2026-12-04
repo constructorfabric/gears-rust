@@ -2,7 +2,9 @@
 
 use async_trait::async_trait;
 use license_resolver_sdk::field;
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_macros::domain_model;
+use toolkit_security::SecurityContext;
 use types_registry_sdk::TypeSchema;
 
 use super::error::DomainError;
@@ -27,6 +29,22 @@ pub enum ContractRegistryError {
     /// The registry could not be reached, or failed for any other reason.
     #[error("types registry is not available: {0}")]
     Unavailable(String),
+
+    /// The registry refused the credential of a request's caller (401 or 403),
+    /// kept as the registry answered it.
+    #[error("types registry refused the caller: {0}")]
+    RefusedCaller(CanonicalError),
+}
+
+/// On whose behalf a lookup asks the registry.
+#[domain_model]
+#[derive(Clone, Copy)]
+pub enum RegistryCaller<'a> {
+    /// A platform-plane check: read through `PlatformTypesRegistryApi`.
+    Platform,
+    /// A tenant-plane check, under its caller's context: read through
+    /// `TypesRegistryApi`, so the registry can authorize the caller.
+    Request(&'a SecurityContext),
 }
 
 /// Resolves registered licensing contract type-schemas.
@@ -44,7 +62,13 @@ pub trait ContractRegistry: Send + Sync {
     /// - [`ContractRegistryError::Unregistered`] — nothing registered under `type_id`.
     /// - [`ContractRegistryError::MalformedTypeId`] — `type_id` is not a GTS type id.
     /// - [`ContractRegistryError::Unavailable`] — the registry could not answer.
-    async fn contract_schema(&self, type_id: &str) -> Result<TypeSchema, ContractRegistryError>;
+    /// - [`ContractRegistryError::RefusedCaller`] — the registry refused a
+    ///   [`RegistryCaller::Request`] caller.
+    async fn contract_schema(
+        &self,
+        caller: RegistryCaller<'_>,
+        type_id: &str,
+    ) -> Result<TypeSchema, ContractRegistryError>;
 }
 
 /// How a check ended. A bounded set, because it is a metric label.
@@ -94,7 +118,7 @@ impl From<&DomainError> for CheckOutcome {
             DomainError::TypesRegistryUnavailable(_) | DomainError::PluginUnavailable { .. } => {
                 Self::Unavailable
             }
-            DomainError::Unauthorized => Self::Unauthorized,
+            DomainError::Unauthorized | DomainError::RegistryRefusedCaller(_) => Self::Unauthorized,
             DomainError::InvalidPluginInstance { .. }
             | DomainError::ContractUnusable { .. }
             | DomainError::Internal(_) => Self::Error,

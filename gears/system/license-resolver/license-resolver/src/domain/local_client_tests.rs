@@ -202,3 +202,90 @@ async fn a_caller_without_a_principal_type_is_not_granted() {
     assert!(!decision.granted);
     assert!(plugin.seen().is_empty());
 }
+
+/// A tenant-plane check reads types-registry as its caller; selecting the plugin
+/// is the platform's, and so is every read of a platform-plane check.
+#[tokio::test]
+async fn the_tenant_plane_reads_the_registry_as_its_caller_and_selects_as_the_platform() {
+    use types_registry_sdk::testing_platform::Call;
+
+    let (hub, discovery) =
+        crate::domain::test_support::counting_hub_with_registry_only(&test_instance_id(), VENDOR);
+    hub.register_scoped::<dyn LicenseResolverPluginClient>(
+        toolkit::client_hub::ClientScope::gts_id(&test_instance_id()),
+        granting_plugin(),
+    );
+    let registry = FakeContractRegistry::with_test_contracts();
+    let callers = registry.callers();
+    let client = client(hub, registry);
+
+    tenant(&client)
+        .is_licensed(caller(Some("user")), IsLicensedRequest::new(model_usage()))
+        .await
+        .expect("tenant-plane check succeeds");
+
+    let seen = callers.lock().unwrap().clone();
+    assert!(!seen.is_empty());
+    assert!(
+        seen.iter().all(|c| *c == Some(Uuid::from_u128(7))),
+        "every contract read is the caller's: {seen:?}"
+    );
+    assert_eq!(
+        discovery.platform_calls(Call::List),
+        1,
+        "selection is the platform's"
+    );
+    assert!(discovery.caller_contexts(Call::List).is_empty());
+
+    callers.lock().unwrap().clear();
+    platform(&client)
+        .is_licensed(
+            PlatformSecurityContext::outbound_marker(),
+            public(conforming_request()),
+        )
+        .await
+        .expect("platform-plane check succeeds");
+    let seen = callers.lock().unwrap().clone();
+    assert!(!seen.is_empty());
+    assert!(seen.iter().all(Option::is_none), "{seen:?}");
+}
+
+/// The registry's refusal of a tenant-plane caller reaches that caller as the
+/// registry answered it, 401 or 403, as other gears return it; no backend is
+/// asked.
+#[tokio::test]
+async fn a_registry_refusal_of_the_tenant_caller_is_returned_unchanged() {
+    for refusal in [
+        RegistryResource::permission_denied()
+            .with_reason("FORBIDDEN")
+            .create(),
+        CanonicalError::unauthenticated()
+            .with_reason("TOKEN_EXPIRED")
+            .create(),
+    ] {
+        let plugin = MockPlugin::granting();
+        let client = client(
+            hub_with_registry_and_plugin(
+                &test_instance_id(),
+                VENDOR,
+                plugin.clone() as Arc<dyn LicenseResolverPluginClient>,
+            ),
+            FakeContractRegistry::with_test_contracts().refusing_requests(refusal.clone()),
+        );
+
+        let err = tenant(&client)
+            .is_licensed(caller(Some("user")), IsLicensedRequest::new(model_usage()))
+            .await
+            .expect_err("refused");
+
+        assert_eq!(
+            Problem::from(err).status,
+            Problem::from(refusal).status,
+            "the registry's status reaches the caller"
+        );
+        assert!(plugin.seen().is_empty());
+    }
+}
+
+#[toolkit_canonical_errors::resource_error(gts_id!("cf.core.types_registry.entity.v1~"))]
+struct RegistryResource;

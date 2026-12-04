@@ -15,10 +15,10 @@ use toolkit::client_hub::ClientHub;
 use toolkit_canonical_errors::{CanonicalError, FieldViolation};
 use toolkit_macros::domain_model;
 use toolkit_odata::filter::{FieldKind, FilterField};
-use toolkit_security::PlatformSecurityContext;
+use toolkit_security::{PlatformSecurityContext, SecurityContext};
 use types_registry_sdk::{
     EntityField, FieldSelection, LifecycleStatus, PlatformTypesRegistryApi,
-    PlatformTypesRegistryApiExt, ReadOptions, TypeSchema,
+    PlatformTypesRegistryApiExt, ReadOptions, TypeSchema, TypesRegistryApi, TypesRegistryApiExt,
 };
 
 use super::error::DomainError;
@@ -198,7 +198,19 @@ pub fn conditions_schema(terms: &GrantTerms, seen: &Schemas) -> Option<Value> {
     }))
 }
 
-/// Resolves type ids through types-registry at write time.
+/// Whose read of the types registry a lookup is: the gear's own at start, or a
+/// request's under the caller's context.
+#[derive(Clone, Copy)]
+enum Caller<'a> {
+    Platform,
+    Request(&'a SecurityContext),
+}
+
+/// Resolves type ids through types-registry at write time: a request's
+/// lookups through `TypesRegistryApi` under the caller's context, so the
+/// registry can authorize that caller; the start check through
+/// `PlatformTypesRegistryApi`. Both clients are consumed contracts, resolved
+/// from the hub per call.
 #[domain_model]
 pub struct TypeResolver {
     hub: Arc<ClientHub>,
@@ -212,50 +224,76 @@ impl TypeResolver {
 
     async fn schema(
         &self,
+        ctx: &SecurityContext,
         type_id: &str,
         seen: &mut Schemas,
     ) -> Result<Option<TypeSchema>, DomainError> {
         if let Some(schema) = seen.get(type_id) {
             return Ok(schema.clone());
         }
-        let schema = self.fetch(type_id).await?;
+        let schema = self.fetch(Caller::Request(ctx), type_id).await?;
         seen.insert(type_id.to_owned(), schema.clone());
         Ok(schema)
     }
 
-    async fn fetch(&self, type_id: &str) -> Result<Option<TypeSchema>, DomainError> {
-        Ok(match self.lookup(type_id).await? {
+    async fn fetch(
+        &self,
+        caller: Caller<'_>,
+        type_id: &str,
+    ) -> Result<Option<TypeSchema>, DomainError> {
+        Ok(match self.lookup(caller, type_id).await? {
             Lookup::Found(schema) => Some(*schema),
             Lookup::Unregistered | Lookup::Malformed(_) => None,
         })
     }
 
-    async fn lookup(&self, type_id: &str) -> Result<Lookup, DomainError> {
+    async fn lookup(&self, caller: Caller<'_>, type_id: &str) -> Result<Lookup, DomainError> {
+        let unavailable = |e: &dyn std::fmt::Display| {
+            DomainError::DependencyUnavailable(format!("types-registry: {e}"))
+        };
         let id = match GtsTypeId::try_new(type_id) {
             Ok(id) => id,
             Err(e) => return Ok(Lookup::Malformed(e.to_string())),
         };
-        let registry = self
-            .hub
-            .get::<dyn PlatformTypesRegistryApi>()
-            .map_err(|e| DomainError::DependencyUnavailable(format!("types-registry: {e}")))?;
         let options = ReadOptions::new().with_projection(FieldSelection::with(&[
             EntityField::Content,
             EntityField::ResolvedSchema,
             EntityField::EffectiveTraits,
         ]));
-        match registry
-            .get_type_schema(&PlatformSecurityContext::outbound_marker(), &id, options)
-            .await
-        {
+        let read = match caller {
+            Caller::Platform => {
+                let registry = self
+                    .hub
+                    .get::<dyn PlatformTypesRegistryApi>()
+                    .map_err(|e| unavailable(&e))?;
+                registry
+                    .get_type_schema(&PlatformSecurityContext::outbound_marker(), &id, options)
+                    .await
+            }
+            Caller::Request(ctx) => {
+                let registry = self
+                    .hub
+                    .get::<dyn TypesRegistryApi>()
+                    .map_err(|e| unavailable(&e))?;
+                registry.get_type_schema(ctx, &id, options).await
+            }
+        };
+        match read {
             Ok(schema) if schema.lifecycle_status != LifecycleStatus::Deleted => {
                 Ok(Lookup::Found(Box::new(schema)))
             }
             Ok(_) | Err(CanonicalError::NotFound { .. }) => Ok(Lookup::Unregistered),
             Err(CanonicalError::InvalidArgument { detail, .. }) => Ok(Lookup::Malformed(detail)),
-            Err(e) => Err(DomainError::DependencyUnavailable(format!(
-                "types-registry: {e}"
-            ))),
+            // The registry refused a request's caller: its refusal, not an outage.
+            Err(CanonicalError::Unauthenticated { .. }) if matches!(caller, Caller::Request(_)) => {
+                Err(DomainError::Unauthenticated)
+            }
+            Err(CanonicalError::PermissionDenied { .. })
+                if matches!(caller, Caller::Request(_)) =>
+            {
+                Err(DomainError::PermissionDenied)
+            }
+            Err(e) => Err(unavailable(&e)),
         }
     }
 
@@ -266,7 +304,7 @@ impl TypeResolver {
     /// The first missing type, or a registry fault.
     pub async fn ensure_registered(&self, types: &[GtsTypeId]) -> Result<(), DomainError> {
         for t in types {
-            if self.fetch(t.as_ref()).await?.is_none() {
+            if self.fetch(Caller::Platform, t.as_ref()).await?.is_none() {
                 return Err(DomainError::Internal(format!(
                     "type '{t}' named by the evaluator is not registered"
                 )));
@@ -282,6 +320,7 @@ impl TypeResolver {
     /// A registry fault.
     pub async fn validate_terms(
         &self,
+        ctx: &SecurityContext,
         field: &str,
         terms: &GrantTerms,
         violations: &mut Vec<FieldViolation>,
@@ -291,6 +330,7 @@ impl TypeResolver {
         let subject_field = format!("{field}.subject_type");
         let resource = self
             .derived(
+                ctx,
                 &resource_field,
                 terms.resource.gts_type.as_ref(),
                 <LicenseResourceV1<()> as GtsSchema>::TYPE_ID,
@@ -300,6 +340,7 @@ impl TypeResolver {
             .await?;
         let subject = self
             .derived(
+                ctx,
                 &subject_field,
                 terms.subject_type.as_ref(),
                 <LicenseSubjectV1<()> as GtsSchema>::TYPE_ID,
@@ -342,13 +383,14 @@ impl TypeResolver {
     /// A registry fault.
     pub async fn validate_subject_of(
         &self,
+        ctx: &SecurityContext,
         field: &str,
         subject_type: &GtsTypeId,
         named: &GtsTypeId,
         violations: &mut Vec<FieldViolation>,
         seen: &mut Schemas,
     ) -> Result<(), DomainError> {
-        if self.schema(named.as_ref(), seen).await?.is_none() {
+        if self.schema(ctx, named.as_ref(), seen).await?.is_none() {
             violations.push(FieldViolation::new(
                 field,
                 format!("type '{named}' is not registered"),
@@ -375,12 +417,14 @@ impl TypeResolver {
     /// or an object that does not serialize.
     pub async fn validate_check(
         &self,
+        ctx: &SecurityContext,
         subject: &Subject,
         resource: &Resource,
         violations: &mut Vec<FieldViolation>,
     ) -> Result<(), DomainError> {
         let resource_contract = self
             .contract(
+                ctx,
                 field::RESOURCE_TYPE_FIELD,
                 resource.gts_type.as_ref(),
                 <LicenseResourceV1<()> as GtsSchema>::TYPE_ID,
@@ -389,6 +433,7 @@ impl TypeResolver {
             .await?;
         let subject_contract = self
             .contract(
+                ctx,
                 field::SUBJECT_TYPE_FIELD,
                 subject.gts_type.as_ref(),
                 <LicenseSubjectV1<()> as GtsSchema>::TYPE_ID,
@@ -420,6 +465,7 @@ impl TypeResolver {
     /// violation.
     async fn contract(
         &self,
+        ctx: &SecurityContext,
         type_field: &str,
         type_id: &str,
         base: &str,
@@ -429,7 +475,7 @@ impl TypeResolver {
             violations.push(FieldViolation::new(type_field, description, reason));
             Ok(None)
         };
-        let contract = match self.lookup(type_id).await? {
+        let contract = match self.lookup(Caller::Request(ctx), type_id).await? {
             Lookup::Found(contract) => *contract,
             Lookup::Unregistered => {
                 return violation(
@@ -461,13 +507,14 @@ impl TypeResolver {
 
     async fn derived(
         &self,
+        ctx: &SecurityContext,
         field: &str,
         type_id: &str,
         base: &str,
         violations: &mut Vec<FieldViolation>,
         seen: &mut Schemas,
     ) -> Result<Option<TypeSchema>, DomainError> {
-        let Some(schema) = self.schema(type_id, seen).await? else {
+        let Some(schema) = self.schema(ctx, type_id, seen).await? else {
             violations.push(FieldViolation::new(
                 field,
                 format!("type '{type_id}' is not registered"),

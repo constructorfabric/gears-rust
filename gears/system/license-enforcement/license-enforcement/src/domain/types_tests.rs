@@ -50,7 +50,13 @@ async fn conditions_address_the_subject_and_resource_contracts() {
     let terms = crate::test_support::terms();
     let (mut violations, mut seen) = (Vec::new(), Schemas::new());
     resolver
-        .validate_terms("g", &terms, &mut violations, &mut seen)
+        .validate_terms(
+            &crate::test_support::ctx(uuid::Uuid::new_v4()),
+            "g",
+            &terms,
+            &mut violations,
+            &mut seen,
+        )
         .await
         .unwrap();
     assert!(violations.is_empty(), "{violations:?}");
@@ -82,7 +88,11 @@ async fn an_unusable_admitted_subjects_trait_is_internal() {
 
     let hub = Arc::new(ClientHub::new());
     crate::test_support::registry().install(&hub);
-    let Lookup::Found(mut resource) = TypeResolver::new(hub).lookup(RESOURCE).await.unwrap() else {
+    let Lookup::Found(mut resource) = TypeResolver::new(hub)
+        .lookup(Caller::Platform, RESOURCE)
+        .await
+        .unwrap()
+    else {
         panic!("{RESOURCE} is registered");
     };
     let user = GtsTypeId::new(USER);
@@ -98,3 +108,101 @@ async fn an_unusable_admitted_subjects_trait_is_internal() {
         ));
     }
 }
+
+#[tokio::test]
+async fn requests_read_as_the_caller_and_the_start_check_as_the_platform() {
+    use types_registry_sdk::testing_platform::Call;
+
+    let registry = crate::test_support::registry();
+    let hub = Arc::new(ClientHub::new());
+    registry.install(&hub);
+    let resolver = TypeResolver::new(hub);
+    let caller = crate::test_support::ctx(uuid::Uuid::new_v4());
+    let terms = crate::test_support::terms();
+    let (mut violations, mut seen) = (Vec::new(), Schemas::new());
+    resolver
+        .validate_terms(&caller, "g", &terms, &mut violations, &mut seen)
+        .await
+        .unwrap();
+    assert!(violations.is_empty(), "{violations:?}");
+    let contexts = registry.caller_contexts(Call::BatchGet);
+    assert!(!contexts.is_empty());
+    assert!(
+        contexts
+            .iter()
+            .all(|c| c.subject_id() == caller.subject_id()
+                && c.subject_tenant_id() == caller.subject_tenant_id())
+    );
+    assert_eq!(registry.platform_calls(Call::BatchGet), 0);
+
+    resolver
+        .ensure_registered(std::slice::from_ref(&terms.subject_type))
+        .await
+        .unwrap();
+    assert_eq!(registry.platform_calls(Call::BatchGet), 1);
+}
+
+#[tokio::test]
+async fn a_refused_request_is_the_callers_refusal_not_an_outage() {
+    use types_registry_sdk::testing_platform::{Call, Fault};
+
+    let registry = crate::test_support::registry();
+    let hub = Arc::new(ClientHub::new());
+    registry.install(&hub);
+    let resolver = TypeResolver::new(hub);
+    let caller = crate::test_support::ctx(uuid::Uuid::new_v4());
+    let terms = crate::test_support::terms();
+    let denied = || {
+        RegistryResource::permission_denied()
+            .with_reason("FORBIDDEN")
+            .create()
+    };
+    let unauthenticated = CanonicalError::unauthenticated()
+        .with_reason("TOKEN_EXPIRED")
+        .create();
+    for (refusal, is_expected) in [
+        (
+            denied(),
+            (|e: &DomainError| matches!(e, DomainError::PermissionDenied))
+                as fn(&DomainError) -> bool,
+        ),
+        (unauthenticated, |e| {
+            matches!(e, DomainError::Unauthenticated)
+        }),
+    ] {
+        registry.inject(Fault::on(Call::BatchGet).first(1).fail(refusal));
+        let (mut violations, mut seen) = (Vec::new(), Schemas::new());
+        let err = resolver
+            .validate_terms(&caller, "g", &terms, &mut violations, &mut seen)
+            .await
+            .expect_err("refused");
+        assert!(is_expected(&err), "{err:?}");
+    }
+
+    registry.inject(Fault::on(Call::BatchGet).first(1).fail(denied()));
+    let err = resolver
+        .ensure_registered(std::slice::from_ref(&terms.subject_type))
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(err, DomainError::DependencyUnavailable(_)),
+        "{err:?}"
+    );
+}
+
+/// A refused credential answers 401 with the listener's token.
+#[test]
+fn an_unauthenticated_caller_is_a_401() {
+    use toolkit_canonical_errors::Problem;
+
+    let problem = serde_json::to_value(Problem::from(CanonicalError::from(
+        DomainError::Unauthenticated,
+    )))
+    .expect("json");
+    assert_eq!(problem["status"], 401, "{problem}");
+    assert_eq!(problem["context"]["reason"], "AUTHN_FAILED", "{problem}");
+}
+
+/// The registry's own resource, for a refusal the fake registry answers.
+#[toolkit_canonical_errors::resource_error(gts_id!("cf.core.types_registry.entity.v1~"))]
+struct RegistryResource;

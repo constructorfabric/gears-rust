@@ -25,7 +25,8 @@ use types_registry_sdk::{GtsTypeSchema, LifecycleStatus, Ownership, TypeSchema};
 use uuid::Uuid;
 
 use super::ports::{
-    CheckOutcome, ContractRegistry, ContractRegistryError, LicenseMetrics, ViolationKind,
+    CheckOutcome, ContractRegistry, ContractRegistryError, LicenseMetrics, RegistryCaller,
+    ViolationKind,
 };
 pub use crate::test_contracts::{
     ADMIN_SUBJECT, BARE_RESOURCE, MODEL_USAGE_RESOURCE, OPERATOR_PRINCIPAL, PRINCIPAL_BASE,
@@ -113,6 +114,10 @@ pub struct FakeContractRegistry {
     contracts: HashMap<String, GtsTypeSchema>,
     always_fails: Option<FailureKind>,
     calls: AtomicUsize,
+    /// The subject of every lookup's caller, `None` for the platform.
+    callers: Arc<Mutex<Vec<Option<Uuid>>>>,
+    /// The refusal answered to every request's caller.
+    refuses_requests: Option<toolkit_canonical_errors::CanonicalError>,
 }
 
 impl FakeContractRegistry {
@@ -154,12 +159,38 @@ impl FakeContractRegistry {
     pub fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
+
+    /// Answers every request's caller with `refusal`; the platform still reads.
+    #[must_use]
+    pub fn refusing_requests(mut self, refusal: toolkit_canonical_errors::CanonicalError) -> Self {
+        self.refuses_requests = Some(refusal);
+        self
+    }
+
+    /// The callers of the lookups, kept past the registry's move into a
+    /// service: the subject id of a request's caller, `None` for the platform.
+    #[must_use]
+    pub fn callers(&self) -> Arc<Mutex<Vec<Option<Uuid>>>> {
+        Arc::clone(&self.callers)
+    }
 }
 
 #[async_trait]
 impl ContractRegistry for FakeContractRegistry {
-    async fn contract_schema(&self, type_id: &str) -> Result<TypeSchema, ContractRegistryError> {
+    async fn contract_schema(
+        &self,
+        caller: RegistryCaller<'_>,
+        type_id: &str,
+    ) -> Result<TypeSchema, ContractRegistryError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        let request = match caller {
+            RegistryCaller::Platform => None,
+            RegistryCaller::Request(ctx) => Some(ctx.subject_id()),
+        };
+        self.callers.lock().expect("callers").push(request);
+        if let (Some(refusal), Some(_)) = (&self.refuses_requests, request) {
+            return Err(ContractRegistryError::RefusedCaller(refusal.clone()));
+        }
         match self.always_fails {
             Some(FailureKind::Malformed) => {
                 return Err(ContractRegistryError::MalformedTypeId(

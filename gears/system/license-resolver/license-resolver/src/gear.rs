@@ -18,8 +18,11 @@ use crate::infra::{GtsContractRegistry, metrics};
 ///
 /// The runtime publishes the SDK's declarations — the licensing base types and
 /// the `LicenseResolverPluginSpecV1` schema — before `init`. The registry is
-/// consumed, not linked: `PlatformTypesRegistryApi` is the registry's own local
-/// client where it runs in this process, and its REST client otherwise.
+/// consumed, not linked: each contract is the registry's own local client where
+/// it runs in this process, and its REST client otherwise. A tenant-plane check
+/// reads contracts and the principal type through `TypesRegistryApi` under its
+/// caller's context; a platform-plane check and plugin selection read through
+/// `PlatformTypesRegistryApi`.
 ///
 /// Both public contracts are `#[toolkit::contract]`s served by one
 /// [`LicenseResolverLocalClient`]: `provides` wires it into `ClientHub` for each,
@@ -29,6 +32,7 @@ use crate::infra::{GtsContractRegistry, metrics};
 /// The gear always wires them `Local`: a remote `clients.provides` entry for
 /// either is a boot error ([`refuse_remote_wiring`]).
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "license-resolver",
     capabilities = [rest],

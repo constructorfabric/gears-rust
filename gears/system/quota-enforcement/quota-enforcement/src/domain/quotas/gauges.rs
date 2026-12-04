@@ -25,6 +25,7 @@ use crate::domain::error::DomainError;
 use crate::domain::ports::coordination::{LeaderWork, LeaderWorkFuture};
 use crate::domain::ports::lifecycle_gauges::{LifecycleCounts, LifecycleGaugeSink};
 use crate::domain::ports::metrics::ValidationReason;
+use crate::domain::ports::type_registry::RegistryCaller;
 
 const LOG_TARGET: &str = "qe.lifecycle_gauges";
 
@@ -128,7 +129,10 @@ impl LifecycleGaugeRefresher {
         // the two gauges that read its type.
         let loaded = self
             .catalog
-            .load(counts.by_metric.keys().map(MetricId::as_gts))
+            .load(
+                RegistryCaller::Platform,
+                counts.by_metric.keys().map(MetricId::as_gts),
+            )
             .await;
         if let Err(error) = &loaded {
             tracing::warn!(
