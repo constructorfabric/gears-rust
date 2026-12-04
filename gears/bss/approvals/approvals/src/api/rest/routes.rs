@@ -17,17 +17,24 @@ use crate::api::rest::dto::{InboxCountsDto, InboxUnitDto, InboxUnitListDto};
 
 const TAG: &str = "Approval units";
 
-/// The one field the inbox list's `$orderby` takes: `submitted_at`.
+/// The fields the inbox list's `$orderby` takes, one at a time, ascending or descending. The
+/// door reads the order in [`crate::domain::query::prepare_list`]; this type publishes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum InboxOrderField {
+    /// `(submitted_at, id)`.
     SubmittedAt,
+    /// `(escalates_at, submitted_at, id)`, a null `escalates_at` last in both directions.
+    EscalatesAt,
 }
 
 impl FilterField for InboxOrderField {
-    const FIELDS: &'static [Self] = &[Self::SubmittedAt];
+    const FIELDS: &'static [Self] = &[Self::SubmittedAt, Self::EscalatesAt];
 
     fn name(&self) -> &'static str {
-        "submitted_at"
+        match self {
+            Self::SubmittedAt => "submitted_at",
+            Self::EscalatesAt => "escalates_at",
+        }
     }
 
     fn kind(&self) -> toolkit_odata::filter::FieldKind {
@@ -35,9 +42,17 @@ impl FilterField for InboxOrderField {
     }
 
     fn from_name(name: &str) -> Option<Self> {
-        (name == "submitted_at").then_some(Self::SubmittedAt)
+        Self::FIELDS
+            .iter()
+            .copied()
+            .find(|field| field.name() == name)
     }
 }
+
+/// `q` on the list and the counts.
+const Q_DESCRIPTION: &str = "Free-text search: keeps a unit whose snapshot has a string value \
+     containing this text, case-insensitively. Trimmed; empty is absent; at most 200 characters \
+     (400 INVALID_QUERY_PARAMS). Submitter and voter names are not searched";
 
 /// `If-None-Match` on the list and the counts (AP-D-10). A match is 304; the header is optional.
 fn if_none_match() -> ParamSpec {
@@ -103,15 +118,20 @@ fn list_route(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
         .description(
             "One page of approval units from every configured BSS gear, merged by submitted_at \
              and then the unit id, in the same direction. The default order is newest first. \
-             `limit` defaults to 50 and is clamped at 200. A cursor carries its order and its \
-             narrowing, so a continuation sends no `$orderby`. `impact=false` skips the live \
-             impact.              `sources` names each configured gear as ok, forbidden or unavailable. A forbidden \
+             `$orderby=escalates_at` (asc or desc) merges by escalates_at, then submitted_at, \
+             then the unit id, all in the asked direction, with every unit whose escalates_at is \
+             null last in both directions. `q` keeps the units whose snapshot has a string value \
+             containing it, case-insensitively, in the page and in the counts. \
+             `limit` defaults to 50 and is clamped at 200. A cursor carries its sort, its order \
+             and its narrowing (`q` included), so a continuation sends no `$orderby` and the \
+             same `q`. `impact=false` skips the live impact. `sources` names each configured gear as ok, forbidden or unavailable. A forbidden \
              gear's units are omitted. A gear that does not answer is unavailable and omitted; \
              the page still answers the gears that did. A cursor records a gear that was \
              unavailable when it was cut, and a continuation keeps that gear omitted. `total` \
              on the counts counts the readable gears only. Refusals: 400 ORDER_WITH_CURSOR when \
              `$orderby` is sent with a cursor; 400 FILTER_MISMATCH when the narrowing changed; \
-             400 for a cursor or an order that does not read; 403 when every gear forbids the \
+             400 INVALID_QUERY_PARAMS for a `q` longer than 200 characters; 400 for a cursor or \
+             an order that does not read; 403 when every gear forbids the \
              caller; 503 SOURCE_UNAVAILABLE when every gear did not answer. A matching \
              If-None-Match is 304 with an empty body; the 200 carries a weak ETag of its JSON, \
              `sources` included, and Cache-Control private, no-cache (AP-D-10).",
@@ -138,6 +158,7 @@ fn list_route(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
             "Price book id; products treats it as empty",
             "string",
         )
+        .query_param_typed("q", false, Q_DESCRIPTION, "string")
         .query_param_typed(
             "limit",
             false,
@@ -171,7 +192,7 @@ fn counts_route(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
         .operation_id("bss_approvals.count_approval_units")
         .summary("count_approval_units")
         .description(
-            "The list's narrowing, summed over the gears the caller can read: by_state, by_kind \
+            "The list's narrowing, `q` included, summed over the gears the caller can read: by_state, by_kind \
              and total. Every state and every kind is named, 0 when none. total counts the \
              readable gears only. `sources` names each gear as ok, forbidden or unavailable. A \
              forbidden or unavailable gear is omitted from the sum. Refusals: 400 for a query \
@@ -202,6 +223,7 @@ fn counts_route(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
             "Price book id; products treats it as empty",
             "string",
         )
+        .query_param_typed("q", false, Q_DESCRIPTION, "string")
         .param(if_none_match())
         .handler(handlers::count_units)
         .json_response_with_schema::<InboxCountsDto>(openapi, StatusCode::OK, "Summed counts")
