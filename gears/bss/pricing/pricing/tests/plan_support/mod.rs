@@ -42,6 +42,8 @@ struct SkuResource;
 
 /// Who a registry call was made as: subject id, subject type, and the tenant it asked for.
 pub type Caller = (Uuid, Option<String>, Uuid);
+/// Products' `sku:service_read` grants: each a principal and the tenant it is granted at.
+pub type ServiceGrants = std::collections::BTreeSet<(Uuid, Uuid)>;
 /// One SKU as the catalog answers it.
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -88,6 +90,15 @@ pub struct Catalog {
     /// Opt-in: a `release` waits this many milliseconds before it answers (a slow Products).
     /// Zero (the default) answers at once.
     pub stall_releases_ms: AtomicU64,
+    /// Opt-in: Products' `sku:service_read` grants, each a principal and the tenant it is
+    /// granted at (products P-D-283). When set, a SKU read applies Products' owner check: a
+    /// caller of another tenant than the one named is 403 `REFERENCE_OWNER_MISMATCH`, except a
+    /// platform service subject on a SKU-head read, which reads when it holds the grant at the
+    /// named tenant and is Products' 403 when it does not. Unset (the default) checks no tenant.
+    pub service_readers: Mutex<Option<ServiceGrants>>,
+    /// Who each `sku_for_write` call was made as: subject id, subject type and the tenant asked
+    /// for, in call order.
+    pub sku_readers: Mutex<Vec<Caller>>,
 }
 impl Catalog {
     /// Arm the dated reads (see `versions`) and add one published version of a declared SKU.
@@ -146,6 +157,11 @@ impl Catalog {
     pub fn readers(&self, principals: impl IntoIterator<Item = Uuid>) {
         *self.readers.lock().unwrap() = Some(principals.into_iter().collect());
     }
+    /// Products grants `sku:service_read` to these principals at these tenants from now on, and
+    /// checks the tenant of every SKU read (see `service_readers`).
+    pub fn service_readers(&self, grants: impl IntoIterator<Item = (Uuid, Uuid)>) {
+        *self.service_readers.lock().unwrap() = Some(grants.into_iter().collect());
+    }
     /// Only these principals may reserve, confirm or release from now on (products `reference`).
     pub fn referencers(&self, principals: impl IntoIterator<Item = Uuid>) {
         *self.referencers.lock().unwrap() = Some(principals.into_iter().collect());
@@ -172,9 +188,48 @@ impl Catalog {
                 .create())
         })
     }
-    /// Products' 403 for a caller without products `read`, when the opt-in set is armed.
-    fn read_denied(&self, ctx: &SecurityContext) -> Result<(), CanonicalError> {
+    /// Products' owner check of a SKU read, when `service_readers` is armed (products P-D-283):
+    /// `None` for a caller of the named tenant, whose grants decide. A platform service subject
+    /// of another tenant on a SKU-head read (`head`) is judged on `sku:service_read` at the named
+    /// tenant; any other caller of another tenant is `REFERENCE_OWNER_MISMATCH`.
+    fn owner_check(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        head: bool,
+    ) -> Option<Result<(), CanonicalError>> {
+        let grants = self.service_readers.lock().unwrap();
+        let grants = grants.as_ref()?;
+        if tenant == ctx.subject_tenant_id() {
+            return None;
+        }
+        let service = ctx
+            .subject_type()
+            .is_some_and(|t| bss_pricing::authz::SERVICE_SUBJECT_TYPES.contains(&t));
+        Some(if !(head && service) {
+            Err(SkuResource::permission_denied()
+                .with_reason("REFERENCE_OWNER_MISMATCH")
+                .create())
+        } else if grants.contains(&(ctx.subject_id(), tenant)) {
+            Ok(())
+        } else {
+            Err(SkuResource::permission_denied()
+                .with_reason("SKU_SERVICE_READ_DENIED")
+                .create())
+        })
+    }
+    /// Products' 403 for a caller without products `read`, when the opt-in set is armed, after
+    /// its system-subject rule and its owner check (`owner_check`, `head` as there).
+    fn read_denied(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        head: bool,
+    ) -> Result<(), CanonicalError> {
         if let Some(verdict) = self.system_subject(ctx) {
+            return verdict;
+        }
+        if let Some(verdict) = self.owner_check(ctx, tenant, head) {
             return verdict;
         }
         let readers = self.readers.lock().unwrap();
@@ -353,7 +408,12 @@ impl ReferenceRegistryV1 for Catalog {
         }
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.read_denied(ctx)?;
+        self.sku_readers.lock().unwrap().push((
+            ctx.subject_id(),
+            ctx.subject_type().map(str::to_owned),
+            tenant,
+        ));
+        self.read_denied(ctx, tenant, true)?;
         if self.down.load(Ordering::SeqCst) {
             return Err(Self::unavailable());
         }
@@ -405,7 +465,7 @@ impl ReferenceRegistryV1 for Catalog {
             ctx.subject_type().map(str::to_owned),
             tenant,
         ));
-        self.read_denied(ctx)?;
+        self.read_denied(ctx, tenant, false)?;
         if self.down.load(Ordering::SeqCst) {
             return Err(Self::unavailable());
         }

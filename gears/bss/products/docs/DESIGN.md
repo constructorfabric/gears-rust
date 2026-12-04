@@ -391,7 +391,8 @@ idempotency column; reserve also deduplicates live logical references independen
 Permissions deny by default: `products:read` covers scoped reads, `products:author` draft/category and
 reference mutations, the draft delete, the usage-type picker and orphan recovery, `products:submit` lifecycle proposals and withdrawal,
 `products:approve` decisions, and `products:settings` approval-policy writes and reads. A derived usage type is the
-resource `derived_usage_type` with one permission, `author`, for its two writes; its reads take `sku:read` (P-D-231, O-3). Reference operations also
+resource `derived_usage_type` with one permission, `author`, for its two writes; its reads take `sku:read` (P-D-231, O-3). `sku:service_read`
+is a platform service principal's read of SKU heads in another tenant through the in-process registry (P-D-283). Reference operations also
 check the authenticated owner gear; operator force-release requires explicit operator authorization and
 reason. SoD and submitter checks apply in the domain regardless of grants (spec §6, §7.3).
 
