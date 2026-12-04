@@ -125,7 +125,7 @@ mod tests {
         let map = HashMap::new();
         let result = map_citation_ids(vec![web_citation()], &map);
         assert_eq!(result.len(), 1);
-        assert!(matches!(result[0].source, CitationSource::Web));
+        assert_eq!(result[0].source, CitationSource::Web);
     }
 
     #[test]
@@ -166,9 +166,9 @@ mod tests {
         ];
         let result = map_citation_ids(citations, &map);
         assert_eq!(result.len(), 2); // known file + web
-        assert!(matches!(result[0].source, CitationSource::File));
+        assert_eq!(result[0].source, CitationSource::File);
         assert_eq!(result[0].attachment_id.as_deref(), Some(&*uuid.to_string()));
         assert_eq!(result[0].title, "known.pdf");
-        assert!(matches!(result[1].source, CitationSource::Web));
+        assert_eq!(result[1].source, CitationSource::Web);
     }
 }

@@ -45,7 +45,7 @@ pub struct EventType {
     pub data_schema: serde_json::Value,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsumerGroup {
     pub id: ConsumerGroupId,
     pub tenant: Uuid,
@@ -100,7 +100,7 @@ pub struct PartitionRange {
     pub limit: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopicSegment {
     pub topic: String,
     pub partition: u32,
@@ -192,7 +192,7 @@ pub enum ResetScope<'a> {
 ///
 /// This is a plain domain type with no serde derives - construct it via field init. Each
 /// backend owns its own (de)serialization.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
     pub id: Uuid,
     pub event_type: GtsTypeId,
@@ -299,7 +299,7 @@ pub(crate) fn resolve_partition_input(
 /// Chain metadata a backend record can carry. The broker's backend conversions never set it
 /// and the plugins do not store it; a publish carries [`EventMeta`](crate::gts::EventMeta)
 /// instead.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProducerMeta {
     pub version: u8,
     pub producer: Option<uuid::Uuid>,

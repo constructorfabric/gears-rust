@@ -129,7 +129,7 @@ pub struct ChatCleanupEvent {
 /// reads this payload to know exactly which message range to summarize.
 /// `system_request_id` is generated once and reused across retries.
 #[domain_model]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadSummaryTaskPayload {
     pub tenant_id: Uuid,
     pub chat_id: Uuid,

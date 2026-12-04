@@ -112,5 +112,5 @@ fn metadata_dimension_returns_key_bind_and_map_subscript() {
     let key = MetadataKey::new("region").unwrap();
     let (expr, bind) = dimension_select_expr(&AggregationDimension::Metadata(key));
     assert_eq!(expr, "metadata[?]");
-    assert!(matches!(bind, Some(SqlBind::Str(s)) if s == "region"));
+    assert_eq!(bind, Some(SqlBind::Str("region".into())));
 }

@@ -19,7 +19,7 @@ pub enum Cause {
     /// Explicit abort with an optional caller-supplied reason.
     Abort(Option<String>),
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Phase {
     Forward,
     Stopping(Cause),
@@ -28,7 +28,7 @@ enum Phase {
     Reversed(Cause),
 }
 /// A durable instance owns its exact selected input and an independent claim.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Instance {
     /// Step, branch index and phase that identify this instance.
     pub identity: ActivityInstanceId,
@@ -50,7 +50,7 @@ pub struct Instance {
     pub due_at: DateTime<Utc>,
 }
 /// Unified execution data for static stages, per-run expansion and compensation.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExecutionState {
     /// Contract that defines the stages, templates and retry policies of the run.
     pub contract: ExecutionContract,

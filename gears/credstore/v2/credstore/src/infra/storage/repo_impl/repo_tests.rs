@@ -899,7 +899,7 @@ async fn heal_by_the_next_write_makes_a_stalled_writers_commit_intent_lost() {
         )
         .await
         .expect("switch_value");
-    assert!(matches!(outcome, IntentCommit::IntentLost), "{outcome:?}");
+    assert_eq!(outcome, IntentCommit::IntentLost);
     let row = repo
         .find_own(
             &AccessScope::for_tenant(tenant),
@@ -1378,7 +1378,7 @@ async fn switch_value_with_a_healed_intent_changes_nothing() {
         )
         .await
         .expect("switch_value");
-    assert!(matches!(outcome, IntentCommit::IntentLost), "{outcome:?}");
+    assert_eq!(outcome, IntentCommit::IntentLost);
 
     let row = repo
         .resolve_for_get(TenantId(tenant), OwnerId(owner), &sref("k"), &[tenant])
@@ -1404,7 +1404,7 @@ async fn insert_active_with_a_healed_intent_changes_nothing() {
         .insert_active(&scope, &new, &attempt)
         .await
         .expect("insert_active");
-    assert!(matches!(outcome, IntentCommit::IntentLost), "{outcome:?}");
+    assert_eq!(outcome, IntentCommit::IntentLost);
     assert!(
         repo.find_own(&scope, TenantId(tenant), OwnerId(owner), &sref("k"))
             .await
@@ -1803,10 +1803,7 @@ async fn verify_delete_branches() {
         .verify_delete(&scope, &key, Some(7))
         .await
         .expect("verify");
-    assert!(
-        matches!(out, DeleteVerification::PreconditionFailed),
-        "{out:?}"
-    );
+    assert_eq!(out, DeleteVerification::PreconditionFailed);
     assert!(row_of(&repo, tenant, id).await.is_some());
     assert!(debt_tasks(&repo).await.is_empty());
 
@@ -1827,7 +1824,7 @@ async fn verify_delete_branches() {
         .verify_delete(&scope, &key, Some(1))
         .await
         .expect("verify");
-    assert!(matches!(out, DeleteVerification::Committed), "{out:?}");
+    assert_eq!(out, DeleteVerification::Committed);
     assert_eq!(purged(&repo).await, [key]);
 }
 
@@ -4008,8 +4005,9 @@ async fn verify_delete_of_a_row_the_scope_does_not_admit_is_not_found_whatever_t
                 .verify_delete(scope, &key, expected_version)
                 .await
                 .expect("verify_delete");
-            assert!(
-                matches!(out, DeleteVerification::NotFound),
+            assert_eq!(
+                out,
+                DeleteVerification::NotFound,
                 "{expected_version:?}: {out:?}"
             );
         }

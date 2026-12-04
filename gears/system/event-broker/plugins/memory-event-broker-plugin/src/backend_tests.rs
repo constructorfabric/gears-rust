@@ -601,21 +601,18 @@ fn query_describes_the_matched_range_as_one_segment() {
         .unwrap();
 
     assert_eq!(
-        format!("{segments:?}"),
-        format!(
-            "{:?}",
-            vec![event_broker_sdk::TopicSegment {
-                topic: topic().to_string(),
-                partition: 0,
-                start_sequence: Sequence::assigned(2),
-                end_sequence: Sequence::assigned(3),
-                start_time: Some(now),
-                end_time: Some(now),
-                segments: vec![
-                    serde_json::json!({ "start_sequence": 2, "end_sequence": 3, "event_count": 2 })
-                ],
-            }]
-        )
+        segments,
+        vec![event_broker_sdk::TopicSegment {
+            topic: topic().to_string(),
+            partition: 0,
+            start_sequence: Sequence::assigned(2),
+            end_sequence: Sequence::assigned(3),
+            start_time: Some(now),
+            end_time: Some(now),
+            segments: vec![
+                serde_json::json!({ "start_sequence": 2, "end_sequence": 3, "event_count": 2 })
+            ],
+        }]
     );
 }
 

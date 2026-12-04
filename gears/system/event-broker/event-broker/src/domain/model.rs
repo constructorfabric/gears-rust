@@ -79,7 +79,7 @@ pub struct Topic {
 /// `domain::backend::to_sdk_event` conversion unchanged, instead of a
 /// second, hand-mirrored envelope type duplicating every field.
 #[domain_model]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub id: Uuid,
     /// The event type this event is an instance of: a GTS **type** identifier,
@@ -136,7 +136,7 @@ impl IngestStamp {
 
 /// Producer chain metadata. Publish-input only; stripped on read.
 #[domain_model]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Meta {
     pub version: i32,
     pub producer_id: Uuid,

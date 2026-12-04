@@ -83,10 +83,10 @@ fn decision_true_require_constraints_empty_returns_error() {
     };
 
     let result = compile_to_access_scope(&response, true, DEFAULT_PROPS);
-    assert!(matches!(
+    assert_eq!(
         result,
         Err(ConstraintCompileError::ConstraintsRequiredButAbsent)
-    ));
+    );
 }
 
 /// DESIGN.md, PEP requirement #7: a NON-empty constraints list containing a
@@ -964,8 +964,9 @@ fn all_empty_scope_flag_matrix_on_the_public_compiler() {
                 with_allow(false),
             ),
         ] {
-            assert!(
-                matches!(result, Err(ConstraintCompileError::ScopeMatchesNothing)),
+            assert_eq!(
+                result,
+                Err(ConstraintCompileError::ScopeMatchesNothing),
                 "{result:?}"
             );
         }
@@ -1007,8 +1008,9 @@ fn absent_constraints_follow_require_constraints_for_both_flags() {
         let err =
             compile_to_access_scope_with_options(&response, true, DEFAULT_PROPS, with_allow(allow))
                 .unwrap_err();
-        assert!(
-            matches!(err, ConstraintCompileError::ConstraintsRequiredButAbsent),
+        assert_eq!(
+            err,
+            ConstraintCompileError::ConstraintsRequiredButAbsent,
             "allow={allow}: {err:?}"
         );
     }
@@ -1021,10 +1023,7 @@ fn absent_constraints_follow_require_constraints_for_both_flags() {
 fn invalid_sibling_is_dropped_and_valid_empty_branch_decides() {
     let empty_and_invalid = respond(vec![empty_tenant_set(), invalid_branch()]);
     let err = compile_to_access_scope(&empty_and_invalid, true, DEFAULT_PROPS).unwrap_err();
-    assert!(
-        matches!(err, ConstraintCompileError::ScopeMatchesNothing),
-        "{err:?}"
-    );
+    assert_eq!(err, ConstraintCompileError::ScopeMatchesNothing, "{err:?}");
     let scope = compile_to_access_scope_with_options(
         &empty_and_invalid,
         true,
@@ -1112,10 +1111,7 @@ fn empty_group_selectors_compile_with_tenant_and_negotiated_capabilities() {
             false,
         )
         .unwrap_err();
-        assert!(
-            matches!(err, ConstraintCompileError::ScopeMatchesNothing),
-            "{err:?}"
-        );
+        assert_eq!(err, ConstraintCompileError::ScopeMatchesNothing, "{err:?}");
         let scope = compile_to_access_scope_with_negotiated_capabilities(
             &response,
             true,

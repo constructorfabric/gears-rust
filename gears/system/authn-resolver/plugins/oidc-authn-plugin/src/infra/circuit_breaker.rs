@@ -277,7 +277,7 @@ mod tests {
                 Err::<(), _>(AuthNError::IdpUnreachable)
             })
             .await;
-        assert!(matches!(first, Err(AuthNError::IdpUnreachable)));
+        assert_eq!(first.unwrap_err(), AuthNError::IdpUnreachable);
         assert_eq!(
             breakers.state_for_host("idp-a.example.com"),
             Some(State::Open)
@@ -349,10 +349,10 @@ mod tests {
     async fn closed_to_open_after_threshold_failures() {
         let b = breakers(2, Duration::from_secs(30));
 
-        assert!(matches!(fail(&b).await, Err(AuthNError::IdpUnreachable)));
+        assert_eq!(fail(&b).await.unwrap_err(), AuthNError::IdpUnreachable);
         assert_eq!(b.state_for_host(HOST), Some(State::Closed));
 
-        assert!(matches!(fail(&b).await, Err(AuthNError::IdpUnreachable)));
+        assert_eq!(fail(&b).await.unwrap_err(), AuthNError::IdpUnreachable);
         assert_eq!(b.state_for_host(HOST), Some(State::Open));
     }
 
@@ -369,7 +369,7 @@ mod tests {
             })
             .await;
 
-        assert!(matches!(result, Err(AuthNError::IdpUnreachable)));
+        assert_eq!(result.unwrap_err(), AuthNError::IdpUnreachable);
         assert_eq!(ran.load(Ordering::Acquire), 0);
     }
 
@@ -416,7 +416,7 @@ mod tests {
         drop(fail(&b).await);
         wait_out_open_period().await;
 
-        assert!(matches!(fail(&b).await, Err(AuthNError::IdpUnreachable)));
+        assert_eq!(fail(&b).await.unwrap_err(), AuthNError::IdpUnreachable);
         assert_eq!(b.state_for_host(HOST), Some(State::Open));
     }
 
@@ -432,7 +432,7 @@ mod tests {
             })
             .await;
 
-        assert!(matches!(probe, Err(AuthNError::SignatureInvalid)));
+        assert_eq!(probe.unwrap_err(), AuthNError::SignatureInvalid);
         assert_eq!(
             b.state_for_host(HOST),
             Some(State::Closed),
@@ -461,7 +461,7 @@ mod tests {
         });
 
         drop(entered_rx.await);
-        assert!(matches!(succeed(&b).await, Err(AuthNError::IdpUnreachable)));
+        assert_eq!(succeed(&b).await.unwrap_err(), AuthNError::IdpUnreachable);
 
         let _released = release_tx.send(());
         assert!(first.await.expect("first probe task should join").is_ok());
