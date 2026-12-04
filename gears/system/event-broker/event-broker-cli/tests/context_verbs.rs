@@ -192,6 +192,15 @@ fn utf8(path: &Path) -> &str {
     text
 }
 
+/// The path as the text inside the JSON string the CLI writes: escaped the
+/// way `serde_json` escapes it, the literal's quotes excluded.
+fn json_path(path: &Path) -> String {
+    let Ok(quoted) = serde_json::to_string(&path.display().to_string()) else {
+        panic!("the path {} does not serialize", path.display());
+    };
+    quoted[1..quoted.len() - 1].to_owned()
+}
+
 #[test]
 fn set_creates_the_file_and_one_context() {
     let dir = temp_dir();
@@ -414,7 +423,7 @@ fn set_never_overwrites_a_file_it_cannot_parse() {
                 r#""resource_type":null,"resource_name":null}}}}"#,
                 "\n"
             ),
-            config.display()
+            json_path(&config)
         )
     );
     assert_eq!(read(&config), before);
@@ -458,7 +467,7 @@ fn use_selects_the_current_context() {
                 r#""resource_name":null}}}}"#,
                 "\n"
             ),
-            config.display()
+            json_path(&config)
         )
     );
     assert_eq!(read(&config), before);
@@ -510,7 +519,7 @@ fn show_reports_each_setting_and_where_it_came_from() {
     write(&dir.path().join("e2e-token"), "e2e-file-token\n");
     write(&dir.path().join("b-token"), "b-file-token\n");
     let env = [("EVENTCTL_CONFIG", utf8(&config))];
-    let e2e_credential = format!("file:{}", dir.path().join("e2e-token").display());
+    let e2e_credential = format!("file:{}", json_path(&dir.path().join("e2e-token")));
     let from_b = format!(
         concat!(
             "{{\"context\":\"b\",\"config\":\"{config}\",",
@@ -520,8 +529,8 @@ fn show_reports_each_setting_and_where_it_came_from() {
             "\"from\":\"identity in context b\"}},",
             "\"output\":{{\"value\":\"json\",\"from\":\"-o\"}}}}\n"
         ),
-        config = config.display(),
-        token = dir.path().join("b-token").display(),
+        config = json_path(&config),
+        token = json_path(&dir.path().join("b-token")),
         subject = B_SUBJECT,
         tenant = B_TENANT,
     );
@@ -540,7 +549,7 @@ fn show_reports_each_setting_and_where_it_came_from() {
                     "\"from\":\"identity in context e2e-a\"}},",
                     "\"output\":{{\"value\":\"json\",\"from\":\"-o\"}}}}\n"
                 ),
-                config = config.display(),
+                config = json_path(&config),
                 credential = e2e_credential,
                 subject = SUBJECT,
                 tenant = TENANT,
@@ -566,7 +575,7 @@ fn show_reports_each_setting_and_where_it_came_from() {
                     "\"from\":\"identity in context e2e-a\"}},",
                     "\"output\":{{\"value\":\"json\",\"from\":\"-o\"}}}}\n"
                 ),
-                config = config.display(),
+                config = json_path(&config),
                 credential = e2e_credential,
                 subject = SUBJECT,
                 tenant = TENANT,
@@ -588,7 +597,7 @@ fn show_reports_each_setting_and_where_it_came_from() {
                     "\"from\":\"identity in context e2e-a\"}},",
                     "\"output\":{{\"value\":\"json\",\"from\":\"-o\"}}}}\n"
                 ),
-                config = config.display(),
+                config = json_path(&config),
                 subject = SUBJECT,
                 tenant = TENANT,
             ),
@@ -754,6 +763,110 @@ fn show_takes_a_name_or_the_flag_not_both() {
         text(&flag_only.stderr),
         no_broker,
         "the flag alone is not the twice error"
+    );
+}
+
+/// A config file for the nameless-show case: the current context differs
+/// from the one `--context` selects, and both hold every setting.
+const CURRENT_AND_FLAGGED: &str = "current-context: dev
+contexts:
+  dev:
+    broker: http://dev.example:8080
+    allow-insecure-http: true
+    auth:
+      kind: static-bearer
+      token-env: DEV_TOKEN
+    identity:
+      subject: aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa
+      tenant: 11111111-1111-1111-1111-111111111111
+  prod:
+    broker: http://prod.example:8080
+    allow-insecure-http: true
+    auth:
+      kind: static-bearer
+      token-env: PROD_TOKEN
+    identity:
+      subject: 22222222-2222-2222-2222-222222222222
+      tenant: 33333333-3333-3333-3333-333333333333
+";
+
+#[test]
+fn show_without_a_name_keeps_the_context_flag() {
+    let dir = temp_dir();
+    let config = dir.path().join("config.yaml");
+    write(&config, CURRENT_AND_FLAGGED);
+    // Both token variables are set, so the only thing the run can differ on
+    // is which of the two contexts it resolves.
+    let env = [
+        ("EVENTCTL_CONFIG", utf8(&config)),
+        ("DEV_TOKEN", "dev-token"),
+        ("PROD_TOKEN", "prod-token"),
+    ];
+
+    let out = run(
+        &["--context", "prod", "context", "show", "-o", "json"],
+        &env,
+    );
+
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        text(&out.stdout),
+        format!(
+            concat!(
+                "{{\"context\":\"prod\",\"config\":\"{config}\",",
+                "\"broker\":{{\"value\":\"http://prod.example:8080/\",\"from\":\"broker in context prod\"}},",
+                "\"credential\":{{\"value\":\"env:PROD_TOKEN\",\"from\":\"auth in context prod\"}},",
+                "\"identity\":{{\"value\":{{\"subject\":\"{subject}\",\"tenant\":\"{tenant}\"}},",
+                "\"from\":\"identity in context prod\"}},",
+                "\"output\":{{\"value\":\"json\",\"from\":\"-o\"}}}}\n"
+            ),
+            config = json_path(&config),
+            subject = B_SUBJECT,
+            tenant = B_TENANT,
+        )
+    );
+    assert_eq!(text(&out.stderr), "");
+}
+
+/// The read cap `read_capped` refuses a local file over, 1 MiB.
+const CAP: usize = 1_048_576;
+
+#[test]
+fn set_refuses_a_config_write_over_the_read_cap() {
+    let dir = temp_dir();
+    let config = dir.path().join("config.yaml");
+    // Written exactly as the CLI serializes the file, so the file's own text
+    // is what `context set` re-serializes: 30 bytes are left under the cap,
+    // and the context the run adds below serializes to 40 bytes.
+    let prefix = "current-context: big\ncontexts:\n  big:\n    auth:\n      kind: static-bearer\n      token-env: ";
+    let padded = format!("{prefix}{}\n", "B".repeat(CAP - 30 - prefix.len() - 1));
+    assert_eq!(padded.len(), CAP - 30);
+    write(&config, &padded);
+    let before = std::fs::read(&config).expect("cannot read the config file");
+
+    let out = run(
+        &["context", "set", "extra", "--broker", "http://127.0.0.1:9"],
+        &[("EVENTCTL_CONFIG", utf8(&config))],
+    );
+
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(text(&out.stdout), "");
+    assert_eq!(
+        text(&out.stderr),
+        format!(
+            concat!(
+                r#"{{"error":{{"category":"usage","status":null,"code":null,"detail":"cannot "#,
+                r#"write the config file {0} (from the context being saved): larger than "#,
+                r#"the 1 MiB cap","resource_type":null,"resource_name":null}}}}"#,
+                "\n"
+            ),
+            json_path(&config)
+        )
+    );
+    assert_eq!(
+        std::fs::read(&config).expect("cannot read the config file"),
+        before,
+        "the file is unchanged"
     );
 }
 

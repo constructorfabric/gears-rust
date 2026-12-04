@@ -1299,15 +1299,20 @@ fn context_with_bearer(bearer: &str) -> SecurityContext {
 
 #[tokio::test]
 async fn a_rest_broker_without_a_token_provider_sends_the_contexts_bearer() {
+    use crate::models::TopicQuery;
+
     let (base_url, seen) = topics_server().await;
     let broker = RestBroker::new(base_url).expect("build the client");
 
-    let topics = tokio::time::timeout(BOUND, broker.list_topics(&context_with_bearer("ctx-token")))
-        .await
-        .expect("the call ends within the bound")
-        .expect("an empty page is a success");
+    let topics = tokio::time::timeout(
+        BOUND,
+        broker.list_topics(&context_with_bearer("ctx-token"), TopicQuery::default()),
+    )
+    .await
+    .expect("the call ends within the bound")
+    .expect("an empty page is a success");
 
-    let [] = topics.as_slice() else {
+    let [] = topics.items.as_slice() else {
         panic!("an empty page lists no topic, got {topics:?}");
     };
     assert_eq!(recorded(&seen), vec![Some("Bearer ctx-token".to_owned())]);
@@ -1383,6 +1388,8 @@ fn provider(token_base: &str, secret: &str) -> TokenProvider {
 
 #[tokio::test]
 async fn a_rest_broker_with_a_token_provider_sends_the_providers_current_bearer_on_every_call() {
+    use crate::models::TopicQuery;
+
     let (token_base, token_requests) = token_server().await;
     let (base_url, seen) = topics_server().await;
     let tokens = provider(&token_base, "test-secret");
@@ -1393,9 +1400,9 @@ async fn a_rest_broker_with_a_token_provider_sends_the_providers_current_bearer_
     let ctx = context_with_bearer("ctx-token");
 
     let (first, invalidated, second) = tokio::time::timeout(BOUND, async {
-        let first = broker.list_topics(&ctx).await;
+        let first = broker.list_topics(&ctx, TopicQuery::default()).await;
         let invalidated = tokens.invalidate().await;
-        let second = broker.list_topics(&ctx).await;
+        let second = broker.list_topics(&ctx, TopicQuery::default()).await;
         (first, invalidated, second)
     })
     .await
@@ -1404,7 +1411,7 @@ async fn a_rest_broker_with_a_token_provider_sends_the_providers_current_bearer_
     let first = first.expect("the first call succeeds");
     invalidated.expect("the provider fetches a new token");
     let second = second.expect("the second call succeeds");
-    let ([], []) = (first.as_slice(), second.as_slice()) else {
+    let ([], []) = (first.items.as_slice(), second.items.as_slice()) else {
         panic!("an empty page lists no topic, got {first:?} and {second:?}");
     };
     assert_eq!(
@@ -1419,6 +1426,8 @@ async fn a_rest_broker_with_a_token_provider_sends_the_providers_current_bearer_
 
 #[tokio::test]
 async fn a_provider_bearer_survives_a_later_sync_wait_change() {
+    use crate::models::TopicQuery;
+
     let (token_base, _) = token_server().await;
     let (base_url, seen) = topics_server().await;
     let broker = RestBroker::new(base_url)
@@ -1428,12 +1437,15 @@ async fn a_provider_bearer_survives_a_later_sync_wait_change() {
         .with_sync_wait(Duration::from_secs(10))
         .expect("rebuild the client with a new sync wait");
 
-    let topics = tokio::time::timeout(BOUND, broker.list_topics(&context_with_bearer("ctx-token")))
-        .await
-        .expect("the call ends within the bound")
-        .expect("an empty page is a success");
+    let topics = tokio::time::timeout(
+        BOUND,
+        broker.list_topics(&context_with_bearer("ctx-token"), TopicQuery::default()),
+    )
+    .await
+    .expect("the call ends within the bound")
+    .expect("an empty page is a success");
 
-    let [] = topics.as_slice() else {
+    let [] = topics.items.as_slice() else {
         panic!("an empty page lists no topic, got {topics:?}");
     };
     assert_eq!(recorded(&seen), vec![Some("Bearer tok-1".to_owned())]);

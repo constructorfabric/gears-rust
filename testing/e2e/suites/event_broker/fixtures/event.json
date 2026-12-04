@@ -1,0 +1,11 @@
+{
+  "type": "gts.cf.core.events.event.v1~cf.core.demo.greeting.v1~",
+  "subject_tenant": "00000000-0000-0000-0000-000000000002",
+  "source": "eventctl-e2e",
+  "subject": "quickstart-greeting",
+  "subject_type": "gts.cf.core.demo.subject.v1~",
+  "occurred_at": "2026-06-15T10:00:00Z",
+  "data": {
+    "greeting": "hello from eventctl"
+  }
+}

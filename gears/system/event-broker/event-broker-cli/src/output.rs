@@ -8,6 +8,7 @@ use types_registry_sdk::LifecycleStatus;
 use types_registry_sdk::Origin;
 use types_registry_sdk::Ownership;
 use types_registry_sdk::TypeSchema;
+use unicode_width::UnicodeWidthStr;
 
 use crate::context::{ContextFile, ResolvedContext};
 use crate::signin::TokenSource;
@@ -398,8 +399,10 @@ impl From<&TypeSchema> for RegistryDetail {
     }
 }
 
-/// The origin as the registry's wire spells it; a variant this build does not
-/// know keeps the row's `origin` key with `null`.
+/// The origin as compact JSON with its keys in alphabetical order, so the
+/// origin renders the same whether or not the workspace build unifies
+/// `serde_json/preserve_order` in; a variant this build does not know keeps
+/// the row's `origin` key with `null`.
 fn origin_value(origin: Origin) -> serde_json::Value {
     match origin {
         Origin::Managed {
@@ -407,9 +410,9 @@ fn origin_value(origin: Origin) -> serde_json::Value {
             created_at,
             updated_at,
         } => serde_json::json!({
-            "type": "managed",
-            "resource_version": resource_version,
             "created_at": rfc3339(created_at),
+            "resource_version": resource_version,
+            "type": "managed",
             "updated_at": rfc3339(updated_at),
         }),
         _ => serde_json::Value::Null,
@@ -711,7 +714,9 @@ impl ShowReport {
 }
 
 /// Left-aligned columns, each as wide as its longest cell, two spaces apart;
-/// the last column is not padded.
+/// the last column is not padded. A cell's control characters print in their
+/// `escape_debug` form (`\n`, `\t`, `\u{..}`) so one cell stays one line and the
+/// column width follows the escaped text.
 struct Table<'a, const N: usize> {
     header: [&'a str; N],
     rows: &'a [[&'a str; N]],
@@ -723,27 +728,55 @@ impl<'a, const N: usize> Table<'a, N> {
     }
 
     fn render(&self) -> String {
-        let mut widths = self.header.map(|cell| cell.chars().count());
-        for row in self.rows {
+        let header: [String; N] = self.header.map(Self::escape);
+        let rows: Vec<Vec<String>> = self
+            .rows
+            .iter()
+            .map(|row| row.iter().map(|cell| Self::escape(cell)).collect())
+            .collect();
+        let mut widths = [0usize; N];
+        for (width, cell) in widths.iter_mut().zip(&header) {
+            *width = UnicodeWidthStr::width(cell.as_str());
+        }
+        for row in &rows {
             for (width, cell) in widths.iter_mut().zip(row) {
-                *width = (*width).max(cell.chars().count());
+                *width = (*width).max(UnicodeWidthStr::width(cell.as_str()));
             }
         }
         let mut text = String::new();
-        for row in std::iter::once(&self.header).chain(self.rows) {
+        Self::render_line(&mut text, &header, &widths);
+        for row in &rows {
             Self::render_line(&mut text, row, &widths);
         }
         text
     }
 
-    fn render_line(text: &mut String, row: &[&str; N], widths: &[usize; N]) {
+    fn render_line(text: &mut String, row: &[String], widths: &[usize; N]) {
         for (index, (cell, width)) in row.iter().zip(widths).enumerate() {
             text.push_str(cell);
             if index + 1 < N {
-                let padding = width.saturating_sub(cell.chars().count()) + 2;
+                let padding = width.saturating_sub(UnicodeWidthStr::width(cell.as_str())) + 2;
                 text.extend(std::iter::repeat_n(' ', padding));
             }
         }
         text.push('\n');
     }
+
+    /// The cell as the table prints it: control characters through
+    /// `char::escape_debug`, every other character unchanged.
+    fn escape(cell: &str) -> String {
+        let mut escaped = String::with_capacity(cell.len());
+        for c in cell.chars() {
+            if c.is_control() {
+                escaped.extend(c.escape_debug());
+            } else {
+                escaped.push(c);
+            }
+        }
+        escaped
+    }
 }
+
+#[cfg(test)]
+#[path = "output_tests.rs"]
+mod tests;

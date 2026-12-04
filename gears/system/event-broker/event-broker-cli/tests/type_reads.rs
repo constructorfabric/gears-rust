@@ -49,6 +49,10 @@ const EMPTY_PAGE: &str =
     r#"{"items":[],"page_info":{"next_cursor":null,"prev_cursor":null,"limit":25}}"#;
 const ONE_TOPIC_PAGE: &str = r#"{"items":[{"id":"gts.cf.core.events.topic.v1~cf.core.demo.topic.v1","description":"Demo stream for the standalone quickstart.","retention":null}],"page_info":{"next_cursor":null,"prev_cursor":null,"limit":25}}"#;
 
+/// The event-type row `type validate` resolves: the greeting id with the
+/// payload schema the check runs against.
+const VALIDATE_WIRE: &str = r#"{"id":"gts.cf.core.events.event.v1~cf.core.demo.greeting.v1~","topic":"gts.cf.core.events.topic.v1~cf.core.demo.topic.v1","description":"Demo event type for the standalone quickstart.","allowed_subject_types":["gts.cf.core.demo.subject.v1~"],"partition_key":"/subject_tenant","data_schema":{"type":"object","required":["amount"],"properties":{"amount":{"type":"string"}}}}"#;
+
 /// One page of event types, holding `items` in the wire form.
 fn types_page(items: &[&str]) -> String {
     format!(
@@ -159,6 +163,76 @@ fn topic_describe_returns_the_topic_and_its_types() {
     assert_eq!(text(&out.stderr), "");
     assert_eq!(topics.calls(), 1);
     assert_eq!(types.calls(), 1);
+}
+
+#[test]
+fn topic_describe_prints_every_event_type_page() {
+    let server = MockServer::start();
+    let topics = server.mock(|when, then| {
+        when.method("GET")
+            .path(TOPICS_PATH)
+            .header("authorization", BEARER)
+            .query_param(
+                "$filter",
+                "id eq 'gts.cf.core.events.topic.v1~cf.core.demo.topic.v1'",
+            );
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(ONE_TOPIC_PAGE);
+    });
+    let page_1 = server.mock(|when, then| {
+        when.method("GET")
+            .path(EVENT_TYPES_PATH)
+            .header("authorization", BEARER)
+            .query_param(
+                "$filter",
+                "topic eq 'gts.cf.core.events.topic.v1~cf.core.demo.topic.v1'",
+            )
+            .query_param_missing("cursor");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(format!(
+                r#"{{"items":[{GREETING_WIRE}],"page_info":{{"next_cursor":"c1","prev_cursor":null,"limit":1}}}}"#
+            ));
+    });
+    let page_2 = server.mock(|when, then| {
+        when.method("GET")
+            .path(EVENT_TYPES_PATH)
+            .header("authorization", BEARER)
+            .query_param(
+                "$filter",
+                "topic eq 'gts.cf.core.events.topic.v1~cf.core.demo.topic.v1'",
+            )
+            .query_param("cursor", "c1");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(format!(
+                r#"{{"items":[{SPREAD_WIRE}],"page_info":{{"next_cursor":null,"prev_cursor":"c0","limit":1}}}}"#
+            ));
+    });
+
+    let out = run(
+        &[
+            "--broker",
+            &server.base_url(),
+            "-o",
+            "json",
+            "topic",
+            "describe",
+            DEMO_TOPIC,
+        ],
+        &valid_env(),
+    );
+
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        text(&out.stdout),
+        format!("{{\"topic\":{DEMO_TOPIC_ROW},\"event_types\":[{GREETING_ROW},{SPREAD_ROW}]}}\n")
+    );
+    assert_eq!(text(&out.stderr), "");
+    assert_eq!(topics.calls(), 1);
+    assert_eq!(page_1.calls(), 1);
+    assert_eq!(page_2.calls(), 1);
 }
 
 #[test]
@@ -669,6 +743,55 @@ fn the_table_forms() {
     assert_eq!(text(&topic.stderr), "");
     assert_eq!(topics.calls(), 1);
     assert_eq!(types.calls(), 3);
+}
+
+/// `type validate` checks one body's `data` against the type's
+/// `data_schema`: a failing payload gives the pointer row on stdout, the
+/// failing-run error object on stderr, and exit 7.
+#[test]
+fn type_validate_names_the_failing_pointer_and_exits_7() {
+    let server = MockServer::start();
+    let types = server.mock(|when, then| {
+        when.method("GET")
+            .path(EVENT_TYPES_PATH)
+            .header("authorization", BEARER)
+            .query_param(
+                "$filter",
+                "id eq 'gts.cf.core.events.event.v1~cf.core.demo.greeting.v1~'",
+            );
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(types_page(&[VALIDATE_WIRE]));
+    });
+
+    let out = run(
+        &[
+            "--broker",
+            &server.base_url(),
+            "-o",
+            "json",
+            "type",
+            "validate",
+            "--data",
+            r#"{"type":"gts.cf.core.events.event.v1~cf.core.demo.greeting.v1~","subject":"r-1","subject_type":"gts.cf.core.demo.subject.v1~","data":{"amount":42}}"#,
+        ],
+        &valid_env(),
+    );
+
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(
+        text(&out.stdout),
+        "{\"line\":1,\"valid\":false,\"pointer\":\"/data/amount\",\"keyword\":\"type\"}\n"
+    );
+    assert_eq!(
+        text(&out.stderr),
+        concat!(
+            r#"{"error":{"category":"invalid_argument","status":null,"code":null,"detail":"the "#,
+            r#"validation reported a failing event","resource_type":null,"resource_name":null}}"#,
+            "\n"
+        )
+    );
+    assert_eq!(types.calls(), 1);
 }
 
 /// The elapsed time of a `--debug` line is wall-clock; the lines are checked

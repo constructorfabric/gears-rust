@@ -45,18 +45,19 @@ pub enum StdoutKind {
 }
 
 /// The process environment as captured once at start: its variables, what
-/// stdout is connected to, and the user's config dir.
+/// stdout is connected to, the user's config dir and the user's data dir.
 #[derive(Clone)]
 pub struct Environment {
     vars: HashMap<String, String>,
     stdout: StdoutKind,
     config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
 }
 
 impl Environment {
-    /// Captures the running process's environment and the user's config dir
-    /// (`dirs::config_dir`). A variable whose name or value is not UTF-8 is
-    /// left out, as if unset.
+    /// Captures the running process's environment, the user's config dir
+    /// (`dirs::config_dir`) and the user's data dir (`dirs::data_local_dir`).
+    /// A variable whose name or value is not UTF-8 is left out, as if unset.
     #[must_use]
     pub fn capture() -> Self {
         let vars = std::env::vars_os()
@@ -71,17 +72,19 @@ impl Environment {
             vars,
             stdout,
             config_dir: dirs::config_dir(),
+            data_dir: dirs::data_local_dir(),
         }
     }
 
     /// An environment holding exactly `vars`, whose stdout is `stdout`, with
-    /// no config dir.
+    /// no config dir and no data dir.
     #[must_use]
     pub const fn from_vars(vars: HashMap<String, String>, stdout: StdoutKind) -> Self {
         Self {
             vars,
             stdout,
             config_dir: None,
+            data_dir: None,
         }
     }
 
@@ -111,6 +114,12 @@ impl Environment {
     pub fn config_dir(&self) -> Option<&Path> {
         self.config_dir.as_deref()
     }
+
+    /// The user's data dir, if there is one.
+    #[must_use]
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
+    }
 }
 
 // Variable values can be secrets (the bearer token), so only names are shown.
@@ -122,6 +131,7 @@ impl fmt::Debug for Environment {
             .field("vars", &names)
             .field("stdout", &self.stdout)
             .field("config_dir", &self.config_dir)
+            .field("data_dir", &self.data_dir)
             .finish()
     }
 }
@@ -1029,6 +1039,11 @@ pub enum ResolveError {
     NoConfigDir,
     #[error("cannot write the config file {}: {kind}", path.display())]
     ConfigWrite { path: PathBuf, kind: ErrorKind },
+    #[error(
+        "cannot write the config file {} (from the context being saved): larger than the 1 MiB cap",
+        path.display()
+    )]
+    ConfigWriteTooLarge { path: PathBuf },
     #[error("context show takes a context name or {CONTEXT_FLAG}, not both")]
     ShowContextTwice,
     #[error("invalid setting: {origin} is not valid UTF-8")]
@@ -1050,7 +1065,8 @@ impl ResolveError {
         match self {
             Self::Credential(_) => ExitCode::UNAUTHENTICATED,
             Self::ConfigWrite { .. } => ExitCode::FAILURE,
-            Self::NoBroker
+            Self::ConfigWriteTooLarge { .. }
+            | Self::NoBroker
             | Self::NoRegistry
             | Self::NotAnHttpUrl { .. }
             | Self::NoIdentity

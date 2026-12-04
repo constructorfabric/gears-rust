@@ -1,10 +1,22 @@
 //! Unit tests of the type and topic query building and row selection.
 
-use event_broker_sdk::models::EventType;
-use event_broker_sdk::{EventTypeQuery, GtsIdPattern, GtsInstanceId, GtsTypeId, Topic};
+use std::sync::Arc;
 
-use super::{TopicFilter, event_type_query, rows_of_topic, topic_query};
+use event_broker_sdk::api::EventBrokerApi;
+use event_broker_sdk::models::{EventType, Page};
+use event_broker_sdk::{
+    EventBrokerError, EventTypeQuery, GtsIdPattern, GtsInstanceId, GtsTypeId, Topic,
+};
+use toolkit_security::SecurityContext;
+
+use super::{
+    TopicFilter, ValidateRun, event_type_query, rows_of_topic, topic_query, validate_lines,
+    validate_one,
+};
+use crate::exit::ExitCode;
 use crate::output::TypeRow;
+use crate::produce::event_input::{EventDefaults, ProduceScope};
+use crate::produce::type_directory::tests::AnsweringBroker;
 
 const DEMO_TOPIC: &str = "gts.cf.core.events.topic.v1~cf.core.demo.topic.v1";
 const OTHER_TOPIC: &str = "gts.cf.core.events.topic.v1~cf.core.other.topic.v1";
@@ -157,4 +169,288 @@ fn topic_query_of_an_id_that_is_not_an_instance_id_is_none() {
     assert!(topic_query("not-a-gts-id").is_none());
     // A type id (trailing `~`) is not an instance id either.
     assert!(topic_query(GREETING_TYPE).is_none());
+}
+
+/// The payload schema the validate tests fix verbatim: the `amount` member
+/// must be a string.
+fn amount_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "required": ["amount"],
+        "properties": { "amount": { "type": "string" } }
+    })
+}
+
+/// The event type `id` names, with the payload schema the validate tests fix.
+fn amount_type(id: &str) -> EventType {
+    let mut event_type = event_type(id, DEMO_TOPIC);
+    event_type.data_schema = amount_schema();
+    event_type
+}
+
+/// The page the validate doubles answer a type read with: `items`, one page,
+/// no cursor.
+fn page_of(items: Vec<EventType>) -> Page<EventType> {
+    Page {
+        items,
+        next_cursor: None,
+        prev_cursor: None,
+        limit: 50,
+    }
+}
+
+/// The tenant the bodies' absent `subject_tenant` is filled with.
+const TENANT: &str = "00000000-0000-0000-0000-000000000002";
+/// The subject an absent `subject_owner` would be filled with.
+const SUBJECT: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+
+/// The defaults the validate bodies' absent members are filled from.
+fn defaults() -> EventDefaults {
+    EventDefaults {
+        subject_tenant: TENANT.parse().expect("a fixed uuid"),
+        subject_owner: SUBJECT.parse().expect("a fixed uuid"),
+        scope: ProduceScope::AsGiven,
+    }
+}
+
+/// The `type validate` run these tests drive: the double as its broker.
+fn validate_run(broker: &Arc<AnsweringBroker>) -> ValidateRun {
+    let api: Arc<dyn EventBrokerApi> = broker.clone();
+    ValidateRun::new(api, SecurityContext::anonymous(), defaults())
+}
+
+/// The single-form body the validate tests check: a valid event of the
+/// greeting type, with the data member the cases vary.
+fn amount_body(data: &str) -> String {
+    format!(
+        concat!(
+            r#"{{"type":"gts.cf.core.events.event.v1~cf.core.demo.greeting.v1~","#,
+            r#""subject":"r-1","subject_type":"gts.cf.core.demo.subject.v1~","#,
+            r#""data":{data}}}"#
+        ),
+        data = data,
+    )
+}
+
+/// The pipe line the local-refusal test feeds: a body carrying a
+/// broker-stamped member.
+const REFUSAL_LINE: &str = concat!(
+    r#"{"type":"gts.cf.core.events.event.v1~cf.core.demo.greeting.v1~","#,
+    r#""subject":"r-1","subject_type":"gts.cf.core.demo.subject.v1~","partition":3}"#
+);
+
+/// A failing row names the jsonschema pointer and keyword, never the value
+/// the raw error text carries, and fails the run with 7.
+#[tokio::test]
+async fn validate_names_the_failing_pointer_not_the_value() {
+    let broker = Arc::new(AnsweringBroker::answering(page_of(vec![amount_type(
+        GREETING_TYPE,
+    )])));
+    let mut out = Vec::new();
+
+    // The raw jsonschema error for the planted value carries it; the row
+    // below must not reproduce that leak.
+    let validator = jsonschema::validator_for(&amount_schema()).expect("the schema compiles");
+    let raw: Vec<String> = validator
+        .iter_errors(&serde_json::json!({ "amount": 42 }))
+        .map(|error| error.to_string())
+        .collect();
+    assert!(
+        raw.iter().any(|text| text.contains("42")),
+        "the raw error text: {raw:?}"
+    );
+
+    let Err(error) = validate_one(
+        &amount_body("{\"amount\":42}"),
+        &mut out,
+        validate_run(&broker),
+    )
+    .await
+    else {
+        panic!("a failing row did not fail the run");
+    };
+
+    assert_eq!(error.exit_code(), ExitCode::INVALID);
+    let stdout = String::from_utf8(out).expect("utf-8 rows");
+    assert_eq!(
+        stdout,
+        "{\"line\":1,\"valid\":false,\"pointer\":\"/data/amount\",\"keyword\":\"type\"}\n"
+    );
+    assert!(
+        !stdout.contains("42"),
+        "the row carries the value: {stdout}"
+    );
+}
+
+/// A conforming payload gives a valid row and a clean run.
+#[tokio::test]
+async fn a_valid_payload_exits_0_with_a_valid_row() {
+    let broker = Arc::new(AnsweringBroker::answering(page_of(vec![amount_type(
+        GREETING_TYPE,
+    )])));
+    let mut out = Vec::new();
+
+    let Ok(()) = validate_one(
+        &amount_body("{\"amount\":\"42\"}"),
+        &mut out,
+        validate_run(&broker),
+    )
+    .await
+    else {
+        panic!("a valid payload did not pass");
+    };
+
+    assert_eq!(
+        String::from_utf8(out).expect("utf-8 rows"),
+        "{\"line\":1,\"valid\":true,\"pointer\":\"\",\"keyword\":null}\n"
+    );
+}
+
+/// A type the broker does not report is a failing row, the run goes on, and
+/// the exit is 7 after one type read.
+#[tokio::test]
+async fn an_unresolved_type_is_reported_and_fails_the_run() {
+    let broker = Arc::new(AnsweringBroker::answering(page_of(Vec::new())));
+    let mut out = Vec::new();
+
+    let Err(error) = validate_one(
+        &amount_body("{\"amount\":\"42\"}"),
+        &mut out,
+        validate_run(&broker),
+    )
+    .await
+    else {
+        panic!("an unresolved type did not fail the run");
+    };
+
+    assert_eq!(error.exit_code(), ExitCode::INVALID);
+    assert_eq!(
+        String::from_utf8(out).expect("utf-8 rows"),
+        "{\"line\":1,\"valid\":false,\"pointer\":\"\",\"keyword\":\"unresolved_type\"}\n"
+    );
+    assert_eq!(broker.type_calls(), 1);
+}
+
+/// A body with no `data` member is valid with nothing to validate, and no
+/// type read goes out.
+#[tokio::test]
+async fn an_event_without_data_is_reported_valid() {
+    let broker = Arc::new(AnsweringBroker::answering(page_of(Vec::new())));
+    let mut out = Vec::new();
+
+    let Ok(()) = validate_one(&amount_body_missing_data(), &mut out, validate_run(&broker)).await
+    else {
+        panic!("a body without data did not pass");
+    };
+
+    assert_eq!(
+        String::from_utf8(out).expect("utf-8 rows"),
+        "{\"line\":1,\"valid\":true,\"pointer\":\"\",\"keyword\":null}\n"
+    );
+    assert_eq!(broker.type_calls(), 0);
+}
+
+/// The body the no-data test checks: a valid event with no `data` member.
+fn amount_body_missing_data() -> String {
+    r#"{"type":"gts.cf.core.events.event.v1~cf.core.demo.greeting.v1~","subject":"r-1","subject_type":"gts.cf.core.demo.subject.v1~"}"#.to_owned()
+}
+
+/// A local refusal stops the run the way produce stops: the error line names
+/// the member, no row is written for the line, and no type read went out.
+#[tokio::test]
+async fn a_local_refusal_stops_the_run_like_produce() {
+    let broker = Arc::new(AnsweringBroker::answering(page_of(Vec::new())));
+    let mut out = Vec::new();
+
+    let lines = std::io::Cursor::new(format!("{REFUSAL_LINE}\n").into_bytes());
+    let Err(error) = validate_lines(lines, &mut out, validate_run(&broker)).await else {
+        panic!("a refused line did not stop the run");
+    };
+
+    assert_eq!(error.exit_code(), ExitCode::INVALID);
+    assert!(
+        error.to_string().contains("partition"),
+        "the line names the member: {error}"
+    );
+    assert_eq!(out, Vec::<u8>::new());
+    assert_eq!(broker.type_calls(), 0);
+}
+
+/// Each distinct type is read once: two types answer two reads, a third line
+/// of the first type rides the cache, and the three rows pass.
+#[tokio::test]
+async fn each_distinct_type_is_read_once() {
+    let broker = Arc::new(AnsweringBroker::answering_by_id([
+        (
+            GtsTypeId::try_new(GREETING_TYPE).expect("a fixed type id"),
+            page_of(vec![amount_type(GREETING_TYPE)]),
+        ),
+        (
+            GtsTypeId::try_new(SPREAD_TYPE).expect("a fixed type id"),
+            page_of(vec![amount_type(SPREAD_TYPE)]),
+        ),
+    ]));
+    let mut out = Vec::new();
+
+    let lines = format!(
+        "{}\n{}\n{}\n",
+        spread_body(SPREAD_TYPE, "s-1", "{\"amount\":\"42\"}", 1),
+        spread_body(GREETING_TYPE, "s-2", "{\"amount\":\"12\"}", 2),
+        spread_body(SPREAD_TYPE, "s-3", "{\"amount\":\"7\"}", 3),
+    );
+    let lines = std::io::Cursor::new(lines.into_bytes());
+    let Ok(()) = validate_lines(lines, &mut out, validate_run(&broker)).await else {
+        panic!("a run of valid rows did not pass");
+    };
+
+    assert_eq!(
+        String::from_utf8(out).expect("utf-8 rows"),
+        concat!(
+            "{\"line\":1,\"valid\":true,\"pointer\":\"\",\"keyword\":null}\n",
+            "{\"line\":2,\"valid\":true,\"pointer\":\"\",\"keyword\":null}\n",
+            "{\"line\":3,\"valid\":true,\"pointer\":\"\",\"keyword\":null}\n",
+        )
+    );
+    assert_eq!(broker.type_calls(), 2);
+}
+
+/// The pipe line the cache test feeds: a valid body of `type`, with the data
+/// member and the line number varied.
+fn spread_body(type_id: &str, subject: &str, data: &str, line: u64) -> String {
+    format!(
+        concat!(
+            r#"{{"type":"{type_id}","#,
+            r#""subject":"{subject}","subject_type":"gts.cf.core.demo.subject.v1~","#,
+            r#""id":"0193abcd-0000-7000-8000-00000000000{line}","#,
+            r#""data":{data}}}"#
+        ),
+        type_id = type_id,
+        subject = subject,
+        line = line,
+        data = data,
+    )
+}
+
+/// A broker error on the type read ends the run by its category: a 403 read
+/// exits 4 with the failure line, and no row was written.
+#[tokio::test]
+async fn a_type_read_error_ends_the_run_by_its_category() {
+    let broker = Arc::new(AnsweringBroker::erroring(EventBrokerError::Unauthorized {
+        detail: "not allowed to produce this event type".to_owned(),
+    }));
+    let mut out = Vec::new();
+
+    let Err(error) = validate_one(
+        &amount_body("{\"amount\":\"42\"}"),
+        &mut out,
+        validate_run(&broker),
+    )
+    .await
+    else {
+        panic!("a refused type read did not end the run");
+    };
+
+    assert_eq!(error.exit_code(), ExitCode::PERMISSION_DENIED);
+    assert_eq!(out, Vec::<u8>::new());
+    assert_eq!(broker.type_calls(), 1);
 }

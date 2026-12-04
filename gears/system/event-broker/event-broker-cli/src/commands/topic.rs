@@ -88,14 +88,23 @@ impl TopicCommand {
         let Some(topic) = page.items.first() else {
             return Err(CliError::NotFound(id.to_owned()));
         };
-        let types = self
-            .log
-            .call(
-                "list_event_types",
-                broker.list_event_types(&ctx, EventTypeQuery::new().topic(topic.id.clone())),
-            )
-            .await?;
-        let detail = TopicDetail::new(topic, type_::rows_of_topic(&types.items, topic));
+        let mut types = Vec::new();
+        let mut query = EventTypeQuery::new().topic(topic.id.clone());
+        loop {
+            let page = self
+                .log
+                .call(
+                    "list_event_types",
+                    broker.list_event_types(&ctx, query.clone()),
+                )
+                .await?;
+            types.extend(page.items);
+            let Some(cursor) = page.next_cursor else {
+                break;
+            };
+            query.cursor = Some(cursor);
+        }
+        let detail = TopicDetail::new(topic, type_::rows_of_topic(&types, topic));
         let text = detail.render(self.context.output())?;
         out.write_all(text.as_bytes())
             .await
