@@ -89,6 +89,15 @@ fn utf8(path: &Path) -> &str {
     text
 }
 
+/// The path as the text inside the JSON string the CLI writes: escaped the
+/// way `serde_json` escapes it, the literal's quotes excluded.
+fn json_path(path: &Path) -> String {
+    let Ok(quoted) = serde_json::to_string(&path.display().to_string()) else {
+        panic!("the path {} does not serialize", path.display());
+    };
+    quoted[1..quoted.len() - 1].to_owned()
+}
+
 /// The cap as a `usize`: the file sizes below are built from it.
 fn cap() -> usize {
     let Ok(cap) = usize::try_from(CAP) else {
@@ -114,7 +123,7 @@ fn config_too_large_line(path: &Path, from: &str) -> String {
             r#""resource_type":null,"resource_name":null}}}}"#,
             "\n"
         ),
-        path.display(),
+        json_path(path),
         from
     )
 }
@@ -128,7 +137,7 @@ fn token_oversize_line(path: &Path) -> String {
             r#""resource_type":null,"resource_name":null}}}}"#,
             "\n"
         ),
-        path.display()
+        json_path(path)
     )
 }
 

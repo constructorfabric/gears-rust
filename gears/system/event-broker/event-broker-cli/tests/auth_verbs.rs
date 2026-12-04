@@ -333,3 +333,55 @@ fn auth_whoami_table_form() {
     assert_eq!(text(&out.stdout), CLAIMS_TABLE);
     assert_eq!(text(&out.stderr), "");
 }
+
+/// A JWT shaped like [`JWT`] whose `iss` claim carries ESC (a CSI and an
+/// OSC sequence), BEL, DEL and the C1 controls CSI, OSC and ST once
+/// JSON-decoded: a token someone else wrote, inspected with `whoami`.
+const CONTROL_ISS_JWT: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlL1x1MDAxYlsyS1x1MDAxYl0wO3RpdGxlXHUwMDA3XHUwMDdmXHUwMDliMktcdTAwOWQwO3RcdTAwOWN4IiwiZXhwIjoxNzk2MjIzNjAwLCJzdWIyIjoiYWFhYWFhYWEtYWFhYS1hYWFhLWFhYWEtYWFhYWFhYWFhYWFhIiwidGVuYW50MiI6IjExMTExMTExLTExMTEtMTExMS0xMTExLTExMTExMTExMTExMSJ9.c2ln";
+
+const CONTROL_ISS_JSON: &str = concat!(
+    r#"{"subject":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","tenant":"11111111-1111-1111-1111-111111111111","#,
+    r#""source":{"kind":"token-claims","issuer":"https://idp.example/\u001b[2K\u001b]0;title\u0007\u007f\u009b2K\u009d0;t\u009cx","expires_at":"2026-12-02T15:00:00Z"},"#,
+    r#""verification":"read locally, not verified"}"#,
+    "\n"
+);
+const CONTROL_ISS_TABLE: &str = concat!(
+    "SUBJECT                               TENANT                                SOURCE\n",
+    "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa  11111111-1111-1111-1111-111111111111  token claims from https://idp.example/\\u{1b}[2K\\u{1b}]0;title\\u{7}\\u{7f}\\u{9b}2K\\u{9d}0;t\\u{9c}x, read locally, not verified\n",
+);
+
+#[test]
+fn auth_whoami_writes_no_raw_control_character_from_the_issuer_claim() {
+    let (dir, config) = config(CLAIMS_CONTEXT);
+    let _keep = dir;
+
+    let json = run(
+        &["auth", "whoami", "-o", "json"],
+        &[
+            ("EVENTCTL_CONFIG", &config),
+            ("EVENTCTL_TOKEN", CONTROL_ISS_JWT),
+        ],
+    );
+
+    assert_eq!(json.status.code(), Some(0));
+    assert_eq!(text(&json.stdout), CONTROL_ISS_JSON);
+    assert_eq!(text(&json.stderr), "");
+
+    let table = run(
+        &["auth", "whoami", "-o", "table"],
+        &[
+            ("EVENTCTL_CONFIG", &config),
+            ("EVENTCTL_TOKEN", CONTROL_ISS_JWT),
+        ],
+    );
+
+    assert_eq!(table.status.code(), Some(0));
+    assert_eq!(text(&table.stdout), CONTROL_ISS_TABLE);
+    assert_eq!(text(&table.stderr), "");
+    for stdout in [text(&json.stdout), text(&table.stdout)] {
+        assert!(
+            !stdout.chars().any(|c| c != '\n' && c.is_control()),
+            "the report carries no raw control character: {stdout:?}"
+        );
+    }
+}

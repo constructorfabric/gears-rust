@@ -9,7 +9,7 @@ use crate::cli::AuthVerb;
 use crate::context::{ContextResolver, Environment, Flags};
 use crate::exit::{CliError, StdoutWriteError};
 use crate::identity::{Identity, IdentitySource};
-use crate::output::OutputFormat;
+use crate::output::{OutputFormat, escape_del_and_c1};
 
 /// What every `auth whoami` says about the identity: it is read locally and
 /// never verified.
@@ -151,7 +151,7 @@ impl WhoamiReport {
     pub fn render(&self, format: OutputFormat) -> Result<String, serde_json::Error> {
         match format {
             OutputFormat::Json => {
-                let mut text = serde_json::to_string(self)?;
+                let mut text = escape_del_and_c1(&serde_json::to_string(self)?);
                 text.push('\n');
                 Ok(text)
             }
@@ -163,7 +163,10 @@ impl WhoamiReport {
     fn table(&self) -> String {
         let source = match &self.source {
             WhoamiSource::TokenClaims { issuer, .. } => {
-                format!("token claims from {issuer}, {VERIFICATION}")
+                format!(
+                    "token claims from {}, {VERIFICATION}",
+                    issuer.escape_debug()
+                )
             }
             WhoamiSource::Context => "context".to_owned(),
         };

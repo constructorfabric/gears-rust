@@ -1109,6 +1109,10 @@ mod run_blocking {
         join_error: fn(u128) -> Option<EventBrokerError>,
         seek_fails: fn(usize) -> bool,
         streams: StreamShape,
+        /// The caller's cancel token to fire while JOIN `n` (counted from 1) is
+        /// being answered, so a test can land the cancel and the slot's later
+        /// failure in one poll of `run_blocking`'s select.
+        cancel_at_join: Option<(u128, CancellationToken)>,
     }
 
     impl RunBlockingBroker {
@@ -1125,6 +1129,22 @@ mod run_blocking {
                 join_error,
                 seek_fails,
                 streams,
+                cancel_at_join: None,
+            }
+        }
+
+        /// `with(..)` plus the caller's cancel token, fired by the broker as JOIN
+        /// number `at_join` is refused, before its error is handed back.
+        fn with_cancel_at_join(
+            join_error: fn(u128) -> Option<EventBrokerError>,
+            seek_fails: fn(usize) -> bool,
+            streams: StreamShape,
+            at_join: u128,
+            cancel: CancellationToken,
+        ) -> Self {
+            Self {
+                cancel_at_join: Some((at_join, cancel)),
+                ..Self::with(join_error, seek_fails, streams)
             }
         }
 
@@ -1259,6 +1279,11 @@ mod run_blocking {
                 *joins += 1;
                 *joins
             };
+            if let Some((at_join, token)) = &self.cancel_at_join
+                && *at_join == n
+            {
+                token.cancel();
+            }
             if let Some(error) = (self.join_error)(n) {
                 return Err(error);
             }
@@ -1452,6 +1477,81 @@ mod run_blocking {
         let Ok(()) = result else {
             panic!("expected the cancelled run to end cleanly, got {result:?}");
         };
+        assert_eq!(broker.leaves_seen(), vec![joined_subscription(1)]);
+    }
+
+    /// A run the caller stops on purpose returns `Ok(())` even when a slot's
+    /// failure is already posted: the biased select polls the cancel first, so a
+    /// cancel and a ready failure at one poll end the run with the stop, never
+    /// with the failure. The broker fires the caller's token while refusing the
+    /// last re-JOIN (the 17th), whose error the budget reports as the run's
+    /// exhausted cause; the slot ends and posts that failure in the same poll of
+    /// its task, so the cancel and the failure are both ready at the select's
+    /// next poll.
+    #[tokio::test(start_paused = true)]
+    async fn cancel_wins_over_a_ready_slot_failure_in_one_poll() {
+        let cancel = CancellationToken::new();
+        let broker = Arc::new(RunBlockingBroker::with_cancel_at_join(
+            every_rejoin_join_refused,
+            no_seek_failure,
+            StreamShape::Ends,
+            17,
+            cancel.clone(),
+        ));
+        let ready = ConsumerBuilder::new(broker.clone())
+            .security_context(identified_context())
+            .client_agent("orders-worker/1.4.0")
+            .topics([ginst(ORDERS_TOPIC)])
+            .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
+            .handler(NoopHandler);
+
+        let result = tokio::time::timeout(RUN_BOUND, ready.run_blocking(cancel))
+            .await
+            .expect("the run ends within the bound");
+
+        let Ok(()) = result else {
+            panic!("expected the cancelled run to end cleanly, got {result:?}");
+        };
+        assert_eq!(broker.join_count(), 17);
+        assert_eq!(broker.leaves_seen(), vec![joined_subscription(1)]);
+    }
+
+    /// The batch form's `run_blocking` (the `ConsumerBatchReady<BrokerOnly, _>`
+    /// impl): the same pin as `cancel_wins_over_a_ready_slot_failure_in_one_poll`
+    /// on the single-event impl - D24 states the same body in all three
+    /// `run_blocking` impls. A run the caller stops on purpose returns `Ok(())`
+    /// even when a slot's failure is already posted: the biased select polls the
+    /// cancel first, so a cancel and a ready failure at one poll end the run with
+    /// the stop, never with the failure. The broker fires the caller's token
+    /// while refusing the last re-JOIN (the 17th), whose error the budget
+    /// reports as the run's exhausted cause; the slot ends and posts that
+    /// failure in the same poll of its task, so the cancel and the failure are
+    /// both ready at the select's next poll.
+    #[tokio::test(start_paused = true)]
+    async fn batch_run_blocking_cancel_wins_over_a_ready_slot_failure_in_one_poll() {
+        let cancel = CancellationToken::new();
+        let broker = Arc::new(RunBlockingBroker::with_cancel_at_join(
+            every_rejoin_join_refused,
+            no_seek_failure,
+            StreamShape::Ends,
+            17,
+            cancel.clone(),
+        ));
+        let ready = ConsumerBuilder::new(broker.clone())
+            .security_context(identified_context())
+            .client_agent("orders-worker/1.4.0")
+            .topics([ginst(ORDERS_TOPIC)])
+            .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
+            .batch_handler(NoopBatchHandler);
+
+        let result = tokio::time::timeout(RUN_BOUND, ready.run_blocking(cancel))
+            .await
+            .expect("the run ends within the bound");
+
+        let Ok(()) = result else {
+            panic!("expected the cancelled run to end cleanly, got {result:?}");
+        };
+        assert_eq!(broker.join_count(), 17);
         assert_eq!(broker.leaves_seen(), vec![joined_subscription(1)]);
     }
 

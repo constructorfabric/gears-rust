@@ -6,10 +6,10 @@ use axum::response::sse::Event;
 use event_broker_sdk::models::EventType;
 use event_broker_sdk::{
     Ack, ConsumerGroup, ConsumerGroupId, ConsumerGroupQuery, CreateConsumerGroupRequest,
-    EventBrokerApi, EventBrokerError, EventV1, FrameStream, GtsInstanceId, IngestOutcome,
-    JoinRequest, Page, PartitionRange, ProducerCursors, ProducerId, ProducerMode, ResetScope,
-    SeekPosition, SeekResult, Sequence, Subscription, SubscriptionAssignment, SubscriptionId,
-    Topic, TopicSegment, gts_id,
+    EventBrokerApi, EventBrokerError, EventTypeQuery, EventV1, FrameStream, GtsInstanceId,
+    IngestOutcome, JoinRequest, Page, PartitionRange, ProducerCursors, ProducerId, ProducerMode,
+    ResetScope, SeekPosition, SeekResult, Sequence, Subscription, SubscriptionAssignment,
+    SubscriptionId, Topic, TopicQuery, TopicSegment, gts_id,
 };
 use futures_util::StreamExt;
 use sea_orm::sea_query::prelude::{DateTime, Utc};
@@ -1109,8 +1109,12 @@ impl EventBrokerApi for HeldCreateBroker {
         self.broker.seek(ctx, subscription, count, positions).await
     }
 
-    async fn list_topics(&self, ctx: &SecurityContext) -> Result<Vec<Topic>, EventBrokerError> {
-        self.broker.list_topics(ctx).await
+    async fn list_topics(
+        &self,
+        ctx: &SecurityContext,
+        query: TopicQuery,
+    ) -> Result<Page<Topic>, EventBrokerError> {
+        self.broker.list_topics(ctx, query).await
     }
 
     async fn list_topic_segments(
@@ -1128,16 +1132,9 @@ impl EventBrokerApi for HeldCreateBroker {
     async fn list_event_types(
         &self,
         ctx: &SecurityContext,
-    ) -> Result<Vec<EventType>, EventBrokerError> {
-        self.broker.list_event_types(ctx).await
-    }
-
-    async fn get_event_type(
-        &self,
-        ctx: &SecurityContext,
-        name: &str,
-    ) -> Result<EventType, EventBrokerError> {
-        self.broker.get_event_type(ctx, name).await
+        query: EventTypeQuery,
+    ) -> Result<Page<EventType>, EventBrokerError> {
+        self.broker.list_event_types(ctx, query).await
     }
 }
 
@@ -1282,8 +1279,12 @@ impl EventBrokerApi for HeldDeleteBroker {
         self.broker.seek(ctx, subscription, count, positions).await
     }
 
-    async fn list_topics(&self, ctx: &SecurityContext) -> Result<Vec<Topic>, EventBrokerError> {
-        self.broker.list_topics(ctx).await
+    async fn list_topics(
+        &self,
+        ctx: &SecurityContext,
+        query: TopicQuery,
+    ) -> Result<Page<Topic>, EventBrokerError> {
+        self.broker.list_topics(ctx, query).await
     }
 
     async fn list_topic_segments(
@@ -1301,16 +1302,9 @@ impl EventBrokerApi for HeldDeleteBroker {
     async fn list_event_types(
         &self,
         ctx: &SecurityContext,
-    ) -> Result<Vec<EventType>, EventBrokerError> {
-        self.broker.list_event_types(ctx).await
-    }
-
-    async fn get_event_type(
-        &self,
-        ctx: &SecurityContext,
-        name: &str,
-    ) -> Result<EventType, EventBrokerError> {
-        self.broker.get_event_type(ctx, name).await
+        query: EventTypeQuery,
+    ) -> Result<Page<EventType>, EventBrokerError> {
+        self.broker.list_event_types(ctx, query).await
     }
 }
 

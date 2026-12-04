@@ -84,6 +84,15 @@ fn utf8(path: &Path) -> &str {
     text
 }
 
+/// The path as the text inside the JSON string the CLI writes: escaped the
+/// way `serde_json` escapes it, the literal's quotes excluded.
+fn json_path(path: &Path) -> String {
+    let Ok(quoted) = serde_json::to_string(&path.display().to_string()) else {
+        panic!("the path {} does not serialize", path.display());
+    };
+    quoted[1..quoted.len() - 1].to_owned()
+}
+
 /// A config file whose current context names `broker`, a `token-file` next
 /// to the config file (relative) and an identity.
 fn config_with_broker(broker: &str) -> String {
@@ -185,7 +194,7 @@ fn an_unknown_context_is_a_usage_error() {
                 r#""resource_name":null}}}}"#,
                 "\n"
             ),
-            config.display()
+            json_path(&config)
         )
     );
 }
@@ -213,7 +222,7 @@ fn a_named_config_file_that_is_missing_is_a_usage_error() {
                     r#""resource_type":null,"resource_name":null}}}}"#,
                     "\n"
                 ),
-                absent.display(),
+                json_path(&absent),
                 from
             ),
             "case {case}"
@@ -246,7 +255,7 @@ fn an_invalid_config_file_never_echoes_its_values() {
                 r#""resource_type":null,"resource_name":null}}}}"#,
                 "\n"
             ),
-            config.display()
+            json_path(&config)
         )
     );
     assert!(!text(&out.stderr).contains("planted-secret-value"));

@@ -55,6 +55,15 @@ impl PreparedEventType {
     }
 }
 
+/// Maximum ids per `list_topics` call: the broker rejects a `$filter` over
+/// 8 KiB with `400 FILTER_TOO_LONG` (`MAX_FILTER_LEN` in
+/// `libs/toolkit/src/api/odata.rs`), and the filter is `id in ('a','b',...)`:
+/// 8 bytes for the wrapper, and per id the two quotes plus one separator comma
+/// over the id's encoded length. A validated GTS instance id is at most
+/// `GTS_ID_MAX_LENGTH` = 1024 bytes, so `(8192 - 8) / (1024 + 3) = 7` ids fit
+/// one filter.
+pub(crate) const IDS_PER_FILTER_CHUNK: usize = 7;
+
 pub(crate) struct ProducerSchemaCache {
     /// Topics confirmed to exist at the broker.
     topics: tokio::sync::RwLock<HashSet<String>>,
@@ -253,21 +262,28 @@ impl ProducerSchemaCache {
         // A declared topic that is not a valid GTS instance id cannot be named
         // in the broker's `id` filter; it stays uncached and fails the
         // `TopicNotFound` check below.
-        let mut query = TopicQuery::new();
-        for topic in topics
+        let valid_ids: Vec<GtsInstanceId> = topics
             .iter()
             .filter_map(|topic| GtsInstanceId::try_new(topic).ok())
-        {
-            query = query.id(topic);
-        }
+            .collect();
         let mut remote = Vec::new();
-        loop {
-            let page = broker.list_topics(ctx, query.clone()).await?;
-            remote.extend(page.items);
-            let Some(next) = page.next_cursor else {
-                break;
-            };
-            query = query.cursor(next);
+        // One `list_topics` call per chunk of ids: a filter over every
+        // declared id can pass the broker's 8 KiB `$filter` budget only while
+        // the id count stays within `IDS_PER_FILTER_CHUNK`. Each chunk pages
+        // like the single query did, and the pages merge into one list.
+        for chunk in valid_ids.chunks(IDS_PER_FILTER_CHUNK) {
+            let mut query = TopicQuery::new();
+            for id in chunk {
+                query = query.id(id.clone());
+            }
+            loop {
+                let page = broker.list_topics(ctx, query.clone()).await?;
+                remote.extend(page.items);
+                let Some(next) = page.next_cursor else {
+                    break;
+                };
+                query = query.cursor(next);
+            }
         }
         let mut cached = self.topics.write().await;
         for topic in remote {

@@ -11,4 +11,4 @@ pub use resolve::{
     IdentityOrigin, OutputOrigin, ResolveError, ResolvedContext, ResolvedToken, ResolvedWhoami,
     SettingOrigin, StdoutKind,
 };
-pub(crate) use resolve::{ReadCappedError, read_capped};
+pub(crate) use resolve::{MAX_LOCAL_READ_BYTES, ReadCappedError, read_capped};

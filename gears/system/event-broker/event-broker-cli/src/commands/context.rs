@@ -8,7 +8,8 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use crate::cli::{AuthKind, ContextVerb, SetArgs};
 use crate::context::{
     ConfigSource, ContextFile, ContextIdentity, ContextResolver, ContextSelection, ContextUpdate,
-    Environment, Flags, ReadCappedError, ResolveError, SettingOrigin, read_capped,
+    Environment, Flags, MAX_LOCAL_READ_BYTES, ReadCappedError, ResolveError, SettingOrigin,
+    read_capped,
 };
 use crate::exit::{CliError, StdoutWriteError};
 use crate::output::{ContextListing, ShowReport};
@@ -57,7 +58,9 @@ impl ContextCommand {
                     return Err(ResolveError::ShowContextTwice.into());
                 }
                 let mut flags = flags.clone();
-                flags.context = name;
+                if let Some(name) = name {
+                    flags.context = Some(name);
+                }
                 self.show(&flags, out).await
             }
         }
@@ -234,7 +237,10 @@ impl ContextCommand {
     ///
     /// # Errors
     ///
-    /// [`ResolveError::ConfigWrite`] when any step fails.
+    /// [`ResolveError::ConfigWrite`] when any step fails, and
+    /// [`ResolveError::ConfigWriteTooLarge`] when the serialized file is
+    /// larger than the read cap: the write is refused and the old file is
+    /// left standing.
     fn persist(path: &Path, file: &ContextFile) -> Result<(), ResolveError> {
         // Serializing into a string cannot fail: the target is memory and
         // every stored value is UTF-8 - a name, a URL, an identity, or a
@@ -244,6 +250,13 @@ impl ContextCommand {
             path: path.to_owned(),
             kind: std::io::ErrorKind::Other,
         })?;
+        // The next read refuses a config file over the same cap, so writing
+        // one would leave the settings permanently unreadable.
+        if text.len() as u64 > MAX_LOCAL_READ_BYTES {
+            return Err(ResolveError::ConfigWriteTooLarge {
+                path: path.to_owned(),
+            });
+        }
         let dir = path
             .parent()
             .filter(|dir| !dir.as_os_str().is_empty())

@@ -8,10 +8,10 @@ use async_trait::async_trait;
 use event_broker_sdk::models::EventType;
 use event_broker_sdk::{
     Ack, ConsumerGroup, ConsumerGroupId, ConsumerGroupKind, ConsumerGroupQuery,
-    CreateConsumerGroupRequest, EventBrokerApi, EventBrokerError, EventV1, FrameStream,
-    IngestOutcome, JoinRequest, Page, PartitionRange, ProducerCursors, ProducerId, ProducerMode,
-    ResetScope, SeekPosition, SeekResult, Subscription, SubscriptionAssignment, SubscriptionId,
-    Topic, TopicSegment,
+    CreateConsumerGroupRequest, EventBrokerApi, EventBrokerError, EventTypeQuery, EventV1,
+    FrameStream, IngestOutcome, JoinRequest, Page, PartitionRange, ProducerCursors, ProducerId,
+    ProducerMode, ResetScope, SeekPosition, SeekResult, Subscription, SubscriptionAssignment,
+    SubscriptionId, Topic, TopicQuery, TopicSegment,
 };
 use sea_orm::sea_query::prelude::DateTime;
 use tokio::sync::Notify;
@@ -277,7 +277,11 @@ impl EventBrokerApi for FakeBroker {
         Err(self.unscripted("seek"))
     }
 
-    async fn list_topics(&self, _: &SecurityContext) -> Result<Vec<Topic>, EventBrokerError> {
+    async fn list_topics(
+        &self,
+        _: &SecurityContext,
+        _: TopicQuery,
+    ) -> Result<Page<Topic>, EventBrokerError> {
         Err(self.unscripted("list_topics"))
     }
 
@@ -294,18 +298,11 @@ impl EventBrokerApi for FakeBroker {
     async fn list_event_types(
         &self,
         ctx: &SecurityContext,
-    ) -> Result<Vec<EventType>, EventBrokerError> {
+        _: EventTypeQuery,
+    ) -> Result<Page<EventType>, EventBrokerError> {
         self.record(Call::ListEventTypes {
             owner: ctx.subject_id(),
         });
         Err(EventBrokerError::Internal(Self::LIST_REFUSED.to_owned()))
-    }
-
-    async fn get_event_type(
-        &self,
-        _: &SecurityContext,
-        _: &str,
-    ) -> Result<EventType, EventBrokerError> {
-        Err(self.unscripted("get_event_type"))
     }
 }

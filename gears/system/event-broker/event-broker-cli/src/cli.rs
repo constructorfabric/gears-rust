@@ -9,9 +9,11 @@ use crate::commands::auth::AuthCommand;
 use crate::commands::context::ContextCommand;
 use crate::commands::topic::TopicCommand;
 use crate::commands::type_::TypeCommand;
+use crate::consume::ConsumeArgs;
 use crate::context::{ContextResolver, Environment, Flags};
 use crate::exit::CliError;
 use crate::output::OutputFormat;
+use crate::produce::ProduceScope;
 use crate::transport::{CallLog, RawBrokerUrl};
 
 /// eventctl: command-line client for the Event Broker.
@@ -45,8 +47,9 @@ pub struct GlobalArgs {
     /// Output format; default `table` on a terminal, `json` otherwise.
     #[arg(short = 'o', long = "output", global = true, value_enum)]
     pub output: Option<OutputFormat>,
-    /// Write one stderr line per SDK call with its method, the broker's host
-    /// and port, the outcome and the elapsed time; never the wire log.
+    /// Write one stderr line per call the CLI itself issues, with its method,
+    /// the broker's host and port, the outcome and the elapsed time; never
+    /// the wire log.
     #[arg(long, global = true)]
     pub debug: bool,
 }
@@ -73,6 +76,16 @@ pub enum Command {
     Auth {
         #[command(subcommand)]
         verb: AuthVerb,
+    },
+    /// One event built from the body the caller gives.
+    Produce {
+        #[command(flatten)]
+        args: ProduceArgs,
+    },
+    /// The events one ephemeral group reads.
+    Consume {
+        #[command(flatten)]
+        args: ConsumeArgs,
     },
 }
 
@@ -121,6 +134,22 @@ pub enum TypeVerb {
         #[arg(long, value_name = "SOURCE")]
         source: Option<TypeDescribeSource>,
     },
+    /// One event body, or stdin lines, checked against their type's payload
+    /// schema. Nothing is published.
+    Validate {
+        #[command(flatten)]
+        args: ValidateArgs,
+    },
+}
+
+/// The flags of one `type validate` run.
+#[derive(Debug, Args)]
+pub struct ValidateArgs {
+    /// The event body to check: inline JSON, or `@FILE` for a file that
+    /// holds one JSON document. Without it, the bodies come from stdin, one
+    /// per line.
+    #[arg(long, value_name = "JSON|@FILE")]
+    pub data: Option<String>,
 }
 
 /// Where `type list` reads the types.
@@ -198,6 +227,24 @@ pub struct TokenFlags {
     pub token_file: Option<PathBuf>,
 }
 
+/// The flags of one `produce` run.
+#[derive(Debug, Args)]
+pub struct ProduceArgs {
+    /// The event body to publish: inline JSON, or `@FILE` for a file that
+    /// holds one JSON document.
+    #[arg(long, value_name = "JSON|@FILE")]
+    pub data: Option<String>,
+    /// Whose event a body with no `subject_owner` is: `user` fills an absent
+    /// one with the caller's subject, `tenant` refuses a present one;
+    /// without the flag, the body as given.
+    #[arg(long, value_enum)]
+    pub scope: Option<ProduceScope>,
+    /// The tenant an absent `subject_tenant` is filled with; else the
+    /// identity's tenant.
+    #[arg(long, value_name = "UUID")]
+    pub tenant: Option<Uuid>,
+}
+
 /// The auth kinds a context can hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum AuthKind {
@@ -254,6 +301,15 @@ impl Cli {
                     .await
             }
             Command::Auth { verb } => AuthCommand::new(env).run(verb, &flags, &mut stdout).await,
+            // The binary dispatches produce and consume before this run,
+            // since their runs own the signal stream; a caller that gets here
+            // routes them through their own `run` itself.
+            Command::Produce { .. } => Err(CliError::Usage(
+                "produce is dispatched by the binary, not this run".to_owned(),
+            )),
+            Command::Consume { .. } => Err(CliError::Usage(
+                "consume is dispatched by the binary, not this run".to_owned(),
+            )),
         }
     }
 }
