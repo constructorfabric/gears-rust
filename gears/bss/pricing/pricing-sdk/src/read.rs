@@ -284,6 +284,9 @@ pub struct PublishedPlan {
     pub name: String,
     /// The published revision in effect today.
     pub revision: RevisionRef,
+    /// The ISO 4217 code of the book that revision prices on (D-542): every price it sells is in
+    /// this currency. Not the book of a draft, pending or scheduled revision still to come.
+    pub currency: String,
 }
 
 /// `PublishedPlanPage` value in the versioned pricing read contract.

@@ -697,6 +697,36 @@ async fn published_plans_list_the_selling_plans_with_their_revision_in_effect() 
     let (bravo, bravo_rev) = plan_support::plan(&f.fixture, "bravo", book).await;
     let bravo_id = plan_support::id_of(&bravo["id"]);
     plan_support::publish(&f.fixture, bravo_id, bravo_rev).await;
+    // BRAVO's next revision is drafted on a USD book: it is BRAVO's current revision, but the
+    // list names the currency of the revision in effect, the EUR one it sells (D-542).
+    let dollars = plan_support::book_in(&f.fixture, "list-usd", "USD").await;
+    let (s, next, _) = f
+        .fixture
+        .call(
+            "POST",
+            &format!("/plans/{bravo_id}/revisions"),
+            serde_json::json!({}),
+            None,
+            Some("bravo-next"),
+        )
+        .await;
+    assert_eq!(s, 201, "{next}");
+    let next_path = format!("/plan-revisions/{}", plan_support::id_of(&next["id"]));
+    let (_, _, tag) = f
+        .fixture
+        .call("GET", &next_path, serde_json::json!({}), None, None)
+        .await;
+    let (s, patched, _) = f
+        .fixture
+        .call(
+            "PATCH",
+            &next_path,
+            serde_json::json!({"book_id": dollars}),
+            Some(&tag),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{patched}");
 
     let all = f
         .provider
@@ -729,6 +759,11 @@ async fn published_plans_list_the_selling_plans_with_their_revision_in_effect() 
     }
     assert_eq!(all.items[0].revision.revision_id, bravo_rev);
     assert_eq!(all.items[0].name, "Plan bravo");
+    assert_eq!(all.items[0].currency, "EUR");
+    assert!(
+        !all.items[1].currency.is_empty(),
+        "every offered plan names its currency"
+    );
 
     // One plan per page: the cursor of the first page reads the second, which is the last.
     let first = f
