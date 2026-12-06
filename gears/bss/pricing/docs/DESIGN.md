@@ -1173,6 +1173,8 @@ remaining typed arguments and output. Only the two commands take `meta: CommandM
 | `PricingReadV1::resolve` | `ResolveQuery` | `ResolvedBindings` | SafeRead; dated preview |
 | `PricingReadV1::price` | `PriceQuery` | `ImmutablePrice` | SafeRead; immutable money; `state` `Approved` or `Cancelled` (D-520) |
 | `PricingReadV1::current_revision` | `PlanQuery` | `RevisionRef` | SafeRead; server-time due promotion |
+| `PricingReadV1::published_plans` | `PublishedPlansQuery` | `PublishedPlanPage` | SafeRead; one page of the plans a catalog sells today, with the revision in effect (D-540) |
+| `PricingReadV1::plan_labels` | `PlanLabelsQuery` | `PlanLabels` | SafeRead; code, name and `selling` of named plans in any state, at most `PLAN_LABELS_MAX` distinct ids (D-541) |
 | `PricingAcceptanceV1::acceptance` | `AcceptanceQuery` | `AcceptanceReceipt` | SafeRead; retained receipt |
 | `PricingAcceptanceV1::hold` | `FulfilmentQuery`, `CommandMeta` | `HeldBindings` | IdempotentWrite; frozen first hold |
 | `SellabilityV1::check` | `NewSaleQuery`, `CommandMeta` | `AcceptanceReceipt` | IdempotentWrite; durable acceptance |

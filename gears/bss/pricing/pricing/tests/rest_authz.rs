@@ -199,7 +199,8 @@ fn the_authentication_and_authz_parsers_have_positive_controls() {
     // serves (D-428), and the money's second judgement, price_book read, in the one helper the
     // SKU's entry list, the two entry reads and an entry's prices call (D-434, D-440).
     // D-501 adds the shared authorization gate of the three PricingReadV1 point reads, and D-540
-    // the published plan list's own (it names no resource).
+    // the gate the published plan list shares with the plan labels read (D-541); it names no
+    // resource.
     // D-506 adds the shared commercial service gate (four SDK methods).
     // Both needles are also the approvals inbox's source, whose page and counts judge the caller
     // as the list and the counts doors do, once, in one helper (D-490); its card and votes call

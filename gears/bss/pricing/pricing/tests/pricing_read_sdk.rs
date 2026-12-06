@@ -806,3 +806,242 @@ async fn published_plans_list_the_selling_plans_with_their_revision_in_effect() 
         );
     }
 }
+
+#[tokio::test]
+async fn plan_labels_name_every_held_plan_and_say_whether_it_sells() {
+    use bss_pricing_sdk::read::PlanLabelsQuery;
+    use uuid::Uuid;
+    let f = ReadFixture::new().await;
+    let catalog = f.price_query.catalog.clone();
+    let book = plan_support::book(&f.fixture, "labels").await;
+    // ALPHA is only drafted: it is labelled, but does not sell.
+    let (alpha, _) = plan_support::plan(&f.fixture, "alpha", book).await;
+    let alpha_id = plan_support::id_of(&alpha["id"]);
+    // BRAVO is published: it sells today.
+    let (bravo, bravo_rev) = plan_support::plan(&f.fixture, "bravo", book).await;
+    let bravo_id = plan_support::id_of(&bravo["id"]);
+    plan_support::publish(&f.fixture, bravo_id, bravo_rev).await;
+    // A plan the catalog does not hold.
+    let stranger = Uuid::new_v4();
+    let labels_of = |plan_ids: Vec<Uuid>| PlanLabelsQuery {
+        catalog: catalog.clone(),
+        plan_ids,
+    };
+
+    let labels = f
+        .provider
+        .plan_labels(&f.ctx, labels_of(vec![alpha_id, bravo_id, stranger]))
+        .await
+        .unwrap();
+    let mut got: Vec<(Uuid, &str, &str, bool)> = labels
+        .items
+        .iter()
+        .map(|l| (l.plan_id, l.code.as_str(), l.name.as_str(), l.selling))
+        .collect();
+    got.sort_unstable();
+    let mut want = vec![
+        (alpha_id, "ALPHA", "Plan alpha", false),
+        (bravo_id, "BRAVO", "Plan bravo", true),
+    ];
+    want.sort_unstable();
+    assert_eq!(got, want, "the unknown plan is absent");
+
+    // No ids name no plans.
+    assert!(
+        f.provider
+            .plan_labels(&f.ctx, labels_of(Vec::new()))
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+
+    // `plan:read` is the grant; `price:read` alone and no grant are refused.
+    let plan_reader = plan_support::holding(&f.fixture, "plan:read");
+    let price_reader = plan_support::holding(&f.fixture, "price:read");
+    assert_eq!(
+        f.provider
+            .plan_labels(&plan_reader, labels_of(vec![alpha_id, bravo_id]))
+            .await
+            .unwrap()
+            .items
+            .len(),
+        2
+    );
+    for refused in [&price_reader, &f.denied_ctx] {
+        assert_eq!(
+            f.provider
+                .plan_labels(refused, labels_of(vec![alpha_id]))
+                .await
+                .unwrap_err()
+                .status_code(),
+            403
+        );
+    }
+    // A caller with no authenticated subject is refused before anything else.
+    assert_eq!(
+        f.provider
+            .plan_labels(
+                &toolkit_security::SecurityContext::anonymous(),
+                labels_of(vec![alpha_id])
+            )
+            .await
+            .unwrap_err()
+            .status_code(),
+        401
+    );
+}
+
+/// The caller names the catalog, never the authority to read it: another tenant's catalog is
+/// refused, and another tenant's plan named under the caller's own catalog is absent.
+#[tokio::test]
+async fn plan_labels_never_read_another_tenants_plans() {
+    use bss_pricing_sdk::read::PlanLabelsQuery;
+    use uuid::Uuid;
+    let f = ReadFixture::new().await;
+    let book = plan_support::book(&f.fixture, "tenants").await;
+    let (own, _) = plan_support::plan(&f.fixture, "own", book).await;
+    let own_id = plan_support::id_of(&own["id"]);
+    let (moved, _) = plan_support::plan(&f.fixture, "moved", book).await;
+    let moved_id = plan_support::id_of(&moved["id"]);
+    // The same database holds a plan of another tenant: only the tenant filter keeps it out.
+    plan_support::raw(
+        &f.fixture,
+        &format!(
+            "UPDATE pricing_plan SET tenant_id = X'{}' WHERE id = X'{}'",
+            Uuid::new_v4().simple(),
+            moved_id.simple()
+        ),
+    )
+    .await;
+    let labels = f
+        .provider
+        .plan_labels(
+            &f.ctx,
+            PlanLabelsQuery {
+                catalog: f.price_query.catalog.clone(),
+                plan_ids: vec![own_id, moved_id],
+            },
+        )
+        .await
+        .unwrap();
+    let ids: Vec<Uuid> = labels.items.iter().map(|l| l.plan_id).collect();
+    assert_eq!(ids, vec![own_id], "another tenant's plan is absent");
+
+    let mut foreign = f.price_query.catalog.clone();
+    foreign.tenant_id = Uuid::new_v4();
+    assert_eq!(
+        f.provider
+            .plan_labels(
+                &f.ctx,
+                PlanLabelsQuery {
+                    catalog: foreign,
+                    plan_ids: vec![own_id],
+                },
+            )
+            .await
+            .unwrap_err()
+            .status_code(),
+        403
+    );
+}
+
+/// A scheduled revision sells from its day on, before the switch to published is written; one
+/// whose day is still ahead does not (D-484).
+#[tokio::test]
+async fn plan_labels_judge_a_scheduled_plan_by_its_day() {
+    use bss_pricing_sdk::read::PlanLabelsQuery;
+    use uuid::Uuid;
+    let f = ReadFixture::new().await;
+    let book = plan_support::book(&f.fixture, "scheduled").await;
+    let today = time::OffsetDateTime::now_utc().date();
+    let mut want = Vec::new();
+    let mut ids = Vec::new();
+    for (code, from, sells) in [
+        ("due", today - time::Duration::days(1), true),
+        ("ahead", today + time::Duration::days(30), false),
+    ] {
+        let (plan, revision) = plan_support::plan(&f.fixture, code, book).await;
+        let id = plan_support::id_of(&plan["id"]);
+        plan_support::raw(
+            &f.fixture,
+            &format!(
+                "UPDATE pricing_plan SET scheduled_revision_id = X'{}', \
+                 scheduled_from = '{from}' WHERE id = X'{}'",
+                revision.simple(),
+                id.simple()
+            ),
+        )
+        .await;
+        want.push((id, sells));
+        ids.push(id);
+    }
+    let labels = f
+        .provider
+        .plan_labels(
+            &f.ctx,
+            PlanLabelsQuery {
+                catalog: f.price_query.catalog.clone(),
+                plan_ids: ids,
+            },
+        )
+        .await
+        .unwrap();
+    let mut got: Vec<(Uuid, bool)> = labels
+        .items
+        .iter()
+        .map(|l| (l.plan_id, l.selling))
+        .collect();
+    got.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(got, want);
+}
+
+/// The bound counts distinct plans and is judged before authorization: an oversized call is the
+/// caller's mistake even without a grant, and names the refused field; repeats of one id count
+/// once; the bound itself reaches the database.
+#[tokio::test]
+async fn plan_labels_bound_the_distinct_ids_before_authorization() {
+    use bss_pricing_sdk::read::{PLAN_LABELS_MAX, PlanLabelsQuery};
+    use uuid::Uuid;
+    let f = ReadFixture::new().await;
+    let book = plan_support::book(&f.fixture, "bound").await;
+    let (held, _) = plan_support::plan(&f.fixture, "held", book).await;
+    let held_id = plan_support::id_of(&held["id"]);
+    let labels_of = |plan_ids: Vec<Uuid>| PlanLabelsQuery {
+        catalog: f.price_query.catalog.clone(),
+        plan_ids,
+    };
+
+    let over: Vec<Uuid> = (0..=PLAN_LABELS_MAX).map(|_| Uuid::new_v4()).collect();
+    let refused = f
+        .provider
+        .plan_labels(&f.denied_ctx, labels_of(over))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 400);
+    let violation =
+        toolkit_canonical_errors::Problem::from(refused).context["field_violations"][0].clone();
+    assert_eq!(violation["field"], "plan_ids", "{violation}");
+    assert_eq!(violation["reason"], "PLAN_IDS_TOO_MANY", "{violation}");
+
+    // Repeats of one plan are one plan.
+    let repeated = f
+        .provider
+        .plan_labels(&f.ctx, labels_of(vec![held_id; PLAN_LABELS_MAX + 1]))
+        .await
+        .unwrap();
+    assert_eq!(repeated.items.len(), 1);
+
+    // At the bound, distinct ids reach the one statement and the held plan is answered.
+    let mut at_bound: Vec<Uuid> = (1..PLAN_LABELS_MAX).map(|_| Uuid::new_v4()).collect();
+    at_bound.push(held_id);
+    assert_eq!(at_bound.len(), PLAN_LABELS_MAX);
+    let answered = f
+        .provider
+        .plan_labels(&f.ctx, labels_of(at_bound))
+        .await
+        .unwrap();
+    let ids: Vec<Uuid> = answered.items.iter().map(|l| l.plan_id).collect();
+    assert_eq!(ids, vec![held_id]);
+}
