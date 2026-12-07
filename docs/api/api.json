@@ -9154,6 +9154,13 @@
             },
             "type": "array"
           },
+          "escalates_at": {
+            "description": "When the unit escalates if it is still undecided then; null when its source has no\nescalation or the escalation clock is paused. `$orderby=escalates_at` sorts by it, a null\nlast in both directions.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "generation": {
             "format": "int32",
             "type": "integer"
@@ -36126,7 +36133,7 @@
     },
     "/bss-approvals/v1/approval-units": {
       "get": {
-        "description": "One page of approval units from every configured BSS gear, merged by submitted_at and then the unit id, in the same direction. The default order is newest first. `limit` defaults to 50 and is clamped at 200. A cursor carries its order and its narrowing, so a continuation sends no `$orderby`. `impact=false` skips the live impact.              `sources` names each configured gear as ok, forbidden or unavailable. A forbidden gear's units are omitted. A gear that does not answer is unavailable and omitted; the page still answers the gears that did. A cursor records a gear that was unavailable when it was cut, and a continuation keeps that gear omitted. `total` on the counts counts the readable gears only. Refusals: 400 ORDER_WITH_CURSOR when `$orderby` is sent with a cursor; 400 FILTER_MISMATCH when the narrowing changed; 400 for a cursor or an order that does not read; 403 when every gear forbids the caller; 503 SOURCE_UNAVAILABLE when every gear did not answer. A matching If-None-Match is 304 with an empty body; the 200 carries a weak ETag of its JSON, `sources` included, and Cache-Control private, no-cache (AP-D-10).",
+        "description": "One page of approval units from every configured BSS gear, merged by submitted_at and then the unit id, in the same direction. The default order is newest first. `$orderby=escalates_at` (asc or desc) merges by escalates_at, then submitted_at, then the unit id, all in the asked direction, with every unit whose escalates_at is null last in both directions. `q` keeps the units whose snapshot has a string value containing it, case-insensitively, in the page and in the counts. `limit` defaults to 50 and is clamped at 200. A cursor carries its sort, its order and its narrowing (`q` included), so a continuation sends no `$orderby` and the same `q`. `impact=false` skips the live impact. `sources` names each configured gear as ok, forbidden or unavailable. A forbidden gear's units are omitted. A gear that does not answer is unavailable and omitted; the page still answers the gears that did. A cursor records a gear that was unavailable when it was cut, and a continuation keeps that gear omitted. `total` on the counts counts the readable gears only. Refusals: 400 ORDER_WITH_CURSOR when `$orderby` is sent with a cursor; 400 FILTER_MISMATCH when the narrowing changed; 400 INVALID_QUERY_PARAMS for a `q` longer than 200 characters; 400 for a cursor or an order that does not read; 403 when every gear forbids the caller; 503 SOURCE_UNAVAILABLE when every gear did not answer. A matching If-None-Match is 304 with an empty body; the 200 carries a weak ETag of its JSON, `sources` included, and Cache-Control private, no-cache (AP-D-10).",
         "operationId": "bss_approvals.list_approval_units",
         "parameters": [
           {
@@ -36166,6 +36173,15 @@
             }
           },
           {
+            "description": "Free-text search: keeps a unit whose snapshot has a string value containing this text, case-insensitively. Trimmed; empty is absent; at most 200 characters (400 INVALID_QUERY_PARAMS). Submitter and voter names are not searched",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "Page size (default 50, at most 200)",
             "in": "query",
             "name": "limit",
@@ -36184,7 +36200,7 @@
             }
           },
           {
-            "description": "OData v4 orderby expression\n- submitted_at asc\n- submitted_at desc",
+            "description": "OData v4 orderby expression\n- submitted_at asc\n- submitted_at desc\n- escalates_at asc\n- escalates_at desc",
             "in": "query",
             "name": "$orderby",
             "required": false,
@@ -36316,14 +36332,16 @@
         "x-odata-orderby": {
           "allowedFields": [
             "submitted_at asc",
-            "submitted_at desc"
+            "submitted_at desc",
+            "escalates_at asc",
+            "escalates_at desc"
           ]
         }
       }
     },
     "/bss-approvals/v1/approval-units/counts": {
       "get": {
-        "description": "The list's narrowing, summed over the gears the caller can read: by_state, by_kind and total. Every state and every kind is named, 0 when none. total counts the readable gears only. `sources` names each gear as ok, forbidden or unavailable. A forbidden or unavailable gear is omitted from the sum. Refusals: 400 for a query that does not parse or a key the narrowing does not take; 403 when every gear forbids the caller; 503 SOURCE_UNAVAILABLE when every gear did not answer. A matching If-None-Match is 304 with an empty body; the 200 carries a weak ETag of its JSON, `sources` included, and Cache-Control private, no-cache (AP-D-10).",
+        "description": "The list's narrowing, `q` included, summed over the gears the caller can read: by_state, by_kind and total. Every state and every kind is named, 0 when none. total counts the readable gears only. `sources` names each gear as ok, forbidden or unavailable. A forbidden or unavailable gear is omitted from the sum. Refusals: 400 for a query that does not parse or a key the narrowing does not take; 403 when every gear forbids the caller; 503 SOURCE_UNAVAILABLE when every gear did not answer. A matching If-None-Match is 304 with an empty body; the 200 carries a weak ETag of its JSON, `sources` included, and Cache-Control private, no-cache (AP-D-10).",
         "operationId": "bss_approvals.count_approval_units",
         "parameters": [
           {
@@ -36357,6 +36375,15 @@
             "description": "Price book id; products treats it as empty",
             "in": "query",
             "name": "book_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Free-text search: keeps a unit whose snapshot has a string value containing this text, case-insensitively. Trimmed; empty is absent; at most 200 characters (400 INVALID_QUERY_PARAMS). Submitter and voter names are not searched",
+            "in": "query",
+            "name": "q",
             "required": false,
             "schema": {
               "type": "string"
