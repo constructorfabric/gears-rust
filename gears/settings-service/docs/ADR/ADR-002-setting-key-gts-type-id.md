@@ -24,6 +24,7 @@ decision-makers: Constructor Fabric Steering Committee
 - [Amendment 2026-09-25: module-owned value types](#amendment-2026-09-25-module-owned-value-types)
 - [Amendment 2026-12-02: a setting declared by its own published type](#amendment-2026-12-02-a-setting-declared-by-its-own-published-type)
 - [Amendment 2026-12-07: the key is the name, the registry's UUID the identity](#amendment-2026-12-07-the-key-is-the-name-the-registrys-uuid-the-identity)
+- [Amendment 2026-12-07: every setting becomes a record type](#amendment-2026-12-07-every-setting-becomes-a-record-type)
 - [Traceability](#traceability)
 
 <!-- /toc -->
@@ -229,6 +230,28 @@ Consequences:
 
 The design is in DESIGN §4.7 *Type identity is the registry's UUID* and §4.2 *Type Validator*; it is ahead of the
 code and is listed as such in DESIGN §2.3.
+
+## Amendment 2026-12-07: every setting becomes a record type
+
+The amendment of 2026-12-02 introduced a second base, `setting_type.v2~`, for a setting a gear declares by
+publishing its type: a record whose `value` is an object and whose declaration sits in the type's traits. It left
+the settings an administrator creates, and the ones a gear declares by a call, under `setting_type.v1~` with a
+separate value type named by `value_type_id`.
+
+The target is one model. Every setting's type derives from `setting_type.v2~`; a value is always an object; the
+shape of a value is the `value` of the setting's own type, and `value_type_id` is gone. The catalogue stays as the
+types of fields, referred to by `$ref`. An administrator sends the fields of a setting and the gear composes and
+registers the record type; the declaring call `register_declarations` is retired in favour of publishing.
+
+* Good, because a setting has one description, in the registry, and the gear holds no second statement of its
+  shape.
+* Good, because one base remains: a policy that means every setting names one type, and a setting has one way to
+  grow, by adding a field.
+* Bad, because it breaks the REST contract and the SDK: the create body, the shape of every value, and the
+  declaring call change together, and the administrative front end moves with them.
+
+Until that change ships, administrative settings stay under `setting_type.v1~` and the current contract holds.
+The design and the transition are in DESIGN §4.1 *Target model: every setting is a record type*.
 
 ## Traceability
 

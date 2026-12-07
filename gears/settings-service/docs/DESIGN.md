@@ -329,6 +329,7 @@ The releases above say what ships when. This list is narrower: rules this docume
 
 | Rule | Where it is stated | What the code does today |
 |------|--------------------|--------------------------|
+| Every setting is a record type under `setting_type.v2~`, and `value_type_id` is gone | §4.1 *Target model: every setting is a record type* | No setting follows the record model yet: every setting derives from `setting_type.v1~` and names a `value_type_id`. The first to move is the setting a gear declares by publishing its type (last row) |
 | An administrative revive selects the highest retired major, or the one named by `major` | §4.3 *Re-declare to revive*; the create rules, *Existing identity* | The request is composed into the `v1` key and that exact declaration is revived. After `v1 → v2` and a retire of `v2`, a re-declaration brings back `v1`; `v2` cannot be reached through the administrative surface |
 | The declaration stores the registry's UUID of its type as the identity, and the audit store indexes on it | §3.2 `cpt-cf-settings-service-constraint-key-is-gts-type-id`; §4.7 *Type identity is the registry's UUID* | `setting_declarations.key`, `setting_declarations.value_type_id` and `audit_records.declaration_key` hold GTS identifiers as text, and no UUID of a type is stored |
 | The schema is read by `type_uuid`, the admitted `resource_version` is stored, and compiled validators are cached per revision | §4.2 *Type Validator*; §4.7 `type_resource_version` | The schema is read by the identifier string, no revision is stored, and a validator is built for each validation |
@@ -729,6 +730,50 @@ erDiagram
  string access "read_only | hidden"
  }
 ```
+
+#### Target model: every setting is a record type
+
+*Designed ahead of the code (§2.3). The sections of this document that name `value_type_id`, `setting_type.v1~` or `register_declarations` describe the release that ships, and they stay in force until the transition at the end of this section is complete.*
+
+This design holds two models side by side. A setting a gear declares by publishing its type derives from `gts.cf.core.settings.setting_type.v2~`: it is a record, its `value` is an object, its declaration sits in the type's traits, and no separate value type exists (§4.2 *Contribution Reconciler*, *Declared by a published type*). A setting an administrator creates, or a gear declares by a call, derives from `gts.cf.core.settings.setting_type.v1~`: its value is whatever its `value_type_id` names — a scalar for most of the catalogue — and its shape is stated twice, by the setting type the gear composes and by the column.
+
+The target is the first model for every setting.
+
+- **One base.** Every setting's type derives from `setting_type.v2~`. `setting_type.v1~` is retired with the last setting under it; there is no third base.
+- **A value is always an object** with named fields. A setting of one flag is an object of one field.
+- **No `value_type_id`.** The shape of a value is the `value` of the setting's own type, read from the Types Registry (§4.2 *Type Validator*). The column, the request field and the response field leave together.
+- **The catalogue becomes field types.** The types under `gts.cf.core.settings.type_*~` stay registered, and a field refers to one by `$ref`. The choice an administrator makes from a list is kept; it is made per field rather than once for the setting. A shape several settings share is a type of its own, referred to the same way.
+
+```json
+"value": {
+  "type": "object",
+  "properties": {
+    "enabled":  { "allOf": [{ "$ref": "gts://gts.cf.core.settings.type_bool_flag.v1~" }], "default": true },
+    "endpoint": { "allOf": [{ "$ref": "gts://gts.cf.core.settings.type_url.v1~" }] }
+  },
+  "additionalProperties": false
+}
+```
+
+**Who creates the type.**
+
+| Author | How | State |
+|--------|-----|-------|
+| A gear | Publishes the type with its GTS manifest and makes no call | Designed (§4.2 *Contribution Reconciler*); its code is a separate change |
+| An administrator | Sends the fields — name, field type, default — in the create request; the gear composes the record type under `setting_type.v2~` and registers it, as it composes and registers the type of an administrative setting today | Designed here |
+| A gear, by calling `register_declarations` | — | Retired: a gear declares by publishing |
+
+The Schema Default of an administrative setting is put together from the defaults of its fields, as it is for a published type. An administrator does not describe nested structures; a gear that needs one publishes its type.
+
+**Secret is a property of the setting.** A secret setting says so in `data_classification`, as a published type does. A setting with a field of the catalogue's secret type that is not classified `secret` is refused, so a secret can never sit as one field among plain ones.
+
+**Text rules travel with the field.** `cron`, `regex` and `multiline` are traits of a catalogue type today, and traits do not follow a `$ref` into a field. The target states them in the field's own schema, as `format`, where they follow the reference and are equally available to a gear that writes its type without the catalogue. Whether the Types Registry admits a `format` this gear defines is **not yet proven** (§6.2); the fallback is to read the authored document of the type, find each field's `$ref` and apply the catalogue type's rules to that field.
+
+**Transition.** Nothing in this section changes a route of the current release.
+
+1. Until the administrative surface moves, an administrative setting stays under `setting_type.v1~` with its `value_type_id`, and the REST contract of §4.3 is the contract.
+2. The move is one coordinated change of contract: the create body carries `fields` in place of `value_type_id` and `default_value`, the value of every setting is an object, and `value_type_id` leaves the responses. It ships with the administrative front end that consumes it, as a breaking change of the REST surface and of the SDK (`register_declarations` and `ContributedDeclaration` are removed).
+3. How the values of the settings that exist under `setting_type.v1~` at that moment are carried depends on what is deployed then, and is decided with that change (§6.2).
 
 ### 4.2 Component Model
 
@@ -2420,6 +2465,7 @@ Decisions taken during design, with the alternative that was rejected and the re
 - **No `StepUpVerifier` binding exists yet — RESOLVED.** The binding ships with the value write path (`infra/step_up.rs`): the platform's AuthN resolver authenticates the presented token, and the gear checks `sub`, `auth_time` and `acr`/`amr` on the token it vouched for. A deployment configures at most the freshness window and the issuer/audience pins; with no `step_up` section the verifier is bound with the defaults, and there is no bypass flag by design. What remains outside this gear is an IdP that emits `auth_time`/`acr`/`amr` and the admin console's redirect on the challenge.
 - **Verified caller identity for the SDK traits — DECIDED for R2, not open.** The machine-only plaintext path (§4.2 *Secret Manager* `resolve_plaintext`, §4.5 `resolve_secret`) authorizes the calling service **per setting** and attributes a **secret-use** audit record to it, and `register_declarations` / `retire_declarations` take `owner_module` on trust. Both want an identity the caller cannot choose for itself. What that means differs by binding, and conflating the two is what made this look open. **In-process there is nothing to verify**: an `Arc<dyn Trait>` call carries no caller, and whoever reached `ClientHub` already shares the address space — the process is the boundary (§4.8). **Out-of-process the identity exists and is specified**: the platform's accepted two-plane ADR carries a `SecurityContext` from a user or **S2S client-credentials** JWT with per-hop re-validation, and `AuthNResolverClient::exchange_client_credentials` is on the public trait today. The remaining work is this gear's own — require that context on both traits and bind `owner_module` to its verified `subject_id` rather than accepting a string — and it is scoped to R2, which is where the remote binding is first allowed (§2.3, §4.8). Until then R1 fails at startup on a remote `clients.provides` entry, so the gap cannot be reached by configuration. What stays genuinely undecided is narrower: **which** identity the per-setting `resolve_secret` check authorizes against, since a verified `subject_id` is a service principal rather than a module name, and the mapping between the two is not written anywhere yet. Owner: this design, with the platform AuthN model as given; resolve before these traits are bound outside the host process.
 - **ETag granularity under sub-millisecond writes — RESOLVED.** The tag is built from the stored `updated_at` at microsecond precision, and a write stamps its row strictly after the version it replaces — the current time, or one microsecond past that version (§4.7 *Timestamps*). Two writes of one row therefore never share a tag, and `updated_at` is the per-row monotonic version the earlier recommendation asked for, with no second column. The one case a timestamp on the row could not cover — a tenant restriction cleared by deleting its row, which leaves no version behind — is closed by keeping the row (§4.7 `tenant_permissions`, *A clear keeps the row*).
+- **Moving administrative settings to record types — two points OPEN.** The target model (§4.1 *Target model: every setting is a record type*) leaves two things to the change that implements it. (a) **A `format` of this gear's own:** whether the Types Registry admits a field schema carrying a `format` the registry does not know (`cron`) has not been tried; a field referring to a catalogue type by `$ref` is admitted and its structural rules apply, while the catalogue type's trait rules do not follow the reference. (b) **Existing values:** how the values of the settings that exist under `setting_type.v1~` when the administrative surface moves are carried — by the upgrade migration into a one-field record, or not at all if nothing is deployed — depends on what is deployed then.
 - **Orphaned secret ref on a rolled-back write** — a secret-backed `set` writes the plaintext to the Credential Store before opening the transaction, so a commit that then rolls back (an invalid value caught late, a lost `If-Match` race) leaves the credstore entry with no row referencing it (§4.2 *Value Writer*, *Secret Manager*). It leaks, it does not corrupt: nothing can reach an unreferenced entry. **Recommended resolution:** delete the entry on a failed commit (idempotent), with a reconciliation sweep as a backstop. Confirm in DESIGN before implementation.
 - **Tenant-deleted cleanup — disposition policy OPEN** — the service consumes `gts.cf.core.events.type.v1~cf.core.am.tenant_deleted.v1~` (§4.4) to clean up tenant-scoped overrides, in-flight change sets, and secret refs, but the **disposition policy** is unresolved: (a) **hard delete** satisfies GDPR-style erasure but destroys audit pre-images and is unrecoverable if the event fires in error; (b) **soft delete** (`deleted_at`, grace period) preserves recoverability but needs a purge job; (c) **audit-preserve + hard delete** deletes live data but retains audit records. **Open:** confirm with product and compliance owners.
 
