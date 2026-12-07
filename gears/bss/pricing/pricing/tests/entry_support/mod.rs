@@ -1273,7 +1273,7 @@ pub async fn outbox_events(dsn: &str, type_id: &str) -> Vec<Value> {
     let raw = Database::connect(dsn).await.unwrap();
     raw.query_all_raw(Statement::from_string(
         DbBackend::Sqlite,
-        "SELECT CAST(payload AS TEXT) AS payload FROM bss_pricing_outbox_body",
+        "SELECT CAST(payload AS TEXT) AS payload FROM bss_pricing_outbox_body ORDER BY id",
     ))
     .await
     .unwrap()
