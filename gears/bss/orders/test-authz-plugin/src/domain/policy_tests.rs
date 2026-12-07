@@ -511,6 +511,27 @@ unconditional_grants:
 }
 
 #[test]
+fn an_explicit_prefix_match_admits_the_family_and_nothing_else() {
+    let yaml = r#"
+unconditional_grants:
+  - id: "events-family"
+    subject: { id: "0e0e0000-0000-4000-8000-000000000005" }
+    resource_type: "gts.cf.core.events."
+    resource_type_match: "prefix"
+    action: "produce"
+"#;
+    let policy = compile(yaml).expect("compiles");
+    let family = policy.evaluate(&without_required_constraints(request(
+        PRODUCER, EVENT_TYPE, "produce",
+    )));
+    assert!(family.decision);
+    assert!(family.context.constraints.is_empty());
+    assert_plain_deny(&policy.evaluate(&without_required_constraints(request(
+        PRODUCER, ORDER, "produce",
+    ))));
+}
+
+#[test]
 fn a_matching_rule_wins_over_a_matching_grant_when_constraints_are_not_required() {
     let yaml = r#"
 rules:

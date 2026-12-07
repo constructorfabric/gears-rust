@@ -1,6 +1,6 @@
 use uuid::Uuid;
 
-use super::{ConfigError, OrdersTestAuthZPluginConfig, Rule, UUID_PROPERTIES};
+use super::{ConfigError, OrdersTestAuthZPluginConfig, ResourceTypeMatch, Rule, UUID_PROPERTIES};
 
 /// The Orders E2E suite config; its `gears.bss-orders-test-authz-plugin.config` block is the
 /// policy the live suite boots with.
@@ -165,8 +165,9 @@ fn the_fragment_block_parses_and_validates_alone_and_appended() {
     let family = &fragment.rules[0];
     assert_eq!(
         family.resource_type,
-        "gts.cf.core.events.event.v1~cf.bss.orders.event.v1~*"
+        "gts.cf.core.events.event.v1~cf.bss.orders.event.v1~"
     );
+    assert_eq!(family.resource_type_match, ResourceTypeMatch::Prefix);
     let predicate = &family.paths[0].predicates[0];
     assert_eq!(predicate.property, "owner_tenant_id");
     assert_eq!(predicate.values, ["0e0e0000-0000-4000-8000-0000000000aa"]);
@@ -559,6 +560,30 @@ fn empty_or_bare_wildcard_resource_type_is_refused() {
 
     let mut cfg = suite();
     "gts.cf.bss.pricing.*".clone_into(&mut cfg.rules[0].resource_type);
+    cfg.validate().unwrap();
+}
+
+#[test]
+fn explicit_prefix_match_refuses_a_wildcard() {
+    let mut cfg = suite();
+    cfg.rules[0].resource_type_match = ResourceTypeMatch::Prefix;
+    "gts.cf.bss.pricing.*".clone_into(&mut cfg.rules[0].resource_type);
+    assert!(matches!(
+        cfg.validate(),
+        Err(ConfigError::Wildcard(id)) if id == "e2e-buyer-1"
+    ));
+
+    let mut cfg = suite();
+    cfg.unconditional_grants[0].resource_type_match = ResourceTypeMatch::Prefix;
+    "gts.cf.core.events.*".clone_into(&mut cfg.unconditional_grants[0].resource_type);
+    assert!(matches!(
+        cfg.validate(),
+        Err(ConfigError::Wildcard(id)) if id == "orders-producer-event-type-produce"
+    ));
+
+    let mut cfg = suite();
+    cfg.rules[0].resource_type_match = ResourceTypeMatch::Prefix;
+    "gts.cf.bss.pricing.".clone_into(&mut cfg.rules[0].resource_type);
     cfg.validate().unwrap();
 }
 

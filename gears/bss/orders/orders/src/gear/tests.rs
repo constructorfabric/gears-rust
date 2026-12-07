@@ -350,8 +350,11 @@ fn e2e_fragment_grants_event_broker_produce_to_exactly_the_orders_producer() {
         panic!("exactly the family rule and the tenant-scope rule")
     };
     assert_eq!(subject(family), producer);
-    let prefix = format!("{}*", crate::infra::events::EVENT_BASE);
-    assert_eq!(family["resource_type"].as_str(), Some(prefix.as_str()));
+    assert_eq!(
+        family["resource_type"].as_str(),
+        Some(crate::infra::events::EVENT_BASE)
+    );
+    assert_eq!(family["resource_type_match"], json!("prefix"));
     assert!(
         crate::infra::events::payload::EVENT_TYPE_IDS
             .iter()

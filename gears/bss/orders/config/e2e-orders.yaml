@@ -114,7 +114,8 @@ bss-orders-test-authz-plugin:
         subject:
           id: "0e0e0000-0000-4000-8000-000000000005"
           tenant_id: "0e0e0000-0000-4000-8000-0000000000aa"
-        resource_type: "gts.cf.core.events.event.v1~cf.bss.orders.event.v1~*"
+        resource_type: "gts.cf.core.events.event.v1~cf.bss.orders.event.v1~"
+        resource_type_match: "prefix"
         actions: ["produce"]
         paths:
           - predicates:

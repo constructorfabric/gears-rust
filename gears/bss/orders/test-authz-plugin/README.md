@@ -93,10 +93,11 @@ gears:
 | `rules[].id` | string | Unique across rules and grants. |
 | `rules[].subject` | `{ id, tenant_id? }` | Subject id (UUID); optional subject tenant (UUID). |
 | `rules[].resource_type` | string | Exact type, or a prefix when it ends with `*`. |
+| `rules[].resource_type_match` | `exact` or `prefix` | `exact` (default) reads `resource_type` as above; `prefix` matches every type starting with it and refuses a `*`, so a gear's checked-in config can name a type family by its base GTS type id, which the GTS identifier check (`make gts-docs`) accepts where it refuses a `*`. |
 | `rules[].actions` | list of strings | Action names, or exactly `["*"]` for any action. |
 | `rules[].paths[].predicates[]` | `{ property, values }` or `{ property, value }` | One constraint per path; predicates within a path are AND-ed. |
 | `rules[].delegation` | `{ proof_property, accepted }` | Optional delegation-proof requirement. |
-| `unconditional_grants[]` | `{ id, subject, resource_type, action }` | Same matchers as rules; `action` may be `*`. |
+| `unconditional_grants[]` | `{ id, subject, resource_type, resource_type_match?, action }` | Same matchers as rules; `action` may be `*`. |
 
 ## Matching
 
