@@ -23,6 +23,7 @@ decision-makers: Constructor Fabric Steering Committee
 - [More Information](#more-information)
 - [Amendment 2026-09-25: module-owned value types](#amendment-2026-09-25-module-owned-value-types)
 - [Amendment 2026-12-02: a setting declared by its own published type](#amendment-2026-12-02-a-setting-declared-by-its-own-published-type)
+- [Amendment 2026-12-07: the key is the name, the registry's UUID the identity](#amendment-2026-12-07-the-key-is-the-name-the-registrys-uuid-the-identity)
 - [Traceability](#traceability)
 
 <!-- /toc -->
@@ -201,6 +202,33 @@ Consequences:
   declared this way yet.
 * Bad, because the Schema Default of a published major does not change in place: a field added to it states no
   default, and a field with a default is a new major of the setting.
+
+## Amendment 2026-12-07: the key is the name, the registry's UUID the identity
+
+The decision stands: a setting is addressed by a GTS type identifier. What this amendment separates is the
+identifier from the identity. A GTS identifier is how a type is presented; the registry assigns each type a UUID,
+and it is the registry that may later rename a type or accept an alias for it.
+
+* The declaration stores the registry's UUID of the setting's type and treats it as the identity of that type in
+  storage. The key is stored beside it as the canonical name: what a reader, a REST path and a policy use, and
+  the local index a read finds its row through.
+* The audit store indexes on the UUID. A record keeps the key as text, as it read when the record was written,
+  because a record outlives a purged declaration and may outlive the registration of its type.
+* The schema of a type is read from the registry by the UUID, and the declaration records the registry's
+  `resource_version` of the revision it was reconciled against.
+
+Consequences:
+
+* Good, because a renamed or aliased type costs one column of one table: values, restrictions and audit records
+  do not hold the name as a reference.
+* Good, because the registry stays the one authority for a schema, addressed by an identity it controls.
+* Neutral, because the registry derives the UUID from the identifier today: on the day the column is added it
+  changes no behaviour, and the schema does not depend on the derivation.
+* Bad, because a declaration row carries the same type twice, as a name and as an identity, and the reconcile
+  has to keep the name current.
+
+The design is in DESIGN §4.7 *Type identity is the registry's UUID* and §4.2 *Type Validator*; it is ahead of the
+code and is listed as such in DESIGN §2.3.
 
 ## Traceability
 

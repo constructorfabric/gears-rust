@@ -330,6 +330,8 @@ The releases above say what ships when. This list is narrower: rules this docume
 | Rule | Where it is stated | What the code does today |
 |------|--------------------|--------------------------|
 | An administrative revive selects the highest retired major, or the one named by `major` | §4.3 *Re-declare to revive*; the create rules, *Existing identity* | The request is composed into the `v1` key and that exact declaration is revived. After `v1 → v2` and a retire of `v2`, a re-declaration brings back `v1`; `v2` cannot be reached through the administrative surface |
+| The declaration stores the registry's UUID of its type as the identity, and the audit store indexes on it | §3.2 `cpt-cf-settings-service-constraint-key-is-gts-type-id`; §4.7 *Type identity is the registry's UUID* | `setting_declarations.key`, `setting_declarations.value_type_id` and `audit_records.declaration_key` hold GTS identifiers as text, and no UUID of a type is stored |
+| The schema is read by `type_uuid`, the admitted `resource_version` is stored, and compiled validators are cached per revision | §4.2 *Type Validator*; §4.7 `type_resource_version` | The schema is read by the identifier string, no revision is stored, and a validator is built for each validation |
 | A clear keeps the restriction row as `overridable`, so the pair's version survives it | §4.2 *Tenant Access*, *Concurrency*; §4.7 `tenant_permissions`, *A clear keeps the row* | A clear deletes the row. Two writes never share a tag and a stale tag never overwrites a moved row; the one sequence left open is absent → set → clear, after which the absent-state tag read before the set is accepted again |
 | Tenant restrictions are carried to the row that becomes active on a version-stripped path | §4.2 *Contribution Reconciler*, *Upgrade migration* item 5; §4.7 `tenant_permissions` | An upgrade copies the values only. The successor starts with no restriction rows, so every tenant is `overridable` for it until a restriction is set again |
 | A gear declares a setting by publishing its type under `setting_type.v2~`, and makes no call | §4.2 *Contribution Reconciler*, *Declared by a published type*; §4.7 *Setting Type (second base)* | A gear declares a setting by calling `register_declarations`. There is no second base, and the gear does not list the registry for setting types |
@@ -420,7 +422,7 @@ Settings Service is **supplied as a Constructor Fabric Gear** — an SDK crate p
 
 - [ ] `p1` - **ID**: `cpt-cf-settings-service-constraint-key-is-gts-type-id`
 
-The setting `key` is a **GTS type identifier** `gts.cf.core.settings.setting_type.v1~<vendor>.<package>.<category>.<name>.v1~` for **both** authors. The base type is owned and registered by the Settings gear; toolkit does not own it. The derived half is the setting and has four segments before the version — `<vendor>.<package>.<namespace>.<type>` per the GTS grammar (§4.7), with no `gts.` prefix of its own. The category is always the third: a **module** provides its own half and the category is extracted from `<namespace>`; an **admin** setting uses `<vendor>.settings.<category>.<name>.v1`. The trailing `~` makes the key a type rather than an instance, which lets a policy name one setting (§4.8). The value's schema is separate: `value_type_id` names a toolkit-owned catalog type.
+The setting `key` is a **GTS type identifier** `gts.cf.core.settings.setting_type.v1~<vendor>.<package>.<category>.<name>.v1~` for **both** authors. The base type is owned and registered by the Settings gear; toolkit does not own it. The derived half is the setting and has four segments before the version — `<vendor>.<package>.<namespace>.<type>` per the GTS grammar (§4.7), with no `gts.` prefix of its own. The category is always the third: a **module** provides its own half and the category is extracted from `<namespace>`; an **admin** setting uses `<vendor>.settings.<category>.<name>.v1`. The trailing `~` makes the key a type rather than an instance, which lets a policy name one setting (§4.8). The value's schema is separate: `value_type_id` names a toolkit-owned catalog type. The key is the setting's **name** — what a reader, a REST path and a policy address it by; its **identity in storage** is the registry's UUID of that type, so that a type the registry renames or aliases costs this gear one column and no migration (§4.7 *Type identity is the registry's UUID*).
 
 #### GTS validation
 
@@ -927,6 +929,14 @@ Both rows exist, matched by the version-stripped path `cf.toolkit.cat.sett1`, bu
 > For a setting, the `gts_type_id` passed here is the setting's **`value_type_id`** (§1.3) — the value type the declaration names, from the catalogue or a module's own, for both module and admin settings. The Type Validator itself is generic — it validates a value against any GTS type id.
 
 **Trusted-input note:** structured values are validated in full before they are stored; a `needs-review` flag covers the case where the type changes afterwards.
+
+**The registry is the one authority for a schema; this component keeps only what it compiles.** *Designed ahead of the code (§2.3).* The gear stores no copy of a schema, and the rules below keep it that way without paying a registry read and a schema compilation on every write:
+
+- **Read by identity.** The schema and the traits of a setting's type are read from the registry by `type_uuid` (`get_type_schema_by_uuid`), not by the identifier string; the answer carries the revision's `resource_version`.
+- **Compiled once per revision.** The compiled JSON Schema validator is cached in this component under `(type_uuid, resource_version)`, bounded by entry count. A new revision of a type is a new cache key, so nothing is invalidated: the next write compiles the new revision, and the entry of the old one ages out.
+- **The admitted revision is recorded.** The declaration stores the `resource_version` its derived columns — scope class, classification, Schema Default — were computed from (§4.7 `type_resource_version`). The pass over published types compares that number with the registry's and reconciles only the declarations whose type moved, instead of comparing documents.
+- **Reads ask the registry nothing.** Resolving an effective value reads the declaration and the value rows only; no step of the read path calls the registry, so a registry that is slow or unavailable does not reach a consumer. This holds today and is a rule from here on.
+- **No stored snapshot for an outage.** The registry is in-process (`ClientHub`), and a write whose type cannot be read fails closed (`cpt-cf-settings-service-principle-fail-closed`). A persisted schema snapshot would be the second copy this section exists to avoid. Should the registry move out of process, a snapshot derived under the same `(type_uuid, resource_version)` pair is the extension, as a cache and not as an authority.
 
 #### Component: Value Resolver
 
@@ -1981,6 +1991,18 @@ sequenceDiagram
 One additive migration adds `setting_values.set_by_tenant`, `tenant_permissions.set_by_tenant` and `audit_records.actor_tenant_id`: nullable `UUID` columns with no backfill, so existing rows and records read as unrecorded, which the upward disclosure boundary withholds from every reader but a platform administrator (§4.2 *Value Resolver*, *The upward disclosure boundary*). The gear learns the root tenant only at runtime, so not even root-scope rows can be backfilled in the migration. The two `set_by_tenant` columns are written with `set_by` on every write; the audit column is set once, at insert, since the audit trigger refuses `UPDATE`.
 
 **Hard delete only by purge** (§4.2 *Declaration Management*): the `ON DELETE CASCADE` on `setting_values`, `tenant_permissions` and `pending_secrets` is what a purge relies on; nothing else deletes a declaration row.
+
+**Type identity is the registry's UUID; the key is its name.** *Designed ahead of the code (§2.3).* A GTS identifier is the presentation of a type: the registry may come to rename a type, or to accept an alias for it, and a service that stored the string as the identity would then migrate every table that holds it. The declaration therefore stores three facts about the setting's own type, each read from the registry when the type is admitted — at an administrative create, at a reconcile, on the pass over published types:
+
+| Column | Type | What it is |
+|--------|------|------------|
+| `type_uuid` | UUID, **Unique** (`uq_declaration_type_uuid`) | The registry's UUID of the setting's type (`TypeSchema.type_uuid`). The **identity**: what the Type Validator asks the registry by, and what the audit store indexes on |
+| `key` | text, **Unique** (`uq_declaration_key`) | The type's canonical GTS identifier — the **name**. It stays the column a read finds its row through, by a local index and with no registry call (§4.2 *Type Validator*). When the registry reports another canonical identifier for the same `type_uuid`, the reconcile rewrites this one column |
+| `type_resource_version` | bigint | The registry's `resource_version` of the type revision the declaration's derived columns were computed from (§4.2 *Type Validator*) |
+
+Nothing else moves when a name does: values, restrictions and staged secrets reference `declaration_id`, and audit records reference the UUID. `audit_records` gains `declaration_type_uuid`, and its two per-setting indexes are built on it in place of `declaration_key`. The record still carries the key as text inside its `resource` (`cf.settings:{key}@{tenant_id}`): a record must stay readable for its whole retention, which outlives a purged declaration and may outlive the gear and the registration of its type, so it keeps the name as it read when the record was written — a snapshot that is shown, never joined on. `value_type_id` follows the same rule for as long as it exists and is stored as `value_type_uuid`.
+
+The contract does not change: a reader, a REST path and a policy keep addressing a setting by its key. The registry derives a type's UUID from its identifier today, so the column changes no behaviour on the day it is added; the derivation is the registry's to change, and this schema does not depend on it.
 
 #### Table: `setting_values`
 

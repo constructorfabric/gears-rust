@@ -324,3 +324,6 @@ The system **MUST** copy the owning declaration's `data_classification` onto eac
 - [x] Changing a declaration's classification re-syncs every value row in the same transaction, leaving no window where the two disagree
 - [x] A value flagged `needs_review` carries a detail string, and clearing the flag clears the detail
 - [x] The needs-review gauge counts flagged overrides per declaration source and publishes zero for a source with none
+- [ ] A declaration stores the registry's UUID and `resource_version` of its own type, and a value is validated against the schema read by that UUID
+- [ ] A second write under an unchanged type revision compiles no validator, and the first write after a new revision is validated against that revision with no restart
+- [ ] An effective value resolves while the types registry is unavailable
