@@ -509,7 +509,7 @@ One in-memory `TaskQueue` per run. Discovery runs alone; indexing, change detect
 
 #### 3.8.5 Verification
 
-For every pull request the declared commit and file counts are compared with what was stored. A shortfall seeds a repair pass (`Verify`, priority `HIGH`) that fetches the pull again. After three passes, or when a pass does not shrink the gap, the gap is accepted: logged as a warning and recorded in the summary's `accepted_drift`, and the session still ends `complete`.
+For every pull request the declared commit and file counts are compared with what was stored. A shortfall seeds a repair pass (`Verify`, priority `HIGH`) that fetches the pull again. After three passes, or when a pass does not shrink the gap, the gap is accepted: logged as a warning and recorded in the summary's `accepted_drift`, and the session still ends `complete`. A shortfall at GitHub's own listing limit, 250 commits or 3,000 files of a pull request, is accepted at once: a repair would read the same rows again.
 
 #### 3.8.6 Collection Scopes
 
