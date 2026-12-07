@@ -309,7 +309,7 @@ A purge's duration grows with the number of Credential Store entries it releases
 
 ### Evolve Declaration
 
-- [x] `p1` - **ID**: `cpt-cf-settings-service-flow-setting-declarations-evolve`
+- [ ] `p1` - **ID**: `cpt-cf-settings-service-flow-setting-declarations-evolve`
 
 **Actor**: `cpt-cf-settings-service-actor-platform-admin`
 
@@ -330,8 +330,9 @@ A purge's duration grows with the number of Credential Store entries it releases
 5. [x] - `p1` - **IF** the new value type flips the secret trait → **RETURN** `409`, since stored values would be re-interpreted rather than moved - `inst-decl-evolve-4`
 6. [x] - `p1` - Mint the next free major: one above the highest major the path has ever used, retired ones included, composed as `<vendor>.settings.<category>.<name>.vN~` - `inst-decl-evolve-5`
 7. [x] - `p1` - In one transaction: retire the active predecessor and record it; insert the successor at the new key — its own GTS setting type registered first, its create recorded; copy every predecessor value to it at the same scope under an update lock, carrying `set_by` and `set_by_tenant` unchanged, re-validating each against the new value type and flagging what fails `needs_review` with its detail, never coercing or dropping it - `inst-decl-evolve-6`
-8. [x] - `p1` - Invalidate the local cache for both keys, and **RETURN** `200` with the successor and `evolved: true` - `inst-decl-evolve-7`
-9. [x] - `p1` - On every exit of this flow, **IF** step 4 verified a step-up → count that verification on `settings_step_up_total` by `operation` `evolve` and `result`: `verified`, `service_principal` for a non-interactive caller, or the refusal code - `inst-decl-evolve-9`
+8. [ ] - `p1` - In that same transaction, before the successor is active: copy every tenant restriction row of the predecessor to the successor — `access`, `set_by`, `set_by_tenant` and `created_at` unchanged — so that no tenant becomes `overridable` by the evolution - `inst-decl-evolve-10`
+9. [x] - `p1` - Invalidate the local cache for both keys, and **RETURN** `200` with the successor and `evolved: true` - `inst-decl-evolve-7`
+10. [x] - `p1` - On every exit of this flow, **IF** step 4 verified a step-up → count that verification on `settings_step_up_total` by `operation` `evolve` and `result`: `verified`, `service_principal` for a non-interactive caller, or the refusal code - `inst-decl-evolve-9`
 
 ### Declare Dependency Group
 
@@ -753,3 +754,5 @@ The system **MUST** emit an audit record through the Audit Emitter for every dec
 - [x] A revive that loses the race to a purge answers `404`, never `500`
 - [x] A purge racing a value write that stores a secret leaves no Credential Store entry unreleased
 - [x] Retire, reactivate, evolve, a step-up-gated metadata update and purge each count their step-up outcome in `settings_step_up_total` under their own operation — `verified` with a valid assertion, the refusal code without one
+- [ ] A tenant `hidden` or `read_only` for a setting has the same access for its successor after `v1 → v2` and again after `v2 → v3`, from the first read of the new key, and a tenant with no row stays `overridable`
+- [ ] A grant written on the version-stripped path — `…<category>.<name>.*` — authorizes the same value operations before and after an evolution, while a grant naming the full key of one major is refused for the next

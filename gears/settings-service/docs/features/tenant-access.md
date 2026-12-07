@@ -371,3 +371,4 @@ An access change **MUST** evict the setting's cached entries for the target tena
 - [x] An upsert over an existing restriction rewrites `set_by_tenant` together with `set_by`
 - [x] The set and clear responses collapse a supplying tenant above the reader tenant: `supplied_by` absent and `supplied_from_above: true`, and a setter off the path is withheld there too
 - [x] A platform administrator sees every setter and every supplying tenant on the permissions surface
+- [ ] Restriction rows are carried to the successor when their declaration is upgraded to a new major, by a gear or by an administrator, and the predecessor keeps its own

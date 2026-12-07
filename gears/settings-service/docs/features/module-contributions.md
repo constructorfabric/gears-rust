@@ -185,7 +185,7 @@ A gear may instead declare a setting by publishing the setting's own type, and m
 
 ### Upgrade Migration to a New Major
 
-- [x] `p1` - **ID**: `cpt-cf-settings-service-algo-module-contributions-upgrade`
+- [ ] `p1` - **ID**: `cpt-cf-settings-service-algo-module-contributions-upgrade`
 
 **Input**: The active predecessor on the stripped path and the contributed successor at a higher major
 
@@ -195,9 +195,10 @@ A gear may instead declare a setting by publishing the setting's own type, and m
 1. [x] - `p1` - DB: UPDATE the predecessor SET status = 'retired', its values retained, so exactly one major on the path is active — and first, because the two majors share a leaf name in one category and `uq_declaration_category_slug` admits one active row for that pair; the whole migration is one transaction, so nothing outside it observes the moment the path has no active major - `inst-mc-up-1`
 2. [x] - `p1` - Invoke setting type registration for the successor's key, then DB: INSERT the successor row with the contributed (trimmed) `display_name` or `NULL`, its default validated against its own value type - `inst-mc-up-2`
 3. [x] - `p1` - **FOR EACH** value row of the predecessor, read under an update lock so the copy is of the latest committed rows and a write gated while the predecessor was active is either copied or, waiting on the retirement, refused → copy it to the successor at the same scope, carrying `set_by` and `set_by_tenant` unchanged; validate the copy against the successor's value type; **IF** it fails → insert it flagged `needs_review` with the validator's detail, excluded from resolution until an administrator corrects it, never coerced - `inst-mc-up-3`
-4. [x] - `p1` - Commit the successor, the copies and the retirement in one transaction with the audit records, so a failure leaves the predecessor active and untouched - `inst-mc-up-4`
-5. [x] - `p1` - Evict the cache for both keys at every scope; succession stays derivable from the keys alone — the same stripped path, the highest major below — and no pointer is stored - `inst-mc-up-5`
-6. [x] - `p1` - **RETURN** with the successor active; readers of the old key receive the distinct retired outcome and drop the dependency - `inst-mc-up-6`
+4. [ ] - `p1` - **FOR EACH** tenant restriction row of the predecessor → copy it to the successor, `access`, `set_by`, `set_by_tenant` and `created_at` unchanged, before the successor is active, so no tenant becomes `overridable` by the upgrade - `inst-mc-up-7`
+5. [x] - `p1` - Commit the successor, the copies and the retirement in one transaction with the audit records, so a failure leaves the predecessor active and untouched - `inst-mc-up-4`
+6. [x] - `p1` - Evict the cache for both keys at every scope; succession stays derivable from the keys alone — the same stripped path, the highest major below — and no pointer is stored - `inst-mc-up-5`
+7. [x] - `p1` - **RETURN** with the successor active; readers of the old key receive the distinct retired outcome and drop the dependency - `inst-mc-up-6`
 
 ### Setting Type Registration
 
@@ -397,3 +398,4 @@ The SDK **MUST** publish the abstract base `gts.cf.core.settings.setting_type.v2
 - [ ] Publishing `…default_timing.v2~` while `…default_timing.v1~` is declared with a value carries the value across and retires `v1`; the next pass, with both types still in the registry, changes nothing
 - [ ] A setting whose type the registry holds as deleted is retired, and republishing the type revives the same row
 - [ ] `register_declarations` with a key under `setting_type.v2~` is refused as `declared_by_type`, and no type is registered
+- [ ] An upgrade carries every tenant restriction of the predecessor to the successor: a tenant `hidden` or `read_only` before it is the same after it
