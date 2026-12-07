@@ -1,0 +1,22 @@
+oop_http:
+  listen_addr: 0.0.0.0:8082
+  advertise_uri: http://policy:8082
+  internal_auth:
+    provider: shared_secret
+    peer_name: platform
+gears:
+  authz-resolver:
+    clients:
+      consumes:
+        types-registry:
+          endpoint: http://flight-control:8087
+    config:
+      vendor: eb-perf
+  perf-pdp:
+    clients:
+      consumes:
+        types-registry:
+          endpoint: http://flight-control:8087
+    config:
+      vendor: eb-perf
+      priority: 100

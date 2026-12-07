@@ -1,0 +1,444 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Event broker performance profile",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "name", "topology", "topics", "events", "workload", "auth"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "name": { "type": "string", "pattern": "^[a-z0-9-]+$" },
+    "description": { "type": "string", "default": "" },
+    "tier": { "enum": ["validation", "stress", "longhaul"], "default": "validation" },
+    "seed": { "type": "integer", "minimum": 0, "default": 1 },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "warmup": { "$ref": "#/$defs/duration", "default": "10s" },
+        "measure": { "$ref": "#/$defs/duration", "default": "1m" },
+        "drain_timeout": { "$ref": "#/$defs/duration", "default": "2m" },
+        "consumer_lead": { "$ref": "#/$defs/duration", "default": "5s" },
+        "metric_export_interval": { "$ref": "#/$defs/duration", "default": "5s" },
+        "target": { "enum": ["direct", "edge"], "default": "direct" }
+      }
+    },
+    "topology": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "event_broker", "loadgen", "backend"],
+      "properties": {
+        "mode": { "enum": ["standalone", "cluster"] },
+        "event_broker": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "standalone": { "$ref": "#/$defs/instance_group" },
+            "dispatcher": { "$ref": "#/$defs/instance_group" },
+            "ingest": { "$ref": "#/$defs/instance_group" },
+            "delivery": { "$ref": "#/$defs/instance_group" }
+          }
+        },
+        "flight_control": { "$ref": "#/$defs/instance_group" },
+        "loadgen": { "$ref": "#/$defs/instance_group" },
+        "gear_database": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": { "enum": ["postgres", "mysql", "sqlite"], "default": "postgres" }
+          }
+        },
+        "cluster_cache": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "provider": {
+              "enum": ["standalone", "postgres"],
+              "description": "Defaults to standalone in standalone mode, postgres in cluster mode."
+            }
+          }
+        },
+        "backend": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "enum": ["memory", "sqlite", "postgres", "mysql", "kafka"] },
+            "settings": { "type": "object", "default": {} }
+          }
+        },
+        "batch": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "max_size": { "type": "integer", "minimum": 1, "default": 100 },
+            "max_payload_bytes": { "$ref": "#/$defs/size", "default": "1MiB" }
+          }
+        },
+        "infrastructure": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "postgres": { "$ref": "#/$defs/instance_group" },
+            "mysql": { "$ref": "#/$defs/instance_group" },
+            "kafka": { "$ref": "#/$defs/instance_group" }
+          }
+        }
+      }
+    },
+    "auth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["idp", "tenants", "users", "topology"],
+      "properties": {
+        "idp": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "image", "issuer", "audience", "access_token_lifetime"],
+          "properties": {
+            "kind": { "enum": ["oidc"] },
+            "image": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$"
+            },
+            "issuer": { "type": "string" },
+            "audience": { "type": "string", "minLength": 1 },
+            "ca_certificate_paths": {
+              "type": "array",
+              "items": { "type": "string" },
+              "default": []
+            },
+            "access_token_lifetime": { "$ref": "#/$defs/duration" }
+          }
+        },
+        "tenants": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "client_id", "client_secret_env", "subject_type"],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+              },
+              "client_id": { "type": "string" },
+              "client_secret_env": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]*$" },
+              "subject_type": { "const": "gts.cf.perf.identity.worker.v1~" }
+            }
+          }
+        },
+        "users": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["client_id", "password_env_prefix", "per_tenant", "subject_type"],
+          "properties": {
+            "client_id": { "type": "string" },
+            "password_env_prefix": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]*$" },
+            "per_tenant": { "type": "integer", "minimum": 1 },
+            "subject_type": { "const": "gts.cf.perf.identity.user.v1~" }
+          }
+        },
+        "topology": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["idp", "policy"],
+          "properties": {
+            "idp": { "$ref": "#/$defs/instance_group" },
+            "policy": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "replicas", "resources", "capacity_evals_per_s"],
+              "properties": {
+                "kind": { "enum": ["perf-pdp"] },
+                "replicas": { "type": "integer", "minimum": 1 },
+                "resources": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["cpus", "memory", "cpuset"],
+                  "properties": {
+                    "cpus": { "type": "number", "exclusiveMinimum": 0 },
+                    "memory": { "$ref": "#/$defs/size" },
+                    "cpuset": {
+                      "type": "string",
+                      "pattern": "^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$"
+                    }
+                  }
+                },
+                "capacity_evals_per_s": { "type": "integer", "minimum": 1 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "topics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["count"],
+      "properties": {
+        "count": { "type": "integer", "minimum": 1 },
+        "partitions": { "type": "integer", "minimum": 1, "default": 8 },
+        "retention": { "$ref": "#/$defs/iso_duration", "default": "P1D" },
+        "partition_key": { "enum": ["tenant_id", "id"], "default": "tenant_id" },
+        "tenants": { "type": "integer", "minimum": 1, "default": 1 }
+      }
+    },
+    "events": { "$ref": "#/$defs/events" },
+    "health": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "interval": { "$ref": "#/$defs/duration", "default": "15s" },
+        "checks": {
+          "type": "object",
+          "default": {},
+          "propertyNames": { "pattern": "^[a-z_]+\\.[a-z0-9_]+$" },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "warn": { "type": "number" },
+              "fail": { "type": "number" },
+              "enabled": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "workload": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "scenario"],
+        "anyOf": [
+          { "required": ["producers"] },
+          { "required": ["consumers"] },
+          { "required": ["prefill"] }
+        ],
+        "properties": {
+          "name": { "type": "string" },
+          "scenario": {
+            "enum": [
+              "ingest-throughput",
+              "sequenced-producers",
+              "fan-out",
+              "group-scale-out",
+              "membership-churn",
+              "backlog-catch-up",
+              "burst",
+              "mixed-sizes",
+              "many-topics",
+              "transport-compare",
+              "soak",
+              "backend-compare",
+              "ingest-scale-out",
+              "delivery-scale-out",
+              "sync-publish",
+              "filter-selectivity",
+              "affinity-isolation",
+              "hot-partition",
+              "schema-validation-cost"
+            ]
+          },
+          "duration": { "$ref": "#/$defs/duration" },
+          "producers": { "$ref": "#/$defs/producers" },
+          "consumers": { "$ref": "#/$defs/consumers" },
+          "events": { "$ref": "#/$defs/events" },
+          "prefill": { "$ref": "#/$defs/prefill" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "duration": { "type": "string", "pattern": "^([0-9]+(ms|s|m|h))+$" },
+    "iso_duration": {
+      "type": "string",
+      "pattern": "^P(?!$)([0-9]+Y)?([0-9]+M)?([0-9]+W)?([0-9]+D)?(T(?=[0-9])([0-9]+H)?([0-9]+M)?([0-9]+S)?)?$"
+    },
+    "size": {
+      "anyOf": [
+        { "type": "integer", "minimum": 0 },
+        { "type": "string", "pattern": "^[0-9]+(KiB|MiB|GiB)?$" }
+      ]
+    },
+    "instance_group": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resources"],
+      "properties": {
+        "replicas": { "type": "integer", "minimum": 1, "default": 1 },
+        "resources": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cpus", "memory"],
+          "properties": {
+            "cpus": { "type": "number", "exclusiveMinimum": 0 },
+            "memory": { "$ref": "#/$defs/size" },
+            "cpuset": { "type": "string", "pattern": "^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$" }
+          }
+        },
+        "env": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} }
+      }
+    },
+    "events": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["shapes"],
+      "properties": {
+        "shapes": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/shape" } },
+        "invalid_ratio": { "type": "number", "minimum": 0, "maximum": 1, "default": 0 },
+        "encoding": { "enum": ["text", "base64"], "default": "text" }
+      }
+    },
+    "shape": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["shape"],
+      "properties": {
+        "shape": { "enum": ["empty", "open", "flat", "nested", "array", "pattern", "composite"] },
+        "weight": { "type": "integer", "minimum": 1, "default": 1 },
+        "params": {
+          "type": "object",
+          "description": "Defaults per shape: flat {fields: 10}, nested {depth: 4, fan_out: 3}, array {item_shape: flat, max_items: 10000}, pattern {fields: 10}, composite {variants: 3}, otherwise {}."
+        },
+        "body": { "$ref": "#/$defs/body" }
+      }
+    },
+    "body": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["distribution"],
+      "properties": {
+        "distribution": { "enum": ["fixed", "uniform", "lognormal", "weighted"] },
+        "bytes": { "$ref": "#/$defs/size" },
+        "min": { "$ref": "#/$defs/size" },
+        "max": { "$ref": "#/$defs/size" },
+        "median": { "$ref": "#/$defs/size" },
+        "p99": { "$ref": "#/$defs/size" },
+        "buckets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["bytes", "weight"],
+            "properties": {
+              "bytes": { "$ref": "#/$defs/size" },
+              "weight": { "type": "integer", "minimum": 1 }
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "required": ["distribution"], "properties": { "distribution": { "const": "fixed" } } },
+          "then": { "required": ["bytes"] }
+        },
+        {
+          "if": { "required": ["distribution"], "properties": { "distribution": { "const": "uniform" } } },
+          "then": { "required": ["min", "max"] }
+        },
+        {
+          "if": { "required": ["distribution"], "properties": { "distribution": { "const": "lognormal" } } },
+          "then": { "required": ["median", "p99", "min", "max"] }
+        },
+        {
+          "if": { "required": ["distribution"], "properties": { "distribution": { "const": "weighted" } } },
+          "then": { "required": ["buckets"] }
+        }
+      ]
+    },
+    "producers": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["count"],
+      "properties": {
+        "count": { "type": "integer", "minimum": 1 },
+        "keys": { "type": "integer", "minimum": 1, "default": 4 },
+        "mode": { "enum": ["stateless", "monotonic", "chained"], "default": "stateless" },
+        "batch_size": { "type": "integer", "minimum": 1, "default": 1 },
+        "identity": {
+          "anyOf": [
+            { "const": "tenant_wide" },
+            { "const": "user_scoped" },
+            {
+              "type": "string",
+              "pattern": "^tenant_wide:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+            }
+          ],
+          "default": "tenant_wide"
+        },
+        "rate": { "$ref": "#/$defs/rate", "default": { "kind": "closed" } },
+        "topics": {
+          "anyOf": [
+            { "const": "all" },
+            { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+          ],
+          "default": "all"
+        }
+      }
+    },
+    "rate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "enum": ["closed", "open"], "default": "closed" },
+        "events_per_second": { "type": "integer", "minimum": 1 },
+        "profile": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["at", "events_per_second"],
+            "properties": {
+              "at": { "$ref": "#/$defs/duration" },
+              "events_per_second": { "type": "integer", "minimum": 1 }
+            }
+          }
+        }
+      },
+      "if": { "required": ["kind"], "properties": { "kind": { "const": "open" } } },
+      "then": { "required": ["events_per_second"] }
+    },
+    "consumers": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["groups"],
+      "properties": {
+        "groups": { "type": "integer", "minimum": 1 },
+        "members_per_group": { "type": "integer", "minimum": 1, "default": 1 },
+        "transport": { "enum": ["multipart", "sse"], "default": "multipart" },
+        "start": { "enum": ["latest", "earliest"], "default": "latest" },
+        "ownership": { "enum": ["entire_tenant", "only_mine"], "default": "entire_tenant" },
+        "churn": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["every", "leave_fraction"],
+          "properties": {
+            "every": { "$ref": "#/$defs/duration" },
+            "leave_fraction": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 }
+          }
+        },
+        "topics": {
+          "anyOf": [
+            { "const": "all" },
+            { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+          ],
+          "default": "all"
+        }
+      }
+    },
+    "prefill": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["events"],
+      "properties": {
+        "events": { "type": "integer", "minimum": 1 },
+        "producers": { "type": "integer", "minimum": 1, "default": 16 },
+        "batch_size": { "type": "integer", "minimum": 1, "default": 100 }
+      }
+    }
+  }
+}

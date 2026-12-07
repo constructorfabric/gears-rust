@@ -46,12 +46,19 @@ e2e-flight-control = [
     "dep:toolkit-trace-context",
     "dep:toolkit-transport-grpc",
 ]
+# Copied from PR #6172 (eb-oop-showcase). temporary: replaced when #6172 merges.
+# Embeds authn-resolver and the OIDC AuthN plugin, so the process authenticates
+# tenant JWTs itself and admits their two configuration sections.
+oidc-authn = ["dep:authn-resolver", "dep:oidc-authn-plugin"]
 
 [dependencies]
 anyhow = { workspace = true }
+# Copied from PR #6172 (eb-oop-showcase). temporary: replaced when #6172 merges.
+authn-resolver = { workspace = true, optional = true }
 clap = { workspace = true }
 cluster-sdk = { workspace = true, features = ["grpc-client", "otel"] }
 event-broker = { workspace = true }
+oidc-authn-plugin = { package = "cf-gears-oidc-authn-plugin", path = "../../authn-resolver/plugins/oidc-authn-plugin", optional = true }
 prost = { workspace = true, optional = true }
 rand = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

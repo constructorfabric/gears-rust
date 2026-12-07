@@ -1,0 +1,151 @@
+schema_version: 1
+name: validation
+description: ''
+tier: validation
+seed: 1
+run:
+  warmup: 5s
+  measure: 30s
+  drain_timeout: 2m
+  consumer_lead: 5s
+  metric_export_interval: 5s
+  target: direct
+topology:
+  mode: standalone
+  event_broker:
+    standalone:
+      replicas: 1
+      resources:
+        cpus: 2
+        memory: 1GiB
+      env: {}
+  flight_control:
+    replicas: 1
+    resources:
+      cpus: 1
+      memory: 512MiB
+    env: {}
+  loadgen:
+    replicas: 1
+    resources:
+      cpus: 2
+      memory: 1GiB
+    env: {}
+  gear_database:
+    engine: postgres
+  cluster_cache:
+    provider: standalone
+  backend:
+    type: postgres
+    settings: {}
+  batch:
+    max_size: 100
+    max_payload_bytes: 1MiB
+  infrastructure:
+    postgres:
+      replicas: 1
+      resources:
+        cpus: 2
+        memory: 2GiB
+      env: {}
+auth:
+  idp:
+    kind: oidc
+    image: quay.io/keycloak/keycloak:26.0@sha256:09a381c715ab0b111835b70f2905955274843a219c6f27efb348e4d9f4086858
+    issuer: https://keycloak:8443/realms/eb-perf
+    audience: event-broker
+    ca_certificate_paths:
+    - /app/certs/ca.pem
+    access_token_lifetime: 5m
+  tenants:
+  - id: 00000000-0000-0000-0000-00000000000a
+    client_id: eb-perf-worker-a
+    client_secret_env: EB_PERF_WORKER_A_SECRET
+    subject_type: gts.cf.perf.identity.worker.v1~
+  - id: 00000000-0000-0000-0000-00000000000b
+    client_id: eb-perf-worker-b
+    client_secret_env: EB_PERF_WORKER_B_SECRET
+    subject_type: gts.cf.perf.identity.worker.v1~
+  - id: 00000000-0000-0000-0000-00000000000c
+    client_id: eb-perf-worker-c
+    client_secret_env: EB_PERF_WORKER_C_SECRET
+    subject_type: gts.cf.perf.identity.worker.v1~
+  - id: 00000000-0000-0000-0000-00000000000d
+    client_id: eb-perf-worker-d
+    client_secret_env: EB_PERF_WORKER_D_SECRET
+    subject_type: gts.cf.perf.identity.worker.v1~
+  users:
+    client_id: eb-perf-cli
+    password_env_prefix: EB_PERF_USER_
+    per_tenant: 4
+    subject_type: gts.cf.perf.identity.user.v1~
+  topology:
+    idp:
+      replicas: 1
+      resources:
+        cpus: 1
+        memory: 512MiB
+      env: {}
+    policy:
+      kind: perf-pdp
+      replicas: 1
+      resources:
+        cpus: 2
+        memory: 1GiB
+        cpuset: 0-1
+      capacity_evals_per_s: 2000
+topics:
+  count: 4
+  partitions: 8
+  retention: P1D
+  partition_key: tenant_id
+  tenants: 4
+events:
+  shapes:
+  - shape: flat
+    weight: 4
+    params:
+      fields: 10
+    body:
+      distribution: fixed
+      bytes: 512
+  - shape: empty
+    weight: 1
+    params: {}
+  invalid_ratio: 0
+  encoding: text
+health:
+  interval: 15s
+  checks: {}
+workload:
+- name: publish
+  scenario: ingest-throughput
+  producers:
+    count: 8
+    keys: 4
+    mode: stateless
+    batch_size: 1
+    identity: tenant_wide
+    rate:
+      kind: open
+      events_per_second: 150
+    topics: all
+- name: fan-out
+  scenario: fan-out
+  producers:
+    count: 4
+    keys: 4
+    mode: stateless
+    batch_size: 16
+    identity: user_scoped
+    rate:
+      kind: open
+      events_per_second: 150
+    topics: all
+  consumers:
+    groups: 8
+    members_per_group: 1
+    transport: multipart
+    start: latest
+    ownership: only_mine
+    topics: all
