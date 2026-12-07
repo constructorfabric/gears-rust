@@ -1,0 +1,195 @@
+# The event broker's configuration: the stock `cf-gears-event-broker-server`,
+# built with `--features oidc-authn`, in standalone mode. Users and workers are
+# authenticated in this process by authn-resolver and the OIDC plugin; requests
+# are authorized by the policy process (`/authz-resolver/v1/evaluate`, on the
+# platform plane).
+#
+# Before any service starts, a deployment runs the broker once as a job that
+# publishes the GTS documents of every gear it links, the event base types among
+# them, to the platform registry, and exits:
+#   APP__SERVER__HOME_DIR=/data APP__OOP_HTTP__INTERNAL_AUTH__SECRET=... \
+#   cf-gears-event-broker-server --config event-broker.yaml \
+#     publish-gts --registry http://flight-control:8087
+# Once the reports service's job has published the contract, the broker runs
+# as the server; its start publishes the same documents again, which changes
+# nothing, and loads the contract before its own readiness check passes:
+#   APP__SERVER__HOME_DIR=/data APP__OOP_HTTP__INTERNAL_AUTH__SECRET=... \
+#   TOOLKIT_DIRECTORY_ENDPOINT=http://flight-control:50051 \
+#   cf-gears-event-broker-server --config event-broker.yaml run
+# Validate the file offline:
+#   APP__OOP_HTTP__INTERNAL_AUTH__SECRET=... \
+#   cf-gears-event-broker-server --config event-broker.yaml check
+#
+# No secret value is in this file. The platform secret is required to load the
+# file at all, for `run`, `publish-gts` and `check` alike: all three load it
+# whole (gears/system/event-broker/event-broker-server/src/main.rs, `main`;
+# libs/toolkit/src/bootstrap/oop.rs:327-328, `oop_publication_config`, and
+# :594-605, `run_oop_with_composition`), and
+# `oop_http.internal_auth` with `provider: shared_secret` requires `secret`,
+# which has no default (libs/toolkit-security/src/internal_auth_config.rs:155-162).
+# It arrives as APP__OOP_HTTP__INTERNAL_AUTH__SECRET, and the data directory, an
+# absolute path, as APP__SERVER__HOME_DIR: the toolkit reads every `APP__`
+# variable as the key it spells (`APP__` environment layer,
+# libs/toolkit/src/bootstrap/config/mod.rs, `load_layered`). Every other path is
+# inside the image, and the other processes are reached by their container
+# names.
+
+# The process's HTTP listener and how it registers in the Directory
+# (libs/toolkit/src/bootstrap/config/mod.rs, `OopHttpConfig`).
+oop_http:
+  listen_addr: "0.0.0.0:8081"                       # config/mod.rs:156
+  # The URL the Directory gives callers of this instance (config/mod.rs:175).
+  advertise_uri: "http://event-broker:8081"
+  # Tenant requests are authenticated; the broker refuses `true`
+  # (config/mod.rs:189; gears/system/event-broker/event-broker-server/src/composition.rs:121-122).
+  auth_disabled: false
+  # The largest request body and the longest a request on the gear's routes
+  # may take; both must be positive (config/mod.rs:170,
+  # libs/toolkit/src/runtime/oop_serve.rs:81-112, `OopRequestLimits`).
+  request_limits:
+    body_limit_bytes: 16777216
+    request_timeout: 30s
+  # The platform credential: it validates the credential a caller presents and
+  # is sent on the process's own calls, `publish-gts` included
+  # (config/mod.rs:197; libs/toolkit/src/bootstrap/run.rs, `platform_credential`).
+  # `peer_name` is the label given to an accepted caller
+  # (libs/toolkit-security/src/internal_auth_config.rs:90-102).
+  internal_auth:
+    provider: shared_secret
+    peer_name: platform
+
+gears:
+  # The cluster the broker coordinates through, out of process: `remote` below
+  # needs this endpoint
+  # (gears/system/event-broker/event-broker-server/src/composition.rs:13, :244-251).
+  cluster-sdk:
+    clients:
+      consumes:
+        cluster:
+          grpc_endpoint: "http://cluster:9090"
+
+  event-broker:
+    # A static endpoint for the registry the gear publishes the event base
+    # types to before it starts and reads the topics and event types from: the
+    # gear consumes `types-registry`
+    # (gears/system/event-broker/event-broker/src/module.rs:132-141, `consumes`,
+    # `gts_publication`), and this key names the endpoint
+    # (libs/toolkit/src/clients_config.rs:36-38, :48-51). A static endpoint
+    # bypasses the Directory (libs/toolkit/src/runtime/host_runtime.rs:890-904,
+    # `OverrideResolver` :905-909): every holder of the platform secret may
+    # register any gear name
+    # (gears/system/service-discovery/src/domain/authz.rs:74-76, :94-98), so this
+    # process never asks the Directory where `types-registry` is. A refused
+    # platform credential then stops start-up at once
+    # (gears/system/types-registry/types-registry-sdk/src/reconciliation/mod.rs:496-505,
+    # libs/toolkit/src/runtime/host_runtime.rs:121-131), where a Directory lookup
+    # would keep retrying. `publish-gts` sends to `--registry` instead and keeps
+    # only this entry's transport settings
+    # (libs/toolkit/src/gts_publication_deployment.rs:97-99).
+    clients:
+      consumes:
+        types-registry:
+          endpoint: "http://flight-control:8087"
+        # The same static endpoint for the PDP the gear consumes
+        # (module.rs:132-135), for the reason given above.
+        authz-resolver:
+          endpoint: "http://policy:8082"
+    # The gear's own database: cursors, consumer groups, producers, the
+    # specification cache and the ingest outbox - a Postgres database of its
+    # own (libs/toolkit-db/src/config.rs, `DbConnConfig`; the password's
+    # `${...}` is expanded from the environment when the gear connects).
+    database:
+      engine: postgres
+      host: postgres
+      port: 5432
+      user: event_broker
+      dbname: event_broker
+      # Expanded from the environment when the gear connects
+      # (libs/toolkit-db/src/options.rs).
+      password: "${EVENT_BROKER_DB_PASSWORD}"
+    # gears/system/event-broker/event-broker/src/config/model.rs,
+    # `EventBrokerConfig`; unknown keys are refused (model.rs:38).
+    config:
+      mode: standalone                              # model.rs:40
+      process:                                      # model.rs:43
+        # Coordination through the cluster above; `remote` takes no profiles
+        # (gears/system/event-broker/event-broker-server/src/composition.rs:197-204).
+        cluster:
+          mode: remote
+      backends:                                     # model.rs:69
+        # The event log, the Postgres backend plugin
+        # (gears/system/event-broker/plugins/postgres-event-broker-plugin/docs/DESIGN.md,
+        # "Configuration": `schema` is omitted, so the plugin defaults to
+        # `evbk`).
+        main:
+          type: "gts.cf.core.events.backend.v1~cf.core.backend.postgres.v1~"
+          url: "postgres://event_broker:${EVENT_BROKER_DB_PASSWORD}@postgres:5432/event_broker_log"
+      backend_routing:                              # model.rs:73
+        "gts.cf.core.events.topic.v1~": main
+      topics:                                       # model.rs:64
+        # `partitions` is omitted, so every topic gets the built-in 8
+        # (model.rs:689, `BUILT_IN_PARTITIONS`).
+        "gts.cf.core.events.topic.v1~": {}
+
+  # Authenticates the users' bearer tokens in this process, through the plugin
+  # below; linked only in the oidc-authn build
+  # (gears/system/event-broker/event-broker-server/src/registered_gears.rs:4-8).
+  authn-resolver:
+    # The same static endpoint for the registry it publishes its plugin schema
+    # to before the gears start and lists plugin instances from: it consumes
+    # `types-registry` (gears/system/authn-resolver/authn-resolver/src/gear.rs:26).
+    # A static endpoint bypasses the Directory
+    # (libs/toolkit/src/runtime/host_runtime.rs:890-904, `OverrideResolver`
+    # :905-909), for the reason given for `event-broker` above. A refused
+    # platform credential then stops start-up at once
+    # (gears/system/types-registry/types-registry-sdk/src/reconciliation/mod.rs:496-505,
+    # libs/toolkit/src/runtime/host_runtime.rs:121-131), where a Directory lookup
+    # would keep retrying.
+    clients:
+      consumes:
+        types-registry:
+          endpoint: "http://flight-control:8087"
+    # Picks the OIDC plugin below (gears/system/authn-resolver/authn-resolver/src/config.rs:13).
+    config:
+      vendor: expense-reports
+
+  # The shipped OIDC plugin, read by
+  # gears/system/authn-resolver/plugins/oidc-authn-plugin/src/config.rs
+  # (`OidcAuthNGearConfig`; every block refuses unknown keys). Its `config` is
+  # flight-control.yaml's. `publish-gts` builds the plugin's instance from it
+  # (gears/system/authn-resolver/plugins/oidc-authn-plugin/src/gear.rs, `plugin_instance`).
+  oidc-authn-plugin:
+    # The same static endpoint for this gear's own registry calls, the
+    # publication of its plugin instance before the gears start
+    # (libs/toolkit/src/clients_config.rs:48-51), for the same reason.
+    clients:
+      consumes:
+        types-registry:
+          endpoint: "http://flight-control:8087"
+    config:
+      vendor: expense-reports                       # config.rs:26
+      jwt:                                          # config.rs:31
+        clock_skew_leeway: 60s                      # config.rs:782 (default 60s, at most 300s)
+        require_audience: true                      # config.rs:787
+        expected_audience: ["expense-reports"]      # config.rs:793
+        trusted_issuers:                            # config.rs:798
+          # The issuer every token names; matched exactly (config.rs:886).
+          - issuer: "https://localhost:8443/realms/expense-reports"
+            # Where the broker's container reads discovery and keys (config.rs:856).
+            discovery_url: "https://keycloak:8443/realms/expense-reports"
+        claim_mapping:                              # config.rs:894-899
+          subject_id: sub
+          subject_tenant_id: tenant_id
+          # The role the policy reads. Without this key no role is mapped and
+          # the policy denies every request.
+          subject_type: sub_type
+          token_scopes: scope
+      http_client:                                  # config.rs:46
+        request_timeout: 5s                         # config.rs:978
+        # The local CA that signed the IdP's certificate, mounted read-only.
+        custom_ca_certificate_paths: ["/app/certs/ca.pem"]   # config.rs:985
+      s2s_oauth:                                    # config.rs:60
+        discovery_url: "https://keycloak:8443/realms/expense-reports"   # config.rs:1071
+        # Used only by exchange_client_credentials, which no gear here calls;
+        # required by the plugin.
+        default_subject_type: "gts.fabrikam.finance.reports.worker.v1~"   # config.rs:1080

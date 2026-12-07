@@ -1,0 +1,32 @@
+{
+  "$id": "gts://gts.cf.core.events.event.v1~fabrikam.finance.reports.completed.v1~",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "An expense report was completed in the tenant.",
+  "type": "object",
+  "allOf": [
+    {
+      "$ref": "gts://gts.cf.core.events.event.v1~"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {},
+          "required": []
+        }
+      }
+    }
+  ],
+  "x-gts-traits": {
+    "topic": "gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1",
+    "allowed_subject_types": [
+      "gts.fabrikam.finance.reports.activity.v1~"
+    ],
+    "partition_key": "/subject_tenant"
+  }
+}

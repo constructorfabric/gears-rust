@@ -1,0 +1,132 @@
+# Flight-control's whole configuration for the expense-reports example: the
+# stock `flight-control` binary, built `--no-default-features --features
+# oidc-authn` (apps/cf-gears-flight-control/Cargo.toml). It hosts the Directory
+# (service-discovery over grpc-hub), the types registry on the platform plane,
+# and the edge (api-gateway) with users authenticated by the OIDC plugin.
+#
+# No secret is in this file. The platform secret arrives as
+# APP__GEARS__GRPC_HUB__CONFIG__INTERNAL_AUTH__SECRET and
+# APP__GEARS__API_GATEWAY__CONFIG__INTERNAL_AUTH__SECRET (the `APP__` environment
+# layer maps the gear-name segment's `_` to `-`,
+# libs/toolkit/src/bootstrap/config/mod.rs, `remap_gear_env_key`); the
+# registry's database password arrives as TYPES_REGISTRY_DB_PASSWORD.
+
+# As the stock sample (config/flight-control.yaml:13-23).
+server:
+  home_dir: "~/.cf-gears-flight-control"
+
+logging:
+  default:
+    console_level: info
+    file: "logs/flight-control.log"
+    file_level: info
+    max_age_days: 28
+    max_backups: 3
+    max_size_mb: 10
+
+# The types registry's database server, shaped as the platform's own Postgres
+# override (apps/cf-gears-flight-control/deploy/helm/flight-control/values-postgres.yaml:12-19).
+database:
+  servers:
+    postgres:
+      engine: postgres
+      host: postgres
+      port: 5432
+      user: types_registry
+      # Expanded from the environment when the registry connects, not when the
+      # file loads (libs/toolkit-db/src/options.rs:347-352).
+      password: "${TYPES_REGISTRY_DB_PASSWORD}"
+
+gears:
+  # The REST host: the registry's platform API and the Directory's REST view
+  # (gears/system/api-gateway/src/config.rs, `ApiGatewayConfig`).
+  api-gateway:
+    config:
+      # Every interface: in a container, a published port arrives on the
+      # container's interface, not on its loopback.
+      bind_addr: "0.0.0.0:8087"                     # config.rs:36
+      # The address other processes reach it by, registered in the Directory.
+      advertise_uri: "http://flight-control:8087"   # config.rs:42
+      auth_disabled: false                          # config.rs:66
+      require_auth_by_default: true                 # config.rs:69-70
+      # Platform-plane calls (the registry's platform API) need the platform
+      # secret; `peer_name` labels every accepted caller (config.rs:123).
+      internal_auth:
+        provider: shared_secret
+        peer_name: platform
+
+  # The Directory's gRPC listener (gears/system/grpc-hub/src/gear.rs).
+  grpc-hub:
+    config:
+      listen_addr: "0.0.0.0:50051"                  # gear.rs:70
+      internal_auth:                                # gear.rs:94
+        provider: shared_secret
+        peer_name: platform
+      # A call without the secret is refused, except the hub's exempt RPCs
+      # (gear.rs:96-100).
+      internal_auth_enforcement: required
+
+  # A shared-secret caller may register a gear of its own label's name, or any
+  # gear when the label is a trusted registrar
+  # (gears/system/service-discovery/src/domain/authz.rs:94-98). Every process
+  # gives its callers the one label `platform`, so it is trusted here
+  # (gears/system/service-discovery/src/config.rs:113).
+  service-discovery:
+    config:
+      trusted_registrars: [platform]
+
+  # Picks the OIDC plugin below (gears/system/authn-resolver/authn-resolver/src/config.rs:13).
+  authn-resolver:
+    config:
+      vendor: expense-reports
+
+  # The shipped OIDC plugin, read by
+  # gears/system/authn-resolver/plugins/oidc-authn-plugin/src/config.rs
+  # (`OidcAuthNGearConfig`; every block refuses unknown keys).
+  oidc-authn-plugin:
+    config:
+      vendor: expense-reports                       # config.rs:26
+      jwt:                                          # config.rs:31
+        clock_skew_leeway: 60s                      # config.rs:782 (default 60s, at most 300s)
+        require_audience: true                      # config.rs:787
+        expected_audience: ["expense-reports"]      # config.rs:793
+        trusted_issuers:                            # config.rs:798
+          # The issuer every token names; matched exactly (config.rs:886).
+          - issuer: "https://localhost:8443/realms/expense-reports"
+            # Where the container reads discovery and keys (config.rs:856).
+            discovery_url: "https://keycloak:8443/realms/expense-reports"
+        claim_mapping:                              # config.rs:894-899
+          subject_id: sub
+          subject_tenant_id: tenant_id
+          # The role the policy reads.
+          subject_type: sub_type
+          token_scopes: scope
+      http_client:                                  # config.rs:46
+        request_timeout: 5s                         # config.rs:978
+        # The local CA that signed the IdP's certificate, mounted read-only.
+        custom_ca_certificate_paths: ["/app/certs/ca.pem"]   # config.rs:985
+      s2s_oauth:                                    # config.rs:60
+        discovery_url: "https://keycloak:8443/realms/expense-reports"   # config.rs:1071
+        # Used only by exchange_client_credentials, which no gear here calls;
+        # required by the plugin.
+        default_subject_type: "gts.fabrikam.finance.reports.worker.v1~"   # config.rs:1080
+
+  # The platform registry every process of the example publishes to and reads
+  # from, on the Postgres server above
+  # (values-postgres.yaml:20-24).
+  types-registry:
+    database:
+      server: postgres
+      dbname: types_registry
+    config:
+      # The topic, the three event types and the policy's plugin instance are
+      # vendor `fabrikam`. The registry admits a new entity of a vendor other
+      # than `cf` only in a region that lists it
+      # (gears/system/types-registry/types-registry/src/config.rs:62).
+      registration_policy:
+        "gts.cf.core.events.topic.v1~fabrikam.finance.reports.*":
+          allowed_vendors: [fabrikam]
+        "gts.cf.core.events.event.v1~fabrikam.finance.reports.*":
+          allowed_vendors: [fabrikam]
+        "gts.cf.toolkit.plugins.plugin.v1~cf.core.authz_resolver.plugin.v1~fabrikam.finance.*":
+          allowed_vendors: [fabrikam]

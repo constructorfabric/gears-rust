@@ -48,6 +48,7 @@ rest-client = [
     "dep:http-body-util",
     "dep:tracing-subscriber",
     "dep:rusqlite",
+    "dep:toolkit-auth",
 ]
 
 [dependencies]
@@ -90,6 +91,7 @@ secrecy = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
+toolkit-auth = { workspace = true, optional = true }
 
 [[bin]]
 name = "cf-evctl"
@@ -109,6 +111,12 @@ trybuild = { workspace = true }
 # `MockDatabase`, so the unit tests read the exact DDL each backend's migration
 # emits without a live database.
 sea-orm = { workspace = true, features = ["mock"] }
+# `tests/offset_store_backends_test.rs`: the `LocalDbOffsetManager` table on
+# PostgreSQL, on `libs/test-containers`' pinned tag (`EB_TEST_POSTGRES_URL`
+# names an existing server instead).
+test-containers = { workspace = true }
+testcontainers = { workspace = true }
+toolkit-db = { workspace = true, features = ["pg"] }
 
 # Typed vs raw decode cost on the consumer path; run with `cargo bench`.
 [[bench]]

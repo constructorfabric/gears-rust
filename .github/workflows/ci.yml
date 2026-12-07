@@ -467,6 +467,12 @@ jobs:
         # Docker fails the step instead of skipping the suite green.
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=eb-gear-db
 
+      - name: Test event-broker SDK offset store (SQLite, PostgreSQL integration)
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        # The lane sets EB_TEST_REQUIRE_DOCKER=1 itself, so an unreachable
+        # Docker fails the step instead of skipping the suite green.
+        run: tools/scripts/with_rust_annotations.sh make test-integration LANE=eb-sdk-db
+
       - name: Test quota-enforcement storage plugin (pg integration)
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=quota-enforcement-pg

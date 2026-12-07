@@ -390,3 +390,46 @@ gears:
     }
     Ok(())
 }
+
+#[cfg(feature = "oidc-authn")]
+#[tokio::test]
+async fn offline_check_admits_the_embedded_authn_gear_sections() -> Result<()> {
+    let mut embedded = standalone_config();
+    embedded["gears"]["authn-resolver"] = json!({"config": {"vendor": "expense-reports"}});
+    embedded["gears"]["oidc-authn-plugin"] = json!({"config": {}});
+    let output = run_check(&embedded.to_string(), &[]).await?;
+    assert_eq!(
+        (
+            output.status.code(),
+            std::str::from_utf8(&output.stdout)?,
+            std::str::from_utf8(&output.stderr)?,
+        ),
+        (Some(0), "", ""),
+        "embedded authn gear sections via {BROKER_BINARY}"
+    );
+    Ok(())
+}
+
+#[cfg(not(feature = "oidc-authn"))]
+#[tokio::test]
+async fn offline_check_refuses_the_authn_gear_sections_without_oidc_authn() -> Result<()> {
+    let mut embedded = standalone_config();
+    embedded["gears"]["authn-resolver"] = json!({"config": {"vendor": "expense-reports"}});
+    embedded["gears"]["oidc-authn-plugin"] = json!({"config": {}});
+    let output = run_check(&embedded.to_string(), &[]).await?;
+    assert_eq!(
+        (
+            output.status.code(),
+            std::str::from_utf8(&output.stdout)?,
+            std::str::from_utf8(&output.stderr)?,
+        ),
+        (
+            Some(1),
+            "",
+            "Error: invalid composition configuration field: \
+             gears (move foreign gear sections to the host)\n",
+        ),
+        "authn gear sections via {BROKER_BINARY}"
+    );
+    Ok(())
+}

@@ -513,7 +513,7 @@ test-eb-kafka: install-tools
 TOOLKIT_DB_LANES := toolkit-db-sqlite toolkit-db-pg toolkit-db-pgq toolkit-db-mysql
 INTEGRATION_LANES := $(TOOLKIT_DB_LANES) users-info-pg usage-collector-pg usage-collector-ch \
 	types-registry-db oagw-db oagw-cluster cluster-pg cluster-redis rg-pg settings-service-pg credstore-pg credstore-vault construct-pg \
-	pricing-pg coord-pg products-pg ledger-pg orders-pg eb-gear-db quota-enforcement-pg license-enforcement-pg model-registry-pg
+	pricing-pg coord-pg products-pg ledger-pg orders-pg eb-gear-db eb-sdk-db quota-enforcement-pg license-enforcement-pg model-registry-pg
 
 ## toolkit-db on SQLite; the examples must still build after the tests.
 lane_args_toolkit-db-sqlite = -p cf-gears-toolkit-db --features sqlite,integration
@@ -560,6 +560,14 @@ lane_args_types-registry-db = -p cf-gears-types-registry --features integration 
 ## it the PostgreSQL and MySQL tests skip.
 lane_args_eb-gear-db = -p cf-gears-event-broker --features integration -E 'binary(/_backends_test$$/)'
 lane_env_eb-gear-db = EB_TEST_REQUIRE_DOCKER=1
+
+## The event-broker SDK's consumer offset store (`LocalDbOffsetManager`) on
+## SQLite and PostgreSQL: its DDL and a commit/load round trip (Docker
+## required; the test starts its own container). EB_TEST_REQUIRE_DOCKER=1
+## turns an unreachable Docker into a failure; without it the PostgreSQL test
+## skips.
+lane_args_eb-sdk-db = -p cf-gears-event-broker-sdk --features db,integration -E 'binary(/_backends_test$$/)'
+lane_env_eb-sdk-db = EB_TEST_REQUIRE_DOCKER=1
 
 ## OAGW's database tier: the repository conformance suite, the
 ## migration tests and the proxy cache tests on PostgreSQL and MySQL, and the
@@ -1066,7 +1074,7 @@ longhaul-eb-pg:
 
 # -------- E2E tests --------
 
-.PHONY: e2e e2e-local e2e-local-smoke e2e-docker e2e-docker-smoke e2e-tr-authz e2e-oagw-sqlite e2e-usage-collector e2e-event-broker e2e-event-broker-pg e2e-event-broker-sqlite e2e-event-broker-mysql e2e-event-broker-mariadb e2e-event-broker-kafka e2e-oop
+.PHONY: e2e e2e-local e2e-local-smoke e2e-docker e2e-docker-smoke e2e-tr-authz e2e-oagw-sqlite e2e-usage-collector e2e-event-broker e2e-event-broker-pg e2e-event-broker-sqlite e2e-event-broker-mysql e2e-event-broker-mariadb e2e-event-broker-kafka e2e-oop e2e-event-broker-expense-reports
 
 E2E_TARGET ?=
 # E2E selectors for `make e2e-local`:
@@ -1247,6 +1255,19 @@ test-event-broker-cutover-current: py-env e2e-event-broker-build
 		E2E_CLUSTER_MODE=remote EB_E2E_BACKEND=memory $(PYTHON) -m pytest \
 		testing/e2e/suites/event_broker/test_consumer_subscriptions.py::test_cold_join_fresh_group_returns_201 -vv
 
+## Build the expense-reports example's four binaries and run its process tests against them
+.PHONY: test-event-broker-expense-reports
+test-event-broker-expense-reports:
+	$(EB_E2E_BUILD_DIR) cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR/ebxr" \
+		-p cf-gears-flight-control -p cf-gears-event-broker-server \
+		-p expense-pdp -p reports \
+		--bin flight-control --bin cf-gears-event-broker-server \
+		--bin expense-pdp-oop --bin reports-oop \
+		--no-default-features --features cf-gears-flight-control/oidc-authn,cf-gears-event-broker-server/oidc-authn
+	EBXR_BIN_DIR="$$EB_E2E_TARGET_DIR/ebxr/debug" $(EB_E2E_BUILD_DIR) \
+		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/ebxr" \
+		-p event-broker-expense-reports-process-tests --features process-tests
+
 ## Run the full Event Broker E2E suite on the default memory backend
 e2e-event-broker: py-env e2e-event-broker-build
 	$(call print_target_banner)
@@ -1305,6 +1326,18 @@ e2e-oop: py-env
 	cargo build -p cf-api-contracts-grpc-consumer --features oop_module --bin api-contracts-grpc-consumer-oop
 	OOP_E2E=1 $(PYTHON) -m pytest testing/e2e/suites/oop \
 		-o timeout_func_only=true --timeout=30 -vv
+
+## Run the expense-reports example's Compose E2E suite (Docker required)
+# The suite is self-managed and opt-in: its conftest builds the example's image
+# through the example's own compose.yaml, starts the whole stack (Keycloak
+# included) and tears it down, so it runs pytest directly. `timeout_func_only`
+# keeps the per-test timeout from counting the fixture's build and boot. The
+# 420 s per-test cap is a bound for the longest test (a feed that ends at its
+# 240 s lifetime and then reopens), not a latency target.
+e2e-event-broker-expense-reports: py-env
+	$(call print_target_banner)
+	EBXR_E2E=1 $(PYTHON) -m pytest testing/e2e/suites/event_broker_expense_reports \
+		-o timeout_func_only=true --timeout=420 -vv
 
 # -------- Code coverage --------
 
