@@ -196,7 +196,7 @@ The hardest constraint here is not any single field but the rule connecting them
 
 ### Reactivate Declaration
 
-- [x] `p1` - **ID**: `cpt-cf-settings-service-flow-setting-declarations-reactivate`
+- [ ] `p1` - **ID**: `cpt-cf-settings-service-flow-setting-declarations-reactivate`
 
 **Actor**: `cpt-cf-settings-service-actor-platform-admin`
 
@@ -227,6 +227,8 @@ The hardest constraint here is not any single field but the rule connecting them
 15. [x] - `p1` - Emit a declaration-reactivated audit record - `inst-decl-react-11`
 16. [x] - `p1` - **RETURN** `200` with the revived declaration - `inst-decl-react-12`
 17. [x] - `p1` - On every exit of this flow, **IF** step 10 verified a step-up → count that verification on `settings_step_up_total` by `operation` `reactivate` and `result`: `verified`, `service_principal` for a non-interactive caller, or the refusal code - `inst-decl-react-17`
+18. [ ] - `p1` - Replacing the lookup at the composed `v1` key in step 4: with no active declaration on the version-stripped path, select the retired declaration of the highest major on it, or — when the body carries `major` — exactly the retired declaration of that major; **IF** `major` names no retired declaration on the path → **RETURN** `404`; **IF** `major` is sent while the path has an active declaration → **RETURN** `400` on `major` - `inst-decl-react-18`
+19. [ ] - `p1` - **IF** the selected declaration is not the one retired last on the path → write the restrictions of the one retired last to it before it is active, and **RETURN** `200` with `rolled_back: true` beside `reactivated: true` - `inst-decl-react-19`
 
 ### Report a Revival
 
@@ -756,3 +758,6 @@ The system **MUST** emit an audit record through the Audit Emitter for every dec
 - [x] Retire, reactivate, evolve, a step-up-gated metadata update and purge each count their step-up outcome in `settings_step_up_total` under their own operation — `verified` with a valid assertion, the refusal code without one
 - [ ] A tenant `hidden` or `read_only` for a setting has the same access for its successor after `v1 → v2` and again after `v2 → v3`, from the first read of the new key, and a tenant with no row stays `overridable`
 - [ ] A grant written on the version-stripped path — `…<category>.<name>.*` — authorizes the same value operations before and after an evolution, while a grant naming the full key of one major is refused for the next
+- [ ] After `v1 → v2` and a retire of `v2`, re-declaring the setting revives `v2` with its retained values; after `v2 → v3` and a retire of `v3`, it revives `v3`
+- [ ] A re-declaration carrying `major` revives exactly that retired major, answers `rolled_back: true`, and leaves the higher retired majors retired; a `major` the path does not hold retired is `404`, and a `major` sent while a major is active is `400`
+- [ ] A setting rolled back to an older major has the restrictions of the major retired last, and its next evolution mints one above the highest major the path has ever used
