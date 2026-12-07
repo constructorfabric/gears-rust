@@ -57,7 +57,7 @@ toolkit-canonical-errors = { workspace = true }
 # `tests/gts_publication.rs`: the rate-provider family's manifests, and the
 # ledger's that owns the composite-plugin spec, admitted by the real registry
 # over an isolated in-memory database.
-types-registry = { workspace = true }
+types-registry = { package = "cf-gears-types-registry", path = "../../../system/types-registry/types-registry" }
 bss-ledger = { package = "cf-gears-bss-ledger", path = "../../ledger/ledger" }
 bss-rate-provider-ecb-plugin = { package = "cf-gears-bss-rate-provider-ecb-plugin", path = "../plugins/ecb-plugin" }
 bss-rate-provider-http-json-plugin = { package = "cf-gears-bss-rate-provider-http-json-plugin", path = "../plugins/http-json-plugin" }
