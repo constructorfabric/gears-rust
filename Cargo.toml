@@ -928,7 +928,7 @@ mime = "0.3"
 # 0545–0548 affect zip < 9).
 zip = { version = "9.8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # OLE compound files: file-parser reads the Workbook stream of legacy .xls.
-cfb = "0.16"
+cfb = "0.17"
 # Legacy code pages (BIFF5 workbooks) and declared HTML charsets in file-parser.
 encoding_rs = "0.8"
 # PDF text through libpdfium, which file-parser's build.rs downloads (pinned build,

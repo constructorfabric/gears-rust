@@ -96,7 +96,7 @@ Chosen option: "Own parsers on low-level crates, libpdfium for PDF". It is the o
 
 ### Own parsers on low-level crates, libpdfium for PDF
 
-* Good, because zip 9, quick-xml 0.42, cfb 0.16 and encoding_rs are mature and maintained. Where one would size work from file input, a check of ours runs first: `Archive::open` walks or scans the ZIP central directory and enforces `max_zip_entries` before `ZipArchive::new` decodes it, entry sizes and the total are checked before and while each part inflates, `cfb` opens a compound file only after `check_fat_sectors` has walked its FAT-sector chain in time linear in the file size, and quick-xml reads under the nesting-depth guard with no DTD entity expansion.
+* Good, because zip 9, quick-xml 0.42, cfb 0.17 and encoding_rs are mature and maintained. Where one would size work from file input, a check of ours runs first: `Archive::open` walks or scans the ZIP central directory and enforces `max_zip_entries` before `ZipArchive::new` decodes it, entry sizes and the total are checked before and while each part inflates, `cfb` (0.17 and later) rejects a DIFAT that lists a FAT sector more than once, so opening a compound file reads no more than the file holds ([rust-cfb#98](https://github.com/mdsteele/rust-cfb/issues/98)), and quick-xml reads under the nesting-depth guard with no DTD entity expansion.
 * Good, because every parser uses the same limits and streams its XML without recursion.
 * Good, because the output can be built directly as IR, with the structure the source has.
 * Bad, because the format logic is ours to maintain.
