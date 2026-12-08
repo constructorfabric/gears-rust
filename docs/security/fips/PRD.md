@@ -8,6 +8,9 @@
 
 ### 1.1 Purpose
 
+> **Status: experimental. Release 1.0 makes no FIPS 140-3 claim.** This PRD defines the target posture of the
+> `fips` feature; the open items are tracked in [#3384](https://github.com/constructorfabric/gears-rust/issues/3384).
+
 Gears MUST be deployable into environments that require a FIPS 140-3 cryptographic claim (US federal procurement,
 regulated industries, large enterprise security baselines). This PRD defines what the FIPS-mode build of Gears
 claims, what it does not claim, and the verification gates that make the claim defensible.
@@ -290,14 +293,17 @@ CryptoProviders (`rustls-symcrypt`, `rustls-mbedcrypto-provider`, …).
 - [ ] `p1` - **ID**: `cpt-toolkit-fips-fr-macos-oe-check`
 
 The system **MUST** verify the running macOS major version against the active Apple corecrypto CMVP cert OE table at
-`fips_provider()` construction time on macOS. Mismatch under `--features fips` MUST fail closed by panicking the
-process; the env-var `CF_GEARS_FIPS_OE_OVERRIDE=1` downgrades fail-closed to a `tracing::warn!` for CI use on
-pre-release macOS.
+`fips_provider()` construction time on macOS. Mismatch under `--features fips` MUST fail closed: the runtime witness
+`oe::fips_witness_ok()` reports `false`, so every `fips()` of the provider returns `false`, and the post-install
+`assert!(provider.fips())` in `init_crypto_provider` stops the process at startup. The env-var
+`CF_GEARS_FIPS_OE_OVERRIDE=1` sets the witness to `true`; it is for CI on a macOS major whose certificate is pending,
+never for production.
 
 - **Rationale**: A binary built with `--features fips` that runs on a macOS version outside the cert's OE has no valid
-  FIPS claim. Panic is the only signal that cannot be silently caught and downgraded by an intermediate `Result`
-  -handling caller.
-- **Verification Method**: Inspection of `libs/rustls-corecrypto-provider/src/oe.rs::validate_oe` + unit tests.
+  FIPS claim. The startup assert cannot be silently caught and downgraded by an intermediate `Result`-handling caller;
+  `tls::apply_fips_hardening` also rejects a provider whose `fips()` is `false`.
+- **Verification Method**: Inspection of `libs/rustls-corecrypto-provider/src/oe.rs` (`validate_oe`,
+  `fips_witness_ok`) and `libs/toolkit/src/bootstrap/crypto.rs` (`init_crypto_provider`) + unit tests.
 - **Acceptance Evidence**: `libs/rustls-corecrypto-provider/src/oe.rs::tests::*`.
 
 #### Windows OS-level FIPS-mode required
@@ -590,8 +596,8 @@ TLS state machine. Only the crypto-primitive backend behind a `cfg` branch MUST 
   use the per-OS facade. Remaining upstream-internal
   crypto and binary-wide policy are tracked by [ADR 0005](adrs/0005-fips-dependency-policy.md),
   `deny-fips.toml` Phase B. Do not equate facade migration with a complete transitive purge.
-- [ ] **TODO-8**: Runtime OE-validation on Linux + Windows. The macOS branch reads `kern.osproductversion` and panics
-  fail-closed on a CMVP-cert OE mismatch. Linux (`/etc/os-release` against the AWS-LC FIPS Provider OE table) and
+- [ ] **TODO-8**: Runtime OE-validation on Linux + Windows. The macOS branch reads `kern.osproductversion` and reports
+  `fips() == false` on a CMVP-cert OE mismatch; the startup assert in `init_crypto_provider` then stops the process. Linux (`/etc/os-release` against the AWS-LC FIPS Provider OE table) and
   Windows (`CurrentBuild` against the CNG CMVP cert table) need an equivalent gate.
 
 ## 14. Traceability

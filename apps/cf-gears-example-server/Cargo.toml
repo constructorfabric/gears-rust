@@ -31,7 +31,7 @@ graph-storage = ["dep:graph-storage"]
 construct = ["dep:construct", "graph-storage"]
 settings-service = ["dep:settings_service", "credstore"]
 # Demo contributor: sample declarations registered through the SDK at init.
-# FIPS-140-3: use the AWS-LC FIPS-validated crypto module for all cryptographic operations
+# FIPS-140-3: TLS and toolkit_security::crypto use the OS crypto module (Linux: AWS-LC FIPS, macOS: corecrypto, Windows: CNG). See docs/security/SECURITY.md.
 fips = ["toolkit/fips", "oagw", "api_egress?/fips"]
 users-info-example = ["dep:users-info"]
 oop-example = ["dep:calculator-gateway", "dep:calculator"]

@@ -66,7 +66,7 @@ external dependencies; build the production image with
 
 ## Feature flags
 
-- `fips` — route all crypto through the AWS-LC FIPS-validated module.
+- `fips` — use the operating system's FIPS crypto module for TLS and for `toolkit_security::crypto`: AWS-LC FIPS on Linux, Apple corecrypto on macOS, Windows CNG on Windows. Crypto inside third-party crates is not covered. Experimental; 1.0 makes no FIPS claim. See `docs/security/SECURITY.md`.
 - `k8s` — Kubernetes platform-plane auth (SA-token TokenReview validation).
 - `otel` — OpenTelemetry tracing/metrics export.
 
