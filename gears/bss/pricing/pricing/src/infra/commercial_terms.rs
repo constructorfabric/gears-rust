@@ -92,7 +92,7 @@ impl CommercialTermsService {
             &resource_types::ACCEPTANCE,
             actions::SERVICE_READ,
             OwnerTenant(tenant),
-            ResourceRef(id),
+            Some(ResourceRef(id)),
         )
         .await
         .map_err(errors::authorization)?;

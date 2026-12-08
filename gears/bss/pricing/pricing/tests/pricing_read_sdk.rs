@@ -1080,3 +1080,314 @@ async fn plan_labels_bound_the_distinct_ids_before_authorization() {
     let ids: Vec<Uuid> = answered.items.iter().map(|l| l.plan_id).collect();
     assert_eq!(ids, vec![held_id]);
 }
+
+/// One decision a [`PlanServiceGrant`] was asked: resource type, action, context tenant, tenant
+/// mode and whether the request named a resource id.
+type PlanDecision = (
+    String,
+    String,
+    Option<uuid::Uuid>,
+    Option<authz_resolver_sdk::models::TenantMode>,
+    bool,
+);
+
+/// D-556: a policy whose every scope is `In([holds])`. A platform service subject holds only
+/// `service_read`; any other subject holds every grant. Every decision is recorded, so a test
+/// sees which question each read asked.
+struct PlanServiceGrant {
+    holds: uuid::Uuid,
+    seen: std::sync::Mutex<Vec<PlanDecision>>,
+}
+impl PlanServiceGrant {
+    fn new(holds: uuid::Uuid) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            holds,
+            seen: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+    /// Every decision asked so far, in order; the record is emptied.
+    fn take(&self) -> Vec<PlanDecision> {
+        std::mem::take(&mut *self.seen.lock().unwrap())
+    }
+}
+#[async_trait::async_trait]
+impl authz_resolver_sdk::AuthZResolverApi for PlanServiceGrant {
+    async fn evaluate(
+        &self,
+        _: toolkit_security::PlatformSecurityContext,
+        request: authz_resolver_sdk::EvaluationRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationResponse, toolkit_canonical_errors::CanonicalError>
+    {
+        use authz_resolver_sdk::{
+            Constraint, EvaluationResponse, EvaluationResponseContext, InPredicate, Predicate,
+        };
+        let tc = request.context.tenant_context;
+        self.seen.lock().unwrap().push((
+            request.resource.resource_type.clone(),
+            request.action.name.clone(),
+            tc.as_ref().and_then(|tc| tc.root_id),
+            tc.map(|tc| tc.mode),
+            request
+                .resource
+                .properties
+                .contains_key(toolkit_security::pep_properties::RESOURCE_ID),
+        ));
+        let service = request
+            .subject
+            .subject_type
+            .as_deref()
+            .is_some_and(|t| bss_pricing::authz::SERVICE_SUBJECT_TYPES.contains(&t));
+        Ok(EvaluationResponse {
+            decision: !service || request.action.name == "service_read",
+            context: EvaluationResponseContext {
+                constraints: vec![Constraint {
+                    predicates: vec![Predicate::In(InPredicate::new(
+                        toolkit_security::pep_properties::OWNER_TENANT_ID,
+                        vec![self.holds],
+                    ))],
+                }],
+                deny_reason: None,
+            },
+        })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, toolkit_canonical_errors::CanonicalError>
+    {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+}
+
+/// The fixture's read provider on a policy of one [`PlanServiceGrant`].
+fn on_plan_grant(
+    f: &ReadFixture,
+    grant: std::sync::Arc<PlanServiceGrant>,
+) -> bss_pricing::api::pricing_read::PricingReadProvider {
+    bss_pricing::api::pricing_read::PricingReadProvider::new(
+        f.fixture.state.clone(),
+        std::sync::Arc::new(authz_resolver_sdk::PolicyEnforcer::new(grant)),
+    )
+}
+
+/// A platform service subject homed in `tenant`, with either spelling of the subject type.
+fn service_principal(tenant: uuid::Uuid, spelling: usize) -> toolkit_security::SecurityContext {
+    toolkit_security::SecurityContext::builder()
+        .subject_id(uuid::Uuid::new_v4())
+        .subject_tenant_id(tenant)
+        .subject_type(bss_pricing::authz::SERVICE_SUBJECT_TYPES[spelling])
+        .build()
+        .unwrap()
+}
+
+/// `label × action` asked under `RootOnly` with `context` as the context tenant; `named` is
+/// whether the request named a resource id.
+fn plan_decision(
+    label: &str,
+    action: &str,
+    context: Option<uuid::Uuid>,
+    named: bool,
+) -> PlanDecision {
+    (
+        format!("gts.cf.bss.pricing.{label}.v1~"),
+        action.to_owned(),
+        context,
+        Some(authz_resolver_sdk::models::TenantMode::RootOnly),
+        named,
+    )
+}
+
+/// D-556: a platform service principal homed in another tenant (the platform root) makes every
+/// plan read of the read contract in the seller's catalog, each on one `plan × service_read`
+/// decision with the catalog tenant as the context tenant: `resolve` and `current_revision`
+/// naming the plan or revision, the two lists naming none. Both spellings of the service
+/// subject type take the path.
+#[tokio::test]
+async fn a_service_principal_of_another_tenant_reads_plans_on_one_service_read_decision_each() {
+    use bss_pricing_sdk::read::{PlanLabelsQuery, PlanQuery, PublishedPlansQuery};
+    let f = ReadFixture::new().await;
+    let catalog = f.price_query.catalog.clone();
+    let seller = catalog.tenant_id;
+    let grant = PlanServiceGrant::new(seller);
+    let provider = on_plan_grant(&f, grant.clone());
+    for spelling in 0..bss_pricing::authz::SERVICE_SUBJECT_TYPES.len() {
+        let principal = service_principal(uuid::Uuid::new_v4(), spelling);
+
+        let bindings = provider
+            .resolve(&principal, f.resolve_query.clone())
+            .await
+            .unwrap();
+        let plan_id = bindings.plan_id;
+        let current = provider
+            .current_revision(
+                &principal,
+                PlanQuery {
+                    catalog: catalog.clone(),
+                    plan_id,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(current.revision_id, bindings.revision_id);
+        let page = provider
+            .published_plans(
+                &principal,
+                PublishedPlansQuery {
+                    catalog: catalog.clone(),
+                    limit: None,
+                    cursor: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            page.items.iter().any(|p| p.plan_id == plan_id),
+            "the selling plan is listed: {page:?}"
+        );
+        let labels = provider
+            .plan_labels(
+                &principal,
+                PlanLabelsQuery {
+                    catalog: catalog.clone(),
+                    plan_ids: vec![plan_id],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(labels.items.len(), 1);
+        assert!(labels.items[0].selling);
+
+        assert_eq!(
+            grant.take(),
+            vec![
+                plan_decision("plan", "service_read", Some(seller), true),
+                plan_decision("plan", "service_read", Some(seller), true),
+                plan_decision("plan", "service_read", Some(seller), false),
+                plan_decision("plan", "service_read", Some(seller), false),
+            ],
+            "one service read decision per call, in the catalog tenant"
+        );
+    }
+}
+
+/// D-556, as D-555 found for its own service read: the decision point materializes a `RootOnly`
+/// scope at the tenant of the matching role assignment, so a root assignment answers `In([root])`.
+/// That scope does not hold the catalog tenant, and every plan read is refused with 403.
+#[tokio::test]
+async fn a_plan_service_read_scope_without_the_catalog_tenant_is_refused() {
+    use bss_pricing_sdk::read::{PlanLabelsQuery, PlanQuery, PublishedPlansQuery};
+    let f = ReadFixture::new().await;
+    let catalog = f.price_query.catalog.clone();
+    let root = uuid::Uuid::new_v4();
+    let provider = on_plan_grant(&f, PlanServiceGrant::new(root));
+    let principal = service_principal(root, 0);
+    let plan_id = f
+        .provider
+        .resolve(&f.ctx, f.resolve_query.clone())
+        .await
+        .unwrap()
+        .plan_id;
+
+    let statuses = [
+        provider
+            .resolve(&principal, f.resolve_query.clone())
+            .await
+            .map(|_| ()),
+        provider
+            .current_revision(
+                &principal,
+                PlanQuery {
+                    catalog: catalog.clone(),
+                    plan_id,
+                },
+            )
+            .await
+            .map(|_| ()),
+        provider
+            .published_plans(
+                &principal,
+                PublishedPlansQuery {
+                    catalog: catalog.clone(),
+                    limit: None,
+                    cursor: None,
+                },
+            )
+            .await
+            .map(|_| ()),
+        provider
+            .plan_labels(
+                &principal,
+                PlanLabelsQuery {
+                    catalog,
+                    plan_ids: vec![plan_id],
+                },
+            )
+            .await
+            .map(|_| ()),
+    ]
+    .map(|r| r.unwrap_err().status_code());
+    assert_eq!(statuses, [403; 4]);
+}
+
+/// D-556 is the plan reads' alone: a service principal of another tenant keeps the `price:read`
+/// gate on `price`, asked with no context tenant, which a role naming only `service_read`
+/// does not reach (403).
+#[tokio::test]
+async fn a_service_principal_keeps_the_read_gate_on_a_price() {
+    let f = ReadFixture::new().await;
+    let grant = PlanServiceGrant::new(f.price_query.catalog.tenant_id);
+    let provider = on_plan_grant(&f, grant.clone());
+    let principal = service_principal(uuid::Uuid::new_v4(), 0);
+
+    let refused = provider
+        .price(&principal, f.price_query.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403);
+    assert_eq!(
+        grant.take(),
+        vec![plan_decision("price", "read", None, true)]
+    );
+}
+
+/// D-556 changes only who takes the service read path: a service subject of the catalog's own
+/// tenant, and a caller of another tenant that is not a service subject, keep the `plan:read`
+/// question with no context tenant (D-523).
+#[tokio::test]
+async fn other_callers_keep_the_plan_read_question() {
+    use bss_pricing_sdk::read::PublishedPlansQuery;
+    let f = ReadFixture::new().await;
+    let catalog = f.price_query.catalog.clone();
+    let grant = PlanServiceGrant::new(catalog.tenant_id);
+    let provider = on_plan_grant(&f, grant.clone());
+    let own_service = service_principal(catalog.tenant_id, 0);
+    let stranger = plan_support::stranger();
+
+    for caller in [&own_service, &stranger] {
+        // The answer is the mock policy's; the question asked is what this test pins.
+        drop(provider.resolve(caller, f.resolve_query.clone()).await);
+        drop(
+            provider
+                .published_plans(
+                    caller,
+                    PublishedPlansQuery {
+                        catalog: catalog.clone(),
+                        limit: None,
+                        cursor: None,
+                    },
+                )
+                .await,
+        );
+        assert_eq!(
+            grant.take(),
+            vec![
+                plan_decision("plan", "read", None, true),
+                plan_decision("plan", "read", None, false),
+            ],
+            "{:?} keeps `plan:read`",
+            caller.subject_type()
+        );
+    }
+}

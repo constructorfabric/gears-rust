@@ -208,6 +208,16 @@ gts_instance! {
     }
 }
 
+gts_instance! {
+    #[gts_static(PLAN_SERVICE_READ)]
+    AuthzPermissionV1 {
+        id:gts_id!("cf.toolkit.authz.permission.v1~cf.bss.pricing.plan_service_read.v1"),
+        resource_type:labels::PLAN.to_owned(),
+        action:actions::SERVICE_READ.to_owned(),
+        display_name:"Read plans as a service".to_owned(),
+    }
+}
+
 /// Enumerate the exact typed permissions registered by this catalog.
 #[must_use]
 pub fn all() -> Vec<&'static AuthzPermissionV1> {
@@ -232,5 +242,6 @@ pub fn all() -> Vec<&'static AuthzPermissionV1> {
         &ACCEPTANCE_HOLD,
         &ACCEPTANCE_READ,
         &ACCEPTANCE_SERVICE_READ,
+        &PLAN_SERVICE_READ,
     ]
 }
