@@ -7,6 +7,7 @@ use crate::{
     authz::{self, OwnerTenant, ResourceRef, actions, resource_types},
     domain::{
         money::{self, PriceData},
+        plan::sells_on,
         price_book_entry::Model,
         resolve::Source,
     },
@@ -23,9 +24,9 @@ use bss_pricing_sdk::{
     digest::{money_digest, template_digest},
     read::{
         AcceptedBinding, BindingSelection, ChargeKind, ImmutablePrice, IncompleteCommercialInputs,
-        PlanQuery, PriceModel, PriceQuery, PriceState, PricingReadV1, PublishedPlan,
-        PublishedPlanPage, PublishedPlansQuery, ResolveQuery, ResolvedBindings, ResolvedCell,
-        RevisionRef, Tier,
+        PLAN_LABELS_MAX, PlanLabel, PlanLabels, PlanLabelsQuery, PlanQuery, PriceModel, PriceQuery,
+        PriceState, PricingReadV1, PublishedPlan, PublishedPlanPage, PublishedPlansQuery,
+        ResolveQuery, ResolvedBindings, ResolvedCell, RevisionRef, Tier,
     },
     terms::{BillingCycle, BillingTiming, InputSource, InvoiceInputs, Rounding},
 };
@@ -53,11 +54,7 @@ impl PricingReadProvider {
         resource: &ResourceType,
         id: Uuid,
     ) -> Result<AccessScope, CanonicalError> {
-        if !crate::api::rest::authoring::support::authenticated(ctx) {
-            return Err(CanonicalError::unauthenticated()
-                .with_reason("AUTHENTICATION_REQUIRED")
-                .create());
-        }
+        authenticate(ctx)?;
         // The explicit catalog tenant is a resource hint, never authority. The shared gate
         // verifies it is contained in the compiled PDP constraints before any storage access.
         authz::access_scope(
@@ -76,6 +73,36 @@ impl PricingReadProvider {
                 pricing_reads::plan_denied(e)
             }
         })
+    }
+    /// The plan lists' gate (D-540, D-541): `plan:read` in the catalog's tenant with no resource
+    /// id, the explicit tenant a hint the PDP constraints must contain. The scope it compiles
+    /// narrows the storage read, so a plan the caller may not read is left out of the answer
+    /// rather than refused. The caller is authenticated first, by [`authenticate`].
+    async fn list_scope(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+    ) -> Result<AccessScope, CanonicalError> {
+        authz::access_scope(
+            &self.enforcer,
+            ctx,
+            &resource_types::PLAN,
+            actions::READ,
+            Some(OwnerTenant(tenant)),
+            None,
+        )
+        .await
+        .map_err(pricing_reads::plan_denied)
+    }
+}
+/// Every read refuses a caller with no authenticated subject before it asks the PDP.
+fn authenticate(ctx: &SecurityContext) -> Result<(), CanonicalError> {
+    if support::authenticated(ctx) {
+        Ok(())
+    } else {
+        Err(CanonicalError::unauthenticated()
+            .with_reason("AUTHENTICATION_REQUIRED")
+            .create())
     }
 }
 #[async_trait::async_trait]
@@ -165,24 +192,9 @@ impl PricingReadV1 for PricingReadProvider {
         ctx: &SecurityContext,
         query: PublishedPlansQuery,
     ) -> Result<PublishedPlanPage, CanonicalError> {
-        if !support::authenticated(ctx) {
-            return Err(CanonicalError::unauthenticated()
-                .with_reason("AUTHENTICATION_REQUIRED")
-                .create());
-        }
+        authenticate(ctx)?;
         let tenant = query.catalog.tenant_id;
-        // The same gate as the other reads, without a resource id: `plan:read` in the catalog's
-        // tenant, the explicit tenant a hint the PDP constraints must contain.
-        let scope = authz::access_scope(
-            &self.enforcer,
-            ctx,
-            &resource_types::PLAN,
-            actions::READ,
-            Some(OwnerTenant(tenant)),
-            None,
-        )
-        .await
-        .map_err(pricing_reads::plan_denied)?;
+        let scope = self.list_scope(ctx, tenant).await?;
         let today = self.state.today();
         let filter = plan_repo::PlanListFilter {
             text: None,
@@ -203,7 +215,8 @@ impl PricingReadV1 for PricingReadProvider {
         let backend = self.state.db.db().backend();
         // The REST list's own read (D-485), narrowed to the plans that sell today (D-484), so the
         // two answers cannot drift apart.
-        let list = support::transaction_read(&self.state.db.db(), move |tx| {
+        // Exhausted contention is a plan conflict, as every other refusal of this read is a plan's.
+        let list = support::transaction_door_read(&self.state.db.db(), move |tx| {
             let (scope, filter, odata) = (scope.clone(), filter.clone(), odata.clone());
             Box::pin(async move {
                 crate::api::rest::authoring::plans::list(
@@ -212,7 +225,8 @@ impl PricingReadV1 for PricingReadProvider {
                 .await
             })
         })
-        .await?;
+        .await
+        .map_err(|e| read_failure(e, plan_conflict))?;
         Ok(PublishedPlanPage {
             items: list
                 .items
@@ -221,6 +235,14 @@ impl PricingReadV1 for PricingReadProvider {
                     // A selling plan always has a revision in effect (D-447); one without is
                     // skipped rather than offered with nothing to name.
                     let in_effect = plan.in_effect?;
+                    // The book of the revision in effect, from its header (D-542): the plan's
+                    // `current` revision may be a draft on another book. Every revision has a
+                    // header, so the one in effect is always found.
+                    let currency = plan
+                        .revisions
+                        .iter()
+                        .find(|header| header.id == in_effect.revision_id)
+                        .map(|header| header.book.currency.clone())?;
                     Some(PublishedPlan {
                         plan_id: plan.id,
                         code: plan.code,
@@ -230,10 +252,59 @@ impl PricingReadV1 for PricingReadProvider {
                             revision_id: in_effect.revision_id,
                             revision_no: in_effect.rev_no,
                         },
+                        currency,
                     })
                 })
                 .collect(),
             next_cursor: list.page_info.next_cursor,
+        })
+    }
+    async fn plan_labels(
+        &self,
+        ctx: &SecurityContext,
+        query: PlanLabelsQuery,
+    ) -> Result<PlanLabels, CanonicalError> {
+        authenticate(ctx)?;
+        // The bound counts distinct plans: a repeated id names one plan and reads one row.
+        let mut ids = query.plan_ids;
+        ids.sort_unstable();
+        ids.dedup();
+        // The bound keeps the read to one statement of a known size; it is checked before the
+        // PDP is asked, so an oversized call costs no authorization round trip.
+        if ids.len() > PLAN_LABELS_MAX {
+            return Err(pricing_reads::plan_invalid("plan_ids", "PLAN_IDS_TOO_MANY"));
+        }
+        let tenant = query.catalog.tenant_id;
+        let scope = self.list_scope(ctx, tenant).await?;
+        // No ids name no plans: nothing to read once the caller is known to hold `plan:read`.
+        if ids.is_empty() {
+            return Ok(PlanLabels { items: Vec::new() });
+        }
+        let today = self.state.today();
+        // One `find_many` statement whatever the number of ids; an id the tenant does not hold,
+        // or one outside the scope, has no row. Reading only, a due scheduled revision is
+        // reported as selling before its switch is persisted, as the REST list and
+        // `published_plans` report it. Exhausted contention is a plan conflict.
+        let plans = support::transaction_door_read(&self.state.db.db(), move |tx| {
+            let (scope, ids) = (scope.clone(), ids.clone());
+            Box::pin(async move { Ok(plan_repo::find_many(tx, &scope, tenant, &ids).await?) })
+        })
+        .await
+        .map_err(|e| read_failure(e, plan_conflict))?;
+        Ok(PlanLabels {
+            items: plans
+                .into_iter()
+                .map(|plan| PlanLabel {
+                    selling: sells_on(
+                        plan.published_revision_id.is_some(),
+                        plan.scheduled_from,
+                        today,
+                    ),
+                    plan_id: plan.id,
+                    code: plan.code,
+                    name: plan.name,
+                })
+                .collect(),
         })
     }
 }

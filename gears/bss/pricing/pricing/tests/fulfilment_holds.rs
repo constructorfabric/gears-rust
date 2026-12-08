@@ -1253,3 +1253,222 @@ async fn a_minimum_fee_reaches_the_receipt_through_the_real_check() {
 
 #[path = "review_fix/mod.rs"]
 mod review_fix;
+
+/// D-555: the receipt providers on a policy of one [`fulfilment_support::ServiceGrant`].
+fn on_grant(
+    f: &AcceptanceFixture,
+    grant: std::sync::Arc<fulfilment_support::ServiceGrant>,
+) -> (
+    bss_pricing::api::sellability::SellabilityProvider,
+    bss_pricing::api::pricing_acceptance::PricingAcceptanceProvider,
+) {
+    let service = std::sync::Arc::new(
+        bss_pricing::infra::commercial_terms::CommercialTermsService::new(
+            f.fixture.state.clone(),
+            std::sync::Arc::new(authz_resolver_sdk::PolicyEnforcer::new(grant)),
+            f.clock.clone(),
+            bss_pricing::config::SellerHoldPolicy::default(),
+        ),
+    );
+    (
+        bss_pricing::api::sellability::SellabilityProvider::new(service.clone()),
+        bss_pricing::api::pricing_acceptance::PricingAcceptanceProvider::new(service),
+    )
+}
+/// A platform service subject homed in `tenant`.
+fn service_principal(tenant: Uuid) -> toolkit_security::SecurityContext {
+    toolkit_security::SecurityContext::builder()
+        .subject_id(Uuid::new_v4())
+        .subject_tenant_id(tenant)
+        .subject_type(bss_pricing::authz::SERVICE_SUBJECT_TYPES[0])
+        .build()
+        .unwrap()
+}
+fn decision(
+    resource: &str,
+    action: &str,
+    context_tenant: Option<Uuid>,
+) -> fulfilment_support::Decision {
+    (
+        format!("gts.cf.bss.pricing.{resource}.v1~"),
+        action.to_owned(),
+        context_tenant,
+        Some(authz_resolver_sdk::models::TenantMode::RootOnly),
+    )
+}
+
+/// Who Products saw on each SKU read since `from`: subject id, subject type and tenant.
+fn sku_readers_since(f: &AcceptanceFixture, from: usize) -> Vec<plan_support::Caller> {
+    f.catalog.sku_readers.lock().unwrap()[from..].to_vec()
+}
+/// `principal` asking for `tenant`, as Products records a SKU read.
+fn as_caller(principal: &toolkit_security::SecurityContext, tenant: Uuid) -> plan_support::Caller {
+    (
+        principal.subject_id(),
+        principal.subject_type().map(str::to_owned),
+        tenant,
+    )
+}
+
+/// D-555: a service principal homed in another tenant (the platform root) checks a receipt's
+/// fulfilment and reads it on one `acceptance × service_read` decision in the catalog tenant.
+/// It needs no price read: the receipt's prices are read in its catalog tenant. Its SKUs are read
+/// as the caller, in the catalog tenant, and Products admits it on its own `sku × service_read`
+/// grant at the seller (products P-D-283), not as pricing's system actor. A hold stays on its
+/// own gate.
+#[tokio::test]
+async fn a_service_principal_of_another_tenant_checks_and_reads_in_the_catalog_tenant() {
+    let f = fixture().await;
+    let a = accept(&f).await;
+    let seller = f.ctx.subject_tenant_id();
+    let grant = fulfilment_support::ServiceGrant::new(seller);
+    let (sell, receipts) = on_grant(&f, grant.clone());
+    let principal = service_principal(Uuid::new_v4());
+    f.catalog
+        .service_readers([(principal.subject_id(), seller)]);
+    let from = f.catalog.sku_readers.lock().unwrap().len();
+    let q = AcceptanceFixture::fulfilment_query(&a);
+
+    let eligibility = sell.check_fulfilment(&principal, q.clone()).await.unwrap();
+    assert_eq!(eligibility.acceptance_id, a.acceptance_id);
+    assert_eq!(eligibility.valid_before, a.hold_until);
+    assert_eq!(
+        grant.seen(),
+        vec![decision("acceptance", "service_read", Some(seller))],
+        "one decision, in the catalog tenant"
+    );
+    let seen = sku_readers_since(&f, from);
+    assert!(!seen.is_empty(), "the check reads the live SKUs");
+    assert!(
+        seen.iter().all(|c| *c == as_caller(&principal, seller)),
+        "Products saw the caller in the catalog tenant: {seen:?}"
+    );
+
+    assert_eq!(
+        receipts
+            .acceptance(&principal, receipt_query(&a))
+            .await
+            .unwrap(),
+        a
+    );
+    assert_eq!(
+        grant.seen()[1],
+        decision("acceptance", "service_read", Some(seller))
+    );
+
+    let refused = receipts
+        .hold(&principal, q, meta("service"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403, "{refused:?}");
+    assert_eq!(
+        grant.seen().last().cloned(),
+        Some(decision("acceptance", "hold", None)),
+        "a hold is asked at the caller's own tenant"
+    );
+    assert_eq!(hold_counts(&f).await, (0, 0));
+}
+
+/// D-555: a service-path scope that does not hold the catalog tenant (the role assigned at the
+/// platform root answers `In([root])`) is refused before any receipt, price or SKU is read.
+#[tokio::test]
+async fn a_service_path_scope_without_the_catalog_tenant_is_refused() {
+    let f = fixture().await;
+    let a = accept(&f).await;
+    let seller = f.ctx.subject_tenant_id();
+    let root = Uuid::new_v4();
+    let grant = fulfilment_support::ServiceGrant::new(root);
+    let (sell, receipts) = on_grant(&f, grant.clone());
+    let principal = service_principal(root);
+    let reads = f.catalog.reads.load(Ordering::SeqCst);
+
+    let refused = sell
+        .check_fulfilment(&principal, AcceptanceFixture::fulfilment_query(&a))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403, "{refused:?}");
+    let refused = receipts
+        .acceptance(&principal, receipt_query(&a))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403, "{refused:?}");
+
+    assert_eq!(
+        grant.seen(),
+        vec![decision("acceptance", "service_read", Some(seller)); 2]
+    );
+    assert_eq!(f.catalog.reads.load(Ordering::SeqCst), reads);
+}
+
+/// D-555, products P-D-283: the same principal without Products' `sku × service_read` grant at
+/// the seller (it holds one at its own tenant) passes pricing's gate, and Products refuses its SKU
+/// read: a 403 that `check_fulfilment` returns unchanged, as it returns a Products refusal to a
+/// caller of the catalog's tenant without products `read`. Nothing is written.
+#[tokio::test]
+async fn a_service_principal_without_the_products_grant_is_refused_by_products() {
+    let f = fixture().await;
+    let a = accept(&f).await;
+    let seller = f.ctx.subject_tenant_id();
+    let grant = fulfilment_support::ServiceGrant::new(seller);
+    let (sell, _) = on_grant(&f, grant.clone());
+    let root = Uuid::new_v4();
+    let principal = service_principal(root);
+    f.catalog.service_readers([(principal.subject_id(), root)]);
+    let from = f.catalog.sku_readers.lock().unwrap().len();
+    let before = f.counts().await;
+
+    let refused = sell
+        .check_fulfilment(&principal, AcceptanceFixture::fulfilment_query(&a))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403, "{refused:?}");
+    assert_eq!(
+        bss_pricing::infra::commercial_terms::errors::commercial_reason(&refused).as_deref(),
+        Some("SKU_SERVICE_READ_DENIED"),
+        "Products' refusal, unchanged"
+    );
+    assert_eq!(
+        grant.seen(),
+        vec![decision("acceptance", "service_read", Some(seller))]
+    );
+    assert_eq!(
+        sku_readers_since(&f, from),
+        vec![as_caller(&principal, seller)],
+        "asked once, as the caller"
+    );
+    assert_eq!(f.counts().await, before);
+    assert_eq!(hold_counts(&f).await, (0, 0));
+}
+
+/// D-555: a caller of the catalog's own tenant keeps the `read` gate of a fresh check (D-506,
+/// D-511): the receipt and each price are decided at its own tenant, with no context tenant. A
+/// service subject of that tenant asks `read` too, so a role that names only `service_read`
+/// does not reach it.
+#[tokio::test]
+async fn an_own_tenant_caller_keeps_the_read_gate_of_a_fresh_check() {
+    let f = fixture().await;
+    let a = accept(&f).await;
+    let seller = f.ctx.subject_tenant_id();
+    let grant = fulfilment_support::ServiceGrant::new(seller);
+    let (sell, _) = on_grant(&f, grant.clone());
+    let q = AcceptanceFixture::fulfilment_query(&a);
+
+    sell.check_fulfilment(&f.ctx, q.clone()).await.unwrap();
+    assert_eq!(
+        grant.seen(),
+        vec![
+            decision("acceptance", "read", None),
+            decision("price", "read", None),
+        ]
+    );
+
+    let refused = sell
+        .check_fulfilment(&service_principal(seller), q)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403, "{refused:?}");
+    assert_eq!(
+        grant.seen().last().cloned(),
+        Some(decision("acceptance", "read", None))
+    );
+}

@@ -32,6 +32,10 @@ const SUBJECT: Uuid = Uuid::from_u128(0x7e2b_9d4c_1a3f_4b5e_8c6d_0f1a_2b3c_4d5e)
 const UPSTREAM: &str = "eval";
 const DECISION_TARGET: f64 = 0.95;
 const MODEL_TIMEOUT: Duration = Duration::from_mins(2);
+/// The token cap of one planner run. The planner puts the budget it has left on each request as the completion token
+/// limit, so the first round carries the whole cap, and the model endpoint the eval was run against refuses a limit
+/// above 32 768: a cap of 50 000 got every call refused.
+const MAX_TOKENS: u64 = 30_000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -350,6 +354,25 @@ fn missing(case: &Case, outcome: &Outcome) -> Vec<String> {
         .collect()
 }
 
+/// The nodes held twice: two of one kind with the same name. A planner that adds a node the profile already holds
+/// leaves such a pair, whatever the case expects.
+fn duplicates(outcome: &Outcome) -> Vec<String> {
+    let mut seen: Vec<(&String, String)> = Vec::new();
+    let mut twice = Vec::new();
+    for (property, value) in &outcome.held {
+        let Some(name) = value.get("name") else {
+            continue;
+        };
+        let key = (property, stored(name));
+        if seen.contains(&key) {
+            twice.push(format!("{property}: {name} is held twice"));
+        } else {
+            seen.push(key);
+        }
+    }
+    twice
+}
+
 /// Keeps why the planner dropped a record, so the report says which case dropped, on which attempt and why.
 #[derive(Default)]
 struct Drops(Mutex<Vec<String>>);
@@ -362,12 +385,12 @@ impl Drops {
 }
 
 impl IntakeEvents for Drops {
-    #[allow(clippy::use_debug)]
     fn dropped(&self, event: DropEvent) {
-        self.0
-            .lock()
-            .expect("the drop list")
-            .push(format!("{:?} {:?}", event.stage, event.reason));
+        self.0.lock().expect("the drop list").push(format!(
+            "{} {}",
+            event.stage.name(),
+            event.reason.name()
+        ));
     }
 }
 
@@ -500,7 +523,7 @@ fn planner(catalog: Catalog) -> (Planner, Arc<Drops>) {
     let hub = Arc::new(ClientHub::new());
     hub.register::<dyn ServiceGatewayClientV1>(Arc::new(DirectGateway {
         // No redirects: a redirect to another origin would carry a key kept in its own header along with it. An
-        // endpoint that redirects therefore drops every case, with a refused HTTP 30x as the reason: point
+        // endpoint that redirects therefore drops every case, and the drop line does not say why: point
         // `CONSTRUCT_EVAL_URL` at the final address.
         http: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -528,7 +551,7 @@ fn planner(catalog: Catalog) -> (Planner, Arc<Drops>) {
         drops.clone(),
         PlannerCaps {
             max_rounds: NonZeroU32::new(10).expect("rounds"),
-            max_tokens: NonZeroU64::new(30_000).expect("tokens"),
+            max_tokens: NonZeroU64::new(MAX_TOKENS).expect("tokens"),
         },
     );
     (planner, drops)
@@ -615,34 +638,39 @@ struct Judged {
     outcome: Outcome,
     contradicting: Vec<String>,
     not_held: Vec<String>,
+    /// The nodes the plan leaves held twice: a node the profile holds, added again.
+    duplicated: Vec<String>,
     /// Whether the first call dropped the record and a second one was made.
     retried: bool,
     /// Why each call dropped the record, in the order of the calls.
     drops: Vec<String>,
 }
 
-/// Plans one case. A record the planner drops is planned once more: a dropped call says the model or the endpoint
-/// failed, which a second call mostly clears.
+/// Plans one case. With `retry`, a record the planner drops is planned once more: a dropped call says the model or
+/// the endpoint failed, which a second call mostly clears.
 async fn judge(
     planner: &Planner,
     drops: &Drops,
     ctx: &SecurityContext,
     catalog: &Catalog,
     case: &Case,
+    retry: bool,
 ) -> Judged {
     let profile = profile(case, catalog);
     let mut plan = planner.plan(ctx, &received(case), profile.clone()).await;
-    let retried = plan.is_none();
+    let retried = retry && plan.is_none();
     if retried {
         plan = planner.plan(ctx, &received(case), profile.clone()).await;
     }
     let outcome = outcome(&profile, plan.as_ref());
     let contradicting = contradictions(case, &outcome);
     let not_held = missing(case, &outcome);
+    let duplicated = duplicates(&outcome);
     Judged {
         outcome,
         contradicting,
         not_held,
+        duplicated,
         retried,
         drops: drops.take(),
     }
@@ -723,16 +751,56 @@ struct Run {
     right: usize,
     contradictions: usize,
     not_held: usize,
-    /// The records that needed a second call, per persona (the cases of no persona under an empty name).
+    /// The nodes a plan left held twice.
+    duplicated: usize,
+    /// The records that needed a second call, per persona. Only the persona run makes a second call.
     retries: BTreeMap<String, usize>,
-    /// The cases that expect nothing and were dropped on both calls: no plan was ever seen for them.
+    /// The cases that expect nothing and were dropped, on every call made: no plan was seen for them.
     unobserved: Vec<String>,
     personas: BTreeMap<String, Tally>,
     kinds: BTreeMap<String, Tally>,
 }
 
-/// Plans every case and keeps the report and the tallies.
-async fn run(cases: &[Case]) -> Run {
+/// Adds what one case came to into the run: the report lines, the counters and the tallies.
+fn record(run: &mut Run, case: &Case, judged: &Judged) {
+    match miss(case, judged) {
+        Some(why) => writeln!(run.report, "MISS {}: {why}", case.name).expect("a line"),
+        None => run.right += 1,
+    }
+    for (attempt, why) in judged.drops.iter().enumerate() {
+        writeln!(run.report, "DROP {} call {}: {why}", case.name, attempt + 1).expect("a line");
+    }
+    if judged.outcome.dropped && case.expect.is_empty() {
+        run.unobserved.push(case.name.clone());
+    }
+    if judged.retried {
+        writeln!(run.report, "RETRIED {}", case.name).expect("a line");
+        if let Some(persona) = &case.persona {
+            *run.retries.entry(persona.clone()).or_default() += 1;
+        }
+    }
+    // A dropped record leaves the profile as it was: that is a miss, not a node held against the case.
+    if !judged.outcome.dropped {
+        run.not_held += judged.not_held.len();
+        run.contradictions += judged.contradicting.len();
+        run.duplicated += judged.duplicated.len();
+        for pair in &judged.contradicting {
+            writeln!(run.report, "CONTRADICTION {}: {pair}", case.name).expect("a line");
+        }
+        for pair in &judged.duplicated {
+            writeln!(run.report, "DUPLICATE {}: {pair}", case.name).expect("a line");
+        }
+    }
+    for (kind, tally) in kind_tallies(case, &judged.outcome) {
+        run.kinds.entry(kind).or_default().add(tally);
+        if let Some(persona) = &case.persona {
+            run.personas.entry(persona.clone()).or_default().add(tally);
+        }
+    }
+}
+
+/// Plans every case and keeps the report and the tallies. With `retry`, a dropped record is planned a second time.
+async fn run(cases: &[Case], retry: bool) -> Run {
     let catalog =
         Catalog::load(&construct_sdk::linked_schema::default_schema()).expect("the catalog");
     let (planner, drops) = planner(
@@ -741,37 +809,8 @@ async fn run(cases: &[Case]) -> Run {
     let ctx = context();
     let mut run = Run::default();
     for case in cases {
-        let judged = judge(&planner, &drops, &ctx, &catalog, case).await;
-        match miss(case, &judged) {
-            Some(why) => writeln!(run.report, "MISS {}: {why}", case.name).expect("a line"),
-            None => run.right += 1,
-        }
-        for (attempt, why) in judged.drops.iter().enumerate() {
-            writeln!(run.report, "DROP {} call {}: {why}", case.name, attempt + 1).expect("a line");
-        }
-        if judged.outcome.dropped && case.expect.is_empty() {
-            run.unobserved.push(case.name.clone());
-        }
-        if judged.retried {
-            writeln!(run.report, "RETRIED {}", case.name).expect("a line");
-            *run.retries
-                .entry(case.persona.clone().unwrap_or_default())
-                .or_default() += 1;
-        }
-        // A dropped record leaves the profile as it was: that is a miss, not a node held against the case.
-        if !judged.outcome.dropped {
-            run.not_held += judged.not_held.len();
-            run.contradictions += judged.contradicting.len();
-            for pair in &judged.contradicting {
-                writeln!(run.report, "CONTRADICTION {}: {pair}", case.name).expect("a line");
-            }
-        }
-        for (kind, tally) in kind_tallies(case, &judged.outcome) {
-            run.kinds.entry(kind).or_default().add(tally);
-            if let Some(persona) = &case.persona {
-                run.personas.entry(persona.clone()).or_default().add(tally);
-            }
-        }
+        let judged = judge(&planner, &drops, &ctx, &catalog, case, retry).await;
+        record(&mut run, case, &judged);
     }
     run
 }
@@ -788,17 +827,17 @@ fn cases_of(with_persona: bool) -> Vec<Case> {
 #[ignore = "calls a model: set CONSTRUCT_EVAL_URL, CONSTRUCT_EVAL_MODEL, CONSTRUCT_EVAL_API_KEY and, when the key goes in its own header, CONSTRUCT_EVAL_API_KEY_HEADER"]
 async fn the_planner_meets_the_decision_target() {
     let cases = cases_of(false);
-    let mut run = run(&cases).await;
+    // No second call here: a dropped record is a miss.
+    let mut run = run(&cases, false).await;
     #[allow(clippy::cast_precision_loss)]
     let score = run.right as f64 / cases.len() as f64;
     writeln!(
         run.report,
-        "decisions: {}/{} ({:.1} %), contradicting pairs: {}, records retried: {}",
+        "decisions: {}/{} ({:.1} %), contradicting pairs: {}",
         run.right,
         cases.len(),
         score * 100.0,
-        run.contradictions,
-        run.retries.values().sum::<usize>()
+        run.contradictions
     )
     .expect("a line");
     println!("{}", run.report);
@@ -811,8 +850,8 @@ async fn the_planner_meets_the_decision_target() {
 
 /// Precision and recall floors per persona, on the decisions (which kind of node, add, replace or remove). A floor
 /// tolerates a persona's largest case decided wrong. The held-node checks (a superseded node still held, a node the
-/// case holds missing) are not floor-based: any of them on a completed plan fails the test. Only a dropped record is
-/// tolerated there, once per persona.
+/// case holds missing, a node held twice) are not floor-based: any of them on a completed plan fails the test. Only a
+/// dropped record is tolerated there, once per persona.
 const PERSONA_FLOORS: [(&str, f64, f64); 3] = [
     ("learner", 0.6, 0.6),
     ("instructor", 0.75, 0.75),
@@ -830,26 +869,25 @@ const KIND_FLOORS: [(&str, f64, f64); 6] = [
     ("team", 0.0, 0.0),
 ];
 
-// A kind the model invents has a row and no floor: it counts against the persona's precision, and its own row is
-// printed for reading only.
-#[tokio::test]
-#[ignore = "calls a model: set CONSTRUCT_EVAL_URL, CONSTRUCT_EVAL_MODEL, CONSTRUCT_EVAL_API_KEY and, when the key goes in its own header, CONSTRUCT_EVAL_API_KEY_HEADER"]
-async fn the_planner_holds_its_floors_on_every_persona() {
-    let cases = cases_of(true);
-    let mut run = run(&cases).await;
+/// What fails a persona run: a score under its floor, a floor with no case, more than one record needing a second
+/// call in a persona, a case that expects nothing and was dropped on both calls, and the held-node checks (a
+/// superseded node still held, a node the case holds missing, a node added that the profile already holds). The
+/// floors are on the decisions, so they accept one wrong or invented node per persona; the held-node checks accept
+/// none.
+///
+/// A kind the model invents has a row and no floor: it counts against its persona's precision, and its own row is
+/// for reading only.
+fn floor_failures(
+    run: &Run,
+    persona_floors: &[(&str, f64, f64)],
+    kind_floors: &[(&str, f64, f64)],
+) -> Vec<String> {
     let mut failures = Vec::new();
     for (title, rows, floors) in [
-        ("persona", &run.personas, &PERSONA_FLOORS[..]),
-        ("kind", &run.kinds, &KIND_FLOORS[..]),
+        ("persona", &run.personas, persona_floors),
+        ("kind", &run.kinds, kind_floors),
     ] {
         for (name, tally) in rows {
-            writeln!(
-                run.report,
-                "{title} {name}: precision {:.3}, recall {:.3}",
-                tally.precision(),
-                tally.recall()
-            )
-            .expect("a line");
             if let Some((_, precision, recall)) = floors.iter().find(|(floor, ..)| floor == name) {
                 if tally.precision() < *precision {
                     failures.push(format!("{title} {name}: precision under {precision}"));
@@ -877,12 +915,32 @@ async fn the_planner_holds_its_floors_on_every_persona() {
     for case in &run.unobserved {
         failures.push(format!("{case}: dropped on both calls, no plan was seen"));
     }
-    if run.contradictions > 0 || run.not_held > 0 {
+    if run.contradictions > 0 || run.not_held > 0 || run.duplicated > 0 {
         failures.push(format!(
-            "held nodes: {} superseded still held, {} expected not held",
-            run.contradictions, run.not_held
+            "held nodes: {} superseded still held, {} expected not held, {} held twice",
+            run.contradictions, run.not_held, run.duplicated
         ));
     }
+    failures
+}
+
+#[tokio::test]
+#[ignore = "calls a model: set CONSTRUCT_EVAL_URL, CONSTRUCT_EVAL_MODEL, CONSTRUCT_EVAL_API_KEY and, when the key goes in its own header, CONSTRUCT_EVAL_API_KEY_HEADER"]
+async fn the_planner_holds_its_floors_on_every_persona() {
+    let cases = cases_of(true);
+    let mut run = run(&cases, true).await;
+    for (title, rows) in [("persona", &run.personas), ("kind", &run.kinds)] {
+        for (name, tally) in rows {
+            writeln!(
+                run.report,
+                "{title} {name}: precision {:.3}, recall {:.3}",
+                tally.precision(),
+                tally.recall()
+            )
+            .expect("a line");
+        }
+    }
+    let failures = floor_failures(&run, &PERSONA_FLOORS, &KIND_FLOORS);
     println!("{}", run.report);
     assert!(
         failures.is_empty(),
@@ -1125,4 +1183,338 @@ fn a_link_is_not_an_operation_on_a_kind() {
     let outcome = outcome(&profile, Some(&plan));
     assert_eq!(outcome.operations.len(), 1);
     assert_eq!(outcome.operations.get("project"), Some(&1));
+}
+
+fn run_of(persona: Tally) -> Run {
+    let mut run = Run::default();
+    run.personas.insert("learner".to_owned(), persona);
+    run
+}
+
+const GOOD: Tally = Tally {
+    right: 5,
+    decided: 5,
+    expected: 5,
+};
+
+#[test]
+fn a_persona_under_its_floor_fails_and_one_at_it_passes() {
+    let floors = [("learner", 0.6, 0.6)];
+    let at = Tally {
+        right: 3,
+        decided: 5,
+        expected: 5,
+    };
+    let under = Tally {
+        right: 2,
+        decided: 5,
+        expected: 5,
+    };
+    assert!(floor_failures(&run_of(at), &floors, &[]).is_empty());
+    let failures = floor_failures(&run_of(under), &floors, &[]);
+    assert!(failures.iter().any(|line| line.contains("precision under")));
+    assert!(failures.iter().any(|line| line.contains("recall under")));
+}
+
+#[test]
+fn a_floor_with_no_case_fails() {
+    let failures = floor_failures(
+        &run_of(GOOD),
+        &[("learner", 0.6, 0.6)],
+        &[("team", 0.5, 0.5)],
+    );
+    assert_eq!(failures, ["kind team: a floor with no case"]);
+}
+
+#[test]
+fn a_kind_the_model_invents_has_no_floor_to_fail() {
+    let mut run = run_of(GOOD);
+    run.kinds.insert(
+        "me".to_owned(),
+        Tally {
+            right: 0,
+            decided: 1,
+            expected: 0,
+        },
+    );
+    assert!(floor_failures(&run, &[("learner", 0.6, 0.6)], &[]).is_empty());
+}
+
+#[test]
+fn a_second_call_is_tolerated_once_per_persona() {
+    let floors = [("learner", 0.6, 0.6)];
+    let mut run = run_of(GOOD);
+    run.retries.insert("learner".to_owned(), 1);
+    assert!(floor_failures(&run, &floors, &[]).is_empty());
+    run.retries.insert("learner".to_owned(), 2);
+    let failures = floor_failures(&run, &floors, &[]);
+    assert_eq!(
+        failures,
+        ["persona learner: 2 records needed a second call"]
+    );
+}
+
+#[test]
+fn a_case_that_expects_nothing_and_was_dropped_twice_fails() {
+    let mut run = run_of(GOOD);
+    run.unobserved
+        .push("learner-question-states-no-fact".to_owned());
+    let failures = floor_failures(&run, &[("learner", 0.6, 0.6)], &[]);
+    assert_eq!(failures.len(), 1);
+    assert!(failures[0].contains("dropped on both calls"));
+}
+
+#[test]
+fn a_held_node_failure_fails_whatever_the_floors_say() {
+    let floors = [("learner", 0.6, 0.6)];
+    for (contradictions, not_held, duplicated) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+        let mut run = run_of(GOOD);
+        run.contradictions = contradictions;
+        run.not_held = not_held;
+        run.duplicated = duplicated;
+        let failures = floor_failures(&run, &floors, &[]);
+        assert_eq!(
+            failures.len(),
+            1,
+            "{contradictions} {not_held} {duplicated}"
+        );
+    }
+}
+
+#[test]
+fn a_node_added_that_the_profile_holds_is_held_twice() {
+    let held = |nodes: &[(&str, &str)]| {
+        let nodes: Vec<(&str, Value)> = nodes
+            .iter()
+            .map(|(kind, name)| (*kind, json!({ "name": name })))
+            .collect();
+        duplicates(&canned_outcome(&[], &[], &nodes))
+    };
+    assert_eq!(
+        held(&[("person", "Ines Haugen"), ("person", " ines haugen ")]).len(),
+        1
+    );
+    assert!(held(&[("person", "Ines Haugen"), ("person", "Jonas Reyes")]).is_empty());
+    assert!(held(&[("person", "Helix"), ("partner", "Helix")]).is_empty());
+}
+
+fn persona_case(name: &str, expect: &Value) -> Case {
+    serde_json::from_value(json!({
+        "name": name,
+        "persona": "learner",
+        "profile": [],
+        "record": { "user_says": "x" },
+        "expect": expect,
+    }))
+    .expect("a case")
+}
+
+fn judged(outcome: Outcome) -> Judged {
+    Judged {
+        outcome,
+        contradicting: Vec::new(),
+        not_held: Vec::new(),
+        duplicated: Vec::new(),
+        retried: false,
+        drops: Vec::new(),
+    }
+}
+
+#[test]
+fn a_completed_plan_feeds_every_held_node_counter_and_the_tallies() {
+    let case = persona_case("added", &json!({ "person": "add" }));
+    let mut result = judged(canned_outcome(
+        &[("person", Decision::Add)],
+        &[("person", 1)],
+        &[],
+    ));
+    result.contradicting = vec!["a".to_owned()];
+    result.not_held = vec!["b".to_owned(), "c".to_owned()];
+    result.duplicated = vec!["d".to_owned()];
+    let mut run = Run::default();
+    record(&mut run, &case, &result);
+    assert_eq!(
+        (run.contradictions, run.not_held, run.duplicated),
+        (1, 2, 1)
+    );
+    assert!(run.report.contains("CONTRADICTION added: a"));
+    assert!(run.report.contains("DUPLICATE added: d"));
+    assert_eq!(run.personas["learner"].right, 1);
+    assert_eq!(run.kinds["person"].decided, 1);
+}
+
+#[test]
+fn a_dropped_record_is_a_miss_and_no_held_node_failure() {
+    let case = persona_case("dropped", &json!({ "person": "add" }));
+    let mut outcome = canned_outcome(&[], &[], &[]);
+    outcome.dropped = true;
+    let mut result = judged(outcome);
+    result.contradicting = vec!["a".to_owned()];
+    result.not_held = vec!["b".to_owned()];
+    result.duplicated = vec!["d".to_owned()];
+    result.retried = true;
+    result.drops = vec![
+        "planner token_cap".to_owned(),
+        "planner token_cap".to_owned(),
+    ];
+    let mut run = Run::default();
+    record(&mut run, &case, &result);
+    assert_eq!(
+        (run.contradictions, run.not_held, run.duplicated),
+        (0, 0, 0)
+    );
+    assert!(run.report.contains("MISS dropped: dropped"));
+    assert!(
+        run.report
+            .contains("DROP dropped call 2: planner token_cap")
+    );
+    assert_eq!(run.retries["learner"], 1);
+    assert!(run.unobserved.is_empty());
+    assert_eq!(run.personas["learner"].expected, 1);
+}
+
+#[test]
+fn only_a_dropped_case_that_expects_nothing_is_unobserved() {
+    let mut outcome = canned_outcome(&[], &[], &[]);
+    outcome.dropped = true;
+    let mut run = Run::default();
+    record(
+        &mut run,
+        &persona_case("nothing", &json!({})),
+        &judged(outcome),
+    );
+    assert_eq!(run.unobserved, ["nothing"]);
+    assert!(run.retries.is_empty());
+}
+
+#[test]
+fn a_case_decided_and_held_as_expected_scores_right() {
+    let case = persona_case("right", &json!({ "person": "add" }));
+    let result = judged(canned_outcome(
+        &[("person", Decision::Add)],
+        &[("person", 1)],
+        &[],
+    ));
+    let mut run = Run::default();
+    record(&mut run, &case, &result);
+    assert_eq!(run.right, 1);
+    assert!(!run.report.contains("MISS"));
+}
+
+#[test]
+fn a_wrong_decision_or_a_missing_held_node_is_a_miss() {
+    let case = persona_case("wrong", &json!({ "person": "add" }));
+    let wrong = judged(canned_outcome(
+        &[("person", Decision::Remove)],
+        &[("person", 1)],
+        &[],
+    ));
+    let mut run = Run::default();
+    record(&mut run, &case, &wrong);
+    assert_eq!(run.right, 0);
+    assert!(
+        run.report
+            .contains("MISS wrong: expected add person, decided remove person")
+    );
+
+    let mut lacking = judged(canned_outcome(
+        &[("person", Decision::Add)],
+        &[("person", 1)],
+        &[],
+    ));
+    lacking.not_held = vec!["person: {\"name\":\"X\"} is not held (held: nothing)".to_owned()];
+    let mut run = Run::default();
+    record(&mut run, &case, &lacking);
+    assert_eq!(run.right, 0);
+    assert!(run.report.contains("MISS wrong: person:"));
+}
+
+fn held_names(outcome: &Outcome) -> Vec<(String, String)> {
+    outcome
+        .held
+        .iter()
+        .map(|(kind, value)| {
+            (
+                kind.clone(),
+                value["name"].as_str().unwrap_or("").to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_held_nodes_are_the_profile_facts_a_plan_leaves_plus_what_it_adds() {
+    let (profile, keys) = canned_profile(&[("project", "Tiny Lisp"), ("partner", "Helix Systems")]);
+    let none = outcome(&profile, None);
+    assert!(none.dropped);
+    assert_eq!(
+        held_names(&none),
+        [
+            ("project".to_owned(), "Tiny Lisp".to_owned()),
+            ("partner".to_owned(), "Helix Systems".to_owned())
+        ]
+    );
+
+    let remove = planned(&[(
+        "project".to_owned(),
+        Change::RemoveEntity {
+            entity: keys[0].clone(),
+        },
+    )]);
+    assert_eq!(
+        held_names(&outcome(&profile, Some(&remove))),
+        [("partner".to_owned(), "Helix Systems".to_owned())]
+    );
+
+    let replace = planned(&[(
+        "partner".to_owned(),
+        Change::ReplaceEntity {
+            old: keys[1].clone(),
+            key: keys[1].clone(),
+            owner: None,
+            properties: vec![construct::domain::plan::Property::new(
+                "partner",
+                json!({ "name": "Helix Systems", "status": "signed" }),
+            )],
+        },
+    )]);
+    let replaced = outcome(&profile, Some(&replace));
+    assert_eq!(replaced.held.len(), 2);
+    assert!(
+        replaced
+            .held
+            .iter()
+            .any(|(kind, value)| kind == "partner" && value["status"] == "signed")
+    );
+    assert!(
+        !replaced
+            .held
+            .iter()
+            .any(|(kind, value)| kind == "partner" && value.get("status").is_none())
+    );
+
+    let added = outcome(&profile, Some(&planned(&[add("person", "Ines Haugen")])));
+    assert_eq!(added.held.len(), 3);
+}
+
+#[test]
+fn missing_and_duplicates_read_the_held_nodes_of_a_real_outcome() {
+    let (profile, _) = canned_profile(&[("person", "Ines Haugen")]);
+    let plan = planned(&[add("person", " ines haugen "), add("project", "Tiny Lisp")]);
+    let result = outcome(&profile, Some(&plan));
+    let case: Case = serde_json::from_value(json!({
+        "name": "held",
+        "profile": [],
+        "record": { "user_says": "x" },
+        "expect": {},
+        "holds": [
+            { "property": "project", "value": { "name": "Tiny Lisp" } },
+            { "property": "project", "value": { "name": "Nobody" } },
+        ],
+    }))
+    .expect("a case");
+    let lacking = missing(&case, &result);
+    assert_eq!(lacking.len(), 1);
+    assert!(lacking[0].contains("Nobody") && lacking[0].contains("Tiny Lisp"));
+    assert_eq!(duplicates(&result).len(), 1);
 }

@@ -90,9 +90,9 @@ async fn bound() -> (
         hub: Arc::clone(&hub),
         actor_names: crate::api::rest::ApiState::names_from(&hub),
     });
-    // Let the outbox's first reconcile pass run on the empty queue, so that only a wake, or the
-    // reconciler's next pass a minute later, can move a row written after this.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Wait for the outbox's first reconcile pass to run on the empty queue, so that only a wake,
+    // or the reconciler's next pass a minute later, can move a row written after this.
+    handle.first_reconcile_pass().await;
     (state, tenant, dsn, handle, broker)
 }
 

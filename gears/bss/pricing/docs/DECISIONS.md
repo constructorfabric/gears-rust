@@ -126,12 +126,12 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-503 | H | Exact meter evidence gates usage publication and stays out of historical reads | DECIDED 2026-10-01 · Pricing Seam Contracts Task 3; amended 2026-10-01 by the owner (E1a raw and E1b derived meters; products P-D-229 and rating T-D-39 on branch `bss/pricebook-meters`); amended 2026-10-01 by products P-D-233 (E1b provided by Products, E1a still external); amended by D-514 |
 | D-504 | H | Pure new-sale terms validate a bounded commercial profile and snapshot integrity | DECIDED 2026-10-01 · Pricing Seam Contracts Task 4; amended 2026-10-02 (phase 9 review F1b); amended by D-514, D-527, D-533 |
 | D-505 | H | Durable commercial receipt storage | DECIDED 2026-10-01 · Pricing Seam Contracts Task 5a; amended by D-532 |
-| D-506 | H | Authorized commercial provider boundary | DECIDED 2026-10-01 · Pricing Seam Contracts Task 5b |
+| D-506 | H | Authorized commercial provider boundary | DECIDED 2026-10-01 · Pricing Seam Contracts Task 5b; amended by D-555 |
 | D-507 | H | Atomic acceptance and durable authenticated command replay | DECIDED 2026-10-01 · Pricing Seam Contracts Task 5c |
 | D-508 | H | Frozen first holds and fresh original-binding eligibility | DECIDED 2026-10-01 · Pricing Seam Contracts Task 6 |
 | D-509 | H | Executable Pricing seam fixtures and transport boundary | DECIDED 2026-10-01 · Pricing Seam Contracts Task 7 |
 | D-510 | H | Database parity and provider handoff | DECIDED 2026-10-01 · Pricing Seam Contracts Task 8; E1 restated as E1a and E1b per the D-503 amendment; E1b delivered by products P-D-233 |
-| D-511 | H | Commercial commands enforce scoped prices and nonempty activation windows | DECIDED 2026-10-01 · Pricing Seam Contracts review fix run |
+| D-511 | H | Commercial commands enforce scoped prices and nonempty activation windows | DECIDED 2026-10-01 · Pricing Seam Contracts review fix run; amended by D-555 |
 | D-512 | H | A plan item may wait for its entry in a draft | DECIDED 2026-10-02 · Owner, 2026-10-02; amends D-407, D-413, D-420, D-467, D-469 |
 | D-513 | M | A usage policy's single-valued fields default on input | DECIDED 2026-10-02 · Owner, 2026-10-02; amends D-502; amended by D-514 |
 | D-514 | H | A usage rating policy is its rating rules and the entry stores the SKU revision | DECIDED 2026-10-02 · Owner, 2026-10-02; amends D-502, D-503, D-504, D-513 |
@@ -143,7 +143,7 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-520 | H | A scheduled price is cancelled through the prices unit | DECIDED 2026-10-03 · Owner, 2026-10-03; asks 19, 58a; amends D-390, D-393, D-422; amended 2026-10-03 (the event, the reads, the binding guard, the pairing CHECKs); amended 2026-10-04 (the pinned price's one-value status; the binding guard's scan noted as deferred) |
 | D-521 | H | A live price is ended through the prices unit | DECIDED 2026-10-03 · Owner, 2026-10-03; ask 58a; amends D-390, D-393; amended 2026-10-03 (the event) |
 | D-522 | H | A finished book can be archived, and archiving it releases its entries' SKU references (twin of products P-D-263) | DECIDED 2026-10-03 · Owner, 2026-10-03 ("archived"; ask 58b); amends D-408, D-444; extends D-407, D-442; amended 2026-10-03 (the submit's 409, the door's drive, the unarchive's answer, the op's reason, the mark's pairing); amended 2026-10-04 (the unarchive waits for open reference work; the plan revisions' references noted as deferred) |
-| D-523 | M | The PEP gate asks the PDP for the caller's tenant only (twin of products P-D-265) | DECIDED 2026-10-04 · Owner, 2026-10-04 (the approval lists under a root tenant) |
+| D-523 | M | The PEP gate asks the PDP for the caller's tenant only (twin of products P-D-265) | DECIDED 2026-10-04 · Owner, 2026-10-04 (the approval lists under a root tenant); amended by D-555 |
 | D-524 | H | A price book outside its window is a new-sale fact | DECIDED 2026-10-06 · Owner, 2026-10-06; extends D-504 |
 | D-525 | H | A minimum fee is accepted on every rating window and scope; the floor is per window per scope | DECIDED 2026-10-06 · Owner, 2026-10-06; amends D-503, D-504; extends D-388 |
 | D-526 | M | The permission catalog is exactly the enforced pairs | DECIDED 2026-10-06 · Owner, 2026-10-06 |
@@ -161,6 +161,9 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-538 | M | A field violation names the refused decimal's path | DECIDED 2026-10-21 · Owner, 2026-10-21 (a client parsed the prose); extends D-528 |
 | D-539 | M | Snapshot prices carry their currency spec | DECIDED 2026-10-21 · Owner, 2026-10-21 (a review rendered money without its scale); extends D-531 |
 | D-540 | M | The read contract lists the plans a catalog sells | DECIDED 2026-12-01 · Orders, 2026-12-01 (a buyer authors a line from the seller's offer); extends D-501, D-484, D-523 |
+| D-541 | M | The read contract names plans by id | DECIDED 2026-12-02 · Orders, 2026-12-02 (an order line stores a plan id and shows its code, name and whether it still sells); extends D-540, D-484, D-501 |
+| D-542 | L | A listed plan names the currency of its revision in effect | DECIDED 2026-12-04 · Orders, 2026-12-04 (the buyer's plan picker shows and checks the currency); extends D-540 |
+| D-555 | M | A service principal reads an acceptance receipt and checks its fulfilment in the catalog's tenant (`service_read`) | DECIDED 2026-11-19 · Owner, 2026-11-19 (Subscriptions' root-homed principal could not read a receipt); extended 2026-12-03 (the fulfilment check; its SKU read judged by products P-D-283); amends D-523, D-506 (the receipt gate), D-511 (the price read) |
 
 ## Entries
 
@@ -2516,3 +2519,40 @@ Pricing rates the actual quantity. No tariff field says "per started hour" or "w
 - **Other implementations.** The trait's default answers `UNIMPLEMENTED`, so an implementation written before this method (test doubles) keeps compiling and its caller learns it has no list.
 
 **Source:** Orders, 2026-12-01 (the buyer's line dialog read the seller's plans and got an empty list). Extends D-501, D-484, D-523.
+
+#### D-541 [M] The read contract names plans by id
+
+**Status:** DECIDED 2026-12-02.
+
+- **The method.** `PricingReadV1::plan_labels(ctx, PlanLabelsQuery{catalog, plan_ids}) -> PlanLabels{items}`: one `PlanLabel{plan_id, code, name, selling}` per named plan the catalog's tenant holds, in any state (draft-only, scheduled, published); a plan it does not hold, or one outside the caller's `plan:read` scope, is absent, not an error. The items come in no promised order. It is a `SafeRead`.
+- **`selling`.** D-484's rule on the stored row (`domain::plan::sells_on`, the in-Rust form of the list's `selling_flag`, beside `is_due`): a published revision, or a scheduled one whose day has come by the authoring clock. It persists nothing, as `published_plans` does not (D-540).
+- **One statement, bounded.** The plans are read by `plan_repo::find_many`, one statement whatever the number of ids. The cap counts distinct ids: a repeated id names one plan. A call naming more than `PLAN_LABELS_MAX` distinct ids is `invalid_argument` (`plan_ids`, `PLAN_IDS_TOO_MANY`, the gear's field-first code form), judged after authentication and before the PDP is asked; no ids name no plans and read nothing once the gate has passed.
+- **Authorization.** `plan:read` in the catalog's tenant, through the shared gate with no resource id, the same helper `published_plans` uses (D-540, D-501). The compiled scope narrows the storage read, so a plan outside it is absent like an unknown one.
+- **Failures.** A read that keeps meeting contention is `aborted` `CONTENDED` on the plan resource, as every other refusal of the method is a plan's; `published_plans` reports it the same way. A storage failure is `internal`.
+- **Why.** Consumers that store a plan id (Orders lines) need the plan's code and name, and whether it still sells, for plans in any state; `published_plans` lists only the plans that sell, and a per-id `current_revision` would be one round trip per line and refuses an unpublished plan.
+- **Other implementations.** The trait's default answers `UNIMPLEMENTED`, as `published_plans`' does.
+
+**Source:** Orders, 2026-12-02 (order lines show the plan they name). Extends D-540, D-484, D-501.
+
+#### D-542 [L] A listed plan names the currency of its revision in effect
+
+**Status:** DECIDED 2026-12-04.
+
+- **The field.** `PublishedPlan` (D-540) carries `currency`: the ISO 4217 code of the book the revision in effect prices on, as that revision's header names it (D-515). Every price the plan sells today is in it (D-531).
+- **Not the current book.** The plan row's stored `current_currency` and the list's `current.book` follow the current revision (`work ?? scheduled ?? published`, D-460), which may be a draft on another book. An offer names what sells today, so the field reads the in-effect revision's header instead; it costs no extra read, since the list already loads every revision's header with its book.
+- **Why.** The buyer's plan picker shows `rev 3 · USD` and greys out a plan in a currency the order cannot take before the buyer picks it. Without the field, Orders would have to resolve each listed plan's prices to learn their currency.
+
+**Source:** Orders, 2026-12-04 (the buyer's offers list carries the plan's currency). Extends D-540.
+
+#### D-555 [M] A service principal reads an acceptance receipt and checks its fulfilment in the catalog's tenant (`service_read`)
+
+**Status:** DECIDED 2026-11-19; extended 2026-12-03 (the fulfilment check).
+
+- **The gap.** `PricingAcceptanceV1::acceptance` and `SellabilityV1::check_fulfilment` decided every call at the caller's own tenant (D-523, D-506). A platform service principal is homed at the platform root, so its decision never held the seller's catalog tenant and the call was refused as a cross-tenant read. Subscriptions binds a create to the receipt Pricing issued for the order line, and reads it and checks its fulfilment as the gear's one service principal, so no create could pass.
+- **The path.** A caller whose subject type is a platform service subject (`gts.cf.core.security.subject_service.v1~`, or its pre-rename spelling `…subject_service_principal.v1~`, which an account provisioned before the rename may still carry) and whose tenant is not the catalog's tenant reads one receipt, or checks its fulfilment, on the service read path: one decision on `acceptance × service_read` that names the catalog tenant as the decision's context tenant, under `RootOnly`, with the receipt's id and its owner tenant. The returned scope must hold the catalog tenant, as a write's must hold its target; a scope without it is refused. The receipt is then read under that scope and the catalog tenant, as every read is.
+- **The fulfilment check's own reads.** On this path the authorized receipt is the grant for its own prices (D-508). They are read in the catalog tenant, the tenant projection of the receipt's scope, as its hold and command rows are, not under a price read of their own (D-511); a price row that is gone is still `PermissionDenied`. Its live SKUs are read as the caller, in the catalog tenant, as on every path. Products judges a platform service subject of another tenant by its own service read, `sku × service_read` in the catalog tenant (products P-D-283). Without that grant Products refuses the read with a 403, and the check returns it unchanged, as it returns every definite Products refusal (D-511). No identity other than the caller's is used: the principal's own grants decide every read. So the principal needs `acceptance × service_read` here and `sku × service_read` in Products, both at the seller's tenant, and no price read.
+- **A permission of its own.** `service_read` is registered as `cf.bss.pricing.acceptance_service_read.v1`, so a deployment grants it to a service principal deliberately. A role that names only `read` does not reach it, and a role that names only `service_read` does not reach the `read` gate.
+- **Granted at each seller's tenant.** The decision point decides the call in the catalog tenant, but it materializes a `RootOnly` scope at the tenant of the matching role assignment. An assignment at the seller's tenant answers `EQ(seller)` and admits the call; an assignment at the platform root answers `EQ(root)`, which does not hold the catalog tenant, and is refused. So a deployment assigns the role at each seller's tenant (verified on a live deployment, 2026-11-19), and the same holds for Products' grant. One root assignment for every seller needs the decision point to materialize a `RootOnly` scope at the context tenant: a platform ask, not a Pricing change.
+- **Unchanged.** A caller of the catalog's tenant, the Orders commercial identity included, keeps the `read` gate at its own tenant (D-523, D-506), and its fulfilment check keeps a price read for each price (D-511); a service subject of the catalog's tenant is such a caller. A user of another tenant keeps the `read` gate too, which refuses it. The hold keeps its `hold` gate at the caller's own tenant, and the other reads, the plan list of D-540 included, keep their gates. Pricing's system actor keeps its in-process uses, resolve and the recovery ticker (D-424); the commercial provider does not act as it.
+
+**Source:** Owner, 2026-11-19 (an end-to-end run of the Subscriptions gear: its root-homed principal was refused every receipt). Extended by the owner, 2026-12-03: the fulfilment check takes the same path, and its SKU read is the caller's, judged by Products (products P-D-283), because a gear acts only as a service principal whose rights the decision point judges. Answers Subscriptions UPSTREAM_REQS §2.2 "Pricing service read path" for the acceptance read and the fulfilment check, not for the hold. Amends D-523 and D-506 for the receipt gate, and D-511 for the price read.

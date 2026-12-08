@@ -1171,3 +1171,18 @@ fn spec_8_a_revision_blocked_by_a_pending_price_unit_turns_green_once_it_is_appr
             .is_empty()
     );
 }
+
+#[test]
+fn a_plan_sells_once_published_or_on_its_scheduled_day() {
+    let day = |d: u8| time::Date::from_calendar_date(2026, time::Month::December, d).unwrap();
+    let today = day(4);
+    // A published revision sells, whatever else is scheduled.
+    assert!(sells_on(true, None, today));
+    assert!(sells_on(true, Some(day(9)), today));
+    // A scheduled revision sells from its day on, before its switch is written.
+    assert!(sells_on(false, Some(day(3)), today));
+    assert!(sells_on(false, Some(today), today));
+    assert!(!sells_on(false, Some(day(5)), today));
+    // A draft-only plan does not sell.
+    assert!(!sells_on(false, None, today));
+}

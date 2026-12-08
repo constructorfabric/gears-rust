@@ -94,7 +94,7 @@ async fn the_census_covers_every_route_the_routers_register() {
     assert_eq!(census::readers("authz::access_scope("), asks_the_pdp);
     assert_eq!(registered.len(), 61);
     assert_eq!(bss_pricing::authz::labels::ALL.len(), 7);
-    // D-526: the registered pricing instances are exactly the nineteen catalog permissions.
+    // D-526: the registered pricing instances are exactly the twenty catalog permissions (D-555 added `service_read`).
     let permissions: std::collections::BTreeSet<String> =
         toolkit_gts::inventory::iter::<toolkit_gts::InventoryInstance>
             .into_iter()
@@ -105,7 +105,7 @@ async fn the_census_covers_every_route_the_routers_register() {
         .iter()
         .map(|p| p.id.to_string())
         .collect();
-    assert_eq!(catalog.len(), 19);
+    assert_eq!(catalog.len(), 20);
     assert!(
         catalog
             .iter()
@@ -199,7 +199,8 @@ fn the_authentication_and_authz_parsers_have_positive_controls() {
     // serves (D-428), and the money's second judgement, price_book read, in the one helper the
     // SKU's entry list, the two entry reads and an entry's prices call (D-434, D-440).
     // D-501 adds the shared authorization gate of the three PricingReadV1 point reads, and D-540
-    // the published plan list's own (it names no resource).
+    // the gate the published plan list shares with the plan labels read (D-541); it names no
+    // resource.
     // D-506 adds the shared commercial service gate (four SDK methods).
     // Both needles are also the approvals inbox's source, whose page and counts judge the caller
     // as the list and the counts doors do, once, in one helper (D-490); its card and votes call
