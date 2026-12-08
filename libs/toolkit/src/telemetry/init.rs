@@ -20,6 +20,7 @@ use opentelemetry_otlp::{WithHttpConfig, WithTonicConfig};
 use opentelemetry_sdk::{
     Resource,
     propagation::TraceContextPropagator,
+    resource::EnvResourceDetector,
     trace::{Sampler, SdkTracerProvider},
 };
 
@@ -32,7 +33,8 @@ use tonic::metadata::{MetadataKey, MetadataMap, MetadataValue};
 
 // ===== init_tracing (feature = "otel") ========================================
 
-/// Build resource with service name and custom attributes
+/// Build resource from `OTEL_RESOURCE_ATTRIBUTES` overlaid by the configured
+/// service name and attributes (config wins on conflict).
 #[cfg(feature = "otel")]
 pub(crate) fn build_resource(cfg: &OpenTelemetryResource) -> Resource {
     tracing::debug!(
@@ -51,7 +53,10 @@ pub(crate) fn build_resource(cfg: &OpenTelemetryResource) -> Resource {
         attrs.push(KeyValue::new(k.clone(), v.clone()));
     }
 
-    Resource::builder_empty().with_attributes(attrs).build()
+    Resource::builder_empty()
+        .with_detector(Box::new(EnvResourceDetector::new()))
+        .with_attributes(attrs)
+        .build()
 }
 
 /// Build sampler from configuration
@@ -614,6 +619,156 @@ mod tests {
 
         let result = init_tracing(&otel);
         assert!(result.is_ok());
+    }
+
+    #[cfg(feature = "otel")]
+    fn resource_cfg(service_name: &str, attrs: &[(&str, &str)]) -> OpenTelemetryResource {
+        OpenTelemetryResource {
+            service_name: service_name.to_owned(),
+            attributes: attrs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        }
+    }
+
+    #[cfg(feature = "otel")]
+    fn resource_attrs(resource: &Resource) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = resource
+            .iter()
+            .map(|(k, v)| (k.as_str().to_owned(), v.as_str().into_owned()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[cfg(feature = "otel")]
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[cfg(feature = "otel")]
+    const RESOURCE_ENV_CHILD: &str = "TOOLKIT_RESOURCE_ENV_TEST_CHILD";
+
+    /// Runs `check` in a child test process whose only `OTEL_RESOURCE_ATTRIBUTES`
+    /// is `env_value`, so the value never reaches this process's global providers.
+    #[cfg(feature = "otel")]
+    fn with_resource_env_in_child(test: &str, env_value: Option<&str>, check: impl FnOnce()) {
+        if std::env::var_os(RESOURCE_ENV_CHILD).is_some() {
+            // A test may spawn one child per value; each child runs only its own.
+            if std::env::var("OTEL_RESOURCE_ATTRIBUTES").ok().as_deref() == env_value {
+                check();
+            }
+            return;
+        }
+        let module = module_path!().split_once("::").unwrap().1;
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", &format!("{module}::{test}"), "--nocapture"])
+            .env(RESOURCE_ENV_CHILD, "1");
+        match env_value {
+            Some(value) => cmd.env("OTEL_RESOURCE_ATTRIBUTES", value),
+            None => cmd.env_remove("OTEL_RESOURCE_ATTRIBUTES"),
+        };
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "child {test} (OTEL_RESOURCE_ATTRIBUTES={env_value:?}) failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "otel")]
+    fn test_build_resource_reads_service_instance_id_from_env() {
+        with_resource_env_in_child(
+            "test_build_resource_reads_service_instance_id_from_env",
+            Some("service.instance.id=vhp-core-api-7d9f4-x2kqz"),
+            || {
+                let cfg = resource_cfg("vhp-core-api", &[("service.namespace", "vhp-core")]);
+
+                let resource = build_resource(&cfg);
+
+                assert_eq!(
+                    resource_attrs(&resource),
+                    pairs(&[
+                        ("service.instance.id", "vhp-core-api-7d9f4-x2kqz"),
+                        ("service.name", "vhp-core-api"),
+                        ("service.namespace", "vhp-core"),
+                    ])
+                );
+            },
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "otel")]
+    fn test_build_resource_config_attribute_wins_over_env() {
+        with_resource_env_in_child(
+            "test_build_resource_config_attribute_wins_over_env",
+            Some("deployment.environment=from-env,service.instance.id=pod-1"),
+            || {
+                let cfg = resource_cfg("svc", &[("deployment.environment", "stage1")]);
+
+                let resource = build_resource(&cfg);
+
+                assert_eq!(
+                    resource_attrs(&resource),
+                    pairs(&[
+                        ("deployment.environment", "stage1"),
+                        ("service.instance.id", "pod-1"),
+                        ("service.name", "svc"),
+                    ])
+                );
+            },
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "otel")]
+    fn test_build_resource_service_name_from_env_is_ignored() {
+        with_resource_env_in_child(
+            "test_build_resource_service_name_from_env_is_ignored",
+            Some("service.name=from-env,service.instance.id=pod-1"),
+            || {
+                let cfg = resource_cfg("vhp-core-api", &[]);
+
+                let resource = build_resource(&cfg);
+
+                assert_eq!(
+                    resource_attrs(&resource),
+                    pairs(&[
+                        ("service.instance.id", "pod-1"),
+                        ("service.name", "vhp-core-api"),
+                    ])
+                );
+            },
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "otel")]
+    fn test_build_resource_without_env_holds_only_config_attributes() {
+        for env_value in [None, Some("")] {
+            with_resource_env_in_child(
+                "test_build_resource_without_env_holds_only_config_attributes",
+                env_value,
+                || {
+                    let cfg = resource_cfg("svc", &[("service.namespace", "ns")]);
+
+                    let resource = build_resource(&cfg);
+
+                    assert_eq!(
+                        resource_attrs(&resource),
+                        pairs(&[("service.name", "svc"), ("service.namespace", "ns")]),
+                        "OTEL_RESOURCE_ATTRIBUTES={env_value:?}"
+                    );
+                },
+            );
+        }
     }
 
     #[test]

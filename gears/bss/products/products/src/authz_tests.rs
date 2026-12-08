@@ -58,12 +58,13 @@ fn every_declared_label_joins_all_and_each_resource_type_names_one() {
         assert!(labels::ALL.contains(&rt.name()), "{}", rt.name());
     }
 }
-/// Five actions on the SKU, the category and the approval unit, `reference` on the SKU, and one,
-/// `author`, on the derived usage type, whose reads are `sku:read` (P-D-231, O-3).
+/// Five actions on the SKU, the category and the approval unit, `reference` and `service_read`
+/// on the SKU (P-D-283), and one, `author`, on the derived usage type, whose reads are `sku:read`
+/// (P-D-231, O-3).
 #[test]
-fn seventeen_permissions_cover_exactly_the_declared_pairs_and_inventory() {
+fn eighteen_permissions_cover_exactly_the_declared_pairs_and_inventory() {
     let all = crate::gts::permissions::all();
-    assert_eq!(all.len(), 17);
+    assert_eq!(all.len(), 18);
     let actual = all
         .iter()
         .map(|p| (p.resource_type.as_str(), p.action.as_str()))
@@ -81,6 +82,7 @@ fn seventeen_permissions_cover_exactly_the_declared_pairs_and_inventory() {
         }
     }
     expected.insert((labels::SKU, actions::REFERENCE));
+    expected.insert((labels::SKU, actions::SERVICE_READ));
     expected.insert((labels::DERIVED_USAGE_TYPE, actions::AUTHOR));
     assert_eq!(actual, expected);
     let prefix = gts_id!("cf.toolkit.authz.permission.v1~");
@@ -91,7 +93,7 @@ fn seventeen_permissions_cover_exactly_the_declared_pairs_and_inventory() {
                 .starts_with(&format!("{prefix}cf.bss.products."))
         })
         .collect::<Vec<_>>();
-    assert_eq!(inventory.len(), 17);
+    assert_eq!(inventory.len(), 18);
     for p in all {
         let id = p.id.to_string();
         let entry = inventory.iter().find(|e| e.instance_id == id).unwrap();
@@ -109,13 +111,14 @@ fn action_names_are_pairwise_distinct() {
             "submit",
             "approve",
             "settings",
-            "reference"
+            "reference",
+            "service_read"
         ]
     );
     let distinct = actions::ALL
         .iter()
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(distinct.len(), 6);
+    assert_eq!(distinct.len(), 7);
 }
 /// Stronger than a suffix match: every authz label must parse as a
 /// structurally valid GTS id AND be a concrete TYPE id (type ids end `~`).
@@ -427,4 +430,98 @@ async fn every_request_asks_for_the_callers_tenant_only() {
         vec![Some(TenantMode::RootOnly); 2],
         "every PDP request names the caller's tenant only"
     );
+}
+
+/// One request an [`InTenantResolver`] was asked: its context tenant, mode and target.
+type InTenantAsk = (Option<Uuid>, Option<TenantMode>, Option<serde_json::Value>);
+
+/// Allows under `In([holds])` and records each request it is asked.
+struct InTenantResolver {
+    holds: Uuid,
+    asked: std::sync::Mutex<Vec<InTenantAsk>>,
+}
+
+#[async_trait]
+impl AuthZResolverApi for InTenantResolver {
+    async fn evaluate(
+        &self,
+        _ctx: PlatformSecurityContext,
+        request: EvaluationRequest,
+    ) -> Result<EvaluationResponse, CanonicalError> {
+        let tc = request.context.tenant_context;
+        self.asked.lock().unwrap().push((
+            tc.as_ref().and_then(|tc| tc.root_id),
+            tc.map(|tc| tc.mode),
+            request
+                .resource
+                .properties
+                .get(pep_properties::OWNER_TENANT_ID)
+                .cloned(),
+        ));
+        Ok(EvaluationResponse {
+            decision: true,
+            context: EvaluationResponseContext {
+                constraints: vec![authz_resolver_sdk::Constraint {
+                    predicates: vec![authz_resolver_sdk::Predicate::In(
+                        authz_resolver_sdk::InPredicate::new(
+                            pep_properties::OWNER_TENANT_ID,
+                            vec![self.holds],
+                        ),
+                    )],
+                }],
+                deny_reason: None,
+            },
+        })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+}
+
+/// P-D-283: a read in a named tenant asks `RootOnly` with that tenant as the context tenant and
+/// the single target, and its scope must hold that tenant: a scope of the tenant the role is
+/// assigned at (the platform root) is denied.
+#[tokio::test]
+async fn a_read_in_a_named_tenant_asks_that_tenant_and_must_hold_it() {
+    let seller = Uuid::now_v7();
+    let root = Uuid::now_v7();
+    let ctx = ctx_for(root);
+    for (holds, allowed) in [(seller, true), (root, false)] {
+        let resolver = Arc::new(InTenantResolver {
+            holds,
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let res = super::access_scope_in(
+            &PolicyEnforcer::new(resolver.clone()),
+            &ctx,
+            &resource_types::SKU,
+            actions::SERVICE_READ,
+            seller,
+        )
+        .await;
+        match res {
+            Ok(scope) => {
+                assert!(allowed);
+                assert!(scope.contains_uuid(pep_properties::OWNER_TENANT_ID, seller));
+            }
+            Err(AuthzError::Denied(reason)) => {
+                assert!(!allowed);
+                assert!(reason.contains("not authorized to read"), "{reason}");
+            }
+            Err(other) => panic!("{other:?}"),
+        }
+        assert_eq!(
+            *resolver.asked.lock().unwrap(),
+            vec![(
+                Some(seller),
+                Some(TenantMode::RootOnly),
+                Some(serde_json::Value::String(seller.to_string())),
+            )]
+        );
+    }
 }

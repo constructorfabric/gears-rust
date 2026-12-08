@@ -159,7 +159,7 @@ fn the_binding_price_projection_carries_the_scale() {
 fn read_contract_ir_is_valid_and_every_method_is_safe_read() {
     let ir = read::pricing_read_v1_ir();
     toolkit_contract::ir::validate_contract(&ir).unwrap();
-    assert_eq!(ir.methods.len(), 4);
+    assert_eq!(ir.methods.len(), 5);
     assert!(
         ir.methods
             .iter()

@@ -66,18 +66,46 @@ impl CommercialTermsService {
         .await
         .map_err(errors::authorization)
     }
+    /// The gate of a receipt read, `acceptance` and `check_fulfilment` (D-555). A caller of the
+    /// catalog's tenant asks `read` there (D-523). A service principal of another tenant asks
+    /// `service_read`, decided with `tenant` as the context tenant: [`Self::scope`]'s gate would
+    /// decide it in the principal's own tenant and refuse it. Any other caller of another tenant
+    /// keeps the `read` gate, which refuses it. The flag is true on the service read path.
+    pub(crate) async fn read_scope(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        id: Uuid,
+    ) -> Result<(AccessScope, bool), CanonicalError> {
+        if !authz::is_service_subject(ctx) || ctx.subject_tenant_id() == tenant {
+            let scope = self.scope(ctx, tenant, actions::READ, Some(id)).await?;
+            return Ok((scope, false));
+        }
+        if !crate::api::rest::authoring::support::authenticated(ctx) {
+            return Err(CanonicalError::unauthenticated()
+                .with_reason("AUTHENTICATION_REQUIRED")
+                .create());
+        }
+        let scope = authz::service_access_scope(
+            &self.enforcer,
+            ctx,
+            &resource_types::ACCEPTANCE,
+            actions::SERVICE_READ,
+            OwnerTenant(tenant),
+            ResourceRef(id),
+        )
+        .await
+        .map_err(errors::authorization)?;
+        Ok((scope, true))
+    }
+    /// One receipt of the catalog the query names, behind [`Self::read_scope`].
     pub(crate) async fn acceptance(
         &self,
         ctx: &SecurityContext,
         query: AcceptanceQuery,
     ) -> Result<AcceptanceReceipt, CanonicalError> {
-        let scope = self
-            .scope(
-                ctx,
-                query.catalog.tenant_id,
-                actions::READ,
-                Some(query.acceptance_id),
-            )
+        let (scope, _) = self
+            .read_scope(ctx, query.catalog.tenant_id, query.acceptance_id)
             .await?;
         let conn = self
             .state

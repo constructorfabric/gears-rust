@@ -1,4 +1,4 @@
-use super::{CountGap, GapOutcome, MAX_REPAIR, pull_gaps};
+use super::{CountGap, GITHUB_PULL_FILES_LIMIT, GapOutcome, MAX_REPAIR, pull_gaps};
 use crate::domain::ports::github::{DeclaredCounts, PullDetail};
 use crate::domain::repo::{PullRequestCommitRecord, PullRequestFileRecord, PullRequestRecord};
 
@@ -9,6 +9,7 @@ fn gap(expected: u64, stored: u64, attempts: u32, previous: Option<u64>) -> Coun
         stored,
         repair_attempts: attempts,
         previous_gap: previous,
+        github_limit: u64::MAX,
     }
 }
 
@@ -146,6 +147,29 @@ fn a_short_walk_is_reported_per_entity_type() {
     assert_eq!(gaps[0].entity_type, "pull_request_commits");
     assert_eq!(gaps[0].expected, 12);
     assert_eq!(gaps[0].stored, 9);
+}
+
+#[test]
+fn a_files_walk_at_githubs_limit_is_accepted_drift_without_a_repair() {
+    let detail = pull(
+        DeclaredCounts {
+            commits: Some(0),
+            files: Some(3308),
+            review_comments: None,
+        },
+        0,
+        3000,
+    );
+    let gaps = pull_gaps(&detail);
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].entity_type, "pull_request_files");
+    assert_eq!((gaps[0].expected, gaps[0].stored), (3308, 3000));
+    assert_eq!(gaps[0].github_limit, GITHUB_PULL_FILES_LIMIT);
+    assert_eq!(
+        gaps[0].outcome(),
+        GapOutcome::AcceptedDrift,
+        "GitHub lists at most 3000 files of a pull request, so a repair would read the same 3000"
+    );
 }
 
 #[test]

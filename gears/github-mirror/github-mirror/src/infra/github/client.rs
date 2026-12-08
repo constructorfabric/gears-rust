@@ -2889,7 +2889,17 @@ impl GithubPort for GithubClient {
                     .into_iter()
                     .map(|e| issue_event_record(repo_id, e))
                     .collect();
-                listing.next = continue_after(&stages, stage, page.next);
+                let all_older_than_last_sync = !listing.issue_events.is_empty()
+                    && listing
+                        .issue_events
+                        .iter()
+                        .all(|e| older_than(&e.created_at, updated_after));
+                let next_page = if all_older_than_last_sync {
+                    None
+                } else {
+                    page.next
+                };
+                listing.next = continue_after(&stages, stage, next_page);
             }
         }
         listing.swept_to_end = listing.next.is_none();
@@ -3012,7 +3022,7 @@ impl GithubPort for GithubClient {
             // `since`, so the bound is applied here: once a whole page sits
             // below the watermark, every later page does too and the walk
             // moves on to the next stage.
-            let past_the_bound = !records.is_empty()
+            let all_older_than_last_sync = !records.is_empty()
                 && records
                     .iter()
                     .all(|p| older_than(&p.updated_at, updated_after));
@@ -3020,7 +3030,11 @@ impl GithubPort for GithubClient {
                 .into_iter()
                 .filter(|p| within_since(&p.state, &p.updated_at, options.since))
                 .collect();
-            let next_page = if past_the_bound { None } else { page.next };
+            let next_page = if all_older_than_last_sync {
+                None
+            } else {
+                page.next
+            };
             listing
                 .complete
                 .set(Listing::PullRequests, next_page.is_none() && !bounded);
