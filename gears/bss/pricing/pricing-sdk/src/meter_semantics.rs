@@ -3,6 +3,7 @@ pub use crate::terms::MeterRef;
 use crate::{Digest, terms::Fold};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
+use uuid::Uuid;
 
 /// An exact historical declaration, including source integration provenance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +31,25 @@ pub trait UsageMeterSemanticsV1: Send + Sync {
         ctx: &SecurityContext,
         meter: MeterRef,
     ) -> Result<MeterSemantics, CanonicalError>;
+
+    /// Resolve as the caller in `tenant`'s catalog, which may not be the caller's own: a platform
+    /// service principal accepting a sale in a seller's catalog (pricing D-557). The default
+    /// serves the caller's own tenant through [`Self::resolve`] and refuses any other tenant with
+    /// `PermissionDenied`, so a provider that has no rule for another tenant never reads one;
+    /// Products overrides it (products P-D-285).
+    async fn resolve_in(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        meter: MeterRef,
+    ) -> Result<MeterSemantics, CanonicalError> {
+        if tenant == ctx.subject_tenant_id() {
+            return self.resolve(ctx, meter).await;
+        }
+        Err(PlanResource::permission_denied()
+            .with_reason("METER_TENANT_FOREIGN")
+            .create())
+    }
 }
 
 /// An authoritative provider has not been registered; distinct from a configured outage.

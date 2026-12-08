@@ -45,6 +45,9 @@ pub mod actions {
     /// its fulfilment check (D-555), and the plan reads of the read contract (D-556). Each
     /// resource registers its own `service_read` permission.
     pub const SERVICE_READ: &str = "service_read";
+    /// A platform service principal's acceptance of a sale in a seller's catalog, which is not
+    /// its own tenant, decided with that catalog tenant as the decision's context tenant (D-557).
+    pub const SERVICE_CREATE: &str = "service_create";
 }
 /// Resource descriptors retain tenant and resource constraints.
 pub mod resource_types {

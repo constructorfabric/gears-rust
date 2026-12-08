@@ -34,12 +34,15 @@ fn provider_outage(error: CanonicalError) -> CanonicalError {
     }
 }
 
-/// Resolve a provider or report E1 unconfigured. No production default is supplied.
+/// Resolve a provider or report E1 unconfigured. No production default is supplied. `tenant` is
+/// the catalog the meter is read in: the caller's own on an authoring door, the seller's on a
+/// sale acceptance (D-557), which a service principal of another tenant may make.
 /// # Errors
 /// Unconfigured dependency, configured outage or the provider's definite refusal.
 pub async fn resolve(
     hub: &toolkit::ClientHub,
     ctx: &SecurityContext,
+    tenant: uuid::Uuid,
     input: &UsageRatingPolicyInput,
     sku: &Sku,
 ) -> Result<MeterEvidence, CanonicalError> {
@@ -55,7 +58,11 @@ pub async fn resolve(
         ));
     }
     let evidence = provider
-        .resolve(ctx, crate::domain::usage_policy::meter_ref(usage_type_ref))
+        .resolve_in(
+            ctx,
+            tenant,
+            crate::domain::usage_policy::meter_ref(usage_type_ref),
+        )
         .await
         .map_err(provider_outage)?;
     validate(&content, sku, &evidence)?;
@@ -246,7 +253,9 @@ impl Observations {
                     .ok_or_else(|| support::conflict(support::UNIT_CONTENDED))?
                     .as_ref()
                     .map_err(Clone::clone)?;
-                let evidence = resolve(hub, ctx, &policy.content, sku).await?;
+                // An authoring observation reads in the author's own catalog.
+                let evidence =
+                    resolve(hub, ctx, ctx.subject_tenant_id(), &policy.content, sku).await?;
                 Ok(ObservedEntry {
                     entry: entry.clone(),
                     policy: policy.clone(),

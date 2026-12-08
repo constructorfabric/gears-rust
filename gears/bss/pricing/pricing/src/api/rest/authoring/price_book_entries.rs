@@ -165,8 +165,14 @@ async fn check_sku_rules(
         }
         _ => match &policy {
             Some(policy) => {
-                let evidence =
-                    crate::infra::meter_semantics::resolve(&state.hub, ctx, policy, &sku).await?;
+                let evidence = crate::infra::meter_semantics::resolve(
+                    &state.hub,
+                    ctx,
+                    ctx.subject_tenant_id(),
+                    policy,
+                    &sku,
+                )
+                .await?;
                 if let Some(legacy) = input
                     .usage_rating_policy
                     .as_ref()

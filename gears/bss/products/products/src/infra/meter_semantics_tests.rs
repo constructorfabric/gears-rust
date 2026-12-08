@@ -706,3 +706,128 @@ async fn the_hubs_meter_semantics_is_products_dispatcher_after_the_gears_init() 
         problem(CanonicalError::from(UnconfiguredMeterSemantics))
     );
 }
+
+/// One decision a [`Recording`] PDP was asked: action and context tenant.
+type Ask = (String, Option<Uuid>);
+
+/// A permitting PDP whose scope is `In([holds])`, recording each decision's action and context
+/// tenant (P-D-285).
+struct Recording {
+    holds: Uuid,
+    asked: std::sync::Mutex<Vec<Ask>>,
+}
+#[async_trait]
+impl AuthZResolverApi for Recording {
+    async fn evaluate(
+        &self,
+        _ctx: PlatformSecurityContext,
+        req: EvaluationRequest,
+    ) -> Result<EvaluationResponse, CanonicalError> {
+        self.asked.lock().unwrap().push((
+            req.action.name.clone(),
+            req.context.tenant_context.and_then(|tc| tc.root_id),
+        ));
+        Ok(EvaluationResponse {
+            decision: true,
+            context: EvaluationResponseContext {
+                constraints: vec![Constraint {
+                    predicates: vec![Predicate::In(InPredicate::new(
+                        pep_properties::OWNER_TENANT_ID,
+                        vec![self.holds],
+                    ))],
+                }],
+                deny_reason: None,
+            },
+        })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+}
+
+impl F {
+    /// The provider on a [`Recording`] PDP whose scope is `In([holds])`.
+    fn recording(&self, holds: Uuid) -> (ProductsMeterSemantics, Arc<Recording>) {
+        let pdp = Arc::new(Recording {
+            holds,
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        (self.provider(PolicyEnforcer::new(pdp.clone())), pdp)
+    }
+}
+
+/// A platform service subject homed in `tenant`.
+fn service_subject(tenant: Uuid) -> SecurityContext {
+    SecurityContext::builder()
+        .subject_id(Uuid::new_v4())
+        .subject_tenant_id(tenant)
+        .subject_type(crate::authz::SERVICE_SUBJECT_TYPES[0])
+        .build()
+        .unwrap()
+}
+
+/// P-D-285: a platform service subject homed in another tenant (the platform root) reads the
+/// seller's derived meter in the seller's catalog, on one `sku × service_read` decision with the
+/// seller as the context tenant, and gets the seller's stored version.
+#[tokio::test]
+async fn a_service_subject_reads_a_sellers_meter_on_its_service_read() {
+    let f = F::new().await;
+    let (provider, pdp) = f.recording(f.tenant);
+    let principal = service_subject(Uuid::new_v4());
+    assert_eq!(
+        provider
+            .resolve_in(&principal, f.tenant, meter("cloudlets", 1))
+            .await
+            .unwrap(),
+        answer(meter("cloudlets", 1), CLOUDLET_UNIT, &stored_digest('a'))
+    );
+    assert_eq!(
+        pdp.asked.lock().unwrap().clone(),
+        vec![("service_read".to_owned(), Some(f.tenant))]
+    );
+}
+
+/// P-D-285: a service-path scope without the seller's tenant (a root assignment's `In([root])`)
+/// is 403; a caller of another tenant that is not a service subject is 403 before the PDP.
+#[tokio::test]
+async fn a_foreign_meter_read_without_the_service_grant_is_refused() {
+    let f = F::new().await;
+    let root = Uuid::new_v4();
+    let (provider, _) = f.recording(root);
+    let error = provider
+        .resolve_in(&service_subject(root), f.tenant, meter("cloudlets", 1))
+        .await
+        .unwrap_err();
+    assert_eq!(problem(error)["status"], 403);
+    let (provider, pdp) = f.recording(f.tenant);
+    let error = provider
+        .resolve_in(&authed_ctx(root), f.tenant, meter("cloudlets", 1))
+        .await
+        .unwrap_err();
+    assert_eq!(problem(error)["status"], 403);
+    assert!(pdp.asked.lock().unwrap().is_empty());
+}
+
+/// P-D-285: `resolve_in` of the caller's own tenant is `resolve`: `sku:read` with no context
+/// tenant.
+#[tokio::test]
+async fn resolve_in_the_callers_own_tenant_is_resolve() {
+    let f = F::new().await;
+    let (provider, pdp) = f.recording(f.tenant);
+    assert_eq!(
+        provider
+            .resolve_in(&f.ctx, f.tenant, meter("cloudlets", 1))
+            .await
+            .unwrap(),
+        f.resolve(meter("cloudlets", 1)).await.unwrap()
+    );
+    assert_eq!(
+        pdp.asked.lock().unwrap().clone(),
+        vec![("read".to_owned(), None)]
+    );
+}

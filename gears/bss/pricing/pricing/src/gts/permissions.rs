@@ -209,6 +209,16 @@ gts_instance! {
 }
 
 gts_instance! {
+    #[gts_static(ACCEPTANCE_SERVICE_CREATE)]
+    AuthzPermissionV1 {
+        id:gts_id!("cf.toolkit.authz.permission.v1~cf.bss.pricing.acceptance_service_create.v1"),
+        resource_type:labels::ACCEPTANCE.to_owned(),
+        action:actions::SERVICE_CREATE.to_owned(),
+        display_name:"Accept a sale as a service".to_owned(),
+    }
+}
+
+gts_instance! {
     #[gts_static(PLAN_SERVICE_READ)]
     AuthzPermissionV1 {
         id:gts_id!("cf.toolkit.authz.permission.v1~cf.bss.pricing.plan_service_read.v1"),
@@ -242,6 +252,7 @@ pub fn all() -> Vec<&'static AuthzPermissionV1> {
         &ACCEPTANCE_HOLD,
         &ACCEPTANCE_READ,
         &ACCEPTANCE_SERVICE_READ,
+        &ACCEPTANCE_SERVICE_CREATE,
         &PLAN_SERVICE_READ,
     ]
 }

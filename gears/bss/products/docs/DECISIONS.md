@@ -87,6 +87,7 @@
 | P-D-265 | M | The PEP gate asks the PDP for the caller's tenant only (twin of pricing D-523) | DECIDED 2026-10-04 · Owner, 2026-10-04 (the approval lists under a root tenant); amended by P-D-283, P-D-284 |
 | P-D-283 | M | A service principal reads SKU heads in another tenant through the in-process registry (`service_read`) | DECIDED 2026-12-03 · Owner, 2026-12-03 (service credentials: pricing's fulfilment check reads the SKUs as its caller); amends P-D-222, P-D-265; extended by P-D-284 |
 | P-D-284 | M | A service principal reads a SKU in another tenant through the in-process `ProductsClient` (`service_read`) | DECIDED 2026-12-08 · Orders, 2026-12-08 (one Orders service principal for every seller); extends P-D-283; amends P-D-265 |
+| P-D-285 | M | A service principal reads a derived meter in another tenant's catalog (`UsageMeterSemanticsV1::resolve_in`) | DECIDED 2026-12-08 · Orders, 2026-12-08 (pricing's acceptance command as one Orders service principal, pricing D-557); extends P-D-283; amends P-D-233 |
 
 ## Entries
 
@@ -2227,3 +2228,15 @@ P-D-215. Amended by the branch review, 2026-10-03.
 - **The tests.** `infra/reference_registry_tests.rs`: `a_service_principal_of_another_tenant_gets_a_sku_on_one_service_read_decision` (both subject types), `a_get_sku_service_scope_without_the_named_tenant_is_refused` and `other_callers_keep_the_sku_read_question`.
 
 **Source:** Orders, 2026-12-08 (one Orders service principal for every seller, in place of the per-seller commercial identities of Orders D-194). Extends P-D-283 to `get_sku`; the plan reads beside it are pricing D-556. Amends P-D-265.
+
+#### P-D-285 [M] A service principal reads a derived meter in another tenant's catalog (`UsageMeterSemanticsV1::resolve_in`)
+
+**Status:** DECIDED 2026-12-08.
+
+- **The gap.** Pricing's acceptance command reads each usage line's meter semantics as its caller (pricing D-557). `UsageMeterSemanticsV1::resolve` takes no tenant: Products reads the derived meter in the caller's own tenant (P-D-233), so a service principal homed at the platform root found no meter in a seller's catalog.
+- **The method.** Pricing's SDK trait gains `resolve_in(ctx, tenant, meter)`. Its default serves the caller's own tenant through `resolve` and refuses any other with `PermissionDenied`, so a provider without a rule for another tenant never reads one. Pricing passes the seller's catalog tenant on the acceptance command and the author's own tenant on its authoring doors.
+- **The path.** Products overrides it. A caller of `tenant` asks `sku:read` there, as every derived usage type read does (P-D-231). A platform service subject (the two types of P-D-283) of another tenant is judged once, on `sku × service_read` with `tenant` as the decision's context tenant and single target (`authz::access_scope_in`): derived usage types take the SKU's reads, so the SKU-head service permission covers them. The scope must hold `tenant`. Any other caller of another tenant, and a nil subject, subject tenant or named tenant, is refused before the PDP is asked. The read then filters by that scope and `tenant`.
+- **Unchanged.** `resolve` reads in the caller's own tenant as before; a raw meter is still the unconfigured answer.
+- **The tests.** `infra/meter_semantics_tests.rs`: `a_service_subject_reads_a_sellers_meter_on_its_service_read`, `a_foreign_meter_read_without_the_service_grant_is_refused` and `resolve_in_the_callers_own_tenant_is_resolve`.
+
+**Source:** Orders, 2026-12-08 (pricing D-557). Extends P-D-283. Amends P-D-233 (the meter is read in the caller's own tenant).
