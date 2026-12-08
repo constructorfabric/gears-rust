@@ -40,10 +40,14 @@ pub mod actions {
     pub const SUBMIT: &str = "submit";
     pub const APPROVE: &str = "approve";
     pub const SETTINGS: &str = "settings";
-    /// A service principal's read of one acceptance receipt, or fulfilment check of it, in an
-    /// explicit tenant's catalog, with that catalog tenant as the decision's context tenant
-    /// (D-555).
+    /// A platform service principal's read in an explicit tenant's catalog, which is not its
+    /// own, with that catalog tenant as the decision's context tenant: one acceptance receipt or
+    /// its fulfilment check (D-555), and the plan reads of the read contract (D-556). Each
+    /// resource registers its own `service_read` permission.
     pub const SERVICE_READ: &str = "service_read";
+    /// A platform service principal's acceptance of a sale in a seller's catalog, which is not
+    /// its own tenant, decided with that catalog tenant as the decision's context tenant (D-557).
+    pub const SERVICE_CREATE: &str = "service_create";
 }
 /// Resource descriptors retain tenant and resource constraints.
 pub mod resource_types {
@@ -251,12 +255,13 @@ pub async fn access_scope(
     .await
 }
 
-/// The service read path (D-555): a service principal's single-target decision in the
+/// The service read path (D-555, D-556): a service principal's single-target decision in the
 /// catalog of `catalog`, a tenant that is not its own. The request names `catalog` as the
-/// decision's context tenant, under [`TenantMode::RootOnly`], with the resource and its
-/// owner, so a root-homed principal is decided in the catalog's tenant rather than its own
-/// (where D-523 would scope it). The returned scope must hold `catalog`, as a write's must
-/// hold its target: a scope without it is refused here.
+/// decision's context tenant, under [`TenantMode::RootOnly`], with its owner and, when the read
+/// names one, the resource, so a root-homed principal is decided in the catalog's tenant rather
+/// than its own (where D-523 would scope it). A list read (D-556) names no resource: the scope
+/// then narrows the storage read as the caller's own `read` scope does. The returned scope must
+/// hold `catalog`, as a write's must hold its target: a scope without it is refused here.
 ///
 /// # Errors
 ///
@@ -267,7 +272,7 @@ pub async fn service_access_scope(
     rt: &ResourceType,
     action: &str,
     catalog: OwnerTenant,
-    resource_id: ResourceRef,
+    resource_id: Option<ResourceRef>,
 ) -> Result<AccessScope, AuthzError> {
     scope_in(
         enforcer,
@@ -275,7 +280,7 @@ pub async fn service_access_scope(
         rt,
         action,
         Some(catalog),
-        Some(resource_id),
+        resource_id,
         Some(catalog.0),
     )
     .await

@@ -66,6 +66,38 @@ impl CommercialTermsService {
         .await
         .map_err(errors::authorization)
     }
+    /// The gate of the acceptance command, `check` (D-557). A caller of the seller's catalog
+    /// tenant asks `create` there (D-523, D-506). A platform service subject of another tenant
+    /// asks `service_create`, decided with `tenant` as the context tenant, `RootOnly`, `tenant`
+    /// the single target ([`authz::service_access_scope`]); the scope must hold `tenant`. Any
+    /// other caller of another tenant keeps the `create` gate, which refuses it. The flag is true
+    /// on the service path.
+    pub(crate) async fn create_scope(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+    ) -> Result<(AccessScope, bool), CanonicalError> {
+        if !authz::is_service_subject(ctx) || ctx.subject_tenant_id() == tenant {
+            let scope = self.scope(ctx, tenant, actions::CREATE, None).await?;
+            return Ok((scope, false));
+        }
+        if !crate::api::rest::authoring::support::authenticated(ctx) {
+            return Err(CanonicalError::unauthenticated()
+                .with_reason("AUTHENTICATION_REQUIRED")
+                .create());
+        }
+        let scope = authz::service_access_scope(
+            &self.enforcer,
+            ctx,
+            &resource_types::ACCEPTANCE,
+            actions::SERVICE_CREATE,
+            OwnerTenant(tenant),
+            None,
+        )
+        .await
+        .map_err(errors::authorization)?;
+        Ok((scope, true))
+    }
     /// The gate of a receipt read, `acceptance` and `check_fulfilment` (D-555). A caller of the
     /// catalog's tenant asks `read` there (D-523). A service principal of another tenant asks
     /// `service_read`, decided with `tenant` as the context tenant: [`Self::scope`]'s gate would
@@ -92,7 +124,7 @@ impl CommercialTermsService {
             &resource_types::ACCEPTANCE,
             actions::SERVICE_READ,
             OwnerTenant(tenant),
-            ResourceRef(id),
+            Some(ResourceRef(id)),
         )
         .await
         .map_err(errors::authorization)?;

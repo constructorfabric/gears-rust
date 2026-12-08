@@ -47,6 +47,12 @@ impl PricingReadProvider {
     pub fn new(state: Arc<AuthoringState>, enforcer: Arc<PolicyEnforcer>) -> Self {
         Self { state, enforcer }
     }
+    /// The gate of a single-resource read (`price`, `resolve`, `current_revision`).
+    ///
+    /// A caller of the catalog's tenant, and any caller that is not a platform service subject,
+    /// asks `read` (D-523). A platform service subject of another tenant reading a plan
+    /// (`resolve`, `current_revision`) takes the service read path instead ([`plan_service`],
+    /// D-556); its `price` read keeps the `read` gate, which refuses it.
     pub(crate) async fn scope(
         &self,
         ctx: &SecurityContext,
@@ -55,6 +61,9 @@ impl PricingReadProvider {
         id: Uuid,
     ) -> Result<AccessScope, CanonicalError> {
         authenticate(ctx)?;
+        if resource.name() == resource_types::PLAN.name() && plan_service(ctx, tenant) {
+            return self.plan_service_scope(ctx, tenant, Some(id)).await;
+        }
         // The explicit catalog tenant is a resource hint, never authority. The shared gate
         // verifies it is contained in the compiled PDP constraints before any storage access.
         authz::access_scope(
@@ -78,11 +87,17 @@ impl PricingReadProvider {
     /// id, the explicit tenant a hint the PDP constraints must contain. The scope it compiles
     /// narrows the storage read, so a plan the caller may not read is left out of the answer
     /// rather than refused. The caller is authenticated first, by [`authenticate`].
+    ///
+    /// A platform service subject of another tenant takes the service read path instead
+    /// ([`plan_service`], D-556), with no resource id: its scope narrows the read the same way.
     async fn list_scope(
         &self,
         ctx: &SecurityContext,
         tenant: Uuid,
     ) -> Result<AccessScope, CanonicalError> {
+        if plan_service(ctx, tenant) {
+            return self.plan_service_scope(ctx, tenant, None).await;
+        }
         authz::access_scope(
             &self.enforcer,
             ctx,
@@ -94,6 +109,36 @@ impl PricingReadProvider {
         .await
         .map_err(pricing_reads::plan_denied)
     }
+    /// The plan service read (D-556): one decision on `plan × service_read`, with `tenant` as the
+    /// decision's context tenant under `RootOnly` and as the single target, the plan's id when
+    /// the read names one ([`authz::service_access_scope`]). The scope must hold `tenant`, else
+    /// the read is refused. The read then filters by that scope and `tenant`, as every read does.
+    /// Nothing is trusted in-process: the subject type only chose this question, and a role that
+    /// names only `plan:read` does not reach it. The caller is already authenticated.
+    async fn plan_service_scope(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        id: Option<Uuid>,
+    ) -> Result<AccessScope, CanonicalError> {
+        authz::service_access_scope(
+            &self.enforcer,
+            ctx,
+            &resource_types::PLAN,
+            actions::SERVICE_READ,
+            OwnerTenant(tenant),
+            id.map(ResourceRef),
+        )
+        .await
+        .map_err(pricing_reads::plan_denied)
+    }
+}
+/// Whether a plan read of `tenant`'s catalog by `ctx` takes the service read path (D-556): the
+/// caller is a platform service subject ([`authz::is_service_subject`]) homed in another tenant.
+/// A service subject of the catalog's own tenant keeps the `read` gate there, as every caller of
+/// that tenant does (D-523).
+fn plan_service(ctx: &SecurityContext, tenant: Uuid) -> bool {
+    authz::is_service_subject(ctx) && ctx.subject_tenant_id() != tenant
 }
 /// Every read refuses a caller with no authenticated subject before it asks the PDP.
 fn authenticate(ctx: &SecurityContext) -> Result<(), CanonicalError> {

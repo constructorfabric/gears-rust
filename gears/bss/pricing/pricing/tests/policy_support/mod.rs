@@ -27,9 +27,25 @@ pub struct MeterProvider {
     pub probe_db: Option<toolkit_db::DBProvider<toolkit_db::DbError>>,
     pub calls: std::sync::atomic::AtomicUsize,
     pub callers: std::sync::Mutex<Vec<uuid::Uuid>>,
+    /// The catalog tenant each `resolve_in` was asked for (D-557).
+    pub tenants: std::sync::Mutex<Vec<uuid::Uuid>>,
 }
 #[async_trait::async_trait]
 impl bss_pricing_sdk::meter_semantics::UsageMeterSemanticsV1 for MeterProvider {
+    /// Records the tenant, then answers as [`Self::resolve`]: the contract fake declares the same
+    /// meters in every tenant.
+    async fn resolve_in(
+        &self,
+        ctx: &toolkit_security::SecurityContext,
+        tenant: uuid::Uuid,
+        meter: bss_pricing_sdk::terms::MeterRef,
+    ) -> Result<
+        bss_pricing_sdk::meter_semantics::MeterSemantics,
+        toolkit_canonical_errors::CanonicalError,
+    > {
+        self.tenants.lock().unwrap().push(tenant);
+        self.resolve(ctx, meter).await
+    }
     async fn resolve(
         &self,
         ctx: &toolkit_security::SecurityContext,

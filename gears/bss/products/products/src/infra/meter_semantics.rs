@@ -34,6 +34,7 @@
 //! - **No trusted subject.** Pricing resolves the semantics as its door's caller (D-503), never as its system actor,
 //!   so every caller goes through the PDP; unlike the reference registry, no subject type is trusted here.
 use crate::api::rest::{ApiState, derived_usage_types};
+use crate::authz;
 use crate::domain::derived::is_derived_ref;
 use crate::infra::storage::RepoError;
 use async_trait::async_trait;
@@ -47,6 +48,7 @@ use bss_products_sdk::derived::MeterId;
 use std::sync::Arc;
 use toolkit_canonical_errors::{CanonicalError, resource_error};
 use toolkit_security::SecurityContext;
+use uuid::Uuid;
 
 /// A meter whose `version` is not canonical or disagrees with its id's `@<n>`: pricing's code (D-503).
 pub const METER_POLICY_MISMATCH: &str = "METER_POLICY_MISMATCH";
@@ -74,20 +76,48 @@ impl ProductsMeterSemantics {
     }
 
     /// The derived meter's answer, in the caller's tenant (module doc: the order, the refusals, the pin).
+    /// The derived meter read in `tenant` (the caller's own unless P-D-285's service path applies).
+    ///
+    /// A caller of `tenant` asks `sku:read` there, as every derived usage type read does (P-D-231,
+    /// P-D-265). A platform service subject of another tenant is judged once, on
+    /// `sku × service_read` with `tenant` as the decision's context tenant and single target
+    /// ([`authz::access_scope_in`]), the permission of the SKU-head reads (P-D-283); the scope must
+    /// hold `tenant`. Any other caller of another tenant is refused before the PDP is asked.
     async fn derived(
         &self,
         ctx: &SecurityContext,
+        tenant: Uuid,
         meter: MeterRef,
     ) -> Result<MeterSemantics, CanonicalError> {
-        let tenant = ctx.subject_tenant_id();
-        if tenant.is_nil() || ctx.subject_id().is_nil() {
+        if tenant.is_nil() || ctx.subject_id().is_nil() || ctx.subject_tenant_id().is_nil() {
             return Err(DerivedUsageTypeResource::permission_denied()
                 .with_reason("a meter is read for an identified caller of a tenant")
                 .create());
         }
-        let scope = derived_usage_types::read_scope(&self.enforcer, ctx)
-            .await?
-            .tenant_only();
+        let scope = if tenant == ctx.subject_tenant_id() {
+            derived_usage_types::read_scope(&self.enforcer, ctx).await?
+        } else if authz::is_service_subject(ctx) {
+            authz::access_scope_in(
+                &self.enforcer,
+                ctx,
+                &authz::resource_types::SKU,
+                authz::actions::SERVICE_READ,
+                tenant,
+            )
+            .await
+            .map_err(|e| {
+                crate::api::rest::authz_error_to_canonical(e, |reason| {
+                    DerivedUsageTypeResource::permission_denied()
+                        .with_reason(reason)
+                        .create()
+                })
+            })?
+        } else {
+            return Err(DerivedUsageTypeResource::permission_denied()
+                .with_reason("a meter of another tenant is read only by a platform service subject")
+                .create());
+        }
+        .tenant_only();
         let Ok(id) = MeterId::parse(&meter.usage_type_id) else {
             return Err(unknown());
         };
@@ -131,7 +161,20 @@ impl UsageMeterSemanticsV1 for ProductsMeterSemantics {
             // E1a: the raw-meter provider is not built (module doc: the extension point).
             return Err(CanonicalError::from(UnconfiguredMeterSemantics));
         }
-        self.derived(ctx, meter).await
+        self.derived(ctx, ctx.subject_tenant_id(), meter).await
+    }
+
+    /// P-D-285: the derived meter read in `tenant`'s catalog; see [`Self::derived`].
+    async fn resolve_in(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        meter: MeterRef,
+    ) -> Result<MeterSemantics, CanonicalError> {
+        if !is_derived_ref(&meter.usage_type_id) {
+            return Err(CanonicalError::from(UnconfiguredMeterSemantics));
+        }
+        self.derived(ctx, tenant, meter).await
     }
 }
 

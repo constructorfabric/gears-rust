@@ -1472,3 +1472,123 @@ async fn an_own_tenant_caller_keeps_the_read_gate_of_a_fresh_check() {
         Some(decision("acceptance", "read", None))
     );
 }
+
+/// D-557: the acceptance providers on a policy of `grant`, with a fresh meter provider in the hub
+/// that records the catalog tenant each meter read is asked for.
+fn on_create_grant(
+    f: &AcceptanceFixture,
+    grant: std::sync::Arc<fulfilment_support::ServiceGrant>,
+) -> (
+    bss_pricing::api::sellability::SellabilityProvider,
+    bss_pricing::api::pricing_acceptance::PricingAcceptanceProvider,
+    std::sync::Arc<plan_support::entry_support::policy_support::MeterProvider>,
+) {
+    let meter =
+        std::sync::Arc::new(plan_support::entry_support::policy_support::MeterProvider::default());
+    f.fixture
+        .state
+        .hub
+        .register::<dyn bss_pricing_sdk::meter_semantics::UsageMeterSemanticsV1>(meter.clone());
+    let (sell, receipts) = on_grant(f, grant);
+    (sell, receipts, meter)
+}
+
+/// D-557: a service principal homed in another tenant (the platform root) accepts a sale in the
+/// seller's catalog on one `acceptance × service_create` decision in the seller's tenant, its
+/// plan read on `plan × service_read` there (D-556). It needs no price read: the bound prices are
+/// read in the catalog tenant. Products admits its SKU reads on `sku × service_read` at the seller
+/// (P-D-283), and the meter is read in the seller's catalog (P-D-285). The same key replays the
+/// same receipt, and the principal reads it back on its service read (D-555).
+#[tokio::test]
+async fn a_service_principal_of_another_tenant_accepts_in_the_catalog_tenant() {
+    let f = fixture().await;
+    let seller = f.ctx.subject_tenant_id();
+    let grant = fulfilment_support::ServiceGrant::new(seller);
+    let (sell, receipts, meter) = on_create_grant(&f, grant.clone());
+    let principal = service_principal(Uuid::new_v4());
+    f.catalog
+        .service_readers([(principal.subject_id(), seller)]);
+    let from = f.catalog.sku_readers.lock().unwrap().len();
+
+    let a = sell
+        .check(&principal, f.query.clone(), f.meta.clone())
+        .await
+        .unwrap();
+    assert_eq!(a.query.tenant_axes.seller_tenant_id, seller);
+    assert_eq!(
+        grant.seen(),
+        vec![
+            decision("acceptance", "service_create", Some(seller)),
+            decision("plan", "service_read", Some(seller)),
+        ],
+        "the command and its plan read are decided in the seller's tenant, and no price read"
+    );
+    let seen = sku_readers_since(&f, from);
+    assert!(!seen.is_empty(), "the check reads the live SKUs");
+    assert!(
+        seen.iter().all(|c| *c == as_caller(&principal, seller)),
+        "Products saw the caller in the catalog tenant: {seen:?}"
+    );
+    let tenants = meter.tenants.lock().unwrap().clone();
+    assert!(!tenants.is_empty(), "the usage line's meter is read");
+    assert!(tenants.iter().all(|t| *t == seller), "{tenants:?}");
+
+    let again = sell
+        .check(&principal, f.query.clone(), f.meta.clone())
+        .await
+        .unwrap();
+    assert_eq!(again, a, "the same key replays the same receipt");
+    assert_eq!(
+        receipts
+            .acceptance(&principal, receipt_query(&a))
+            .await
+            .unwrap(),
+        a
+    );
+}
+
+/// D-557, as D-555 found: a role assigned at the platform root answers `In([root])`, which does
+/// not hold the seller's tenant, so the command is refused with 403 before anything is read.
+#[tokio::test]
+async fn a_service_create_scope_without_the_catalog_tenant_is_refused() {
+    let f = fixture().await;
+    let root = Uuid::new_v4();
+    let grant = fulfilment_support::ServiceGrant::new(root);
+    let (sell, _, _) = on_create_grant(&f, grant.clone());
+    let principal = service_principal(root);
+    let refused = sell
+        .check(&principal, f.query.clone(), f.meta.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403);
+    assert_eq!(
+        grant.seen(),
+        vec![decision(
+            "acceptance",
+            "service_create",
+            Some(f.ctx.subject_tenant_id())
+        )]
+    );
+}
+
+/// D-557 changes only who takes the service path: a service subject of the seller's own tenant,
+/// and a user of another tenant, keep `acceptance:create` with no context tenant (D-523).
+#[tokio::test]
+async fn other_callers_keep_the_create_question() {
+    let f = fixture().await;
+    let seller = f.ctx.subject_tenant_id();
+    let grant = fulfilment_support::ServiceGrant::new(seller);
+    let (sell, _, _) = on_create_grant(&f, grant.clone());
+    for caller in [service_principal(seller), plan_support::stranger()] {
+        // The mock policy's answer is beside the point; the first question asked is pinned.
+        drop(sell.check(&caller, f.query.clone(), f.meta.clone()).await);
+        let seen = grant.seen();
+        assert_eq!(
+            seen.first(),
+            Some(&decision("acceptance", "create", None)),
+            "{:?}",
+            caller.subject_type()
+        );
+        grant.seen.lock().clear();
+    }
+}
