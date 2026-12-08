@@ -99,3 +99,136 @@ fn the_version_byte_pins_the_field_layout() {
          editing this expectation, or an older decoder will misread the new bytes"
     );
 }
+
+/// One golden v1 blob from `tests/fixtures/secctx_bin_v1/` and the context it encodes.
+struct Golden {
+    file: &'static str,
+    subject_type: Option<&'static str>,
+    scopes: &'static [&'static str],
+}
+
+const GOLDEN_SUBJECT: Uuid = Uuid::from_u128(0x0b6f_0000_0000_4000_8000_0000_0000_0001);
+const GOLDEN_TENANT: Uuid = Uuid::from_u128(0x7c1e_0000_0000_4000_8000_0000_0000_0002);
+
+const GOLDEN: &[Golden] = &[
+    Golden {
+        file: "no_subject_type_empty_scopes.bin",
+        subject_type: None,
+        scopes: &[],
+    },
+    Golden {
+        file: "no_subject_type_wildcard.bin",
+        subject_type: None,
+        scopes: &["*"],
+    },
+    Golden {
+        file: "no_subject_type_narrow.bin",
+        subject_type: None,
+        scopes: &["read:events", "write:events"],
+    },
+    Golden {
+        file: "user_empty_scopes.bin",
+        subject_type: Some("user"),
+        scopes: &[],
+    },
+    Golden {
+        file: "user_wildcard.bin",
+        subject_type: Some("user"),
+        scopes: &["*"],
+    },
+    Golden {
+        file: "service_narrow.bin",
+        subject_type: Some("service"),
+        scopes: &["billing.read", "orders.write"],
+    },
+];
+
+fn golden_bytes(file: &str) -> Vec<u8> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/secctx_bin_v1")
+        .join(file);
+    std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+fn golden_context(golden: &Golden) -> SecurityContext {
+    let mut builder = SecurityContext::builder()
+        .subject_id(GOLDEN_SUBJECT)
+        .subject_tenant_id(GOLDEN_TENANT)
+        .token_scopes(golden.scopes.iter().map(|s| (*s).to_owned()).collect())
+        .bearer_token("golden-bearer-never-encoded");
+    if let Some(subject_type) = golden.subject_type {
+        builder = builder.subject_type(subject_type);
+    }
+    builder.build().unwrap()
+}
+
+#[test]
+fn encoding_matches_the_v1_golden_blobs_from_main_byte_for_byte() {
+    for golden in GOLDEN {
+        let encoded = encode_bin(&golden_context(golden)).unwrap();
+        assert_eq!(
+            encoded,
+            golden_bytes(golden.file),
+            "{}: the v1 layout changed; never regenerate the fixtures, bump the codec version",
+            golden.file
+        );
+    }
+}
+
+#[test]
+fn decoding_the_v1_golden_blobs_from_main_yields_their_contexts() {
+    for golden in GOLDEN {
+        let decoded = decode_bin(&golden_bytes(golden.file)).unwrap();
+        assert_eq!(decoded.subject_id(), GOLDEN_SUBJECT, "{}", golden.file);
+        assert_eq!(
+            decoded.subject_tenant_id(),
+            GOLDEN_TENANT,
+            "{}",
+            golden.file
+        );
+        assert_eq!(
+            decoded.subject_type(),
+            golden.subject_type,
+            "{}",
+            golden.file
+        );
+        assert_eq!(decoded.token_scopes(), golden.scopes, "{}", golden.file);
+        assert!(decoded.bearer_token().is_none(), "{}", golden.file);
+        // Re-encoding what was decoded gives the same bytes back.
+        assert_eq!(
+            encode_bin(&decoded).unwrap(),
+            golden_bytes(golden.file),
+            "{}",
+            golden.file
+        );
+    }
+}
+
+#[test]
+fn the_codec_version_stays_one() {
+    assert_eq!(SECCTX_BIN_VERSION, 1);
+}
+
+#[test]
+fn expires_at_and_the_bearer_never_cross_the_v1_codec() {
+    let golden = &GOLDEN[5];
+    let mut builder = SecurityContext::builder()
+        .subject_id(GOLDEN_SUBJECT)
+        .subject_tenant_id(GOLDEN_TENANT)
+        .subject_type("service")
+        .token_scopes(golden.scopes.iter().map(|s| (*s).to_owned()).collect())
+        .bearer_token("golden-bearer-never-encoded");
+    builder = builder.expires_at(time::UtcDateTime::from_unix_timestamp(1_893_499_200).unwrap());
+    let ctx = builder.build().unwrap();
+
+    let encoded = encode_bin(&ctx).unwrap();
+    assert_eq!(
+        encoded,
+        golden_bytes(golden.file),
+        "expires_at must not change the v1 bytes"
+    );
+
+    let decoded = decode_bin(&encoded).unwrap();
+    assert!(decoded.expires_at().is_none());
+    assert!(decoded.bearer_token().is_none());
+}

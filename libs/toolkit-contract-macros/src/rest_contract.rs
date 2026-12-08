@@ -1470,8 +1470,8 @@ fn generate_server_registration(model: &RestContractModel) -> TokenStream {
     );
     let doc_with = format!(
         "Like [`{fn_name}`], with runtime [`RestRouteOptions`](::toolkit::api::RestRouteOptions) \
-         (for example a per-operation request body limit from gear configuration). \
-         Operations are named by their contract method."
+         (for example a per-operation request body limit from gear configuration, or extra \
+         documented Problem statuses). Operations are named by their contract method."
     );
 
     // Methods marked `#[server_manual]` are excluded from generation so the
@@ -1678,11 +1678,10 @@ fn generate_method_route(method: &RestMethodModel, model: &RestContractModel) ->
                 #request_registration
                 .handler(#handler)
                 #response_registration
-                .standard_errors(openapi);
-            let operation = match options.body_limit_for(#method_name_str) {
-                ::std::option::Option::Some(bytes) => operation.body_limit(bytes, openapi),
-                ::std::option::Option::None => operation,
-            };
+                .standard_errors(openapi)
+                // Runtime options: the body limit and the extra Problem
+                // statuses configured for this operation.
+                .route_options(#method_name_str, options, openapi);
             operation.register(router, openapi)
         };
     }

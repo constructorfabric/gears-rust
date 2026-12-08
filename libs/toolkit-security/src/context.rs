@@ -1,9 +1,11 @@
 use secrecy::SecretString;
+use time::UtcDateTime;
 use uuid::Uuid;
 
 /// Error returned when `SecurityContextBuilder::build()` is called without
-/// required fields.
+/// required fields, or with a value the context cannot carry.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum SecurityContextBuildError {
     #[error(
         "subject_id is required - use SecurityContext::anonymous() for unauthenticated contexts"
@@ -13,6 +15,10 @@ pub enum SecurityContextBuildError {
         "subject_tenant_id is required - use SecurityContext::anonymous() for unauthenticated contexts"
     )]
     MissingSubjectTenantId,
+    /// `expires_at` is outside the years RFC 3339 can carry (`0..=9999`), so
+    /// the context could not be serialized.
+    #[error("expires_at must be within years 0..=9999 (RFC 3339)")]
+    ExpiresAtOutOfRange,
 }
 
 /// `SecurityContext` encapsulates the security-related information for a request or operation.
@@ -44,6 +50,16 @@ pub struct SecurityContext {
     /// Wrapped in `SecretString` so `Debug` redacts the value automatically.
     #[serde(skip)]
     bearer_token: Option<SecretString>,
+    /// When the verified or exchanged credential behind this context expires.
+    ///
+    /// The JWT `exp` or the `OAuth2` token deadline, never the lifetime of a
+    /// long-lived `client_secret`. An upper bound: the credential can be revoked
+    /// earlier. `None` means the expiry is unknown, not that it never expires.
+    ///
+    /// RFC 3339 UTC in JSON; `#[serde(default)]` keeps JSON written before the
+    /// field existed readable. `x-secctx-bin` v1 does not carry it.
+    #[serde(default, with = "crate::rfc3339::option")]
+    expires_at: Option<UtcDateTime>,
 }
 
 impl SecurityContext {
@@ -65,6 +81,26 @@ impl SecurityContext {
             subject_tenant_id: Uuid::default(),
             token_scopes: Vec::new(),
             bearer_token: None,
+            expires_at: None,
+        }
+    }
+
+    /// A context decoded from a transport format that carries no bearer token
+    /// and no expiry (`x-secctx-bin` v1). Nil ids are kept as they are: the
+    /// codec reproduces what was encoded, anonymous contexts included.
+    pub(crate) fn from_wire_parts(
+        subject_id: Uuid,
+        subject_type: Option<String>,
+        subject_tenant_id: Uuid,
+        token_scopes: Vec<String>,
+    ) -> Self {
+        Self {
+            subject_id,
+            subject_type,
+            subject_tenant_id,
+            token_scopes,
+            bearer_token: None,
+            expires_at: None,
         }
     }
 
@@ -125,6 +161,15 @@ impl SecurityContext {
     pub fn bearer_token(&self) -> Option<&SecretString> {
         self.bearer_token.as_ref()
     }
+
+    /// When the verified or exchanged credential behind this context expires.
+    ///
+    /// An upper bound: the credential can be revoked earlier. `None` means the
+    /// expiry is unknown, not that the context never expires.
+    #[must_use]
+    pub fn expires_at(&self) -> Option<UtcDateTime> {
+        self.expires_at
+    }
 }
 
 /// Builds a [`SecurityContext`] field by field.
@@ -144,6 +189,7 @@ pub struct SecurityContextBuilder {
     subject_tenant_id: Option<Uuid>,
     token_scopes: Vec<String>,
     bearer_token: Option<SecretString>,
+    expires_at: Option<UtcDateTime>,
 }
 
 impl SecurityContextBuilder {
@@ -190,6 +236,19 @@ impl SecurityContextBuilder {
         self
     }
 
+    /// Set when the verified or exchanged credential expires.
+    ///
+    /// Use the credential's own expiry (JWT `exp`, `OAuth2` token deadline),
+    /// never the lifetime of a long-lived `client_secret`. Callers convert where
+    /// the value arises (`OffsetDateTime::checked_to_utc`,
+    /// `UtcDateTime::from_unix_timestamp`); [`build`](Self::build) refuses a
+    /// year outside `0..=9999`.
+    #[must_use]
+    pub fn expires_at(mut self, expires_at: UtcDateTime) -> Self {
+        self.expires_at = Some(expires_at);
+        self
+    }
+
     /// Build the `SecurityContext`.
     ///
     /// # Errors
@@ -197,6 +256,9 @@ impl SecurityContextBuilder {
     /// Returns `SecurityContextBuildError` if `subject_id` or
     /// `subject_tenant_id` was not set. Use `SecurityContext::anonymous()`
     /// for contexts that intentionally have no authenticated subject.
+    /// Returns [`SecurityContextBuildError::ExpiresAtOutOfRange`] if
+    /// `expires_at` has no RFC 3339 form, so every context that builds
+    /// serializes.
     pub fn build(self) -> Result<SecurityContext, SecurityContextBuildError> {
         let subject_id = self
             .subject_id
@@ -204,248 +266,24 @@ impl SecurityContextBuilder {
         let subject_tenant_id = self
             .subject_tenant_id
             .ok_or(SecurityContextBuildError::MissingSubjectTenantId)?;
+        if self
+            .expires_at
+            .is_some_and(|expires_at| !crate::rfc3339::is_representable(expires_at))
+        {
+            return Err(SecurityContextBuildError::ExpiresAtOutOfRange);
+        }
         Ok(SecurityContext {
             subject_id,
             subject_type: self.subject_type,
             subject_tenant_id,
             token_scopes: self.token_scopes,
             bearer_token: self.bearer_token,
+            expires_at: self.expires_at,
         })
     }
 }
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
-    use secrecy::ExposeSecret;
-
-    use super::*;
-
-    #[test]
-    fn test_security_context_builder_full() {
-        let subject_id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440001").unwrap();
-        let subject_tenant_id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap();
-
-        let ctx = SecurityContext::builder()
-            .subject_id(subject_id)
-            .subject_type("user")
-            .subject_tenant_id(subject_tenant_id)
-            .token_scopes(vec!["read:events".to_owned(), "write:events".to_owned()])
-            .bearer_token("test-token-123".to_owned())
-            .build()
-            .unwrap();
-
-        assert_eq!(ctx.subject_id(), subject_id);
-        assert_eq!(ctx.subject_tenant_id(), subject_tenant_id);
-        assert_eq!(ctx.token_scopes(), &["read:events", "write:events"]);
-        assert_eq!(
-            ctx.bearer_token().map(ExposeSecret::expose_secret),
-            Some("test-token-123"),
-        );
-    }
-
-    #[test]
-    fn test_security_context_builder_missing_subject_id() {
-        let err = SecurityContext::builder()
-            .subject_tenant_id(Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap())
-            .build();
-
-        assert!(matches!(
-            err,
-            Err(SecurityContextBuildError::MissingSubjectId)
-        ));
-    }
-
-    #[test]
-    fn test_security_context_builder_missing_tenant_id() {
-        let err = SecurityContext::builder()
-            .subject_id(Uuid::parse_str("550e8400-e29b-41d4-a716-446655440001").unwrap())
-            .build();
-
-        assert!(matches!(
-            err,
-            Err(SecurityContextBuildError::MissingSubjectTenantId)
-        ));
-    }
-
-    #[test]
-    fn test_security_context_builder_missing_both() {
-        let err = SecurityContext::builder().build();
-
-        assert!(matches!(
-            err,
-            Err(SecurityContextBuildError::MissingSubjectId)
-        ));
-    }
-
-    #[test]
-    fn test_security_context_anonymous() {
-        let ctx = SecurityContext::anonymous();
-
-        assert_eq!(ctx.subject_id(), Uuid::default());
-        assert_eq!(ctx.subject_tenant_id(), Uuid::default());
-        assert!(ctx.token_scopes().is_empty());
-        assert!(ctx.bearer_token().is_none());
-    }
-
-    #[test]
-    fn test_security_context_builder_keeps_the_last_value_set() {
-        // `test_security_context_builder_full` already covers a plain chain
-        // with more assertions than this did. What nothing covered is a setter
-        // called twice: a builder that accumulated instead of replacing would
-        // pass every other test here.
-        let first = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440001").unwrap();
-        let second = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440003").unwrap();
-        let subject_tenant_id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap();
-
-        let ctx = SecurityContext::builder()
-            .subject_id(first)
-            .subject_type("user")
-            .subject_id(second)
-            .subject_tenant_id(subject_tenant_id)
-            .token_scopes(vec!["read".to_owned()])
-            .token_scopes(vec!["write".to_owned()])
-            .build()
-            .unwrap();
-
-        assert_eq!(ctx.subject_id(), second);
-        assert_eq!(ctx.token_scopes(), ["write".to_owned()]);
-    }
-
-    #[test]
-    fn test_security_context_clone() {
-        let subject_id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440001").unwrap();
-        let subject_tenant_id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap();
-
-        let ctx1 = SecurityContext::builder()
-            .subject_id(subject_id)
-            .subject_tenant_id(subject_tenant_id)
-            .token_scopes(vec!["*".to_owned()])
-            .bearer_token("secret".to_owned())
-            .build()
-            .unwrap();
-
-        let ctx2 = ctx1.clone();
-
-        assert_eq!(ctx2.subject_id(), ctx1.subject_id());
-        assert_eq!(ctx2.subject_tenant_id(), ctx1.subject_tenant_id());
-        assert_eq!(ctx2.token_scopes(), ctx1.token_scopes());
-        assert_eq!(
-            ctx2.bearer_token().map(ExposeSecret::expose_secret),
-            ctx1.bearer_token().map(ExposeSecret::expose_secret),
-        );
-    }
-
-    #[test]
-    fn test_security_context_serialize_deserialize() {
-        let subject_id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440001").unwrap();
-        let subject_tenant_id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap();
-
-        let original = SecurityContext::builder()
-            .subject_id(subject_id)
-            .subject_type("user")
-            .subject_tenant_id(subject_tenant_id)
-            .token_scopes(vec!["admin".to_owned()])
-            .bearer_token("secret-token".to_owned())
-            .build()
-            .unwrap();
-
-        let serialized = serde_json::to_string(&original).unwrap();
-        let deserialized: SecurityContext = serde_json::from_str(&serialized).unwrap();
-
-        assert_eq!(deserialized.subject_id(), original.subject_id());
-        assert_eq!(
-            deserialized.subject_tenant_id(),
-            original.subject_tenant_id()
-        );
-        assert_eq!(deserialized.token_scopes(), original.token_scopes());
-        // bearer_token is skipped during serialization
-        assert!(deserialized.bearer_token().is_none());
-    }
-
-    #[test]
-    fn test_security_context_bearer_token_not_serialized() {
-        // Built *with* a token: `anonymous()` has none, so asserting on it only
-        // checked that an absent value stays absent -- which keeps passing if
-        // `#[serde(skip)]` is replaced by anything that skips `None` but writes
-        // a real token, the exact case this guards.
-        let ctx = SecurityContext::builder()
-            .subject_id(Uuid::from_u128(1))
-            .subject_tenant_id(Uuid::from_u128(2))
-            .bearer_token("super-secret-token")
-            .build()
-            .unwrap();
-        assert!(ctx.bearer_token().is_some(), "guard: the token is set");
-
-        let serialized = serde_json::to_string(&ctx).unwrap();
-        assert!(
-            !serialized.contains("bearer_token"),
-            "the field name must not appear: {serialized}"
-        );
-        assert!(
-            !serialized.contains("super-secret-token"),
-            "the token value must not appear: {serialized}"
-        );
-    }
-
-    #[test]
-    fn is_anonymous_separates_an_unauthenticated_context_from_a_real_subject() {
-        assert!(SecurityContext::anonymous().is_anonymous());
-
-        let authenticated = SecurityContext::builder()
-            .subject_id(Uuid::from_u128(1))
-            .subject_tenant_id(Uuid::from_u128(2))
-            .build()
-            .unwrap();
-        assert!(!authenticated.is_anonymous());
-
-        // Either field being nil is enough: a subject with no tenant is not a
-        // subject this system can authorize.
-        let no_tenant = SecurityContext::builder()
-            .subject_id(Uuid::from_u128(1))
-            .subject_tenant_id(Uuid::nil())
-            .build()
-            .unwrap();
-        assert!(no_tenant.is_anonymous());
-    }
-
-    #[test]
-    fn has_scope_treats_empty_as_no_capability_and_wildcard_as_all() {
-        let build = |scopes: Vec<String>| {
-            SecurityContext::builder()
-                .subject_id(Uuid::from_u128(1))
-                .subject_tenant_id(Uuid::from_u128(2))
-                .token_scopes(scopes)
-                .build()
-                .unwrap()
-        };
-
-        let none = build(Vec::new());
-        assert!(
-            !none.has_scope("read:events"),
-            "an empty scope list grants nothing; it once read as unrestricted"
-        );
-
-        let wildcard = build(vec!["*".to_owned()]);
-        assert!(wildcard.has_scope("read:events"));
-        assert!(wildcard.has_scope("anything-at-all"));
-
-        let specific = build(vec!["read:events".to_owned()]);
-        assert!(specific.has_scope("read:events"));
-        assert!(!specific.has_scope("write:events"));
-    }
-
-    #[test]
-    fn test_security_context_empty_scopes() {
-        // `anonymous()` is covered by `test_security_context_anonymous`; the
-        // case no other test reaches is a builder-supplied empty scope list.
-        let ctx = SecurityContext::builder()
-            .subject_id(Uuid::from_u128(1))
-            .subject_tenant_id(Uuid::from_u128(2))
-            .token_scopes(Vec::new())
-            .build()
-            .unwrap();
-
-        assert!(ctx.token_scopes().is_empty());
-    }
-}
+#[path = "context_tests.rs"]
+mod tests;

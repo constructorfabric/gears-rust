@@ -1,6 +1,7 @@
 //! Shared canonical-error plumbing for `toolkit::api::rest::extract`.
 
 use axum::extract::rejection::JsonRejection;
+use axum::http::StatusCode;
 use toolkit_canonical_errors::{CanonicalError, Http, resource_error};
 
 /// Resource-error marker for canonical errors originating from generic
@@ -37,12 +38,14 @@ pub fn json_rejection_code(rejection: &JsonRejection) -> &'static str {
         JsonRejection::MissingJsonContentType(_) => "missing_json_content_type",
         JsonRejection::BytesRejection(_) => "json_body_read_error",
         _ => {
+            // Never format the rejection itself: its text can quote the body.
             debug_assert!(
                 false,
-                "unhandled JsonRejection variant, update json_rejection_code: {rejection}"
+                "unhandled JsonRejection variant, update json_rejection_code (status {})",
+                rejection.status()
             );
             tracing::error!(
-                rejection = %rejection,
+                status = rejection.status().as_u16(),
                 "extract::Json: unhandled JsonRejection variant, update json_rejection_code"
             );
             "unclassified_json_rejection"
@@ -50,23 +53,52 @@ pub fn json_rejection_code(rejection: &JsonRejection) -> &'static str {
     }
 }
 
+/// Description of a body that is not valid JSON (syntax error or early EOF).
+pub const JSON_SYNTAX_DESCRIPTION: &str = "request body is not valid JSON";
+/// Description of every JSON data error: wrong type, missing or unknown
+/// field, unknown enum variant, a value the target type refuses.
+pub const JSON_DATA_DESCRIPTION: &str = "request body does not match the expected JSON schema";
+/// Description of a request without a JSON `Content-Type`.
+pub const JSON_CONTENT_TYPE_DESCRIPTION: &str =
+    "Expected request with `Content-Type: application/json`";
+/// Description of a body above the route's size limit.
+pub const BODY_TOO_LARGE_DESCRIPTION: &str = "request body exceeds the size limit";
+/// Description of a body that could not be read for another reason.
+pub const BODY_READ_DESCRIPTION: &str = "request body could not be read";
+/// Description of a rejection this module does not recognize.
+const UNCLASSIFIED_DESCRIPTION: &str = "request body could not be processed";
+
 /// Maps a `JsonRejection` to a `CanonicalError`. Not a `From` impl - both
 /// `JsonRejection` and `CanonicalError` are foreign to this crate, so the
 /// orphan rule forbids it; `extract::Json::from_request` calls this
 /// explicitly instead of relying on `?`'s automatic conversion.
+///
+/// Every violation is reported against `body` with a fixed description per
+/// failure kind. axum's `body_text()` is never used: serde's message quotes
+/// input values, unknown field names and map keys, and its path names them
+/// too, so a secret anywhere in the body could reach the Problem. All data
+/// errors share one description (serde's own classification, not its
+/// message); syntax/EOF, content type and size stay distinguishable through
+/// their descriptions, reason codes and statuses (`400`/`422`/`415`/`413`).
+/// Naming the offending declared field is left to a future extractor that
+/// can tell declared names from input.
 pub fn json_rejection_to_canonical(rejection: &JsonRejection) -> CanonicalError {
     let code = json_rejection_code(rejection);
-    // `.status()` / `.body_text()` are inherent on every axum rejection
-    // type (incl. nested composites, e.g. `BytesRejection`'s own
-    // `LengthLimitError`/`UnknownBodyError`) - resolves to axum's own
-    // intended status per failure kind with no variant matching needed
-    // for the status itself.
-    rejection_to_canonical(
-        "body",
-        code,
-        rejection.status().as_u16(),
-        rejection.body_text(),
-    )
+    // `.status()` is inherent on every axum rejection type (incl. nested
+    // composites, e.g. `BytesRejection`'s own `LengthLimitError`) - axum's
+    // own intended status per failure kind with no variant matching needed.
+    let status = rejection.status();
+    let description = match rejection {
+        JsonRejection::JsonSyntaxError(_) => JSON_SYNTAX_DESCRIPTION,
+        JsonRejection::JsonDataError(_) => JSON_DATA_DESCRIPTION,
+        JsonRejection::MissingJsonContentType(_) => JSON_CONTENT_TYPE_DESCRIPTION,
+        JsonRejection::BytesRejection(_) if status == StatusCode::PAYLOAD_TOO_LARGE => {
+            BODY_TOO_LARGE_DESCRIPTION
+        }
+        JsonRejection::BytesRejection(_) => BODY_READ_DESCRIPTION,
+        _ => UNCLASSIFIED_DESCRIPTION,
+    };
+    rejection_to_canonical("body", code, status.as_u16(), description.to_owned())
 }
 
 /// Hard cap on how many characters of a rejection's raw message ever reach
