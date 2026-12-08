@@ -33,7 +33,24 @@ use std::sync::OnceLock;
 /// patch family of a given macOS major (`13.x`, `14.x`, `15.x`), so a
 /// patch-version bump on the deployment host does not invalidate the
 /// claim — only a major-version bump does.
-pub const SUPPORTED_OE_MACOS_MAJOR: &[u32] = &[12, 13, 14, 15, 26];
+///
+/// Only majors with an issued FIPS 140-3 certificate for the user-space
+/// module belong here (Apple silicon / Intel):
+///
+/// | macOS | Module | Certificates |
+/// |---|---|---|
+/// | 12 | v12.0 | #4817 (historical) / #4951 |
+/// | 13 | v13.0 | #5065 / #5348 |
+/// | 14 | v14.0 | #5216 / #5201 |
+/// | 15 | 18.3 | #5184 / #5217 |
+///
+/// The list does not distinguish CPU types: macOS 12 stays for Intel
+/// (#4951), although the Apple silicon certificate #4817 is historical.
+///
+/// macOS 26 is not listed: Apple shows "Apple Corecrypto Module OS 26" as
+/// "Review" with no certificate (#5676). Add 26 when the certificate is
+/// issued, and drop `CF_GEARS_FIPS_OE_OVERRIDE` from the macOS CI jobs.
+pub const SUPPORTED_OE_MACOS_MAJOR: &[u32] = &[12, 13, 14, 15];
 
 /// Environment variable that, when set to a non-empty value other than
 /// `"0"`, forces [`fips_witness_ok`] to return `true` on a macOS major

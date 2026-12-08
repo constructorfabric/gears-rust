@@ -152,16 +152,18 @@ fn compute_fips_witness_returns_false_on_parse_failed() {
     assert!(compute_fips_witness(&err, true));
 }
 
-/// On a healthy macOS dev/CI host (major ∈ [`SUPPORTED_OE_MACOS_MAJOR`])
-/// the cached witness must report `true`. If this test
-/// flips, either the OE whitelist needs extending for a new macOS
-/// release, or the host running CI has rolled past Apple's currently
-/// published cert OE.
+/// On a healthy macOS dev/CI host (major ∈ [`SUPPORTED_OE_MACOS_MAJOR`],
+/// or `CF_GEARS_FIPS_OE_OVERRIDE=1`) the cached witness must report
+/// `true`. If this test flips, the host has rolled past Apple's currently
+/// published cert OE. Add the major to the whitelist only once its
+/// certificate is issued; until then run with the override (the macOS CI
+/// jobs do, because `macos-latest` is macOS 26, see #5676).
 #[test]
 fn fips_witness_ok_on_supported_host() {
     assert!(
         fips_witness_ok(),
         "fips_witness_ok() returned false on the host — check \
-         SUPPORTED_OE_MACOS_MAJOR vs. the running macOS major"
+         SUPPORTED_OE_MACOS_MAJOR vs. the running macOS major, or set \
+         CF_GEARS_FIPS_OE_OVERRIDE=1 on an uncertified macOS major"
     );
 }
