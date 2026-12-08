@@ -1,0 +1,37 @@
+{
+  "$id": "gts://gts.cf.core.settings.setting_type.v2~cf.bss.pricing.offered_currencies.v1~",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Offered currencies",
+  "description": "The currencies a new price book may be created in.",
+  "allOf": [
+    {
+      "$ref": "gts://gts.cf.core.settings.setting_type.v2~"
+    }
+  ],
+  "properties": {
+    "value": {
+      "type": "object",
+      "required": [
+        "currencies"
+      ],
+      "properties": {
+        "currencies": {
+          "description": "Three-letter currency codes, each once. Empty means any currency.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Z]{3}$"
+          },
+          "uniqueItems": true,
+          "default": []
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "x-gts-traits": {
+    "scope_class": "local",
+    "data_classification": "public",
+    "requires_step_up": true
+  }
+}

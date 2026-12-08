@@ -500,6 +500,21 @@ pub fn unavailable() -> CanonicalError {
         .with_detail("REGISTRY_UNAVAILABLE: Products reference registry is unavailable")
         .create()
 }
+/// The tenant settings could not be read: the cause reaches the log, the caller sees only 503
+/// `SETTINGS_UNAVAILABLE`.
+pub fn settings_unavailable(
+    error: &crate::domain::tenant_settings::SettingsUnavailable,
+) -> CanonicalError {
+    tracing::warn!(
+        status = error.status,
+        cause = %error.detail,
+        diagnostic = error.diagnostic.as_deref().unwrap_or_default(),
+        "pricing: the tenant settings could not be read from the Settings Service"
+    );
+    CanonicalError::service_unavailable()
+        .with_detail("SETTINGS_UNAVAILABLE: the tenant pricing settings are unavailable")
+        .create()
+}
 /// A 400 problem that names the unit's current generation for the reviewer's client.
 #[must_use]
 pub fn generation_problem(code: &str, generation: i32) -> toolkit::api::canonical_prelude::Problem {
@@ -934,44 +949,4 @@ pub fn revalidate_header() -> toolkit::api::operation_builder::ResponseHeaderSpe
         "private, no-cache",
         ResponseHeaderType::String,
     )
-}
-/// `If-None-Match` on a single document that keeps its strong version tag (D-518): the tag a
-/// `PUT` sends back as `If-Match`, compared here by weak comparison.
-#[must_use]
-pub fn if_none_match_version() -> toolkit::api::operation_builder::ParamSpec {
-    toolkit::api::operation_builder::ParamSpec::header("If-None-Match")
-        .required(false)
-        .description("The ETag of an earlier read, or *. A match is 304.")
-}
-/// D-518: a single document revalidates on its strong version tag. `answer` is the read's 200
-/// with that `ETag`. It gains `Cache-Control: private, no-cache`, and it becomes a 304 with an
-/// empty body, the same `ETag` and that `Cache-Control` when an `If-None-Match` of `request`
-/// matches the tag by weak comparison. Any other answer passes through untouched.
-#[must_use]
-pub fn revalidate_version(request: &HeaderMap, mut answer: Response) -> Response {
-    use axum::http::{HeaderValue, header};
-    use bss_rest::conditional_get::{PRIVATE_REVALIDATE, matches_if_none_match};
-    if answer.status() != StatusCode::OK {
-        return answer;
-    }
-    let cache = HeaderValue::from_static(PRIVATE_REVALIDATE.cache_control);
-    answer
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, cache.clone());
-    let Some(tag) = answer.headers().get(header::ETAG).cloned() else {
-        return answer;
-    };
-    let matched = request
-        .get_all(header::IF_NONE_MATCH)
-        .iter()
-        .any(|candidate| matches_if_none_match(Some(candidate), &tag));
-    if !matched {
-        return answer;
-    }
-    let mut not_modified = Response::new(axum::body::Body::empty());
-    *not_modified.status_mut() = StatusCode::NOT_MODIFIED;
-    let headers = not_modified.headers_mut();
-    headers.insert(header::ETAG, tag);
-    headers.insert(header::CACHE_CONTROL, cache);
-    not_modified
 }
