@@ -106,7 +106,7 @@ async def test_malformed_json_body_returns_problem_not_plain_text(base_url, auth
                 "resource_type": "gts.cf.core.http.request.v1~",
                 "field_violations": [{
                     "field": "body",
-                    "description": "Failed to parse the request body as JSON: key must be a string at line 1 column 2",
+                    "description": "request body is not valid JSON",
                     "reason": "json_syntax_error",
                 }],
             },
@@ -136,7 +136,7 @@ async def test_malformed_json_body_on_update_user(base_url, auth_headers, existi
                 "resource_type": "gts.cf.core.http.request.v1~",
                 "field_violations": [{
                     "field": "body",
-                    "description": "Failed to parse the request body as JSON: key must be a string at line 1 column 2",
+                    "description": "request body is not valid JSON",
                     "reason": "json_syntax_error",
                 }],
             },
@@ -165,7 +165,7 @@ async def test_malformed_json_body_on_create_city(base_url, auth_headers):
                 "resource_type": "gts.cf.core.http.request.v1~",
                 "field_violations": [{
                     "field": "body",
-                    "description": "Failed to parse the request body as JSON: key must be a string at line 1 column 2",
+                    "description": "request body is not valid JSON",
                     "reason": "json_syntax_error",
                 }],
             },
@@ -194,7 +194,7 @@ async def test_malformed_json_body_on_put_user_address(base_url, auth_headers, e
                 "resource_type": "gts.cf.core.http.request.v1~",
                 "field_violations": [{
                     "field": "body",
-                    "description": "Failed to parse the request body as JSON: key must be a string at line 1 column 2",
+                    "description": "request body is not valid JSON",
                     "reason": "json_syntax_error",
                 }],
             },
@@ -224,7 +224,7 @@ async def test_wrong_field_type_returns_422(base_url, auth_headers):
                 "resource_type": "gts.cf.core.http.request.v1~",
                 "field_violations": [{
                     "field": "body",
-                    "description": "Failed to deserialize the JSON body into the target type: tenant_id: UUID parsing failed: invalid character: found `n` at 0 at line 1 column 25",
+                    "description": "request body does not match the expected JSON schema",
                     "reason": "invalid_json_body",
                 }],
             },
@@ -255,7 +255,7 @@ async def test_missing_required_field_returns_422(base_url, auth_headers):
                 "resource_type": "gts.cf.core.http.request.v1~",
                 "field_violations": [{
                     "field": "body",
-                    "description": "Failed to deserialize the JSON body into the target type: missing field `display_name` at line 1 column 70",
+                    "description": "request body does not match the expected JSON schema",
                     "reason": "invalid_json_body",
                 }],
             },

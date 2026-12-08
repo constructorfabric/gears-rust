@@ -102,7 +102,11 @@ async fn client() -> PaymentApiGrpcClient {
 fn assert_timed_out(what: &str, err: &CanonicalError) {
     let text = format!("{err:?}");
     assert!(
-        text.contains(&format!("timeout after {CALL_TIMEOUT:?}")),
+        matches!(err, CanonicalError::DeadlineExceeded { .. }),
+        "{what}: a transport deadline is DeadlineExceeded, not an internal fault: {text}"
+    );
+    assert!(
+        text.contains(&format!("{CALL_TIMEOUT:?} transport deadline")),
         "{what}: {text}"
     );
 }

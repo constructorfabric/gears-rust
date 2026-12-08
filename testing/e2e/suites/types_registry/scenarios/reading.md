@@ -282,4 +282,4 @@ Repeated keys collapse. The instance returns its own identity. The two absent ke
 
 **When:** POST `:batchResolve` for `person_schema` with `$select=gts_id` as a query parameter, then with an item `if_none_match`.
 
-**Then:** the query returns `400` with an `UNSUPPORTED_QUERY_PARAM` violation of `$select`. The item condition returns `422` with an `invalid_json_body` violation whose description names `if_none_match`.
+**Then:** the query returns `400` with an `UNSUPPORTED_QUERY_PARAM` violation of `$select`. The item condition returns `422` with an `invalid_json_body` violation of `body` and the fixed data-error description (the extractor never names fields or quotes input).
