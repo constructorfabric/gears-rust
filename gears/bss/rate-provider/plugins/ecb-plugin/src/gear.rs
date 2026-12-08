@@ -169,4 +169,66 @@ mod publication_tests {
             .expect_err("an http endpoint is refused before publication");
         assert!(format!("{err:#}").contains("https"), "{err:#}");
     }
+
+    /// The built manifest is the instance with the configured vendor and
+    /// priority, and `init` binds the ECB source under that id; without the
+    /// admitted manifest it binds nothing.
+    #[tokio::test]
+    async fn init_binds_the_source_to_its_admitted_instance() {
+        use std::sync::Arc;
+
+        use bss_ledger_sdk::RateProviderV1;
+        use bss_rate_provider_sdk::RateProviderSourcePluginSpecV1;
+        use bss_rate_provider_sdk::publication::plugin_instance;
+        use tokio_util::sync::CancellationToken;
+        use toolkit::client_hub::ClientScope;
+        use toolkit::{ClientHub, Gear, GearCtx};
+        use uuid::Uuid;
+
+        let config = || {
+            Config(serde_json::json!({
+                "bss-rate-provider-ecb-plugin": {
+                    "config": { "id": "ecb-test", "vendor": "cf.bss", "priority": 150 }
+                }
+            }))
+        };
+        let ctx = |hub: &Arc<ClientHub>| {
+            GearCtx::new(
+                EcbRateProviderPlugin::MODULE_NAME,
+                Uuid::new_v4(),
+                Arc::new(config()),
+                Arc::clone(hub),
+                CancellationToken::new(),
+            )
+        };
+        let expected = plugin_instance::<RateProviderSourcePluginSpecV1>(
+            super::INSTANCE_SEGMENT,
+            "cf.bss",
+            150,
+        )
+        .unwrap();
+        let scope = ClientScope::gts_id(expected.0.as_ref());
+        let manifest = EcbRateProviderPlugin
+            .descriptor()
+            .build_gts_manifest(&config())
+            .expect("the manifest builds");
+        assert_eq!(manifest.documents(), [expected]);
+
+        let hub = Arc::new(ClientHub::new());
+        let err = EcbRateProviderPlugin.init(&ctx(&hub)).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("admitted GTS manifest"),
+            "{err:#}"
+        );
+        assert!(hub.try_get_scoped::<dyn RateProviderV1>(&scope).is_none());
+
+        EcbRateProviderPlugin
+            .init(&ctx(&hub).with_gts_publication_manifest_for_test(Arc::new(manifest)))
+            .await
+            .expect("init with the admitted manifest");
+        let bound = hub
+            .try_get_scoped::<dyn RateProviderV1>(&scope)
+            .expect("the source is bound under its instance id");
+        assert_eq!(bound.provider_id(), "ecb-test");
+    }
 }

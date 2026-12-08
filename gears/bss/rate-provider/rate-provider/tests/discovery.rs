@@ -252,26 +252,21 @@ async fn filters_out_other_vendor_sources() {
 }
 
 #[tokio::test]
-async fn equal_priorities_resolve_the_same_way_whatever_the_registry_order() {
-    // Registry list order is not a stable contract, so if it decided ties the
-    // provenance written onto financial rows could change between ticks with no
-    // configuration change. The instance-id tiebreak pins it:
-    // "…rate_provider_bank…" sorts before "…rate_provider_ecb…".
+async fn equal_priorities_serve_the_lowest_instance_id() {
+    // The instance-id tiebreak decides which tied source serves:
+    // "…rate_provider_bank…" sorts before "…rate_provider_ecb…". The mock lists in
+    // id order whatever the seeding order, so independence from the registry's
+    // list order is pinned by the `rank_sources` unit tests, not here.
+    let h = setup(
+        &[
+            SourceSpec::ok("ecb", "cf.bss", 100),
+            SourceSpec::ok("bank", "cf.bss", 100),
+        ],
+        "cf.bss",
+    );
     let ctx = SecurityContext::anonymous();
-    for order in [["ecb", "bank"], ["bank", "ecb"]] {
-        let h = setup(
-            &[
-                SourceSpec::ok(order[0], "cf.bss", 100),
-                SourceSpec::ok(order[1], "cf.bss", 100),
-            ],
-            "cf.bss",
-        );
-        let rates = h.provider.fetch_latest(&ctx, &[], "req").await.unwrap();
-        assert_eq!(
-            rates[0].provider, "bank",
-            "registry order {order:?} changed which tied source served"
-        );
-    }
+    let rates = h.provider.fetch_latest(&ctx, &[], "req").await.unwrap();
+    assert_eq!(rates[0].provider, "bank");
 }
 
 #[tokio::test]

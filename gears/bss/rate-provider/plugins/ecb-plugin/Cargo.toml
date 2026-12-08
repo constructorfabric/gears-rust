@@ -46,3 +46,7 @@ quick-xml = { workspace = true }
 tokio = { workspace = true }
 # In-process HTTP server for the integration test.
 axum = { workspace = true }
+# `init` over an admitted manifest (`with_gts_publication_manifest_for_test`).
+toolkit = { workspace = true, features = ["test-support"] }
+tokio-util = { workspace = true }
+uuid = { workspace = true }

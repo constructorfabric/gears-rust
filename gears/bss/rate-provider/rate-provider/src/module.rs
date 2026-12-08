@@ -116,3 +116,80 @@ mod gts_id_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod init_tests {
+    use std::sync::Arc;
+
+    use bss_ledger_sdk::{RateProviderPluginSpecV1, RateProviderV1};
+    use bss_rate_provider_sdk::publication::plugin_instance;
+    use tokio_util::sync::CancellationToken;
+    use toolkit::client_hub::ClientScope;
+    use toolkit::config::ConfigProvider;
+    use toolkit::gts_publication::GtsPublicationCapability as _;
+    use toolkit::{ClientHub, Gear, GearCtx};
+    use uuid::Uuid;
+
+    use super::{BssRateProviderGear, INSTANCE_SEGMENT};
+
+    struct Config(serde_json::Value);
+
+    impl ConfigProvider for Config {
+        fn get_gear_config(&self, gear: &str) -> Option<&serde_json::Value> {
+            self.0.get(gear)
+        }
+    }
+
+    fn config() -> Config {
+        Config(serde_json::json!({
+            "bss-rate-provider": { "config": {
+                "id": "fx-composite", "vendor": "cf.bss", "priority": 30, "source_vendor": "cf.bss",
+            } }
+        }))
+    }
+
+    fn ctx(hub: &Arc<ClientHub>) -> GearCtx {
+        GearCtx::new(
+            BssRateProviderGear::MODULE_NAME,
+            Uuid::new_v4(),
+            Arc::new(config()),
+            Arc::clone(hub),
+            CancellationToken::new(),
+        )
+    }
+
+    /// The built manifest carries the composite instance with the configured
+    /// vendor and priority, and `init` binds the composite under that id; without
+    /// the admitted manifest it binds nothing.
+    #[tokio::test]
+    async fn init_binds_the_composite_to_its_admitted_instance() {
+        let expected =
+            plugin_instance::<RateProviderPluginSpecV1>(INSTANCE_SEGMENT, "cf.bss", 30).unwrap();
+        let scope = ClientScope::gts_id(expected.0.as_ref());
+        let manifest = BssRateProviderGear
+            .descriptor()
+            .build_gts_manifest(&config())
+            .expect("the manifest builds");
+        assert!(
+            manifest.documents().contains(&expected),
+            "the configured composite instance is published"
+        );
+
+        let hub = Arc::new(ClientHub::new());
+        let err = BssRateProviderGear.init(&ctx(&hub)).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("admitted GTS manifest"),
+            "{err:#}"
+        );
+        assert!(hub.try_get_scoped::<dyn RateProviderV1>(&scope).is_none());
+
+        BssRateProviderGear
+            .init(&ctx(&hub).with_gts_publication_manifest_for_test(Arc::new(manifest)))
+            .await
+            .expect("init with the admitted manifest");
+        let bound = hub
+            .try_get_scoped::<dyn RateProviderV1>(&scope)
+            .expect("the composite is bound under its instance id");
+        assert_eq!(bound.provider_id(), "fx-composite");
+    }
+}

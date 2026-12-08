@@ -49,3 +49,5 @@ tokio-util = { workspace = true }
 serde-saphyr = { workspace = true }
 # Scoped env-var mutation for the `${VAR}`-expansion tests in config_tests.rs.
 temp-env = { workspace = true }
+# `init` over an admitted manifest (`with_gts_publication_manifest_for_test`).
+toolkit = { workspace = true, features = ["test-support"] }

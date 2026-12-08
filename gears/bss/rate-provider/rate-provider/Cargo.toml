@@ -50,7 +50,8 @@ tokio = { workspace = true }
 async-trait = { workspace = true }
 bss-ledger-sdk = { workspace = true }
 bss-rate-provider-sdk = { workspace = true }
-toolkit = { workspace = true }
+# `with_gts_publication_manifest_for_test`: `init` over an admitted manifest.
+toolkit = { workspace = true, features = ["test-support"] }
 toolkit-security = { workspace = true }
 types-registry-sdk = { workspace = true, features = ["test-util"] }
 toolkit-canonical-errors = { workspace = true }

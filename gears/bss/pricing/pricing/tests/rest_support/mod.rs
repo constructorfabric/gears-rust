@@ -149,6 +149,29 @@ impl Harness {
         })
     }
 
+    /// Run `init` with the database, a PDP and `config`, but no admitted
+    /// manifest: the state the runtime never hands a gear whose publication
+    /// was not admitted. Returns the outcome and the hub `init` would publish to.
+    ///
+    /// # Errors
+    /// Migration failure; `init`'s own failure is the returned outcome.
+    pub async fn init_without_manifest(
+        config: serde_json::Value,
+    ) -> anyhow::Result<(anyhow::Result<()>, Arc<toolkit::ClientHub>)> {
+        let db = common::migrated_db().await?;
+        let hub = Arc::new(toolkit::ClientHub::new());
+        hub.register::<dyn authz_resolver_sdk::AuthZResolverApi>(Arc::new(DenyingResolver));
+        let ctx = GearCtx::new(
+            "bss-pricing",
+            Uuid::new_v4(),
+            Arc::new(Config(serde_json::json!({"config": config}))),
+            Arc::clone(&hub),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .with_db(db);
+        Ok((BssPricingGear::default().init(&ctx).await, hub))
+    }
+
     /// Register through the actual gear capability, preserving the host router.
     ///
     /// # Errors

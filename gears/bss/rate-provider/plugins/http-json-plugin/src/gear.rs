@@ -286,4 +286,71 @@ mod init_tests {
             "the error must name the missing field, got: {err}"
         );
     }
+
+    /// The built manifest is the instance with the configured vendor and
+    /// priority, and `init` binds the http-json source under that id; without
+    /// the admitted manifest it binds nothing.
+    #[tokio::test]
+    async fn init_binds_the_source_to_its_admitted_instance() {
+        use bss_ledger_sdk::RateProviderV1;
+        use bss_rate_provider_sdk::RateProviderSourcePluginSpecV1;
+        use bss_rate_provider_sdk::publication::plugin_instance;
+        use toolkit::client_hub::ClientScope;
+        use toolkit::gts_publication::GtsPublicationCapability as _;
+
+        let config = || StaticConfigProvider {
+            root: serde_json::json!({
+                "bss-rate-provider-http-json-plugin": {
+                    "config": {
+                        "id": "bank-x",
+                        "vendor": "cf.bss",
+                        "priority": 210,
+                        "base_url": "https://feed.example/rates",
+                        "mapping": { "base": "EUR", "rates": "rates", "rate": "value", "as_of": "date" },
+                    }
+                }
+            }),
+        };
+        let ctx = |hub: &Arc<ClientHub>| {
+            GearCtx::new(
+                HttpJsonRateProviderPlugin::MODULE_NAME,
+                Uuid::new_v4(),
+                Arc::new(config()),
+                Arc::clone(hub),
+                CancellationToken::new(),
+            )
+        };
+        let expected = plugin_instance::<RateProviderSourcePluginSpecV1>(
+            super::INSTANCE_SEGMENT,
+            "cf.bss",
+            210,
+        )
+        .unwrap();
+        let scope = ClientScope::gts_id(expected.0.as_ref());
+        let manifest = HttpJsonRateProviderPlugin
+            .descriptor()
+            .build_gts_manifest(&config())
+            .expect("the manifest builds");
+        assert_eq!(manifest.documents(), [expected]);
+
+        let hub = Arc::new(ClientHub::new());
+        let err = HttpJsonRateProviderPlugin
+            .init(&ctx(&hub))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("admitted GTS manifest"),
+            "{err:#}"
+        );
+        assert!(hub.try_get_scoped::<dyn RateProviderV1>(&scope).is_none());
+
+        HttpJsonRateProviderPlugin
+            .init(&ctx(&hub).with_gts_publication_manifest_for_test(Arc::new(manifest)))
+            .await
+            .expect("init with the admitted manifest");
+        let bound = hub
+            .try_get_scoped::<dyn RateProviderV1>(&scope)
+            .expect("the source is bound under its instance id");
+        assert_eq!(bound.provider_id(), "bank-x");
+    }
 }

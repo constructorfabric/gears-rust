@@ -1798,3 +1798,7 @@ impl RestApiCapability for BssLedgerGear {
 #[cfg(test)]
 #[path = "module_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "module_init_tests.rs"]
+mod init_tests;

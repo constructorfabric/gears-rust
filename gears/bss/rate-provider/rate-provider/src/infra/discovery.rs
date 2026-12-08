@@ -124,13 +124,7 @@ impl DiscoveringRateProvider {
 
         let scan = self.select_matching_sources(&instances);
         let mut chosen = scan.chosen;
-        // Instance id as the secondary key, so equal priorities do not fall back
-        // to whatever order `list_instances` happened to return.
-        chosen.sort_by(|a, b| {
-            a.priority
-                .cmp(&b.priority)
-                .then_with(|| a.instance_id.cmp(&b.instance_id))
-        });
+        rank_sources(&mut chosen);
         warn_on_duplicate_priorities(&chosen);
 
         let sources: Vec<Arc<dyn RateProviderV1>> = chosen.into_iter().map(|c| c.client).collect();
@@ -298,6 +292,17 @@ fn no_sources_message(
     }
 }
 
+/// Order `chosen` into the fallback chain: by `priority`, then by instance id,
+/// so equal priorities do not fall back to whatever order `list_instances`
+/// happened to return.
+fn rank_sources(chosen: &mut [ChosenSource]) {
+    chosen.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| a.instance_id.cmp(&b.instance_id))
+    });
+}
+
 /// A duplicate `priority` doesn't fail discovery — the instance-id tiebreak keeps
 /// the order deterministic — but it is logged, because which tied source serves is
 /// then decided by an id nobody chose for that purpose. `chosen` must already be
@@ -343,3 +348,7 @@ impl RateProviderV1 for DiscoveringRateProvider {
         self.discover().await?.health(ctx, request_id).await
     }
 }
+
+#[cfg(test)]
+#[path = "discovery_tests.rs"]
+mod tests;
