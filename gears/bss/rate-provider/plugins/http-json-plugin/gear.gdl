@@ -4,14 +4,15 @@ gdl_version = "1.0"
 #
 # Gearbox product metadata for the HTTP-JSON Rate Source Plugin.
 #
-# Projected from #[toolkit::gear]: id, colocated_deps (types-registry).
+# Projected from #[toolkit::gear]: id. It publishes its plugin instance with
+# `gts_publication(entities = ..)`; it declares no registry dependency.
 #
 # A source plugin for bss-rate-provider, declared by `implements`: the spec its
 # instances register under, which bss-rate-provider declares as its point. No
 # `sdk` -- the rate-provider SDK and its GTS types are bss-rate-provider's.
 
 gear(
-    deps = ["types-registry"],
+    deps = [],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/bss/rate-provider/plugins/http-json-plugin"),
     maturity = "preview",
     name = "HTTP-JSON Rate Source Plugin",

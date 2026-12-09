@@ -543,94 +543,6 @@ async fn a_constraint_with_no_owner_tenant_reads_nothing() {
     assert_eq!(refusal(error), (400, METER_VERSION_UNKNOWN.to_owned()));
 }
 
-/// The `TypesRegistryClient` the gear's init registers its authz labels with; nothing else is asked of it.
-struct Accepting;
-#[async_trait]
-impl types_registry_sdk::TypesRegistryClient for Accepting {
-    async fn register(
-        &self,
-        _entities: Vec<Value>,
-    ) -> Result<Vec<types_registry_sdk::RegisterResult>, CanonicalError> {
-        Ok(Vec::new())
-    }
-    async fn register_type_schemas(
-        &self,
-        _type_schemas: Vec<Value>,
-    ) -> Result<Vec<types_registry_sdk::RegisterResult>, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_type_schema(
-        &self,
-        _type_id: &str,
-    ) -> Result<types_registry_sdk::GtsTypeSchema, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_type_schema_by_uuid(
-        &self,
-        _type_uuid: Uuid,
-    ) -> Result<types_registry_sdk::GtsTypeSchema, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_type_schemas(
-        &self,
-        _type_ids: Vec<String>,
-    ) -> std::collections::HashMap<String, Result<types_registry_sdk::GtsTypeSchema, CanonicalError>>
-    {
-        std::collections::HashMap::new()
-    }
-    async fn get_type_schemas_by_uuid(
-        &self,
-        _type_uuids: Vec<Uuid>,
-    ) -> std::collections::HashMap<Uuid, Result<types_registry_sdk::GtsTypeSchema, CanonicalError>>
-    {
-        std::collections::HashMap::new()
-    }
-    async fn list_type_schemas(
-        &self,
-        _query: types_registry_sdk::TypeSchemaQuery,
-    ) -> Result<Vec<types_registry_sdk::GtsTypeSchema>, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn register_instances(
-        &self,
-        _instances: Vec<Value>,
-    ) -> Result<Vec<types_registry_sdk::RegisterResult>, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_instance(
-        &self,
-        _id: &str,
-    ) -> Result<types_registry_sdk::GtsInstance, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_instance_by_uuid(
-        &self,
-        _uuid: Uuid,
-    ) -> Result<types_registry_sdk::GtsInstance, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_instances(
-        &self,
-        _ids: Vec<String>,
-    ) -> std::collections::HashMap<String, Result<types_registry_sdk::GtsInstance, CanonicalError>>
-    {
-        std::collections::HashMap::new()
-    }
-    async fn get_instances_by_uuid(
-        &self,
-        _uuids: Vec<Uuid>,
-    ) -> std::collections::HashMap<Uuid, Result<types_registry_sdk::GtsInstance, CanonicalError>>
-    {
-        std::collections::HashMap::new()
-    }
-    async fn list_instances(
-        &self,
-        _query: types_registry_sdk::InstanceQuery,
-    ) -> Result<Vec<types_registry_sdk::GtsInstance>, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-}
-
 /// Decision 6: after the gear's own init, the hub's one `dyn UsageMeterSemanticsV1` is Products' dispatcher over the
 /// gear's database: it answers a derived meter of that database from its store, and a raw meter as an absent provider
 /// would. Before the init nothing answers.
@@ -664,7 +576,6 @@ async fn the_hubs_meter_semantics_is_products_dispatcher_after_the_gears_init() 
     hub.register::<dyn AuthZResolverApi>(Arc::new(Spanning {
         tenants: vec![tenant],
     }));
-    hub.register::<dyn types_registry_sdk::TypesRegistryClient>(Arc::new(Accepting));
     assert!(hub.get::<dyn UsageMeterSemanticsV1>().is_err());
     let ctx = toolkit::GearCtx::new(
         "bss-products",
@@ -674,6 +585,27 @@ async fn the_hubs_meter_semantics_is_products_dispatcher_after_the_gears_init() 
         tokio_util::sync::CancellationToken::new(),
     )
     .with_db(toolkit_db::DBProvider::new(db));
+    // Without the admitted manifest init refuses before it provides anything.
+    let refused = crate::gear::BssProductsGear::default()
+        .init(&ctx)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("GTS declarations must be admitted before init"),
+        "{refused:#}"
+    );
+    assert!(
+        hub.get::<dyn bss_pricing_sdk::product_catalog::ProductCatalogClientV1>()
+            .is_err()
+    );
+    assert!(hub.get::<dyn UsageMeterSemanticsV1>().is_err());
+    let ctx = ctx
+        // The manifest the runtime would have published, and admitted, before `init`.
+        .with_gts_publication_manifest_for_test(Arc::new(
+            toolkit::gts_publication::GtsPublicationCapability::descriptor(&gear)
+                .build_gts_manifest(&NoConfig)
+                .unwrap(),
+        ));
     gear.init(&ctx).await.unwrap();
     seed(
         &dsn,

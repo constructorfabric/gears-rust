@@ -98,7 +98,7 @@ axum = { workspace = true }
 # `#[toolkit_macros::api_dto(...)]`'s expansion needs the crate as a direct
 # dependency wherever REST DTOs land; taken now, alongside `axum`, because the
 # `rest` capability is declared in this slice even though no DTO exists yet.
-utoipa = { workspace = true }
+utoipa = { workspace = true, features = ["time"] }
 # Required as a direct dep by the `#[resource_error(...)]` macro expansion
 # Phase 4's error mapping will use, matching the sibling pricing gear's
 # manifest comment.
@@ -111,11 +111,12 @@ arc-swap = { workspace = true }
 # implementation is referenced through the macro expansion only; the SDK crate
 # is the contract `init()` resolves from `ClientHub`.
 authz-resolver = { workspace = true }
-# The two gears the registry orders this one after: their clients are read at init.
-types-registry = { workspace = true }
+# The gear the registry orders this one after: its client is read at init.
 usage-collector = { workspace = true }
 authz-resolver-sdk = { workspace = true }
-types-registry-sdk = { workspace = true }
+# `gts_publication(...)` publishes through the registry SDK's publisher, over
+# the platform client (local when co-located, REST otherwise).
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 usage-collector-sdk = { workspace = true }
 # `SecurityContext`, `AccessScope` and `pep_properties` — `crate::authz::access_scope`'s
 # own signature, matching the sibling ledger and pricing gears' manifests.
@@ -150,6 +151,9 @@ toolkit-http = { workspace = true }
 secrecy = { workspace = true }
 
 [dev-dependencies]
+# `GearCtx::with_gts_publication_manifest_for_test`: init runs over the manifest
+# the runtime would have admitted.
+toolkit = { workspace = true, features = ["db", "test-support"] }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 bss-pricing = { workspace = true }
 # The approvals inbox over this gear and pricing in one process (P-D-250): the facade's own router.

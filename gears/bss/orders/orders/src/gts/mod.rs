@@ -5,18 +5,27 @@ pub use permissions::{ORDER, PERMISSIONS, Permission};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use toolkit_gts::gts_id;
+use types_registry_sdk::GtsId;
+
+/// The only JSON Schema dialect the managed registry admits.
+const DRAFT_07: &str = "http://json-schema.org/draft-07/schema#";
 
 fn entities() -> Vec<Value> {
     let mut schemas: BTreeSet<&str> = PERMISSIONS.iter().map(|p| p.resource).collect();
     schemas.insert(gts_id!("cf.bss.orders.err.v1~"));
     schemas.extend(Reason::ALL.iter().map(|r| r.mapping().gts_id));
-    let mut values: Vec<Value> = schemas.into_iter().map(|id| json!({
-        "$id": format!("gts://{id}"), "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object", "title": id,
-    })).collect();
+    let mut values: Vec<Value> = schemas
+        .into_iter()
+        .map(|id| {
+            json!({
+                "$id": format!("gts://{id}"), "$schema": DRAFT_07,
+                "type": "object", "title": id,
+            })
+        })
+        .collect();
     values.push(json!({
         "$id": format!("gts://{}", gts_id!("cf.bss.orders.category.v1~")),
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$schema": DRAFT_07,
         "type": "object", "required": ["id"],
         "properties": {"id": {"type": "string"}},
     }));
@@ -36,10 +45,27 @@ fn entities() -> Vec<Value> {
     values
 }
 
-/// Every entity Orders registers at init, exposed for the registry-commit test.
-#[cfg(test)]
-pub(crate) fn registration_entities() -> Vec<Value> {
+/// The resource, error, reason and category types and the category and permission instances,
+/// keyed by GTS id: the config-free part of the `bss-orders` publication that the runtime admits
+/// before `init`. The event contract is not among them: it is declared to the crate's collector
+/// (`crate::infra::events::schema`).
+///
+/// # Errors
+/// An entity without a valid GTS id.
+pub fn publication_entities() -> anyhow::Result<Vec<(GtsId, Value)>> {
     entities()
+        .into_iter()
+        .map(|entity| {
+            let id = entity
+                .get("$id")
+                .or_else(|| entity.get("id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("Orders entity without an id: {entity}"))?;
+            let id = GtsId::try_new(id.trim_start_matches("gts://"))
+                .map_err(|e| anyhow::anyhow!("Orders entity id {id}: {e}"))?;
+            Ok((id, entity))
+        })
+        .collect()
 }
 
 /// Validate static operation/reason/permission declarations before publishing the SDK provider.
@@ -88,42 +114,6 @@ pub fn validate_catalog() -> anyhow::Result<()> {
     anyhow::ensure!(
         crate::infra::storage::TABLE_PREFIX == "bss_orders__",
         "Orders table namespace mismatch"
-    );
-    Ok(())
-}
-
-/// Register the Orders resource, error, reason and category types and the category and permission
-/// instances with the types registry; the event contract is not among them (it is a GTS inventory
-/// entry set, see `crate::infra::events::schema`).
-/// Fails unless each one is accepted exactly once.
-pub(crate) async fn register(
-    registry: &dyn types_registry_sdk::TypesRegistryClient,
-) -> anyhow::Result<()> {
-    let entities = entities();
-    let expected: BTreeSet<String> = entities
-        .iter()
-        .filter_map(|v| v.get("$id").or_else(|| v.get("id")).and_then(Value::as_str))
-        .map(|s| s.trim_start_matches("gts://").to_owned())
-        .collect();
-    let results = registry.register(entities).await?;
-    let mut actual = BTreeSet::new();
-    for result in results {
-        match result {
-            types_registry_sdk::RegisterResult::Ok { gts_id } => {
-                anyhow::ensure!(
-                    actual.insert(gts_id),
-                    "duplicate Orders schema registration result"
-                );
-            }
-            types_registry_sdk::RegisterResult::Err { gts_id, error } => {
-                let attempted = gts_id.as_deref().unwrap_or("<unknown>");
-                anyhow::bail!("Orders schema registration refused {attempted}: {error}")
-            }
-        }
-    }
-    anyhow::ensure!(
-        actual == expected,
-        "incomplete Orders schema registration response"
     );
     Ok(())
 }

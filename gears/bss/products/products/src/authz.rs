@@ -259,7 +259,7 @@ pub const CONSTRAINT_COMPILATION_FAILED: &str = "constraint_compilation_failed";
 fn authz_type_schema_json(gts_id: &str, title: &str) -> serde_json::Value {
     serde_json::json!({
         "$id": format!("gts://{gts_id}"),
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$schema": "http://json-schema.org/draft-07/schema#",
         "title": title,
         "type": "object",
     })
@@ -267,11 +267,12 @@ fn authz_type_schema_json(gts_id: &str, title: &str) -> serde_json::Value {
 
 /// Stub type-schemas for every authz label ([`labels::ALL`]). The platform
 /// RBAC role-definition validator resolves a rule's `target_type` through the
-/// types-registry, so registering these lets a custom catalog role target
+/// types-registry, so publishing these lets a custom catalog role target
 /// this gear's authz labels.
 ///
-/// **Registered from `Gear::init`** (P-D-204): a refused
-/// registration fails the boot, as in the sibling pricing gear.
+/// **Published with the gear's declarations before `init`** (P-D-204): the
+/// runtime admits them ahead of the application group, and a refused document
+/// fails the boot, as in the sibling pricing gear.
 #[must_use]
 pub fn authz_label_type_schemas() -> Vec<serde_json::Value> {
     labels::ALL

@@ -19,11 +19,9 @@ workspace = true
 bss-rate-provider-sdk = { workspace = true }
 # The RateProviderV1 contract + the composite-plugin GTS spec the ledger discovers.
 bss-ledger-sdk = { workspace = true }
-# Plugin discovery + registration.
-types-registry-sdk = { workspace = true }
-# The `deps = [types_registry]` gear-macro edge re-exports `::types_registry`, so
-# the gear crate must be a direct dependency (init-ordering; not used in code).
-types-registry = { workspace = true }
+# Plugin discovery through the consumed `PlatformTypesRegistryApi`, and the
+# publisher `gts_publication(...)` uses (local when co-located, REST otherwise).
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 # Gear macro, GearCtx, ClientHub/ClientScope, gts::PluginV1, config.
 toolkit = { workspace = true }
 # `#[domain_model]` on the domain-layer composite (DE0309 requires it, and it
@@ -52,6 +50,22 @@ tokio = { workspace = true }
 async-trait = { workspace = true }
 bss-ledger-sdk = { workspace = true }
 bss-rate-provider-sdk = { workspace = true }
-toolkit = { workspace = true }
+# `with_gts_publication_manifest_for_test`: `init` over an admitted manifest.
+toolkit = { workspace = true, features = ["test-support"] }
 toolkit-security = { workspace = true }
 types-registry-sdk = { workspace = true, features = ["test-util"] }
+toolkit-canonical-errors = { workspace = true }
+# `tests/gts_publication.rs`: the rate-provider family's manifests, and the
+# ledger's that owns the composite-plugin spec, admitted by the real registry
+# over an isolated in-memory database.
+types-registry = { package = "cf-gears-types-registry", path = "../../../system/types-registry/types-registry" }
+bss-ledger = { package = "cf-gears-bss-ledger", path = "../../ledger/ledger" }
+bss-rate-provider-ecb-plugin = { package = "cf-gears-bss-rate-provider-ecb-plugin", path = "../plugins/ecb-plugin" }
+bss-rate-provider-http-json-plugin = { package = "cf-gears-bss-rate-provider-http-json-plugin", path = "../plugins/http-json-plugin" }
+toolkit-db = { workspace = true, features = ["sqlite"] }
+toolkit-gts = { workspace = true }
+sea-orm-migration = { workspace = true }
+tokio-util = { workspace = true }
+uuid = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }

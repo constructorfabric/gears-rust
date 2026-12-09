@@ -6,7 +6,8 @@
     reason = "the gts_instance! expansion carries the GTS id as a string literal; de0901 is a dylint lint plain rustc does not know"
 )]
 use crate::authz::{actions, labels};
-use toolkit_gts::{AuthzPermissionV1, gts_instance};
+use toolkit_gts::AuthzPermissionV1;
+use toolkit_gts::local::gts_instance;
 
 gts_instance! {
     #[gts_static(PRICE_BOOK_READ)]

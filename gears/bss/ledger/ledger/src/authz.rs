@@ -249,12 +249,12 @@ pub enum AuthzError {
 }
 
 /// Minimal, deterministic type-schema body for an authz label. Key order is
-/// fixed by construction, so a re-registration is byte-identical — the registry
-/// accepts identical duplicates and does not validate body richness.
+/// fixed by construction, so a republication is byte-identical and reconciles
+/// as up to date. Draft-07: the managed registry admits no other dialect.
 fn authz_type_schema_json(gts_id: &str, title: &str) -> serde_json::Value {
     serde_json::json!({
         "$id": format!("gts://{gts_id}"),
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$schema": "http://json-schema.org/draft-07/schema#",
         "title": title,
         "type": "object",
     })

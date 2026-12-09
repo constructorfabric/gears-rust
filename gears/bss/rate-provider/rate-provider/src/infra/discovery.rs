@@ -1,6 +1,6 @@
 //! `DiscoveringRateProvider` — the composite the ledger resolves.
 //!
-//! Lazily discovers the registered source plugins (types-registry instances of
+//! Lazily discovers the published source plugins (types-registry instances of
 //! `RateProviderSourcePluginSpecV1`, filtered by vendor), orders them by
 //! `priority` (lower = tried first), resolves each scoped `RateProviderV1` from
 //! `ClientHub`, and delegates ordered fallback to a [`CompositeRateProvider`].
@@ -11,24 +11,36 @@
 //! Cheap enough to do unconditionally: one `list_instances` call plus N in-memory
 //! `ClientHub` lookups, on a background job that ticks hourly by default and
 //! never runs on the posting path.
+//!
+//! Discovery is the gear's own work, not a caller's read: it lists through the
+//! platform plane (`PlatformTypesRegistryApi`, outbound marker), under a
+//! deadline, whatever context the fetch itself carries.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bss_ledger_sdk::{CurrencyPair, ProviderRate, RateProviderError, RateProviderV1};
 use bss_rate_provider_sdk::RateProviderSourcePluginSpecV1;
 use toolkit::client_hub::{ClientHub, ClientScope};
 use toolkit::gts::PluginV1;
-use toolkit_security::SecurityContext;
-use types_registry_sdk::{GtsInstance, InstanceQuery, TypesRegistryClient};
+use toolkit_security::{PlatformSecurityContext, SecurityContext};
+use types_registry_sdk::{
+    GtsIdPattern, Instance, ListEntitiesRequest, PlatformTypesRegistryApi,
+    PlatformTypesRegistryApiExt,
+};
 
 use crate::domain::composite::CompositeRateProvider;
+
+/// Default budget for the registry listing of one discovery pass.
+pub const DEFAULT_DISCOVERY_DEADLINE: Duration = Duration::from_secs(10);
 
 /// A `RateProviderV1` that composes the discovered source plugins on demand.
 pub struct DiscoveringRateProvider {
     hub: Arc<ClientHub>,
     source_vendor: String,
     id: String,
+    deadline: Duration,
 }
 
 /// A source that will take part in the fallback chain.
@@ -62,7 +74,15 @@ impl DiscoveringRateProvider {
             hub,
             source_vendor,
             id,
+            deadline: DEFAULT_DISCOVERY_DEADLINE,
         }
+    }
+
+    /// Override the budget one discovery listing may take.
+    #[must_use]
+    pub const fn with_deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = deadline;
+        self
     }
 
     /// Discover source plugins from types-registry, order by priority, and build
@@ -74,25 +94,37 @@ impl DiscoveringRateProvider {
     async fn discover(&self) -> Result<CompositeRateProvider, RateProviderError> {
         let registry = self
             .hub
-            .get::<dyn TypesRegistryClient>()
+            .get::<dyn PlatformTypesRegistryApi>()
             .map_err(|e| RateProviderError::Internal(format!("types-registry unavailable: {e}")))?;
-        let type_id = RateProviderSourcePluginSpecV1::gts_type_id();
-        let instances = registry
-            .list_instances(InstanceQuery::new().with_pattern(format!("{type_id}*")))
-            .await
-            .map_err(|e| {
-                RateProviderError::Unreachable(format!("list rate-provider source plugins: {e}"))
-            })?;
+        let type_id = RateProviderSourcePluginSpecV1::gts_type_id().to_string();
+        let pattern = GtsIdPattern::try_new(&type_id).map_err(|e| {
+            RateProviderError::Internal(format!("source plugin type pattern {type_id}: {e}"))
+        })?;
+        // A registry that never answers must fail the tick, not stall it.
+        let mut instances = tokio::time::timeout(
+            self.deadline,
+            registry.list_instances(
+                &PlatformSecurityContext::outbound_marker(),
+                ListEntitiesRequest::matching(pattern),
+            ),
+        )
+        .await
+        .map_err(|_elapsed| {
+            RateProviderError::Unreachable(format!(
+                "list rate-provider source plugins: no answer within {:?}",
+                self.deadline
+            ))
+        })?
+        .map_err(|e| {
+            RateProviderError::Unreachable(format!("list rate-provider source plugins: {e}"))
+        })?;
+        // A type id as a pattern also matches every id derived from it; the prefix
+        // filter keeps the result correct against a registry that ignores it.
+        instances.retain(|e| e.id.as_ref().starts_with(&type_id));
 
         let scan = self.select_matching_sources(&instances);
         let mut chosen = scan.chosen;
-        // Instance id as the secondary key, so equal priorities do not fall back
-        // to whatever order `list_instances` happened to return.
-        chosen.sort_by(|a, b| {
-            a.priority
-                .cmp(&b.priority)
-                .then_with(|| a.instance_id.cmp(&b.instance_id))
-        });
+        rank_sources(&mut chosen);
         warn_on_duplicate_priorities(&chosen);
 
         let sources: Vec<Arc<dyn RateProviderV1>> = chosen.into_iter().map(|c| c.client).collect();
@@ -119,7 +151,7 @@ impl DiscoveringRateProvider {
     /// Nothing here is fatal on its own — a malformed instance, a vendor mismatch,
     /// or a vendor match with no scoped client is logged and excluded. `discover`
     /// reports a failure only if that empties the whole set.
-    fn select_matching_sources(&self, instances: &[GtsInstance]) -> SourceScan {
+    fn select_matching_sources(&self, instances: &[Instance]) -> SourceScan {
         let mut chosen = Vec::new();
         let mut excluded_vendors: Vec<String> = Vec::new();
         for inst in instances {
@@ -147,7 +179,7 @@ impl DiscoveringRateProvider {
 
     /// Decide what a single registry instance contributes to the scan, logging
     /// each exclusion at the point it is detected.
-    fn classify(&self, inst: &GtsInstance) -> Candidate {
+    fn classify(&self, inst: &Instance) -> Candidate {
         let Some(spec) = parse_spec(inst) else {
             return Candidate::Excluded;
         };
@@ -163,7 +195,7 @@ impl DiscoveringRateProvider {
     /// A published instance with no client is the partial-registration state a
     /// plugin is briefly in during startup — excluded, not fatal, so a healthy
     /// sibling still serves this tick and the next tick can pick it up.
-    fn resolve_scoped(&self, inst: &GtsInstance, priority: i16) -> Candidate {
+    fn resolve_scoped(&self, inst: &Instance, priority: i16) -> Candidate {
         let scope = ClientScope::gts_id(inst.id.as_ref());
         if let Some(src) = self.hub.try_get_scoped::<dyn RateProviderV1>(&scope) {
             Candidate::Source(priority, src)
@@ -179,8 +211,16 @@ impl DiscoveringRateProvider {
 }
 
 /// Read the instance's typed `PluginV1` envelope, or log and yield `None`.
-fn parse_spec(inst: &GtsInstance) -> Option<PluginV1<RateProviderSourcePluginSpecV1>> {
-    match serde_json::from_value(inst.object.clone()) {
+fn parse_spec(inst: &Instance) -> Option<PluginV1<RateProviderSourcePluginSpecV1>> {
+    let Some(content) = inst.content.as_ref() else {
+        tracing::warn!(
+            instance_id = %inst.id.as_ref(),
+            "bss-rate-provider: source plugin instance listed without content; \
+             excluding it from the fallback chain"
+        );
+        return None;
+    };
+    match serde_json::from_value(content.clone()) {
         Ok(spec) => Some(spec),
         Err(e) => {
             tracing::warn!(
@@ -203,7 +243,7 @@ fn parse_spec(inst: &GtsInstance) -> Option<PluginV1<RateProviderSourcePluginSpe
 /// typo passes every startup check by design — discovery is lazy, so plugin
 /// registration order never has to be enforced — leaving this the only place the
 /// mismatch is visible.
-fn log_vendor_mismatch(inst: &GtsInstance, vendor: &str, expected: &str) {
+fn log_vendor_mismatch(inst: &Instance, vendor: &str, expected: &str) {
     tracing::debug!(
         instance_id = %inst.id.as_ref(),
         vendor,
@@ -252,6 +292,17 @@ fn no_sources_message(
     }
 }
 
+/// Order `chosen` into the fallback chain: by `priority`, then by instance id,
+/// so equal priorities do not fall back to whatever order `list_instances`
+/// happened to return.
+fn rank_sources(chosen: &mut [ChosenSource]) {
+    chosen.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| a.instance_id.cmp(&b.instance_id))
+    });
+}
+
 /// A duplicate `priority` doesn't fail discovery — the instance-id tiebreak keeps
 /// the order deterministic — but it is logged, because which tied source serves is
 /// then decided by an id nobody chose for that purpose. `chosen` must already be
@@ -297,3 +348,7 @@ impl RateProviderV1 for DiscoveringRateProvider {
         self.discover().await?.health(ctx, request_id).await
     }
 }
+
+#[cfg(test)]
+#[path = "discovery_tests.rs"]
+mod tests;

@@ -20,7 +20,7 @@ test-support = []
 
 [dependencies]
 bss-pricing-sdk = { workspace = true }
-utoipa = { workspace = true }
+utoipa = { workspace = true, features = ["time"] }
 toolkit-db-macros = { workspace = true }
 rust_decimal = { workspace = true }
 toolkit-macros = { workspace = true }
@@ -57,8 +57,7 @@ axum = { workspace = true }
 arc-swap = { workspace = true }
 authz-resolver = { workspace = true }
 authz-resolver-sdk = { workspace = true }
-types-registry = { workspace = true }
-types-registry-sdk = { workspace = true }
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 toolkit-security = { workspace = true }
 toolkit-gts = { workspace = true }
 # `gts_instance!`'s expansion references the `gts` crate directly.
@@ -66,6 +65,13 @@ gts = { workspace = true }
 toolkit-canonical-errors = { workspace = true }
 
 [dev-dependencies]
+# `tests/gts_publication.rs`: Pricing's and Products' manifests admitted by the
+# real registry over an isolated database.
+types-registry = { workspace = true }
+bss-products = { package = "cf-gears-bss-products", path = "../../products/products" }
+# `GearCtx::with_gts_publication_manifest_for_test`: init runs over the manifest
+# the runtime would have admitted.
+toolkit = { workspace = true, features = ["db", "test-support"] }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 # Integration tests call `plan_item_repo::insert_as_given`. Cargo unifies this edge with the
 # library under test, so that function is compiled in for `cargo test` and absent from a

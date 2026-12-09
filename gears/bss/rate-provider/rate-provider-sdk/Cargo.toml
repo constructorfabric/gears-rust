@@ -24,11 +24,8 @@ toolkit-gts = { workspace = true }
 gts = { workspace = true }
 # `#[gts_type_schema]` expands to `schemars`-derived JSON-schema code.
 schemars = { workspace = true }
-# GearCtx, ClientHub/ClientScope, gts::PluginV1 re-export — shared plugin-registration
-# + HTTP-client-builder helpers wire straight into a gear's init().
+# ConfigError + gts::PluginV1 re-export for the shared publication helpers.
 toolkit = { workspace = true }
-# Plugin registration (RegisterResult, TypesRegistryClient) for the shared registration helper.
-types-registry-sdk = { workspace = true }
 # Outbound HTTP error type mapped by `error::map_http_error`; shared client builder + fetch helper.
 toolkit-http = { workspace = true, features = ["otel"] }
 # `Uri` for validating a source's `base_url` at gear init. Deliberately the same
@@ -42,7 +39,7 @@ rust_decimal = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-# Error propagation for the shared gear-wiring helpers (registration, HTTP client build).
+# Error propagation for the shared gear-wiring helpers (publication, HTTP client build).
 anyhow = { workspace = true }
 # `OffsetDateTime` arithmetic for the shared publication-time (clock-skew) guard.
 time = { workspace = true }
