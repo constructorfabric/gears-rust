@@ -13,6 +13,8 @@ pub mod models;
 #[cfg(any(feature = "rest-client", feature = "rest-server"))]
 mod paths;
 mod payload;
+#[cfg(any(test, feature = "plugin-discovery"))]
+pub mod plugin_discovery;
 pub mod precondition;
 pub mod publication;
 pub mod reason;
@@ -50,6 +52,8 @@ pub use models::{
 };
 
 pub use payload::CompilePayloadValidatorError;
+#[cfg(any(test, feature = "plugin-discovery"))]
+pub use plugin_discovery::{PluginDiscoveryError, list_plugin_instances, plugin_client};
 pub use publication::{Publication, PublicationError};
 pub use reconciliation::{
     ReconcileOptions, ReconcileOutcome, ReconcilePendingCause, ReconcileReport, ReconcileStop,

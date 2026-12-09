@@ -1,6 +1,7 @@
 // Created: 2026-04-16 by Constructor Tech
 //! GTS schema definitions for the Resource Group type system.
 
+use toolkit_gts::PluginV1;
 use toolkit_gts::gts_id;
 use toolkit_gts::local::gts_type_schema;
 
@@ -63,6 +64,30 @@ pub struct ResourceGroupMembershipV1 {
     #[schemars(with = "String", extend("x-gts-type-ref" = "gts.*"))]
     pub gts_type: gts::GtsTypeId,
 }
+
+/// GTS type definition for membership-guard instances.
+///
+/// A gear that wants a say in which memberships RG admits registers an
+/// instance of this type and a scoped [`crate::MembershipGuardV1`] client
+/// under the same instance id. Every registered instance is consulted on
+/// every membership addition; `vendor` and `priority` are recorded but play
+/// no part in selection. See [`crate::membership_guard`] for the full
+/// contract.
+///
+/// # Instance ID Format
+///
+/// ```text
+/// gts.cf.toolkit.plugins.plugin.v1~cf.core.rg.membership_guard.v1~<vendor>.<package>.<namespace>.<type>.v<MAJOR>
+/// ```
+#[derive(Default)]
+#[gts_type_schema(
+    dir_path = "schemas",
+    base = PluginV1,
+    type_id = gts_id!("cf.toolkit.plugins.plugin.v1~cf.core.rg.membership_guard.v1~"),
+    description = "Resource Group membership guard specification",
+    properties = "",
+)]
+pub struct MembershipGuardSpecV1;
 
 /// GTS type ID of the base group schema, used for group authorization and errors.
 ///

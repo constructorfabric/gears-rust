@@ -75,7 +75,15 @@ fn the_publication_manifest_is_the_sdk_declarations() {
     assert_eq!(manifest.publisher_name(), ResourceGroup::MODULE_NAME);
     assert_eq!(manifest.publisher_version(), env!("CARGO_PKG_VERSION"));
     let ids: Vec<&str> = manifest.documents().iter().map(|(id, _)| id.id()).collect();
-    assert_eq!(ids, [GROUP_TYPE_ID, GROUP_MEMBERSHIP_TYPE_ID]);
+    assert_eq!(
+        ids,
+        [
+            GROUP_TYPE_ID,
+            GROUP_MEMBERSHIP_TYPE_ID,
+            // The membership-guard plugin spec, so guard instances validate.
+            toolkit_gts::gts_id!("cf.toolkit.plugins.plugin.v1~cf.core.rg.membership_guard.v1~"),
+        ]
+    );
 }
 
 /// Without the types registry's tenant API `init` fails closed: RG keeps no

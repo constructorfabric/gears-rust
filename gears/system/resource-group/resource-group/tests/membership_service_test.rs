@@ -569,3 +569,233 @@ async fn list_memberships_unscoped_returns_rows_without_ctx() {
     let count = page.items.iter().filter(|m| m.group_id == group.id).count();
     assert_eq!(count, 1, "seeded membership must be listed");
 }
+
+// ── Membership guards ───────────────────────────────────────────────────
+
+mod guards {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use resource_group::domain::membership_guard::MembershipGuardDispatcher;
+    use resource_group_sdk::MembershipChange;
+    use toolkit_canonical_errors::CanonicalError;
+    use toolkit_security::SecurityContext;
+
+    use super::*;
+
+    /// A dispatcher that records every change it is asked about and answers
+    /// with a fixed verdict.
+    struct StubGuards {
+        verdict: fn() -> Result<(), DomainError>,
+        seen: Mutex<Vec<MembershipChange>>,
+    }
+
+    impl StubGuards {
+        fn new(verdict: fn() -> Result<(), DomainError>) -> Arc<Self> {
+            Arc::new(Self {
+                verdict,
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn seen(&self) -> Vec<MembershipChange> {
+            self.seen.lock().expect("seen lock").clone()
+        }
+    }
+
+    #[async_trait]
+    impl MembershipGuardDispatcher for StubGuards {
+        async fn check(
+            &self,
+            _ctx: &SecurityContext,
+            change: &MembershipChange,
+        ) -> Result<(), DomainError> {
+            self.seen.lock().expect("seen lock").push(change.clone());
+            (self.verdict)()
+        }
+    }
+
+    fn refuse() -> Result<(), DomainError> {
+        Err(DomainError::membership_refused(
+            "PERMISSION_ESCALATION",
+            "user lacks role X",
+        ))
+    }
+
+    fn unavailable() -> Result<(), DomainError> {
+        Err(DomainError::ServiceUnavailable {
+            message: "guard down".to_owned(),
+            retry_after_seconds: None,
+        })
+    }
+
+    #[allow(clippy::unnecessary_wraps)]
+    fn admit() -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    async fn membership_rows(
+        db: &Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+        group_id: Uuid,
+    ) -> usize {
+        let conn = db.conn().expect("db conn");
+        MbrEntity::find()
+            .filter(MbrColumn::GroupId.eq(group_id))
+            .secure()
+            .scope_with(&AccessScope::allow_all())
+            .all(&conn)
+            .await
+            .expect("query membership table")
+            .len()
+    }
+
+    struct Fixture {
+        db: Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+        ctx: SecurityContext,
+        tenant: Uuid,
+        group_id: Uuid,
+        group_type: String,
+        member_type: String,
+    }
+
+    async fn fixture() -> Fixture {
+        let db = test_db().await;
+        let type_svc = common::make_type_service(db.clone());
+        let group_svc = make_group_service(db.clone());
+        let tenant = Uuid::now_v7();
+        let ctx = make_ctx(tenant);
+        let member_type = create_root_type(&type_svc, "mbr").await;
+        let grp_type = create_type_with_memberships(&type_svc, "grp", &[&member_type.code]).await;
+        let group = common::create_root_group(&group_svc, &ctx, &grp_type.code, "G", tenant).await;
+        Fixture {
+            db,
+            ctx,
+            tenant,
+            group_id: group.id,
+            group_type: grp_type.code,
+            member_type: member_type.code,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_admitted_add_is_written_and_the_guard_saw_the_change() {
+        let f = fixture().await;
+        let guards = StubGuards::new(admit);
+        let svc = common::make_membership_service_guarded(f.db.clone(), guards.clone());
+
+        svc.add_membership(&f.ctx, f.group_id, &f.member_type, "res-1")
+            .await
+            .expect("admitted");
+
+        assert_eq!(membership_rows(&f.db, f.group_id).await, 1);
+        assert_eq!(
+            guards.seen(),
+            vec![MembershipChange::Add {
+                tenant_id: f.tenant,
+                group_id: f.group_id,
+                group_type: f.group_type.clone(),
+                resource_type: f.member_type.clone(),
+                resource_id: "res-1".to_owned(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_add_writes_nothing_and_maps_to_403_with_the_reason() {
+        let f = fixture().await;
+        let svc = common::make_membership_service_guarded(f.db.clone(), StubGuards::new(refuse));
+
+        let err = svc
+            .add_membership(&f.ctx, f.group_id, &f.member_type, "res-1")
+            .await
+            .expect_err("the guard refuses");
+
+        assert_eq!(membership_rows(&f.db, f.group_id).await, 0);
+        assert!(
+            matches!(err, DomainError::MembershipRefused { .. }),
+            "{err:?}"
+        );
+        let canonical = CanonicalError::from(err);
+        match &canonical {
+            CanonicalError::PermissionDenied { ctx, detail, .. } => {
+                assert_eq!(ctx.reason, "PERMISSION_ESCALATION");
+                assert!(!detail.contains("role X"), "guard detail leaked: {detail}");
+            }
+            other => panic!("expected PermissionDenied, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_guard_writes_nothing_and_maps_to_503() {
+        let f = fixture().await;
+        let svc =
+            common::make_membership_service_guarded(f.db.clone(), StubGuards::new(unavailable));
+
+        let err = svc
+            .add_membership(&f.ctx, f.group_id, &f.member_type, "res-1")
+            .await
+            .expect_err("the guard cannot decide");
+
+        assert_eq!(membership_rows(&f.db, f.group_id).await, 0);
+        assert!(matches!(
+            CanonicalError::from(err),
+            CanonicalError::ServiceUnavailable { .. }
+        ));
+    }
+
+    /// A refusal carrying `reason`, for the wire-reason tests.
+    fn refuse_with(reason: &'static str) -> impl Fn() -> Result<(), DomainError> {
+        move || Err(DomainError::membership_refused(reason, "detail"))
+    }
+
+    fn wire_reason(err: DomainError) -> String {
+        match CanonicalError::from(err) {
+            CanonicalError::PermissionDenied { ctx, .. } => ctx.reason,
+            other => panic!("expected PermissionDenied, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_stable_guard_reason_reaches_the_wire() {
+        for reason in ["A", "PERMISSION_ESCALATION", "R2_D2"] {
+            assert_eq!(wire_reason(refuse_with(reason)().unwrap_err()), reason);
+        }
+    }
+
+    #[test]
+    fn a_malformed_guard_reason_becomes_access_denied() {
+        let too_long: &'static str = Box::leak("A".repeat(65).into_boxed_str());
+        for reason in [
+            "",
+            "lower_case",
+            "Mixed_Case",
+            "1_LEADING_DIGIT",
+            "_LEADING_UNDERSCORE",
+            "HAS SPACE",
+            "HAS-DASH",
+            too_long,
+        ] {
+            assert_eq!(
+                wire_reason(refuse_with(reason)().unwrap_err()),
+                resource_group_sdk::reason::permission::ACCESS_DENIED,
+                "reason {reason:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn guards_are_not_consulted_for_a_request_that_fails_validation() {
+        let f = fixture().await;
+        let guards = StubGuards::new(admit);
+        let svc = common::make_membership_service_guarded(f.db.clone(), guards.clone());
+
+        svc.add_membership(&f.ctx, f.group_id, &f.member_type, "")
+            .await
+            .expect_err("empty resource id");
+        svc.add_membership(&f.ctx, Uuid::now_v7(), &f.member_type, "res-1")
+            .await
+            .expect_err("unknown group");
+
+        assert!(guards.seen().is_empty());
+    }
+}

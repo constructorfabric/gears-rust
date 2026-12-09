@@ -23,6 +23,8 @@ workspace = true
 default = []
 # In-memory clients and fixtures for consumer tests.
 test-util = ["dep:toolkit"]
+# `discover_plugin_clients`: every instance of a plugin contract with its scoped client.
+plugin-discovery = ["dep:toolkit"]
 # Both REST clients and their private wire DTOs.
 rest-client = ["dep:serde", "dep:toolkit-http", "dep:bytes", "dep:secrecy", "toolkit-contract/rest-client"]
 # The HTTP binding descriptors `#[toolkit::provides(transports = [.., rest])]` validates.
@@ -87,5 +89,8 @@ tracing-subscriber = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 # The test doubles also compile under `cfg(test)` without `test-util`.
 toolkit = { workspace = true }
+# The plugin-discovery tests declare a spec with `gts_type_schema`, whose expansion names these.
+serde = { workspace = true }
+schemars = { workspace = true }
 # The README's examples compile as doctests.
 anyhow = { workspace = true }

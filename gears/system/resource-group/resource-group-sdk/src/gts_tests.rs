@@ -21,12 +21,36 @@ fn default_tenant_uses_the_rg_namespace() {
 }
 
 #[test]
-fn the_base_types_are_this_crates_declarations() {
+fn the_base_types_and_guard_spec_are_this_crates_declarations() {
     let ids: Vec<String> = crate::gts_declarations()
         .into_iter()
         .map(|(id, _)| id)
         .collect();
-    assert_eq!(ids, [BASE, gts_id!("cf.core.rg.group_membership.v1~")]);
+    assert_eq!(
+        ids,
+        [
+            BASE,
+            gts_id!("cf.core.rg.group_membership.v1~"),
+            gts_id!("cf.toolkit.plugins.plugin.v1~cf.core.rg.membership_guard.v1~"),
+        ]
+    );
+}
+
+#[test]
+fn a_membership_guard_instance_builds_under_the_spec_type() {
+    let (id, payload) = toolkit_gts::PluginV1::<crate::MembershipGuardSpecV1>::build_registration(
+        "test.pkg._.guard.v1",
+        "test",
+        0,
+    )
+    .expect("build_registration");
+    assert!(
+        id.as_ref().starts_with(gts_id!(
+            "cf.toolkit.plugins.plugin.v1~cf.core.rg.membership_guard.v1~"
+        )),
+        "{id}"
+    );
+    assert_eq!(payload["id"], id.as_ref());
 }
 
 #[test]

@@ -24,6 +24,7 @@ pub mod api;
 pub mod error;
 pub mod field;
 pub mod gts;
+pub mod membership_guard;
 pub mod models;
 pub mod precondition;
 pub mod reason;
@@ -35,7 +36,10 @@ pub mod odata;
 // Re-export main types at crate root for convenience
 pub use api::{ResourceGroupClient, ResourceGroupReadHierarchy};
 pub use error::ResourceGroupError;
-pub use gts::{GROUP_MEMBERSHIP_TYPE_ID, GROUP_TYPE_ID, TENANT_GROUP_TYPE_ID};
+pub use gts::{
+    GROUP_MEMBERSHIP_TYPE_ID, GROUP_TYPE_ID, MembershipGuardSpecV1, TENANT_GROUP_TYPE_ID,
+};
+pub use membership_guard::{MembershipChange, MembershipGuardError, MembershipGuardV1};
 pub use models::{
     CreateGroupRequest, GroupHierarchy, GroupHierarchyWithDepth, GtsTypePath,
     MAX_MEMBERSHIP_RESOURCE_ID_BYTES, ResourceGroup, ResourceGroupMembership,

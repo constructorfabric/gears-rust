@@ -52,7 +52,7 @@ tenant-resolver-sdk = { workspace = true }
 tenant-resolver = { workspace = true }
 # Request and platform APIs from the host-linked database registry, initialized first.
 # Both registry APIs are consumed: local, or resolving REST clients to a remote registry.
-types-registry-sdk = { workspace = true, features = ["rest-client"] }
+types-registry-sdk = { workspace = true, features = ["rest-client", "plugin-discovery"] }
 gts = { workspace = true }
 # Schema reflection for the configured root-type template.
 schemars = { workspace = true }
