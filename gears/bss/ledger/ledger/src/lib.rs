@@ -29,6 +29,10 @@
     clippy::let_underscore_must_use
 )]
 
+// The permission catalog is a local declaration: `bss-ledger` publishes it
+// (`gts_publication(crates = [crate, ..])`).
+toolkit_gts::declare_gts_inventory!();
+
 pub mod api;
 pub mod authz;
 pub mod config;

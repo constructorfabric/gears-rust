@@ -21,8 +21,8 @@ workspace = true
 [dependencies]
 # Local dependencies
 authz-resolver-sdk = { workspace = true }
-types-registry-sdk = { workspace = true }
-types-registry = { workspace = true }
+# The `GtsId` of the published instance, and the publisher `gts_publication(...)` uses.
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 
 # ToolKit dependencies
 toolkit = { workspace = true }
@@ -51,3 +51,6 @@ inventory = { workspace = true }
 [dev-dependencies]
 serde-saphyr = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
+# `GearCtx::with_gts_publication_manifest_for_test`: init over the manifest the runtime admits.
+toolkit = { workspace = true, features = ["test-support"] }
+tokio-util = { workspace = true }

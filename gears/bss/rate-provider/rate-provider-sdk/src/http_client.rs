@@ -46,6 +46,21 @@ pub const MAX_TIMEOUT_MS: u64 = 30_000;
 /// carries no host, `timeout_ms` is zero or above [`MAX_TIMEOUT_MS`], or the
 /// underlying client fails to build.
 pub fn build_source_http_client(base_url: &str, timeout_ms: u64) -> anyhow::Result<HttpClient> {
+    validate_source_endpoint(base_url, timeout_ms)?;
+    Ok(HttpClient::builder()
+        .deny_insecure_http()
+        .timeout(Duration::from_millis(timeout_ms))
+        .with_otel()
+        .build()?)
+}
+
+/// The checks [`build_source_http_client`] applies before building anything:
+/// pure, so a gear's `gts_publication` entities function can refuse the
+/// configuration without a runtime or a live client.
+///
+/// # Errors
+/// As [`build_source_http_client`], except a client build failure.
+pub fn validate_source_endpoint(base_url: &str, timeout_ms: u64) -> anyhow::Result<()> {
     // The parse error from `http` reports the malformation only, never the input.
     let uri: Uri = base_url
         .parse()
@@ -62,11 +77,7 @@ pub fn build_source_http_client(base_url: &str, timeout_ms: u64) -> anyhow::Resu
         timeout_ms <= MAX_TIMEOUT_MS,
         "timeout_ms must not exceed {MAX_TIMEOUT_MS} ms"
     );
-    Ok(HttpClient::builder()
-        .deny_insecure_http()
-        .timeout(Duration::from_millis(timeout_ms))
-        .with_otel()
-        .build()?)
+    Ok(())
 }
 
 #[cfg(test)]

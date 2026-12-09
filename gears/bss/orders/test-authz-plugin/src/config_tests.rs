@@ -1,6 +1,6 @@
 use uuid::Uuid;
 
-use super::{ConfigError, OrdersTestAuthZPluginConfig, Rule, UUID_PROPERTIES};
+use super::{ConfigError, OrdersTestAuthZPluginConfig, ResourceTypeMatch, Rule, UUID_PROPERTIES};
 
 /// The Orders E2E suite config; its `gears.bss-orders-test-authz-plugin.config` block is the
 /// policy the live suite boots with.
@@ -152,10 +152,26 @@ fn the_fragment_block_parses_and_validates_alone_and_appended() {
     let fragment = fragment_block();
     fragment.validate().unwrap();
 
-    // The tenant-scope `request` `produce` rule, confined to the platform root tenant.
-    assert_eq!(fragment.rules.len(), 1);
-    let producer = &fragment.rules[0];
-    assert_eq!(producer.id, "orders-producer-root-tenant-produce");
+    // The family rule (the broker's metadata check, the producer's own tenant only) and the
+    // tenant-scope `request` `produce` rule (root delivery and the producer's own tenant).
+    let ids: Vec<&str> = fragment.rules.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "orders-producer-event-family-own-tenant-produce",
+            "orders-producer-root-tenant-produce"
+        ]
+    );
+    let family = &fragment.rules[0];
+    assert_eq!(
+        family.resource_type,
+        "gts.cf.core.events.event.v1~cf.bss.orders.event.v1~"
+    );
+    assert_eq!(family.resource_type_match, ResourceTypeMatch::Prefix);
+    let predicate = &family.paths[0].predicates[0];
+    assert_eq!(predicate.property, "owner_tenant_id");
+    assert_eq!(predicate.values, ["0e0e0000-0000-4000-8000-0000000000aa"]);
+    let producer = &fragment.rules[1];
     assert_eq!(
         producer.subject.id,
         uuid("0e0e0000-0000-4000-8000-000000000005")
@@ -164,11 +180,21 @@ fn the_fragment_block_parses_and_validates_alone_and_appended() {
         producer.subject.tenant_id,
         Some(uuid("0e0e0000-0000-4000-8000-0000000000aa"))
     );
+    assert_eq!(
+        (family.subject.id, family.subject.tenant_id),
+        (producer.subject.id, producer.subject.tenant_id)
+    );
     assert_eq!(producer.resource_type, "gts.cf.core.events.request.v1~");
     assert_eq!(producer.actions, ["produce"]);
     let predicate = &producer.paths[0].predicates[0];
     assert_eq!(predicate.property, "owner_tenant_id");
-    assert_eq!(predicate.values, ["00000000-df51-5b42-9538-d2b56b7ee953"]);
+    assert_eq!(
+        predicate.values,
+        [
+            "00000000-df51-5b42-9538-d2b56b7ee953",
+            "0e0e0000-0000-4000-8000-0000000000aa"
+        ]
+    );
 
     // The grant names the concrete submitted event type: no wildcard, no allow-all.
     assert_eq!(fragment.unconditional_grants.len(), 1);
@@ -534,6 +560,30 @@ fn empty_or_bare_wildcard_resource_type_is_refused() {
 
     let mut cfg = suite();
     "gts.cf.bss.pricing.*".clone_into(&mut cfg.rules[0].resource_type);
+    cfg.validate().unwrap();
+}
+
+#[test]
+fn explicit_prefix_match_refuses_a_wildcard() {
+    let mut cfg = suite();
+    cfg.rules[0].resource_type_match = ResourceTypeMatch::Prefix;
+    "gts.cf.bss.pricing.*".clone_into(&mut cfg.rules[0].resource_type);
+    assert!(matches!(
+        cfg.validate(),
+        Err(ConfigError::Wildcard(id)) if id == "e2e-buyer-1"
+    ));
+
+    let mut cfg = suite();
+    cfg.unconditional_grants[0].resource_type_match = ResourceTypeMatch::Prefix;
+    "gts.cf.core.events.*".clone_into(&mut cfg.unconditional_grants[0].resource_type);
+    assert!(matches!(
+        cfg.validate(),
+        Err(ConfigError::Wildcard(id)) if id == "orders-producer-event-type-produce"
+    ));
+
+    let mut cfg = suite();
+    cfg.rules[0].resource_type_match = ResourceTypeMatch::Prefix;
+    "gts.cf.bss.pricing.".clone_into(&mut cfg.rules[0].resource_type);
     cfg.validate().unwrap();
 }
 

@@ -77,7 +77,16 @@ fn register_pricing_ports(
 }
 
 /// The products gear.
-#[toolkit::gear(name = "bss-products", deps = [authz_resolver, types_registry, usage_collector], capabilities = [db, rest, stateful], lifecycle(entry = "serve", stop_timeout = "30s"))]
+// GTS: the runtime publishes the permission catalog (this crate's collector)
+// and the authz-label stub Type Schemas (`entities`) before any application
+// `init`; `init` refuses to run without the admitted manifest.
+#[toolkit::gear(
+    name = "bss-products",
+    deps = [authz_resolver, usage_collector],
+    capabilities = [db, rest, stateful],
+    lifecycle(entry = "serve", stop_timeout = "30s"),
+    gts_publication(crates = [crate], entities = Self::authz_label_entities),
+)]
 #[toolkit::provides(
     contract = bss_pricing_sdk::product_catalog::ProductCatalogClientV1,
     local = Self::build_catalog_provider,
@@ -100,6 +109,26 @@ impl Default for BssProductsGear {
 }
 
 impl BssProductsGear {
+    /// The publication's built documents: the authz-label stub Type Schemas
+    /// (mandatory — a custom role can target a label only once its type is
+    /// admitted).
+    fn authz_label_entities(
+        _inputs: &toolkit::gts_publication::GtsPublicationInputs<'_>,
+    ) -> anyhow::Result<Vec<(types_registry_sdk::GtsId, serde_json::Value)>> {
+        crate::authz::authz_label_type_schemas()
+            .into_iter()
+            .map(|schema| {
+                let id = schema
+                    .get("$id")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|uri| uri.strip_prefix("gts://"))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("bss-products: authz label schema without a gts:// $id")
+                    })?;
+                Ok((types_registry_sdk::GtsId::try_new(id)?, schema))
+            })
+            .collect()
+    }
     /// Build the authorized local catalog transport over this gear's database.
     fn build_catalog_provider(
         ctx: &GearCtx,
@@ -266,6 +295,13 @@ impl Gear for BssProductsGear {
         // boot, not discovered on the first usage-SKU submit.
         cfg.validate()
             .map_err(|reason| anyhow::anyhow!("bss-products: invalid config: {reason}"))?;
+        // The authz-label stub schemas (RBAC role definitions targeting this
+        // gear's labels need them for target-type validation; without them no
+        // custom catalog role can be defined) were published with the gear's
+        // declarations before `init` (P-D-204): refuse to run without the
+        // admitted manifest, before anything is registered in the ClientHub.
+        ctx.gts_publication_manifest()
+            .context("bss-products: GTS declarations must be admitted before init")?;
         // The retention window is resolved once, here, and only the resolved
         // value ever leaves this function. `ProductsConfig::
         // resolved_idempotency_retention_hours` states why a bad value is
@@ -305,33 +341,6 @@ impl Gear for BssProductsGear {
                  authz-resolver module must be registered",
             )?;
         let enforcer = Arc::new(authz_resolver_sdk::PolicyEnforcer::new(authz_client));
-
-        // Register the authz-label stub schemas so RBAC role definitions
-        // targeting this gear's labels pass the platform's target-type
-        // validation. Mandatory, as it is in the sibling pricing gear: without
-        // them no custom catalog role can be defined, and the labels sit
-        // outside `gts.cf.resources.*` where no built-in role covers them — a
-        // silent skip would leave the authoring surface ungrantable.
-        // A refused registration fails the boot (P-D-204).
-        let types_registry = ctx
-            .client_hub()
-            .get::<dyn types_registry_sdk::TypesRegistryClient>()
-            .context(
-                "bss-products: TypesRegistryClient absent from ClientHub; \
-                 types-registry module must be registered",
-            )?;
-        let results = types_registry
-            .register(crate::authz::authz_label_type_schemas())
-            .await
-            .context("bss-products: register authz label schemas")?;
-        for result in results {
-            if let types_registry_sdk::RegisterResult::Err { gts_id, error } = result {
-                anyhow::bail!(
-                    "bss-products: failed to register authz label {}: {error}",
-                    gts_id.as_deref().unwrap_or("?")
-                );
-            }
-        }
 
         // Transactional outbox (P-D-199). The registry enqueues through the
         // platform's own `toolkit_db::outbox` pipeline rather than a

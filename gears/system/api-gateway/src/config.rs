@@ -119,6 +119,11 @@ pub struct ApiGatewayConfig {
     /// Each direction reads only its own part, so one block (e.g.
     /// `Kube { verify, present }`) configures the whole platform plane
     /// (`cpt-cf-adr-two-plane-auth`). Default: `None` (Profile 1 monolith).
+    ///
+    /// A host may instead register its own inbound validator in the
+    /// `ClientHub` as a `DynInternalAuthenticator` (`RunOptions::with_clients`),
+    /// e.g. one that accepts `OAuth2` client-credentials tokens. It must leave
+    /// `internal_auth` unset: both at once fail `init`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internal_auth: Option<toolkit_security::InternalAuthConfig>,
 

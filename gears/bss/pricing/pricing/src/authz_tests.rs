@@ -159,19 +159,20 @@ fn twenty_permissions_cover_exactly_the_enforced_pairs_and_inventory() {
     );
     assert_eq!(actual, expected);
     let prefix = gts_id!("cf.toolkit.authz.permission.v1~");
-    let inventory = toolkit_gts::inventory::iter::<toolkit_gts::InventoryInstance>
+    // The crate's own collector: what `gts_publication(crates = [crate])` publishes.
+    let declared = crate::gts_declarations()
         .into_iter()
-        .filter(|e| {
-            e.instance_id
-                .starts_with(&format!("{prefix}cf.bss.pricing."))
-        })
+        .filter(|(id, _)| id.starts_with(&format!("{prefix}cf.bss.pricing.")))
         .collect::<Vec<_>>();
-    assert_eq!(inventory.len(), 20);
+    assert_eq!(declared.len(), 20);
     for p in all {
         let id = p.id.to_string();
-        let entry = inventory.iter().find(|e| e.instance_id == id).unwrap();
-        assert_eq!(entry.type_id, prefix);
-        assert_eq!((entry.payload_fn)(), serde_json::to_value(p).unwrap());
+        let (_, json) = declared
+            .iter()
+            .find(|(declared, _)| *declared == id)
+            .unwrap();
+        let document: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(document, serde_json::to_value(p).unwrap());
     }
 }
 

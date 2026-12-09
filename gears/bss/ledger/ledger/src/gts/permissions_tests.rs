@@ -1,9 +1,10 @@
 //! Unit tests for the ledger GTS permission catalog (`gts::permissions`): every
-//! `(resource_type, action)` instance is registered in inventory, the expected-id
-//! set matches exactly, and the catalog's distinct `resource_type`s equal
-//! `crate::authz::labels::ALL` (anti-drift).
+//! `(resource_type, action)` instance is declared in this crate's collector (the
+//! documents the gear publishes), the expected-id set matches exactly, and the
+//! catalog's distinct `resource_type`s equal `crate::authz::labels::ALL`
+//! (anti-drift).
 
-use toolkit_gts::{InventoryInstance, gts_id};
+use toolkit_gts::gts_id;
 
 const PERMISSION_TYPE_ID: &str = gts_id!("cf.toolkit.authz.permission.v1~");
 const INSTANCE_SUFFIX_PREFIX: &str = "cf.bss.ledger.";
@@ -38,18 +39,30 @@ const EXPECTED_PERMISSION_IDS: &[&str] = &[
     gts_id!("cf.toolkit.authz.permission.v1~cf.bss.ledger.config_read.v1"),
 ];
 
-fn ledger_permission_instances() -> Vec<&'static InventoryInstance> {
-    toolkit_gts::inventory::iter::<InventoryInstance>
+/// A declared ledger permission: its instance id and authored document.
+struct Declared {
+    instance_id: String,
+    payload: serde_json::Value,
+}
+
+/// The ledger permission instances in the crate's own collector — what
+/// `gts_publication(crates = [crate, ..])` publishes.
+fn ledger_permission_instances() -> Vec<Declared> {
+    crate::gts_declarations()
         .into_iter()
-        .filter(|e| {
-            e.instance_id.starts_with(PERMISSION_TYPE_ID)
-                && e.instance_id[PERMISSION_TYPE_ID.len()..].starts_with(INSTANCE_SUFFIX_PREFIX)
+        .filter(|(id, _)| {
+            id.starts_with(PERMISSION_TYPE_ID)
+                && id[PERMISSION_TYPE_ID.len()..].starts_with(INSTANCE_SUFFIX_PREFIX)
+        })
+        .map(|(instance_id, json)| Declared {
+            instance_id,
+            payload: serde_json::from_str(&json).expect("declared document is JSON"),
         })
         .collect()
 }
 
 #[test]
-fn all_ledger_permissions_are_registered_in_inventory() {
+fn all_ledger_permissions_are_declared_locally() {
     let entries = ledger_permission_instances();
     assert_eq!(
         entries.len(),
@@ -57,12 +70,13 @@ fn all_ledger_permissions_are_registered_in_inventory() {
         "expected {} ledger permission instances; found {}: {:?}",
         EXPECTED_PERMISSION_IDS.len(),
         entries.len(),
-        entries.iter().map(|e| e.instance_id).collect::<Vec<_>>()
+        entries.iter().map(|e| &e.instance_id).collect::<Vec<_>>()
     );
     for entry in &entries {
         assert_eq!(
-            entry.type_id, PERMISSION_TYPE_ID,
-            "instance {} derived wrong type_id",
+            entry.payload["id"].as_str(),
+            Some(entry.instance_id.as_str()),
+            "instance {} carries another id in its document",
             entry.instance_id
         );
     }
@@ -70,10 +84,9 @@ fn all_ledger_permissions_are_registered_in_inventory() {
 
 #[test]
 fn ledger_permission_inventory_covers_every_expected_id() {
-    let actual: std::collections::BTreeSet<&str> = ledger_permission_instances()
-        .iter()
-        .map(|e| e.instance_id)
-        .collect();
+    let declared = ledger_permission_instances();
+    let actual: std::collections::BTreeSet<&str> =
+        declared.iter().map(|e| e.instance_id.as_str()).collect();
     for expected in EXPECTED_PERMISSION_IDS {
         assert!(
             actual.contains(expected),
@@ -83,7 +96,7 @@ fn ledger_permission_inventory_covers_every_expected_id() {
     assert_eq!(
         actual.len(),
         EXPECTED_PERMISSION_IDS.len(),
-        "inventory contains ledger permission ids not in the expected set"
+        "the collector declares ledger permission ids not in the expected set"
     );
 }
 
@@ -96,7 +109,7 @@ fn catalog_resource_types_match_authz_labels_all() {
     let catalog_types: std::collections::BTreeSet<String> = ledger_permission_instances()
         .iter()
         .map(|e| {
-            (e.payload_fn)()["resource_type"]
+            e.payload["resource_type"]
                 .as_str()
                 .expect("AuthzPermissionV1 payload carries a resource_type string")
                 .to_owned()

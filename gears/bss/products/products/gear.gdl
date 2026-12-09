@@ -5,11 +5,12 @@ gdl_version = "1.0"
 # Gearbox product metadata for the bss-products gear.
 #
 # Projected from #[toolkit::gear]: id, runtime_caps (db, rest, stateful),
-# colocated_deps (authz-resolver, types-registry, usage-collector), lifecycle;
-# the ProductCatalogClientV1 contract from #[toolkit::provides].
+# colocated_deps (authz-resolver, usage-collector), lifecycle;
+# the ProductCatalogClientV1 contract from #[toolkit::provides]. Its GTS
+# declarations are published by the runtime before init, not through a dep.
 
 gear(
-    deps = ["authz-resolver", "types-registry", "usage-collector"],
+    deps = ["authz-resolver", "usage-collector"],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/bss/products/products"),
     maturity = "preview",
     implementation = "in-progress",

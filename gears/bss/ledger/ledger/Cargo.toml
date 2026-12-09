@@ -73,11 +73,10 @@ toolkit-odata = { workspace = true, features = ["with-utoipa"] }
 # TODO(broker): `event-broker-sdk` (transactional-outbox `AsyncProducer` + the
 # `TypedEvent` trait) is not yet in gears-rust; the events surface is parked
 # (see `infra::events::publisher`). Re-add it here when the broker lands.
-# `TypesRegistryClient` + `RegisterResult` to register the event-type GTS
-# schemas at `init()` (the crate RBAC uses for the same purpose). Depend on the
-# SDK contract crate — not the gear implementation — to preserve gear isolation.
-types-registry-sdk = { workspace = true }
-types-registry = { workspace = true }
+# The consumed `PlatformTypesRegistryApi` (rate-provider plugin discovery) and
+# `GtsId` for the published entities. The registry gear itself is not linked:
+# the client is local when co-located, REST (`rest-client`) otherwise.
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 # `tokio::time::interval` drives the `serve` tick-loop; `macros`/`rt` for the
 # loop's `tokio::select!` / `tokio::spawn`.
 tokio = { workspace = true, features = ["time", "macros", "rt"] }
@@ -116,6 +115,9 @@ utoipa = { workspace = true, features = ["time"] }
 arc-swap = { workspace = true }
 
 [dev-dependencies]
+# `tests/gts_publication.rs`: the ledger's manifest admitted by the real
+# registry over an isolated database.
+types-registry = { workspace = true }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 # Re-imports the crate under test with `test-support` enabled so the in-file
 # metrics-harness tests (and any integration test) can use
@@ -130,7 +132,7 @@ toolkit-db = { workspace = true, features = ["pg", "sqlite"] }
 # crate as a direct dev-dep).
 toolkit-odata = { workspace = true, features = ["with-utoipa"] }
 tokio = { workspace = true }
-# In-memory `MockTypesRegistryClient` for the rate-provider lazy-discovery test
+# In-memory `MockTypesRegistry` for the rate-provider lazy-discovery test
 # (`module_tests.rs` exercising `resolve_rate_provider`).
 types-registry-sdk = { workspace = true, features = ["test-util"] }
 # Postgres testcontainers harness; tests reach `testcontainers` items through
