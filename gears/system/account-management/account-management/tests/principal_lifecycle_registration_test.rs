@@ -51,10 +51,11 @@ const HOST_TIMEOUT: Duration = Duration::from_secs(60);
 /// How the hook gear publishes its instance.
 #[derive(Clone, Copy)]
 enum Registration {
-    /// Verbatim the SDK doc example: `registry.register(vec![instance_json])`,
-    /// the only `register(Vec<Value>)` in the SDK being the legacy client's.
-    SdkDocExample,
-    /// Through the platform API, as `gts_publication(entities = ...)` does.
+    /// A runtime write with the legacy `TypesRegistryClient`, which the SDK
+    /// docs warn is never discovered.
+    LegacyClient,
+    /// The documented way: the platform API, as `gts_publication(entities = …)`
+    /// admits the instance.
     PlatformPublication,
 }
 
@@ -85,7 +86,7 @@ impl HookGear {
         let (instance_id, instance_json) =
             PluginV1::<PrincipalLifecycleHookSpecV1>::build_registration(SEGMENT, "acme", 0)?;
         match self.registration {
-            Registration::SdkDocExample => {
+            Registration::LegacyClient => {
                 let registry = ctx.client_hub().get::<dyn TypesRegistryClient>()?;
                 let results = registry.register(vec![instance_json]).await?;
                 types_registry_sdk::RegisterResult::ensure_all_ok(&results)?;
@@ -249,28 +250,9 @@ async fn deliver_after_boot(registration: Registration) -> Delivery {
     delivery
 }
 
-/// A hook registered as the SDK documents receives the deletion. Were it not
-/// discovered, AM's dispatcher would list no hook, report the deletion's
-/// cleanup as delivered (`Ok`), and the deletion would complete without it.
+/// The documented registration: the hook receives the deletion.
 #[tokio::test]
 async fn a_hook_registered_as_the_sdk_documents_receives_the_deletion() {
-    let delivery = deliver_after_boot(Registration::SdkDocExample).await;
-    assert!(
-        delivery.notify.is_ok(),
-        "notify failed: {:?}",
-        delivery.notify
-    );
-    assert_eq!(
-        delivery.hook_calls, 1,
-        "a hook registered verbatim per account_management_sdk::principal_lifecycle docs \
-         was not delivered the UserDeprovisioned event, yet AM's dispatcher returned Ok: \
-         the user deletion completes without the hook's cleanup"
-    );
-}
-
-/// Control: the same hook published through the platform API is delivered to.
-#[tokio::test]
-async fn a_hook_published_through_the_platform_api_receives_the_deletion() {
     let delivery = deliver_after_boot(Registration::PlatformPublication).await;
     assert!(
         delivery.notify.is_ok(),
@@ -279,6 +261,23 @@ async fn a_hook_published_through_the_platform_api_receives_the_deletion() {
     );
     assert_eq!(
         delivery.hook_calls, 1,
-        "the published hook received the event"
+        "a hook published as account_management_sdk::principal_lifecycle documents \
+         was not delivered the UserDeprovisioned event"
+    );
+}
+
+/// What the SDK docs warn about: a legacy runtime write never reaches the
+/// platform catalogue, so AM lists no hook and the hook is never called.
+#[tokio::test]
+async fn a_hook_written_with_the_legacy_client_is_not_discovered() {
+    let delivery = deliver_after_boot(Registration::LegacyClient).await;
+    assert!(
+        delivery.notify.is_ok(),
+        "notify failed: {:?}",
+        delivery.notify
+    );
+    assert_eq!(
+        delivery.hook_calls, 0,
+        "a legacy write reached the platform catalogue: revisit the SDK docs' warning"
     );
 }

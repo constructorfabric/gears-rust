@@ -10,26 +10,49 @@
 //! A gear that wants to hear about deletions implements
 //! [`PrincipalLifecycleHookV1`], publishes a
 //! [`PrincipalLifecycleHookSpecV1`](crate::gts::PrincipalLifecycleHookSpecV1)
-//! plugin instance to the types registry, and registers the implementation
-//! in `ClientHub` as a scoped client keyed by that instance id:
+//! plugin instance through its gear's `gts_publication(entities = …)`, and
+//! in `init` binds the implementation in `ClientHub` as the scoped client of
+//! the admitted instance:
 //!
 //! ```ignore
 //! use account_management_sdk::{PrincipalLifecycleHookSpecV1, PrincipalLifecycleHookV1};
-//! use toolkit::client_hub::ClientScope;
 //! use toolkit::gts::PluginV1;
+//! use toolkit::gts_publication::GtsPublicationInputs;
+//! use toolkit::plugins::bind_plugin_instances;
+//! use types_registry_sdk::GtsId;
 //!
-//! let (instance_id, instance_json) =
-//!     PluginV1::<PrincipalLifecycleHookSpecV1>::build_registration(
-//!         "acme.core._.my_gear_cleanup.v1",
-//!         "acme",
-//!         0,
-//!     )?;
-//! registry.register(vec![instance_json]).await?;
-//! ctx.client_hub().register_scoped::<dyn PrincipalLifecycleHookV1>(
-//!     ClientScope::gts_id(&instance_id),
-//!     hook,
-//! );
+//! #[toolkit::gear(name = "my-gear", gts_publication(entities = MyGear::hook_instance))]
+//! pub struct MyGear;
+//!
+//! impl MyGear {
+//!     /// The hook's plugin instance, admitted to the platform catalogue by
+//!     /// the runtime before any application `init`.
+//!     fn hook_instance(
+//!         _inputs: &GtsPublicationInputs<'_>,
+//!     ) -> anyhow::Result<Vec<(GtsId, serde_json::Value)>> {
+//!         let (id, document) = PluginV1::<PrincipalLifecycleHookSpecV1>::build_registration(
+//!             "acme.core._.my_gear_cleanup.v1",
+//!             "acme",
+//!             0,
+//!         )?;
+//!         Ok(vec![(GtsId::try_new(id.as_ref())?, document)])
+//!     }
+//! }
+//!
+//! // In `MyGear::init`: bind the hook to the instance the runtime admitted.
+//! let hook: Arc<dyn PrincipalLifecycleHookV1> = Arc::new(MyCleanup::new(/* … */));
+//! bind_plugin_instances::<PrincipalLifecycleHookSpecV1, _>(
+//!     &ctx.client_hub(),
+//!     ctx.gts_publication_manifest()?.documents(),
+//!     &hook,
+//! )?;
 //! ```
+//!
+//! Publish through the gear's publication rather than a runtime write with
+//! the legacy `TypesRegistryClient`: AM discovers hooks in the platform
+//! catalogue (`PlatformTypesRegistryApi`), which legacy writes made after
+//! start-up do not reach. A hook registered that way is never called, and
+//! the deletion completes without its cleanup.
 //!
 //! AM resolves every registered hook each time it delivers an event and
 //! calls them all; there is no vendor selection and the priority is
