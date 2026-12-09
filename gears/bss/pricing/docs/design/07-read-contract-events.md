@@ -286,10 +286,11 @@ TEXT without database JSON reformatting. No expiry column or cleanup path exists
 `infra/commercial_terms/wire.rs` owns versioned, typed persistence decoding, separate from Task 4's
 new-sale BillingTerms validation adapter. Acceptance schema 1 stores the full query, including the
 BillingTerms snapshot's own schema version, accepted/deadline timestamps, digests and all selected
-bindings. Hold schema 1 stores its frozen bindings and activation; the retained acceptance supplies
-the referenced BillingTerms. Each stored price carries its `currency` and `currency_scale`. The v1 shapes
-change in place and keep schema 1 (D-532); a reader never changes stored digest meaning or supplies
-missing historical fields.
+bindings. It also stores the plan's code, name and revision number (D-564): absent on a receipt
+written before that decision, omitted when absent, and outside every digest. Hold schema 1 stores its
+frozen bindings and activation; the retained acceptance supplies the referenced BillingTerms. Each
+stored price carries its `currency` and `currency_scale`. The v1 shapes change in place and keep
+schema 1 (D-532); a reader never changes stored digest meaning or supplies missing historical fields.
 Exact decimal/time adapters reject lossy input. Receipt reading does not recalculate digests, choose
 anchors, replace descriptors or require currently sellable catalog content.
 
@@ -349,7 +350,8 @@ becoming due during provider work forces recapture. Price windows are UTC and ha
 promotional prices and wrong seller-policy versions refuse new acceptance.
 
 The same commit freezes entry IDs, exact policy references/content, prices, SKU descriptors, invoice
-inputs and supplied BillingTerms; accepted_at plus the configured duration yields hold_until. It
+inputs, supplied BillingTerms and the plan's code, name and revision number; accepted_at plus the
+configured duration yields hold_until. It
 inserts the immutable receipt, successful command mapping and local audit with observed meter
 provenance. Targeted insert-or-get rereads unique winners; no persistent in-flight claim is needed.
 A crash before commit rolls back all three records; restart after commit returns the original v1

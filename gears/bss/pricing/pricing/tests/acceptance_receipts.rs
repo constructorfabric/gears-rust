@@ -45,6 +45,10 @@ use commercial_support::{command, held, row};
 fn golden_v1_decodes_and_reencodes_byte_identically_without_rehashing() {
     let raw = include_str!("commercial_receipts/acceptance-v1.json");
     let receipt = wire::decode_acceptance(raw).unwrap();
+    assert!(
+        receipt.plan_label.is_none(),
+        "a receipt written before the plan label reads without one"
+    );
     assert_eq!(wire::encode_acceptance(&receipt).unwrap(), raw);
     assert_eq!(receipt.query.order_version, u64::MAX);
     assert_eq!(receipt.accepted_at.nanosecond(), 123_456_789);
@@ -120,6 +124,7 @@ fn golden_v1_digests_recompute_from_its_content() {
     );
     assert_eq!(receipt.request_digest, request_digest(q));
     assert_eq!(receipt.terms_digest, terms_digest(q, &receipt.bindings));
+    assert!(receipt.plan_label.is_none());
     assert!(
         bss_pricing::domain::commercial_terms::validate_stored_terms(
             q,
@@ -560,6 +565,73 @@ fn a_price_scale_edited_without_its_digest_is_refused() {
         ))
         .is_err(),
         "an invoice scale is an unknown field"
+    );
+}
+
+/// The labelled twin adds only the plan label. Its request and terms digests stay the unlabelled
+/// golden's, and an unknown member inside the label, or an explicit null, does not decode.
+#[test]
+fn labelled_v1_decodes_and_reencodes_without_changing_digests() {
+    use bss_pricing_sdk::{
+        acceptance::AcceptedPlanLabel,
+        digest::{request_digest, terms_digest},
+    };
+    let raw = include_str!("commercial_receipts/acceptance-v1-labelled.json");
+    let twin = include_str!("commercial_receipts/acceptance-v1.json");
+    let receipt = wire::decode_acceptance(raw).unwrap();
+    assert_eq!(wire::encode_acceptance(&receipt).unwrap(), raw);
+    assert_eq!(
+        receipt.plan_label,
+        Some(AcceptedPlanLabel {
+            code: "PLAN".into(),
+            name: "Cloud plan".into(),
+            revision_no: 1,
+        })
+    );
+    let plain = wire::decode_acceptance(twin).unwrap();
+    assert_eq!(
+        (receipt.request_digest, receipt.terms_digest),
+        (plain.request_digest, plain.terms_digest)
+    );
+    assert_eq!(receipt.request_digest, request_digest(&receipt.query));
+    assert_eq!(
+        receipt.terms_digest,
+        terms_digest(&receipt.query, &receipt.bindings)
+    );
+    let unknown = raw.replace(
+        "\"revision_no\":\"1\"",
+        "\"revision_no\":\"1\",\"extra\":true",
+    );
+    assert!(
+        wire::decode_acceptance(&unknown).is_err(),
+        "an unknown member inside the label is corrupt"
+    );
+    let null = raw.replace(
+        "\"plan_label\":{\"code\":\"PLAN\",\"name\":\"Cloud plan\",\"revision_no\":\"1\"}",
+        "\"plan_label\":null",
+    );
+    assert_ne!(null, raw);
+    assert!(
+        wire::decode_acceptance(&null).is_err(),
+        "an explicit null label is corrupt"
+    );
+}
+#[tokio::test]
+async fn labelled_receipt_bytes_survive_the_repository() {
+    let (db, _dir, _) = database().await;
+    let a = commercial_support::labelled_row();
+    let scope = AccessScope::for_tenant(a.tenant_id);
+    acceptance_repo::insert(&db.conn().unwrap(), &scope, a.clone())
+        .await
+        .unwrap();
+    let stored = acceptance_repo::find(&db.conn().unwrap(), &scope, a.tenant_id, a.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.receipt_json, a.receipt_json);
+    assert_eq!(
+        stored.receipt_json,
+        include_str!("commercial_receipts/acceptance-v1-labelled.json")
     );
 }
 

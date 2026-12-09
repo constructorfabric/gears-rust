@@ -171,6 +171,33 @@ impl From<NewSaleQuery> for a::NewSaleQuery {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct AcceptedPlanLabel {
+    pub code: String,
+    pub name: String,
+    #[serde(with = "scalars::integer")]
+    pub revision_no: i32,
+}
+impl From<a::AcceptedPlanLabel> for AcceptedPlanLabel {
+    fn from(v: a::AcceptedPlanLabel) -> Self {
+        Self {
+            code: v.code,
+            name: v.name,
+            revision_no: v.revision_no,
+        }
+    }
+}
+impl From<AcceptedPlanLabel> for a::AcceptedPlanLabel {
+    fn from(v: AcceptedPlanLabel) -> Self {
+        Self {
+            code: v.code,
+            name: v.name,
+            revision_no: v.revision_no,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct AcceptanceReceipt {
     #[serde(with = "scalars::uuid")]
     pub acceptance_id: Uuid,
@@ -190,6 +217,15 @@ pub(super) struct AcceptanceReceipt {
     pub hold_until: OffsetDateTime,
 
     pub bindings: Vec<AcceptedBinding>,
+
+    /// Plan code, name and revision number. Absent on a receipt written before D-564, and omitted
+    /// when absent. An explicit null is corrupt.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "scalars::present"
+    )]
+    pub plan_label: Option<AcceptedPlanLabel>,
 }
 impl From<a::AcceptanceReceipt> for AcceptanceReceipt {
     fn from(v: a::AcceptanceReceipt) -> Self {
@@ -201,6 +237,7 @@ impl From<a::AcceptanceReceipt> for AcceptanceReceipt {
             accepted_at: v.accepted_at,
             hold_until: v.hold_until,
             bindings: v.bindings.into_iter().map(Into::into).collect(),
+            plan_label: v.plan_label.map(Into::into),
         }
     }
 }
@@ -219,6 +256,7 @@ impl TryFrom<AcceptanceReceipt> for a::AcceptanceReceipt {
                 .into_iter()
                 .map(TryInto::try_into)
                 .collect::<Result<_, _>>()?,
+            plan_label: v.plan_label.map(Into::into),
         })
     }
 }

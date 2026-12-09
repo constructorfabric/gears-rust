@@ -229,7 +229,9 @@ authenticated command receipt and local audit commit atomically. Authorized retr
 original terms and deadline; another key on the same order line/version shares that receipt, while
 changed intent conflicts. The acceptance fixture obtains its query from a real SDK resolve and
 covers concurrency, provider failure, transaction rollback/restart, price/revision races and frozen
-history. Receipt schema 1 remains stable. D-508 supplies hold and fresh fulfilment eligibility;
+history. Receipt schema 1 remains stable. The commit freezes the plan's code, name and revision
+number on the receipt, outside every digest; a receipt written earlier reads without that label.
+D-508 supplies hold and fresh fulfilment eligibility;
 acceptance alone never grants activation, and the public release awaits the complete G3 gate.
 
 ### Frozen fulfilment (D-508)

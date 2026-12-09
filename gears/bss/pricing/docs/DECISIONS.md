@@ -125,9 +125,9 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-502 | H | Immutable usage policies belong to entries and their semantic key | DECIDED 2026-10-01 · Pricing Seam Contracts Task 2; amends D-386, D-401, D-427; amended by D-513, D-514 |
 | D-503 | H | Exact meter evidence gates usage publication and stays out of historical reads | DECIDED 2026-10-01 · Pricing Seam Contracts Task 3; amended 2026-10-01 by the owner (E1a raw and E1b derived meters; products P-D-229 and rating T-D-39 on branch `bss/pricebook-meters`); amended 2026-10-01 by products P-D-233 (E1b provided by Products, E1a still external); amended by D-514 |
 | D-504 | H | Pure new-sale terms validate a bounded commercial profile and snapshot integrity | DECIDED 2026-10-01 · Pricing Seam Contracts Task 4; amended 2026-10-02 (phase 9 review F1b); amended by D-514, D-527, D-533 |
-| D-505 | H | Durable commercial receipt storage | DECIDED 2026-10-01 · Pricing Seam Contracts Task 5a; amended by D-532 |
+| D-505 | H | Durable commercial receipt storage | DECIDED 2026-10-01 · Pricing Seam Contracts Task 5a; amended by D-532; extended by D-564 |
 | D-506 | H | Authorized commercial provider boundary | DECIDED 2026-10-01 · Pricing Seam Contracts Task 5b; amended by D-555 |
-| D-507 | H | Atomic acceptance and durable authenticated command replay | DECIDED 2026-10-01 · Pricing Seam Contracts Task 5c |
+| D-507 | H | Atomic acceptance and durable authenticated command replay | DECIDED 2026-10-01 · Pricing Seam Contracts Task 5c; extended by D-564 |
 | D-508 | H | Frozen first holds and fresh original-binding eligibility | DECIDED 2026-10-01 · Pricing Seam Contracts Task 6 |
 | D-509 | H | Executable Pricing seam fixtures and transport boundary | DECIDED 2026-10-01 · Pricing Seam Contracts Task 7 |
 | D-510 | H | Database parity and provider handoff | DECIDED 2026-10-01 · Pricing Seam Contracts Task 8; E1 restated as E1a and E1b per the D-503 amendment; E1b delivered by products P-D-233 |
@@ -164,6 +164,7 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-541 | M | The read contract names plans by id | DECIDED 2026-12-02 · Orders, 2026-12-02 (an order line stores a plan id and shows its code, name and whether it still sells); extends D-540, D-484, D-501 |
 | D-542 | L | A listed plan names the currency of its revision in effect | DECIDED 2026-12-04 · Orders, 2026-12-04 (the buyer's plan picker shows and checks the currency); extends D-540 |
 | D-555 | M | A service principal reads an acceptance receipt and checks its fulfilment in the catalog's tenant (`service_read`) | DECIDED 2026-11-19 · Owner, 2026-11-19 (Subscriptions' root-homed principal could not read a receipt); extended 2026-12-03 (the fulfilment check; its SKU read judged by products P-D-283); amends D-523, D-506 (the receipt gate), D-511 (the price read) |
+| D-564 | M | An acceptance freezes the plan's code, name and revision number for display | DECIDED 2026-12-09 · Orders and Subscriptions, 2026-12 (an order line and a subscription show the plan they were sold under); extends D-505, D-507; follows D-514; relates to D-541 |
 
 ## Entries
 
@@ -1747,7 +1748,7 @@ reader, provider implementation or downstream Rating/Billing scheduler is delive
 
 **Status:** DECIDED 2026-10-01
 
-**Source:** Pricing Seam Contracts plan, Task 5a. Amended by D-532 (2026-10-12): the v1 shapes change in place.
+**Source:** Pricing Seam Contracts plan, Task 5a. Amended by D-532 (2026-10-12): the v1 shapes change in place. Extended by D-564.
 
 Task 5a adds migration `m20260930_000019_commercial_receipts` after the committed policy migration.
 Acceptance, first hold and successful command mappings are separate append-only, tenant-scoped
@@ -1847,7 +1848,7 @@ E1 = E1a (raw meters, the usage collector / types registry; external) + E1b (der
 
 **Status:** DECIDED 2026-10-01
 
-**Source:** Pricing Seam Contracts plan, Task 5c.
+**Source:** Pricing Seam Contracts plan, Task 5c. Extended by D-564.
 
 Task 5c implements SellabilityV1::check on the D-506 shared service and D-505 receipt schema 1.
 Acceptance create and plan read authorization precede digest computation and every replay. New
@@ -2556,3 +2557,16 @@ Pricing rates the actual quantity. No tariff field says "per started hour" or "w
 - **Unchanged.** A caller of the catalog's tenant, the Orders commercial identity included, keeps the `read` gate at its own tenant (D-523, D-506), and its fulfilment check keeps a price read for each price (D-511); a service subject of the catalog's tenant is such a caller. A user of another tenant keeps the `read` gate too, which refuses it. The hold keeps its `hold` gate at the caller's own tenant, and the other reads, the plan list of D-540 included, keep their gates. Pricing's system actor keeps its in-process uses, resolve and the recovery ticker (D-424); the commercial provider does not act as it.
 
 **Source:** Owner, 2026-11-19 (an end-to-end run of the Subscriptions gear: its root-homed principal was refused every receipt). Extended by the owner, 2026-12-03: the fulfilment check takes the same path, and its SKU read is the caller's, judged by Products (products P-D-283), because a gear acts only as a service principal whose rights the decision point judges. Answers Subscriptions UPSTREAM_REQS §2.2 "Pricing service read path" for the acceptance read and the fulfilment check, not for the hold. Amends D-523 and D-506 for the receipt gate, and D-511 for the price read.
+
+#### D-564 [M] An acceptance freezes the plan's code, name and revision number for display
+
+**Status:** DECIDED 2026-12-09.
+
+- **The member.** `AcceptanceReceipt.plan_label {code, name, revision_no}` holds the plan row's code and name and the accepted revision's `rev_no`, as the commit reads them. The commit rechecks the plan row with the generation, so a rename during the check recaptures. `check` returns it, and `acceptance` reads it back on every path, the D-555 service read included.
+- **Display only, outside every digest.** Like `AcceptedBinding.meter` (D-514) and the receipt's identity and instants, it is in none of `pricing.request.v1`, `pricing.terms.v1`, `pricing.bindings.v1` and `pricing.fulfilment-request.v1`. No digest, signature or vector changes. A consumer that recomputes a digest computes it as before. A label is no commercial term.
+- **Stored in schema 1.** The v1 receipt stores the member. It is absent on a receipt written before this decision and omitted when absent, so that receipt keeps its bytes, and its replay and read return it without a label. The schema version stays 1 (D-532). Decoding never supplies a missing label (D-505) and never judges its text.
+- **Frozen, not current.** A later rename changes `plan_labels` (D-541) and the plan lists, never a receipt. The code and the revision number do not change (D-468; `UNIQUE (plan_id, rev_no)`). There is no locale: one name, as authored.
+- **Who sees it.** Any caller that may read the receipt, the caller of `check` included. Consumers serve it from their stored evidence to readers without `plan:read`. Pricing holds the plan name to be no secret from the buyer (D-540).
+- **Tests.** The unlabelled schema-1 golden decodes with the label absent and re-encodes byte-identically. A labelled golden decodes, re-encodes byte-identically, and carries the same request and terms digests as that twin. An unknown member inside the label, and a null label, are corrupt. `check` returns the plan's code, name and `rev_no`; `acceptance` reads them back. After a plan rename the receipt keeps the old name while `plan_labels` answers the new one. A replay with the same key returns the same label. A pre-label row replays and reads without a label. The D-555 service read returns the label. Postgres stores the labelled document as the same bytes.
+
+**Source:** Orders and Subscriptions, 2026-12 (an order line and a subscription show the plan they were sold under without `plan:read` and without a read-time call). Extends D-505 and D-507; follows D-514; relates to D-541.
