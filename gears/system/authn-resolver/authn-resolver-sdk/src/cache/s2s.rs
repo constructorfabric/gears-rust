@@ -1,0 +1,840 @@
+//! The S2S (`exchange_client_credentials`) cache (SPEC §4).
+//!
+//! - **Key:** `(client_id, HMAC-SHA-256(cache key, client_secret), scopes)`;
+//!   the key is random per cache, so a low-entropy secret cannot be guessed from
+//!   a key. Never printed.
+//! - **Reuse:** until the earliest of the plugin's `MaxAge` and `max_ttl`
+//!   (counted from the start of the RPC) and `expires_at`, minus
+//!   `safety_margin`. A result past `expires_at` at delivery counts as a
+//!   failed load.
+//! - **Loads:** ordinary (miss, `fresh=false`); background (the first call
+//!   past the jittered 70–80% point of the stored lifetime, `fresh=false`,
+//!   callers keep the entry); forced (`fresh`, closes the entry, joins only
+//!   another forced load); conditional (`rejected_access_token`: a stored
+//!   different token is returned without a load, otherwise a forced load that
+//!   carries the rejected token). A conditional caller may join a plain load
+//!   and accepts only an eligible replacement (a present, different token
+//!   within every reuse bound); otherwise it starts its own conditional load.
+//! - **Fencing:** a load older than the latest forced/conditional load, or
+//!   than the latest load that settled the key, changes nothing, and no new
+//!   caller joins it.
+//! - **Backoff:** after an error or a rejection, jittered exponential, from
+//!   `min_backoff` to `max_backoff`. Inside the window no call reaches the
+//!   resolver (not even `fresh`, and no conditional shortcut applies):
+//!   ordinary calls are served a live entry
+//!   after `ServiceUnavailable`/`DeadlineExceeded`; everything else gets the
+//!   last outcome — the same `Rejected`, or `ServiceUnavailable` with
+//!   `retry_after`. Any other error and a rejection drop the entry.
+//! - **Capacity:** `max_entries` bounds stored entries, running loads and
+//!   backoff records together; a new key past it gets `ServiceUnavailable`
+//!   without a load.
+//! - **Expiry:** checked on both clocks at every delivery; a delivery found
+//!   expired by a waiter counts once as a failed load of its generation.
+//! - **Identity:** a success with a nil subject or tenant is `Internal`.
+//! - **Bypass:** `max_ttl = 0` sends every call through (a conditional call
+//!   still with `fresh = true`); if the secret cannot be keyed, the call fails
+//!   with `ServiceUnavailable` rather than skip the limits.
+//! - **Timeout:** each load is bounded by `acquisition_timeout`
+//!   (`ServiceUnavailable`).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use tokio::sync::watch;
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_security::PlatformSecurityContext;
+use toolkit_security::crypto::hash::Sha256;
+use toolkit_security::crypto::mac::HmacSha256;
+
+use super::{
+    Clock, Deadline, Now, expired, expiry_at, load_ended, lock_or_terminate,
+    spawn_in_caller_context,
+};
+use crate::contract::AuthNResolverApi;
+use crate::error::Rejection;
+use crate::models::{
+    CachePolicy, ClientCredentialsOutcome, ClientCredentialsRequest, ClientCredentialsResult,
+};
+use crate::options::S2sCacheSettings;
+use crate::rest_client::usable_issuance;
+use crate::scopes::ScopeSet;
+
+type Outcome = Result<ClientCredentialsOutcome, CanonicalError>;
+
+/// SHA-256 of an access token, for comparisons only. Never printed.
+type TokenDigest = [u8; 32];
+
+/// Bound on the steps of one call (joins that end in a recheck).
+const MAX_ROUNDS: usize = 4;
+
+/// See the module docs. Never printed: no `Debug`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Key {
+    client_id: String,
+    secret: [u8; 32],
+    scopes: Option<ScopeSet>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Ordinary,
+    Background,
+    Forced,
+    Conditional(TokenDigest),
+}
+
+impl Kind {
+    const fn is_plain(self) -> bool {
+        matches!(self, Self::Ordinary | Self::Background)
+    }
+
+    const fn is_conditional(self) -> bool {
+        matches!(self, Self::Conditional(_))
+    }
+}
+
+#[derive(Clone)]
+struct Delivery {
+    /// The load that produced it.
+    id: u64,
+    outcome: Outcome,
+    reuse: Option<Deadline>,
+    /// The credential's `expires_at` on both clocks, captured at publication.
+    expiry: Option<Deadline>,
+}
+
+struct Entry {
+    /// The load that produced it.
+    id: u64,
+    result: ClientCredentialsResult,
+    token: Option<TokenDigest>,
+    reuse: Deadline,
+    expiry: Option<Deadline>,
+    /// The jittered background refresh point.
+    refresh_at: Deadline,
+    refreshing: bool,
+}
+
+#[derive(Clone)]
+enum Last {
+    Rejected(Rejection),
+    /// `ServiceUnavailable` or `DeadlineExceeded`: a live entry may still serve.
+    Unavailable,
+    /// Any other error: nothing is served until the window ends.
+    Failed,
+}
+
+struct Backoff {
+    retry_at: Deadline,
+    last: Last,
+}
+
+struct Flight {
+    id: u64,
+    kind: Kind,
+    delivery: watch::Receiver<Option<Delivery>>,
+    /// Held by each of its waiters until it has taken its delivery.
+    ticket: Arc<()>,
+}
+
+impl Flight {
+    fn waiter(&self) -> Waiter {
+        Waiter {
+            delivery: self.delivery.clone(),
+            _ticket: Arc::clone(&self.ticket),
+        }
+    }
+}
+
+/// A caller's handle on a load: its delivery, and its ticket.
+struct Waiter {
+    delivery: watch::Receiver<Option<Delivery>>,
+    _ticket: Arc<()>,
+}
+
+/// A settled load whose delivery can still expire before a waiter takes it:
+/// it keeps its unit so recording that expiry as a failure always fits, and
+/// its key is not forgotten meanwhile.
+struct Pending {
+    id: u64,
+    ticket: Arc<()>,
+}
+
+impl Pending {
+    fn outstanding(&self) -> bool {
+        Arc::strong_count(&self.ticket) > 1
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    entry: Option<Entry>,
+    backoff: Option<Backoff>,
+    /// Every running load, superseded ones included.
+    flights: Vec<Flight>,
+    /// Settled loads with waiters yet to take a delivery that can expire.
+    pending: Vec<Pending>,
+    /// Consecutive failed loads, for the backoff length.
+    failures: u32,
+    /// The latest forced or conditional load: older loads are stale.
+    fence: u64,
+    /// The latest load that settled this key: older loads are stale.
+    settled: u64,
+    /// The load whose expired delivery was already counted as a failure.
+    failed_delivery: u64,
+}
+
+impl Slot {
+    fn live_entry(&self, now: Now) -> Option<&Entry> {
+        self.entry
+            .as_ref()
+            .filter(|entry| entry.reuse.is_live(now) && !expired(entry.expiry, now))
+    }
+
+    fn in_backoff(&self, now: Now) -> Option<&Backoff> {
+        self.backoff
+            .as_ref()
+            .filter(|backoff| backoff.retry_at.is_live(now))
+    }
+
+    /// The newest running load a new caller may join: never one older than
+    /// the fence or the last settled load.
+    fn joinable(&self, matches: impl Fn(Kind) -> bool) -> Option<&Flight> {
+        let floor = self.fence.max(self.settled);
+        self.flights
+            .iter()
+            .rev()
+            .find(|flight| flight.id >= floor && matches(flight.kind))
+    }
+
+    /// Capacity units: a stored entry, each running load, a backoff record,
+    /// each pending delivery (but its own stored entry counts once).
+    fn units(&self, now: Now) -> usize {
+        let entry = self.live_entry(now).map(|entry| entry.id);
+        let pending = self
+            .pending
+            .iter()
+            .filter(|pending| pending.outstanding() && Some(pending.id) != entry)
+            .count();
+        usize::from(entry.is_some())
+            + self.flights.len()
+            + pending
+            + usize::from(self.in_backoff(now).is_some())
+    }
+
+    /// Nothing left that the cache must remember.
+    fn is_idle(&self, now: Now) -> bool {
+        self.units(now) == 0
+    }
+}
+
+#[derive(Default)]
+struct State {
+    slots: HashMap<Key, Slot>,
+    next_id: u64,
+}
+
+struct Shared {
+    api: Arc<dyn AuthNResolverApi>,
+    settings: S2sCacheSettings,
+    clock: Clock,
+    state: Mutex<State>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        lock_or_terminate(&self.state, |state| *state = State::default())
+    }
+}
+
+/// See the module docs.
+pub(super) struct S2sCache {
+    shared: Arc<Shared>,
+    /// `None` when the platform cannot key HMAC: then no keyed call is made.
+    mac: Option<HmacSha256>,
+}
+
+/// What a call does once the state lock is released.
+enum Step {
+    Done(Outcome),
+    /// A hit that also starts the background refresh.
+    Refresh(Outcome, Launch),
+    Wait(Waiter, Recheck),
+    Launch(Launch),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recheck {
+    /// The outcome is the answer.
+    No,
+    /// A plain load: only an eligible replacement is an answer.
+    Compare,
+    /// Another conditional load: step again.
+    Step,
+}
+
+struct Launch {
+    guard: FlightGuard,
+    request: ClientCredentialsRequest,
+    waiter: Waiter,
+}
+
+struct FlightGuard {
+    shared: Arc<Shared>,
+    key: Key,
+    id: u64,
+    tx: watch::Sender<Option<Delivery>>,
+    done: bool,
+}
+
+impl FlightGuard {
+    fn complete(mut self, started: Now, outcome: Outcome) {
+        self.done = true;
+        let delivery = settle(&self.shared, &self.key, self.id, Some(started), outcome);
+        self.tx.send_replace(Some(delivery));
+    }
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            let delivery = settle(&self.shared, &self.key, self.id, None, Err(load_ended()));
+            self.tx.send_replace(Some(delivery));
+        }
+    }
+}
+
+impl S2sCache {
+    pub(super) fn new(
+        api: Arc<dyn AuthNResolverApi>,
+        settings: S2sCacheSettings,
+        clock: Clock,
+    ) -> Self {
+        let mut key = [0_u8; 32];
+        let mac = toolkit_security::crypto::rng::fill(&mut key)
+            .and_then(|()| HmacSha256::new(&key))
+            .inspect_err(|_| {
+                tracing::warn!("the AuthN client cannot key its S2S cache; S2S calls will fail");
+            })
+            .ok();
+        Self {
+            shared: Arc::new(Shared {
+                api,
+                settings,
+                clock,
+                state: Mutex::new(State::default()),
+            }),
+            mac,
+        }
+    }
+
+    pub(super) async fn exchange(&self, mut req: ClientCredentialsRequest) -> Outcome {
+        let shared = &self.shared;
+        if shared.settings.max_ttl.is_zero() {
+            // A conditional acquisition is always a fresh one.
+            req.fresh |= req.rejected_access_token.is_some();
+            let outcome = bounded(shared, req).await;
+            let now = shared.clock.now();
+            if delivered_expired(&outcome, None, now) {
+                return Err(expired_token());
+            }
+            return hand_out(outcome, None, now);
+        }
+        let secret = self
+            .mac
+            .as_ref()
+            .and_then(|mac| mac.sign(req.client_secret.expose_secret().as_bytes()).ok());
+        let Some(secret) = secret else {
+            return Err(CanonicalError::service_unavailable()
+                .with_detail("the AuthN client cannot key the S2S request")
+                .create());
+        };
+        let key = Key {
+            client_id: req.client_id.clone(),
+            secret,
+            scopes: req.scopes.clone(),
+        };
+        let kind = match &req.rejected_access_token {
+            Some(rejected) => {
+                Kind::Conditional(Sha256::digest(rejected.expose_secret().as_bytes()))
+            }
+            None if req.fresh => Kind::Forced,
+            None => Kind::Ordinary,
+        };
+        let mut must_issue = false;
+        for _ in 0..MAX_ROUNDS {
+            let (mut delivery, recheck) = match self.step(&key, kind, &req, must_issue) {
+                Step::Done(outcome) => return outcome,
+                Step::Refresh(outcome, launch) => {
+                    spawn_in_caller_context(load(launch.guard, launch.request));
+                    return outcome;
+                }
+                Step::Wait(waiter, recheck) => (waiter, recheck),
+                Step::Launch(launch) => {
+                    let Launch {
+                        guard,
+                        request,
+                        waiter,
+                    } = launch;
+                    spawn_in_caller_context(load(guard, request));
+                    (waiter, Recheck::No)
+                }
+            };
+            // The ticket is held until this round ends, past `fail_delivery`.
+            let Ok(ready) = delivery.delivery.wait_for(Option::is_some).await else {
+                return Err(load_ended());
+            };
+            let Some(Delivery {
+                id,
+                outcome,
+                reuse,
+                expiry,
+            }) = ready.clone()
+            else {
+                return Err(load_ended());
+            };
+            drop(ready);
+            let now = shared.clock.now();
+            if delivered_expired(&outcome, expiry, now) {
+                self.fail_delivery(&key, id);
+                return Err(expired_token());
+            }
+            match recheck {
+                Recheck::No => return hand_out(outcome, reuse, now),
+                Recheck::Step => {}
+                Recheck::Compare => {
+                    let (Kind::Conditional(rejected), Ok(ClientCredentialsOutcome::Issued(result))) =
+                        (kind, &outcome)
+                    else {
+                        return hand_out(outcome, reuse, now);
+                    };
+                    let replacement = digest_of(result).is_some_and(|token| token != rejected)
+                        && reuse.is_some_and(|reuse| reuse.is_live(now));
+                    if replacement {
+                        return hand_out(outcome, reuse, now);
+                    }
+                    must_issue = true;
+                }
+            }
+        }
+        Err(CanonicalError::service_unavailable()
+            .with_detail("the AuthN client could not settle the S2S request")
+            .create())
+    }
+
+    fn step(
+        &self,
+        key: &Key,
+        kind: Kind,
+        req: &ClientCredentialsRequest,
+        must_issue: bool,
+    ) -> Step {
+        let shared = &self.shared;
+        let mut state = shared.lock();
+        let now = shared.clock.now();
+        let max_entries = shared.settings.max_entries;
+        forget_idle(&mut state, key, max_entries, now);
+        let slot = state.slots.entry(key.clone()).or_default();
+
+        match kind {
+            Kind::Ordinary | Kind::Background => {
+                // A live entry inside a backoff window means the last load
+                // was an outage: a rejection or any other error drops the
+                // entry when it settles.
+                if let Some(entry) = slot.live_entry(now) {
+                    let hit = hit(entry, now);
+                    let refresh = slot.in_backoff(now).is_none()
+                        && !entry.refreshing
+                        && !entry.refresh_at.is_live(now)
+                        && slot.joinable(|_| true).is_none();
+                    // A refresh that does not fit waits: the entry still serves.
+                    if !refresh || !has_room(&state, max_entries, now) {
+                        return Step::Done(hit);
+                    }
+                    if let Some(entry) = state
+                        .slots
+                        .get_mut(key)
+                        .and_then(|slot| slot.entry.as_mut())
+                    {
+                        entry.refreshing = true;
+                    }
+                    let launch = launch(&mut state, shared, key, Kind::Background, req);
+                    return Step::Refresh(hit, launch);
+                }
+                if let Some(backoff) = slot.in_backoff(now) {
+                    return Step::Done(last_outcome(backoff, now));
+                }
+                if let Some(flight) = slot.joinable(|kind| !kind.is_conditional()) {
+                    return Step::Wait(flight.waiter(), Recheck::No);
+                }
+            }
+            Kind::Forced => {
+                if let Some(backoff) = slot.in_backoff(now) {
+                    return Step::Done(last_outcome(backoff, now));
+                }
+                slot.entry = None;
+                if let Some(flight) = slot.joinable(|kind| kind == Kind::Forced) {
+                    return Step::Wait(flight.waiter(), Recheck::No);
+                }
+            }
+            Kind::Conditional(rejected) => {
+                // Backoff wins over compare-and-refresh too.
+                if let Some(backoff) = slot.in_backoff(now) {
+                    return Step::Done(last_outcome(backoff, now));
+                }
+                if let Some(entry) = slot
+                    .live_entry(now)
+                    .filter(|entry| entry.token.is_some_and(|token| token != rejected))
+                {
+                    return Step::Done(hit(entry, now));
+                }
+                if let Some(flight) = slot.joinable(|kind| kind == Kind::Conditional(rejected)) {
+                    return Step::Wait(flight.waiter(), Recheck::No);
+                }
+                if !must_issue {
+                    let plain = slot
+                        .joinable(|kind| kind == Kind::Forced)
+                        .or_else(|| slot.joinable(Kind::is_plain));
+                    if let Some(flight) = plain {
+                        return Step::Wait(flight.waiter(), Recheck::Compare);
+                    }
+                }
+                if let Some(flight) = slot.joinable(Kind::is_conditional) {
+                    return Step::Wait(flight.waiter(), Recheck::Step);
+                }
+                slot.entry = None;
+            }
+        }
+        // Every new load is one more unit; joining a load is free.
+        if !has_room(&state, max_entries, now) {
+            return Step::Done(Err(CanonicalError::service_unavailable()
+                .with_detail("the AuthN client is at its S2S capacity")
+                .create()));
+        }
+        Step::Launch(launch(&mut state, shared, key, kind, req))
+    }
+
+    /// A waiter found its delivery expired: count it once as a failed load,
+    /// if that load is still the latest to have settled the key.
+    ///
+    /// The waiter still holds its ticket, so the load's pending unit kept
+    /// the key (and its generation) and now becomes the backoff record.
+    fn fail_delivery(&self, key: &Key, id: u64) {
+        let shared = &self.shared;
+        let mut state = shared.lock();
+        let now = shared.clock.now();
+        let Some(slot) = state.slots.get_mut(key) else {
+            return;
+        };
+        if slot.settled != id || slot.fence > id || slot.failed_delivery == id {
+            return;
+        }
+        slot.failed_delivery = id;
+        slot.pending.retain(|pending| pending.id != id);
+        if slot.entry.as_ref().is_some_and(|entry| entry.id == id) {
+            slot.entry = None;
+        }
+        // The pending unit just freed makes room; the check keeps the hard cap.
+        if !has_room(&state, shared.settings.max_entries, now) {
+            return;
+        }
+        if let Some(slot) = state.slots.get_mut(key) {
+            back_off(slot, Last::Unavailable, shared, now);
+        }
+    }
+}
+
+/// Reserve a load of `kind` for `key` (whose slot exists).
+fn launch(
+    state: &mut State,
+    shared: &Arc<Shared>,
+    key: &Key,
+    kind: Kind,
+    req: &ClientCredentialsRequest,
+) -> Launch {
+    state.next_id += 1;
+    let id = state.next_id;
+    let (tx, delivery) = watch::channel(None);
+    let flight = Flight {
+        id,
+        kind,
+        delivery,
+        ticket: Arc::new(()),
+    };
+    let waiter = flight.waiter();
+    if let Some(slot) = state.slots.get_mut(key) {
+        if matches!(kind, Kind::Forced | Kind::Conditional(_)) {
+            slot.fence = id;
+        }
+        slot.flights.push(flight);
+    }
+    let mut request =
+        ClientCredentialsRequest::new(req.client_id.clone(), req.client_secret.clone())
+            .with_scopes(req.scopes.clone())
+            .with_fresh(matches!(kind, Kind::Forced | Kind::Conditional(_)));
+    if let (Kind::Conditional(_), Some(rejected)) = (kind, &req.rejected_access_token) {
+        request = request.after_rejection(rejected.clone());
+    }
+    Launch {
+        guard: FlightGuard {
+            shared: Arc::clone(shared),
+            key: key.clone(),
+            id,
+            tx,
+            done: false,
+        },
+        request,
+        waiter,
+    }
+}
+
+/// Whether one more unit (a new load) fits the budget.
+fn has_room(state: &State, max_entries: usize, now: Now) -> bool {
+    let used: usize = state.slots.values().map(|slot| slot.units(now)).sum();
+    used < max_entries
+}
+
+/// Bound the map: once it holds more keys than the budget, forget keys with
+/// nothing left to serve (except `key`). Until then an idle key keeps its
+/// failure history and its last generation.
+fn forget_idle(state: &mut State, key: &Key, max_entries: usize, now: Now) {
+    if state.slots.len() > max_entries {
+        state
+            .slots
+            .retain(|other, slot| other == key || !slot.is_idle(now));
+    }
+}
+
+/// One call to the resolver, bounded by `acquisition_timeout`; an unusable
+/// identity is `Internal`.
+async fn bounded(shared: &Shared, request: ClientCredentialsRequest) -> Outcome {
+    let call = shared
+        .api
+        .exchange_client_credentials(PlatformSecurityContext::outbound_marker(), request);
+    tokio::time::timeout(shared.settings.acquisition_timeout, call)
+        .await
+        .unwrap_or_else(|_| {
+            Err(CanonicalError::service_unavailable()
+                .with_detail("the AuthN client gave up waiting for an S2S token")
+                .create())
+        })
+        .and_then(usable_issuance)
+}
+
+async fn load(guard: FlightGuard, request: ClientCredentialsRequest) {
+    let shared = Arc::clone(&guard.shared);
+    let started = shared.clock.now();
+    let outcome = bounded(&shared, request).await;
+    guard.complete(started, outcome);
+}
+
+/// Record a finished load and release it.
+fn settle(shared: &Shared, key: &Key, id: u64, started: Option<Now>, outcome: Outcome) -> Delivery {
+    let settings = &shared.settings;
+    let mut state = shared.lock();
+    let now = shared.clock.now();
+    let expiry = match &outcome {
+        Ok(ClientCredentialsOutcome::Issued(result)) => {
+            expiry_at(result.security_context.expires_at, now)
+        }
+        _ => None,
+    };
+    let outcome = if delivered_expired(&outcome, expiry, now) {
+        Err(expired_token())
+    } else {
+        outcome
+    };
+    let reuse = match (&outcome, started) {
+        (Ok(ClientCredentialsOutcome::Issued(result)), Some(started)) => {
+            reuse_of(result, started, settings)
+        }
+        _ => None,
+    };
+    let delivery = |outcome| Delivery {
+        id,
+        outcome,
+        reuse,
+        expiry,
+    };
+    let Some(slot) = state.slots.get_mut(key) else {
+        return delivery(outcome);
+    };
+    slot.pending.retain(Pending::outstanding);
+    if let Some(at) = slot.flights.iter().position(|flight| flight.id == id) {
+        let flight = slot.flights.remove(at);
+        // Only a delivery that is still a live issuance can expire later.
+        if expiry.is_some() && matches!(outcome, Ok(ClientCredentialsOutcome::Issued(_))) {
+            slot.pending.push(Pending {
+                id,
+                ticket: flight.ticket,
+            });
+        }
+    }
+    if id < slot.fence || id < slot.settled {
+        return delivery(outcome);
+    }
+    slot.settled = id;
+    let failure = match &outcome {
+        Ok(ClientCredentialsOutcome::Issued(result)) => {
+            slot.backoff = None;
+            slot.failures = 0;
+            slot.entry = reuse.filter(|reuse| reuse.is_live(now)).map(|reuse| {
+                let lifetime = reuse.remaining(now);
+                let point = 0.7 + 0.1 * shared.clock.jitter();
+                Entry {
+                    id,
+                    result: result.clone(),
+                    token: digest_of(result),
+                    reuse,
+                    expiry,
+                    refresh_at: Deadline::after(now, lifetime.mul_f64(point)),
+                    refreshing: false,
+                }
+            });
+            None
+        }
+        Ok(ClientCredentialsOutcome::Rejected(rejection)) => {
+            Some(Last::Rejected(rejection.clone()))
+        }
+        Err(
+            CanonicalError::ServiceUnavailable { .. } | CanonicalError::DeadlineExceeded { .. },
+        ) => Some(Last::Unavailable),
+        Err(_) => Some(Last::Failed),
+    };
+    if let Some(last) = failure {
+        back_off(slot, last, shared, now);
+    }
+    delivery(outcome)
+}
+
+/// Start (or extend) the backoff after a failed load. Only an outage keeps a
+/// live entry serving.
+fn back_off(slot: &mut Slot, last: Last, shared: &Shared, now: Now) {
+    let settings = &shared.settings;
+    if matches!(last, Last::Unavailable) {
+        if let Some(entry) = slot.entry.as_mut() {
+            entry.refreshing = false;
+        }
+    } else {
+        slot.entry = None;
+    }
+    slot.failures = slot.failures.saturating_add(1);
+    // In nanoseconds, wide enough for any valid min/max ratio.
+    let factor = 1_u128
+        .checked_shl(slot.failures.saturating_sub(1))
+        .unwrap_or(u128::MAX);
+    let nanos = settings
+        .min_backoff
+        .as_nanos()
+        .saturating_mul(factor)
+        .min(settings.max_backoff.as_nanos());
+    let delay = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
+    let jittered = delay
+        .mul_f64(0.5 + 0.5 * shared.clock.jitter())
+        .max(settings.min_backoff);
+    slot.backoff = Some(Backoff {
+        retry_at: Deadline::after(now, jittered),
+        last,
+    });
+}
+
+/// How long a success may be reused, counted from `started`.
+fn reuse_of(
+    result: &ClientCredentialsResult,
+    started: Now,
+    settings: &S2sCacheSettings,
+) -> Option<Deadline> {
+    let CachePolicy::MaxAge(max_age) = result.cache else {
+        return None;
+    };
+    let lifetime = max_age.min(settings.max_ttl);
+    if lifetime <= settings.safety_margin {
+        return None;
+    }
+    let budget = Deadline::after(started, lifetime.saturating_sub(settings.safety_margin));
+    Some(match result.security_context.expires_at {
+        Some(expires_at) => {
+            let margin =
+                time::Duration::try_from(settings.safety_margin).unwrap_or(time::Duration::MAX);
+            budget.min(Deadline::at_wall(
+                expires_at.saturating_sub(margin),
+                started,
+            ))
+        }
+        None => budget,
+    })
+}
+
+/// Whether `outcome` is a success whose credential has expired at `now`, on
+/// either clock (`expiry` as captured at publication, else read now).
+fn delivered_expired(outcome: &Outcome, expiry: Option<Deadline>, now: Now) -> bool {
+    match outcome {
+        Ok(ClientCredentialsOutcome::Issued(result)) => expired(
+            expiry.or_else(|| expiry_at(result.security_context.expires_at, now)),
+            now,
+        ),
+        _ => false,
+    }
+}
+
+fn expired_token() -> CanonicalError {
+    CanonicalError::service_unavailable()
+        .with_detail("the AuthN resolver issued an expired token")
+        .create()
+}
+
+fn digest_of(result: &ClientCredentialsResult) -> Option<TokenDigest> {
+    result
+        .access_token
+        .as_ref()
+        .map(|token| Sha256::digest(token.expose_secret().as_bytes()))
+}
+
+fn hit(entry: &Entry, now: Now) -> Outcome {
+    hand_out(
+        Ok(ClientCredentialsOutcome::Issued(entry.result.clone())),
+        Some(entry.reuse),
+        now,
+    )
+}
+
+/// The outcome a call inside the backoff window gets.
+fn last_outcome(backoff: &Backoff, now: Now) -> Outcome {
+    match &backoff.last {
+        Last::Rejected(rejection) => Ok(ClientCredentialsOutcome::Rejected(rejection.clone())),
+        Last::Unavailable | Last::Failed => {
+            let seconds = backoff.retry_at.remaining(now).as_secs_f64().ceil();
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a non-negative backoff of at most 24h"
+            )]
+            let seconds = seconds as u64;
+            Err(CanonicalError::service_unavailable()
+                .with_detail("the AuthN client is backing off after a failed S2S exchange")
+                .with_retry_after_seconds(seconds.max(1))
+                .create())
+        }
+    }
+}
+
+/// The answer one caller gets (expiry already checked): the remaining reuse
+/// as its policy.
+fn hand_out(outcome: Outcome, reuse: Option<Deadline>, now: Now) -> Outcome {
+    match outcome {
+        Ok(ClientCredentialsOutcome::Issued(mut result)) => {
+            result.cache = match reuse {
+                Some(reuse) if reuse.is_live(now) => CachePolicy::MaxAge(reuse.remaining(now)),
+                _ => CachePolicy::NoStore,
+            };
+            Ok(ClientCredentialsOutcome::Issued(result))
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "s2s_tests.rs"]
+mod s2s_tests;

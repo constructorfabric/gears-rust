@@ -19,7 +19,9 @@ fn every_category() -> Vec<CanonicalError> {
         Peer::invalid_argument().with_constraint(SENTINEL).create(),
         Peer::deadline_exceeded(SENTINEL).create(),
         Peer::not_found(SENTINEL).with_resource(SENTINEL).create(),
-        Peer::already_exists(SENTINEL).with_resource(SENTINEL).create(),
+        Peer::already_exists(SENTINEL)
+            .with_resource(SENTINEL)
+            .create(),
         Peer::permission_denied().with_reason(SENTINEL).create(),
         Peer::resource_exhausted(SENTINEL)
             .with_quota_violation(SENTINEL, SENTINEL)
@@ -40,7 +42,9 @@ fn every_category() -> Vec<CanonicalError> {
             .with_detail(SENTINEL)
             .create(),
         Peer::data_loss(SENTINEL).with_resource(SENTINEL).create(),
-        CanonicalError::unauthenticated().with_reason(SENTINEL).create(),
+        CanonicalError::unauthenticated()
+            .with_reason(SENTINEL)
+            .create(),
     ]
 }
 
@@ -87,7 +91,9 @@ fn normalisation_keeps_the_retry_hint() {
 /// workload failed authentication, never that a token was rejected.
 #[test]
 fn an_unauthenticated_call_stays_unauthenticated() {
-    let err = CanonicalError::unauthenticated().with_reason(SENTINEL).create();
+    let err = CanonicalError::unauthenticated()
+        .with_reason(SENTINEL)
+        .create();
 
     let normalised = normalize(&err);
 

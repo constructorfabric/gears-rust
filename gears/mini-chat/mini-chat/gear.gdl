@@ -15,8 +15,12 @@ gdl_version = "1.0"
 # pins which attribute this description is about; the rest of the crate's
 # files are read as this gear's only where no plugin's directory encloses them.
 
+AUTHN_SDK = cargo(crate_name = "cf-gears-authn-resolver-sdk", lib = "authn_resolver_sdk", path = "../../system/authn-resolver/authn-resolver-sdk", features = ["rest-client"])
+
 gear(
     deps = ["authn-resolver", "authz-resolver", "oagw", "types-registry"],
+    # Local through the deps edge; #[toolkit::consumes] declares the contract.
+    consumes = [consume(contract = "AuthNResolverApi", rust = "authn_resolver_sdk::AuthNResolverApi", sdk = AUTHN_SDK)],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/mini-chat/mini-chat"),
     maturity = "preview",
     name = "MiniChat",

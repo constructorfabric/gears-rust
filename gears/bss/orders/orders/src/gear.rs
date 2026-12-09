@@ -65,6 +65,7 @@ const BIND_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// Its GTS declarations — the permission catalog, the resource, error, reason and category types,
 /// the category instances (`entities`) and the event contract (the crate's collector) — are
 /// published by the runtime and admitted before any application `init`.
+#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
 #[toolkit::gear(
     name = "bss-orders",
     deps = [authz_resolver, authn_resolver, tenant_resolver, event_broker],

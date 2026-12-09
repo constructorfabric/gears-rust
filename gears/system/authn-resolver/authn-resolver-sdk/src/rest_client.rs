@@ -5,7 +5,9 @@
 //! `CanonicalError` whose text may come from the peer. Before a caller (or the
 //! SDK cache) sees one, [`normalize`] rebuilds it with a fixed text per
 //! category, keeping only the category and `retry_after`: a secret echoed by
-//! a proxy or a misbehaving peer never reaches a log or a response.
+//! a proxy or a misbehaving peer never reaches a log or a response. A success
+//! whose identity has a nil subject or tenant is refused as `Internal` before
+//! a caller (or the cache) sees it.
 
 use std::sync::Arc;
 
@@ -16,11 +18,13 @@ use toolkit_contract::runtime::resolving::EndpointResolver;
 use toolkit_contract::wiring::ClientTuning;
 use toolkit_security::PlatformSecurityContext;
 
+use crate::cache::CachedAuthNResolver;
 use crate::contract::AuthNResolverApi;
 use crate::models::{
     AuthenticationOutcome, AuthenticationRequest, ClientCredentialsOutcome,
     ClientCredentialsRequest,
 };
+use crate::options::{AuthNClientOptions, AuthNClientOptionsError};
 use crate::rest;
 
 /// Error scope of a failed call to the `AuthN` resolver, as a consumer sees it.
@@ -73,13 +77,13 @@ pub fn normalize(err: &CanonicalError) -> CanonicalError {
         CanonicalError::OutOfRange { .. } => AuthNResolverCall::out_of_range(CALL_FAILED)
             .with_field_violation("body", CALL_FAILED, "OUT_OF_RANGE")
             .create(),
-        CanonicalError::Unimplemented { .. } => AuthNResolverCall::unimplemented(
-            "the AuthN plugin does not support this operation",
-        )
-        .create(),
+        CanonicalError::Unimplemented { .. } => {
+            AuthNResolverCall::unimplemented("the AuthN plugin does not support this operation")
+                .create()
+        }
         CanonicalError::ServiceUnavailable { .. } => {
-            let unavailable =
-                CanonicalError::service_unavailable().with_detail("the AuthN resolver is unavailable");
+            let unavailable = CanonicalError::service_unavailable()
+                .with_detail("the AuthN resolver is unavailable");
             match retry_after {
                 Some(seconds) => unavailable.with_retry_after_seconds(seconds).create(),
                 None => unavailable.create(),
@@ -93,6 +97,44 @@ pub fn normalize(err: &CanonicalError) -> CanonicalError {
             .create(),
         CanonicalError::Unknown { .. } => AuthNResolverCall::unknown(CALL_FAILED).create(),
         _ => CanonicalError::internal(CALL_FAILED).create(),
+    }
+}
+
+/// The error a success with an unusable identity becomes.
+fn unusable_identity() -> CanonicalError {
+    CanonicalError::internal("the AuthN resolver returned an unusable identity").create()
+}
+
+/// `outcome` unless it is a success whose identity has a nil subject or
+/// tenant (how an anonymous context is represented): never a success.
+///
+/// # Errors
+///
+/// `Internal` for such a success.
+pub fn usable_authentication(
+    outcome: AuthenticationOutcome,
+) -> Result<AuthenticationOutcome, CanonicalError> {
+    match &outcome {
+        AuthenticationOutcome::Authenticated(result) if !result.security_context.is_usable() => {
+            Err(unusable_identity())
+        }
+        _ => Ok(outcome),
+    }
+}
+
+/// As [`usable_authentication`], for an exchange.
+///
+/// # Errors
+///
+/// `Internal` for a success with an unusable identity.
+pub fn usable_issuance(
+    outcome: ClientCredentialsOutcome,
+) -> Result<ClientCredentialsOutcome, CanonicalError> {
+    match &outcome {
+        ClientCredentialsOutcome::Issued(result) if !result.security_context.is_usable() => {
+            Err(unusable_identity())
+        }
+        _ => Ok(outcome),
     }
 }
 
@@ -126,6 +168,7 @@ impl AuthNResolverApi for AuthNResolverApiRestClient {
             .authenticate(ctx, req)
             .await
             .map_err(|e| normalize(&e))
+            .and_then(usable_authentication)
     }
 
     async fn exchange_client_credentials(
@@ -137,18 +180,23 @@ impl AuthNResolverApi for AuthNResolverApiRestClient {
             .exchange_client_credentials(ctx, req)
             .await
             .map_err(|e| normalize(&e))
+            .and_then(usable_issuance)
     }
 }
 
-/// [`AuthNResolverApi`] over REST on whichever `authn-resolver` the directory
-/// names, with every error normalised. Built by `#[toolkit::consumes]`.
+/// [`AuthNResolverApi`] over REST through the directory, with the SDK cache
+/// (SPEC §4) in front. Built by `#[toolkit::consumes]` with the default
+/// options; each instance has its own cache.
+///
+/// Errors are normalised and a success with an unusable identity is refused
+/// (`Internal`) before the cache sees it, so neither is ever stored.
 pub struct AuthNResolverApiRestResolvingClient {
-    inner: Arc<dyn AuthNResolverApi>,
+    inner: CachedAuthNResolver,
 }
 
 impl AuthNResolverApiRestResolvingClient {
-    /// A client resolving `from_gear` through `resolver`, as
-    /// `#[toolkit::consumes]` builds it.
+    /// A client resolving `from_gear` through `resolver`, with
+    /// [`AuthNClientOptions::default`], as `#[toolkit::consumes]` builds it.
     #[must_use]
     pub fn new(
         resolver: Arc<dyn EndpointResolver>,
@@ -156,10 +204,67 @@ impl AuthNResolverApiRestResolvingClient {
         tuning: ClientTuning,
     ) -> Self {
         Self {
-            inner: Arc::new(rest::AuthNResolverApiRestResolvingClient::new(
-                resolver, from_gear, tuning,
-            )),
+            inner: CachedAuthNResolver::with_defaults(sanitized(resolver, from_gear, tuning)),
         }
+    }
+
+    /// As [`Self::new`], with `options`.
+    ///
+    /// # Errors
+    ///
+    /// When `options` do not pass [`AuthNClientOptions::validate`].
+    pub fn with_options(
+        resolver: Arc<dyn EndpointResolver>,
+        from_gear: impl Into<String>,
+        tuning: ClientTuning,
+        options: &AuthNClientOptions,
+    ) -> Result<Self, AuthNClientOptionsError> {
+        Ok(Self {
+            inner: CachedAuthNResolver::new(sanitized(resolver, from_gear, tuning), options)?,
+        })
+    }
+}
+
+/// The generated resolving client with every error normalised and unusable
+/// identities refused.
+fn sanitized(
+    resolver: Arc<dyn EndpointResolver>,
+    from_gear: impl Into<String>,
+    tuning: ClientTuning,
+) -> Arc<dyn AuthNResolverApi> {
+    Arc::new(Sanitized {
+        inner: rest::AuthNResolverApiRestResolvingClient::new(resolver, from_gear, tuning),
+    })
+}
+
+struct Sanitized {
+    inner: rest::AuthNResolverApiRestResolvingClient,
+}
+
+#[async_trait]
+impl AuthNResolverApi for Sanitized {
+    async fn authenticate(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: AuthenticationRequest,
+    ) -> Result<AuthenticationOutcome, CanonicalError> {
+        self.inner
+            .authenticate(ctx, req)
+            .await
+            .map_err(|e| normalize(&e))
+            .and_then(usable_authentication)
+    }
+
+    async fn exchange_client_credentials(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: ClientCredentialsRequest,
+    ) -> Result<ClientCredentialsOutcome, CanonicalError> {
+        self.inner
+            .exchange_client_credentials(ctx, req)
+            .await
+            .map_err(|e| normalize(&e))
+            .and_then(usable_issuance)
     }
 }
 
@@ -170,10 +275,7 @@ impl AuthNResolverApi for AuthNResolverApiRestResolvingClient {
         ctx: PlatformSecurityContext,
         req: AuthenticationRequest,
     ) -> Result<AuthenticationOutcome, CanonicalError> {
-        self.inner
-            .authenticate(ctx, req)
-            .await
-            .map_err(|e| normalize(&e))
+        self.inner.authenticate(ctx, req).await
     }
 
     async fn exchange_client_credentials(
@@ -181,10 +283,7 @@ impl AuthNResolverApi for AuthNResolverApiRestResolvingClient {
         ctx: PlatformSecurityContext,
         req: ClientCredentialsRequest,
     ) -> Result<ClientCredentialsOutcome, CanonicalError> {
-        self.inner
-            .exchange_client_credentials(ctx, req)
-            .await
-            .map_err(|e| normalize(&e))
+        self.inner.exchange_client_credentials(ctx, req).await
     }
 }
 

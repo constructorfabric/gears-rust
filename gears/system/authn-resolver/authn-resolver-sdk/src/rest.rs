@@ -11,7 +11,10 @@
 //! client attaches the process's internal token (`X-ToolKit-Internal-Token`)
 //! and `internal_auth_middleware` validates it. The token or credentials being
 //! checked travel only in the body, never in the URL or the `Authorization`
-//! header. Neither route is retryable: one call is one HTTP request.
+//! header. Neither route is retryable: the SDK makes one attempt per call. The
+//! generated client follows same-origin redirects (the `ToolKit` default), so a
+//! `307`/`308` from something in front of the resolver can repeat the POST;
+//! the resolver itself never answers `3xx`.
 
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::PlatformSecurityContext;

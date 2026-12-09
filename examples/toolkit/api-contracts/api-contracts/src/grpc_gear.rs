@@ -25,6 +25,7 @@ use crate::api::grpc::PaymentApiGrpcService;
 use crate::gear::domain_service;
 
 /// Hosts the `PaymentApi` v1 gRPC service through grpc-hub.
+#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
 #[toolkit::gear(name = "api-contracts-grpc", capabilities = [grpc])]
 #[derive(Default)]
 pub struct ApiContractsGrpc;

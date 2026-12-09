@@ -155,9 +155,21 @@ impl Service {
             ));
         }
         let plugin = self.get_plugin().await.map_err(|e| refuse(OP, e))?;
+        let presented = req.bearer_token.clone();
         match plugin.authenticate(ctx, req).await {
-            Ok(AuthenticationOutcome::Authenticated(result)) => {
+            Ok(AuthenticationOutcome::Authenticated(mut result)) => {
                 checked_identity(OP, &result.security_context)?;
+                // The presented bearer is never echoed back: an access token
+                // equal to it is dropped (the caller falls back to the
+                // presented token, the same effective bearer).
+                if result.access_token.as_ref().is_some_and(|token| {
+                    toolkit_security::crypto::constant_time_eq(
+                        token.expose_secret().as_bytes(),
+                        presented.expose_secret().as_bytes(),
+                    )
+                }) {
+                    result.access_token = None;
+                }
                 Ok(AuthenticationOutcome::Authenticated(result))
             }
             Ok(AuthenticationOutcome::Rejected(rejection)) => {
