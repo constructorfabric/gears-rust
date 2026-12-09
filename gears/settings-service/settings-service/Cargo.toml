@@ -109,6 +109,7 @@ opentelemetry_sdk = { workspace = true, features = ["testing"] }
 # The SQL query recorder: the impact walk pins its round trips as a count of
 # statements, which no timing assertion could do without flaking.
 toolkit-db = { workspace = true, features = ["test-support"] }
+toolkit = { workspace = true, features = ["test-support"] }
 # Drives a request through the real router in the REST tests: the routes are
 # registered exactly as the gear registers them, and `oneshot` answers.
 tower = { workspace = true }

@@ -501,7 +501,8 @@ Gears performing background work (scheduled jobs, event handlers, async processi
 - Perform OAuth2 `client_credentials` grant (RFC 6749 §4.4)
 - Validate obtained JWT via Token Validator
 - Map claims to `SecurityContext` via Claim Mapper
-- Cache validated `AuthenticationResult` keyed by `(client_id, normalized_scopes, credential_fingerprint)` (avoids re-validation on cache hit while keeping scope and credential variants isolated)
+- Cache the validated `ClientCredentialsResult` keyed by `(client_id, scopes, SHA-256(client_secret))`, reused until the earliest of the OAuth `expires_in`, the JWT `exp` and `token_cache.ttl` (a hit needs no re-validation; scope and credential variants stay isolated)
+- Answer `fresh` (never from the entry) and compare-and-refresh (`rejected_access_token`: a different live token, otherwise a forced issuance)
 
 ##### Responsibility boundaries
 
@@ -1012,15 +1013,17 @@ Not applicable — this plugin uses **in-memory caches only**. No persistent dat
 |-------|-----|-------|-----|-------------|---------|
 | JWKS Cache | issuer URL | JWKS key set | fresh: 1h, stale: 24h | 10 | Cached signing keys for JWT validation. Stale entries served when IdP unreachable; entries past `stale_ttl` are evicted; capacity overflow uses `LRU`. |
 | Discovery Cache | resolved discovery base URL | OIDC configuration | 1h | 10 | Cached OIDC discovery endpoints. Capacity overflow uses `LRU`. |
-| Result Cache (S2S) | `client_id + normalized_scopes + credential_fingerprint` | `AuthenticationResult` | min(config TTL, token exp) | 100 | Cached validated S2S results (SecurityContext + token). Cache hit returns result directly without re-validation. Capacity overflow uses `LRU`. |
+| S2S Token Cache | `client_id + scopes + SHA-256(client_secret)` | validated `ClientCredentialsResult` | min(`token_cache.ttl` (default 300s), OAuth `expires_in`, JWT `exp`); refreshed past a jittered 70–80% of it | 100 | Issued and validated S2S results (service identity + access token), shared by every consumer of this resolver. A hit returns the result without re-validation. Storing a token evicts the least recently used other entry; an issuance in flight takes no space. |
 
 **Cache invariants**:
 - All caches support concurrent access (thread-safe)
 - JWKS Cache supports forced refresh on unknown `kid` (key rotation handling)
 - JWKS Cache serves stale entries (up to `stale_ttl`) when the IdP is unreachable; entries are evicted after `stale_ttl` expires
-- Result Cache (S2S) stores validated `AuthenticationResult`, not raw tokens — cache hit is a direct return with no re-validation
-- Result Cache TTL is upper-bounded by token `exp` to prevent stale positive results
-- Result Cache key is `(client_id, normalized_scopes, credential_fingerprint)`; `normalized_scopes` is deduplicated + sorted, and `credential_fingerprint` is derived from `client_secret` without storing the raw secret
+- The S2S Token Cache stores the validated `ClientCredentialsResult`; a hit is a direct return with no re-validation. An issued token that is unusable or already expired counts as a failed issuance and is never stored
+- Reuse is bounded by the JWT `exp` even when the OAuth `expires_in` is longer, so no expired token is served
+- The key is `(client_id, scopes, SHA-256(client_secret))`: scopes as the validated, normalized `ScopeSet`; the secret only as its digest, never stored or printed
+- Past the refresh point a plain call starts (or joins) an issuance that replaces the entry; if it fails, plain callers keep the live entry and no new issuance starts for 10s. `fresh` is never served from the entry; a rejection, or the error of an issuance a forced or conditional caller waits on, removes exactly the entry it would replace
+- The plugin's cache answers every consumer of the resolver; each out-of-process consumer also keeps its own SDK cache (see the SDK README), so a token travels consumer → resolver → token endpoint only when neither cache can answer
 - No raw tokens or raw secrets are used as cache keys
 - All bounded in-memory caches use least-recently-used (`LRU`) eviction when `max_entries` is reached; TTL / `stale_ttl` expiry rules apply independently
 - Single-flight pattern: concurrent cache misses for the same full cache key coalesce into a single IdP token request to prevent thundering herd
@@ -1340,8 +1343,8 @@ Each outbound IdP call (discovery, JWKS, token) runs in a client span `outgoing_
 | JWKS key rotation — unknown `kid` triggers refresh | Mock HTTP server with rotating JWKS | New key found after refresh |
 | Circuit breaker — trips after N failures | Mock HTTP server returning errors | `ServiceUnavailable` after threshold when no cache can satisfy the request |
 | Circuit breaker — recovers in half-open | Mock HTTP server: errors → success | Transitions closed → open → half-open → closed |
-| S2S full flow with mock IdP | Mock HTTP server serving token endpoint | `ClientCredentialsRequest` → `AuthenticationResult` |
-| S2S result caching — TTL respected | Mock HTTP server | Second exchange uses cached `AuthenticationResult`; no HTTP call, no re-validation |
+| S2S full flow with mock IdP | Mock HTTP server serving token endpoint | `ClientCredentialsRequest` → `Issued(ClientCredentialsResult)` |
+| S2S result caching — TTL respected | Mock HTTP server | Second exchange uses the cached `ClientCredentialsResult`; no HTTP call, no re-validation |
 
 ### Known Limitations & Technical Debt
 
@@ -1352,7 +1355,7 @@ Each outbound IdP call (discovery, JWKS, token) runs in a client span `outgoing_
 | No multi-issuer federation per tenant | Scope | Each tenant is served by exactly one issuer. Multiple issuers serving the same tenant (cross-issuer federation) is not supported. If needed, consolidate at the IdP level or partition tenants so each has a single issuer. |
 | No JWKS pinning | Security | Optional JWKS key ID pinning for production environments is documented as a security consideration but not implemented in v1. |
 | No shared cache for out-of-process mode | Reliability | In out-of-process (sidecar) deployment, each instance maintains its own in-memory caches. Shared caching (e.g., Redis) for JWKS across instances is deferred. |
-| No proactive S2S refresh | Design | The S2S cache is on-demand only. The plugin does not refresh near expiry in the background; proactive refresh is deferred to a higher-level SDK/provider layer once token lifetime propagation and refresh ownership are standardized. |
+| No background S2S refresh in the plugin | Design | The plugin refreshes on demand, at the first plain call past an entry's refresh point. Background refresh of eligible entries is done by the out-of-process SDK cache in each consumer (`authn-resolver-sdk`, SPEC §4), which calls the resolver ahead of expiry. |
 
 ## 5. Traceability
 
@@ -1370,9 +1373,8 @@ Each outbound IdP call (discovery, JWKS, token) runs in a client span `outgoing_
   - [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html)
   - [OpenID Connect Discovery 1.0](https://openid.net/specs/openid-connect-discovery-1_0.html)
 - **Existing Code**:
-  - [`authn-resolver-sdk/src/api.rs`](../../../authn-resolver-sdk/src/api.rs) — Gateway trait
-  - [`authn-resolver-sdk/src/plugin_api.rs`](../../../authn-resolver-sdk/src/plugin_api.rs) — Plugin trait
-  - [`authn-resolver-sdk/src/models.rs`](../../../authn-resolver-sdk/src/models.rs) — Domain models
-  - [`authn-resolver-sdk/src/error.rs`](../../../authn-resolver-sdk/src/error.rs) — Error types
+  - [`authn-resolver-sdk/src/contract.rs`](../../../authn-resolver-sdk/src/contract.rs) — Consumer and plugin contracts (`AuthNResolverApi`, `AuthNResolverPluginBackend`)
+  - [`authn-resolver-sdk/src/models.rs`](../../../authn-resolver-sdk/src/models.rs) — Wire models and outcomes
+  - [`authn-resolver-sdk/src/error.rs`](../../../authn-resolver-sdk/src/error.rs) — Rejection reasons
   - [`authn-resolver-sdk/src/gts.rs`](../../../authn-resolver-sdk/src/gts.rs) — GTS schema definition
   - [`toolkit-security/src/context.rs`](../../../../../../libs/toolkit-security/src/context.rs) — SecurityContext

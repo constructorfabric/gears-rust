@@ -91,6 +91,8 @@ fn ctx(gear: &str, config: &Value, hub: &Arc<ClientHub>) -> GearCtx {
 pub enum Backend {
     /// The static plugin gear: one user token, one S2S client (see the `STATIC_*` consts).
     Static,
+    /// The static plugin gear with this config (see [`static_config`]).
+    StaticWith(Value),
     /// The OIDC plugin (see [`idp::MockIdp::plugin`]).
     Oidc(Arc<oidc_authn_plugin::authenticate::OidcAuthNPlugin>),
     /// Any backend, e.g. `MockAuthNResolver` or [`Delayed`].
@@ -144,6 +146,10 @@ impl Counting {
     pub fn exchanges(&self) -> usize {
         self.exchange.load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    pub fn authentications(&self) -> usize {
+        self.authenticate.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 #[async_trait]
@@ -169,7 +175,8 @@ impl AuthNResolverPluginBackend for Counting {
     }
 }
 
-fn static_config() -> Value {
+/// The static plugin config of [`Backend::Static`].
+pub fn static_config() -> Value {
     json!({
         "vendor": "cf",
         "priority": 1,
@@ -200,8 +207,11 @@ async fn platform(backend: Backend) -> Arc<ClientHub> {
     let registry = Arc::new(MockTypesRegistry::new());
     registry.install(&hub);
     let scoped = match backend {
-        Backend::Static => {
-            let config = static_config();
+        Backend::Static | Backend::StaticWith(_) => {
+            let config = match backend {
+                Backend::StaticWith(config) => config,
+                _ => static_config(),
+            };
             let manifest = StaticAuthNPlugin::default()
                 .descriptor()
                 .build_gts_manifest(&FixedConfig(json!({ "config": config.clone() })))
@@ -242,7 +252,16 @@ async fn platform(backend: Backend) -> Arc<ClientHub> {
 pub struct Resolver {
     pub base_url: String,
     cancel: CancellationToken,
-    _hub: Arc<ClientHub>,
+    hub: Arc<ClientHub>,
+}
+
+impl Resolver {
+    /// The resolver's in-process client, as a host with a local resolver gets it.
+    pub fn local(&self) -> Arc<dyn AuthNResolverApi> {
+        self.hub
+            .get::<dyn AuthNResolverApi>()
+            .expect("the resolver registers its local client")
+    }
 }
 
 impl Drop for Resolver {
@@ -340,7 +359,7 @@ async fn serve(backend: Backend, directory: &Arc<Directory>, config: Value) -> R
     Resolver {
         base_url,
         cancel,
-        _hub: hub,
+        hub,
     }
 }
 
@@ -350,6 +369,15 @@ pub struct Directory(Mutex<Vec<(String, String, String)>>);
 
 impl Directory {
     /// The REST endpoints registered under `authn-resolver`.
+    /// Lists `uri` under the resolver's gear without a resolver behind it: an endpoint
+    /// nothing serves, or a listener the test controls.
+    pub fn list(&self, uri: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((GEAR.to_owned(), format!("listed {uri}"), uri.to_owned()));
+    }
+
     pub fn listed(&self) -> Vec<String> {
         self.0
             .lock()
@@ -454,8 +482,18 @@ pub fn resolving(
     directory: &Arc<Directory>,
     options: Option<&AuthNClientOptions>,
 ) -> Arc<dyn AuthNResolverApi> {
+    resolving_tuned(directory, ClientTuning::default(), options)
+}
+
+/// A resolving client with transport `tuning` (the fixture's workload credential added)
+/// and cache `options`.
+pub fn resolving_tuned(
+    directory: &Arc<Directory>,
+    tuning: ClientTuning,
+    options: Option<&AuthNClientOptions>,
+) -> Arc<dyn AuthNResolverApi> {
     let resolver = Arc::clone(directory) as Arc<dyn EndpointResolver>;
-    let tuning = ClientTuning::default().with_internal_token_provider(Some(internal_token()));
+    let tuning = tuning.with_internal_token_provider(Some(internal_token()));
     match options {
         None => Arc::new(AuthNResolverApiRestResolvingClient::new(
             resolver, GEAR, tuning,
@@ -472,12 +510,11 @@ pub fn resolving_with_timeout(
     directory: &Arc<Directory>,
     timeout: Duration,
 ) -> Arc<dyn AuthNResolverApi> {
-    let resolver = Arc::clone(directory) as Arc<dyn EndpointResolver>;
-    let mut tuning = ClientTuning::default().with_internal_token_provider(Some(internal_token()));
-    tuning.timeout = Some(timeout);
-    Arc::new(AuthNResolverApiRestResolvingClient::new(
-        resolver, GEAR, tuning,
-    ))
+    let tuning = ClientTuning {
+        timeout: Some(timeout),
+        ..ClientTuning::default()
+    };
+    resolving_tuned(directory, tuning, None)
 }
 
 /// The fixed-endpoint (uncached) client on `base_url`.
@@ -693,6 +730,93 @@ pub async fn post_raw(
         .body_bytes(axum::body::Bytes::from(bytes));
     let response = with(builder, credentials).send().await.expect("a response");
     read(response).await
+}
+
+/// A plaintext HTTP proxy in front of a resolver that counts the requests it forwards, per
+/// path: the consumer-to-resolver hop observed apart from the backend's own count.
+/// Requests per path.
+type Counts = Arc<Mutex<HashMap<String, usize>>>;
+
+pub struct CountingProxy {
+    pub base_url: String,
+    requests: Counts,
+    cancel: CancellationToken,
+}
+
+impl CountingProxy {
+    /// Requests forwarded to `path`.
+    pub fn requests(&self, path: &str) -> usize {
+        self.requests
+            .lock()
+            .unwrap()
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for CountingProxy {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// Start a [`CountingProxy`] that forwards POSTs to `target` (a resolver's base URL).
+pub async fn counting_proxy(target: &str) -> CountingProxy {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a free port");
+    let base_url = format!("http://{}", listener.local_addr().expect("an address"));
+    let requests: Counts = Arc::default();
+    let state = (target.to_owned(), Arc::clone(&requests));
+    let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+        let state = state.clone();
+        async move { forward(state, request).await }
+    });
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(stop.cancelled_owned())
+            .await
+    });
+    CountingProxy {
+        base_url,
+        requests,
+        cancel,
+    }
+}
+
+async fn forward(
+    (target, requests): (String, Counts),
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    let (parts, body) = request.into_parts();
+    *requests
+        .lock()
+        .unwrap()
+        .entry(parts.uri.path().to_owned())
+        .or_default() += 1;
+    let bytes = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .expect("a request body");
+    let mut builder = http_client()
+        .post(&format!("{target}{}", parts.uri.path()))
+        .body_bytes(bytes);
+    for (name, value) in &parts.headers {
+        if name != "host" && name != "content-length" {
+            builder = builder.header(name.as_str(), value.to_str().expect("an ASCII header"));
+        }
+    }
+    let response = builder.send().await.expect("a resolver response");
+    let mut answer = axum::response::Response::builder().status(response.status().as_u16());
+    for (name, value) in response.headers() {
+        answer = answer.header(name.as_str(), value.as_bytes());
+    }
+    let body = response.bytes().await.expect("a resolver body");
+    answer
+        .body(axum::body::Body::from(body))
+        .expect("a response")
 }
 
 /// GET `path` on `base_url`.

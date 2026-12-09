@@ -21,9 +21,9 @@ fn test_security_context_builder_full() {
     assert_eq!(ctx.subject_id(), subject_id);
     assert_eq!(ctx.subject_tenant_id(), subject_tenant_id);
     assert_eq!(ctx.token_scopes(), &["read:events", "write:events"]);
-    assert_eq!(
-        ctx.bearer_token().map(ExposeSecret::expose_secret),
-        Some("test-token-123"),
+    assert!(
+        ctx.bearer_token().map(ExposeSecret::expose_secret) == Some("test-token-123"),
+        "the credential is the expected one"
     );
 }
 
@@ -113,9 +113,10 @@ fn test_security_context_clone() {
     assert_eq!(ctx2.subject_id(), ctx1.subject_id());
     assert_eq!(ctx2.subject_tenant_id(), ctx1.subject_tenant_id());
     assert_eq!(ctx2.token_scopes(), ctx1.token_scopes());
-    assert_eq!(
-        ctx2.bearer_token().map(ExposeSecret::expose_secret),
-        ctx1.bearer_token().map(ExposeSecret::expose_secret),
+    assert!(
+        ctx2.bearer_token().map(ExposeSecret::expose_secret)
+            == ctx1.bearer_token().map(ExposeSecret::expose_secret),
+        "the credential is the expected one"
     );
 }
 
@@ -163,11 +164,11 @@ fn test_security_context_bearer_token_not_serialized() {
     let serialized = serde_json::to_string(&ctx).unwrap();
     assert!(
         !serialized.contains("bearer_token"),
-        "the field name must not appear: {serialized}"
+        "the field name must not appear"
     );
     assert!(
         !serialized.contains("super-secret-token"),
-        "the token value must not appear: {serialized}"
+        "the token value must not appear"
     );
 }
 

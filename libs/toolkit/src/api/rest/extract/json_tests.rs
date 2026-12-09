@@ -384,7 +384,10 @@ mod no_input_in_diagnostics {
             ),
             "{body}"
         );
-        assert!(!text.contains("SENTINEL"), "{body}: {text}");
+        assert!(
+            !text.contains("SENTINEL"),
+            "the rejection does not quote the body"
+        );
     }
 
     #[tokio::test]
@@ -459,7 +462,10 @@ mod no_input_in_diagnostics {
                 problem(400, "request body is not valid JSON", "json_syntax_error"),
                 "{body}"
             );
-            assert!(!text.contains("SENTINEL"), "{body}: {text}");
+            assert!(
+                !text.contains("SENTINEL"),
+                "the rejection does not quote the body"
+            );
         }
         assert!(
             logs_contain("canonical error response (client)"),

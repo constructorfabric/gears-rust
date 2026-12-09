@@ -62,7 +62,7 @@ application code remains deployment-agnostic. ToolKit Distributed Gears bring th
 | Term                            | Definition                                                                                                                                                                                                                                                                                                                                                           |
 |---------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Gear                          | The minimal unit of independent deployment in ToolKit. In Profile 1 (Embedded), gears are composed into a single process. In Profile 3 (K8s Native), each gear is an independently deployable microservice (pod). A gear has its own lifecycle, configuration, REST API (via OperationBuilder), and DB schema.                                                  |
-| Plugin                          | A gear that implements a specific plugin trait (e.g., `AuthNResolverPluginClient`) for a host gear. Plugins have no public REST API — they expose a private trait interface. Discovered via types-registry (GTS pattern), resolved via ClientHub scoped by GTS instance ID. Can be internal (in the host gear crate) or a separate gear (in-process or OoP). |
+| Plugin                          | A gear that implements a specific plugin trait (e.g., `AuthNResolverPluginBackend`) for a host gear. Plugins have no public REST API — they expose a private trait interface. Discovered via types-registry (GTS pattern), resolved via ClientHub scoped by GTS instance ID. Can be internal (in the host gear crate) or a separate gear (in-process or OoP). |
 | Plugin Host Gear              | A gear that defines a plugin trait in its SDK and discovers/consumes plugin implementations at runtime (e.g., authn-resolver, authz-resolver, mini-chat).                                                                                                                                                                                                          |
 | Flight Control                  | The **minimal** platform **control-plane deployment unit** (crate `apps/cf-gears-flight-control`): the composed process/image that links the orchestrator (`service-discovery` / `DirectoryService`), transport + edge (`grpc-hub`, `api-gateway`), `types-registry`, and edge JWT validation (`authn-resolver`). Responsible for OoP gear orchestration, lifecycle management, discovery coordination, gateway registration, and authentication at the edge. In K8s Native profile, this is just another pod providing infrastructure services — not a central authority. It hosts **no** policy decision point: the AuthZ plane (`authz-resolver`, `tenant-resolver`, `resource-group`) and higher-level services (`account-management`, `credstore`) run as their own OoP units and register with this host's directory. |
 | AuthZ plane                     | The out-of-process unit bundling `authz-resolver` (the PDP) with its trust-coupled chain `tenant-resolver` and `resource-group`. Kept together in one process so the chain's internal `SecurityContext::anonymous()` calls never cross the wire; serves `/authz-resolver/v1/evaluate` over its own HTTP server, which PEPs reach via directory resolution. |
@@ -75,7 +75,7 @@ application code remains deployment-agnostic. ToolKit Distributed Gears bring th
 | ClientHub                       | A type-safe registry for inter-gear client resolution. Supports unscoped resolution (one impl per trait) and scoped resolution (keyed by GTS instance ID for plugins). The backing implementation may be in-process or a generated remote client.                                                                                                                  |
 | OperationBuilder                | A ToolKit DSL for declaring REST routes, request/response schemas, and OpenAPI metadata.                                                                                                                                                                                                                                                                              |
 | DirectoryService                | A gRPC-based service discovery registry. Gears register instances; consumers resolve endpoints.                                                                                                                                                                                                                                                                    |
-| SecurityContext                 | An internal representation of the authenticated user, including roles, permissions, and the original bearer token (`SecretString`, `#[serde(skip)]`).                                                                                                                                                                                                                |
+| SecurityContext                 | An internal representation of the authenticated user, including roles, permissions, and the bearer token for downstream calls (`SecretString`, `#[serde(skip)]`; the presented token, or the access token the AuthN plugin exchanged it for).                                                                                                                                                                                                                |
 | GatewayProvider                 | An abstraction trait for registering and deregistering gear routes with a gateway (built-in or external).                                                                                                                                                                                                                                                          |
 | Identity Broker / Login Service | A future platform subsystem (separate gear) responsible for login orchestration (OAuth2/OIDC flows, social login), identity binding (external ID → `subject_id`), tenant resolution, and platform token issuance. Distinct from authn-resolver (token validation) and api-gateway (HTTP routing).                                                                  |
 | Embedded Edge (Mode A)          | Deployment where the built-in api-gateway, identity broker, and authn/authz resolvers handle all external traffic. Self-contained on-prem baseline.                                                                                                                                                                                                                  |
@@ -236,9 +236,12 @@ The gateway is for external traffic only.
 
 - [ ] `p1` - **ID**: `cpt-cf-fr-secctx-propagation`
 
-The tenant `SecurityContext` MUST be propagated across OoP boundaries by forwarding the original
-`Authorization: Bearer <jwt>` header **as-is**. Each receiving OoP gear MUST **re-validate** the token via
-`AuthNResolverClient::authenticate()` and reconstruct `SecurityContext` from the validated claims. `x-secctx-bin` MUST
+The tenant `SecurityContext` MUST be propagated across OoP boundaries by sending its bearer in the
+`Authorization: Bearer <token>` header: the token the previous hop validated, or the `access_token` the AuthN plugin
+returned in its place when it supplied one. Each receiving OoP gear MUST **re-validate** the token through
+its host's tenant bearer authenticator (`DynBearerAuthenticator`) — normally the AuthN SDK's adapter over
+`AuthNResolverApi::authenticate()`, or one injected directly — and reconstruct `SecurityContext` from the validated
+claims. `x-secctx-bin` MUST
 NOT be used over HTTP. `encode_bin` / `decode_bin` remain only for in-process gRPC metadata (Profile 1).
 
 - **Rationale**: The JWT is self-authenticating — the IdP signature is the trust root, so tenant integrity does not
@@ -552,10 +555,14 @@ and under 10 ms at p95 within a k8s cluster.
 
 - [ ] `p1` - **ID**: `cpt-cf-nfr-per-hop-revalidation`
 
-The JWT MUST be re-validated at every hop via `AuthNResolverClient::authenticate()` (~0.5 ms with cached JWKS). The
-verification is a local crypto operation on cache hit, not a network call. There is a single trust root (the IdP
-signature), re-checked at each boundary — tenant integrity does not depend on transport trust. There is no fast path
-that skips signature verification; `PeerAuthenticated` (platform plane) never substitutes for tenant-plane validation.
+The bearer MUST be validated at every hop through `AuthNResolverApi::authenticate()`. With the resolver in process this
+is a local check (~0.5 ms with cached JWKS). A host without a local resolver calls the dedicated resolver over the
+network; its SDK cache may answer for the result's reuse window — the earliest of the plugin's `MaxAge`, the SDK
+`max_ttl` and `expires_at` — with the result of a full validation of the same token. That window is a documented
+caching window, not a trust shortcut: no layer extends it, a token is never accepted without having been validated,
+and an unreachable resolver is a 503, never a 401 and never anonymous. There is a single trust root (the IdP
+signature) — tenant integrity does not depend on transport trust; `PeerAuthenticated` (platform plane) never
+substitutes for tenant-plane validation. Caching and revocation windows: ADR-0008.
 
 - **Threshold**: ≤ ~0.5 ms per hop with warm JWKS cache; ≤ 1 ms for a typical 2-hop chain (budget: 5 ms p95).
 - **Rationale**: The JWT is self-authenticating, so re-validating is cheap and removes the dependency on mTLS being
@@ -713,7 +720,7 @@ Details body. The caller process MUST NOT crash.
 **Postconditions**:
 
 - Gear A received a typed response from Gear B.
-- SecurityContext was propagated with the original bearer token intact.
+- SecurityContext was propagated with its bearer token intact.
 
 **Alternative Flows**:
 
@@ -755,9 +762,10 @@ Details body. The caller process MUST NOT crash.
   changes to OpenAPI generation are needed.
 - Gear SDK crates already define client traits (e.g., `UsersClient`). Generated REST clients implement these existing
   traits.
-- `postcard` serialization of SecurityContext is deterministic and backward-compatible across gear versions. The
-  existing `toolkit_security::bin_codec` with `SECCTX_BIN_VERSION = 1` provides versioned encoding. This encoding is
-  used only for in-process gRPC metadata (Profile 1); HTTP propagation uses JWT re-validation per ADR-0008.
+- `x-secctx-bin` (`toolkit_security::bin_codec`, `SECCTX_BIN_VERSION = 1`) encodes a fixed version-1 DTO with
+  `postcard`, not `SecurityContext` itself. `postcard` is not self-describing, so a field added to `SecurityContext`
+  (such as `expires_at`) stays out of v1, and carrying a new field needs a new version. This encoding is used only for
+  in-process gRPC metadata (Profile 1); HTTP propagation uses bearer re-validation per ADR-0008.
 - `SecurityContext` will gain a `set_bearer_token(&mut self, token: SecretString)` method for post-deserialization token
   injection (currently only settable via builder).
 - External gateways (Kong, Tyk) expose a programmatic admin API sufficient for dynamic route registration.

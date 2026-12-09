@@ -336,8 +336,9 @@ A decorator implementing `AuthNResolverApi` over `Arc<dyn AuthNResolverApi>`.
     operations (§5). An SDK layer for local binding comes after the decision on
     [#6106 (comment)](https://github.com/constructorfabric/gears-rust/issues/6106#issuecomment-7510242332), see Deferred;
   - on the server: the REST routes are served by a gear-owned `LocalClient` (§6.2); there is no resolver-level cache.
-- **Keys:** inbound — SHA-256(token) (high-entropy tokens); S2S — `(client_id, HMAC-SHA-256(process key,
-  client_secret), Option<ScopeSet>)` with a random per-process key, because a client secret may have low entropy.
+- **Keys:** inbound — SHA-256(token) (high-entropy tokens); S2S — `(client_id, HMAC-SHA-256(cache key,
+  client_secret), Option<ScopeSet>)` with a random key drawn when each cache is built, because a client secret may
+  have low entropy.
   Keys and fingerprints are never logged or printed by `Debug`.
 - **Reuse lifetime (intersection rule):** `min(remaining MaxAge from the plugin, expires_at, max_ttl from SDK settings)`;
   for S2S additionally minus `safety_margin`.
@@ -354,9 +355,12 @@ A decorator implementing `AuthNResolverApi` over `Arc<dyn AuthNResolverApi>`.
     storage is full, a new key is still loaded (if a load slot is free) and its result delivered without storing it.
     A new key gets `ServiceUnavailable` without a load only when `max_in_flight` is exhausted. Inbound has no backoff
     records;
-  - S2S: `max_entries` bounds stored entries, in-flight loads and backoff records together; when it is exhausted, a
-    new key gets `ServiceUnavailable` without a load;
-  - capacity is released when a load finishes or an entry expires.
+  - S2S: `max_entries` bounds stored entries, in-flight loads, backoff records and expiring deliveries still awaited
+    together; when it is exhausted, a call that needs a new unit gets `ServiceUnavailable` without a load (a live
+    stored entry is still served);
+  - capacity is released when a load finishes or an entry expires; an S2S load whose issued result carries an
+    expiry keeps its unit until the waiters that joined it have taken the result, so a delivery found expired can
+    still record its backoff.
 - **Three kinds of load:**
 
   | Kind | Trigger | Passed to the plugin | What callers get meanwhile |

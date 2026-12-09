@@ -26,7 +26,10 @@ fn a_parse_error_does_not_quote_the_input() {
         .err()
         .unwrap()
         .to_string();
-    assert!(!err.contains("secret-looking-input"), "{err}");
+    assert!(
+        !err.contains("secret-looking-input"),
+        "the error does not quote the input"
+    );
 }
 
 #[test]
@@ -72,7 +75,10 @@ fn a_wrong_typed_value_is_refused_without_quoting_it() {
             .unwrap_or_else(|| panic!("{json} must not parse"));
         assert!(err.is_data(), "{json}: a wrong type is a data error: {err}");
         let text = err.to_string();
-        assert!(!text.contains(sentinel), "{json}: {text}");
+        assert!(
+            !text.contains(sentinel),
+            "the rendered text does not quote the input"
+        );
         assert!(text.contains("RFC 3339"), "{json}: {text}");
     }
 }

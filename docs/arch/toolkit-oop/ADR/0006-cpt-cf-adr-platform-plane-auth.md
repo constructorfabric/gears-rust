@@ -50,7 +50,7 @@ gear on a finished PKI?
   application-level auth.
 * **Option E**: Service-to-service JWT — every gear is provisioned with a service identity (e.g.
   `subject_type="application", subject_id="<gear-uuid>"`); calls carry an `Authorization: Bearer <jwt>` validated by
-  the same `AuthNResolverClient` used for user JWTs.
+  the same `AuthNResolverApi` used for user JWTs.
 
 ## Decision Outcome
 
@@ -244,7 +244,7 @@ No application-level auth; trust UDS permissions and k8s NetworkPolicy.
 
 Every gear is provisioned a service identity; system calls carry an `Authorization: Bearer <jwt>`.
 
-* Good, because it reuses the existing `AuthNResolverClient` and AuthZ machinery.
+* Good, because it reuses the existing `AuthNResolverApi` and AuthZ machinery.
 * Neutral, because it conflates platform identity into the tenant-plane validation path.
 * Bad, because it does not provide transport-level peer authentication (defense in depth) the way mTLS does.
 * Retained only as a possible opt-in escape hatch (a future `internal_auth` provider), not the default; not

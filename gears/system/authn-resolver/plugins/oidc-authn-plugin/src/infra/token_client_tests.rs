@@ -391,7 +391,10 @@ async fn a_bearer_token_is_issued_with_its_lifetime() {
     .await;
     match result {
         Ok(TokenEndpointAnswer::Issued(issued)) => {
-            assert_eq!(issued.access_token.expose_secret(), "tok");
+            assert!(
+                issued.access_token.expose_secret() == "tok",
+                "the credential is the expected one"
+            );
             assert_eq!(issued.expires_in, Some(Duration::from_secs(120)));
         }
         other => panic!("expected Issued, got {other:?}"),

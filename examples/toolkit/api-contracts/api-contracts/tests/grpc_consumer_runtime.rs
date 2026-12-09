@@ -5,7 +5,9 @@
 //! service is published.
 //!
 //! A test binary of its own: `inventory` collects every `#[consumes]` linked
-//! into the binary, and this one must be the only consumer here.
+//! into the binary. The `PaymentApi` consumer is the gRPC wiring under test;
+//! with `grpc-server` the linked `api-contracts-grpc` also consumes the `AuthN`
+//! resolver, a readiness dependency the fixture's directory satisfies.
 
 #![cfg(feature = "grpc-client")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]

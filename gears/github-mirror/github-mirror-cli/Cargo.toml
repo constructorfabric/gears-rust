@@ -56,5 +56,7 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+# `MockAuthNResolver` for the tests of `Runtime::authenticate`.
+authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", path = "../../system/authn-resolver/authn-resolver-sdk", features = ["test-util"] }
 httpmock = { workspace = true }
 tempfile = { workspace = true }

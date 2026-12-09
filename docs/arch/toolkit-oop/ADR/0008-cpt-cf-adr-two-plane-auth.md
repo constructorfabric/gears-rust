@@ -69,16 +69,54 @@ genuinely non-tenant (platform-level) work is on the platform plane.
 
 ### Tenant plane (tenant-scoped flows — user *or* system)
 
-* The caller forwards `Authorization: Bearer <jwt>` **as-is** (a user JWT, or an S2S client-credentials JWT for
-  system-initiated tenant-scoped work).
-* Every hop **re-validates** the token via `AuthNResolverClient::authenticate()` and reconstructs `SecurityContext` from
-  the validated claims (~0.5 ms with cached JWKS). There is no fast path that skips signature verification in the first
-  phase.
+* The caller sends `Authorization: Bearer <token>` with the bearer of its `SecurityContext` (a user JWT, or an S2S
+  client-credentials JWT for system-initiated tenant-scoped work): the token its own hop validated, or the
+  `access_token` the AuthN plugin exchanged it for when the plugin supplied one. The header is not re-encoded into an
+  envelope.
+* Every hop **re-validates** the token via `AuthNResolverApi::authenticate()` and reconstructs `SecurityContext` from
+  the validated claims: in process (~0.5 ms with cached JWKS), or through the dedicated resolver when the host has
+  none (see [Remote AuthN topology](#remote-authn-topology)). There is no fast path that skips validation; reuse of a
+  validated result is bounded as described there.
 * **`x-secctx-bin` is dropped from the HTTP propagation contract.** The JWT is self-authenticating; the IdP signature is
   the trust root, not the transport.
 * Tenant-scoped service-to-service uses **S2S client-credentials** (`exchange_client_credentials()`), already in
   production. Root-tenant S2S work is authorized through the same `PolicyEnforcer` path as any tenant.
 * Gear developers write no auth code — middleware handles everything.
+
+### Remote AuthN topology
+
+*Added 2026-12 with the AuthN resolver contract rework (`gears/system/authn-resolver/docs/SPEC.md`); the decision above
+is unchanged.*
+
+* **Per-hop validation.** A host without the resolver gear consumes `AuthNResolverApi` from `authn-resolver`
+  (`#[toolkit::consumes]`) and reaches the one resolver instance that plays the remote AuthN role
+  (`rest.enabled: true`) through the directory. Embedded resolvers are not advertised. Each hop still validates the
+  bearer it received — over the network instead of in process; a gear never trusts a context it did not validate.
+  The host publishes the SDK's bearer adapter over that client (`publish_bearer_authenticator`), and its tenant-plane
+  middleware calls it. A rejection is a 401; an unreachable or timed-out resolver is a 503 — never a 401, never
+  anonymous.
+* **The AuthN hop is platform-plane authenticated.** The resolver's internal routes require the caller's workload
+  credential (`X-ToolKit-Internal-Token`); the bearer being checked travels in the body as data, never as the
+  caller's identity. A request that carries an `Authorization` header as well as `X-ToolKit-Internal-Token` is
+  refused (`401 MIXED_CREDENTIALS`).
+* **Transport security of the AuthN hop.** The body carries bearer tokens, client secrets and issued access tokens.
+  Deployment requirement: TLS with server certificate verification on the whole path, or an explicitly trusted mesh
+  with mTLS or trusted TLS termination. Outside such a mesh a consumer sets `require_tls: true` on its
+  `authn-resolver` client, which then refuses a plaintext endpoint before sending anything. The platform default is
+  not changed.
+* **Caching window vs revocation window.** The remote client caches results, because every hop would otherwise pay a
+  network call. A result is reused until the earliest of the plugin's `MaxAge`, the SDK's `max_ttl` and the
+  identity's `expires_at`; no layer extends it. The plugin's own caches (JWKS, S2S tokens) live in the resolver and are
+  shared by every consumer. This is a caching window, not a revocation guarantee: `MaxAge` bounds reuse but does not
+  make a plugin see revocation it cannot see.
+  * Stateless JWT check: a token revoked at the IdP keeps passing until its `exp`, while its key and claims are
+    unchanged. A key removal becomes visible after the JWKS refresh (OIDC may serve a bounded stale key set during an
+    IdP outage) plus the result-reuse window: inbound up to the result `MaxAge` (30s by default, 300s at most); S2S up
+    to the plugin token-cache TTL and the SDK S2S ceiling, bounded by the token's expiry.
+  * Stateful check (a database or introspection lookup): staleness is the source's own freshness plus the remaining
+    `MaxAge`.
+  * `fresh = true` (or a TTL of `0`) re-runs the check and bypasses result reuse in the SDK and the plugin; it does not
+    turn a stateless check into an online revocation check. Step-up flows rely on exactly this guarantee.
 
 ### Platform plane (infrastructure: Directory/GTS registration, heartbeats)
 
@@ -106,8 +144,8 @@ when the mechanism does. *How that implementation is selected* differs by plane 
 **layering**, not preference:
 
 * **Tenant plane → GTS-discovered AuthN Resolver plugin.** The transport and middleware depend only on the
-  `BearerAuthenticator` trait (`toolkit-security`); the concrete adapter wraps `AuthNResolverClient`, which
-  dispatches to whatever `AuthNResolverPluginClient` a vendor registers and the Types Registry discovers at
+  `BearerAuthenticator` trait (`toolkit-security`); the concrete adapter wraps `AuthNResolverApi`, which
+  dispatches to whatever `AuthNResolverPluginBackend` a vendor registers and the Types Registry discovers at
   runtime. The tenant plane sits *above* the discovery machinery, so GTS-based plugin discovery is available to
   it. Customizing tenant authentication means bringing your own AuthN Resolver plugin — no change to the
   transport, middleware, or this model.
@@ -181,14 +219,17 @@ method to the `Authorization` carrier.
 
 * **`x-secctx-bin` is removed from the HTTP contract.** `encode_bin` / `decode_bin` remain for in-process gRPC metadata
   (Profile 1), where the process boundary is the trust root.
-* **Every OoP pod needs `AuthNResolverClient`** in its ClientHub (stateless, JWKS-cached). AuthN Resolver is embedded in
-  each pod.
+* **Every OoP host that serves tenant-plane routes needs a tenant bearer authenticator.** The resolver-backed one (the
+  AuthN SDK's adapter) needs an `AuthNResolverApi` client in the host's ClientHub: an embedded resolver (stateless,
+  JWKS-cached), or a client of the dedicated resolver with the SDK cache (see
+  [Remote AuthN topology](#remote-authn-topology)). An authenticator injected directly runs without it; hosts that
+  serve only platform-plane routes need none.
 * **Platform-plane endpoints carry a `PlatformSecurityContext` (no tenant subject)** and SHOULD be served on a distinct
   listener. This is a separate type from the tenant `SecurityContext`, not a nil-tenant instance of it.
 * **`PeerAuthenticated` / `PlatformIdentity` are for workload policy only** — they never substitute for tenant-plane JWT
   validation, and `PlatformSecurityContext` is never passed to the tenant `PolicyEnforcer`.
-* **Per-hop cost** is ~0.5 ms (JWKS-cached). Deferred mitigation: bounded positive-result caching in the AuthN Resolver
-  client SDK; triggered only if benchmarks exceed budget.
+* **Per-hop cost** is ~0.5 ms with an embedded resolver (JWKS-cached), one network call with a remote one. The
+  mitigation is in place: the remote client's SDK cache reuses positive results within the bounded window above.
 
 ### NFR impact
 
@@ -222,7 +263,9 @@ method to the `Authorization` carrier.
 * Good, because it ships without PKI; SA tokens are K8s-native and cheap.
 * Good, because SA→mTLS is a backend swap behind a stable abstraction — no throwaway gear code.
 * Good, because it aligns with the zero-trust and platform-authn designs.
-* Bad, because every OoP pod needs `AuthNResolverClient` and pays ~0.5 ms/hop (mitigable).
+* Bad, because every OoP host that serves tenant-plane routes needs a tenant bearer authenticator — with the
+  resolver-backed one, ~0.5 ms/hop in process, or a network call through a remote resolver (mitigated by the SDK
+  cache).
 
 ### Option C: HMAC-signed `x-secctx-bin`
 
@@ -275,5 +318,6 @@ This decision directly addresses the following requirements or design elements:
   decided by ADR-0006 (Platform-Plane Authentication)
 * `cpt-cf-adr-platform-plane-auth` — Decides how the platform plane defined by this model authenticates (SA tokens
   first, mTLS + SPIFFE next)
-* `cpt-cf-component-secctx-http` — Simplifies to JWT extraction + `AuthNResolverClient` call (one code path)
+* `cpt-cf-component-secctx-http` — Simplifies to JWT extraction + one bearer-authenticator call over `AuthNResolverApi`
+  (one code path)
 * `cpt-cf-interface-secctx-http` — Simplifies the interface to a single `Authorization` header

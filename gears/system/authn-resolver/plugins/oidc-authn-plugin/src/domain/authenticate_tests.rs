@@ -694,7 +694,10 @@ async fn an_issued_token_is_validated_returned_and_reused() {
     let first = issued(exchange(&plugin, credentials()).await);
     let second = issued(exchange(&plugin, credentials()).await);
 
-    assert_eq!(first.access_token.as_ref().unwrap().expose_secret(), token);
+    assert!(
+        first.access_token.as_ref().unwrap().expose_secret() == token,
+        "the credential is the expected one"
+    );
     assert_eq!(
         first.security_context.subject_type.as_deref(),
         Some(TEST_S2S_DEFAULT_SUBJECT_TYPE)
@@ -747,7 +750,10 @@ async fn a_token_issued_expired_inside_the_leeway_is_internal_and_not_cached() {
         Err(CanonicalError::Internal { .. })
     ));
     let next = issued(exchange(&plugin, credentials()).await);
-    assert_eq!(next.access_token.unwrap().expose_secret(), good);
+    assert!(
+        next.access_token.unwrap().expose_secret() == good,
+        "the credential is the expected one"
+    );
     assert_eq!(exchanger.calls(), 2);
 }
 
@@ -792,7 +798,10 @@ async fn a_nil_identity_is_never_cached_and_the_corrected_one_is_issued() {
         );
         let next = issued(exchange(&plugin, credentials()).await);
 
-        assert_eq!(next.access_token.unwrap().expose_secret(), good);
+        assert!(
+            next.access_token.unwrap().expose_secret() == good,
+            "the credential is the expected one"
+        );
         assert_eq!(exchanger.calls(), 2, "{claims}: the IdP is asked again");
         assert_eq!(
             rejection(backend_authenticate(&plugin, &unusable).await),

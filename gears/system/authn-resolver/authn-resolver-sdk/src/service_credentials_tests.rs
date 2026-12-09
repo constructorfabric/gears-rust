@@ -67,10 +67,16 @@ fn config_parses_the_existing_section_shape_and_never_serializes_the_secret() {
     ))
     .unwrap();
     assert_eq!(cfg.client_id, "svc");
-    assert_eq!(cfg.client_secret.expose_secret(), SECRET);
+    assert!(
+        cfg.client_secret.expose_secret() == SECRET,
+        "the credential is the expected one"
+    );
     assert!(cfg.scopes.is_none());
     let json = serde_json::to_string(&cfg).unwrap();
-    assert!(!json.contains("SENTINEL"), "{json}");
+    assert!(
+        !json.contains("SENTINEL"),
+        "the serialized form omits the secret"
+    );
     assert!(!format!("{cfg:?}").contains("SENTINEL"));
 
     assert!(
@@ -105,13 +111,19 @@ async fn every_call_goes_to_the_api_with_the_configured_request() {
 
     for _ in 0..3 {
         let ctx = creds.security_context().await.unwrap();
-        assert_eq!(ctx.bearer_token().unwrap().expose_secret(), "token-1");
+        assert!(
+            ctx.bearer_token().unwrap().expose_secret() == "token-1",
+            "the credential is the expected one"
+        );
         assert_eq!(ctx.subject_id(), Uuid::from_u128(7));
     }
     let calls = mock.exchange_calls();
     assert_eq!(calls.len(), 3, "no reuse of its own");
     assert_eq!(calls[0].client_id, "svc");
-    assert_eq!(calls[0].client_secret.expose_secret(), SECRET);
+    assert!(
+        calls[0].client_secret.expose_secret() == SECRET,
+        "the credential is the expected one"
+    );
     assert_eq!(
         calls[0].scopes.as_ref().unwrap().as_slice(),
         ["read", "write"]
@@ -164,15 +176,19 @@ async fn refresh_reports_the_rejected_token_and_returns_a_distinct_one() {
         .refreshed_security_context(&context_with_bearer("token-A"))
         .await
         .unwrap();
-    assert_eq!(ctx.bearer_token().unwrap().expose_secret(), "token-B");
+    assert!(
+        ctx.bearer_token().unwrap().expose_secret() == "token-B",
+        "the credential is the expected one"
+    );
     let calls = mock.exchange_calls();
-    assert_eq!(
+    assert!(
         calls[0]
             .rejected_access_token
             .as_ref()
             .unwrap()
-            .expose_secret(),
-        "token-A"
+            .expose_secret()
+            == "token-A",
+        "the credential is the expected one"
     );
 }
 
@@ -238,7 +254,7 @@ async fn the_secret_never_reaches_debug_errors_or_logs() {
         format!("{rejected} {rejected:?}"),
         format!("{mock:?}"),
     ] {
-        assert!(!text.contains("SENTINEL"), "{text}");
+        assert!(!text.contains("SENTINEL"), "the rendered text is redacted");
     }
     assert!(logs_contain("diagnostics"));
     assert!(!logs_contain("SENTINEL"));

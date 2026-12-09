@@ -96,3 +96,6 @@ mockall.workspace = true
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 toolkit = { workspace = true, features = ["test-support"] }
+# With `grpc-server`, the tests that boot `HostRuntime` put a local AuthN resolver in
+# the hub (see `tests/runtime_eventual_readiness.rs`).
+authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.47", path = "../../../../gears/system/authn-resolver/authn-resolver-sdk", features = ["test-util"] }

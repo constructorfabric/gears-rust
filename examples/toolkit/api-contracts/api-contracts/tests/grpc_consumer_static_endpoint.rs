@@ -87,6 +87,8 @@ async fn a_pinned_grpc_endpoint_needs_no_directory() {
 
     // No `DirectoryClient` in the hub: nothing could be discovered.
     let hub = Arc::new(ClientHub::new());
+    #[cfg(feature = "grpc-server")]
+    with_local_authn(&hub);
     let cancel = CancellationToken::new();
     let runtime = HostRuntime::new(
         registry,
@@ -130,4 +132,15 @@ async fn a_pinned_grpc_endpoint_needs_no_directory() {
 
     cancel.cancel();
     drop(tokio::time::timeout(Duration::from_secs(5), run).await);
+}
+
+/// With `grpc-server` the library links the `api-contracts-grpc` gear, whose
+/// `#[toolkit::consumes]` of `AuthNResolverApi` the runtime replays like every
+/// linked registration. Without a resolver in the hub it would wait for a remote
+/// `authn-resolver` and hold readiness; a local one satisfies it.
+#[cfg(feature = "grpc-server")]
+fn with_local_authn(hub: &ClientHub) {
+    hub.register::<dyn authn_resolver_sdk::AuthNResolverApi>(Arc::new(
+        authn_resolver_sdk::testing::MockAuthNResolver::new(),
+    ));
 }

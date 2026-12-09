@@ -46,7 +46,9 @@ pub struct SecurityContext {
     /// the list, so the `["*"]` rule lives in one place.
     #[serde(default)]
     token_scopes: Vec<String>,
-    /// Original bearer token for PDP forwarding. Never serialized/persisted.
+    /// The bearer for downstream calls and PDP forwarding: the presented token,
+    /// or the access token the `AuthN` plugin exchanged it for. Never
+    /// serialized/persisted.
     /// Wrapped in `SecretString` so `Debug` redacts the value automatically.
     #[serde(skip)]
     bearer_token: Option<SecretString>,

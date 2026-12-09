@@ -28,7 +28,7 @@ decision-makers: Constructor Fabric Steering Committeetuozzo
 
 AM needs to interact with Identity Providers for two distinct categories of operations: (1) hot-path token validation on every API request, and (2) infrequent administrative operations such as tenant provisioning/deprovisioning, user provisioning/deprovisioning, and impersonation. Both categories target the same underlying IdP but have fundamentally different performance profiles, failure tolerance, and deployment requirements. Should AM define one unified contract covering both, or separate contracts for each concern?
 
-The Gears platform already provides the AuthN Resolver as a gateway + plugin architecture for hot-path authentication — plugins implement `AuthNResolverPluginClient`, are discovered via GTS types-registry, and are selected at runtime through `ClientHub`. The question is whether the administrative IdP operations should be folded into the same plugin contract or separated into a dedicated plugin with its own trait and GTS schema.
+The Gears platform already provides the AuthN Resolver as a gateway + plugin architecture for hot-path authentication — plugins implement `AuthNResolverPluginBackend`, are discovered via GTS types-registry, and are selected at runtime through `ClientHub`. The question is whether the administrative IdP operations should be folded into the same plugin contract or separated into a dedicated plugin with its own trait and GTS schema.
 
 ## Decision Drivers
 
@@ -40,14 +40,14 @@ The Gears platform already provides the AuthN Resolver as a gateway + plugin arc
 
 ## Considered Options
 
-1. **Separate contracts** — IdP integration plugin (`IdpPluginClient`) for admin operations, AuthN Resolver plugin (`AuthNResolverPluginClient`) for token validation. Both follow the Gears gateway + plugin pattern with independent GTS schemas and ClientHub registration.
+1. **Separate contracts** — IdP integration plugin (`IdpPluginClient`) for admin operations, AuthN Resolver plugin (`AuthNResolverPluginBackend`) for token validation. Both follow the Gears gateway + plugin pattern with independent GTS schemas and ClientHub registration.
 2. **Single unified IdP contract** — one plugin contract covering both token validation and admin operations.
 
 ## Decision Outcome
 
 Chosen option: **Separate contracts**, because the two categories have fundamentally different performance profiles, protocols, and deployment requirements. Both contracts follow the Gears plugin pattern (GTS-registered, ClientHub-discovered, vendor-replaceable) but as independent plugins. Merging them would couple the hot-path authentication with transactional admin logic, creating unnecessary risk on every API request.
 
-The IdP integration contract is implemented as a Gears plugin, analogous to `AuthNResolverPluginClient`:
+The IdP integration contract is implemented as a Gears plugin, analogous to `AuthNResolverPluginBackend`:
 
 - **SDK trait**: `IdpPluginClient` — defines `provision_tenant`, `deprovision_tenant`, `provision_user`, `deprovision_user`, and `list_users`. There is no separate availability probe: `provision_tenant` IS the readiness signal — plugins return `IdpProvisionFailure::CleanFailure` for failures that proved no IdP-side state was retained and `IdpProvisionFailure::Ambiguous` for uncertain outcomes, and AM's bootstrap saga retries with backoff per variant. Mutating operations must not silently no-op; unsupported mutating capabilities return explicit `idp_unsupported_operation` failures. Read helpers may use explicit empty results only where the trait contract documents that behavior. Tenant-lifecycle calls (`provision_tenant`, `deprovision_tenant`) and user calls forward the AM-owned `TenantContext` carrying the plugin-private metadata blob AM persisted in `tenant_idp_metadata`; AM does NOT inspect, namespace, or validate this blob (the plugin owns its shape end-to-end).
 - **GTS schema**: A dedicated GTS schema (e.g., `gts.cf.core.am.idp_provider.v1~`) registers the plugin spec. Vendor-specific implementations derive from this schema.
@@ -56,7 +56,7 @@ The IdP integration contract is implemented as a Gears plugin, analogous to `Aut
 
 ### Consequences
 
-* The IdP integration contract (`IdpPluginClient`) and AuthN Resolver contract (`AuthNResolverPluginClient`) are independent plugins — no compile-time or runtime coupling. Both may target the same IdP instance but reference a shared configuration block rather than being merged into one interface.
+* The IdP integration contract (`IdpPluginClient`) and AuthN Resolver contract (`AuthNResolverPluginBackend`) are independent plugins — no compile-time or runtime coupling. Both may target the same IdP instance but reference a shared configuration block rather than being merged into one interface.
 * Deployments that only need authentication (no AM-managed user provisioning) can implement only the AuthN Resolver plugin without the IdP provider plugin.
 * Deployments whose IdP supports standard OpenID Connect can reuse the platform-shipped OIDC AuthN Resolver plugin out of the box for authentication and only implement the `IdpPluginClient` for vendor-specific admin operations (user provisioning, realm setup, impersonation). This significantly reduces integration effort — the vendor writes only the admin part, not the entire IdP integration surface.
 * Each plugin can evolve independently — changes to admin API protocols (e.g., migrating from vendor REST to SCIM) do not require changes to the token validation plugin.

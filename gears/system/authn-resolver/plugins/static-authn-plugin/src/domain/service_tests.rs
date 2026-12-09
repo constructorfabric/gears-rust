@@ -74,9 +74,9 @@ fn accept_all_mode_returns_default_identity() {
         toolkit_security::constants::DEFAULT_TENANT_ID
     );
     assert_eq!(ctx.token_scopes(), &["*"]);
-    assert_eq!(
-        ctx.bearer_token().map(ExposeSecret::expose_secret),
-        Some("any-token-value"),
+    assert!(
+        ctx.bearer_token().map(ExposeSecret::expose_secret) == Some("any-token-value"),
+        "the credential is the expected one"
     );
 }
 
@@ -114,9 +114,9 @@ fn static_tokens_mode_returns_mapped_identity() {
     assert_eq!(ctx.subject_id(), user_a_id);
     assert_eq!(ctx.subject_tenant_id(), tenant_a);
     assert_eq!(ctx.token_scopes(), &["read:data"]);
-    assert_eq!(
-        ctx.bearer_token().map(ExposeSecret::expose_secret),
-        Some("token-user-a"),
+    assert!(
+        ctx.bearer_token().map(ExposeSecret::expose_secret) == Some("token-user-a"),
+        "the credential is the expected one"
     );
 }
 
@@ -197,21 +197,22 @@ fn test_exchange_s2s_with_bearer_token() {
     let service = Service::from_config(&s2s_config(Some("s2s-issued-token")));
     let request = ClientCredentialsRequest::new("my-service", "my-secret");
     let result = issued(&service, &request);
-    assert_eq!(
+    assert!(
         result
             .access_token
             .as_ref()
-            .map(authn_resolver_sdk::WireSecret::expose_secret),
-        Some("s2s-issued-token")
+            .map(authn_resolver_sdk::WireSecret::expose_secret)
+            == Some("s2s-issued-token"),
+        "the credential is the expected one"
     );
     let ctx = result.security_context().unwrap();
     assert_eq!(ctx.subject_id(), svc_id());
     assert_eq!(ctx.subject_tenant_id(), svc_tenant());
     assert_eq!(ctx.token_scopes(), &["platform.internal"]);
     assert_eq!(ctx.subject_type(), Some("service"));
-    assert_eq!(
-        ctx.bearer_token().map(ExposeSecret::expose_secret),
-        Some("s2s-issued-token"),
+    assert!(
+        ctx.bearer_token().map(ExposeSecret::expose_secret) == Some("s2s-issued-token"),
+        "the credential is the expected one"
     );
 }
 

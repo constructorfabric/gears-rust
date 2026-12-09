@@ -17,6 +17,23 @@ name = "authn_resolver"
 [lints]
 workspace = true
 
+[features]
+default = []
+# OoP binary (authn-resolver-oop): the dedicated remote AuthN role, with the static
+# plugin and the catalogue it is selected through (the api-contracts OoP pattern).
+oop_module = [
+    "dep:clap",
+    "dep:mimalloc",
+    "toolkit/bootstrap",
+    "dep:static-authn-plugin",
+    "dep:types-registry",
+]
+
+[[bin]]
+name = "authn-resolver-oop"
+path = "src/main.rs"
+required-features = ["oop_module"]
+
 [dependencies]
 # Trait boundaries of consumed SDKs are `CanonicalError` (ADR 0005).
 toolkit-canonical-errors = { workspace = true }
@@ -55,6 +72,12 @@ inventory = { workspace = true }
 # Logging
 tracing = { workspace = true }
 
+# OoP-only, gated behind `oop_module`.
+clap = { workspace = true, optional = true }
+mimalloc = { workspace = true, optional = true }
+static-authn-plugin = { workspace = true, optional = true }
+types-registry = { workspace = true, optional = true }
+
 [dev-dependencies]
 # In-process integration: the static plugin gear beside the resolver gear on one Hub.
 static-authn-plugin = { workspace = true }
@@ -69,7 +92,7 @@ uuid = { workspace = true }
 types-registry-sdk = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "test-util"] }
 tower = { workspace = true, features = ["util"] }
-# Remote fixture (tests/remote_fixture): the resolver behind the OoP route-auth stack on a TCP
+# Remote fixture (tests/remote_fixture): the resolver served by the OoP host runtime on a TCP
 # listener, an OIDC backend against a mock IdP (key, JWKS, counted token endpoint), raw HTTP.
 oidc-authn-plugin = { package = "cf-gears-oidc-authn-plugin", path = "../plugins/oidc-authn-plugin", features = ["test-util"] }
 toolkit-http = { workspace = true }
