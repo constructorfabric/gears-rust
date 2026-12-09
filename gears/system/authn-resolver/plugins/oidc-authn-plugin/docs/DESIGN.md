@@ -94,8 +94,8 @@ C4Context
 |--------|-------------|--------------|-----------------|----------------------|
 | `cpt-cf-authn-plugin-nfr-jwt-latency` | JWT local validation p95 ≤ 5ms | Token Validator + JWKS Cache | Local cryptographic verification with in-memory JWKS cache; no network call on cache hit. | Load test: p95 latency with warm cache at 10K rps |
 | `cpt-cf-authn-plugin-nfr-availability` | Plugin availability ≥ 99.99% | HTTP Client + Circuit Breaker + JWKS Cache (satisfies `cpt-cf-authn-plugin-fr-request-timeout`, `cpt-cf-authn-plugin-fr-retry-policy`, `cpt-cf-authn-plugin-fr-circuit-breaker`) | Stale-while-revalidate JWKS caching; bounded retry for transient failures (network, 5xx, 429); per-host circuit breaker (globally toggleable) prevents cascade failure when one IdP host is degraded while other hosts remain reachable. | Chaos test: IdP unavailability with cached JWKS + per-host breaker trip isolation + retry-exhaustion behavior |
-| `cpt-cf-authn-plugin-nfr-fail-closed` | No authentication bypass on failure | All components | Every error path returns `Unauthorized`, `ServiceUnavailable`, or `TokenAcquisitionFailed` — never a default-allow. | Unit tests: every error variant produces rejection |
-| `cpt-cf-authn-plugin-nfr-tenant-isolation` | Zero cross-tenant data leaks via AuthN | Claim Mapper | `tenant_id` claim is required; tokens without it are rejected with `Unauthorized("missing tenant_id")`. | Unit + integration tests: missing claim → 401 |
+| `cpt-cf-authn-plugin-nfr-fail-closed` | No authentication bypass on failure | All components | Every failure path answers `Rejected` or a `CanonicalError` (`ServiceUnavailable`, `Internal`) — never a default-allow. | Unit tests: every failure produces a rejection or an error |
+| `cpt-cf-authn-plugin-nfr-tenant-isolation` | Zero cross-tenant data leaks via AuthN | Claim Mapper | `tenant_id` claim is required; tokens without it are rejected with `Rejected(invalid)` (missing tenant_id). | Unit + integration tests: missing claim → 401 |
 | `cpt-cf-authn-plugin-nfr-s2s-latency` | S2S exchange p95 ≤ 500ms | Token Client + Token Cache | Token cache keyed by `client_id + normalized_scopes + credential_fingerprint` avoids repeated IdP round-trips without reusing the wrong token variant; cache hit is sub-millisecond. | Load test: S2S exchange latency with warm and cold cache |
 | `cpt-cf-authn-plugin-nfr-security` | Tokens never logged or persisted | All components | Bearer tokens wrapped in `SecretString`; excluded from `Debug`/logs. No raw tokens or raw secrets are used as cache keys (JWKS cached by issuer URL, S2S results cached by `client_id + normalized_scopes + credential_fingerprint`). | Code review + audit: grep for token logging |
 
@@ -112,7 +112,7 @@ C4Context
 
 | Layer | Responsibility | Technology |
 |-------|---------------|------------|
-| SDK | Public client trait (`AuthNResolverClient`), plugin trait (`AuthNResolverPluginClient`), transport-agnostic models, error types | Rust traits + ClientHub registration (provided by `authn-resolver-sdk`) |
+| SDK | Public contract (`AuthNResolverApi`), plugin contract (`AuthNResolverPluginBackend`), transport-agnostic models, rejections | Rust traits + ClientHub registration (provided by `authn-resolver-sdk`) |
 | Gateway | Plugin resolution, vendor selection, request delegation | Rust gear (provided by `authn-resolver`) |
 | Plugin (OIDC) | JWT validation, OIDC discovery, claim mapping, S2S exchange, caching | Rust + `jsonwebtoken` + HTTP client (this gear) |
 
@@ -139,7 +139,7 @@ The plugin relies exclusively on OIDC/OAuth2 standard protocols for all IdP inte
 
 - [x] `p2` - **ID**: `cpt-cf-authn-plugin-principle-fail-closed`
 
-Every error path produces a rejection (`Unauthorized`, `ServiceUnavailable`, or `TokenAcquisitionFailed`). The plugin never returns a default-allow, never falls back to anonymous access, and never degrades to a weaker authentication mode. If the IdP is unreachable and no cached JWKS exists, authenticate requests are rejected with `ServiceUnavailable`; S2S exchanges whose required IdP call cannot complete also fail with `ServiceUnavailable`. Invalid tokens still fail with `Unauthorized`; invalid S2S credentials and non-transient token acquisition contract errors fail with `TokenAcquisitionFailed`.
+Every failure path produces a rejection (`Rejected`) or an error (`ServiceUnavailable`, `Internal`). The plugin never returns a default-allow, never falls back to anonymous access, and never degrades to a weaker authentication mode. If the IdP is unreachable and no cached JWKS exists, authenticate requests are rejected with `ServiceUnavailable`; S2S exchanges whose required IdP call cannot complete also fail with `ServiceUnavailable`. Invalid tokens are `Rejected(invalid | expired)`; invalid S2S credentials are `Rejected(invalid_client | invalid_scope | unauthorized_client)`, and non-transient token acquisition contract errors fail with `Internal`.
 
 **ADRs**: Security-first principle — no standalone ADR required; enforced via NFR `cpt-cf-authn-plugin-nfr-fail-closed`.
 
@@ -155,7 +155,7 @@ JWT local validation is the primary and default authentication path. JWTs are va
 
 - [x] `p2` - **ID**: `cpt-cf-authn-plugin-principle-claim-tenant-isolation`
 
-Tenant identity is carried as a custom claim in every access token. The claim name is vendor-configurable via `jwt.claim_mapping.subject_tenant_id` (e.g., `"tenant_id"`, `"org_id"`, `"account_id"`). The plugin extracts this claim and populates `SecurityContext.subject_tenant_id`. Since the `SecurityContext` builder requires `subject_tenant_id`, tokens without this claim are rejected with `Unauthorized`. The plugin does not enforce tenant access boundaries — it provides the tenant identity; downstream AuthZ Resolver and Tenant Resolver enforce isolation. This design supports claim-based multi-tenancy scaling to 10,000+ tenants per issuer.
+Tenant identity is carried as a custom claim in every access token. The claim name is vendor-configurable via `jwt.claim_mapping.subject_tenant_id` (e.g., `"tenant_id"`, `"org_id"`, `"account_id"`). The plugin extracts this claim and populates `SecurityContext.subject_tenant_id`. Since the `SecurityContext` builder requires `subject_tenant_id`, tokens without this claim are `Rejected(invalid)`. The plugin does not enforce tenant access boundaries — it provides the tenant identity; downstream AuthZ Resolver and Tenant Resolver enforce isolation. This design supports claim-based multi-tenancy scaling to 10,000+ tenants per issuer.
 
 **ADRs**: Design principle — no standalone ADR; rationale documented in PRD §1.2 and this section.
 
@@ -199,7 +199,7 @@ The plugin is identified by a chained GTS schema ID: `gts.cf.core.toolkit.plugin
 
 - [x] `p2` - **ID**: `cpt-cf-authn-plugin-constraint-clienthub`
 
-The plugin registers `dyn AuthNResolverPluginClient` with Gears ClientHub using `ClientScope::gts_id()` derived from the plugin's GTS schema ID. The gateway resolves the active plugin at runtime via ClientHub lookup, supporting vendor-based explicit selection and priority-based fallback when multiple plugins are registered.
+The plugin registers `dyn AuthNResolverPluginBackend` with Gears ClientHub under `ClientScope::gts_id(<instance id>)`, the full GTS instance ID of its plugin instance (`AuthNResolverPluginSpecV1::gts_make_instance_id(..)`). The schema ID only lists candidate instances; registering under it would make the backend undiscoverable and collide with other instances. The gateway resolves the active plugin at runtime via ClientHub lookup, supporting vendor-based explicit selection and priority-based fallback when multiple plugins are registered.
 
 **ADRs**: Platform convention — ClientHub registration defined by ToolKit plugin framework.
 
@@ -207,7 +207,7 @@ The plugin registers `dyn AuthNResolverPluginClient` with Gears ClientHub using 
 
 - [x] `p2` - **ID**: `cpt-cf-authn-plugin-constraint-no-opaque-tokens`
 
-This plugin validates only JWT access tokens. Opaque tokens (non-JWT bearer tokens) are rejected with `Unauthorized("unsupported token format")`. Token introspection (RFC 7662) is not implemented. If opaque token support is needed in the future, it should be added as a separate plugin or as a configurable extension to this plugin.
+This plugin validates only JWT access tokens. Opaque tokens (non-JWT bearer tokens) are rejected with `Rejected(invalid)` (unsupported token format). Token introspection (RFC 7662) is not implemented. If opaque token support is needed in the future, it should be added as a separate plugin or as a configurable extension to this plugin.
 
 **Reference**: JWT-only validation scope is defined in this DESIGN; opaque token introspection is intentionally excluded.
 
@@ -223,7 +223,7 @@ The plugin does not evaluate allow/deny decisions, interpret authorization polic
 
 - [x] `p2` - **ID**: `cpt-cf-authn-plugin-constraint-versioning`
 
-The SDK traits (`AuthNResolverClient`, `AuthNResolverPluginClient`) are stable interfaces — breaking changes require a new major version with a documented migration path. Within a version, only additive changes are permitted (new optional fields, new methods with default implementations).
+The SDK contracts (`AuthNResolverApi`, `AuthNResolverPluginBackend`) are stable interfaces — breaking changes require a new major version with a documented migration path. Within a version, only additive changes are permitted (new optional fields; the models are `#[non_exhaustive]`). Adding a method breaks every implementation: `#[toolkit::contract]` emits no default bodies.
 
 **ADRs**: Platform convention — SDK stability policy defined at project level.
 
@@ -243,7 +243,7 @@ Resource constraints (team size, timeline) are not applicable at gear level — 
 
 - [x] `p2` - **ID**: `cpt-cf-authn-plugin-constraint-legacy-integration`
 
-Legacy system integration is handled through the pluggable AuthN Resolver plugin interface. Organizations with non-OIDC identity systems can implement their own `AuthNResolverPluginClient` without changes to the gateway or consuming gears.
+Legacy system integration is handled through the pluggable AuthN Resolver plugin interface. Organizations with non-OIDC identity systems can implement their own `AuthNResolverPluginBackend` without changes to the gateway or consuming gears.
 
 **ADRs**: [ADR 0003: AuthN Resolver Minimalist Interface](../../../../../../docs/arch/authorization/ADR/0003-authn-resolver-minimalist-interface.md) — plugin interface enables custom implementations.
 
@@ -259,35 +259,38 @@ Legacy system integration is handled through the pluggable AuthN Resolver plugin
 
 | Entity | Description | Schema |
 |--------|-------------|--------|
-| `AuthenticationResult` | Wrapper containing a validated `SecurityContext` produced by successful authentication. | `authn-resolver-sdk` models |
+| `AuthenticationResult` | A successful authentication: the validated identity (`WireSecurityContext`), an optional `access_token`, and the `CachePolicy` saying how long it may be reused. `AuthenticationOutcome` is `Authenticated(AuthenticationResult)` or `Rejected(Rejection)`. | `authn-resolver-sdk` models |
 | `SecurityContext` | Platform-wide identity context: `subject_id`, `subject_type`, `subject_tenant_id`, `token_scopes`, `bearer_token`. Built by the AuthN plugin, consumed by all downstream gears. | `toolkit-security` |
-| `ClientCredentialsRequest` | Request to exchange OAuth2 client credentials for a `SecurityContext`. Contains `client_id`, `client_secret` (SecretString), and optional `scopes`. | `authn-resolver-sdk` models |
-| `AuthNResolverError` | Error enum with variants: `Unauthorized`, `ServiceUnavailable`, `NoPluginAvailable`, `TokenAcquisitionFailed`, `Internal`. | `authn-resolver-sdk` error |
+| `ClientCredentialsRequest` | Request to exchange OAuth2 client credentials for an access token and its `SecurityContext`. Contains `client_id`, `client_secret` (secret), optional `scopes` (`ScopeSet`), `fresh`, and an optional `rejected_access_token` (compare-and-refresh). `ClientCredentialsOutcome` is `Issued(ClientCredentialsResult)` or `Rejected(Rejection)`. | `authn-resolver-sdk` models |
+| `Rejection` | A refused credential: `RejectionReason` `invalid`, `expired`, `invalid_client`, `invalid_scope`, `unauthorized_client` (`unknown` for a reason added later). An answer, not an error. | `authn-resolver-sdk` error |
 
 **Relationships**:
-- `AuthenticationResult` → `SecurityContext`: One-to-one composition. Every successful authentication produces exactly one `SecurityContext`.
-- `AuthNResolverClient` → `AuthNResolverPluginClient`: The gateway delegates to the active plugin. One gateway, one or more registered plugins, one active plugin selected at runtime.
-- `ClientCredentialsRequest` → `AuthenticationResult`: S2S exchange consumes a request and produces an `AuthenticationResult` via the same pipeline as bearer token authentication.
+- `AuthenticationResult` → `SecurityContext`: One-to-one. Every successful authentication produces exactly one `SecurityContext`, whose bearer is the `access_token` when present, otherwise the presented token.
+- `AuthNResolverApi` → `AuthNResolverPluginBackend`: The gateway delegates to the active plugin. One gateway, one or more registered plugins, one active plugin selected at runtime.
+- `ClientCredentialsRequest` → `ClientCredentialsResult`: S2S exchange consumes a request and produces the issued token and its `SecurityContext`, validated through the same pipeline as bearer token authentication.
 
 #### Entity: SecurityContext (Fields)
 
 | Field | Type | Required | Source Claim (configurable) | Description |
 |-------|------|----------|---------------------------|-------------|
-| `subject_id` | `Uuid` | Yes | `jwt.claim_mapping.subject_id` (default: `"sub"`) | Subject identifier — parsed from claim as `Uuid` (RFC 4122); authentication fails with `Unauthorized("invalid subject id")` if missing or not a valid UUID. |
+| `subject_id` | `Uuid` | Yes | `jwt.claim_mapping.subject_id` (default: `"sub"`) | Subject identifier — parsed from claim as `Uuid` (RFC 4122); authentication fails with `Rejected(invalid)` (invalid subject id) if missing or not a valid UUID. |
 | `subject_type` | `Option<String>` | No | `jwt.claim_mapping.subject_type` (no default) | Subject type (e.g., `"user"`, `"service_account"`, GTS type ID). `None` when claim is absent or mapping not configured. |
-| `subject_tenant_id` | `Uuid` | Yes (builder requires it) | `jwt.claim_mapping.subject_tenant_id` (no default; vendor-specific) | Subject's home tenant. The `SecurityContext` builder requires this field; if the claim is absent the plugin rejects with `Unauthorized`. Vendors configure the claim name (e.g., `"tenant_id"`, `"org_id"`, `"account_id"`). |
+| `subject_tenant_id` | `Uuid` | Yes (builder requires it) | `jwt.claim_mapping.subject_tenant_id` (no default; vendor-specific) | Subject's home tenant. The `SecurityContext` builder requires this field; if the claim is absent the plugin answers `Rejected(invalid)`. Vendors configure the claim name (e.g., `"tenant_id"`, `"org_id"`, `"account_id"`). |
 | `token_scopes` | `Vec<String>` | Yes | `jwt.claim_mapping.token_scopes` (default: `"scope"`) | Capability restrictions. Extracted from space-separated claim value. First-party override: `["*"]` when `client_id`/`azp` matches `jwt.first_party_clients`. Empty when claim is absent. |
 | `bearer_token` | `Option<SecretString>` | No | N/A (original from `Authorization` header) | Original bearer token for PDP forwarding. Wrapped in `SecretString`; never logged or persisted. |
 
-#### Enum: AuthNResolverError
+#### Failures (`CanonicalError`)
 
-| Variant | Payload | Description |
-|---------|---------|-------------|
-| `Unauthorized` | `message: String` | Token is malformed, invalid, expired, or missing required claims |
-| `ServiceUnavailable` | `message: String` | Authentication service or upstream IdP dependency is temporarily unavailable (plugin unavailable, circuit breaker open, JWKS/discovery/token endpoint outage) |
-| `NoPluginAvailable` | — | No AuthN plugin is registered with ClientHub |
-| `TokenAcquisitionFailed` | `message: String` | S2S credential exchange was rejected or produced an unusable token (invalid credentials, endpoint not configured, response parse failure, obtained token validation failure) |
-| `Internal` | `message: String` | Internal error (configuration error, unexpected state) |
+A rejected credential is an answer (`Rejected`), never an error. A `CanonicalError` means the call failed:
+
+| Category | When |
+|----------|------|
+| `ServiceUnavailable` | The IdP or a dependency is temporarily unavailable (circuit breaker open, JWKS/discovery/token endpoint outage, token endpoint `429`/`5xx`), or no plugin is available |
+| `Unimplemented` | The plugin does not support the operation |
+| `InvalidArgument` | An empty token, client id or secret (refused by the resolver before the plugin) |
+| `Internal` | Configuration error, unexpected state, a token-endpoint error that is not a rejection, an unusable issued token |
+
+The resolver passes only these categories from a plugin, with a neutral message; a plugin `DeadlineExceeded` becomes `ServiceUnavailable`, anything else `Internal`.
 
 ### 3.2 Component Model
 
@@ -296,8 +299,8 @@ C4Container
     title OIDC AuthN Plugin — Container View
 
     System_Boundary(authn_resolver, "AuthN Resolver") {
-        Container(gateway_api, "Gateway API", "Rust", "Unified AuthN interface (AuthNResolverClient)")
-        Container(plugin, "OIDC Plugin", "Rust", "OIDC-specific implementation (AuthNResolverPluginClient)")
+        Container(gateway_api, "Gateway API", "Rust", "Unified AuthN interface (AuthNResolverApi)")
+        Container(plugin, "OIDC Plugin", "Rust", "OIDC-specific implementation (AuthNResolverPluginBackend)")
 
         Container(jwks_cache, "JWKS Cache", "In-memory", "Cached signing keys per issuer")
         Container(discovery_cache, "Discovery Cache", "In-memory", "Cached OIDC configurations")
@@ -361,7 +364,7 @@ Provides local JWT validation without per-request IdP network calls. This is the
 
 ##### Responsibility boundaries
 
-Does not perform opaque token introspection. Does not evaluate authorization policies. Does not cache validated tokens (stateless per request). Does not manage token lifecycle (issuance, refresh, revocation).
+Does not perform opaque token introspection. Does not evaluate authorization policies. Does not cache validated tokens itself (stateless per request): each result states how long it may be reused (`CachePolicy::MaxAge` = `min(jwt.authenticate_result_cache_ttl, exp − now)` from the start of validation, `no-store` for `0s`), which the SDK cache honours for out-of-process consumers. Does not manage token lifecycle (issuance, refresh, revocation).
 
 ##### Related components (by ID)
 
@@ -373,8 +376,9 @@ Does not perform opaque token introspection. Does not evaluate authorization pol
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `jwt.supported_algorithms` | string[] | `["RS256", "ES256"]` | Supported JWT signing algorithms. `none` is never accepted — configuration validation rejects it even if explicitly listed. |
+| `jwt.authenticate_result_cache_ttl` | duration | `30s` | How long a successful `authenticate` result may be reused (reported as `CachePolicy::MaxAge`, never past the token's `exp`). At most `300s`; `0s` reports `no-store`. Reuse does not extend a token's validity: revocation before `exp` is up to the IdP. |
 | `jwt.clock_skew_leeway` | duration | `60s` | Maximum clock skew tolerance for `exp` and `iat` claim validation. Allows tokens to be accepted up to this duration past expiry to account for clock drift between the IdP and the platform. |
-| `jwt.require_audience` | boolean | `false` | Whether `aud` claim is required. When `false`, missing `aud` passes; when `true`, missing `aud` → `Unauthorized`. |
+| `jwt.require_audience` | boolean | `false` | Whether `aud` claim is required. When `false`, missing `aud` passes; when `true`, missing `aud` → `Rejected(invalid)`. |
 | `jwt.expected_audience` | string[] | — | Accepted audience values. Supports `*` as a substring wildcard (e.g., `https://*.example.com`). No other wildcards (`?`, `**`) are supported. If present and JWT has `aud`, at least one `aud` value must match at least one pattern. |
 | `jwt.trusted_issuers` | array | — | Ordered trusted issuer entries. Entries are evaluated top-to-bottom, and the first match wins. Each entry must define exactly one of `issuer` or `issuer_pattern`, and optional `discovery_url`. If `discovery_url` is omitted, the matched token `iss` value is used as the discovery base URL. If `discovery_url` contains `{issuer}`, the placeholder is replaced with the actual `iss` value from the token after the entry is matched. |
 
@@ -429,13 +433,13 @@ Does not validate JWT signatures. Does not fetch JWKS or interact with the IdP. 
 | `jwt.claim_mapping.subject_tenant_id` | string | — (vendor-specific, e.g., `"tenant_id"`, `"org_id"`, `"account_id"`) | Claim name for subject's tenant ID |
 | `jwt.claim_mapping.token_scopes` | string | `"scope"` | Claim name for token scopes (can be `"permissions"`, `"scp"`) |
 | `jwt.first_party_clients` | string[] | — | Client IDs considered first-party (platform extension — not in Gears reference) |
-| `jwt.required_claims` | string[] | — | Additional claims that must be present beyond the always-required `subject_id` and `subject_tenant_id`. Tokens missing any listed claim are rejected with `Unauthorized("missing {claim}")`. |
+| `jwt.required_claims` | string[] | — | Additional claims that must be present beyond the always-required `subject_id` and `subject_tenant_id`. Tokens missing any listed claim are rejected with `Rejected(invalid)` (missing {claim}). |
 
 **Operations**:
 
 | Operation | Input | Output | Key Behavior |
 |-----------|-------|--------|-------------|
-| `map_claims` | token claims (map) | `SecurityContext` | 1. Extract claim at `jwt.claim_mapping.subject_id` → parse as `Uuid` → `subject_id`. Reject if missing or not valid UUID. 2. Extract claim at `jwt.claim_mapping.subject_tenant_id` → `subject_tenant_id`. Reject with `Unauthorized("missing tenant_id")` if absent — this is unconditional regardless of `jwt.required_claims`. 3. Validate any additional claims listed in `jwt.required_claims` are present; reject with `Unauthorized("missing {claim}")` if absent. 4. Extract claim at `jwt.claim_mapping.subject_type` if present → `subject_type` (`None` when absent). 5. Extract claim at `jwt.claim_mapping.token_scopes` → split on spaces → `token_scopes`. 6. If `jwt.first_party_clients` configured: detect first-party via `client_id`/`azp` → override `token_scopes` to `["*"]` for first-party apps. |
+| `map_claims` | token claims (map) | `SecurityContext` | 1. Extract claim at `jwt.claim_mapping.subject_id` → parse as `Uuid` → `subject_id`. Reject if missing or not valid UUID. 2. Extract claim at `jwt.claim_mapping.subject_tenant_id` → `subject_tenant_id`. Reject with `Rejected(invalid)` (missing tenant_id) if absent — this is unconditional regardless of `jwt.required_claims`. 3. Validate any additional claims listed in `jwt.required_claims` are present; reject with `Rejected(invalid)` (missing {claim}) if absent. 4. Extract claim at `jwt.claim_mapping.subject_type` if present → `subject_type` (`None` when absent). 5. Extract claim at `jwt.claim_mapping.token_scopes` → split on spaces → `token_scopes`. 6. If `jwt.first_party_clients` configured: detect first-party via `client_id`/`azp` → override `token_scopes` to `["*"]` for first-party apps. |
 
 #### OIDC Discovery
 
@@ -517,14 +521,22 @@ Does not manage client credentials (rotation, provisioning). Does not perform us
 | `s2s_oauth.claim_mapping` | map | — | Claim mapping for obtained tokens. Falls back to `jwt.claim_mapping` if not specified. Useful when S2S tokens use different claim names. |
 | `s2s_oauth.default_subject_type` | string | — | Fallback `subject_type` value when the S2S token does not contain a `subject_type` claim (e.g., `"gts.cf.core.security.subject_user.v1~"`). Many IdPs omit type claims from `client_credentials` tokens; this parameter ensures `SecurityContext.subject_type` is always populated for S2S flows. Not applied when the claim is present in the token. |
 | `s2s_oauth.token_cache.ttl` | duration | `300s` | Max TTL for cached access tokens |
-| `s2s_oauth.token_cache.max_entries` | integer | `100` | Max cached S2S result entries. On capacity overflow, evict the least-recently-used (`LRU`) entry. |
+| `s2s_oauth.token_cache.max_entries` | integer | `100` | Max stored S2S tokens. Storing a validated token evicts the least-recently-used (`LRU`) other entry; an issuance in flight takes no space. |
+
+**Call kinds** (read from the request; SPEC §5):
+
+- **plain** (`fresh = false`, no `rejected_access_token`): served from the stored entry before its **refresh point**, 70–80% of the entry's stored lifetime (jittered per entry). Past it, concurrent plain callers share one issuance that replaces the entry. If that issuance fails (or delivers a token already expired), plain callers get the still-valid entry, which stays stored, and further plain calls are served from it without a new issuance for 10 s; repeated attempts are also bounded by the token-endpoint circuit breaker.
+- **conditional** (`rejected_access_token` set, compare-and-refresh after a downstream `401`): served from the live entry when its token differs from the rejected one, otherwise issued as forced. Concurrent callers reporting the same token share one POST.
+- **forced** (`fresh = true`): never served from the entry; concurrent forced callers share one issuance and its outcome, including a failure. A confirmed rejection or the final error of an issuance a forced or conditional caller waits on removes exactly the entry it replaced, never a newer one.
+
+A caller cancelled mid-flight does not cancel the issuance for the others.
 
 **Operations**:
 
 | Operation | Input | Output | Key Behavior |
 |-----------|-------|--------|-------------|
-| `exchange_client_credentials` | `ClientCredentialsRequest` | `AuthenticationResult` | 1. Normalize requested `scopes` (trim, dedupe, sort) and derive a non-reversible `credential_fingerprint` from `client_secret`; build cache key = `(client_id, normalized_scopes, credential_fingerprint)`. 2. Check result cache by full cache key. 3. On hit: return cached `AuthenticationResult` (no re-validation). 4. On miss: resolve token endpoint by fetching OIDC discovery from `s2s_oauth.discovery_url` and rejecting discovery metadata whose `issuer` is not in `jwt.trusted_issuers`. 5. POST `grant_type=client_credentials` with `client_id`, `client_secret`, `scope`. 6. Parse response `{ access_token, token_type, expires_in, scope }`. 7. Validate obtained JWT via Token Validator (its `iss` is matched against `jwt.trusted_issuers` — same allowlist as inbound tokens). 8. Map claims to `SecurityContext` via Claim Mapper using `s2s_oauth.claim_mapping` (falls back to `jwt.claim_mapping`); if `subject_type` is `None` after claim mapping and `s2s_oauth.default_subject_type` is configured, apply it as fallback; set `bearer_token` to obtained access token. 9. Cache `AuthenticationResult` with TTL = `min(expires_in, s2s_oauth.token_cache.ttl)`. |
-| `resolve_token_endpoint` | — | `string` | If `s2s_oauth.discovery_url` configured → fetch `{discovery_url}/.well-known/openid-configuration` (cached), require its `issuer` to be trusted, and return its `token_endpoint`. Else → error `TokenAcquisitionFailed("s2s_oauth.discovery_url not configured")`. |
+| `exchange_client_credentials` | `ClientCredentialsRequest` | `ClientCredentialsOutcome` | 1. Build the cache key `(client_id, normalized_scopes, credential_fingerprint)` (SHA-256 of the secret, never printed). 2. Serve from the stored entry according to the call kind (below). 3. Otherwise join or start the key's single issuance, run as its own task: resolve the token endpoint (discovery from `s2s_oauth.discovery_url`, its `issuer` in `jwt.trusted_issuers`); POST `grant_type=client_credentials` with `client_id`, `client_secret` and `scope` in the form body (`client_secret_post`), redirects not followed, retried only when the request was certainly not sent (never after `429`/`5xx` or an ambiguous send); classify the response (RFC 6749 §5.2: `invalid_client`, `invalid_scope`, `unauthorized_client` → `Rejected`; `429`/`5xx` → `ServiceUnavailable`; other errors and a success without a non-empty `Bearer` `access_token` → `Internal`; `error_description` never forwarded); validate the JWT via Token Validator (a token inside the clock-skew leeway is not issued); map claims with `s2s_oauth.claim_mapping` (falls back to `jwt.claim_mapping`; `default_subject_type` as fallback; the response `scope` does not override them); store only the validated token, until the earliest of `expires_in`, JWT `exp` and `s2s_oauth.token_cache.ttl`. 4. Answer `Issued` with the access token, `expires_at = min(JWT exp, expires_in)` and `MaxAge` = the stored remainder. |
+| `resolve_token_endpoint` | — | `string` | If `s2s_oauth.discovery_url` configured → fetch `{discovery_url}/.well-known/openid-configuration` (cached), require its `issuer` to be trusted, and return its `token_endpoint`. Else → `Internal` (the S2S discovery URL is not configured). |
 
 #### HTTP Client
 
@@ -566,7 +578,7 @@ Does not decide which issuer/host to call (that is the caller's responsibility).
 
 A full operator-facing configuration example covering every knob documented in this DESIGN is maintained alongside these docs at [`config-example.yaml`](config-example.yaml).
 
-**Retryable-failure classification**:
+**Retryable-failure classification** (discovery and JWKS GETs; the S2S token POST retries only the first row — any response, `429` and `5xx` included, is classified at once, so one call issues at most one token):
 
 | Failure | Retried? | Notes |
 |---------|----------|-------|
@@ -574,8 +586,8 @@ A full operator-facing configuration example covering every knob documented in t
 | Connection lost after the request was sent (reset, invalid response) | No | The `IdP` may have processed it; repeating the token POST could mint a second token. Counts as an `IdP` failure. |
 | Request never sent (local client overloaded or stopped, bad URL or header, proxy `407`) | No | Returned as `ServiceUnavailable`. Not an `IdP` failure: does not count against the circuit breaker. An invalid proxy URL in `HTTPS_PROXY` is not a request-time failure: the HTTP client fails to build and the gear does not start. |
 | Request timeout (`request_timeout` elapsed) | **No** | Not retried. A timeout is a slow failure — retrying multiplies user-facing latency (worst case `(max_retries + 1) × request_timeout`) and adds load to an already-struggling IdP. Repeated timeouts for a host are instead absorbed by the circuit breaker: each timed-out logical operation counts as one failure, and the host's breaker opens at `failure_threshold`. |
-| HTTP 5xx | Yes | Server-side transient. |
-| HTTP 429 | Yes | Honors `Retry-After` header when present; otherwise uses computed backoff. Bounded by `retry_policy.max_retries` and `retry_policy.max_backoff_ms`. |
+| HTTP 5xx | Yes (GETs); no (token POST → `ServiceUnavailable`) | Server-side transient. |
+| HTTP 429 | Yes (GETs); no (token POST → `ServiceUnavailable`) | For GETs, honors `Retry-After` header when present; otherwise uses computed backoff. Bounded by `retry_policy.max_retries` and `retry_policy.max_backoff_ms`. |
 | HTTP 4xx (not 429) | No | Treated as permanent — retrying will not succeed (e.g., bad credentials, bad request). |
 | 2xx with unparseable body | No | Permanent — returned as parse error. |
 | 2xx whose body stalls or breaks off | No | Counts as an `IdP` failure, like a missing response. |
@@ -584,7 +596,8 @@ A full operator-facing configuration example covering every knob documented in t
 
 | Operation | Input | Output | Key Behavior |
 |-----------|-------|--------|-------------|
-| `send` (GET / POST) | URL, headers, optional body | HTTP response | 1. Apply `request_timeout` to the attempt. 2. On retryable failure, wait `jitter(min(backoff_base_ms^n × backoff_factor, max_backoff_ms))` for retry `n`, honoring `Retry-After` for 429 when present. 3. Stop after `max_retries` retries and surface the last error. 4. On success, return the response. |
+| `send` (GET) | URL, headers | HTTP response | 1. Apply `request_timeout` to the attempt. 2. On retryable failure, wait `jitter(min(backoff_base_ms^n × backoff_factor, max_backoff_ms))` for retry `n`, honoring `Retry-After` for 429 when present. 3. Stop after `max_retries` retries and surface the last error. 4. On success, return the response. |
+| `send_retrying_unsent` (token POST) | URL, form body | HTTP response | Retries only a failure to connect, with the same backoff and `max_retries`; returns any response, `429`/`5xx` included, without retrying, and never retries once the request may have been sent. |
 
 #### Circuit Breaker
 
@@ -668,31 +681,31 @@ Issuer selection is deterministic by configuration order: entries are evaluated 
 
 ### 3.3 API Contracts
 
-#### Gateway Interface (AuthNResolverClient)
+#### Gateway Interface (AuthNResolverApi)
 
 - **Interface**: `cpt-cf-authn-plugin-interface-gateway` (defined in PRD)
-- **Technology**: Rust async trait + ClientHub
-- **Location**: [`authn-resolver-sdk/src/api.rs`](../../../authn-resolver-sdk/src/api.rs)
+- **Technology**: ToolKit contract (`#[toolkit::contract]`) + ClientHub
+- **Location**: [`authn-resolver-sdk/src/contract.rs`](../../../authn-resolver-sdk/src/contract.rs)
 
-The public API for gears. Delegates to the configured plugin.
+The public API for gears. The resolver validates the request and delegates to the configured plugin. A rejection is an answer (`Ok(…::Rejected)`); `CanonicalError` means the call failed (`ServiceUnavailable` when no plugin is available).
 
 | Operation | Input | Output | Key Behavior |
 |-----------|-------|--------|-------------|
-| `authenticate` | `bearer_token: &str` | `Result<AuthenticationResult, AuthNResolverError>` | Delegates to configured plugin. Returns `NoPluginAvailable` if no plugin registered. |
-| `exchange_client_credentials` | `request: &ClientCredentialsRequest` | `Result<AuthenticationResult, AuthNResolverError>` | Delegates to configured plugin. Returns `NoPluginAvailable` if no plugin registered. |
+| `authenticate` | `PlatformSecurityContext`, `AuthenticationRequest` | `Result<AuthenticationOutcome, CanonicalError>` | Delegates to the configured plugin; normalises its errors. |
+| `exchange_client_credentials` | `PlatformSecurityContext`, `ClientCredentialsRequest` | `Result<ClientCredentialsOutcome, CanonicalError>` | Delegates to the configured plugin; normalises its errors. |
 
-#### Plugin Interface (AuthNResolverPluginClient)
+#### Plugin Interface (AuthNResolverPluginBackend)
 
 - **Interface**: `cpt-cf-authn-plugin-interface-plugin` (defined in PRD)
-- **Technology**: Rust async trait
-- **Location**: [`authn-resolver-sdk/src/plugin_api.rs`](../../../authn-resolver-sdk/src/plugin_api.rs)
+- **Technology**: ToolKit contract, registered in ClientHub under the plugin's GTS instance
+- **Location**: [`authn-resolver-sdk/src/contract.rs`](../../../authn-resolver-sdk/src/contract.rs)
 
 Implemented by each vendor-specific plugin (this OIDC plugin, the static dev plugin, etc.).
 
 | Operation | Input | Output | Key Behavior |
 |-----------|-------|--------|-------------|
-| `authenticate` | `bearer_token: &str` | `Result<AuthenticationResult, AuthNResolverError>` | Vendor-specific validation: JWT local validation, claim extraction, `SecurityContext` production. |
-| `exchange_client_credentials` | `request: &ClientCredentialsRequest` | `Result<AuthenticationResult, AuthNResolverError>` | OAuth2 `client_credentials` grant: exchanges credentials for access token, validates it, maps claims to `SecurityContext`. |
+| `authenticate` | `PlatformSecurityContext`, `AuthenticationRequest` | `Result<AuthenticationOutcome, CanonicalError>` | JWT local validation and claim mapping; an invalid token is `Rejected(invalid)`, an expired one (also inside the clock-skew leeway) `Rejected(expired)`; a success carries `CachePolicy::MaxAge` (see Token Validator). |
+| `exchange_client_credentials` | `PlatformSecurityContext`, `ClientCredentialsRequest` | `Result<ClientCredentialsOutcome, CanonicalError>` | OAuth2 `client_credentials` grant with the S2S token cache (see the S2S component). |
 
 #### Plugin Registration & Discovery
 
@@ -710,8 +723,8 @@ The OIDC plugin integrates with Gears' plugin framework using GTS identifiers, C
 
 | Step | Action | Detail |
 |------|--------|--------|
-| 1 | Declare client scope | `ClientScope::gts_id()` derived from the plugin's GTS schema ID |
-| 2 | Register client | Register `dyn AuthNResolverPluginClient` implementation with the scoped ClientHub |
+| 1 | Declare client scope | `ClientScope::gts_id(<instance id>)`: the plugin instance's full GTS ID, not the schema ID (which only lists candidates) |
+| 2 | Register client | Register `dyn AuthNResolverPluginBackend` implementation with the scoped ClientHub |
 | 3 | Declare priority | Lower value = preferred; used when multiple plugins are registered |
 
 **Vendor Selection** (at runtime):
@@ -720,12 +733,12 @@ The OIDC plugin integrates with Gears' plugin framework using GTS identifiers, C
 flowchart TD
     A[AuthN Resolver Gateway] --> B[Read vendor config]
     B --> C{vendor key configured?}
-    C -->|Yes| D[Query ClientHub for<br/>AuthNResolverPluginClient<br/>with vendor key]
+    C -->|Yes| D[Query ClientHub for<br/>AuthNResolverPluginBackend<br/>with vendor key]
     C -->|No| E[Query ClientHub for<br/>all registered plugins]
     D --> F{Plugin found?}
     E --> G[Select by priority<br/>lowest = preferred]
     F -->|Yes| H[Delegate authenticate]
-    F -->|No| I[AuthNResolverError::NoPluginAvailable]
+    F -->|No| I[ServiceUnavailable: no plugin]
     G --> H
 ```
 
@@ -758,7 +771,7 @@ The plugin determines app type during authentication and sets `token_scopes` acc
 | Dependency Gear    | Interface Used | Purpose |
 |-------------------|----------------|---------|
 | `toolkit-security` | `SecurityContext`, `SecurityContextBuilder` | Platform security context type produced by the plugin |
-| `authn-resolver-sdk` | `AuthNResolverPluginClient`, `AuthNResolverClient`, `AuthenticationResult`, `ClientCredentialsRequest`, `AuthNResolverError`, `AuthNResolverPluginSpecV1` | SDK types, traits, and GTS schema definition |
+| `authn-resolver-sdk` | `AuthNResolverPluginBackend`, `AuthNResolverApi`, requests, outcomes and results, `Rejection`, `CachePolicy`, `AuthNResolverPluginSpecV1` | SDK contracts, models, and GTS schema definition |
 | `toolkit` | `gts::PluginV1`, ClientHub, gear lifecycle | Plugin framework, GTS integration, registration infrastructure |
 
 **Dependency Rules** (per project conventions):
@@ -850,20 +863,20 @@ sequenceDiagram
     Plugin->>Plugin: Detect token type
 
     alt Not a JWT (no three base64url segments)
-        Plugin-->>Gateway: Unauthorized("unsupported token format")
+        Plugin-->>Gateway: Rejected(invalid), unsupported token format
     end
 
     Plugin->>Plugin: Decode header + payload (unverified)
     Plugin->>Plugin: Extract alg, kid from header, iss from payload
 
     alt alg is "none"
-        Plugin-->>Gateway: Unauthorized("alg none not permitted")
+        Plugin-->>Gateway: Rejected(invalid), alg none not permitted
     end
 
     Plugin->>Plugin: Match iss against trusted_issuers (top-to-bottom)
 
     alt iss not trusted
-        Plugin-->>Gateway: Unauthorized("untrusted issuer")
+        Plugin-->>Gateway: Rejected(invalid), untrusted issuer
     end
 
     Plugin->>Cache: get_jwks(iss)
@@ -888,33 +901,33 @@ sequenceDiagram
         Plugin->>Cache: store(iss, jwks, ttl=1h)
         Plugin->>Plugin: Find key by kid (retry)
         alt still not found
-            Plugin-->>Gateway: Unauthorized("signing key not found")
+            Plugin-->>Gateway: Rejected(invalid), signing key not found
         end
     end
 
     Plugin->>Plugin: Verify signature (RS256/ES256)
 
     alt signature invalid
-        Plugin-->>Gateway: Unauthorized("invalid signature")
+        Plugin-->>Gateway: Rejected(invalid), invalid signature
     end
 
     Plugin->>Plugin: Validate exp claim (with clock_skew_leeway)
 
     alt token expired
-        Plugin-->>Gateway: Unauthorized("token expired")
+        Plugin-->>Gateway: Rejected(expired)
     end
 
     Plugin->>Plugin: Validate aud claim (if configured)
     Plugin->>Plugin: Validate tenant_id claim present
 
     alt tenant_id missing
-        Plugin-->>Gateway: Unauthorized("missing tenant_id")
+        Plugin-->>Gateway: Rejected(invalid), missing tenant_id
     end
 
     Plugin->>Plugin: Parse sub claim as Uuid
 
     alt sub not a valid UUID
-        Plugin-->>Gateway: Unauthorized("invalid subject id")
+        Plugin-->>Gateway: Rejected(invalid), invalid subject id
     end
 
     Plugin->>Plugin: Extract claims → SecurityContext
@@ -942,12 +955,12 @@ sequenceDiagram
 
     Gear->>Resolver: exchange_client_credentials(client_id, secret, scopes)
     Resolver->>Plugin: exchange_client_credentials(request)
-    Plugin->>Cache: get(cache_key)
+    Plugin->>Cache: get(cache_key, call kind)
 
-    alt Cache Hit (result not expired)
-        Cache-->>Plugin: cached AuthenticationResult
-        Plugin-->>Resolver: AuthenticationResult
-    else Cache Miss
+    alt Served from the entry (plain before its refresh point, or conditional with a different live token)
+        Cache-->>Plugin: stored token (remainder as MaxAge)
+        Plugin-->>Resolver: Issued(result)
+    else Issue (miss, past the refresh point, forced, or conditional with the rejected token) — one shared issuance per key
         Plugin->>Plugin: resolve_token_endpoint()
         Note over Plugin,IdP: Outbound POST wrapped by HTTP Client<br/>(request_timeout + retry policy)<br/>and by Circuit Breaker keyed on host.
         Plugin->>IdP: POST {token_endpoint}<br/>grant_type=client_credentials<br/>&client_id=...&client_secret=...&scope=...
@@ -963,14 +976,14 @@ sequenceDiagram
             Plugin->>Plugin: set subject_type = s2s.default_subject_type
         end
 
-        Plugin->>Cache: insert(cache_key, AuthenticationResult, TTL)
-        Plugin-->>Resolver: AuthenticationResult
+        Plugin->>Cache: store the validated token (deadline = min(expires_in, exp, token_cache.ttl))
+        Plugin-->>Resolver: Issued(result)
     end
 
-    Resolver-->>Gear: AuthenticationResult
+    Resolver-->>Gear: Issued(result) or Rejected
 ```
 
-**Description**: S2S credential exchange for gears performing background work. On cache miss, the obtained JWT is validated through the same pipeline used by `authenticate()`, and the resulting `AuthenticationResult` is cached. On cache hit, the cached result is returned directly without re-validation — this ensures the warm-cache path is sub-millisecond (hashmap lookup + TTL check only). Cache identity is `(client_id, normalized_scopes, credential_fingerprint)`, where `normalized_scopes` is the requested scope set after normalization/deduplication/sorting and `credential_fingerprint` is derived from `client_secret` without storing the raw secret. TTL = `min(expires_in, s2s_oauth.token_cache.ttl)`. When the IdP does not include a `subject_type` claim in the `client_credentials` token (common for many IdPs), the `s2s_oauth.default_subject_type` configuration provides a fallback value so that `SecurityContext.subject_type` is always populated for S2S flows.
+**Description**: S2S credential exchange for gears performing background work. Only a token the plugin validated (same pipeline as `authenticate()`, then the S2S claim mapping) is stored; a stored token is served without re-validation, so the warm path is a map lookup. Cache identity is `(client_id, normalized_scopes, credential_fingerprint)`, where `credential_fingerprint` is a SHA-256 of `client_secret`, never stored raw or printed. A token is stored until the earliest of `expires_in`, JWT `exp` and `s2s_oauth.token_cache.ttl`; plain calls are served before the entry's refresh point (past it, only while a replacement fails), and conditional/forced calls follow the call kinds of the S2S component. When the IdP does not include a `subject_type` claim in the `client_credentials` token (common for many IdPs), the `s2s_oauth.default_subject_type` configuration provides a fallback value so that `SecurityContext.subject_type` is always populated for S2S flows.
 
 #### First-Party vs Third-Party App Detection
 
@@ -1020,26 +1033,35 @@ Not applicable — this plugin uses **in-memory caches only**. No persistent dat
 
 #### Error Response Mapping
 
-The plugin emits four error variants. The SDK also defines `NoPluginAvailable` ("no plugin registered"), which is a gateway-level concern and is never emitted by this plugin:
+A refused credential is an answer, mapped by the consumer (the API gateway answers `401`):
 
-| AuthNResolverError | HTTP Status | Description | Internal Causes |
-|--------------------|-------------|-------------|-----------------|
-| `Unauthorized` | 401 | Token validation failed | Malformed token, non-JWT token, invalid signature, expired, missing `tenant_id`, invalid `sub` (not UUID), untrusted issuer, audience mismatch, signing key not found after successful refresh |
-| `ServiceUnavailable` | 503 | Authentication dependency unavailable | IdP unreachable, JWKS fetch failed with no usable cached keys, discovery endpoint unreachable, token endpoint unreachable, circuit breaker open |
-| `TokenAcquisitionFailed` | 502 | S2S credential exchange failed | Invalid client credentials, endpoint not configured, token response parse failure, obtained token validation failure |
-| `Internal` | 500 | Internal error | Configuration error, unexpected state |
+| Outcome | Description | Internal Causes |
+|---------|-------------|-----------------|
+| `Rejected(invalid)` | Token validation failed | Malformed token, non-JWT token, invalid signature, missing `tenant_id`, invalid `sub` (not UUID), untrusted issuer, audience mismatch, signing key not found after successful refresh |
+| `Rejected(expired)` | The token is past its `exp` | Including a token accepted only by the clock-skew leeway |
+| `Rejected(invalid_client \| invalid_scope \| unauthorized_client)` | S2S credentials refused by the IdP | RFC 6749 §5.2 error of the token endpoint |
+
+A failed call is a `CanonicalError`:
+
+| Category | Gateway Status | Internal Causes |
+|----------|----------------|-----------------|
+| `ServiceUnavailable` | 503 | IdP unreachable, JWKS fetch failed with no usable cached keys, discovery endpoint unreachable, token endpoint unreachable or `429`/`5xx`, circuit breaker open |
+| `Internal` | 500 | Configuration error, unexpected state, a token-endpoint error that is not a rejection, an unusable issued token |
 
 #### Fail-Closed Behavior
 
 1. **IdP unreachable (authenticate)** → Attempt from JWKS cache; if no usable cache exists → `ServiceUnavailable` → 503
 2. **JWKS/discovery fetch fails** → Attempt from cache; if no usable cache exists → `ServiceUnavailable` → 503
-3. **IdP unreachable (S2S)** → Return cached S2S result if available; otherwise `ServiceUnavailable` → 503
-4. **Any validation failure** → `Unauthorized` → 401
-5. **Missing `tenant_id` claim** → `Unauthorized("missing tenant_id")` → 401
-6. **Invalid `sub` claim** → `Unauthorized("invalid subject id")` → 401
-7. **Non-JWT token** → `Unauthorized("unsupported token format")` → 401
+3. **IdP unreachable (S2S)** → a plain call with a live stored token gets it (also past the refresh point, when the replacement fails); otherwise `ServiceUnavailable` → 503
+4. **Any validation failure** → `Rejected(invalid | expired)` → 401
+5. **Missing `tenant_id` claim** → `Rejected(invalid)` → 401
+6. **Invalid `sub` claim** → `Rejected(invalid)` (invalid subject id) → 401
+7. **Non-JWT token** → `Rejected(invalid)` (unsupported token format) → 401
 
-`Retry-After` is not part of the current resolver/gateway error contract; it can be added later by extending `ServiceUnavailable` propagation through the gateway.
+Retry hints, by boundary:
+
+- **Plugin → resolver.** The OIDC plugin's `ServiceUnavailable` carries no `retry_after`. The resolver keeps a backend's `retry_after` when one is present (it rebuilds the error with a neutral message and only that hint); out of process, the resolver's `503` Problem carries it as `Retry-After`.
+- **API gateway → client.** The gateway does not forward the resolver's hint: for any resolver `ServiceUnavailable` or `DeadlineExceeded` it answers its own `503` with `Retry-After: 5`. A client receiving that `503` sees the gateway's fixed hint, not one from the IdP.
 
 ## 4. Additional Context
 
@@ -1151,7 +1173,7 @@ stateDiagram-v2
 | `retry_policy.max_backoff_ms` | `2000` | Upper bound (ms) on any single retry delay. |
 | `retry_policy.jitter` | `true` | When `true`, the wait is randomized uniformly in `[0, computed_backoff]` (full jitter); when `false`, wait exactly `computed_backoff`. |
 
-Retryable failures: connection errors (DNS, refused, TLS, reset), HTTP 5xx, HTTP 429 (`Retry-After` honored). Request timeout is **not** retried — it is a slow failure that would multiply user-facing latency and add load to a struggling IdP; repeated timeouts for a host are absorbed by the circuit breaker. HTTP 4xx other than 429 is treated as permanent and not retried. Retries run **inside** each breaker call, so exhausted retries count as a single failure toward `failure_threshold`.
+Retryable failures (discovery and JWKS GETs): failures to connect (DNS, refused, TLS handshake), HTTP 5xx, HTTP 429 (`Retry-After` honored). The token POST retries only a failure to connect. Request timeout is **not** retried — it is a slow failure that would multiply user-facing latency and add load to a struggling IdP; repeated timeouts for a host are absorbed by the circuit breaker. HTTP 4xx other than 429 is treated as permanent and not retried. Retries run **inside** each breaker call, so exhausted retries count as a single failure toward `failure_threshold`.
 
 **Timeout**: `http_client.request_timeout` (default `5s`) is applied per attempt to every outbound IdP HTTP call. A retried call receives a fresh `request_timeout` on each attempt.
 
@@ -1159,20 +1181,21 @@ Retryable failures: connection errors (DNS, refused, TLS, reset), HTTP 5xx, HTTP
 
 #### S2S Error Handling
 
-| Failure | Internal Error | SDK Error | Circuit Breaker |
-|---------|---------------|-----------|-----------------|
-| Network failure / IdP unreachable | `IdpUnreachable` | `ServiceUnavailable` | Trips |
-| HTTP 5xx / token endpoint unavailable | `IdpUnavailable` | `ServiceUnavailable` | Trips |
-| HTTP 4xx (bad credentials) | `TokenAcquisitionFailed` | `TokenAcquisitionFailed` | Does NOT trip |
-| Response parse failure | `TokenAcquisitionFailed` | `TokenAcquisitionFailed` | Does NOT trip |
-| Token endpoint not configured | `TokenEndpointNotConfigured` | `TokenAcquisitionFailed` | N/A |
-| Obtained JWT fails validation | Existing error variants | `TokenAcquisitionFailed` | Depends on cause |
+| Failure | Answer | Circuit Breaker |
+|---------|--------|-----------------|
+| Network failure / IdP unreachable | `ServiceUnavailable` | Trips |
+| HTTP `429` / `5xx` from the token endpoint | `ServiceUnavailable` | Trips |
+| `invalid_client` (400/401), `invalid_scope` (400), `unauthorized_client` (400) | `Rejected(<reason>)` | Does NOT trip |
+| `invalid_request`, `unsupported_grant_type`, unknown error, unparseable or oversized body | `Internal` | Does NOT trip |
+| Success without a non-empty `Bearer` `access_token`, or a `3xx` (redirects are not followed) | `Internal` | Does NOT trip |
+| Token endpoint not configured | `Internal` | N/A |
+| Obtained JWT fails validation (incl. expired inside the clock-skew leeway, unrepresentable `exp`) | `Internal` | Depends on cause |
 
-> Transient failures (connection errors, HTTP 5xx, HTTP 429) are retried per `retry_policy` **before** the final classification above is reported. The Circuit Breaker column applies to the final outcome after retries are exhausted; a single logical operation counts as one breaker attempt regardless of retry count. Retries are keyed by the outbound HTTP host — the breaker only trips for the host that keeps failing.
+> The token POST issues a token, so it is retried only when the request was certainly not sent (connection refused before sending); never after `429`/`5xx` or an ambiguous send. Discovery and JWKS GETs keep the `retry_policy` retries. The Circuit Breaker column applies to the final outcome; a single logical operation counts as one breaker attempt regardless of retry count, keyed by the outbound HTTP host. `error_description` from the IdP is never forwarded or logged.
 
 #### Data Consistency
 
-Not applicable — the plugin has no persistent state. All caches are ephemeral and bounded by TTL plus `LRU` capacity limits. Cache staleness is bounded: JWKS fresh TTL = 1h (with forced refresh on unknown `kid`), JWKS stale TTL = 24h (served only when IdP is unreachable), discovery TTL = 1h, S2S result TTL ≤ token expiry.
+Not applicable — the plugin has no persistent state. All caches are ephemeral and bounded by TTL plus `LRU` capacity limits. Cache staleness is bounded: JWKS fresh TTL = 1h (with forced refresh on unknown `kid`), JWKS stale TTL = 24h (served only when IdP is unreachable), discovery TTL = 1h, S2S stored token ≤ token expiry (served to plain calls before its 70–80% refresh point, and past it only while a replacement fails).
 
 #### Recovery Architecture
 
@@ -1285,28 +1308,28 @@ Each outbound IdP call (discovery, JWKS, token) runs in a client span `outgoing_
 | What to test | What is mocked | Verification target |
 |---|---|---|
 | JWT validation — valid token, cached JWKS | In-memory JWKS | `AuthenticationResult` with correct `SecurityContext` fields |
-| JWT validation — expired token | In-memory JWKS | `Unauthorized("token expired")` |
-| JWT validation — invalid signature | Wrong JWKS key | `Unauthorized("invalid signature")` |
-| JWT validation — untrusted issuer | Trusted issuers list | `Unauthorized("untrusted issuer")` |
+| JWT validation — expired token (also inside the clock-skew leeway) | In-memory JWKS | `Rejected(expired)` |
+| JWT validation — invalid signature | Wrong JWKS key | `Rejected(invalid)` (invalid signature) |
+| JWT validation — untrusted issuer | Trusted issuers list | `Rejected(invalid)` (untrusted issuer) |
 | JWT validation — overlapping issuer patterns | Trusted issuers list with broad + specific patterns | First matching entry is used deterministically |
-| JWT validation — non-JWT token | — | `Unauthorized("unsupported token format")` |
-| JWT validation — missing `tenant_id` | In-memory JWKS | `Unauthorized("missing tenant_id")` |
-| JWT validation — invalid `sub` (not UUID) | In-memory JWKS | `Unauthorized("invalid subject id")` |
+| JWT validation — non-JWT token | — | `Rejected(invalid)` (unsupported token format) |
+| JWT validation — missing `tenant_id` | In-memory JWKS | `Rejected(invalid)` (missing tenant_id) |
+| JWT validation — invalid `sub` (not UUID) | In-memory JWKS | `Rejected(invalid)` (invalid subject id) |
 | JWT validation — unknown `kid`, JWKS refresh succeeds | Mock JWKS fetch | Validation succeeds after refresh |
-| JWT validation — unknown `kid`, JWKS refresh finds no matching key | Mock JWKS fetch (successful response without matching key) | `Unauthorized("signing key not found")` |
+| JWT validation — unknown `kid`, JWKS refresh finds no matching key | Mock JWKS fetch (successful response without matching key) | `Rejected(invalid)` (signing key not found) |
 | JWT validation — unknown `kid`, JWKS refresh unavailable | Mock JWKS fetch (network/error response) | `ServiceUnavailable` |
-| JWT validation — audience mismatch | In-memory JWKS | `Unauthorized("audience mismatch")` |
+| JWT validation — audience mismatch | In-memory JWKS | `Rejected(invalid)` (audience mismatch) |
 | Claim mapping — first-party client | Configured first_party_clients | `token_scopes = ["*"]` |
 | Claim mapping — third-party client | Configured first_party_clients | `token_scopes = [extracted scopes]` |
 | Claim mapping — optional `subject_type` absent | — | `subject_type = None` |
-| S2S exchange — cached result | Pre-populated result cache | Cached `AuthenticationResult` returned, no HTTP call, no re-validation |
+| S2S exchange — cached result | Stored token before its refresh point | Stored token returned (remainder as `MaxAge`), no HTTP call, no re-validation |
 | S2S exchange — same `client_id`, different scopes | Pre-populated result cache for one scope set | Cache miss; token for the new scope set is acquired separately |
 | S2S exchange — same `client_id`, same scopes different order | Pre-populated result cache | Cache hit after scope normalization |
 | S2S exchange — same `client_id`, different `client_secret` | Pre-populated result cache for old credentials | Cache miss; stale entry is not reused across credential changes |
 | S2S exchange — cache miss | Mock HTTP response | Token acquired, validated, result cached |
-| S2S exchange — invalid credentials | Mock HTTP 401 | `TokenAcquisitionFailed` |
-| S2S exchange — token endpoint not configured | Empty config | `TokenAcquisitionFailed("token endpoint not configured")` |
-| Error mapping — all variants | — | Each `AuthNResolverError` variant maps correctly |
+| S2S exchange — invalid credentials | Mock HTTP 401 `invalid_client` | `Rejected(invalid_client)`, nothing stored |
+| S2S exchange — token endpoint not configured | Empty config | `Internal` |
+| Error mapping — all categories | — | Each token-endpoint status/error pair maps to exactly its rejection or error category |
 
 #### Integration Tests
 

@@ -6,9 +6,8 @@
     reason = "test code: a failed setup or fixture must stop the test at once"
 )]
 use async_trait::async_trait;
-use authn_resolver_sdk::{
-    AuthNResolverClient, AuthNResolverError, AuthenticationResult, ClientCredentialsRequest,
-};
+use authn_resolver_sdk::WireSecurityContext;
+use authn_resolver_sdk::testing::MockAuthNResolver;
 use bss_pricing_sdk::read::{
     AcceptedBinding, BindingSelection, ChargeKind, ImmutablePrice, PlanQuery, PriceModel,
     PriceQuery, PriceState, PricingReadV1, ResolveQuery, ResolvedBindings, ResolvedCell,
@@ -28,66 +27,51 @@ use uuid::Uuid;
 #[toolkit_canonical_errors::resource_error(toolkit_gts::gts_id!("cf.bss.pricing.plan.v1~"))]
 pub struct PlanResource;
 
-/// The `AuthN` resolver: the exchange answers a context for `subject` in `subject_tenant`, or the
-/// configured failure; every request is captured.
-pub struct FakeResolver {
-    pub subject: Uuid,
-    pub subject_tenant: Uuid,
-    /// The subject type the exchanged context carries; `None` builds an untyped context.
-    pub subject_type: Option<&'static str>,
-    pub failure: Option<fn() -> AuthNResolverError>,
-    /// The exchange never answers within any deadline.
-    pub stall: bool,
-    pub exchanges: AtomicUsize,
-    pub requests: parking_lot::Mutex<Vec<(String, Vec<String>)>>,
+/// The `AuthN` resolver: the exchange issues a service-subject context for `subject` in
+/// `subject_tenant`, carrying `service-token`. Every request is captured by the mock.
+pub fn fake_resolver(subject: Uuid, subject_tenant: Uuid) -> std::sync::Arc<MockAuthNResolver> {
+    fake_resolver_typed(
+        subject,
+        subject_tenant,
+        Some(crate::infra::gate::authority::SERVICE_SUBJECT_TYPE),
+    )
 }
 
-impl FakeResolver {
-    pub fn new(subject: Uuid, subject_tenant: Uuid) -> Self {
-        Self {
-            subject,
-            subject_tenant,
-            subject_type: Some(crate::infra::gate::authority::SERVICE_SUBJECT_TYPE),
-            failure: None,
-            stall: false,
-            exchanges: AtomicUsize::new(0),
-            requests: parking_lot::Mutex::new(Vec::new()),
-        }
+/// [`fake_resolver`] whose context carries `subject_type` (`None`: untyped).
+pub fn fake_resolver_typed(
+    subject: Uuid,
+    subject_tenant: Uuid,
+    subject_type: Option<&'static str>,
+) -> std::sync::Arc<MockAuthNResolver> {
+    let mut identity = WireSecurityContext::new(subject, subject_tenant, Vec::new());
+    if let Some(subject_type) = subject_type {
+        identity = identity.with_subject_type(subject_type);
     }
-    pub fn exchanges(&self) -> usize {
-        self.exchanges.load(Ordering::SeqCst)
-    }
+    let mock = MockAuthNResolver::new();
+    mock.exchange_returns(Ok(MockAuthNResolver::issued(identity, "service-token")));
+    std::sync::Arc::new(mock)
 }
+
+/// The `AuthN` resolver whose every exchange answers `answer`.
+pub fn resolver_answering(
+    answer: Result<authn_resolver_sdk::ClientCredentialsOutcome, CanonicalError>,
+) -> std::sync::Arc<MockAuthNResolver> {
+    let mock = MockAuthNResolver::new();
+    mock.exchange_returns(answer);
+    std::sync::Arc::new(mock)
+}
+
+/// A commercial authority whose exchange never answers: what a hung `IdP` looks like to the
+/// deadline that bounds it.
+pub struct StalledAuthority;
 
 #[async_trait]
-impl AuthNResolverClient for FakeResolver {
-    async fn authenticate(&self, _token: &str) -> Result<AuthenticationResult, AuthNResolverError> {
-        Err(AuthNResolverError::Internal("not used".to_owned()))
-    }
-    async fn exchange_client_credentials(
+impl crate::infra::gate::authority::CommercialAuthority for StalledAuthority {
+    async fn service_context(
         &self,
-        request: &ClientCredentialsRequest,
-    ) -> Result<AuthenticationResult, AuthNResolverError> {
-        self.exchanges.fetch_add(1, Ordering::SeqCst);
-        self.requests
-            .lock()
-            .push((request.client_id.clone(), request.scopes.clone()));
-        if self.stall {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-        }
-        if let Some(failure) = self.failure {
-            return Err(failure());
-        }
-        // The double stands in for the AuthN plugin, which is what builds the context.
-        let mut builder = SecurityContext::builder()
-            .subject_id(self.subject)
-            .subject_tenant_id(self.subject_tenant)
-            .bearer_token("service-token");
-        if let Some(subject_type) = self.subject_type {
-            builder = builder.subject_type(subject_type);
-        }
-        let security_context = builder.build().unwrap();
-        Ok(AuthenticationResult { security_context })
+        _seller: Uuid,
+    ) -> Result<SecurityContext, crate::infra::gate::authority::AuthorityError> {
+        std::future::pending().await
     }
 }
 
@@ -395,7 +379,7 @@ pub fn bound_cell(item: Uuid, dim: Option<&str>, sku: Uuid) -> ResolvedCell {
 }
 
 /// The production catalog adapter over `pricing` and [`FakeProducts`], presenting `seller`'s
-/// commercial identity through [`FakeResolver`], under `budget` (the orchestrator tests swap it
+/// commercial identity through [`fake_resolver`], under `budget` (the orchestrator tests swap it
 /// in with `Orchestrator::with_catalog`). Only the `gate-dev-stubs` matrix uses it.
 #[cfg(feature = "gate-dev-stubs")]
 pub fn pricing_catalog(
@@ -410,11 +394,9 @@ pub fn pricing_catalog(
         client_secret: secrecy::SecretString::from("x"),
         scopes: Vec::new(),
     };
-    let authority: std::sync::Arc<dyn CommercialAuthority> =
-        std::sync::Arc::new(AuthnAuthority::new(
-            std::sync::Arc::new(FakeResolver::new(Uuid::from_u128(0x0bd5), seller)),
-            &[identity],
-        ));
+    let authority: std::sync::Arc<dyn CommercialAuthority> = std::sync::Arc::new(
+        AuthnAuthority::new(fake_resolver(Uuid::from_u128(0x0bd5), seller), &[identity]),
+    );
     crate::infra::gate::pricing_read::PricingCatalogReads::new(
         pricing,
         std::sync::Arc::new(FakeProducts::default()),

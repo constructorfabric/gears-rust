@@ -8,9 +8,8 @@
 //! dedicated listener.
 
 use async_trait::async_trait;
-use authn_resolver_sdk::{
-    AuthNResolverClient, AuthNResolverError, AuthenticationResult, ClientCredentialsRequest,
-};
+use authn_resolver_sdk::testing::MockAuthNResolver;
+use authn_resolver_sdk::{AuthNResolverApi, RejectionReason};
 use axum::{
     Router,
     body::Body,
@@ -37,24 +36,12 @@ impl toolkit::config::ConfigProvider for JsonConfigProvider {
     }
 }
 
-/// Mock `AuthN` client that rejects every token. Registered for auth-enabled tests to prove
+/// Mock `AuthN` resolver that rejects every token. Registered for auth-enabled tests to prove
 /// health endpoints never reach the auth layer (a real request would be rejected).
-struct RejectingAuthN;
-
-#[async_trait]
-impl AuthNResolverClient for RejectingAuthN {
-    async fn authenticate(&self, _token: &str) -> Result<AuthenticationResult, AuthNResolverError> {
-        Err(AuthNResolverError::Unauthorized(
-            "health tests: auth must never be invoked for health endpoints".to_owned(),
-        ))
-    }
-
-    async fn exchange_client_credentials(
-        &self,
-        _request: &ClientCredentialsRequest,
-    ) -> Result<AuthenticationResult, AuthNResolverError> {
-        Err(AuthNResolverError::Internal("not implemented".to_owned()))
-    }
+fn rejecting_authn() -> Arc<MockAuthNResolver> {
+    let mock = MockAuthNResolver::new();
+    mock.authenticate_returns(Ok(MockAuthNResolver::rejected(RejectionReason::Invalid)));
+    Arc::new(mock)
 }
 
 /// `init` + `rest_prepare` + `rest_finalize` the gateway with the given `api-gateway.config`
@@ -62,7 +49,7 @@ impl AuthNResolverClient for RejectingAuthN {
 /// finalized main router, or the first error (used by fail-fast config tests).
 async fn finalize_main_router(
     config_obj: serde_json::Value,
-    authn: Option<Arc<dyn AuthNResolverClient>>,
+    authn: Option<Arc<dyn AuthNResolverApi>>,
     setup: impl FnOnce(&RestHealthcheckRegistry),
 ) -> anyhow::Result<Router> {
     use api_gateway::ApiGateway;
@@ -74,7 +61,7 @@ async fn finalize_main_router(
     let config = json!({ "api-gateway": { "config": config_obj } });
     let hub = Arc::new(ClientHub::new());
     if let Some(client) = authn {
-        hub.register::<dyn AuthNResolverClient>(client);
+        hub.register::<dyn AuthNResolverApi>(client);
     }
     let ctx = GearCtx::new(
         "api-gateway",
@@ -287,7 +274,7 @@ async fn main_health_paths_inherit_prefix() {
 async fn auth_enabled_main_router() -> Router {
     finalize_main_router(
         json!({ "bind_addr": "0.0.0.0:0", "auth_disabled": false }),
-        Some(Arc::new(RejectingAuthN)),
+        Some(rejecting_authn()),
         |reg| reg.register("gear", Arc::new(HealthyCheck)),
     )
     .await
@@ -308,7 +295,7 @@ async fn auth_enabled_health_accepts_missing_bearer() {
 
 #[tokio::test]
 async fn auth_enabled_health_ignores_invalid_bearer() {
-    // A malformed/invalid bearer would be rejected by RejectingAuthN on any authed route;
+    // A malformed/invalid bearer would be rejected by the rejecting mock on any authed route;
     // health must never reach it.
     let router = auth_enabled_main_router().await;
     for path in HEALTH_PATHS {

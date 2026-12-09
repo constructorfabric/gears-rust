@@ -17,6 +17,7 @@
 jwt:
   supported_algorithms: ["RS256", "ES256"]      # `none` is always rejected
   clock_skew_leeway: 60s              # tolerated drift for `exp`/`iat`; hard cap 300s
+  authenticate_result_cache_ttl: 30s  # how long a successful result may be reused (never past `exp`); max 300s, 0s = no reuse
   require_audience: false             # when true, tokens missing `aud` are rejected
   expected_audience:                  # `*` is a substring wildcard (only wildcard supported)
     - "https://api.example.com"
@@ -75,8 +76,13 @@ retry_policy:
   backoff_factor: 50                  # multiplier; base 2 * factor 50 => 100ms, 200ms, 400ms, ...
   max_backoff_ms: 2000                # upper bound on any single retry delay
   jitter: true                        # full jitter in [0, computed_backoff] — false = wait exactly computed_backoff
-  # Retryable: connection errors (DNS, refused, TLS, reset), HTTP 5xx, HTTP 429 (Retry-After honored)
-  # NOT retried: request timeout, HTTP 4xx other than 429, 2xx with unparseable body.
+  # Discovery and JWKS GETs retry: failures to connect (DNS, refused, TLS handshake), HTTP 5xx,
+  #   HTTP 429 (Retry-After honored).
+  # The S2S token POST retries ONLY a failure to connect (the request was not sent): a 429/5xx answers
+  #   ServiceUnavailable at once and a connection lost after sending is never retried, so one call
+  #   issues at most one token. max_retries and the backoff bound those connect retries only.
+  # NOT retried: request timeout, connection lost after sending, HTTP 4xx other than 429, 2xx with
+  #   unparseable body.
   # Retries run INSIDE each circuit-breaker call — one logical operation = one breaker attempt.
 
 circuit_breaker:
@@ -102,5 +108,7 @@ s2s_oauth:
   default_subject_type: "gts.cf.core.security.subject_user.v1~"
 
   token_cache:
-    ttl: 300s                         # TTL is min(expires_in, this value)
+    ttl: 300s                         # a token is stored until min(expires_in, JWT exp, this value)
     max_entries: 100                  # LRU eviction on overflow
+  # Plain calls are served from the stored token until its refresh point (70-80% of its stored
+  # lifetime); past it one shared issuance replaces it. The secret is sent as `client_secret_post`.

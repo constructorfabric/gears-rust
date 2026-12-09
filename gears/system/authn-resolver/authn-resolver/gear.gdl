@@ -38,7 +38,7 @@ gear(
     # under and this gear selects by. Declared, and checked against the sdk: the
     # spec must be a `PluginV1` type it declares, the trait a `pub trait` in it.
     extension_points = [
-        extension_point("cf.core.authn_resolver.plugin.v1~", trait = "AuthNResolverPluginClient"),
+        extension_point("cf.core.authn_resolver.plugin.v1~", trait = "AuthNResolverPluginBackend"),
     ],
 
     # The join key against a plugin's own vendor. Overriding one side and not the

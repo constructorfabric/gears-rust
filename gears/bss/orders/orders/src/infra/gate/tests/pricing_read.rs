@@ -5,7 +5,10 @@
     clippy::expect_used,
     reason = "test code: a failed setup or fixture must stop the test at once"
 )]
-use super::doubles::{FakePricing, FakeProducts, FakeResolver, PlanResource, bound_cell, date};
+use super::doubles::{
+    FakePricing, FakeProducts, PlanResource, StalledAuthority, bound_cell, date, fake_resolver,
+    resolver_answering,
+};
 use crate::config::{CommercialIdentityConfig, GateConfig};
 use crate::domain::gate::ports::{GatePort, PortAnswer, Unavailable};
 use crate::domain::gate::pricing_map::{LineCatalogRequest, ReadFailure, SelectedItem};
@@ -19,7 +22,8 @@ use crate::infra::gate::pricing_read::{
     CatalogReads, CatalogReadsUnavailable, PricingCatalogReads,
 };
 use crate::infra::gate::signals::NoGateSignals;
-use authn_resolver_sdk::AuthNResolverError;
+use authn_resolver_sdk::RejectionReason;
+use authn_resolver_sdk::testing::MockAuthNResolver;
 use bss_pricing_sdk::read::RevisionRef;
 use std::sync::Arc;
 use std::time::Duration;
@@ -78,10 +82,10 @@ fn pricing() -> FakePricing {
 }
 
 fn authority() -> Arc<dyn CommercialAuthority> {
-    authority_over(FakeResolver::new(SERVICE, SELLER))
+    authority_over(fake_resolver(SERVICE, SELLER))
 }
 
-fn authority_over(resolver: FakeResolver) -> Arc<dyn CommercialAuthority> {
+fn authority_over(resolver: Arc<MockAuthNResolver>) -> Arc<dyn CommercialAuthority> {
     let identity = CommercialIdentityConfig {
         seller_tenant_id: SELLER,
         client_id: "orders-gate".to_owned(),
@@ -91,7 +95,15 @@ fn authority_over(resolver: FakeResolver) -> Arc<dyn CommercialAuthority> {
     // The principal's home tenant is not the seller: the catalog must still be the seller's.
     // Production wraps the authority once in `CatalogBinding::new`; the double does the same.
     Arc::new(DeadlineAuthority::new(
-        Arc::new(AuthnAuthority::new(Arc::new(resolver), &[identity])),
+        Arc::new(AuthnAuthority::new(resolver, &[identity])),
+        AUTHORITY_EXCHANGE_DEADLINE,
+    ))
+}
+
+/// An authority whose exchange never answers, bounded as production bounds it.
+fn stalled_authority() -> Arc<dyn CommercialAuthority> {
+    Arc::new(DeadlineAuthority::new(
+        Arc::new(StalledAuthority),
         AUTHORITY_EXCHANGE_DEADLINE,
     ))
 }
@@ -235,8 +247,9 @@ fn outage() -> ReadFailure {
 
 #[tokio::test]
 async fn a_failed_exchange_is_an_outage_everywhere_and_never_calls_pricing() {
-    let mut resolver = FakeResolver::new(SERVICE, SELLER);
-    resolver.failure = Some(|| AuthNResolverError::Unauthorized("no".to_owned()));
+    let resolver = resolver_answering(Ok(MockAuthNResolver::credentials_rejected(
+        RejectionReason::InvalidClient,
+    )));
     let (pricing, products) = (Arc::new(pricing()), Arc::new(FakeProducts::default()));
     let answer = read(&reads(&pricing, &products, authority_over(resolver))).await;
     assert_eq!(answer.current, Err(outage()));
@@ -248,10 +261,8 @@ async fn a_failed_exchange_is_an_outage_everywhere_and_never_calls_pricing() {
 
 #[tokio::test(start_paused = true)]
 async fn a_hung_exchange_is_unavailable_deadline_at_the_authority_deadline() {
-    let mut resolver = FakeResolver::new(SERVICE, SELLER);
-    resolver.stall = true;
     let (pricing, products) = (Arc::new(pricing()), Arc::new(FakeProducts::default()));
-    let reads = reads(&pricing, &products, authority_over(resolver));
+    let reads = reads(&pricing, &products, stalled_authority());
     let started = tokio::time::Instant::now();
     let answer = read(&reads).await;
     assert_eq!(started.elapsed(), AUTHORITY_EXCHANGE_DEADLINE);
@@ -268,10 +279,8 @@ async fn a_hung_exchange_is_unavailable_deadline_at_the_authority_deadline() {
 
 #[tokio::test(start_paused = true)]
 async fn cancellation_during_the_exchange_is_an_outage() {
-    let mut resolver = FakeResolver::new(SERVICE, SELLER);
-    resolver.stall = true;
     let (pricing, products) = (Arc::new(pricing()), Arc::new(FakeProducts::default()));
-    let reads = reads(&pricing, &products, authority_over(resolver));
+    let reads = reads(&pricing, &products, stalled_authority());
     let cancel = CancellationToken::new();
     let (req, run) = (request(), RunBudget::new());
     let started = tokio::time::Instant::now();
@@ -346,8 +355,8 @@ fn the_warned_set_stops_growing_at_its_cap() {
 }
 
 /// The authority over a resolver the test keeps, to count the exchanges.
-fn counted_authority() -> (Arc<FakeResolver>, Arc<dyn CommercialAuthority>) {
-    let resolver = Arc::new(FakeResolver::new(SERVICE, SELLER));
+fn counted_authority() -> (Arc<MockAuthNResolver>, Arc<dyn CommercialAuthority>) {
+    let resolver = fake_resolver(SERVICE, SELLER);
     let identity = CommercialIdentityConfig {
         seller_tenant_id: SELLER,
         client_id: "orders-gate".to_owned(),
@@ -381,7 +390,7 @@ async fn a_basket_on_one_revision_shares_one_exchange_current_and_resolve() {
             &CancellationToken::new(),
         )
         .await;
-    assert_eq!(resolver.exchanges(), 1);
+    assert_eq!(resolver.exchange_call_count(), 1);
     assert_eq!(pricing.currents(), 1);
     assert_eq!(pricing.resolves(), 1);
     // Two distinct SKUs across the basket, each read once.
@@ -414,7 +423,7 @@ async fn two_hundred_lines_on_two_revisions_resolve_twice_under_the_caps() {
             &CancellationToken::new(),
         )
         .await;
-    assert_eq!(resolver.exchanges(), 1);
+    assert_eq!(resolver.exchange_call_count(), 1);
     assert_eq!(pricing.currents(), 1);
     assert_eq!(pricing.resolves(), 2);
     assert_eq!(run.subrequests(GatePort::Resolve), 2);

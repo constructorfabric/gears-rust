@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use authn_resolver_sdk::{AuthNResolverPluginClient, AuthNResolverPluginSpecV1};
+use authn_resolver_sdk::{AuthNResolverPluginBackend, AuthNResolverPluginSpecV1};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use toolkit::client_hub::{ClientHub, ClientScope};
@@ -38,7 +38,7 @@ fn instance_id() -> String {
 }
 
 fn bound(hub: &ClientHub) -> bool {
-    hub.try_get_scoped::<dyn AuthNResolverPluginClient>(&ClientScope::gts_id(&instance_id()))
+    hub.try_get_scoped::<dyn AuthNResolverPluginBackend>(&ClientScope::gts_id(&instance_id()))
         .is_some()
 }
 

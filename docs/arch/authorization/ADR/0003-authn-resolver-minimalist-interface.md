@@ -6,7 +6,7 @@ decision-makers: Constructor Fabric Steering Committee
 
 # AuthN Resolver Minimalist Interface
 
-> **Amended:** `exchange_client_credentials` was added later to `AuthNResolverClient` and `AuthNResolverPluginClient` (`authn-resolver-sdk`, `api.rs` and `plugin_api.rs`) for service-to-service credential exchange. Token validation is still the single `authenticate` method described here.
+> **Amended:** `exchange_client_credentials` was added later to `AuthNResolverApi` and `AuthNResolverPluginBackend` (`authn-resolver-sdk`, `contract.rs`) for service-to-service credential exchange. Token validation is still the single `authenticate` method described here.
 
 ## Context and Problem Statement
 

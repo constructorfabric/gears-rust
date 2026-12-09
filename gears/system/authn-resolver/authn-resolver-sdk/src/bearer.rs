@@ -1,46 +1,56 @@
-//! Adapter from [`AuthNResolverClient`] to the transport-agnostic
+//! Adapter from [`AuthNResolverApi`] to the transport-agnostic
 //! [`BearerAuthenticator`] trait.
 //!
 //! The HTTP/gRPC middleware in `toolkit-http-middleware` depends only on
 //! [`BearerAuthenticator`] (owned by `toolkit-security`) so it need not know
-//! about the `AuthN` Resolver at all. This adapter is the concrete bridge,
-//! supplied at the gear/bootstrap layer (`cpt-cf-adr-two-plane-auth`): an
-//! out-of-process gear that wants tenant-plane authentication resolves the
-//! in-process [`AuthNResolverClient`] from its `ClientHub` and wraps it here.
+//! about the `AuthN` resolver at all. This adapter is the concrete bridge,
+//! supplied at the gear/bootstrap layer (`cpt-cf-adr-two-plane-auth`).
 //!
 //! # Example
 //!
 //! ```ignore
 //! use std::sync::Arc;
-//! use authn_resolver_sdk::{AuthNResolverClient, AuthNResolverBearerAuthenticator};
+//! use authn_resolver_sdk::{AuthNResolverApi, AuthNResolverBearerAuthenticator};
 //!
-//! let client: Arc<dyn AuthNResolverClient> = hub.get::<dyn AuthNResolverClient>()?;
-//! let authenticator = AuthNResolverBearerAuthenticator::new(client);
-//! // hand `authenticator` to the OoP bootstrap (wrapped in DynBearerAuthenticator)
+//! let api: Arc<dyn AuthNResolverApi> = hub.get::<dyn AuthNResolverApi>()?;
+//! let authenticator = AuthNResolverBearerAuthenticator::new(api);
+//! // or publish it for the OoP runtime: bearer::publish_bearer_authenticator(&hub)
 //! ```
 
 use std::future::Future;
 use std::sync::Arc;
 
-use toolkit_security::{AuthNError, BearerAuthenticator, SecurityContext};
+use secrecy::SecretString;
+use toolkit::ClientHub;
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_security::{
+    AuthNError, BearerAuthenticator, DynBearerAuthenticator, PlatformSecurityContext,
+    SecurityContext,
+};
 
-use crate::api::AuthNResolverClient;
-use crate::error::AuthNResolverError;
+use crate::contract::AuthNResolverApi;
+use crate::models::{AuthenticationOutcome, AuthenticationRequest};
 
-/// Wraps an [`AuthNResolverClient`] so it satisfies [`BearerAuthenticator`].
+/// The one text an unexpected failure carries across the trust boundary.
+const OTHER_FAILURE: &str = "authentication failed";
+
+/// Wraps an [`AuthNResolverApi`] so it satisfies [`BearerAuthenticator`].
 ///
-/// Every call performs a full re-validation of the token via the resolver
-/// (zero-trust; no trusted-peer fast path) and maps the resolver's rich error
-/// type into the coarse, transport-safe [`AuthNError`].
+/// Every call asks the resolver (reuse is decided below it, by the plugin and
+/// the SDK cache) and maps the answer onto the coarse [`AuthNError`]:
+/// `Rejected` → `InvalidToken`; `ServiceUnavailable` / `DeadlineExceeded` →
+/// `Unavailable`; anything else — including a workload rejection (`401` of the
+/// internal-token middleware) and an unusable success — → `Other` with a fixed
+/// text. A workload rejection never becomes "invalid user token".
 #[derive(Clone)]
 pub struct AuthNResolverBearerAuthenticator {
-    inner: Arc<dyn AuthNResolverClient>,
+    inner: Arc<dyn AuthNResolverApi>,
 }
 
 impl AuthNResolverBearerAuthenticator {
-    /// Create an adapter over the given resolver client.
+    /// An adapter over `inner`.
     #[must_use]
-    pub fn new(inner: Arc<dyn AuthNResolverClient>) -> Self {
+    pub fn new(inner: Arc<dyn AuthNResolverApi>) -> Self {
         Self { inner }
     }
 }
@@ -57,136 +67,73 @@ impl BearerAuthenticator for AuthNResolverBearerAuthenticator {
         &self,
         token: &str,
     ) -> impl Future<Output = Result<SecurityContext, AuthNError>> + Send {
-        // Clone into an owned future so the returned `impl Future` is `'static`
-        // + `Send` (the resolver client's own future is boxed by `async_trait`).
+        // Owned state so the returned future is `'static + Send`.
         let inner = Arc::clone(&self.inner);
-        let token = token.to_owned();
+        let presented = SecretString::from(token.to_owned());
         async move {
-            inner
-                .authenticate(&token)
+            let request = AuthenticationRequest::new(presented.clone());
+            match inner
+                .authenticate(PlatformSecurityContext::outbound_marker(), request)
                 .await
-                .map(|result| result.security_context)
-                .map_err(|err| map_error(&err))
+            {
+                Ok(AuthenticationOutcome::Authenticated(result)) => result
+                    .security_context(&presented)
+                    .map_err(|_| AuthNError::Other(OTHER_FAILURE.to_owned())),
+                Ok(AuthenticationOutcome::Rejected(_)) => Err(AuthNError::InvalidToken),
+                Err(err) => Err(map_error(&err)),
+            }
         }
     }
 }
 
-/// Map the resolver's error taxonomy onto the coarse [`AuthNError`] surfaced at
-/// the trust boundary. The message never carries the token or provider detail.
-fn map_error(err: &AuthNResolverError) -> AuthNError {
+/// Map a call failure onto [`AuthNError`]. Never carries the error's text.
+fn map_error(err: &CanonicalError) -> AuthNError {
     match err {
-        AuthNResolverError::Unauthorized(_) => AuthNError::InvalidToken,
-        AuthNResolverError::NoPluginAvailable | AuthNResolverError::ServiceUnavailable(_) => {
+        CanonicalError::ServiceUnavailable { .. } | CanonicalError::DeadlineExceeded { .. } => {
             AuthNError::Unavailable
         }
-        AuthNResolverError::TokenAcquisitionFailed(_) | AuthNResolverError::Internal(_) => {
-            AuthNError::Other("authentication failed".to_owned())
-        }
+        _ => AuthNError::Other(OTHER_FAILURE.to_owned()),
     }
+}
+
+/// Publish an [`AuthNResolverBearerAuthenticator`] over the `AuthNResolverApi`
+/// found in `hub` as the [`DynBearerAuthenticator`] of `hub`, unless one is
+/// already registered there (an explicitly supplied authenticator wins).
+///
+/// Returns `true` when it registered one.
+///
+/// # Errors
+///
+/// When `hub` holds no `AuthNResolverApi` and no `DynBearerAuthenticator`.
+pub fn publish_bearer_authenticator(hub: &ClientHub) -> anyhow::Result<bool> {
+    publish_bearer_authenticator_from(hub, hub)
+}
+
+/// Like [`publish_bearer_authenticator`], but takes the `AuthNResolverApi` from
+/// `source` (for example a gear's own Hub view, where a `consumes` proxy
+/// lives) and publishes into `target` (the process-wide Hub the `OoP` runtime
+/// reads after `start`).
+///
+/// # Errors
+///
+/// When `target` holds no `DynBearerAuthenticator` and `source` no
+/// `AuthNResolverApi`.
+pub fn publish_bearer_authenticator_from(
+    source: &ClientHub,
+    target: &ClientHub,
+) -> anyhow::Result<bool> {
+    if target.try_get::<DynBearerAuthenticator>().is_some() {
+        return Ok(false);
+    }
+    let api = source.get::<dyn AuthNResolverApi>().map_err(|e| {
+        anyhow::anyhow!("no AuthNResolverApi to publish a bearer authenticator: {e}")
+    })?;
+    let bridge = DynBearerAuthenticator::new(AuthNResolverBearerAuthenticator::new(api));
+    target.register::<DynBearerAuthenticator>(Arc::new(bridge));
+    Ok(true)
 }
 
 #[cfg(test)]
-mod tests {
-    use async_trait::async_trait;
-
-    use super::{
-        Arc, AuthNError, AuthNResolverBearerAuthenticator, AuthNResolverError, BearerAuthenticator,
-        map_error,
-    };
-    use crate::api::AuthNResolverClient;
-    use crate::models::{AuthenticationResult, ClientCredentialsRequest};
-    use toolkit_security::SecurityContext;
-
-    /// Fake resolver that either succeeds (echoing a marker into the context's
-    /// `subject_type`) or returns a configured error, so the adapter's mapping
-    /// and success paths can be exercised without a real gear.
-    struct FakeResolver {
-        outcome: Result<(), AuthNResolverError>,
-    }
-
-    #[async_trait]
-    impl AuthNResolverClient for FakeResolver {
-        async fn authenticate(
-            &self,
-            _bearer_token: &str,
-        ) -> Result<AuthenticationResult, AuthNResolverError> {
-            match &self.outcome {
-                Ok(()) => Ok(AuthenticationResult {
-                    security_context: SecurityContext::anonymous(),
-                }),
-                Err(err) => Err(clone_error(err)),
-            }
-        }
-
-        async fn exchange_client_credentials(
-            &self,
-            _request: &ClientCredentialsRequest,
-        ) -> Result<AuthenticationResult, AuthNResolverError> {
-            Err(AuthNResolverError::NoPluginAvailable)
-        }
-    }
-
-    fn clone_error(err: &AuthNResolverError) -> AuthNResolverError {
-        match err {
-            AuthNResolverError::Unauthorized(m) => AuthNResolverError::Unauthorized(m.clone()),
-            AuthNResolverError::NoPluginAvailable => AuthNResolverError::NoPluginAvailable,
-            AuthNResolverError::ServiceUnavailable(m) => {
-                AuthNResolverError::ServiceUnavailable(m.clone())
-            }
-            AuthNResolverError::TokenAcquisitionFailed(m) => {
-                AuthNResolverError::TokenAcquisitionFailed(m.clone())
-            }
-            AuthNResolverError::Internal(m) => AuthNResolverError::Internal(m.clone()),
-        }
-    }
-
-    #[tokio::test]
-    async fn adapter_forwards_success_context() {
-        let resolver =
-            AuthNResolverBearerAuthenticator::new(Arc::new(FakeResolver { outcome: Ok(()) }));
-        let ctx = resolver.authenticate("raw-token").await.expect("succeeds");
-        // The adapter forwards the resolver's context unchanged.
-        assert_eq!(ctx.subject_id(), SecurityContext::anonymous().subject_id());
-        assert!(ctx.bearer_token().is_none());
-    }
-
-    #[tokio::test]
-    async fn adapter_maps_unauthorized_to_invalid_token() {
-        let resolver = AuthNResolverBearerAuthenticator::new(Arc::new(FakeResolver {
-            outcome: Err(AuthNResolverError::Unauthorized("nope".to_owned())),
-        }));
-        let err = resolver.authenticate("t").await.expect_err("fails");
-        assert!(matches!(err, AuthNError::InvalidToken));
-    }
-
-    #[test]
-    fn map_error_covers_all_variants() {
-        assert!(matches!(
-            map_error(&AuthNResolverError::Unauthorized("x".to_owned())),
-            AuthNError::InvalidToken
-        ));
-        assert!(matches!(
-            map_error(&AuthNResolverError::NoPluginAvailable),
-            AuthNError::Unavailable
-        ));
-        assert!(matches!(
-            map_error(&AuthNResolverError::ServiceUnavailable("x".to_owned())),
-            AuthNError::Unavailable
-        ));
-        assert!(matches!(
-            map_error(&AuthNResolverError::TokenAcquisitionFailed("x".to_owned())),
-            AuthNError::Other(_)
-        ));
-        assert!(matches!(
-            map_error(&AuthNResolverError::Internal("x".to_owned())),
-            AuthNError::Other(_)
-        ));
-    }
-
-    #[test]
-    fn debug_is_non_exhaustive_and_hides_inner() {
-        let resolver =
-            AuthNResolverBearerAuthenticator::new(Arc::new(FakeResolver { outcome: Ok(()) }));
-        assert!(format!("{resolver:?}").contains("AuthNResolverBearerAuthenticator"));
-    }
-}
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "bearer_tests.rs"]
+mod bearer_tests;

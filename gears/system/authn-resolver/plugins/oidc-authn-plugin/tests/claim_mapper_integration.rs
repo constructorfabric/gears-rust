@@ -5,10 +5,10 @@
 //! These tests validate the externally visible behavior of `claim_mapper::map`
 //! against Story 3 acceptance criteria.
 
-use authn_resolver_sdk::AuthNResolverError;
 use oidc_authn_plugin::claim_mapper::{
     self, ClaimMapperConfig, ClaimMapperOptions, default_config,
 };
+use oidc_authn_plugin::domain::error::AuthNError;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -92,10 +92,7 @@ fn map_rejects_invalid_subject_id_with_unauthorized() {
     }));
 
     let err = claim_mapper::map(&input, &default_config(), &create_test_metrics());
-    assert!(matches!(
-        err,
-        Err(AuthNResolverError::Unauthorized(message)) if message == "invalid subject id"
-    ));
+    assert!(matches!(err, Err(AuthNError::InvalidSubject)));
 }
 
 #[test]
@@ -105,10 +102,7 @@ fn map_rejects_missing_tenant_id_with_unauthorized() {
     }));
 
     let err = claim_mapper::map(&input, &default_config(), &create_test_metrics());
-    assert!(matches!(
-        err,
-        Err(AuthNResolverError::Unauthorized(message)) if message == "missing claim"
-    ));
+    assert!(matches!(err, Err(AuthNError::MissingClaim(_))));
 }
 
 #[test]

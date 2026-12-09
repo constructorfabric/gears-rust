@@ -1,0 +1,194 @@
+//! Sanitised REST clients for [`AuthNResolverApi`] (SPEC §6.1, §6.2).
+//!
+//! The generated clients turn every failure (a canonical Problem from the
+//! resolver, a plaintext HTTP failure, a transport error) into a
+//! `CanonicalError` whose text may come from the peer. Before a caller (or the
+//! SDK cache) sees one, [`normalize`] rebuilds it with a fixed text per
+//! category, keeping only the category and `retry_after`: a secret echoed by
+//! a proxy or a misbehaving peer never reaches a log or a response.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use toolkit_canonical_errors::{CanonicalError, resource_error};
+use toolkit_contract::runtime::config::ClientConfig;
+use toolkit_contract::runtime::resolving::EndpointResolver;
+use toolkit_contract::wiring::ClientTuning;
+use toolkit_security::PlatformSecurityContext;
+
+use crate::contract::AuthNResolverApi;
+use crate::models::{
+    AuthenticationOutcome, AuthenticationRequest, ClientCredentialsOutcome,
+    ClientCredentialsRequest,
+};
+use crate::rest;
+
+/// Error scope of a failed call to the `AuthN` resolver, as a consumer sees it.
+#[resource_error(toolkit_gts::gts_id!("cf.core.authn_resolver.request.v1~"))]
+struct AuthNResolverCall;
+
+/// The fixed text of every normalised error.
+const CALL_FAILED: &str = "the AuthN resolver call failed";
+
+/// `err` rebuilt with a fixed text: only its category and `retry_after`
+/// survive.
+#[must_use]
+pub fn normalize(err: &CanonicalError) -> CanonicalError {
+    let retry_after = err.retry_after_seconds();
+    match err {
+        CanonicalError::Cancelled { .. } => AuthNResolverCall::cancelled().create(),
+        CanonicalError::InvalidArgument { .. } => AuthNResolverCall::invalid_argument()
+            .with_constraint("the AuthN resolver refused the request as invalid")
+            .create(),
+        CanonicalError::DeadlineExceeded { .. } => {
+            AuthNResolverCall::deadline_exceeded("the AuthN resolver did not answer in time")
+                .create()
+        }
+        CanonicalError::NotFound { .. } => AuthNResolverCall::not_found(CALL_FAILED)
+            .with_resource("authn-resolver")
+            .create(),
+        CanonicalError::AlreadyExists { .. } => AuthNResolverCall::already_exists(CALL_FAILED)
+            .with_resource("authn-resolver")
+            .create(),
+        CanonicalError::PermissionDenied { .. } => AuthNResolverCall::permission_denied()
+            .with_reason("AUTHN_RESOLVER_CALL_DENIED")
+            .create(),
+        CanonicalError::ResourceExhausted { .. } => {
+            let exhausted = AuthNResolverCall::resource_exhausted(CALL_FAILED)
+                .with_quota_violation("authn-resolver", CALL_FAILED);
+            match retry_after {
+                Some(seconds) => exhausted
+                    .with_quota_violation_retry_after_seconds(seconds)
+                    .create(),
+                None => exhausted.create(),
+            }
+        }
+        CanonicalError::FailedPrecondition { .. } => AuthNResolverCall::failed_precondition()
+            .with_precondition_violation("authn-resolver", CALL_FAILED, "STATE")
+            .create(),
+        CanonicalError::Aborted { .. } => AuthNResolverCall::aborted(CALL_FAILED)
+            .with_resource("authn-resolver")
+            .with_reason("AUTHN_RESOLVER_CALL_ABORTED")
+            .create(),
+        CanonicalError::OutOfRange { .. } => AuthNResolverCall::out_of_range(CALL_FAILED)
+            .with_field_violation("body", CALL_FAILED, "OUT_OF_RANGE")
+            .create(),
+        CanonicalError::Unimplemented { .. } => AuthNResolverCall::unimplemented(
+            "the AuthN plugin does not support this operation",
+        )
+        .create(),
+        CanonicalError::ServiceUnavailable { .. } => {
+            let unavailable =
+                CanonicalError::service_unavailable().with_detail("the AuthN resolver is unavailable");
+            match retry_after {
+                Some(seconds) => unavailable.with_retry_after_seconds(seconds).create(),
+                None => unavailable.create(),
+            }
+        }
+        CanonicalError::DataLoss { .. } => AuthNResolverCall::data_loss(CALL_FAILED)
+            .with_resource("authn-resolver")
+            .create(),
+        CanonicalError::Unauthenticated { .. } => CanonicalError::unauthenticated()
+            .with_reason("AUTHN_RESOLVER_CALL_UNAUTHENTICATED")
+            .create(),
+        CanonicalError::Unknown { .. } => AuthNResolverCall::unknown(CALL_FAILED).create(),
+        _ => CanonicalError::internal(CALL_FAILED).create(),
+    }
+}
+
+/// [`AuthNResolverApi`] over REST at a fixed endpoint, with every error
+/// normalised. Built by `#[toolkit::provides]` for a REST wiring.
+pub struct AuthNResolverApiRestClient {
+    inner: rest::AuthNResolverApiRestClient,
+}
+
+impl AuthNResolverApiRestClient {
+    /// A client for the endpoint in `config`.
+    ///
+    /// # Errors
+    ///
+    /// Whatever building the `toolkit-http` client returns.
+    pub fn new(config: ClientConfig) -> Result<Self, toolkit_http::HttpError> {
+        Ok(Self {
+            inner: rest::AuthNResolverApiRestClient::new(config)?,
+        })
+    }
+}
+
+#[async_trait]
+impl AuthNResolverApi for AuthNResolverApiRestClient {
+    async fn authenticate(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: AuthenticationRequest,
+    ) -> Result<AuthenticationOutcome, CanonicalError> {
+        self.inner
+            .authenticate(ctx, req)
+            .await
+            .map_err(|e| normalize(&e))
+    }
+
+    async fn exchange_client_credentials(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: ClientCredentialsRequest,
+    ) -> Result<ClientCredentialsOutcome, CanonicalError> {
+        self.inner
+            .exchange_client_credentials(ctx, req)
+            .await
+            .map_err(|e| normalize(&e))
+    }
+}
+
+/// [`AuthNResolverApi`] over REST on whichever `authn-resolver` the directory
+/// names, with every error normalised. Built by `#[toolkit::consumes]`.
+pub struct AuthNResolverApiRestResolvingClient {
+    inner: Arc<dyn AuthNResolverApi>,
+}
+
+impl AuthNResolverApiRestResolvingClient {
+    /// A client resolving `from_gear` through `resolver`, as
+    /// `#[toolkit::consumes]` builds it.
+    #[must_use]
+    pub fn new(
+        resolver: Arc<dyn EndpointResolver>,
+        from_gear: impl Into<String>,
+        tuning: ClientTuning,
+    ) -> Self {
+        Self {
+            inner: Arc::new(rest::AuthNResolverApiRestResolvingClient::new(
+                resolver, from_gear, tuning,
+            )),
+        }
+    }
+}
+
+#[async_trait]
+impl AuthNResolverApi for AuthNResolverApiRestResolvingClient {
+    async fn authenticate(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: AuthenticationRequest,
+    ) -> Result<AuthenticationOutcome, CanonicalError> {
+        self.inner
+            .authenticate(ctx, req)
+            .await
+            .map_err(|e| normalize(&e))
+    }
+
+    async fn exchange_client_credentials(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: ClientCredentialsRequest,
+    ) -> Result<ClientCredentialsOutcome, CanonicalError> {
+        self.inner
+            .exchange_client_credentials(ctx, req)
+            .await
+            .map_err(|e| normalize(&e))
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "rest_client_tests.rs"]
+mod rest_client_tests;

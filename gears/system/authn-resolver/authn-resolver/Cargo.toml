@@ -27,6 +27,10 @@ types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.7.1
 
 # ToolKit dependencies
 toolkit = { workspace = true }
+# `#[toolkit::provides]` wiring (`PolicyStack`) and contract IR.
+toolkit-contract = { workspace = true }
+# `gts_id!` for the resolver's own error scope.
+toolkit-gts = { workspace = true }
 toolkit-macros = { workspace = true }
 # Leaf crate for DynBearerAuthenticator (avoids depending on the bootstrap-gated toolkit runtime).
 toolkit-security = { workspace = true }
@@ -49,7 +53,14 @@ inventory = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-# `gts_id!` for the registry error scope the selection tests fail with.
-toolkit-gts = { workspace = true }
+# In-process integration: the static plugin gear beside the resolver gear on one Hub.
+static-authn-plugin = { workspace = true }
+toolkit = { workspace = true, features = ["test-support"] }
+tokio-util = { workspace = true }
+secrecy = { workspace = true }
+time = { workspace = true }
+authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", path = "../authn-resolver-sdk", features = ["test-util"] }
+tracing-test = { workspace = true }
+uuid = { workspace = true }
 types-registry-sdk = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

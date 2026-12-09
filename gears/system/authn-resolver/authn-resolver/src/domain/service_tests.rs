@@ -1,20 +1,21 @@
 //! Plugin selection over the platform catalogue.
 //!
-//! Each fake plugin refuses every token with its own name, so the error says which
-//! plugin the service selected.
+//! Each mock plugin accepts every token as a subject typed with its own name, so
+//! the answer says which plugin the service selected.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
+use authn_resolver_sdk::testing::MockAuthNResolver;
 use authn_resolver_sdk::{
-    AuthNResolverError, AuthNResolverPluginClient, AuthNResolverPluginSpecV1, AuthenticationResult,
-    ClientCredentialsRequest,
+    AuthNResolverPluginBackend, AuthNResolverPluginSpecV1, AuthenticationOutcome,
+    AuthenticationRequest, WireSecurityContext,
 };
 use toolkit::ClientHub;
 use toolkit::client_hub::ClientScope;
 use toolkit::gts::PluginV1;
 use toolkit_canonical_errors::CanonicalError;
+use toolkit_security::PlatformSecurityContext;
 use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
 
 use super::{DISCOVERY_BUDGET, Service};
@@ -24,22 +25,14 @@ use crate::domain::DomainError;
 #[toolkit_canonical_errors::resource_error(toolkit_gts::gts_id!("cf.core.types_registry.entity.v1~"))]
 struct Catalogue;
 
-struct Named(&'static str);
-
-#[async_trait]
-impl AuthNResolverPluginClient for Named {
-    async fn authenticate(&self, _token: &str) -> Result<AuthenticationResult, AuthNResolverError> {
-        Err(AuthNResolverError::Unauthorized(self.0.to_owned()))
-    }
-
-    async fn exchange_client_credentials(
-        &self,
-        _request: &ClientCredentialsRequest,
-    ) -> Result<AuthenticationResult, AuthNResolverError> {
-        Err(AuthNResolverError::TokenAcquisitionFailed(
-            self.0.to_owned(),
-        ))
-    }
+/// A plugin that accepts every token as a subject of type `name`.
+fn named(name: &'static str) -> Arc<MockAuthNResolver> {
+    let mock = Arc::new(MockAuthNResolver::new());
+    mock.authenticate_returns(Ok(MockAuthNResolver::authenticated(
+        WireSecurityContext::new(uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2), vec![])
+            .with_subject_type(name),
+    )));
+    mock
 }
 
 /// Publishes `segment` under `vendor`/`priority` in `registry`, and returns its id.
@@ -53,10 +46,7 @@ fn publish(registry: &MockTypesRegistry, segment: &str, vendor: &str, priority: 
 
 /// Binds a running plugin named `name` under the scope of `id`.
 fn run(hub: &ClientHub, id: &str, name: &'static str) {
-    hub.register_scoped::<dyn AuthNResolverPluginClient>(
-        ClientScope::gts_id(id),
-        Arc::new(Named(name)),
-    );
+    hub.register_scoped::<dyn AuthNResolverPluginBackend>(ClientScope::gts_id(id), named(name));
 }
 
 fn hub_with(registry: &Arc<MockTypesRegistry>) -> Arc<ClientHub> {
@@ -67,10 +57,19 @@ fn hub_with(registry: &Arc<MockTypesRegistry>) -> Arc<ClientHub> {
 
 /// The plugin `service` selected, by the name it refused the token with.
 async fn selected(service: &Service) -> Result<String, DomainError> {
-    match service.authenticate("token").await {
-        Err(DomainError::Unauthorized(name)) => Ok(name),
-        Err(other) => Err(other),
-        Ok(_) => panic!("a fake plugin never authenticates"),
+    let plugin = service.get_plugin().await?;
+    match plugin
+        .authenticate(
+            PlatformSecurityContext::outbound_marker(),
+            AuthenticationRequest::new("token"),
+        )
+        .await
+    {
+        Ok(AuthenticationOutcome::Authenticated(result)) => Ok(result
+            .security_context
+            .subject_type
+            .expect("a named plugin types its subject")),
+        other => panic!("a named plugin always authenticates: {other:?}"),
     }
 }
 
@@ -211,17 +210,17 @@ async fn registry_failures_are_outages_only_when_retryable() {
         let summary = format!("{error:?} -> {result:?}");
         let domain_outage = matches!(result, Err(DomainError::TypesRegistryUnavailable(_)));
         let domain_internal = matches!(result, Err(DomainError::Internal(_)));
-        let contract = result.err().map(AuthNResolverError::from);
+        let contract = result.err().map(DomainError::into_canonical);
         if outage {
             assert!(domain_outage, "{summary}");
             assert!(
-                matches!(contract, Some(AuthNResolverError::ServiceUnavailable(_))),
+                matches!(contract, Some(CanonicalError::ServiceUnavailable { .. })),
                 "{summary} -> {contract:?}"
             );
         } else {
             assert!(domain_internal, "{summary}");
             assert!(
-                matches!(contract, Some(AuthNResolverError::Internal(_))),
+                matches!(contract, Some(CanonicalError::Internal { .. })),
                 "{summary} -> {contract:?}"
             );
         }

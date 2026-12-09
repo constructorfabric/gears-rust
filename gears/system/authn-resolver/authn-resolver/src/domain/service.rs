@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use authn_resolver_sdk::{
-    AuthNResolverPluginClient, AuthNResolverPluginSpecV1, AuthenticationResult,
-    ClientCredentialsRequest,
+    AuthNResolverPluginBackend, AuthNResolverPluginSpecV1, AuthenticationOutcome,
+    AuthenticationRequest, ClientCredentialsOutcome, ClientCredentialsRequest, Rejection,
+    WireSecurityContext,
 };
 use toolkit::client_hub::{ClientHub, ClientScope};
 use toolkit::plugins::{GtsPluginSelector, choose_registered_plugin_instance, is_discovery_outage};
@@ -21,7 +22,7 @@ use types_registry_sdk::{
     GtsIdPattern, ListEntitiesRequest, PlatformTypesRegistryApi, PlatformTypesRegistryApiExt,
 };
 
-use super::error::DomainError;
+use super::error::{DomainError, normalize_backend_error};
 
 /// Throttle interval for unavailable plugin warnings.
 const UNAVAILABLE_LOG_THROTTLE: Duration = Duration::from_secs(10);
@@ -33,6 +34,10 @@ const DISCOVERY_BUDGET: Duration = Duration::from_secs(30);
 /// `AuthN` resolver service.
 ///
 /// Discovers plugins via types-registry and delegates authentication calls.
+/// Every answer is checked at this boundary, for both bindings: request
+/// fields are validated, backend errors are normalised
+/// ([`normalize_backend_error`]) and a success with a nil subject or tenant
+/// becomes `Internal`. Only categories and rejection reasons are logged.
 ///
 /// The selection is process-wide, so it is read on the platform plane: no tenant
 /// credential is needed — or available — to find the plugin that validates one.
@@ -57,7 +62,7 @@ impl Service {
     }
 
     /// Lazily resolves and returns the plugin client.
-    async fn get_plugin(&self) -> Result<Arc<dyn AuthNResolverPluginClient>, DomainError> {
+    async fn get_plugin(&self) -> Result<Arc<dyn AuthNResolverPluginBackend>, DomainError> {
         let instance_id = self
             .selector
             .get_or_init_with_timeout(
@@ -70,7 +75,7 @@ impl Service {
 
         if let Some(client) = self
             .hub
-            .try_get_scoped::<dyn AuthNResolverPluginClient>(&scope)
+            .try_get_scoped::<dyn AuthNResolverPluginBackend>(&scope)
         {
             Ok(client)
         } else {
@@ -114,7 +119,7 @@ impl Service {
 
         let gts_id = choose_registered_plugin_instance::<
             AuthNResolverPluginSpecV1,
-            dyn AuthNResolverPluginClient,
+            dyn AuthNResolverPluginBackend,
         >(
             &self.hub,
             &self.vendor,
@@ -127,40 +132,136 @@ impl Service {
         Ok(gts_id)
     }
 
-    /// Authenticate a bearer token via the selected plugin.
+    /// Validate a bearer token via the selected plugin.
     ///
     /// # Errors
     ///
-    /// - `Unauthorized` if the token is invalid
-    /// - Plugin resolution errors
-    #[tracing::instrument(skip_all)]
+    /// `InvalidArgument` for an empty token; `ServiceUnavailable` when no
+    /// plugin is available; a normalised backend error otherwise. A rejected
+    /// token is `Ok(Rejected)`.
+    #[tracing::instrument(skip_all, fields(fresh = req.fresh))]
     pub async fn authenticate(
         &self,
-        bearer_token: &str,
-    ) -> Result<AuthenticationResult, DomainError> {
-        let plugin = self.get_plugin().await?;
-        plugin
-            .authenticate(bearer_token)
-            .await
-            .map_err(DomainError::from)
+        ctx: PlatformSecurityContext,
+        req: AuthenticationRequest,
+    ) -> Result<AuthenticationOutcome, CanonicalError> {
+        const OP: &str = "authenticate";
+        if req.bearer_token.is_empty() {
+            return Err(refuse(
+                OP,
+                DomainError::EmptyField {
+                    field: "bearer_token",
+                },
+            ));
+        }
+        let plugin = self.get_plugin().await.map_err(|e| refuse(OP, e))?;
+        match plugin.authenticate(ctx, req).await {
+            Ok(AuthenticationOutcome::Authenticated(result)) => {
+                checked_identity(OP, &result.security_context)?;
+                Ok(AuthenticationOutcome::Authenticated(result))
+            }
+            Ok(AuthenticationOutcome::Rejected(rejection)) => {
+                log_rejection(OP, &rejection);
+                Ok(AuthenticationOutcome::Rejected(rejection))
+            }
+            Ok(_) => Err(unusable(OP)),
+            Err(err) => Err(backend_failure(OP, &err)),
+        }
     }
 
-    /// Exchange client credentials for a `SecurityContext` via the selected plugin.
+    /// Exchange client credentials via the selected plugin.
     ///
     /// # Errors
     ///
-    /// - `TokenAcquisitionFailed` if credentials are invalid
-    /// - Plugin resolution errors
-    #[tracing::instrument(skip_all, fields(client_id = %request.client_id))]
+    /// `InvalidArgument` for an empty `client_id` or `client_secret`;
+    /// `ServiceUnavailable` when no plugin is available; a normalised backend
+    /// error otherwise (`Unimplemented` when the plugin has no exchange).
+    /// Rejected credentials are `Ok(Rejected)`.
+    #[tracing::instrument(skip_all, fields(client_id = %req.client_id, fresh = req.fresh))]
     pub async fn exchange_client_credentials(
         &self,
-        request: &ClientCredentialsRequest,
-    ) -> Result<AuthenticationResult, DomainError> {
-        let plugin = self.get_plugin().await?;
-        plugin
-            .exchange_client_credentials(request)
-            .await
-            .map_err(DomainError::from)
+        ctx: PlatformSecurityContext,
+        req: ClientCredentialsRequest,
+    ) -> Result<ClientCredentialsOutcome, CanonicalError> {
+        const OP: &str = "exchange_client_credentials";
+        if req.client_id.trim().is_empty() {
+            return Err(refuse(OP, DomainError::EmptyField { field: "client_id" }));
+        }
+        if req.client_secret.is_empty() {
+            return Err(refuse(
+                OP,
+                DomainError::EmptyField {
+                    field: "client_secret",
+                },
+            ));
+        }
+        let plugin = self.get_plugin().await.map_err(|e| refuse(OP, e))?;
+        match plugin.exchange_client_credentials(ctx, req).await {
+            Ok(ClientCredentialsOutcome::Issued(result)) => {
+                checked_identity(OP, &result.security_context)?;
+                Ok(ClientCredentialsOutcome::Issued(result))
+            }
+            Ok(ClientCredentialsOutcome::Rejected(rejection)) => {
+                log_rejection(OP, &rejection);
+                Ok(ClientCredentialsOutcome::Rejected(rejection))
+            }
+            Ok(_) => Err(unusable(OP)),
+            Err(err) => Err(backend_failure(OP, &err)),
+        }
+    }
+}
+
+/// A refusal of the resolver itself, logged by category.
+fn refuse(operation: &'static str, err: DomainError) -> CanonicalError {
+    let canonical = err.into_canonical();
+    tracing::warn!(
+        operation,
+        category = canonical.title(),
+        "authn_resolver call failed"
+    );
+    canonical
+}
+
+/// A backend error, normalised and logged by category only.
+fn backend_failure(operation: &'static str, err: &CanonicalError) -> CanonicalError {
+    let normalized = normalize_backend_error(err);
+    tracing::warn!(
+        operation,
+        backend_category = err.title(),
+        category = normalized.title(),
+        "authn_resolver call failed"
+    );
+    normalized
+}
+
+/// A rejection: an answer, logged without the credential or any fingerprint.
+fn log_rejection(operation: &'static str, rejection: &Rejection) {
+    tracing::info!(
+        operation,
+        reason = rejection.reason.as_str(),
+        "authn_resolver rejected the credential"
+    );
+}
+
+/// A success the resolver cannot hand out.
+fn unusable(operation: &'static str) -> CanonicalError {
+    tracing::error!(
+        operation,
+        "authn_resolver: the plugin returned an unusable success"
+    );
+    CanonicalError::internal("the AuthN plugin returned an unusable result").create()
+}
+
+/// A success must name a subject and a tenant: a nil id is how an anonymous
+/// context is represented, and a success must never become anonymous.
+fn checked_identity(
+    operation: &'static str,
+    identity: &WireSecurityContext,
+) -> Result<(), CanonicalError> {
+    if identity.is_usable() {
+        Ok(())
+    } else {
+        Err(unusable(operation))
     }
 }
 
@@ -177,3 +278,8 @@ fn registry_failure(error: CanonicalError) -> DomainError {
 #[cfg(test)]
 #[path = "service_tests.rs"]
 mod service_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "boundary_tests.rs"]
+mod boundary_tests;

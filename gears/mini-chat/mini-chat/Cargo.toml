@@ -109,6 +109,8 @@ kube = { workspace = true, features = ["client", "rustls-tls", "aws-lc-rs"], opt
 k8s-openapi = { workspace = true, features = ["latest"], optional = true }
 
 [dev-dependencies]
+# The SDK mock stands in for the AuthN resolver in the provisioning-credential tests.
+authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", path = "../../system/authn-resolver/authn-resolver-sdk", features = ["test-util"] }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 chrono = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }

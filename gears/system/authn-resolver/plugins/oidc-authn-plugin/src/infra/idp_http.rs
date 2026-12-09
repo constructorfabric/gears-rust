@@ -105,9 +105,14 @@ impl IdpResponse {
 /// [`HttpClient`] plus the request timeout. toolkit-http applies that timeout
 /// only until the response headers arrive; here one deadline, set when the
 /// request is sent, covers the headers and [`read_json`](Self::read_json).
+///
+/// Token POSTs go through a second client built with
+/// [`no_redirects`](HttpClientBuilder::no_redirects): a `3xx` from the token
+/// endpoint is an answer, and its target never receives the client secret.
 #[derive(Clone)]
 pub struct IdpHttpClient {
     http: HttpClient,
+    token_http: HttpClient,
     request_timeout: Duration,
 }
 
@@ -155,34 +160,44 @@ impl IdpHttpClient {
         request_timeout: Duration,
         custom_ca_certificate_paths: &[String],
     ) -> Result<Self, IdpHttpClientError> {
-        let mut builder = Self::builder(request_timeout);
-        for path in custom_ca_certificate_paths {
-            let pem_bundle =
-                std::fs::read(path).map_err(|source| IdpHttpClientError::ReadBundle {
-                    path: path.clone(),
-                    source,
-                })?;
-            builder = builder
-                .add_root_certificates_pem(&pem_bundle)
-                .map_err(|source| IdpHttpClientError::ParseBundle {
-                    path: path.clone(),
-                    source,
-                })?;
-        }
-        let http = builder
-            .build()
-            .map_err(|source| IdpHttpClientError::Build {
+        let configured = |no_redirects: bool| -> Result<HttpClient, IdpHttpClientError> {
+            let mut builder = Self::builder(request_timeout);
+            if no_redirects {
+                builder = builder.no_redirects();
+            }
+            for path in custom_ca_certificate_paths {
+                let pem_bundle =
+                    std::fs::read(path).map_err(|source| IdpHttpClientError::ReadBundle {
+                        path: path.clone(),
+                        source,
+                    })?;
+                builder = builder
+                    .add_root_certificates_pem(&pem_bundle)
+                    .map_err(|source| IdpHttpClientError::ParseBundle {
+                        path: path.clone(),
+                        source,
+                    })?;
+            }
+            builder.build().map_err(|source| IdpHttpClientError::Build {
                 bundles: custom_ca_certificate_paths.to_vec(),
                 source,
-            })?;
-        Ok(Self::new(http, request_timeout))
+            })
+        };
+        Ok(Self::new(
+            configured(false)?,
+            configured(true)?,
+            request_timeout,
+        ))
     }
 
-    /// Wrap a client built from [`builder`](Self::builder) with the same timeout.
+    /// Wrap clients built from [`builder`](Self::builder) with the same
+    /// timeout: `http` for discovery and JWKS, `token_http` (built with
+    /// `no_redirects`) for token POSTs.
     #[must_use]
-    pub fn new(http: HttpClient, request_timeout: Duration) -> Self {
+    pub fn new(http: HttpClient, token_http: HttpClient, request_timeout: Duration) -> Self {
         Self {
             http,
+            token_http,
             request_timeout,
         }
     }
@@ -200,13 +215,18 @@ impl IdpHttpClient {
         reason = "test helper; the settings are fixed and build only fails on a broken TLS backend"
     )]
     pub fn insecure_for_tests_with_timeout(request_timeout: Duration) -> Self {
-        let http = Self::builder(request_timeout)
-            .transport(TransportSecurity::AllowInsecureHttp)
-            .tls_roots(TlsRootConfig::WebPki)
-            .outbound_proxy(OutboundProxy::None)
+        let builder = || {
+            Self::builder(request_timeout)
+                .transport(TransportSecurity::AllowInsecureHttp)
+                .tls_roots(TlsRootConfig::WebPki)
+                .outbound_proxy(OutboundProxy::None)
+        };
+        let http = builder().build().expect("test HTTP client should build");
+        let token_http = builder()
+            .no_redirects()
             .build()
             .expect("test HTTP client should build");
-        Self::new(http, request_timeout)
+        Self::new(http, token_http, request_timeout)
     }
 
     /// [`insecure_for_tests_with_timeout`](Self::insecure_for_tests_with_timeout)
@@ -222,13 +242,14 @@ impl IdpHttpClient {
         self.send(self.http.get(url.as_str())).await
     }
 
-    /// Send a POST request to `url` with a URL-encoded form body.
+    /// Send a POST request to `url` with a URL-encoded form body. Redirects
+    /// are not followed.
     pub(crate) async fn post_form(
         &self,
         url: &url::Url,
         form: &[(&str, &str)],
     ) -> Result<IdpResponse, HttpError> {
-        let request = self.http.post(url.as_str()).form(form)?;
+        let request = self.token_http.post(url.as_str()).form(form)?;
         self.send(request).await
     }
 
@@ -244,7 +265,17 @@ impl IdpHttpClient {
     where
         T: DeserializeOwned,
     {
-        let body = tokio::time::timeout_at(response.deadline, response.response.bytes())
+        let body = self.read_body(response).await?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// Read a response body of any status, by the deadline set when it was
+    /// sent and within the body size limit.
+    pub(crate) async fn read_body(
+        &self,
+        response: IdpResponse,
+    ) -> Result<Vec<u8>, ResponseBodyError> {
+        tokio::time::timeout_at(response.deadline, response.response.bytes())
             .await
             .map_err(|_| ResponseBodyError::Timeout(self.request_timeout))?
             .map_err(|error| match error {
@@ -252,8 +283,8 @@ impl IdpHttpClient {
                     ResponseBodyError::TooLarge { limit, actual }
                 }
                 other => ResponseBodyError::Read(other),
-            })?;
-        Ok(serde_json::from_slice(&body)?)
+            })
+            .map(|body| body.to_vec())
     }
 }
 

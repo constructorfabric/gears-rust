@@ -7,10 +7,12 @@ use std::{
 
 use crate::middleware::common;
 
-use authn_resolver_sdk::{AuthNResolverClient, AuthNResolverError};
+use authn_resolver_sdk::{AuthNResolverApi, AuthenticationOutcome, AuthenticationRequest};
+use secrecy::SecretString;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_gateway::ProxyRegistry;
-use toolkit_http_middleware::{admit_platform, retain_route_plane};
+use toolkit_http_middleware::{SecurityContextHttpError, admit_platform, retain_route_plane};
+use toolkit_security::PlatformSecurityContext;
 use toolkit_security::{RouteAuth, SecurityContext};
 
 /// Route matcher for a specific HTTP method (authenticated routes).
@@ -199,7 +201,7 @@ impl GatewayRoutePolicy {
 /// Shared state for the authentication middleware.
 #[derive(Clone)]
 pub struct AuthState {
-    pub authn_client: Arc<dyn AuthNResolverClient>,
+    pub authn_client: Arc<dyn AuthNResolverApi>,
     pub route_policy: GatewayRoutePolicy,
 }
 
@@ -347,37 +349,95 @@ pub async fn authn_middleware(
             req.extensions_mut().insert(SecurityContext::anonymous());
             next.run(req).await
         }
-        AuthRequirement::Required => {
-            let Some(token) = extract_bearer_token(req.headers()) else {
-                log_missing_bearer(req.method(), path.as_str());
-                // `instance` / `trace_id` are filled by the canonical
-                // error middleware (`toolkit::api::canonical_error_middleware`)
-                // on the way out — this middleware sits inside its layer.
-                let mut response = CanonicalError::unauthenticated()
-                    .with_reason("MISSING_BEARER")
-                    .create()
-                    .into_response();
-                // No bearer credentials were presented (RFC 6750 §3).
-                common::append_bearer_challenge(
-                    &mut response,
-                    common::BearerChallenge::NoCredentials,
-                );
-                return response;
-            };
-
-            match state.authn_client.authenticate(token).await {
-                Ok(result) => {
-                    log_auth_succeeded(req.method(), path.as_str(), &result.security_context);
-                    req.extensions_mut().insert(result.security_context);
-                    next.run(req).await
-                }
-                Err(err) => authn_error_to_response(&err),
-            }
-        }
+        AuthRequirement::Required => authenticate_required(&state, req, next, &path).await,
         // Only the internal token admits a platform caller; the bearer is never validated
         // here, and `route_plane_middleware` has already dropped it.
         AuthRequirement::Platform => next.run(req).await,
     }
+}
+
+/// Authenticate a route that requires a tenant bearer: the resolver's
+/// answer decides, a failure is never a success or anonymity.
+async fn authenticate_required(
+    state: &AuthState,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+    path: &str,
+) -> axum::response::Response {
+    // The receiving hop's own rule: exactly one `Authorization` field, the
+    // `Bearer` scheme, a non-empty token without whitespace. The proxy forwards
+    // a single effective bearer, so an ambiguous input must be refused here,
+    // before the resolver is called.
+    let presented = match toolkit_http_middleware::extract_bearer_http(req.headers()) {
+        Ok(presented) => presented,
+        Err(SecurityContextHttpError::MissingAuthHeader) => {
+            log_missing_bearer(req.method(), path);
+            return missing_bearer();
+        }
+        Err(_) => {
+            tracing::debug!(method = %req.method(), path, "authentication failed: malformed bearer");
+            return invalid_bearer();
+        }
+    };
+    let outcome = state
+        .authn_client
+        .authenticate(
+            PlatformSecurityContext::outbound_marker(),
+            AuthenticationRequest::new(presented.clone()),
+        )
+        .await;
+    match security_context_of(outcome, &presented) {
+        Ok(security_context) => {
+            log_auth_succeeded(req.method(), path, &security_context);
+            req.extensions_mut().insert(security_context);
+            next.run(req).await
+        }
+        Err(response) => *response,
+    }
+}
+
+/// The request's context from the resolver's answer, or the response that
+/// refuses the request.
+fn security_context_of(
+    outcome: Result<AuthenticationOutcome, CanonicalError>,
+    presented: &SecretString,
+) -> Result<SecurityContext, Box<axum::response::Response>> {
+    match outcome {
+        // The context's bearer is the effective one: the access token when
+        // the resolver returned one, else the presented token.
+        Ok(AuthenticationOutcome::Authenticated(result)) => {
+            result.security_context(presented).map_err(|_| {
+                tracing::error!("AuthN returned an unusable identity");
+                Box::new(infrastructure_failure())
+            })
+        }
+        Ok(AuthenticationOutcome::Rejected(rejection)) => {
+            tracing::debug!(
+                reason = rejection.reason.as_str(),
+                "AuthN rejected the bearer"
+            );
+            Err(Box::new(token_rejected()))
+        }
+        Ok(_) => {
+            tracing::error!("AuthN returned an unknown outcome");
+            Err(Box::new(infrastructure_failure()))
+        }
+        Err(err) => Err(Box::new(authn_error_to_response(&err))),
+    }
+}
+
+/// No bearer credentials were presented (RFC 6750 §3).
+///
+/// `instance` / `trace_id` are filled by the canonical error middleware
+/// (`toolkit::api::canonical_error_middleware`) on the way out — this
+/// middleware sits inside its layer.
+fn missing_bearer() -> axum::response::Response {
+    let mut response = CanonicalError::unauthenticated()
+        .with_reason("MISSING_BEARER")
+        .create()
+        .into_response();
+    common::append_bearer_challenge(&mut response, common::BearerChallenge::NoCredentials);
+    response
 }
 
 fn log_auth_skipped(method: &Method, path: &str) {
@@ -397,61 +457,53 @@ fn log_auth_succeeded(method: &Method, path: &str, security_context: &SecurityCo
     );
 }
 
-/// Convert `AuthNResolverError` to a canonical Problem Details response.
+/// A presented token the resolver rejected (RFC 6750 §3).
 ///
 /// `instance` / `trace_id` are filled by the canonical error middleware
 /// (`toolkit::api::canonical_error_middleware`) on the way out — this
 /// middleware sits inside its layer.
-fn authn_error_to_response(err: &AuthNResolverError) -> axum::response::Response {
-    log_authn_error(err);
+fn token_rejected() -> axum::response::Response {
+    let mut response = CanonicalError::unauthenticated()
+        .with_reason("AUTHN_FAILED")
+        .create()
+        .into_response();
+    common::append_bearer_challenge(&mut response, common::BearerChallenge::InvalidToken);
+    response
+}
+
+/// A malformed `Authorization` input: duplicate fields, another scheme, an
+/// empty token or whitespace inside it (RFC 6750 §3.1 `invalid_token`).
+fn invalid_bearer() -> axum::response::Response {
+    let mut response = CanonicalError::unauthenticated()
+        .with_reason("INVALID_BEARER")
+        .create()
+        .into_response();
+    common::append_bearer_challenge(&mut response, common::BearerChallenge::InvalidToken);
+    response
+}
+
+fn infrastructure_failure() -> axum::response::Response {
+    CanonicalError::internal("authentication infrastructure failure")
+        .create()
+        .into_response()
+}
+
+/// Map a resolver call failure. Only the category is logged: a failure never
+/// becomes a token rejection, and its text never reaches the client.
+fn authn_error_to_response(err: &CanonicalError) -> axum::response::Response {
     match err {
-        AuthNResolverError::Unauthorized(_) => {
-            // A token was presented but rejected (RFC 6750 §3).
-            let mut response = CanonicalError::unauthenticated()
-                .with_reason("AUTHN_FAILED")
-                .create()
-                .into_response();
-            common::append_bearer_challenge(&mut response, common::BearerChallenge::InvalidToken);
-            response
-        }
-        AuthNResolverError::NoPluginAvailable | AuthNResolverError::ServiceUnavailable(_) => {
+        CanonicalError::ServiceUnavailable { .. } | CanonicalError::DeadlineExceeded { .. } => {
+            tracing::error!(category = err.title(), "AuthN unavailable");
             CanonicalError::service_unavailable()
                 .with_retry_after_seconds(5)
                 .create()
                 .into_response()
         }
-        AuthNResolverError::TokenAcquisitionFailed(_) | AuthNResolverError::Internal(_) => {
-            CanonicalError::internal("authentication infrastructure failure")
-                .create()
-                .into_response()
+        _ => {
+            tracing::error!(category = err.title(), "AuthN call failed");
+            infrastructure_failure()
         }
     }
-}
-
-/// Log authentication errors at appropriate levels.
-///
-/// Cognitive complexity is inflated by tracing macro expansion.
-#[allow(clippy::cognitive_complexity)]
-fn log_authn_error(err: &AuthNResolverError) {
-    match err {
-        AuthNResolverError::Unauthorized(msg) => tracing::debug!("AuthN rejected: {msg}"),
-        AuthNResolverError::NoPluginAvailable => tracing::error!("No AuthN plugin available"),
-        AuthNResolverError::ServiceUnavailable(msg) => {
-            tracing::error!("AuthN service unavailable: {msg}");
-        }
-        AuthNResolverError::TokenAcquisitionFailed(msg) => {
-            tracing::error!("AuthN token acquisition failed: {msg}");
-        }
-        AuthNResolverError::Internal(msg) => tracing::error!("AuthN internal error: {msg}"),
-    }
-}
-
-/// Extract Bearer token from Authorization header
-fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
-    headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").map(str::trim))
 }
 
 /// Check if this is a CORS preflight request

@@ -91,6 +91,8 @@ account-management-sdk = { workspace = true }
 futures-util = { workspace = true }
 
 [dev-dependencies]
+# The SDK mock replaces the hand-written resolver doubles in the step-up tests.
+authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", path = "../../system/authn-resolver/authn-resolver-sdk", features = ["test-util"] }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 serde_json = { workspace = true }
 # The manifest admission test boots the real types registry under the host

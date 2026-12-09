@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use authn_resolver_sdk::AuthNResolverClient;
+use authn_resolver_sdk::{AuthNResolverApi, AuthenticationOutcome, AuthenticationRequest};
 use clap::{Parser, Subcommand};
 use credstore_sdk::{
     CredStoreClientV1, CredStoreError, SecretRef, SecretValue, SharingMode, WritePrecondition,
@@ -480,15 +480,31 @@ impl Runtime {
         })
     }
 
+    /// The CLI runs its own `HostRuntime`, so the resolver is taken from the process hub, where
+    /// the in-process resolver publishes it.
     async fn authenticate(&self, platform_token: &str) -> Result<SecurityContext> {
         let authn = self
-            .wait_for(ClientHub::try_get::<dyn AuthNResolverClient>)
+            .wait_for(ClientHub::try_get::<dyn AuthNResolverApi>)
             .await?;
-        let result = authn
-            .authenticate(platform_token)
+        let request = AuthenticationRequest::new(platform_token);
+        let presented = request.bearer_token.clone();
+        let outcome = authn
+            .authenticate(
+                toolkit_security::PlatformSecurityContext::outbound_marker(),
+                request,
+            )
             .await
-            .map_err(|e| anyhow!("the platform token was refused: {e}"))?;
-        Ok(result.security_context)
+            .map_err(|e| anyhow!("the platform token could not be checked: {}", e.title()))?;
+        match outcome {
+            AuthenticationOutcome::Authenticated(result) => result
+                .security_context(presented.as_secret())
+                .map_err(|e| anyhow!("the platform token was refused: {}", e.title())),
+            AuthenticationOutcome::Rejected(rejection) => Err(anyhow!(
+                "the platform token was refused ({})",
+                rejection.reason.as_str()
+            )),
+            _ => Err(anyhow!("the platform token was refused")),
+        }
     }
 
     async fn service(&self) -> Result<Arc<Service>> {
