@@ -9,6 +9,296 @@ release-plz updates this file in the Release PR.
 
 ## [Unreleased]
 
+## [0.1.7](https://github.com/constructorfabric/gears-rust/compare/cf-gears-le-issue-admission-plugin-v0.1.6...cf-gears-le-issue-admission-plugin-v0.1.7) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.2.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-le-default-evaluator-v0.2.2...cf-gears-le-default-evaluator-v0.2.3) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.3.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-license-enforcement-v0.3.2...cf-gears-license-enforcement-v0.3.3) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.3.4](https://github.com/constructorfabric/gears-rust/compare/cf-gears-license-enforcement-sdk-v0.3.3...cf-gears-license-enforcement-sdk-v0.3.4) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.3.5](https://github.com/constructorfabric/gears-rust/compare/cf-gears-llm-gateway-sdk-v0.3.4...cf-gears-llm-gateway-sdk-v0.3.5) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.2.9](https://github.com/constructorfabric/gears-rust/compare/cf-gears-noop-usage-collector-plugin-v0.2.8...cf-gears-noop-usage-collector-plugin-v0.2.9) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.2.6](https://github.com/constructorfabric/gears-rust/compare/cf-gears-firebase-authn-plugin-v0.2.5...cf-gears-firebase-authn-plugin-v0.2.6) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.2.10](https://github.com/constructorfabric/gears-rust/compare/cf-gears-keycloak-idp-plugin-v0.2.9...cf-gears-keycloak-idp-plugin-v0.2.10) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.1.10](https://github.com/constructorfabric/gears-rust/compare/cf-gears-flight-control-v0.1.9...cf-gears-flight-control-v0.1.10) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.6.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-oidc-authn-plugin-v0.6.2...cf-gears-oidc-authn-plugin-v0.6.3) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+- derive PartialEq for compared types, drop Debug and JSON equality workarounds (by @fluiderson) - #6189
+
+### Contributors
+
+* @github-actions[bot]
+* @fluiderson
+
+## [0.3.18](https://github.com/constructorfabric/gears-rust/compare/cf-gears-cluster-conformance-v0.3.17...cf-gears-cluster-conformance-v0.3.18) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.1.31](https://github.com/constructorfabric/gears-rust/compare/cf-gears-tr-authz-plugin-v0.1.30...cf-gears-tr-authz-plugin-v0.1.31) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.4.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-timescaledb-usage-collector-plugin-v0.4.2...cf-gears-timescaledb-usage-collector-plugin-v0.4.3) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+- derive PartialEq for compared types, drop Debug and JSON equality workarounds (by @fluiderson) - #6189
+
+### Contributors
+
+* @github-actions[bot]
+* @fluiderson
+
+## [0.2.5](https://github.com/constructorfabric/gears-rust/compare/cf-gears-static-tr-plugin-v0.2.4...cf-gears-static-tr-plugin-v0.2.5) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.2.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-static-license-plugin-v0.2.2...cf-gears-static-license-plugin-v0.2.3) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.1.28](https://github.com/constructorfabric/gears-rust/compare/cf-gears-static-idp-plugin-v0.1.27...cf-gears-static-idp-plugin-v0.1.28) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.2.25](https://github.com/constructorfabric/gears-rust/compare/cf-gears-static-credstore-plugin-v0.2.24...cf-gears-static-credstore-plugin-v0.2.25) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.2.5](https://github.com/constructorfabric/gears-rust/compare/cf-gears-static-authz-plugin-v0.2.4...cf-gears-static-authz-plugin-v0.2.5) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+- derive PartialEq for compared types, drop Debug and JSON equality workarounds (by @fluiderson) - #6189
+
+### Contributors
+
+* @github-actions[bot]
+* @fluiderson
+
+## [0.4.5](https://github.com/constructorfabric/gears-rust/compare/cf-gears-static-authn-plugin-v0.4.4...cf-gears-static-authn-plugin-v0.4.5) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.1.50](https://github.com/constructorfabric/gears-rust/compare/cf-gears-single-tenant-tr-plugin-v0.1.49...cf-gears-single-tenant-tr-plugin-v0.1.50) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.4.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-simple-user-settings-v0.4.2...cf-gears-simple-user-settings-v0.4.3) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.2.9](https://github.com/constructorfabric/gears-rust/compare/cf-gears-simple-user-settings-sdk-v0.2.8...cf-gears-simple-user-settings-sdk-v0.2.9) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.4.7](https://github.com/constructorfabric/gears-rust/compare/cf-gears-settings-service-v0.4.6...cf-gears-settings-service-v0.4.7) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+- derive PartialEq for compared types, drop Debug and JSON equality workarounds (by @fluiderson) - #6189
+
+### Contributors
+
+* @github-actions[bot]
+* @fluiderson
+
+## [0.4.6](https://github.com/constructorfabric/gears-rust/compare/cf-gears-service-discovery-v0.4.5...cf-gears-service-discovery-v0.4.6) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.3.2](https://github.com/constructorfabric/gears-rust/compare/cf-gears-rg-tr-plugin-v0.3.1...cf-gears-rg-tr-plugin-v0.3.2) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.1.1](https://github.com/constructorfabric/gears-rust/compare/cf-gears-quota-resolver-v0.1.0...cf-gears-quota-resolver-v0.1.1) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+- derive PartialEq for compared types, drop Debug and JSON equality workarounds (by @fluiderson) - #6189
+
+### Contributors
+
+* @github-actions[bot]
+* @fluiderson
+
+## [0.4.6](https://github.com/constructorfabric/gears-rust/compare/cf-gears-quota-enforcement-storage-plugin-v0.4.5...cf-gears-quota-enforcement-storage-plugin-v0.4.6) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
+## [0.6.3](https://github.com/constructorfabric/gears-rust/compare/cf-gears-quota-enforcement-v0.6.2...cf-gears-quota-enforcement-v0.6.3) - 2026-12-09
+
+### Other
+
+- release (by @github-actions[bot]) - #6256
+
+### Contributors
+
+* @github-actions[bot]
+
 ## [0.3.18](https://github.com/constructorfabric/gears-rust/compare/cf-gears-cluster-conformance-v0.3.17...cf-gears-cluster-conformance-v0.3.18) - 2026-12-09
 
 ### Other
