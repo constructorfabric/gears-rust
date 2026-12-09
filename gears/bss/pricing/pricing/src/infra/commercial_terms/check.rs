@@ -28,7 +28,9 @@ use crate::{
     },
 };
 use bss_pricing_sdk::{
-    acceptance::{AcceptanceReceipt, CommandMeta, CommercialReason as R, NewSaleQuery},
+    acceptance::{
+        AcceptanceReceipt, AcceptedPlanLabel, CommandMeta, CommercialReason as R, NewSaleQuery,
+    },
     digest::{request_digest, selected_bindings_digest, terms_digest},
     read::AcceptedBinding,
 };
@@ -326,6 +328,7 @@ async fn commit(
     if r.query.start_at >= hold_until {
         return Err(CanonicalError::from(R::ActivationOutsideAcceptedWindow).into());
     }
+    // The generation was rechecked above, plan row included, so this is the name at commit.
     let receipt = AcceptanceReceipt {
         acceptance_id: Uuid::now_v7(),
         request_digest: r.digest,
@@ -334,6 +337,11 @@ async fn commit(
         accepted_at: now,
         hold_until,
         bindings: bindings.clone(),
+        plan_label: Some(AcceptedPlanLabel {
+            code: snapshot.generation.plan.code.clone(),
+            name: snapshot.generation.plan.name.clone(),
+            revision_no: snapshot.revision.rev_no,
+        }),
     };
     let row = acceptance_repo::from_receipt(&receipt, r.key.caller_id)?;
     let winner = acceptance_repo::insert_or_get(tx, &r.scope, row).await?;
