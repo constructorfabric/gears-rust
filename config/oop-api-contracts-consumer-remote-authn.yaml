@@ -1,0 +1,43 @@
+# Local multi-process: an api-contracts-consumer worker WITHOUT a local AuthN resolver.
+#
+# Run:
+#   TOOLKIT_DIRECTORY_ENDPOINT=http://127.0.0.1:50051 \
+#     cargo run -p cf-api-contracts-consumer --features oop_remote_authn \
+#       --bin api-contracts-consumer-remote-authn-oop \
+#       -- --config config/oop-api-contracts-consumer-remote-authn.yaml
+#
+# The binary links no authn-resolver and no plugin. Its bridge gear consumes
+# AuthNResolverApi from `authn-resolver` (resolved in the directory: the dedicated
+# resolver of config/oop-authn-resolver.yaml) and publishes the tenant bearer
+# authenticator over it, so every bearer reaching this worker is checked by the
+# remote resolver. `GET /api-contracts-consumer/v1/whoami` answers the subject and
+# tenant this worker's own SecurityContext carries.
+#
+# internal_auth matches the resolver's: the OoP bootstrap takes the outbound workload
+# credential (X-ToolKit-Internal-Token) from it.
+# Used by the authn-resolver e2e suite (testing/e2e/suites/authn_resolver).
+
+server:
+  home_dir: "~/.cf-gears-api-contracts-consumer-remote-authn"
+
+logging:
+  default:
+    console_level: info
+    file: "logs/oop-api-contracts-consumer-remote-authn.log"
+    file_level: info
+
+oop_http:
+  listen_addr: "127.0.0.1:9096"
+  advertise_uri: "http://127.0.0.1:9096"
+  allow_loopback_advertise: true
+  internal_auth:
+    provider: shared_secret
+    secret: "authn-e2e-internal-token"
+    peer_name: "authn-e2e-peer"
+
+gears:
+  api-contracts-consumer:
+    config: {}
+
+  authn-bridge:
+    config: {}

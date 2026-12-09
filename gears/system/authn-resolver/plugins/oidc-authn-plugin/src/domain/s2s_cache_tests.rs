@@ -136,7 +136,7 @@ async fn a_plain_call_before_the_refresh_point_is_a_hit_with_the_remainder() {
     tokio::time::advance(Duration::from_secs(600)).await;
     let second = call(&cache, &request(), &loader).await.unwrap();
 
-    assert_eq!(token(&second), "t1");
+    assert!(token(&second) == "t1", "the credential is the expected one");
     assert_eq!(max_age(&second), Some(Duration::from_mins(50)));
     assert_eq!(loader.runs(), 1);
 }
@@ -171,7 +171,7 @@ async fn a_zero_ttl_stores_nothing_and_answers_no_store() {
     let second = call(&cache, &request(), &loader).await.unwrap();
 
     assert_eq!(max_age(&first), None);
-    assert_eq!(token(&second), "t2");
+    assert!(token(&second) == "t2", "the credential is the expected one");
     assert_eq!(loader.runs(), 2);
 }
 
@@ -190,11 +190,17 @@ async fn past_the_refresh_point_concurrent_plain_calls_share_one_replacement() {
         call(&cache, &request(), &held).await
     },);
 
-    assert_eq!(token(&a.unwrap()), "t2");
-    assert_eq!(token(&b.unwrap()), "t2");
+    assert!(
+        token(&a.unwrap()) == "t2",
+        "the credential is the expected one"
+    );
+    assert!(
+        token(&b.unwrap()) == "t2",
+        "the credential is the expected one"
+    );
     assert_eq!(held.runs(), 1, "one POST for both plain callers");
     let after = call(&cache, &request(), &loader).await.unwrap();
-    assert_eq!(token(&after), "t2", "the replacement is stored");
+    assert!(token(&after) == "t2", "the replacement is stored");
     assert_eq!(max_age(&after), Some(HOUR));
 }
 
@@ -210,22 +216,23 @@ async fn a_failed_replacement_serves_the_live_entry_and_keeps_it() {
     tokio::time::advance(HOUR.mul_f64(0.8)).await;
 
     let during_outage = call(&cache, &request(), &loader).await.unwrap();
-    assert_eq!(token(&during_outage), "t1");
+    assert!(
+        token(&during_outage) == "t1",
+        "the credential is the expected one"
+    );
     assert_eq!(max_age(&during_outage), Some(HOUR.mul_f64(0.2)));
 
     let within_backoff = call(&cache, &request(), &loader).await.unwrap();
-    assert_eq!(
-        token(&within_backoff),
-        "t1",
+    assert!(
+        token(&within_backoff) == "t1",
         "served without a new issuance"
     );
     assert_eq!(loader.runs(), 2);
 
     tokio::time::advance(REFRESH_RETRY_BACKOFF).await;
     let recovered = call(&cache, &request(), &loader).await.unwrap();
-    assert_eq!(
-        token(&recovered),
-        "t2",
+    assert!(
+        token(&recovered) == "t2",
         "after the backoff a plain call issues again"
     );
     assert_eq!(loader.runs(), 3);
@@ -251,10 +258,9 @@ async fn a_forced_call_never_completes_from_the_entry() {
         .await
         .unwrap();
 
-    assert_eq!(token(&forced), "t2");
-    assert_eq!(
-        token(&call(&cache, &request(), &loader).await.unwrap()),
-        "t2",
+    assert!(token(&forced) == "t2", "the credential is the expected one");
+    assert!(
+        token(&call(&cache, &request(), &loader).await.unwrap()) == "t2",
         "the forced result replaces the entry"
     );
 }
@@ -284,7 +290,10 @@ async fn a_conditional_call_gets_a_differing_entry_without_issuing() {
     let conditional = request().after_rejection(WireSecret::from("older"));
     let outcome = call(&cache, &conditional, &loader).await.unwrap();
 
-    assert_eq!(token(&outcome), "t1");
+    assert!(
+        token(&outcome) == "t1",
+        "the credential is the expected one"
+    );
     assert_eq!(loader.runs(), 1);
 }
 
@@ -297,10 +306,13 @@ async fn a_conditional_call_with_the_stored_token_issues_a_replacement() {
     let conditional = request().after_rejection(WireSecret::from("t1"));
     let outcome = call(&cache, &conditional, &loader).await.unwrap();
 
-    assert_eq!(token(&outcome), "t2");
-    assert_eq!(
-        token(&call(&cache, &request(), &loader).await.unwrap()),
-        "t2"
+    assert!(
+        token(&outcome) == "t2",
+        "the credential is the expected one"
+    );
+    assert!(
+        token(&call(&cache, &request(), &loader).await.unwrap()) == "t2",
+        "the credential is the expected one"
     );
 }
 
@@ -319,7 +331,7 @@ async fn a_forced_failure_removes_the_entry_it_replaced() {
         .unwrap_err();
     let next = call(&cache, &request(), &loader).await.unwrap();
 
-    assert_eq!(token(&next), "t2", "the old entry was not served again");
+    assert!(token(&next) == "t2", "the old entry was not served again");
 }
 
 #[tokio::test(start_paused = true)]
@@ -341,7 +353,7 @@ async fn a_rejection_removes_the_replaced_entry_and_is_answered() {
         rejected,
         ClientCredentialsOutcome::Rejected(rejection) if rejection.reason == RejectionReason::InvalidClient
     ));
-    assert_eq!(token(&next), "t2");
+    assert!(token(&next) == "t2", "the credential is the expected one");
 }
 
 #[tokio::test(start_paused = true)]
@@ -372,9 +384,9 @@ async fn a_late_failure_never_removes_a_newer_entry() {
         .inner
         .complete(&key, &flight, replaced, Err(unavailable()));
 
-    assert_eq!(
-        token(&call(&cache, &request(), &loader).await.unwrap()),
-        "t2"
+    assert!(
+        token(&call(&cache, &request(), &loader).await.unwrap()) == "t2",
+        "the credential is the expected one"
     );
 }
 
@@ -389,7 +401,10 @@ async fn a_cancelled_caller_does_not_cancel_the_shared_issuance() {
     held.release();
     let outcome = call(&cache, &request(), &held).await.unwrap();
 
-    assert_eq!(token(&outcome), "t1");
+    assert!(
+        token(&outcome) == "t1",
+        "the credential is the expected one"
+    );
     assert_eq!(
         held.runs(),
         1,
@@ -406,7 +421,10 @@ async fn different_secrets_are_different_keys() {
     let other = ClientCredentialsRequest::new("svc", "rotated");
     let outcome = call(&cache, &other, &loader).await.unwrap();
 
-    assert_eq!(token(&outcome), "t2");
+    assert!(
+        token(&outcome) == "t2",
+        "the credential is the expected one"
+    );
 }
 
 #[test]
@@ -499,7 +517,7 @@ async fn a_forward_wall_clock_correction_ends_a_stored_entry() {
     let replacement = Loader::new(vec![Ok(expiring("t2", HOUR, &wall))]);
     let outcome = call(&cache, &request(), &replacement).await.unwrap();
 
-    assert_eq!(token(&outcome), "t2", "the expired entry is not served");
+    assert!(token(&outcome) == "t2", "the expired entry is not served");
     assert_eq!(replacement.runs(), 1);
 }
 
@@ -563,7 +581,10 @@ async fn a_panicking_issuance_is_internal_and_the_next_call_issues_again() {
     let loader = Loader::new(vec![Ok(issued("t1", HOUR))]);
     let outcome = call(&cache, &request(), &loader).await.unwrap();
 
-    assert_eq!(token(&outcome), "t1");
+    assert!(
+        token(&outcome) == "t1",
+        "the credential is the expected one"
+    );
     assert_eq!(loader.runs(), 1);
 }
 
@@ -591,14 +612,13 @@ async fn an_already_expired_replacement_never_displaces_the_live_entry() {
         .await
         .unwrap();
 
-    assert_eq!(
-        token(&outcome),
-        "t1",
+    assert!(
+        token(&outcome) == "t1",
         "the plain caller gets the live entry"
     );
     let unused = Loader::new(vec![]);
     let next = call(&cache, &request(), &unused).await.unwrap();
-    assert_eq!(token(&next), "t1", "the live entry is still stored");
+    assert!(token(&next) == "t1", "the live entry is still stored");
     assert_eq!(unused.runs(), 0);
 }
 
@@ -614,7 +634,7 @@ async fn a_miss_for_other_credentials_never_displaces_a_stored_token() {
     assert!(matches!(rejected, ClientCredentialsOutcome::Rejected(_)));
 
     let again = call(&cache, &request(), &a).await.unwrap();
-    assert_eq!(token(&again), "ta");
+    assert!(token(&again) == "ta", "the credential is the expected one");
     assert_eq!(a.runs(), 1, "served without another issuance");
 }
 
@@ -634,7 +654,7 @@ async fn repeated_failed_refreshes_are_bounded_by_the_backoff() {
 
     for _ in 0..20 {
         let served = call(&cache, &request(), &loader).await.unwrap();
-        assert_eq!(token(&served), "t1");
+        assert!(token(&served) == "t1", "the credential is the expected one");
     }
     assert_eq!(loader.runs(), 2, "one replacement attempt per backoff");
 
@@ -720,7 +740,10 @@ async fn delayed_waiter_after(
 #[tokio::test(start_paused = true)]
 async fn a_delayed_waiter_falls_back_to_the_replaced_entry_that_still_holds() {
     let outcome = delayed_waiter_after(false).await.unwrap();
-    assert_eq!(token(&outcome), "t1");
+    assert!(
+        token(&outcome) == "t1",
+        "the credential is the expected one"
+    );
 }
 
 #[tokio::test(start_paused = true)]

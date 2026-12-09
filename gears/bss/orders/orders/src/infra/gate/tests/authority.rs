@@ -51,9 +51,8 @@ async fn service_context_is_the_exchanged_principal_of_the_configured_seller() {
         calls[0].scopes.as_ref().map(|s| s.as_slice().to_vec()),
         Some(vec!["pricing.read".to_owned()])
     );
-    assert_eq!(
-        ctx.bearer_token().map(secrecy::ExposeSecret::expose_secret),
-        Some("service-token"),
+    assert!(
+        ctx.bearer_token().map(secrecy::ExposeSecret::expose_secret) == Some("service-token"),
         "the issued token is the context's bearer"
     );
 }

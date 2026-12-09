@@ -25,10 +25,16 @@ async fn a_success_carries_the_presented_bearer() {
     mock.authenticate_returns(Ok(MockAuthNResolver::authenticated(identity())));
     let ctx = adapter(&mock).authenticate("presented").await.unwrap();
     assert_eq!(ctx.subject_id(), Uuid::from_u128(1));
-    assert_eq!(ctx.bearer_token().unwrap().expose_secret(), "presented");
+    assert!(
+        ctx.bearer_token().unwrap().expose_secret() == "presented",
+        "the credential is the expected one"
+    );
     let calls = mock.authenticate_calls();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].bearer_token.expose_secret(), "presented");
+    assert!(
+        calls[0].bearer_token.expose_secret() == "presented",
+        "the credential is the expected one"
+    );
     assert!(!calls[0].fresh);
 }
 
@@ -39,7 +45,10 @@ async fn an_exchanged_access_token_replaces_the_presented_bearer() {
         AuthenticationResult::new(identity(), CachePolicy::NoStore).with_access_token("exchanged"),
     )));
     let ctx = adapter(&mock).authenticate("presented").await.unwrap();
-    assert_eq!(ctx.bearer_token().unwrap().expose_secret(), "exchanged");
+    assert!(
+        ctx.bearer_token().unwrap().expose_secret() == "exchanged",
+        "the credential is the expected one"
+    );
 }
 
 #[tokio::test]
@@ -140,8 +149,8 @@ async fn publishing_from_a_gear_view_into_the_process_hub() {
 #[test]
 fn debug_hides_the_inner_client() {
     let mock = Arc::new(MockAuthNResolver::new());
-    assert_eq!(
-        format!("{:?}", adapter(&mock)),
-        "AuthNResolverBearerAuthenticator { .. }"
+    assert!(
+        format!("{:?}", adapter(&mock)) == "AuthNResolverBearerAuthenticator { .. }",
+        "the credential is the expected one"
     );
 }

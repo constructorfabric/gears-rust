@@ -109,7 +109,9 @@ themselves.
 
 ## Writing a Plugin
 
-Implement the `AuthNResolverPluginClient` trait from `cf-gears-authn-resolver-sdk` and register it with a GTS instance ID derived from the `AuthNResolverPluginSpecV1` schema.
+Implement `AuthNResolverPluginBackend` from `cf-gears-authn-resolver-sdk` and register it with a GTS
+instance ID derived from the `AuthNResolverPluginSpecV1` schema; see the
+[SDK README](../authn-resolver-sdk/README.md#implementing-a-plugin).
 
 ## Testing
 

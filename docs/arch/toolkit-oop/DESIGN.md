@@ -502,7 +502,8 @@ The existing `api-gateway` gear (`gears/system/api-gateway/src/gear.rs`) impleme
 - `ApiGatewayCapability` trait (`rest_prepare` / `rest_finalize`) which directly wires in-process gear routes into the
   shared Axum router.
 - `OpenApiRegistry` trait for collecting `OperationSpec` entries and building OpenAPI docs.
-- Auth middleware that validates JWT via `AuthNResolverClient` and inserts `SecurityContext` into request extensions.
+- Auth middleware that validates the bearer via `AuthNResolverApi::authenticate()` and inserts `SecurityContext` into
+  request extensions.
 - An HTTP server (`serve` lifecycle method) that binds to a socket and serves the finalized router.
 - The `OperationSpec` already has `exposed: bool` which can drive which routes are registered in the gateway for
   external access.
@@ -694,7 +695,8 @@ Pipeline:
 ##### Why this component exists
 
 When a gear runs out-of-process, the tenant `SecurityContext` must be rebuilt on the far side of each hop. The chosen
-model (cpt-cf-adr-two-plane-auth) forwards the original `Authorization: Bearer <jwt>` as-is and **re-validates** it at every hop,
+model (cpt-cf-adr-two-plane-auth) sends the context's bearer in `Authorization: Bearer <token>` (the token this hop
+validated, or the plugin's `access_token` when it supplied one) and **re-validates** it at every hop,
 reconstructing `SecurityContext` from the validated claims — rather than serializing the context into an envelope. This
 component owns that single-header propagation + re-validation path. Because `bearer_token` is `#[serde(skip)]`, there is
 no serialized context on the wire anyway: the JWT in the header is the only thing carried, and the receiving gear
@@ -705,7 +707,7 @@ rebuilds the full context (including the bearer token) from it.
 - `SecurityContext` (`libs/toolkit-security/src/context.rs`) uses `SecretString` (from `secrecy` crate) for
   `bearer_token`, with `#[serde(skip)]`.
 - `toolkit-security/src/bin_codec.rs` already provides `encode_bin(ctx) -> Vec<u8>` and
-  `decode_bin(bytes) -> SecurityContext` using postcard with a version byte prefix (`SECCTX_BIN_VERSION = 1`). Since
+  `decode_bin(bytes) -> SecurityContext` using postcard with a version byte prefix (`SECCTX_BIN_VERSION`). Since
   postcard respects serde attributes, `bearer_token` is excluded from the binary encoding.
 - `toolkit-transport-grpc` already provides `attach_secctx(meta, ctx)` and `extract_secctx(meta)` for gRPC binary
   metadata using the key `"x-secctx-bin"`. This works because gRPC binary metadata (keys ending in `-bin`) carries raw
@@ -717,13 +719,14 @@ rebuilds the full context (including the bearer token) from it.
 
 ##### Responsibility scope
 
-- Define the single-header HTTP propagation contract: `Authorization: Bearer <jwt>` carries the original token,
-  forwarded as-is across hops.
+- Define the single-header HTTP propagation contract: `Authorization: Bearer <token>` carries the context's bearer —
+  the token this hop validated, or the plugin's `access_token` when it supplied one.
 - Provide `attach_bearer_http(request, secctx)` — sets `Authorization: Bearer <jwt>` from `secctx.bearer_token()` on an
   outgoing request. No binary encoding.
-- Provide Axum middleware (`security_context_middleware`) that extracts the bearer token and **re-validates it** via
-  `AuthNResolverClient::authenticate()`, then inserts the reconstructed `SecurityContext` into request extensions. One
-  code path; no `x-secctx-bin` decode.
+- Provide Axum middleware (`security_context_middleware`) that extracts the bearer token and **re-validates it** via the
+  host's `DynBearerAuthenticator` (`toolkit-security`; the AuthN SDK's adapter over `AuthNResolverApi::authenticate()`,
+  in process or through the remote resolver), then inserts the reconstructed `SecurityContext` into request extensions.
+  One code path; no `x-secctx-bin` decode.
 - `encode_bin` / `decode_bin` remain for in-process gRPC metadata only (Profile 1).
 
 ##### Responsibility boundaries
@@ -820,7 +823,8 @@ plane (user JWT) or the platform plane (gear identity), not both. The two planes
 
 When both middlewares are installed, `InternalAuthMiddleware` (platform plane) runs before `security_context_middleware` (tenant
 plane). On a system call it sets `PeerAuthenticated { name }` for workload-policy decisions; on a user-propagated call
-`security_context_middleware` **re-validates** the JWT via `AuthNResolverClient` and reconstructs `SecurityContext`.
+`security_context_middleware` **re-validates** the JWT via the host's `DynBearerAuthenticator` and reconstructs
+`SecurityContext`.
 
 Note: `PeerAuthenticated` is **not** a prerequisite for trusting the user context — the JWT is self-authenticating, so
 `security_context_middleware` re-validates it regardless of peer trust. There is no unsigned envelope to gate behind peer
@@ -944,7 +948,7 @@ boundary.
 
 The existing plugin pattern (uniform across authn-resolver, authz-resolver, mini-chat):
 
-1. **SDK crate** defines a plugin trait (e.g., `AuthNResolverPluginClient`) and a GTS spec type (e.g.,
+1. **SDK crate** defines a plugin trait (e.g., `AuthNResolverPluginBackend`) and a GTS spec type (e.g.,
    `AuthNResolverPluginSpecV1`).
 2. **Plugin gear** registers itself with types-registry via `BaseToolkitPluginV1<SpecV1>` (vendor, priority,
    properties) and registers `Arc<dyn PluginTrait>` on ClientHub via
@@ -980,10 +984,10 @@ The approach makes ClientHub scoped resolution transport-transparent:
 
 Key design decisions:
 
-1. **`#[toolkit::plugin(trait = AuthNResolverPluginClient)]` macro** generates:
+1. **`#[toolkit::plugin(trait = AuthNResolverPluginBackend)]` macro** generates:
     - **Server side**: REST (or gRPC) endpoints for each trait method. Plugin author implements the trait; the macro
       wraps it with HTTP handlers.
-    - **Client side**: `RemoteAuthNResolverPluginClient` struct implementing `AuthNResolverPluginClient` that calls the
+    - **Client side**: `RemoteAuthNResolverPluginBackend` struct implementing `AuthNResolverPluginBackend` that calls the
       remote endpoints via `toolkit-http`, with SecurityContext propagation.
     - **Wiring**: `wire_plugin_client(hub, gts_id, endpoint)` that registers the remote client on ClientHub scoped.
 
@@ -1123,7 +1127,7 @@ and no bespoke gateway admin API is needed. Notes:
 | service-discovery   | DirectoryClient SDK              | Service registration and discovery for OoP gears     |
 | grpc-hub              | gRPC server hosting              | Hosts DirectoryService gRPC endpoint                   |
 | api-gateway           | ToolKitGatewayProvider (internal) | Reverse-proxy routes for OoP gear public APIs        |
-| authn-resolver        | AuthNResolverClient SDK          | JWT validation at gateway edge                         |
+| authn-resolver        | AuthNResolverApi SDK             | Bearer validation at the edge and at every OoP hop     |
 | toolkit-http           | HttpClient                       | Transport for generated REST clients and gateway proxy |
 | toolkit-security       | SecurityContext                  | Auth context propagation                               |
 | toolkit-transport-grpc | gRPC metadata helpers            | SecurityContext gRPC propagation (existing)            |
@@ -1912,17 +1916,20 @@ The flow for REST clients:
 
 ### SecurityContext Reconstruction
 
-The OoP middleware extracts the bearer token from the `Authorization` header and re-validates it via
-`AuthNResolverClient::authenticate()`, which returns a fully-populated `SecurityContext` (including the bearer token).
-There is no `x-secctx-bin` envelope on the HTTP path.
+The OoP middleware extracts the bearer token from the `Authorization` header and re-validates it via the host's
+`DynBearerAuthenticator`: the AuthN SDK's adapter over `AuthNResolverApi::authenticate()`, which returns a fully
+populated `SecurityContext` (its bearer is the presented token, or the plugin's `access_token` when it exchanged one).
+A host with the resolver gear gets the adapter from the resolver's `init`; a host without one publishes it over its
+`#[toolkit::consumes]` client (`publish_bearer_authenticator`, in a gear's `post_init`), and the runtime reads it after
+the `start` phase. There is no `x-secctx-bin` envelope on the HTTP path.
 
 ```rust
-use toolkit_security::SecurityContext;
+use toolkit_security::{AuthNError, DynBearerAuthenticator, SecurityContext};
 
-// Tenant-plane reconstruction: re-validate the JWT at every hop.
+// Tenant-plane reconstruction: re-validate the bearer at every hop.
 async fn secctx_from_request(
     headers: &HeaderMap,
-    authn: &AuthNResolverClient,
+    authn: &DynBearerAuthenticator,
 ) -> Result<SecurityContext, SecurityContextHttpError> {
     let token = headers
         .get("authorization")
@@ -1930,12 +1937,15 @@ async fn secctx_from_request(
         .and_then(|s| s.strip_prefix("Bearer "))
         .ok_or(SecurityContextHttpError::MissingAuth)?;
 
-    // Signature + claims check, JWKS-cached (~0.5 ms on hit). Returns a fully
-    // populated SecurityContext, so no post-deserialization bearer-token merge.
-    authn
-        .authenticate(token)
-        .await
-        .map_err(|_| SecurityContextHttpError::Unauthorized)
+    // Signature + claims check (JWKS-cached in process; a remote resolver call
+    // unless the SDK cache answers). Returns a fully populated SecurityContext,
+    // so no post-deserialization bearer-token merge. An unavailable backend is
+    // a 503, never a 401 and never anonymous.
+    authn.authenticate(token).await.map_err(|err| match err {
+        AuthNError::InvalidToken => SecurityContextHttpError::Unauthorized,
+        AuthNError::Unavailable => SecurityContextHttpError::Unavailable,
+        _ => SecurityContextHttpError::Internal,
+    })
 }
 
 fn attach_bearer_http(request: &mut Request, secctx: &SecurityContext) -> Result<()> {
@@ -1950,8 +1960,8 @@ fn attach_bearer_http(request: &mut Request, secctx: &SecurityContext) -> Result
 
 ### SecurityContext API Gap
 
-On the HTTP path this is irrelevant: the OoP middleware obtains `SecurityContext` from
-`AuthNResolverClient::authenticate()`, which already populates the bearer token. The gap applies only to the
+On the HTTP path this is irrelevant: the OoP middleware obtains `SecurityContext` from the bearer authenticator, which
+already populates the bearer token. The gap applies only to the
 in-process gRPC `decode_bin` path.
 
 The current `SecurityContext` struct has private fields and exposes `bearer_token()` as a getter only. There is no

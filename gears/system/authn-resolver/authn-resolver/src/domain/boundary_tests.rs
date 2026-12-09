@@ -109,13 +109,14 @@ async fn fresh_and_the_rejected_token_reach_the_plugin() {
         .await
         .unwrap();
     assert!(plugin.authenticate_calls()[0].fresh);
-    assert_eq!(
+    assert!(
         plugin.exchange_calls()[0]
             .rejected_access_token
             .as_ref()
             .unwrap()
-            .expose_secret(),
-        "A"
+            .expose_secret()
+            == "A",
+        "the credential is the expected one"
     );
 }
 
@@ -145,7 +146,10 @@ async fn a_backend_unauthenticated_becomes_a_neutral_internal() {
     let err2 = exchange(&service).await.unwrap_err();
     assert!(matches!(err2, CanonicalError::Internal { .. }), "{err2:?}");
     for text in [format!("{err:?} {err}"), format!("{err2:?} {err2}")] {
-        assert!(!text.contains("SENTINEL"), "{text}");
+        assert!(
+            !text.contains("SENTINEL"),
+            "the error text does not carry backend text"
+        );
     }
     assert!(logs_contain("authn_resolver call failed"));
     assert!(!logs_contain("SENTINEL"));

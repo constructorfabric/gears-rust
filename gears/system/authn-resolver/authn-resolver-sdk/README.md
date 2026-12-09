@@ -233,10 +233,41 @@ bearer differs; the caller owns the identity check, the deadline and the single 
 
 ## Bearer adapter
 
-The resolver publishes a `DynBearerAuthenticator` over `AuthNResolverApi`
-(`publish_bearer_authenticator`) for the transports' tenant-plane middleware. Mapping:
+`AuthNResolverBearerAuthenticator` is the `BearerAuthenticator` an `OoP` host's tenant-plane
+middleware (`security_context_middleware`) calls, over any `AuthNResolverApi`. The API gateway
+does not use it: it calls `AuthNResolverApi` directly. Mapping: `Authenticated` → the security context
+(its bearer is the `access_token` when the plugin exchanged one, otherwise the presented token);
 `Rejected` → `InvalidToken`; `ServiceUnavailable` / `DeadlineExceeded` → `Unavailable`; any other
-error → `Other` with fixed text.
+error → `Other` with fixed text. No path turns a failure into success or anonymity.
+
+### Bootstrap: publishing the authenticator
+
+`publish_bearer_authenticator(hub)` registers the adapter over the hub's `AuthNResolverApi` as
+the hub's `DynBearerAuthenticator`, unless one is already registered: an explicitly injected
+authenticator keeps precedence. It returns whether it registered one, and fails when the hub
+has neither.
+
+- **Host with the resolver gear.** The resolver publishes it during its own `init`.
+- **Host without a local resolver.** A gear of the host consumes the contract and publishes
+  the adapter over that client in `post_init`, after proxy wiring. The `OoP` runtime reads the
+  hub's authenticator after the `start` phase and installs the tenant-plane middleware before
+  it serves the routes:
+
+  ```rust
+  #[toolkit::gear(name = "authn-bridge")]
+  #[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
+  struct AuthnBridge;
+
+  // in post_init:
+  authn_resolver_sdk::publish_bearer_authenticator(&ctx.client_hub())?;
+  ```
+
+  The registration is visible to every view of the process hub. When the client lives in a
+  view of its own (an owner-scoped proxy), `publish_bearer_authenticator_from(view, process_hub)`
+  takes it from there. The worker variant of `cf-api-contracts-consumer`
+  (feature `oop_remote_authn`) is a complete example.
+
+Base ToolKit has no dependency on this SDK: the bridge is an ordinary gear of the host.
 
 ## Testing consumers
 

@@ -52,7 +52,7 @@ The design has three parts:
 gears/api-key/
 ├── api-key-sdk/                  # ApiKeyVerifier trait, VerifiedKey, errors, remote verifier client
 ├── api-key/                      # gear: REST, domain (format, crypto, service), infra (SeaORM, migrations)
-└── plugins/api-key-authn-plugin/ # ApiKeyVerifier → AuthNResolverPluginClient
+└── plugins/api-key-authn-plugin/ # ApiKeyVerifier → AuthNResolverPluginBackend
 ```
 
 - **`api-key` gear**:

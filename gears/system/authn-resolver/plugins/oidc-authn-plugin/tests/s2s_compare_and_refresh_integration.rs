@@ -485,8 +485,7 @@ async fn granted_scopes(
 async fn a_conflicting_response_scope_grants_nothing() {
     for response_scope in [None, Some("admin:all")] {
         for requested in [None, Some(&["orders:read"][..])] {
-            let (exchanged, authenticated) =
-                granted_scopes(false, requested, response_scope).await;
+            let (exchanged, authenticated) = granted_scopes(false, requested, response_scope).await;
             assert_eq!(exchanged, ["orders:read".to_owned()], "third party");
             assert_eq!(authenticated, exchanged, "third party");
 

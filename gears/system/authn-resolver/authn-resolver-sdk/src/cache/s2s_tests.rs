@@ -108,7 +108,7 @@ async fn reuse_ends_a_safety_margin_before_max_age_and_answers_the_remainder() {
         "300s - 30s margin"
     );
     assert_eq!(policy(&second), CachePolicy::MaxAge(SECONDS(170)));
-    assert_eq!(token(second), 1);
+    assert!(token(second) == 1, "the credential is the expected one");
     assert_eq!(fake.mock.exchange_call_count(), 1);
 }
 
@@ -172,7 +172,10 @@ async fn the_secret_and_the_scopes_are_part_of_the_key() {
         .await;
     let a_again = cache.exchange_client_credentials(ctx(), request()).await;
 
-    assert_eq!([token(a), token(b), token(c), token(a_again)], [1, 2, 3, 1]);
+    assert!(
+        [token(a), token(b), token(c), token(a_again)] == [1, 2, 3, 1],
+        "the credential is the expected one"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -192,9 +195,8 @@ async fn a_call_past_the_refresh_point_refreshes_in_the_background_with_a_plain_
     let during = cache.exchange_client_credentials(ctx(), request()).await;
     settle().await;
     let still = cache.exchange_client_credentials(ctx(), request()).await;
-    assert_eq!(
-        (token(during), token(still)),
-        (1, 1),
+    assert!(
+        (token(during), token(still)) == (1, 1),
         "the entry serves meanwhile"
     );
     assert_eq!(fake.mock.exchange_call_count(), 2, "one background load");
@@ -202,7 +204,7 @@ async fn a_call_past_the_refresh_point_refreshes_in_the_background_with_a_plain_
     fake.release(1);
     settle().await;
     let after = cache.exchange_client_credentials(ctx(), request()).await;
-    assert_eq!(token(after), 2);
+    assert!(token(after) == 2, "the credential is the expected one");
     assert_eq!(
         sent(&fake),
         vec![(false, None), (false, None)],
@@ -223,11 +225,13 @@ async fn fresh_closes_the_entry_and_joins_only_a_forced_load() {
     let forced_too = spawn_exchange(&cache, request().with_fresh(true)).await;
     fake.release(1);
 
-    assert_eq!(token(forced.await.unwrap()), 2);
-    assert_eq!(token(ordinary.await.unwrap()), 2, "the entry was closed");
-    assert_eq!(
-        token(forced_too.await.unwrap()),
-        2,
+    assert!(
+        token(forced.await.unwrap()) == 2,
+        "the credential is the expected one"
+    );
+    assert!(token(ordinary.await.unwrap()) == 2, "the entry was closed");
+    assert!(
+        token(forced_too.await.unwrap()) == 2,
         "coalesced with the forced load"
     );
     assert_eq!(sent(&fake), vec![(false, None), (true, None)]);
@@ -243,14 +247,17 @@ async fn compare_and_refresh_returns_a_different_stored_token_without_a_load() {
     let other = cache
         .exchange_client_credentials(ctx(), request().after_rejection("tok-0"))
         .await;
-    assert_eq!(token(other), 1);
+    assert!(token(other) == 1, "the credential is the expected one");
     assert_eq!(fake.mock.exchange_call_count(), 1);
 
     let replaced = cache
         .exchange_client_credentials(ctx(), request().after_rejection("tok-1"))
         .await;
     let next = cache.exchange_client_credentials(ctx(), request()).await;
-    assert_eq!((token(replaced), token(next)), (2, 2));
+    assert!(
+        (token(replaced), token(next)) == (2, 2),
+        "the credential is the expected one"
+    );
     assert_eq!(sent(&fake), vec![(false, None), (true, Some(1))]);
 }
 
@@ -275,10 +282,12 @@ async fn a_conditional_caller_joins_a_plain_load_and_issues_when_it_returns_the_
     assert_eq!(fake.mock.exchange_call_count(), 1, "joined the plain load");
     fake.release(2);
 
-    assert_eq!(token(plain.await.unwrap()), 1);
-    assert_eq!(
-        token(conditional.await.unwrap()),
-        2,
+    assert!(
+        token(plain.await.unwrap()) == 1,
+        "the credential is the expected one"
+    );
+    assert!(
+        token(conditional.await.unwrap()) == 2,
         "the same token is no answer"
     );
     assert_eq!(sent(&fake), vec![(false, None), (true, Some(1))]);
@@ -388,7 +397,7 @@ async fn a_failed_background_refresh_keeps_serving_a_live_entry_only_after_an_ou
 
         assert_eq!(fake.mock.exchange_call_count(), 2);
         if serves {
-            assert_eq!(token(after), 1, "the live entry serves");
+            assert!(token(after) == 1, "the live entry serves");
         } else {
             assert!(unavailable(&after), "an internal failure drops the entry");
         }
@@ -412,7 +421,7 @@ async fn a_full_cache_refuses_a_new_key_without_a_load() {
     let admitted = cache
         .exchange_client_credentials(ctx(), ClientCredentialsRequest::new("other", "secret"))
         .await;
-    assert_eq!(token(admitted), 2, "an expired key frees its place");
+    assert!(token(admitted) == 2, "an expired key frees its place");
 }
 
 #[tokio::test(start_paused = true)]
@@ -467,19 +476,24 @@ async fn a_late_older_load_does_not_resurrect_a_closed_entry() {
     let old = spawn_exchange(&cache, request()).await;
     let forced = spawn_exchange(&cache, request().with_fresh(true)).await;
     fake.release(1);
-    assert_eq!(token(old.await.unwrap()), 1);
+    assert!(
+        token(old.await.unwrap()) == 1,
+        "the credential is the expected one"
+    );
     let between = spawn_exchange(&cache, request()).await;
     fake.release(1);
 
-    assert_eq!(token(forced.await.unwrap()), 2);
-    assert_eq!(
-        token(between.await.unwrap()),
-        2,
+    assert!(
+        token(forced.await.unwrap()) == 2,
+        "the credential is the expected one"
+    );
+    assert!(
+        token(between.await.unwrap()) == 2,
         "never served the older token"
     );
-    assert_eq!(
-        token(cache.exchange_client_credentials(ctx(), request()).await),
-        2
+    assert!(
+        token(cache.exchange_client_credentials(ctx(), request()).await) == 2,
+        "the credential is the expected one"
     );
 }
 
@@ -493,7 +507,7 @@ async fn a_zero_max_ttl_passes_every_call_through() {
     let second = cache.exchange_client_credentials(ctx(), request()).await;
 
     assert_eq!(policy(&first), CachePolicy::NoStore);
-    assert_eq!(token(second), 2);
+    assert!(token(second) == 2, "the credential is the expected one");
 }
 
 /// F3-6: a caller arriving while an older plain load and a forced load run
@@ -510,9 +524,15 @@ async fn a_new_caller_never_joins_a_load_superseded_by_a_forced_one() {
     let late = spawn_exchange(&cache, request()).await;
     fake.release(2);
 
-    assert_eq!(token(old.await.unwrap()), 1);
-    assert_eq!(token(forced.await.unwrap()), 2);
-    assert_eq!(token(late.await.unwrap()), 2, "joined the forced load");
+    assert!(
+        token(old.await.unwrap()) == 1,
+        "the credential is the expected one"
+    );
+    assert!(
+        token(forced.await.unwrap()) == 2,
+        "the credential is the expected one"
+    );
+    assert!(token(late.await.unwrap()) == 2, "joined the forced load");
 }
 
 /// F3-7: a conditional caller that joined a plain load issues itself unless
@@ -545,7 +565,10 @@ async fn a_conditional_caller_needs_an_eligible_replacement_from_a_plain_load() 
             ordinary.await.unwrap().is_ok(),
             "the ordinary caller keeps its delivery"
         );
-        assert_eq!(token(conditional.await.unwrap()), 9);
+        assert!(
+            token(conditional.await.unwrap()) == 9,
+            "the credential is the expected one"
+        );
         assert_eq!(sent(&fake), vec![(false, None), (true, Some(0))]);
     }
 }
@@ -574,9 +597,8 @@ async fn backoff_wins_over_the_conditional_shortcut() {
         unavailable(&conditional),
         "backoff answers the conditional caller"
     );
-    assert_eq!(
-        token(ordinary),
-        1,
+    assert!(
+        token(ordinary) == 1,
         "the fallback entry serves ordinary callers"
     );
     assert_eq!(fake.mock.exchange_call_count(), 2);
@@ -601,9 +623,8 @@ async fn an_expired_delivery_backs_off_only_its_own_generation() {
     drop(cache.exchange_client_credentials(ctx(), request()).await);
 
     s2s.fail_delivery(&key, first);
-    assert_eq!(
-        token(cache.exchange_client_credentials(ctx(), request()).await),
-        2,
+    assert!(
+        token(cache.exchange_client_credentials(ctx(), request()).await) == 2,
         "older: ignored"
     );
 
@@ -731,7 +752,7 @@ async fn a_late_caller_never_joins_a_plain_load_older_than_a_settled_forced_one(
     let forced = cache
         .exchange_client_credentials(ctx(), request().with_fresh(true))
         .await;
-    assert_eq!(token(forced), 2);
+    assert!(token(forced) == 2, "the credential is the expected one");
     let late = spawn_exchange(&cache, request()).await;
 
     assert_eq!(
@@ -869,9 +890,9 @@ async fn the_budget_covers_background_and_readmitted_keys() {
     drop(cache.exchange_client_credentials(ctx(), request()).await);
     tokio::time::advance(SECONDS(230)).await;
     fake.hold();
-    assert_eq!(
-        token(cache.exchange_client_credentials(ctx(), request()).await),
-        1
+    assert!(
+        token(cache.exchange_client_credentials(ctx(), request()).await) == 1,
+        "the credential is the expected one"
     );
     settle().await;
     assert_eq!(
@@ -892,9 +913,9 @@ async fn the_budget_covers_background_and_readmitted_keys() {
     let cache = cached(&fake, &options(&json!({ "max_entries": 1 })), time);
     drop(cache.exchange_client_credentials(ctx(), request()).await);
     tokio::time::advance(SECONDS(230)).await;
-    assert_eq!(
-        token(cache.exchange_client_credentials(ctx(), request()).await),
-        1
+    assert!(
+        token(cache.exchange_client_credentials(ctx(), request()).await) == 1,
+        "the credential is the expected one"
     );
     settle().await;
     assert_eq!(
@@ -946,9 +967,9 @@ async fn a_success_resets_the_backoff() {
     drop(cache.exchange_client_credentials(ctx(), request()).await);
     tokio::time::advance(Duration::from_millis(1100)).await;
     fake.mock.exchange_returns(Ok(no_store(1)));
-    assert_eq!(
-        token(cache.exchange_client_credentials(ctx(), request()).await),
-        1
+    assert!(
+        token(cache.exchange_client_credentials(ctx(), request()).await) == 1,
+        "the credential is the expected one"
     );
 
     fake.mock.exchange_returns(fail());
@@ -1059,13 +1080,13 @@ async fn a_forced_call_during_a_background_load_wins_over_its_late_completion() 
     let forced = cache
         .exchange_client_credentials(ctx(), request().with_fresh(true))
         .await;
-    assert_eq!(token(forced), 3, "its own load");
+    assert!(token(forced) == 3, "its own load");
     fake.release(1);
     settle().await;
 
-    assert_eq!(
-        token(cache.exchange_client_credentials(ctx(), request()).await),
-        3
+    assert!(
+        token(cache.exchange_client_credentials(ctx(), request()).await) == 3,
+        "the credential is the expected one"
     );
     assert_eq!(
         sent(&fake),
@@ -1092,13 +1113,15 @@ async fn conditional_callers_with_different_rejected_tokens() {
     let a = spawn_exchange(&cache, request().after_rejection("tok-7")).await;
     let b = spawn_exchange(&cache, request().after_rejection("tok-8")).await;
     fake.release(1);
-    assert_eq!(token(a.await.unwrap()), 8);
+    assert!(
+        token(a.await.unwrap()) == 8,
+        "the credential is the expected one"
+    );
     settle().await;
     fake.release(1);
 
-    assert_eq!(
-        token(b.await.unwrap()),
-        9,
+    assert!(
+        token(b.await.unwrap()) == 9,
         "B issued after A returned tok-8"
     );
     assert_eq!(sent(&fake), vec![(true, Some(7)), (true, Some(8))]);
@@ -1127,7 +1150,10 @@ async fn a_late_older_success_after_a_newer_rejection_is_fenced() {
         .await;
     assert!(matches!(forced, Ok(ClientCredentialsOutcome::Rejected(_))));
     fake.release(1);
-    assert_eq!(token(old.await.unwrap()), 1, "its own caller still gets it");
+    assert!(
+        token(old.await.unwrap()) == 1,
+        "its own caller still gets it"
+    );
 
     let next = cache.exchange_client_credentials(ctx(), request()).await;
     assert!(
@@ -1156,7 +1182,7 @@ async fn a_forced_call_during_backoff_gets_the_outage_while_ordinary_calls_fall_
     let ordinary = cache.exchange_client_credentials(ctx(), request()).await;
 
     assert!(unavailable(&forced));
-    assert_eq!(token(ordinary), 1);
+    assert!(token(ordinary) == 1, "the credential is the expected one");
     assert_eq!(fake.mock.exchange_call_count(), 2);
 }
 
@@ -1179,7 +1205,7 @@ async fn a_second_secret_loads_during_the_first_ones_backoff() {
         .exchange_client_credentials(ctx(), ClientCredentialsRequest::new("svc", "rotated"))
         .await;
 
-    assert_eq!(token(rotated), 1);
+    assert!(token(rotated) == 1, "the credential is the expected one");
     assert_eq!(fake.mock.exchange_call_count(), 2);
 }
 
@@ -1195,9 +1221,9 @@ async fn a_transient_failure_serves_the_old_entry_only_until_its_hard_deadline()
         .exchange_returns(Err(CanonicalError::service_unavailable().create()));
 
     tokio::time::advance(SECONDS(299)).await;
-    assert_eq!(
-        token(cache.exchange_client_credentials(ctx(), request()).await),
-        1
+    assert!(
+        token(cache.exchange_client_credentials(ctx(), request()).await) == 1,
+        "the credential is the expected one"
     );
     settle().await;
     tokio::time::advance(SECONDS(2)).await;
@@ -1221,7 +1247,7 @@ async fn a_wall_rewind_never_extends_an_entry() {
     time.rewind(SECONDS(200));
     let after = cache.exchange_client_credentials(ctx(), request()).await;
 
-    assert_eq!(token(after), 2, "reloaded at the monotonic deadline");
+    assert!(token(after) == 2, "reloaded at the monotonic deadline");
 }
 
 /// Start `call` up to its first wait, without running it further: a waiter
@@ -1262,7 +1288,7 @@ async fn a_parked_waiter_keeps_its_key_under_pressure() {
         let answer = cache
             .exchange_client_credentials(ctx(), ClientCredentialsRequest::new(other, "secret"))
             .await;
-        assert_eq!(token(answer), 2);
+        assert!(token(answer) == 2, "the credential is the expected one");
     }
 
     tokio::time::advance(SECONDS(3)).await;
@@ -1329,7 +1355,7 @@ async fn a_parked_waiter_never_backs_off_a_newer_generation() {
     let forced = cache
         .exchange_client_credentials(ctx(), request().with_fresh(true))
         .await;
-    assert_eq!(token(forced), 2);
+    assert!(token(forced) == 2, "the credential is the expected one");
     for other in ["first", "second", "third"] {
         drop(
             cache
@@ -1342,7 +1368,7 @@ async fn a_parked_waiter_never_backs_off_a_newer_generation() {
     assert!(unavailable(&delayed.await));
     let next = cache.exchange_client_credentials(ctx(), request()).await;
 
-    assert_eq!(token(next), 2, "the older generation set no backoff");
+    assert!(token(next) == 2, "the older generation set no backoff");
     assert_eq!(fake.mock.exchange_call_count(), 6);
 }
 
@@ -1370,6 +1396,6 @@ async fn an_issuance_expired_at_publication_keeps_no_pending_unit() {
         .exchange_client_credentials(ctx(), ClientCredentialsRequest::new("other", "secret"))
         .await;
 
-    assert_eq!(token(other), 2, "the hold ended and the unit is free");
+    assert!(token(other) == 2, "the hold ended and the unit is free");
     assert!(unavailable(&delayed.await));
 }

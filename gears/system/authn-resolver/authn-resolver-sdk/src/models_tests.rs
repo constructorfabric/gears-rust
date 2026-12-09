@@ -36,10 +36,19 @@ fn to_json<T: Serialize>(value: &T) -> Value {
 #[test]
 fn wire_secret_is_a_plain_string_with_redacted_debug() {
     let secret = WireSecret::from(SECRET);
-    assert_eq!(to_json(&secret), json!(SECRET));
-    assert_eq!(format!("{secret:?}"), "WireSecret([REDACTED])");
+    assert!(
+        to_json(&secret) == json!(SECRET),
+        "the credential is the expected one"
+    );
+    assert!(
+        format!("{secret:?}") == "WireSecret([REDACTED])",
+        "the credential is the expected one"
+    );
     let back: WireSecret = serde_json::from_value(json!(SECRET)).unwrap();
-    assert_eq!(back.expose_secret(), SECRET);
+    assert!(
+        back.expose_secret() == SECRET,
+        "the credential is the expected one"
+    );
     assert!(back.same_as(&secret));
     assert!(!back.same_as(&WireSecret::from("other")));
     assert!(WireSecret::from("").is_empty());
@@ -71,7 +80,7 @@ fn every_secret_holder_redacts_its_secrets_in_debug() {
         ),
     ];
     for debug in debugs {
-        assert!(!debug.contains("SENTINEL"), "{debug}");
+        assert!(!debug.contains("SENTINEL"), "the Debug output is redacted");
     }
 }
 
@@ -80,42 +89,47 @@ fn every_secret_holder_redacts_its_secrets_in_debug() {
 #[test]
 fn authentication_request_golden_json() {
     let req = AuthenticationRequest::new("tok");
-    assert_eq!(
-        to_json(&req),
-        json!({"bearer_token": "tok", "fresh": false})
+    assert!(
+        to_json(&req) == json!({"bearer_token": "tok", "fresh": false}),
+        "the credential is the expected one"
     );
-    assert_eq!(
-        to_json(&req.with_fresh(true)),
-        json!({"bearer_token": "tok", "fresh": true})
+    assert!(
+        to_json(&req.with_fresh(true)) == json!({"bearer_token": "tok", "fresh": true}),
+        "the credential is the expected one"
     );
 
     let parsed: AuthenticationRequest =
         serde_json::from_value(json!({"bearer_token": "tok"})).unwrap();
     assert!(!parsed.fresh, "a missing `fresh` is false");
-    assert_eq!(parsed.bearer_token.expose_secret(), "tok");
+    assert!(
+        parsed.bearer_token.expose_secret() == "tok",
+        "the credential is the expected one"
+    );
 }
 
 #[test]
 fn client_credentials_request_golden_json() {
     let plain = ClientCredentialsRequest::new("client", "secret");
-    assert_eq!(
-        to_json(&plain),
-        json!({"client_id": "client", "client_secret": "secret", "fresh": false})
+    assert!(
+        to_json(&plain)
+            == json!({"client_id": "client", "client_secret": "secret", "fresh": false}),
+        "the credential is the expected one"
     );
 
     let full = ClientCredentialsRequest::new("client", "secret")
         .with_scopes(Some(ScopeSet::new(["write", "read"]).unwrap()))
         .with_fresh(true)
         .after_rejection("old-token");
-    assert_eq!(
-        to_json(&full),
-        json!({
-            "client_id": "client",
-            "client_secret": "secret",
-            "scopes": ["read", "write"],
-            "fresh": true,
-            "rejected_access_token": "old-token",
-        })
+    assert!(
+        to_json(&full)
+            == json!({
+                "client_id": "client",
+                "client_secret": "secret",
+                "scopes": ["read", "write"],
+                "fresh": true,
+                "rejected_access_token": "old-token",
+            }),
+        "the credential is the expected one"
     );
 
     let parsed: ClientCredentialsRequest =
@@ -128,7 +142,10 @@ fn client_credentials_request_golden_json() {
         "client_id": "c", "client_secret": "s", "rejected_access_token": "old"
     }))
     .unwrap();
-    assert_eq!(parsed.rejected_access_token.unwrap().expose_secret(), "old");
+    assert!(
+        parsed.rejected_access_token.unwrap().expose_secret() == "old",
+        "the credential is the expected one"
+    );
 }
 
 #[test]
@@ -212,7 +229,10 @@ fn a_success_converts_to_a_security_context_carrying_the_bearer() {
     assert_eq!(ctx.subject_type(), Some("user"));
     assert_eq!(ctx.token_scopes(), ["read"]);
     assert_eq!(ctx.expires_at(), Some(at()));
-    assert_eq!(ctx.bearer_token().unwrap().expose_secret(), "presented");
+    assert!(
+        ctx.bearer_token().unwrap().expose_secret() == "presented",
+        "the credential is the expected one"
+    );
     assert_eq!(WireSecurityContext::from_security_context(&ctx), wire);
 }
 
@@ -233,24 +253,26 @@ fn a_nil_subject_or_tenant_is_refused_as_internal() {
 fn authenticate_result_uses_the_access_token_when_present() {
     let presented = SecretString::from("presented".to_owned());
     let plain = AuthenticationResult::new(identity(), CachePolicy::NoStore);
-    assert_eq!(
+    assert!(
         plain
             .security_context(&presented)
             .unwrap()
             .bearer_token()
             .unwrap()
-            .expose_secret(),
-        "presented"
+            .expose_secret()
+            == "presented",
+        "the credential is the expected one"
     );
     let exchanged = plain.with_access_token("exchanged");
-    assert_eq!(
+    assert!(
         exchanged
             .security_context(&presented)
             .unwrap()
             .bearer_token()
             .unwrap()
-            .expose_secret(),
-        "exchanged"
+            .expose_secret()
+            == "exchanged",
+        "the credential is the expected one"
     );
 }
 
@@ -259,14 +281,15 @@ fn client_credentials_result_carries_the_issued_token_or_none() {
     let none = ClientCredentialsResult::new(identity(), CachePolicy::NoStore);
     assert!(none.security_context().unwrap().bearer_token().is_none());
     let issued = none.with_access_token("issued");
-    assert_eq!(
+    assert!(
         issued
             .security_context()
             .unwrap()
             .bearer_token()
             .unwrap()
-            .expose_secret(),
-        "issued"
+            .expose_secret()
+            == "issued",
+        "the credential is the expected one"
     );
 }
 
@@ -289,7 +312,10 @@ fn authentication_outcome_golden_json() {
     let with_token = AuthenticationOutcome::Authenticated(
         AuthenticationResult::new(identity(), CachePolicy::NoStore).with_access_token("at"),
     );
-    assert_eq!(to_json(&with_token)["access_token"], json!("at"));
+    assert!(
+        to_json(&with_token)["access_token"] == json!("at"),
+        "the credential is the expected one"
+    );
 
     let rejected = AuthenticationOutcome::Rejected(Rejection::new(RejectionReason::Expired));
     assert_eq!(
@@ -303,14 +329,15 @@ fn client_credentials_outcome_golden_json() {
     let issued = ClientCredentialsOutcome::Issued(
         ClientCredentialsResult::new(identity(), CachePolicy::NoStore).with_access_token("at"),
     );
-    assert_eq!(
-        to_json(&issued),
-        json!({
-            "outcome": "issued",
-            "security_context": to_json(&identity()),
-            "cache": {"mode": "no-store"},
-            "access_token": "at",
-        })
+    assert!(
+        to_json(&issued)
+            == json!({
+                "outcome": "issued",
+                "security_context": to_json(&identity()),
+                "cache": {"mode": "no-store"},
+                "access_token": "at",
+            }),
+        "the credential is the expected one"
     );
     let without = ClientCredentialsOutcome::Issued(ClientCredentialsResult::new(
         identity(),

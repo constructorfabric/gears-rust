@@ -31,18 +31,22 @@ fn token_and_s2s_credentials_expand_from_environment() {
         || {
             let mut config = configured("${STATIC_AUTHN_TEST_BEARER}");
             config.expand_vars().unwrap();
-            assert_eq!(config.tokens[0].token.expose_secret(), "expanded-bearer");
-            assert_eq!(
-                config.s2s_credentials[0].client_secret.expose_secret(),
-                "expanded-client-secret"
+            assert!(
+                config.tokens[0].token.expose_secret() == "expanded-bearer",
+                "the credential is the expected one"
             );
-            assert_eq!(
+            assert!(
+                config.s2s_credentials[0].client_secret.expose_secret() == "expanded-client-secret",
+                "the credential is the expected one"
+            );
+            assert!(
                 config.s2s_credentials[0]
                     .bearer_token
                     .as_ref()
                     .unwrap()
-                    .expose_secret(),
-                "expanded-bearer"
+                    .expose_secret()
+                    == "expanded-bearer",
+                "the credential is the expected one"
             );
             let debug = format!("{config:?}");
             assert!(!debug.contains("expanded-bearer"));
@@ -65,5 +69,8 @@ fn literal_tokens_remain_compatible() {
     let mut config = configured("literal-test-token");
     config.s2s_credentials.clear();
     config.expand_vars().unwrap();
-    assert_eq!(config.tokens[0].token.expose_secret(), "literal-test-token");
+    assert!(
+        config.tokens[0].token.expose_secret() == "literal-test-token",
+        "the credential is the expected one"
+    );
 }

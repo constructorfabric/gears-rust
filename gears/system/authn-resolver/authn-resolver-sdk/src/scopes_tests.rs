@@ -50,7 +50,10 @@ fn bytes_outside_the_scope_token_grammar_are_rejected_without_echo() {
         assert_eq!(error, ScopeSetError::InvalidToken { index: 1 }, "{bad:?}");
     }
     let error = ScopeSet::new(["secret value"]).unwrap_err();
-    assert!(!error.to_string().contains("secret"), "{error}");
+    assert!(
+        !error.to_string().contains("secret"),
+        "the error does not quote the input"
+    );
 }
 
 #[test]
