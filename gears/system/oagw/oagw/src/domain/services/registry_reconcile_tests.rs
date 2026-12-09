@@ -251,16 +251,8 @@ pub(crate) type Lookup<'a> = (Uuid, &'a str, Option<(&'a str, &'a str)>);
 pub(crate) type Resolved = Result<(Upstream, Option<Route>), Failed>;
 
 /// A lookup's error, kept typed so a test can match its variant.
-/// `DomainError` has no `PartialEq`; two are equal when their debug forms,
-/// which spell out every field, are.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Failed(pub(crate) crate::domain::error::DomainError);
-
-impl PartialEq for Failed {
-    fn eq(&self, other: &Self) -> bool {
-        format!("{:?}", self.0) == format!("{:?}", other.0)
-    }
-}
 
 /// Whether `answer` is "not found": no upstream with the alias, or no route.
 pub(crate) fn is_not_found(answer: &Resolved) -> bool {

@@ -314,7 +314,7 @@ impl Serialize for InternalAuthConfig {
 }
 
 /// Why a platform-plane authenticator could not be built.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum InvalidInternalAuth {
     /// The configured shared secret is unusable.
@@ -694,7 +694,7 @@ mod tests {
         let err = cfg
             .build_authenticator()
             .expect_err("no verify block means no inbound validator");
-        assert!(matches!(err, InvalidInternalAuth::MissingKubeVerify));
+        assert_eq!(err, InvalidInternalAuth::MissingKubeVerify);
         assert!(err.to_string().contains("verify"), "got: {err}");
     }
 

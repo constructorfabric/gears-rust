@@ -157,7 +157,7 @@ pub struct RetrySettings {
 
 /// Deserializable mirror of
 /// [`ReconnectConfig`](crate::runtime::config::ReconnectConfig).
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReconnectSettings {
     pub max_attempts: Option<u32>,

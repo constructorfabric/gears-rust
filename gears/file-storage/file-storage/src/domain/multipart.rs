@@ -176,7 +176,7 @@ impl StoredCompleteResult {
 /// `manifest` lets a client re-verify the composite hash without a second round-trip
 /// (~90 bytes per part, ~1 MiB at the [`MAX_PART_COUNT`] ceiling).
 #[domain_model]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletedMultipartUpload {
     pub version_id: Uuid,
     pub size: i64,

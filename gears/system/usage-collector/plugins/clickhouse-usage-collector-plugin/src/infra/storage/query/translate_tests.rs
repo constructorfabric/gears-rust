@@ -31,7 +31,7 @@ fn status_eq_active_yields_parameterised_fragment() {
     let frag = translate_record_filter(&record_node_status_eq_active(), &mut ctx).unwrap();
     assert_eq!(frag, "status = ?");
     assert_eq!(ctx.binds.len(), 1);
-    assert!(matches!(&ctx.binds[0], SqlBind::Str(s) if s == "active"));
+    assert_eq!(ctx.binds[0], SqlBind::Str("active".into()));
 }
 
 #[test]
@@ -71,7 +71,7 @@ fn single_element_in_list_is_emitted_as_an_equality() {
         "one value must not render as `IN (?)`"
     );
     assert_eq!(ctx.binds.len(), 1);
-    assert!(matches!(ctx.binds[0], SqlBind::Uuid(u) if u == tenant));
+    assert_eq!(ctx.binds[0], SqlBind::Uuid(tenant));
 }
 
 /// The equality rewrite keeps the bind's own placeholder shape, so a
@@ -405,7 +405,7 @@ fn usage_type_filter_translates_catalog_fields() {
     let mut ctx = SqlCtx::new();
     let frag = translate_usage_type_filter(&node, &mut ctx).unwrap();
     assert_eq!(frag, "kind = ?");
-    assert!(matches!(&ctx.binds[0], SqlBind::Str(s) if s == "counter"));
+    assert_eq!(ctx.binds[0], SqlBind::Str("counter".into()));
 }
 
 /// A record-only field is not on the catalog allowlist, so it can never reach

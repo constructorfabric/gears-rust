@@ -140,9 +140,10 @@ fn jwt_plugin_with_jwks_provider(
 #[tokio::test]
 async fn test_opaque_token_rejected_without_network() {
     let result = make_plugin().authenticate("opaque-no-dots").await;
-    assert!(
-        matches!(result, Err(AuthNError::UnsupportedTokenFormat)),
-        "opaque token -> UnsupportedTokenFormat immediately: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::UnsupportedTokenFormat,
+        "opaque token -> UnsupportedTokenFormat immediately"
     );
 }
 

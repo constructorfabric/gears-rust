@@ -142,10 +142,7 @@ fn from_error_debug_no_op_for_other_categories() {
     let err = TestR::not_found("gone").with_resource("x").create();
     let normal = Problem::from_error(&err).unwrap();
     let debug = Problem::from_error_debug(&err).unwrap();
-    assert_eq!(
-        serde_json::to_value(&normal).unwrap(),
-        serde_json::to_value(&debug).unwrap(),
-    );
+    assert_eq!(normal, debug);
 }
 
 // =========================================================================
@@ -169,48 +166,27 @@ fn round_trip(err: CanonicalError) -> CanonicalError {
     CanonicalError::try_from(parsed).expect("Problem reconstructs as CanonicalError")
 }
 
+/// `CanonicalError` has no `PartialEq` by design, so a round trip is lossless
+/// when the reconstructed error projects onto the same wire `Problem`.
+fn assert_round_trips(original: CanonicalError) {
+    assert_eq!(
+        Problem::from(round_trip(original.clone())),
+        Problem::from(original)
+    );
+}
+
 #[test]
 fn round_trip_invalid_argument_with_field_violation() {
     let original = R::invalid_argument()
         .with_field_violation("email", "must be a valid email", "INVALID_FORMAT")
         .create();
-    let restored = round_trip(original);
-    match restored {
-        CanonicalError::InvalidArgument {
-            ctx,
-            detail,
-            resource_type,
-            resource_name,
-            ..
-        } => {
-            assert_eq!(detail, "Request validation failed");
-            assert_eq!(resource_type.as_deref(), Some(USER_RESOURCE));
-            assert!(resource_name.is_none());
-            match ctx {
-                toolkit_canonical_errors::InvalidArgument::FieldViolations { field_violations } => {
-                    assert_eq!(field_violations.len(), 1);
-                    assert_eq!(field_violations[0].field, "email");
-                    assert_eq!(field_violations[0].reason, "INVALID_FORMAT");
-                    assert_eq!(field_violations[0].description, "must be a valid email");
-                }
-                other => panic!("expected FieldViolations, got {other:?}"),
-            }
-        }
-        other => panic!("expected InvalidArgument, got {other:?}"),
-    }
+    assert_round_trips(original);
 }
 
 #[test]
 fn round_trip_invalid_argument_format_variant() {
     let original = R::invalid_argument().with_format("malformed JSON").create();
-    let restored = round_trip(original);
-    match restored {
-        CanonicalError::InvalidArgument {
-            ctx: toolkit_canonical_errors::InvalidArgument::Format { format },
-            ..
-        } => assert_eq!(format, "malformed JSON"),
-        other => panic!("expected InvalidArgument::Format, got {other:?}"),
-    }
+    assert_round_trips(original);
 }
 
 #[test]
@@ -218,20 +194,7 @@ fn round_trip_not_found_preserves_resource_type_and_name() {
     let original = R::not_found("User not found")
         .with_resource("user-42")
         .create();
-    let restored = round_trip(original);
-    match restored {
-        CanonicalError::NotFound {
-            detail,
-            resource_type,
-            resource_name,
-            ..
-        } => {
-            assert_eq!(detail, "User not found");
-            assert_eq!(resource_type.as_deref(), Some(USER_RESOURCE));
-            assert_eq!(resource_name.as_deref(), Some("user-42"));
-        }
-        other => panic!("expected NotFound, got {other:?}"),
-    }
+    assert_round_trips(original);
 }
 
 #[test]
@@ -239,18 +202,7 @@ fn round_trip_already_exists() {
     let original = R::already_exists("Duplicate user")
         .with_resource("alice@example.com")
         .create();
-    let restored = round_trip(original);
-    match restored {
-        CanonicalError::AlreadyExists {
-            detail,
-            resource_name,
-            ..
-        } => {
-            assert_eq!(detail, "Duplicate user");
-            assert_eq!(resource_name.as_deref(), Some("alice@example.com"));
-        }
-        other => panic!("expected AlreadyExists, got {other:?}"),
-    }
+    assert_round_trips(original);
 }
 
 #[test]
@@ -258,13 +210,7 @@ fn round_trip_unauthenticated_preserves_reason() {
     let original = CanonicalError::unauthenticated()
         .with_reason("EXPIRED_TOKEN")
         .create();
-    let restored = round_trip(original);
-    match restored {
-        CanonicalError::Unauthenticated { ctx, .. } => {
-            assert_eq!(ctx.reason.as_deref(), Some("EXPIRED_TOKEN"));
-        }
-        other => panic!("expected Unauthenticated, got {other:?}"),
-    }
+    assert_round_trips(original);
 }
 
 #[test]
@@ -275,25 +221,13 @@ fn round_trip_unauthenticated_with_reason_only() {
     let original = CanonicalError::unauthenticated()
         .with_reason("AUTH_REQUIRED")
         .create();
-    let restored = round_trip(original);
-    match restored {
-        CanonicalError::Unauthenticated { ctx, .. } => {
-            assert_eq!(ctx.reason.as_deref(), Some("AUTH_REQUIRED"));
-        }
-        other => panic!("expected Unauthenticated, got {other:?}"),
-    }
+    assert_round_trips(original);
 }
 
 #[test]
 fn round_trip_permission_denied_preserves_reason() {
     let original = R::permission_denied().with_reason("AUTHZ_DENIED").create();
-    let restored = round_trip(original);
-    match restored {
-        CanonicalError::PermissionDenied { ctx, .. } => {
-            assert_eq!(ctx.reason, "AUTHZ_DENIED");
-        }
-        other => panic!("expected PermissionDenied, got {other:?}"),
-    }
+    assert_round_trips(original);
 }
 
 #[test]
@@ -301,16 +235,7 @@ fn round_trip_resource_exhausted_preserves_quota_violations() {
     let original = R::resource_exhausted("Rate limit exceeded")
         .with_quota_violation("requests_per_minute", "60/min exceeded")
         .create();
-    let restored = round_trip(original);
-    match restored {
-        CanonicalError::ResourceExhausted { ctx, .. } => {
-            assert_eq!(ctx.violations.len(), 1);
-            assert_eq!(ctx.violations[0].subject, "requests_per_minute");
-            assert_eq!(ctx.violations[0].description, "60/min exceeded");
-            assert!(ctx.violations[0].retry_after_seconds.is_none());
-        }
-        other => panic!("expected ResourceExhausted, got {other:?}"),
-    }
+    assert_round_trips(original);
 }
 
 #[test]
@@ -326,14 +251,7 @@ fn round_trip_resource_exhausted_preserves_quota_retry_after() {
     let json = serde_json::to_value(&problem).expect("Problem serializes");
     assert_eq!(json["context"]["violations"][0]["retry_after_seconds"], 15);
 
-    let restored = round_trip(original);
-    match restored {
-        CanonicalError::ResourceExhausted { ctx, .. } => {
-            assert_eq!(ctx.violations.len(), 1);
-            assert_eq!(ctx.violations[0].retry_after_seconds, Some(15));
-        }
-        other => panic!("expected ResourceExhausted, got {other:?}"),
-    }
+    assert_round_trips(original);
 }
 
 #[test]
@@ -341,16 +259,7 @@ fn round_trip_failed_precondition_preserves_violations() {
     let original = R::failed_precondition()
         .with_precondition_violation("subject_locked", "Account is locked", "STATE")
         .create();
-    let restored = round_trip(original);
-    match restored {
-        CanonicalError::FailedPrecondition { ctx, .. } => {
-            assert_eq!(ctx.violations.len(), 1);
-            assert_eq!(ctx.violations[0].type_, "STATE");
-            assert_eq!(ctx.violations[0].subject, "subject_locked");
-            assert_eq!(ctx.violations[0].description, "Account is locked");
-        }
-        other => panic!("expected FailedPrecondition, got {other:?}"),
-    }
+    assert_round_trips(original);
 }
 
 #[test]
@@ -359,13 +268,7 @@ fn round_trip_aborted_preserves_reason() {
         .with_reason("CONCURRENT_WRITE")
         .with_resource("user-42")
         .create();
-    let restored = round_trip(original);
-    match restored {
-        CanonicalError::Aborted { ctx, .. } => {
-            assert_eq!(ctx.reason, "CONCURRENT_WRITE");
-        }
-        other => panic!("expected Aborted, got {other:?}"),
-    }
+    assert_round_trips(original);
 }
 
 #[test]
@@ -373,15 +276,7 @@ fn round_trip_out_of_range_preserves_field_violation() {
     let original = R::out_of_range("page must be 1..=100")
         .with_field_violation("page", "must be 1..=100", "OUT_OF_BOUNDS")
         .create();
-    let restored = round_trip(original);
-    match restored {
-        CanonicalError::OutOfRange { ctx, .. } => {
-            assert_eq!(ctx.field_violations.len(), 1);
-            assert_eq!(ctx.field_violations[0].field, "page");
-            assert_eq!(ctx.field_violations[0].reason, "OUT_OF_BOUNDS");
-        }
-        other => panic!("expected OutOfRange, got {other:?}"),
-    }
+    assert_round_trips(original);
 }
 
 #[test]
@@ -389,26 +284,13 @@ fn round_trip_service_unavailable_preserves_retry_after() {
     let original = CanonicalError::service_unavailable()
         .with_retry_after_seconds(30)
         .create();
-    let restored = round_trip(original);
-    match restored {
-        CanonicalError::ServiceUnavailable { ctx, .. } => {
-            assert_eq!(ctx.retry_after_seconds, Some(30));
-            assert!(ctx.reason.is_none());
-        }
-        other => panic!("expected ServiceUnavailable, got {other:?}"),
-    }
+    assert_round_trips(original);
 }
 
 #[test]
 fn round_trip_service_unavailable_without_retry_after() {
     let original = CanonicalError::service_unavailable().create();
-    let restored = round_trip(original);
-    match restored {
-        CanonicalError::ServiceUnavailable { ctx, .. } => {
-            assert!(ctx.retry_after_seconds.is_none());
-        }
-        other => panic!("expected ServiceUnavailable, got {other:?}"),
-    }
+    assert_round_trips(original);
 }
 
 #[test]
@@ -417,14 +299,7 @@ fn round_trip_service_unavailable_preserves_reason() {
         .with_retry_after_seconds(300)
         .with_reason("UPSTREAM_DISABLED")
         .create();
-    let restored = round_trip(original);
-    match restored {
-        CanonicalError::ServiceUnavailable { ctx, .. } => {
-            assert_eq!(ctx.retry_after_seconds, Some(300));
-            assert_eq!(ctx.reason.as_deref(), Some("UPSTREAM_DISABLED"));
-        }
-        other => panic!("expected ServiceUnavailable, got {other:?}"),
-    }
+    assert_round_trips(original);
 }
 
 #[test]
@@ -509,21 +384,13 @@ fn round_trip_unknown_strips_diagnostic() {
 #[test]
 fn round_trip_cancelled() {
     let original = R::cancelled().create();
-    let restored = round_trip(original);
-    assert!(matches!(restored, CanonicalError::Cancelled { .. }));
+    assert_round_trips(original);
 }
 
 #[test]
 fn round_trip_deadline_exceeded() {
     let original = R::deadline_exceeded("Operation timed out").create();
-    let restored = round_trip(original);
-    match restored {
-        CanonicalError::DeadlineExceeded { detail, ctx, .. } => {
-            assert_eq!(detail, "Operation timed out");
-            assert!(ctx.reason.is_none());
-        }
-        other => panic!("expected DeadlineExceeded, got {other:?}"),
-    }
+    assert_round_trips(original);
 }
 
 #[test]
@@ -531,16 +398,7 @@ fn round_trip_deadline_exceeded_preserves_reason() {
     let original = R::deadline_exceeded("Operation timed out")
         .with_reason("REQUEST_MAY_HAVE_BEEN_SENT")
         .create();
-    let restored = round_trip(original);
-    match restored {
-        CanonicalError::DeadlineExceeded {
-            ctx, resource_type, ..
-        } => {
-            assert_eq!(ctx.reason.as_deref(), Some("REQUEST_MAY_HAVE_BEEN_SENT"));
-            assert_eq!(resource_type.as_deref(), Some(USER_RESOURCE));
-        }
-        other => panic!("expected DeadlineExceeded, got {other:?}"),
-    }
+    assert_round_trips(original);
 }
 
 #[test]
@@ -596,8 +454,7 @@ fn deadline_exceeded_wire_without_reason_is_unchanged() {
 #[test]
 fn round_trip_unimplemented() {
     let original = R::unimplemented("not yet implemented").create();
-    let restored = round_trip(original);
-    assert!(matches!(restored, CanonicalError::Unimplemented { .. }));
+    assert_round_trips(original);
 }
 
 #[test]
@@ -605,18 +462,7 @@ fn round_trip_data_loss() {
     let original = R::data_loss("Replica diverged")
         .with_resource("partition-7")
         .create();
-    let restored = round_trip(original);
-    match restored {
-        CanonicalError::DataLoss {
-            detail,
-            resource_name,
-            ..
-        } => {
-            assert_eq!(detail, "Replica diverged");
-            assert_eq!(resource_name.as_deref(), Some("partition-7"));
-        }
-        other => panic!("expected DataLoss, got {other:?}"),
-    }
+    assert_round_trips(original);
 }
 
 #[test]

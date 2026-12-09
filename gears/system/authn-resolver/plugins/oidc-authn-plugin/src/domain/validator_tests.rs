@@ -73,10 +73,10 @@ fn test_validate_algorithm_rs256_allowed() {
 #[test]
 fn test_validate_algorithm_hs256_rejected() {
     let header = Header::new(Algorithm::HS256);
-    assert!(matches!(
+    assert_eq!(
         JwtValidator::validate_algorithm(&header, &base_jwt_validation_config()),
         Err(AuthNError::UnsupportedAlgorithm)
-    ));
+    );
 }
 
 #[test]
@@ -84,10 +84,10 @@ fn test_validate_algorithm_disabled_by_config_rejected() {
     let header = Header::new(Algorithm::ES256);
     let mut config = base_jwt_validation_config();
     config.supported_algorithms = vec![Algorithm::RS256];
-    assert!(matches!(
+    assert_eq!(
         JwtValidator::validate_algorithm(&header, &config),
         Err(AuthNError::UnsupportedAlgorithm)
-    ));
+    );
 }
 
 #[test]
@@ -105,10 +105,12 @@ fn test_validate_issuer_trusted() {
 fn test_validate_issuer_untrusted() {
     let trust = make_trust(&["https://oidc/realms/platform"]);
     let (validator, _) = make_validator_with_test_key();
-    assert!(matches!(
-        validator.validate_issuer("https://evil.example.com", &trust),
-        Err(AuthNError::UntrustedIssuer)
-    ));
+    assert_eq!(
+        validator
+            .validate_issuer("https://evil.example.com", &trust)
+            .unwrap_err(),
+        AuthNError::UntrustedIssuer
+    );
 }
 
 #[test]
@@ -126,18 +128,20 @@ fn test_validate_issuer_regex_trusted() {
 fn test_validate_issuer_regex_untrusted() {
     let trust = make_regex_trust(&[r"https://oidc\..*\.example\.com/realms/platform"]);
     let (validator, _) = make_validator_with_test_key();
-    assert!(matches!(
-        validator.validate_issuer("https://evil.example.com/realms/platform", &trust),
-        Err(AuthNError::UntrustedIssuer)
-    ));
+    assert_eq!(
+        validator
+            .validate_issuer("https://evil.example.com/realms/platform", &trust)
+            .unwrap_err(),
+        AuthNError::UntrustedIssuer
+    );
 }
 
 #[test]
 fn test_decode_header_malformed() {
-    assert!(matches!(
+    assert_eq!(
         JwtValidator::decode_header("not-a-jwt"),
         Err(AuthNError::SignatureInvalid)
-    ));
+    );
 }
 
 #[test]
@@ -150,18 +154,20 @@ fn test_peek_issuer_missing_iss_claim() {
     let token = format!("{header}.{payload}.fakesig");
 
     let result = JwtValidator::peek_issuer(&token);
-    assert!(
-        matches!(result, Err(AuthNError::MissingClaim(ref c)) if c == "iss"),
-        "missing iss should return MissingClaim: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::MissingClaim("iss".to_owned()),
+        "missing iss should return MissingClaim"
     );
 }
 
 #[test]
 fn test_peek_issuer_too_few_segments() {
     let result = JwtValidator::peek_issuer("single-segment");
-    assert!(
-        matches!(result, Err(AuthNError::SignatureInvalid)),
-        "single-segment token should return SignatureInvalid: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::SignatureInvalid,
+        "single-segment token should return SignatureInvalid"
     );
 }
 
@@ -252,9 +258,10 @@ async fn test_expired_token_rejected() {
     let result = validator
         .validate(&token, &base_jwt_validation_config(), &trust)
         .await;
-    assert!(
-        matches!(result, Err(AuthNError::TokenExpired)),
-        "expired token should return TokenExpired, got: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::TokenExpired,
+        "expired token should return TokenExpired, got"
     );
 }
 
@@ -274,9 +281,10 @@ async fn test_not_before_token_rejected() {
     let result = validator
         .validate(&token, &base_jwt_validation_config(), &trust)
         .await;
-    assert!(
-        matches!(result, Err(AuthNError::SignatureInvalid)),
-        "token with future nbf should be rejected, got: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::SignatureInvalid,
+        "token with future nbf should be rejected, got"
     );
 }
 
@@ -297,9 +305,10 @@ async fn test_future_issued_at_beyond_leeway_rejected() {
     let result = validator
         .validate(&token, &base_jwt_validation_config(), &trust)
         .await;
-    assert!(
-        matches!(result, Err(AuthNError::SignatureInvalid)),
-        "token issued after now + leeway should be rejected, got: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::SignatureInvalid,
+        "token issued after now + leeway should be rejected, got"
     );
 }
 
@@ -342,9 +351,10 @@ async fn test_untrusted_issuer_rejected() {
     let result = validator
         .validate(&token, &base_jwt_validation_config(), &trust)
         .await;
-    assert!(
-        matches!(result, Err(AuthNError::UntrustedIssuer)),
-        "untrusted issuer should be rejected: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::UntrustedIssuer,
+        "untrusted issuer should be rejected"
     );
 }
 
@@ -368,9 +378,10 @@ async fn test_hs256_token_rejected() {
     let result = validator
         .validate(&token, &base_jwt_validation_config(), &trust)
         .await;
-    assert!(
-        matches!(result, Err(AuthNError::UnsupportedAlgorithm)),
-        "HS256 token should be rejected with UnsupportedAlgorithm: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::UnsupportedAlgorithm,
+        "HS256 token should be rejected with UnsupportedAlgorithm"
     );
 }
 
@@ -455,9 +466,10 @@ async fn test_audience_mismatch_rejected_when_required() {
     let token = sign_jwt(&claims, Some(TEST_KID));
 
     let result = validator.validate(&token, &config, &trust).await;
-    assert!(
-        matches!(result, Err(AuthNError::InvalidAudience)),
-        "audience mismatch should be rejected: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::InvalidAudience,
+        "audience mismatch should be rejected"
     );
 }
 
@@ -517,9 +529,10 @@ async fn test_missing_required_audience_rejected() {
     let token = sign_jwt(&claims, Some(TEST_KID));
 
     let result = validator.validate(&token, &config, &trust).await;
-    assert!(
-        matches!(result, Err(AuthNError::MissingClaim(ref claim)) if claim == "aud"),
-        "missing audience should return MissingClaim(aud): {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::MissingClaim("aud".to_owned()),
+        "missing audience should return MissingClaim(aud)"
     );
 }
 
@@ -579,9 +592,10 @@ async fn test_optional_audience_mismatch_rejected_when_claim_present() {
     let token = sign_jwt(&claims, Some(TEST_KID));
 
     let result = validator.validate(&token, &config, &trust).await;
-    assert!(
-        matches!(result, Err(AuthNError::InvalidAudience)),
-        "present optional audience mismatch should be rejected when expected_audience is configured: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::InvalidAudience,
+        "present optional audience mismatch should be rejected when expected_audience is configured"
     );
 }
 
@@ -602,9 +616,10 @@ async fn test_bad_signature_rejected() {
     let result = validator
         .validate(&corrupt_token, &base_jwt_validation_config(), &trust)
         .await;
-    assert!(
-        matches!(result, Err(AuthNError::SignatureInvalid)),
-        "corrupted signature should be rejected: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::SignatureInvalid,
+        "corrupted signature should be rejected"
     );
 }
 
@@ -622,9 +637,10 @@ async fn metrics_increment_for_expired_token_rejection() {
     let result = validator
         .validate(&token, &base_jwt_validation_config(), &trust)
         .await;
-    assert!(
-        matches!(result, Err(AuthNError::TokenExpired)),
-        "expired token should be rejected: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::TokenExpired,
+        "expired token should be rejected"
     );
 
     harness.force_flush();
@@ -649,9 +665,10 @@ async fn metrics_increment_for_untrusted_issuer_rejection() {
     let result = validator
         .validate(&token, &base_jwt_validation_config(), &trust)
         .await;
-    assert!(
-        matches!(result, Err(AuthNError::UntrustedIssuer)),
-        "untrusted issuer should be rejected: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::UntrustedIssuer,
+        "untrusted issuer should be rejected"
     );
 
     harness.force_flush();
@@ -746,9 +763,10 @@ async fn test_per_issuer_jose_typ_rejects_mismatched_typ() {
     let result = validator
         .validate(&token, &base_jwt_validation_config(), &trust)
         .await;
-    assert!(
-        matches!(result, Err(AuthNError::InvalidTokenType)),
-        "mismatched JOSE typ should be rejected: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::InvalidTokenType,
+        "mismatched JOSE typ should be rejected"
     );
 }
 
@@ -824,9 +842,10 @@ async fn test_per_issuer_jose_typ_rejects_missing_typ_header() {
     let result = validator
         .validate(&token, &base_jwt_validation_config(), &trust)
         .await;
-    assert!(
-        matches!(result, Err(AuthNError::InvalidTokenType)),
-        "a pinned issuer must reject a token with no typ header: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::InvalidTokenType,
+        "a pinned issuer must reject a token with no typ header"
     );
 }
 
@@ -855,9 +874,10 @@ async fn test_per_issuer_audience_override_rejects_global_audience() {
     let token = sign_jwt(&claims, Some(TEST_KID));
 
     let result = validator.validate(&token, &config, &trust).await;
-    assert!(
-        matches!(result, Err(AuthNError::InvalidAudience)),
-        "per-issuer audience override should reject the global audience: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::InvalidAudience,
+        "per-issuer audience override should reject the global audience"
     );
 }
 
@@ -924,9 +944,10 @@ async fn test_issuer_without_audience_override_uses_global_audience() {
     let token = sign_jwt(&claims, Some(TEST_KID));
 
     let result = validator.validate(&token, &config, &trust).await;
-    assert!(
-        matches!(result, Err(AuthNError::InvalidAudience)),
-        "issuer without override should reject another issuer's audience: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::InvalidAudience,
+        "issuer without override should reject another issuer's audience"
     );
 }
 
@@ -955,9 +976,10 @@ async fn test_per_issuer_audience_requires_aud_even_when_global_flag_off() {
     let token = sign_jwt(&claims, Some(TEST_KID));
 
     let result = validator.validate(&token, &config, &trust).await;
-    assert!(
-        matches!(result, Err(AuthNError::MissingClaim(ref c)) if c == "aud"),
-        "per-issuer audience must reject a missing aud even with global require_audience off: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::MissingClaim("aud".to_owned()),
+        "per-issuer audience must reject a missing aud even with global require_audience off"
     );
 }
 
@@ -1046,8 +1068,9 @@ async fn test_per_issuer_leeway_narrower_than_global_rejects_future_iat() {
     let token = sign_jwt(&claims, Some(TEST_KID));
 
     let result = validator.validate(&token, &config, &trust).await;
-    assert!(
-        matches!(result, Err(AuthNError::SignatureInvalid)),
-        "iat outside per-issuer (narrower) leeway should be rejected: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::SignatureInvalid,
+        "iat outside per-issuer (narrower) leeway should be rejected"
     );
 }

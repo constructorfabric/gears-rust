@@ -109,9 +109,10 @@ async fn jwks_discovery_issuer_mismatch_rejects_before_jwks_fetch() -> anyhow::R
 
     let result = fetcher.get_jwks(TEST_ISSUER, &discovery_base_url).await;
 
-    assert!(
-        matches!(result, Err(AuthNError::UntrustedIssuer)),
-        "mismatched discovery issuer must not supply JWKS for trusted issuer: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::UntrustedIssuer,
+        "mismatched discovery issuer must not supply JWKS for trusted issuer"
     );
     assert!(
         !fetcher.has_cached_entry(TEST_ISSUER),

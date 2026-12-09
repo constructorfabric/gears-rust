@@ -2062,14 +2062,11 @@ async fn a_stage_that_a_purge_raced_releases_its_entry_and_answers_not_found() {
         .await
         .expect_err("the declaration was purged while the entry was being stored");
 
-    assert!(
-        matches!(
-            err,
-            DomainError::NotFound {
-                resource: "declaration"
-            }
-        ),
-        "{err:?}"
+    assert_eq!(
+        err,
+        DomainError::NotFound {
+            resource: "declaration"
+        }
     );
     assert!(
         h.secrets.held().is_empty(),

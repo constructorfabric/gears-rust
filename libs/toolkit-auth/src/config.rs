@@ -58,7 +58,7 @@ impl From<&AuthConfig> for ValidationConfig {
 }
 
 /// JWKS endpoint configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JwksConfig {
     /// JWKS endpoint URL
     pub uri: String,
@@ -131,12 +131,7 @@ mod tests {
 
         let json = serde_json::to_string_pretty(&config).unwrap();
         let deserialized: JwksConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.uri, config.uri);
-        assert_eq!(
-            deserialized.refresh_interval_seconds,
-            config.refresh_interval_seconds
-        );
-        assert_eq!(deserialized.max_backoff_seconds, config.max_backoff_seconds);
+        assert_eq!(deserialized, config);
     }
 
     #[test]

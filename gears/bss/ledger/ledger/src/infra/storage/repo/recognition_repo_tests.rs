@@ -252,7 +252,7 @@ async fn creation_replacement_uniqueness_exact_caps_and_metadata() {
                     .await
                     .is_err()
             );
-            assert!(matches!(
+            assert_eq!(
                 r.insert_segments(
                     tx,
                     &s,
@@ -260,8 +260,8 @@ async fn creation_replacement_uniqueness_exact_caps_and_metadata() {
                 )
                 .await,
                 Err(RepoError::Money(MoneyError::ScaleMismatch))
-            ));
-            assert!(matches!(
+            );
+            assert_eq!(
                 r.insert_segments(
                     tx,
                     &s,
@@ -269,7 +269,7 @@ async fn creation_replacement_uniqueness_exact_caps_and_metadata() {
                 )
                 .await,
                 Err(RepoError::Money(MoneyError::CurrencyMismatch))
-            ));
+            );
             r.add_recognized(tx, &s, tenant, "s", &money("0.1")).await?;
             r.add_recognized(tx, &s, tenant, "s", &money("0.2")).await?;
             assert!(matches!(
@@ -340,11 +340,11 @@ async fn creation_replacement_uniqueness_exact_caps_and_metadata() {
             let max = money("9999999999999999999999999999");
             r.insert_schedule(tx, &s, &schedule(tenant, "max", max.clone()))
                 .await?;
-            assert!(matches!(
+            assert_eq!(
                 r.increase_total_deferred(tx, &s, tenant, "max", &money("1"))
                     .await,
                 Err(RepoError::Money(MoneyError::AmountOutOfRange))
-            ));
+            );
             r.add_recognized(tx, &s, tenant, "max", &max).await?;
             // Exact cap is tested before narrowing the out-of-range intermediate.
             assert!(matches!(
@@ -808,10 +808,10 @@ async fn journal_disaggregation_exact_cancellation_currency_grains_and_scale_val
         .exec(&conn)
         .await
         .unwrap();
-    assert!(matches!(
+    assert_eq!(
         repo.list_revenue_disaggregation(&s, tenant, None).await,
         Err(RepoError::Money(MoneyError::AmountOutOfRange))
-    ));
+    );
 }
 
 #[tokio::test]

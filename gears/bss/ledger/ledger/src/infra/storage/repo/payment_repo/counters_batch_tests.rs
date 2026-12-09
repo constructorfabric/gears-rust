@@ -159,10 +159,7 @@ async fn deltas_on_one_counter_sum_and_a_violating_combination_writes_nothing() 
             .unwrap(),
         )],
     ));
-    assert!(
-        matches!(foreign, Err(RepoError::Money(MoneyError::ScaleMismatch))),
-        "{foreign:?}"
-    );
+    assert_eq!(foreign, Err(RepoError::Money(MoneyError::ScaleMismatch)));
     let (rp, sc) = (repo.clone(), scope.clone());
     attempt!(db, |txn| rp.add_settlement_deltas(
         txn,
