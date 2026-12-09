@@ -54,6 +54,7 @@ use crate::infra::model_policy::ModelPolicyGateway;
 pub const DEFAULT_URL_PREFIX: &str = "/mini-chat";
 
 /// The mini-chat gear: multi-tenant AI chat with SSE streaming.
+#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
 #[toolkit::gear(
     name = "mini-chat",
     deps = [types_registry, authn_resolver, authz_resolver, oagw],

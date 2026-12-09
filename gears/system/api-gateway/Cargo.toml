@@ -31,7 +31,7 @@ toolkit-transport-grpc = { workspace = true }
 toolkit-contract = { workspace = true, features = ["platform-credential"] }
 toolkit-canonical-errors = { workspace = true, features = ["axum"] }
 cf-gears-system-sdks = { workspace = true, features = ["directory_grpc"] }
-authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.47", path = "../authn-resolver/authn-resolver-sdk" }
+authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.47", path = "../authn-resolver/authn-resolver-sdk", features = ["rest-client"] }
 toolkit-gts = { workspace = true }
 grpc_hub = { workspace = true }
 authn-resolver = { workspace = true }

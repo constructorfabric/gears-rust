@@ -26,6 +26,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 schemars = { workspace = true }
 time = { workspace = true }
+humantime-serde = { workspace = true }
 utoipa = { workspace = true, features = ["uuid"] }
 uuid = { workspace = true }
 
@@ -42,6 +43,9 @@ toolkit-security = { workspace = true }
 # REST transport (optional)
 toolkit-http = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
+# The SDK cache of the resolving client (rest-client)
+tokio = { workspace = true, features = ["sync", "time", "rt"], optional = true }
+tracing = { workspace = true, optional = true }
 
 [features]
 # `MockAuthNResolver` (`testing` module) for consumers' tests; enable only
@@ -50,13 +54,21 @@ test-util = []
 # Generated REST clients behind the sanitised `AuthNResolverApiRestClient`
 # (and, with the cache, `AuthNResolverApiRestResolvingClient`) for
 # out-of-process consumers.
-rest-client = ["toolkit-contract/rest-client", "dep:toolkit-http"]
+rest-client = [
+    "toolkit-contract/rest-client",
+    "dep:toolkit-http",
+    "dep:tokio",
+    "dep:tracing",
+]
 # Server-side DTO markers and generated route registration, for the resolver.
 rest-server = ["toolkit-contract/rest-server", "dep:axum"]
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "test-util"] }
+axum = { workspace = true }
+toolkit-canonical-errors = { workspace = true }
 proptest = { workspace = true }
 tracing = { workspace = true }
 tracing-test = { workspace = true }
+tracing-subscriber = { workspace = true }
 cf-gears-authn-resolver-sdk = { path = ".", features = ["test-util"] }

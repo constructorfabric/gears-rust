@@ -179,6 +179,15 @@ impl ConfigProvider for EmptyConfig {
 async fn a_grpc_consumer_finds_its_provider_through_the_runtime() {
     let _ = GrpcConsumer;
     let directory = Arc::new(GearManager::new());
+    // The binary links `api-contracts-grpc`, whose `#[consumes]` of the AuthN resolver is a
+    // readiness dependency of every host linking it: list a remote resolver, as a deployment
+    // without a local one does. It is never called here.
+    directory
+        .register_instance(Arc::new(
+            GearInstance::new("authn-resolver", Uuid::new_v4())
+                .with_rest_endpoint(Endpoint::from_uri("http://127.0.0.1:9")),
+        ))
+        .unwrap();
     let hub_gear = Arc::new(MockHub {
         directory: Arc::clone(&directory),
         installers: Mutex::new(None),

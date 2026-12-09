@@ -181,6 +181,8 @@ The service is delivered as a **Constructor Fabric Gear** — the platform's uni
 | External | Type and trait resolution, tenant ancestry, authentication and authorization decisions, secret storage, event transport, entitlement | `types-registry`, `tenant-resolver`, `authn-resolver`, `authz-resolver`, `credstore`, `event-broker`, `license-resolver`; optionally `account-management` (actor names on the history read). Audit is **not** external in R1 — the store is gear-local (§4.2 *Audit Emitter*) |
 | Storage | Declarations, categories, values, audit records | PostgreSQL via `toolkit-db`, reached through `SecureConn` (§4.8 *The Data Path*) |
 
+The AuthN resolver is consumed through `#[toolkit::consumes(contract = AuthNResolverApi, from = "authn-resolver")]`, a readiness dependency: a host with a local resolver is ready through it (whether or not that resolver serves REST); a host without one is ready only once the directory resolves an `authn-resolver` endpoint, and until then authenticating calls fail with `ServiceUnavailable`.
+
 #### Context View
 
 ```mermaid

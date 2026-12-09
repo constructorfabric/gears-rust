@@ -36,10 +36,13 @@
 toolkit_gts::declare_gts_inventory!();
 
 pub mod bearer;
+#[cfg(feature = "rest-client")]
+pub mod cache;
 pub mod contract;
 pub mod error;
 pub mod gts;
 pub mod models;
+pub mod options;
 mod rest;
 #[cfg(feature = "rest-client")]
 mod rest_client;
@@ -67,9 +70,17 @@ pub use models::{
 };
 // REST projection: the HTTP binding (always), route registration
 // (`rest-server`) and the sanitised clients (`rest-client`).
+#[cfg(feature = "rest-client")]
+pub use cache::CachedAuthNResolver;
+pub use options::{
+    AuthNClientOptions, AuthNClientOptionsError, CacheSettings, InboundCacheSettings,
+    S2sCacheSettings,
+};
 pub use rest::{AuthNResolverApiRest, auth_n_resolver_api_rest_http_binding};
 #[cfg(feature = "rest-server")]
-pub use rest::{register_auth_n_resolver_api_rest_routes, register_auth_n_resolver_api_rest_routes_with};
+pub use rest::{
+    register_auth_n_resolver_api_rest_routes, register_auth_n_resolver_api_rest_routes_with,
+};
 #[cfg(feature = "rest-client")]
 pub use rest_client::{AuthNResolverApiRestClient, AuthNResolverApiRestResolvingClient};
 pub use scopes::{ScopeSet, ScopeSetError};

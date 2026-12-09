@@ -1,0 +1,572 @@
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::json;
+use toolkit_canonical_errors::CanonicalError;
+
+use super::super::fake::{Fake, TestTime, cached, ctx, identity, settle};
+use crate::contract::AuthNResolverApi;
+use crate::error::{Rejection, RejectionReason};
+use crate::models::{
+    AuthenticationOutcome, AuthenticationRequest, AuthenticationResult, CachePolicy,
+};
+use crate::options::AuthNClientOptions;
+
+const SECONDS: fn(u64) -> Duration = Duration::from_secs;
+
+fn options(value: &serde_json::Value) -> AuthNClientOptions {
+    serde_json::from_value(json!({ "cache": { "inbound": value } })).expect("options")
+}
+
+fn authenticated(subject: u128, cache: CachePolicy) -> AuthenticationOutcome {
+    AuthenticationOutcome::Authenticated(AuthenticationResult::new(identity(subject), cache))
+}
+
+fn request(token: &str) -> AuthenticationRequest {
+    AuthenticationRequest::new(token)
+}
+
+/// The subject and the policy of a success; panics with a fixed text otherwise.
+fn success(outcome: Result<AuthenticationOutcome, CanonicalError>) -> (u128, CachePolicy) {
+    match outcome {
+        Ok(AuthenticationOutcome::Authenticated(result)) => {
+            (result.security_context.subject_id.as_u128(), result.cache)
+        }
+        _ => panic!("expected an authenticated outcome"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_result_is_reused_for_its_max_age_and_answers_the_remainder() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock
+        .authenticate_returns(Ok(authenticated(1, CachePolicy::MaxAge(SECONDS(30)))));
+    let cache = cached(&fake, &AuthNClientOptions::default(), time);
+
+    let first = success(cache.authenticate(ctx(), request("t")).await);
+    tokio::time::advance(SECONDS(10)).await;
+    let second = success(cache.authenticate(ctx(), request("t")).await);
+    tokio::time::advance(SECONDS(21)).await;
+    let _third = success(cache.authenticate(ctx(), request("t")).await);
+
+    assert_eq!(first, (1, CachePolicy::MaxAge(SECONDS(30))));
+    assert_eq!(second, (1, CachePolicy::MaxAge(SECONDS(20))));
+    assert_eq!(fake.mock.authenticate_call_count(), 2, "reloaded after 30s");
+}
+
+#[tokio::test(start_paused = true)]
+async fn reuse_is_bounded_by_max_ttl_and_expires_at() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock
+        .authenticate_returns(Ok(authenticated(1, CachePolicy::MaxAge(SECONDS(60)))));
+    let cache = cached(&fake, &options(&json!({ "max_ttl": "20s" })), time);
+    let first = success(cache.authenticate(ctx(), request("ttl")).await);
+    tokio::time::advance(SECONDS(21)).await;
+    drop(cache.authenticate(ctx(), request("ttl")).await);
+    assert_eq!(first.1, CachePolicy::MaxAge(SECONDS(20)));
+    assert_eq!(fake.mock.authenticate_call_count(), 2, "max_ttl ends reuse");
+
+    let (fake, time) = (Fake::new(), TestTime::start());
+    let expires_at = time.wall_in(SECONDS(10));
+    fake.mock.on_authenticate(move |_| {
+        Ok(AuthenticationOutcome::Authenticated(
+            AuthenticationResult::new(
+                identity(1).with_expires_at(expires_at),
+                CachePolicy::MaxAge(SECONDS(60)),
+            ),
+        ))
+    });
+    let cache = cached(&fake, &AuthNClientOptions::default(), time);
+    let first = success(cache.authenticate(ctx(), request("exp")).await);
+    tokio::time::advance(SECONDS(5)).await;
+    let second = success(cache.authenticate(ctx(), request("exp")).await);
+    assert_eq!(first.1, CachePolicy::MaxAge(SECONDS(10)));
+    assert_eq!(second.1, CachePolicy::MaxAge(SECONDS(5)));
+    assert_eq!(fake.mock.authenticate_call_count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_success_past_its_expiry_is_never_handed_out() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    let expired = time.wall_ago(SECONDS(1));
+    fake.mock.on_authenticate(move |_| {
+        Ok(AuthenticationOutcome::Authenticated(
+            AuthenticationResult::new(
+                identity(1).with_expires_at(expired),
+                CachePolicy::MaxAge(SECONDS(60)),
+            ),
+        ))
+    });
+    let cache = cached(&fake, &AuthNClientOptions::default(), time);
+
+    for _ in 0..2 {
+        let outcome = cache.authenticate(ctx(), request("old")).await;
+        assert!(
+            matches!(outcome, Ok(AuthenticationOutcome::Rejected(r)) if r.reason == RejectionReason::Expired),
+            "expected rejected/expired"
+        );
+    }
+    assert_eq!(fake.mock.authenticate_call_count(), 2, "never stored");
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_store_rejections_and_errors_are_not_cached() {
+    let answers: [Result<AuthenticationOutcome, CanonicalError>; 3] = [
+        Ok(authenticated(1, CachePolicy::NoStore)),
+        Ok(AuthenticationOutcome::Rejected(Rejection::new(
+            RejectionReason::Invalid,
+        ))),
+        Err(CanonicalError::service_unavailable().create()),
+    ];
+    for answer in answers {
+        let (fake, time) = (Fake::new(), TestTime::start());
+        fake.mock.authenticate_returns(answer);
+        let cache = cached(&fake, &AuthNClientOptions::default(), time);
+
+        drop(cache.authenticate(ctx(), request("t")).await);
+        drop(cache.authenticate(ctx(), request("t")).await);
+
+        assert_eq!(fake.mock.authenticate_call_count(), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_zero_max_ttl_disables_the_cache() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock
+        .authenticate_returns(Ok(authenticated(1, CachePolicy::MaxAge(SECONDS(30)))));
+    let cache = cached(&fake, &options(&json!({ "max_ttl": "0s" })), time);
+
+    let first = success(cache.authenticate(ctx(), request("t")).await);
+    drop(cache.authenticate(ctx(), request("t")).await);
+
+    assert_eq!(
+        first.1,
+        CachePolicy::NoStore,
+        "nothing downstream may reuse it"
+    );
+    assert_eq!(fake.mock.authenticate_call_count(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_calls_share_one_load_that_survives_a_cancelled_caller() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock
+        .authenticate_returns(Ok(authenticated(1, CachePolicy::MaxAge(SECONDS(30)))));
+    fake.hold();
+    let cache = Arc::new(cached(&fake, &AuthNClientOptions::default(), time));
+
+    let first = tokio::spawn({
+        let cache = Arc::clone(&cache);
+        async move { cache.authenticate(ctx(), request("t")).await }
+    });
+    settle().await;
+    let waiters: Vec<_> = (0..4)
+        .map(|_| {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move { cache.authenticate(ctx(), request("t")).await })
+        })
+        .collect();
+    settle().await;
+    first.abort();
+    fake.release(1);
+
+    for waiter in waiters {
+        assert_eq!(success(waiter.await.unwrap()).0, 1);
+    }
+    assert_eq!(fake.mock.authenticate_call_count(), 1);
+    drop(cache.authenticate(ctx(), request("t")).await);
+    assert_eq!(
+        fake.mock.authenticate_call_count(),
+        1,
+        "the load stored its result"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn fresh_bypasses_the_entry_and_an_ordinary_call_joins_it() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock.on_authenticate(|req| {
+        let subject = if req.fresh { 2 } else { 1 };
+        Ok(authenticated(subject, CachePolicy::MaxAge(SECONDS(30))))
+    });
+    let cache = Arc::new(cached(&fake, &AuthNClientOptions::default(), time));
+    drop(cache.authenticate(ctx(), request("t")).await);
+
+    fake.hold();
+    let forced = tokio::spawn({
+        let cache = Arc::clone(&cache);
+        async move {
+            cache
+                .authenticate(ctx(), request("t").with_fresh(true))
+                .await
+        }
+    });
+    settle().await;
+    let ordinary = tokio::spawn({
+        let cache = Arc::clone(&cache);
+        async move { cache.authenticate(ctx(), request("t")).await }
+    });
+    settle().await;
+    fake.release(1);
+
+    assert_eq!(success(forced.await.unwrap()).0, 2);
+    assert_eq!(
+        success(ordinary.await.unwrap()).0,
+        2,
+        "joined the forced load"
+    );
+    let calls = fake.mock.authenticate_calls();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].fresh, "the forced load is sent fresh");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_load_older_than_a_forced_one_never_stores() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock.on_authenticate(|req| {
+        let subject = if req.fresh { 2 } else { 1 };
+        Ok(authenticated(subject, CachePolicy::MaxAge(SECONDS(30))))
+    });
+    fake.hold();
+    let cache = Arc::new(cached(&fake, &AuthNClientOptions::default(), time));
+
+    let old = tokio::spawn({
+        let cache = Arc::clone(&cache);
+        async move { cache.authenticate(ctx(), request("t")).await }
+    });
+    settle().await;
+    let forced = tokio::spawn({
+        let cache = Arc::clone(&cache);
+        async move {
+            cache
+                .authenticate(ctx(), request("t").with_fresh(true))
+                .await
+        }
+    });
+    settle().await;
+    // The gate is FIFO: the old load answers first, then the forced one.
+    fake.release(1);
+    assert_eq!(success(old.await.unwrap()).0, 1);
+    // The forced load is still out: the old result must not be served.
+    let between = tokio::spawn({
+        let cache = Arc::clone(&cache);
+        async move { cache.authenticate(ctx(), request("t")).await }
+    });
+    settle().await;
+    fake.release(1);
+    assert_eq!(success(forced.await.unwrap()).0, 2);
+    assert_eq!(
+        success(between.await.unwrap()).0,
+        2,
+        "joined the forced load"
+    );
+
+    let next = success(cache.authenticate(ctx(), request("t")).await);
+    assert_eq!(
+        next.0, 2,
+        "the forced result is stored, the old one never was"
+    );
+    assert_eq!(fake.mock.authenticate_call_count(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_an_exhausted_load_budget_refuses_and_a_full_store_still_delivers() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock
+        .authenticate_returns(Ok(authenticated(1, CachePolicy::MaxAge(SECONDS(30)))));
+    let cache = Arc::new(cached(
+        &fake,
+        &options(&json!({ "max_entries": 1, "max_in_flight": 1 })),
+        time,
+    ));
+    drop(cache.authenticate(ctx(), request("a")).await);
+
+    // Store full: "b" is loaded and delivered, not stored.
+    let b = success(cache.authenticate(ctx(), request("b")).await);
+    drop(cache.authenticate(ctx(), request("b")).await);
+    assert_eq!(b.0, 1);
+    assert_eq!(
+        fake.mock.authenticate_call_count(),
+        3,
+        "b loaded twice, never stored"
+    );
+
+    fake.hold();
+    let held = tokio::spawn({
+        let cache = Arc::clone(&cache);
+        async move { cache.authenticate(ctx(), request("c")).await }
+    });
+    settle().await;
+    let refused = tokio::time::timeout(SECONDS(5), cache.authenticate(ctx(), request("d")))
+        .await
+        .expect("refused at once, not queued");
+    assert!(matches!(
+        refused,
+        Err(CanonicalError::ServiceUnavailable { .. })
+    ));
+    assert_eq!(
+        fake.mock.authenticate_call_count(),
+        4,
+        "the refusal reached no resolver"
+    );
+    let hit = success(cache.authenticate(ctx(), request("a")).await);
+    assert_eq!(hit.0, 1, "a stored entry is still served");
+    fake.release(1);
+    drop(held.await.unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panicking_load_fails_its_callers_and_frees_its_slot() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock.on_authenticate(|_| panic!("backend panic"));
+    let cache = cached(&fake, &options(&json!({ "max_in_flight": 1 })), time);
+
+    let outcome = cache.authenticate(ctx(), request("t")).await;
+    assert!(matches!(outcome, Err(CanonicalError::Internal { .. })));
+
+    fake.mock
+        .authenticate_returns(Ok(authenticated(1, CachePolicy::MaxAge(SECONDS(30)))));
+    assert_eq!(success(cache.authenticate(ctx(), request("t")).await).0, 1);
+}
+
+/// F3-6: a caller arriving after a forced load started never joins the older
+/// load, even once the forced one has finished and left no entry.
+#[tokio::test(start_paused = true)]
+async fn a_new_caller_never_joins_a_load_superseded_by_a_forced_one() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock.on_authenticate(|req| {
+        if req.fresh {
+            Ok(AuthenticationOutcome::Rejected(Rejection::new(
+                RejectionReason::Invalid,
+            )))
+        } else {
+            Ok(authenticated(1, CachePolicy::MaxAge(SECONDS(30))))
+        }
+    });
+    fake.hold_plain();
+    let cache = Arc::new(cached(&fake, &AuthNClientOptions::default(), time));
+
+    let old = tokio::spawn({
+        let cache = Arc::clone(&cache);
+        async move { cache.authenticate(ctx(), request("t")).await }
+    });
+    settle().await;
+    let forced = cache
+        .authenticate(ctx(), request("t").with_fresh(true))
+        .await;
+    assert!(
+        matches!(forced, Ok(AuthenticationOutcome::Rejected(_))),
+        "the forced load rejected"
+    );
+    let late = tokio::spawn({
+        let cache = Arc::clone(&cache);
+        async move { cache.authenticate(ctx(), request("t")).await }
+    });
+    settle().await;
+
+    assert_eq!(
+        fake.mock.authenticate_call_count(),
+        3,
+        "the late caller started its own load"
+    );
+    fake.release(2);
+    drop(old.await.unwrap());
+    drop(late.await.unwrap());
+}
+
+/// F3-9: a delivery whose credential expired on the monotonic clock is never
+/// handed out, even after the wall clock was moved back.
+#[tokio::test(start_paused = true)]
+async fn a_delayed_delivery_past_its_expiry_is_refused_after_a_wall_rewind() {
+    let time = TestTime::start();
+    let clock = time.clock();
+    let published = clock.now();
+    let result = AuthenticationResult::new(
+        identity(1).with_expires_at(time.wall_in(SECONDS(2))),
+        CachePolicy::NoStore,
+    );
+    let expiry = super::super::expiry_at(result.security_context.expires_at, published);
+
+    tokio::time::advance(SECONDS(3)).await;
+    time.rewind(SECONDS(10));
+    let outcome = super::hand_out(
+        Ok(AuthenticationOutcome::Authenticated(result)),
+        None,
+        expiry,
+        clock.now(),
+    );
+
+    assert!(
+        matches!(outcome, Ok(AuthenticationOutcome::Rejected(r)) if r.reason == RejectionReason::Expired),
+        "expected rejected/expired"
+    );
+}
+
+/// F3-12: the public decorator itself refuses a nil identity and never
+/// stores it.
+#[tokio::test(start_paused = true)]
+async fn the_decorator_refuses_an_unusable_identity() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock
+        .authenticate_returns(Ok(AuthenticationOutcome::Authenticated(
+            AuthenticationResult::new(
+                crate::models::WireSecurityContext::new(
+                    uuid::Uuid::nil(),
+                    uuid::Uuid::from_u128(7),
+                    Vec::new(),
+                ),
+                CachePolicy::MaxAge(SECONDS(30)),
+            ),
+        )));
+    for options in [
+        AuthNClientOptions::default(),
+        options(&json!({ "max_ttl": "0s" })),
+    ] {
+        let cache = cached(&fake, &options, time);
+        for _ in 0..2 {
+            let outcome = cache.authenticate(ctx(), request("t")).await;
+            assert!(
+                matches!(outcome, Err(CanonicalError::Internal { .. })),
+                "not refused"
+            );
+        }
+    }
+    assert_eq!(fake.mock.authenticate_call_count(), 4, "never stored");
+}
+
+/// Reuse is counted from the start of the RPC: a slow answer is reused only
+/// for what is left, and one whose budget ran out in transit is delivered to
+/// its callers but not stored.
+#[tokio::test(start_paused = true)]
+async fn a_slow_rpc_counts_reuse_from_its_start() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock
+        .authenticate_returns(Ok(authenticated(1, CachePolicy::MaxAge(SECONDS(30)))));
+    fake.hold();
+    let cache = Arc::new(cached(&fake, &AuthNClientOptions::default(), time));
+
+    let slow = tokio::spawn({
+        let cache = Arc::clone(&cache);
+        async move { cache.authenticate(ctx(), request("slow")).await }
+    });
+    settle().await;
+    tokio::time::advance(SECONDS(20)).await;
+    fake.release(1);
+    assert_eq!(
+        success(slow.await.unwrap()).1,
+        CachePolicy::MaxAge(SECONDS(10))
+    );
+
+    let late = tokio::spawn({
+        let cache = Arc::clone(&cache);
+        async move { cache.authenticate(ctx(), request("late")).await }
+    });
+    settle().await;
+    tokio::time::advance(SECONDS(31)).await;
+    fake.release(1);
+    assert_eq!(
+        success(late.await.unwrap()),
+        (1, CachePolicy::NoStore),
+        "a live result whose budget elapsed in transit is still delivered"
+    );
+    fake.release(1);
+    drop(cache.authenticate(ctx(), request("late")).await);
+    assert_eq!(
+        fake.mock.authenticate_call_count(),
+        3,
+        "and it was not stored"
+    );
+}
+
+/// Waiters that joined before the policy was known share a `NoStore`
+/// result; the next call goes to the resolver again.
+#[tokio::test(start_paused = true)]
+async fn no_store_is_shared_with_waiters_that_joined_before_it_was_known() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock
+        .authenticate_returns(Ok(authenticated(1, CachePolicy::NoStore)));
+    fake.hold();
+    let cache = Arc::new(cached(&fake, &AuthNClientOptions::default(), time));
+
+    let waiters: Vec<_> = (0..3)
+        .map(|_| {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move { cache.authenticate(ctx(), request("t")).await })
+        })
+        .collect();
+    settle().await;
+    fake.release(1);
+    for waiter in waiters {
+        assert_eq!(success(waiter.await.unwrap()), (1, CachePolicy::NoStore));
+    }
+    assert_eq!(fake.mock.authenticate_call_count(), 1);
+
+    fake.release(1);
+    drop(cache.authenticate(ctx(), request("t")).await);
+    assert_eq!(fake.mock.authenticate_call_count(), 2);
+}
+
+/// Either clock ends reuse: a wall-clock jump forward ends it early, and a
+/// rewind never extends it past the monotonic deadline.
+#[tokio::test(start_paused = true)]
+async fn a_wall_clock_jump_ends_reuse_and_a_rewind_never_extends_it() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock
+        .authenticate_returns(Ok(authenticated(1, CachePolicy::MaxAge(SECONDS(60)))));
+    let cache = cached(&fake, &AuthNClientOptions::default(), time);
+
+    drop(cache.authenticate(ctx(), request("jump")).await);
+    tokio::time::advance(SECONDS(10)).await;
+    time.jump(SECONDS(120));
+    drop(cache.authenticate(ctx(), request("jump")).await);
+    assert_eq!(
+        fake.mock.authenticate_call_count(),
+        2,
+        "the wall jump ended reuse"
+    );
+
+    drop(cache.authenticate(ctx(), request("rewind")).await);
+    tokio::time::advance(SECONDS(61)).await;
+    time.rewind(SECONDS(300));
+    drop(cache.authenticate(ctx(), request("rewind")).await);
+    assert_eq!(
+        fake.mock.authenticate_call_count(),
+        4,
+        "the rewind did not extend it"
+    );
+}
+
+/// The load budget is released when a load ends: a refused token is loaded
+/// once a slot is free.
+#[tokio::test(start_paused = true)]
+async fn the_load_budget_recovers_when_a_load_ends() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock
+        .authenticate_returns(Ok(authenticated(1, CachePolicy::MaxAge(SECONDS(30)))));
+    fake.hold();
+    let cache = Arc::new(cached(
+        &fake,
+        &options(&json!({ "max_in_flight": 1 })),
+        time,
+    ));
+
+    let held = tokio::spawn({
+        let cache = Arc::clone(&cache);
+        async move { cache.authenticate(ctx(), request("a")).await }
+    });
+    settle().await;
+    let refused = cache.authenticate(ctx(), request("b")).await;
+    assert!(matches!(
+        refused,
+        Err(CanonicalError::ServiceUnavailable { .. })
+    ));
+    fake.release(1);
+    drop(held.await.unwrap());
+
+    fake.release(1);
+    assert_eq!(success(cache.authenticate(ctx(), request("b")).await).0, 1);
+    assert_eq!(fake.mock.authenticate_call_count(), 2);
+}

@@ -48,6 +48,7 @@ use crate::web;
 
 /// Main API Gateway gear — owns the HTTP server (`rest_host`) and collects
 /// typed operation specs to emit a single `OpenAPI` document.
+#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
 #[toolkit::gear(
 	name = "api-gateway",
 	capabilities = [rest_host, rest, stateful],

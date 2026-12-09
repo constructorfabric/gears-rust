@@ -34,6 +34,96 @@ let authn = hub.get::<dyn AuthNResolverApi>()?;
 Take it where it is used (lazily, after proxy wiring) unless the gear must refuse to start
 without it.
 
+## Out of process: the REST transport and the SDK cache
+
+A gear consumes the resolver with
+
+```rust
+#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
+```
+
+plus `consume(contract = "AuthNResolverApi", ...)` in its `gear.gdl`, and the `rest-client`
+feature on this SDK. With a resolver in the same process, `ClientHub` serves it locally. Without
+one, proxy wiring installs `AuthNResolverApiRestResolvingClient`, which resolves `authn-resolver`
+in the directory on each call that reaches the network (a cache hit resolves nothing). `#[consumes]` also registers a readiness dependency: a host without
+a local resolver is ready only once an `authn-resolver` endpoint resolves.
+
+Only a dedicated resolver is reachable: one with `rest.enabled: true` serves
+`/authn-resolver/v1` and advertises itself in the directory. A resolver embedded in another host
+(`rest.enabled: false`, the default) is neither.
+
+| Client | Endpoint | Cache |
+|---|---|---|
+| `AuthNResolverApiRestResolvingClient::new(resolver, from, tuning)` | directory | `CachedAuthNResolver`, default options |
+| `AuthNResolverApiRestResolvingClient::with_options(.., &options)` | directory | the given `AuthNClientOptions` (validated) |
+| `AuthNResolverApiRestClient::new(ClientConfig)` | fixed | none |
+
+Both normalise every call error by category: the error is rebuilt with fixed text, keeping
+only its category and `retry_after`, so nothing a peer wrote reaches the caller or its logs. A
+`200` success whose identity has a nil subject or tenant is `Internal`, never a success.
+
+### The SDK cache
+
+`CachedAuthNResolver` (feature `rest-client`) sits in front of the remote client:
+
+- **`authenticate`** — keyed by SHA-256 of the token. A result is reused for
+  `min(plugin MaxAge, expires_at, max_ttl)`, counted from the start of the call, never past
+  the credential's expiry on either the monotonic or the wall clock. `NoStore` is shared only
+  with callers already waiting on that call; `Rejected` and errors are never reused. Concurrent
+  callers of one token share one call. `fresh` forces a new call that never joins an ordinary
+  one; an ordinary caller joins a running ordinary call, else a running forced one.
+- **`exchange_client_credentials`** — keyed by client id, an HMAC of the secret under a random
+  key drawn when the cache is built (each client has its own), and the scopes. A token is
+  reused until the earliest of the plugin's `MaxAge` and `max_ttl` (counted from the start of
+  the call) and its `expires_at`, minus `safety_margin`; without an `expires_at`, `MaxAge` and
+  `max_ttl` alone bound it. A lifetime not above `safety_margin` is not stored;
+  the first call past a jittered 70–80% point refreshes it in the background with a plain call,
+  so the plugin's token cache can share one replacement between consumers. After an error or a
+  rejection the key backs off (`min_backoff` doubling up to `max_backoff`): inside the window
+  the last `Rejected`, or `ServiceUnavailable` with `retry_after`, is answered without a call.
+  A live entry still serves after `ServiceUnavailable` / `DeadlineExceeded` only.
+  `after_rejection` is compare-and-refresh (a stored live token that differs, or a forced
+  issuance); `acquisition_timeout` bounds each issuance.
+
+Keys and tokens never appear in `Debug` output or logs. Loads run as their own tasks in the
+caller's span, so a cancelled caller does not cancel them for others.
+
+### Options
+
+`AuthNClientOptions` (serde, durations in humantime, unknown fields refused):
+
+| Field | Default | Bound |
+|---|---|---|
+| `cache.inbound.max_ttl` | `5m` (`0` disables the cache) | ≤ 24h |
+| `cache.inbound.max_entries` | `10000` stored results | 1–100 000 |
+| `cache.inbound.max_in_flight` | `256` concurrent calls; beyond, `ServiceUnavailable` | 1–4096 |
+| `cache.s2s.max_ttl` | `1h` (`0` disables the cache) | ≤ 24h |
+| `cache.s2s.max_entries` | `1024` units: stored tokens, running calls, backoff records, and expiring deliveries still awaited | 1–100 000 |
+| `cache.s2s.safety_margin` | `30s` | ≤ 24h |
+| `cache.s2s.min_backoff` / `max_backoff` | `1s` / `60s` | min non-zero; min ≤ max ≤ 24h |
+| `cache.s2s.acquisition_timeout` | `30s` | non-zero, ≤ 24h |
+
+`validate()` names the offending field. A full inbound store still authenticates (the result
+is delivered, not stored); only `max_in_flight` refuses. The S2S budget refuses a call
+that needs a new unit once every unit is taken; a live stored token is still served.
+
+### Transport security
+
+The hop carries presented bearers, client secrets and issued tokens. Run it over TLS with
+certificate verification, or inside a trusted mesh that provides it. To refuse a plaintext
+endpoint, set `require_tls` for the consumed gear:
+
+```yaml
+gears:
+  my-gear:
+    clients:
+      consumes:
+        authn-resolver:
+          require_tls: true
+```
+
+The client then refuses an `http://` endpoint before sending anything.
+
 ## Authenticating a token
 
 A "no" is an answer, not an error: a rejected token is `Ok(AuthenticationOutcome::Rejected)`.

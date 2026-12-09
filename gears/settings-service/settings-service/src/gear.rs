@@ -60,6 +60,7 @@ pub type ConcreteResolver = crate::domain::resolution::ValueResolver<
 >;
 
 #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
+#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
 #[toolkit::gear(
     name = "settings-service",
     deps = [types_registry, credstore],
