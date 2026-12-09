@@ -205,7 +205,7 @@ For a tenant-plane contract (methods take `SecurityContext`):
   Serve only tenant-plane services from a process whose hub is `permissive`, and keep platform-plane
   services (cluster, the directory) in processes whose hub is `required`;
 - grpc-hub does not authenticate the bearer. The server does it itself, for example with the in-process
-  `AuthNResolverClient` wrapped in `AuthNResolverBearerAuthenticator`.
+  `AuthNResolverApi` wrapped in `AuthNResolverBearerAuthenticator`.
 
 ```yaml
 gears:

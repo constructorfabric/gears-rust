@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use authn_resolver_sdk::{AuthNResolverPluginClient, AuthNResolverPluginSpecV1};
+use authn_resolver_sdk::{AuthNResolverPluginBackend, AuthNResolverPluginSpecV1};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use toolkit::client_hub::{ClientHub, ClientScope};
@@ -47,7 +47,7 @@ fn instance_id() -> String {
 }
 
 fn bound(hub: &ClientHub) -> bool {
-    hub.try_get_scoped::<dyn AuthNResolverPluginClient>(&ClientScope::gts_id(&instance_id()))
+    hub.try_get_scoped::<dyn AuthNResolverPluginBackend>(&ClientScope::gts_id(&instance_id()))
         .is_some()
 }
 
@@ -113,7 +113,7 @@ async fn the_instance_is_discoverable_in_the_platform_catalogue_after_publicatio
     assert!(content.get("project_id").is_none());
     let selected = toolkit::plugins::choose_registered_plugin_instance::<
         AuthNResolverPluginSpecV1,
-        dyn AuthNResolverPluginClient,
+        dyn AuthNResolverPluginBackend,
     >(
         &hub,
         "cf",

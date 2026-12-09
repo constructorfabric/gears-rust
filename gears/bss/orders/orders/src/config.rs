@@ -222,6 +222,19 @@ pub struct CommercialIdentityConfig {
     pub scopes: Vec<String>,
 }
 
+impl CommercialIdentityConfig {
+    /// The requested scopes as the `AuthN` contract carries them; `None` when none are
+    /// configured.
+    ///
+    /// # Errors
+    /// A scope is blank, not an RFC 6749 scope token, or the list is over a bound.
+    pub fn scope_set(
+        &self,
+    ) -> Result<Option<authn_resolver_sdk::ScopeSet>, authn_resolver_sdk::ScopeSetError> {
+        authn_resolver_sdk::ScopeSet::optional(&self.scopes)
+    }
+}
+
 impl GateConfig {
     /// Reject a deadline (port, authority exchange or acceptance) outside `1..=60000` ms, a
     /// duplicated seller identity, an empty or unresolved (`${`) `client_secret`, a blank
@@ -270,8 +283,9 @@ impl GateConfig {
                 identity.seller_tenant_id
             );
             anyhow::ensure!(
-                identity.scopes.iter().all(|s| !s.trim().is_empty()),
-                "bss-orders: gate.commercial_identities[{}]: a scope is blank",
+                identity.scope_set().is_ok(),
+                "bss-orders: gate.commercial_identities[{}]: a scope is blank, not a valid scope \
+                 token, or the list is too long",
                 identity.seller_tenant_id
             );
         }

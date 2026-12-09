@@ -1214,7 +1214,9 @@ impl Pair {
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         {
-            if event["fields"]["message"] != "authn_resolver call failed"
+            // An unknown bearer is an answer, not a failure: the resolver logs it as a
+            // secret-free rejection (operation and reason only).
+            if event["fields"]["message"] != "authn_resolver rejected the credential"
                 || event["fields"]["operation"] != "authenticate"
             {
                 continue;

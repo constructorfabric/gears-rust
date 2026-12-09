@@ -4,19 +4,35 @@
 //! Uses `MockOidcServer` with its token endpoint to verify the full
 //! exchange flow: credentials -> token endpoint -> JWT validation -> `SecurityContext`.
 
-use authn_resolver_sdk::{AuthNResolverError, AuthNResolverPluginClient, ClientCredentialsRequest};
+use authn_resolver_sdk::{
+    AuthNResolverPluginBackend, ClientCredentialsOutcome, ClientCredentialsRequest,
+    ClientCredentialsResult, RejectionReason,
+};
 use oidc_authn_plugin::authenticate::OidcAuthNPlugin;
 use oidc_authn_plugin::claim_mapper;
 use oidc_authn_plugin::config::S2sConfig;
-use secrecy::SecretString;
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_security::PlatformSecurityContext;
 
 pub mod common;
 
 fn make_request(client_id: &str, client_secret: &str) -> ClientCredentialsRequest {
-    ClientCredentialsRequest {
-        client_id: client_id.to_owned(),
-        client_secret: SecretString::from(client_secret),
-        scopes: vec![],
+    ClientCredentialsRequest::new(client_id, client_secret)
+}
+
+async fn exchange(
+    plugin: &OidcAuthNPlugin,
+    request: &ClientCredentialsRequest,
+) -> Result<ClientCredentialsOutcome, CanonicalError> {
+    plugin
+        .exchange_client_credentials(PlatformSecurityContext::outbound_marker(), request.clone())
+        .await
+}
+
+fn issued(outcome: Result<ClientCredentialsOutcome, CanonicalError>) -> ClientCredentialsResult {
+    match outcome {
+        Ok(ClientCredentialsOutcome::Issued(result)) => result,
+        other => panic!("expected Issued, got {other:?}"),
     }
 }
 
@@ -61,21 +77,23 @@ async fn s2s_exchange_valid_credentials_returns_security_context() -> anyhow::Re
     let plugin = make_plugin_with_s2s(issuer, s2s_config);
 
     let request = make_request(common::TEST_S2S_CLIENT_ID, common::TEST_S2S_CLIENT_SECRET);
-    let result = plugin.exchange_client_credentials(&request).await;
+    let result = exchange(&plugin, &request).await;
 
-    assert!(
-        result.is_ok(),
-        "valid S2S credentials should succeed: {result:?}"
-    );
-    let auth_result = result.unwrap();
+    let auth_result = issued(result);
+    let context = auth_result.security_context()?;
     assert_eq!(
-        auth_result.security_context.subject_tenant_id().to_string(),
+        context.subject_tenant_id().to_string(),
         "550e8400-e29b-41d4-a716-446655440222"
     );
     assert_eq!(
-        auth_result.security_context.subject_type(),
+        context.subject_type(),
         Some(common::TEST_S2S_DEFAULT_SUBJECT_TYPE)
     );
+    assert!(
+        auth_result.access_token.is_some(),
+        "the issued token is returned"
+    );
+    assert!(context.expires_at().is_some(), "the expiry is carried");
     Ok(())
 }
 
@@ -97,14 +115,13 @@ async fn s2s_exchange_applies_shared_first_party_clients() -> anyhow::Result<()>
     );
 
     let request = make_request(common::TEST_S2S_CLIENT_ID, common::TEST_S2S_CLIENT_SECRET);
-    let result = plugin.exchange_client_credentials(&request).await;
+    let result = exchange(&plugin, &request).await;
 
-    assert!(
-        result.is_ok(),
-        "S2S first-party client should authenticate: {result:?}"
+    let auth_result = issued(result);
+    assert_eq!(
+        auth_result.security_context.token_scopes,
+        vec!["*".to_owned()]
     );
-    let auth_result = result.unwrap();
-    assert_eq!(auth_result.security_context.token_scopes(), &["*"]);
     Ok(())
 }
 
@@ -126,20 +143,18 @@ async fn s2s_exchange_applies_shared_required_claims() -> anyhow::Result<()> {
     );
 
     let request = make_request(common::TEST_S2S_CLIENT_ID, common::TEST_S2S_CLIENT_SECRET);
-    let result = plugin.exchange_client_credentials(&request).await;
+    let result = exchange(&plugin, &request).await;
 
+    // The IdP issued a token the plugin cannot use: its fault, not the caller's.
     assert!(
-        matches!(
-            result,
-            Err(AuthNResolverError::Unauthorized(ref msg)) if msg == "missing claim"
-        ),
+        matches!(result, Err(CanonicalError::Internal { .. })),
         "S2S mapping should enforce shared required claims: {result:?}"
     );
     Ok(())
 }
 
 #[tokio::test]
-async fn s2s_exchange_invalid_credentials_returns_token_acquisition_failed() -> anyhow::Result<()> {
+async fn s2s_exchange_invalid_credentials_is_rejected_as_invalid_client() -> anyhow::Result<()> {
     let server = common::MockOidcServer::spawn()?;
     let issuer = server.issuer("realms/platform");
     let s2s_config = S2sConfig {
@@ -149,11 +164,15 @@ async fn s2s_exchange_invalid_credentials_returns_token_acquisition_failed() -> 
     let plugin = make_plugin_with_s2s(issuer, s2s_config);
 
     let request = make_request("unknown-client", "bad-secret");
-    let result = plugin.exchange_client_credentials(&request).await;
+    let result = exchange(&plugin, &request).await;
 
     assert!(
-        matches!(result, Err(AuthNResolverError::TokenAcquisitionFailed(_))),
-        "invalid credentials should return TokenAcquisitionFailed: {result:?}"
+        matches!(
+            result,
+            Ok(ClientCredentialsOutcome::Rejected(ref rejection))
+                if rejection.reason == RejectionReason::InvalidClient
+        ),
+        "invalid credentials should be rejected: {result:?}"
     );
     Ok(())
 }
@@ -170,12 +189,9 @@ async fn s2s_exchange_via_oidc_discovery() -> anyhow::Result<()> {
     let plugin = make_plugin_with_s2s(issuer, s2s_config);
 
     let request = make_request(common::TEST_S2S_CLIENT_ID, common::TEST_S2S_CLIENT_SECRET);
-    let result = plugin.exchange_client_credentials(&request).await;
+    let result = exchange(&plugin, &request).await;
 
-    assert!(
-        result.is_ok(),
-        "S2S via OIDC discovery should succeed: {result:?}"
-    );
+    issued(result);
     Ok(())
 }
 
@@ -204,10 +220,10 @@ async fn s2s_exchange_unreachable_discovery_returns_service_unavailable() {
     );
 
     let request = make_request("svc", "secret");
-    let result = plugin.exchange_client_credentials(&request).await;
+    let result = exchange(&plugin, &request).await;
 
     assert!(
-        matches!(result, Err(AuthNResolverError::ServiceUnavailable(_))),
+        matches!(result, Err(CanonicalError::ServiceUnavailable { .. })),
         "unreachable endpoint should return ServiceUnavailable: {result:?}"
     );
 }

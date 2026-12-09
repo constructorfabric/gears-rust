@@ -193,11 +193,12 @@ sequenceDiagram
    limit, CORS, MIME validation, and rate limiting run before anything
    security-related.
 2. **Authentication (AuthN)** — `authn_middleware` checks the route policy. For an
-   `.authenticated()` route it extracts the bearer token and calls
-   `AuthNResolverClient::authenticate(token)`. The AuthN Resolver delegates to a
-   vendor plugin (JWT validation / introspection against the IdP) and returns an
-   `AuthenticationResult`. The middleware injects the resulting `SecurityContext`
-   into request extensions. Missing/invalid token → `401`.
+   `.authenticated()` route it extracts the bearer token (exactly one `Authorization`
+   field) and calls `AuthNResolverApi::authenticate`. The AuthN Resolver delegates to a
+   vendor plugin (JWT validation / introspection against the IdP) and answers
+   `Authenticated` or `Rejected`. The middleware injects the resulting `SecurityContext`
+   into request extensions. Missing, malformed or rejected token → `401`; a failed
+   resolver call → `503` (unavailable) or `500`, never anonymity.
 3. **Scope + license gates** — Optional coarse `token_scopes` enforcement and
    per-route license-feature checks (`require_license_features`) run next, before
    the handler.

@@ -1,0 +1,245 @@
+use std::sync::Arc;
+
+use secrecy::{ExposeSecret, SecretString};
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_security::SecurityContext;
+use tracing_test::traced_test;
+use uuid::Uuid;
+
+use super::*;
+use crate::error::RejectionReason;
+use crate::models::WireSecurityContext;
+use crate::testing::MockAuthNResolver;
+
+const SECRET: &str = "s2s-SENTINEL-5be1";
+
+fn identity() -> WireSecurityContext {
+    WireSecurityContext::new(Uuid::from_u128(7), Uuid::from_u128(8), vec!["*".to_owned()])
+}
+
+fn config() -> ClientCredentialsConfig {
+    ClientCredentialsConfig::new("svc", SecretString::from(SECRET.to_owned()))
+}
+
+fn credentials(mock: &Arc<MockAuthNResolver>) -> ServiceCredentials {
+    ServiceCredentials::new(Arc::clone(mock) as Arc<dyn AuthNResolverApi>, &config()).unwrap()
+}
+
+fn context_with_bearer(bearer: &str) -> SecurityContext {
+    SecurityContext::builder()
+        .subject_id(Uuid::from_u128(7))
+        .subject_tenant_id(Uuid::from_u128(8))
+        .bearer_token(SecretString::from(bearer.to_owned()))
+        .build()
+        .unwrap()
+}
+
+// ---------------------------------------------------------------- config
+
+#[test]
+fn config_validation_names_the_field_never_the_value() {
+    assert_eq!(
+        ClientCredentialsConfig::new("  ", SecretString::from(SECRET.to_owned())).validate(),
+        Err(ClientCredentialsConfigError::BlankClientId)
+    );
+    assert_eq!(
+        ClientCredentialsConfig::new("svc", SecretString::from(" \t".to_owned())).validate(),
+        Err(ClientCredentialsConfigError::BlankClientSecret)
+    );
+    assert_eq!(
+        ClientCredentialsConfig::default().validate(),
+        Err(ClientCredentialsConfigError::BlankClientId)
+    );
+    let bad_scope = config().with_scopes(["has space"]).validate().unwrap_err();
+    assert!(matches!(bad_scope, ClientCredentialsConfigError::Scopes(_)));
+    assert!(!bad_scope.to_string().contains("has space"), "{bad_scope}");
+    assert!(matches!(
+        config().with_scopes(Vec::<String>::new()).validate(),
+        Err(ClientCredentialsConfigError::Scopes(_))
+    ));
+    assert_eq!(config().with_scopes(["read"]).validate(), Ok(()));
+}
+
+#[test]
+fn config_parses_the_existing_section_shape_and_never_serializes_the_secret() {
+    let cfg: ClientCredentialsConfig = serde_json::from_str(&format!(
+        r#"{{"client_id":"svc","client_secret":"{SECRET}"}}"#
+    ))
+    .unwrap();
+    assert_eq!(cfg.client_id, "svc");
+    assert_eq!(cfg.client_secret.expose_secret(), SECRET);
+    assert!(cfg.scopes.is_none());
+    let json = serde_json::to_string(&cfg).unwrap();
+    assert!(!json.contains("SENTINEL"), "{json}");
+    assert!(!format!("{cfg:?}").contains("SENTINEL"));
+
+    assert!(
+        serde_json::from_str::<ClientCredentialsConfig>(r#"{"client_id":"a","extra":1}"#).is_err()
+    );
+}
+
+#[test]
+fn blank_after_expansion_is_refused() {
+    use toolkit::var_expand::ExpandVars as _;
+    // SAFETY-free: a name no environment defines expands to an error, an empty
+    // variable to an empty value; either way the section is not usable.
+    let mut cfg = ClientCredentialsConfig::new(
+        "${AUTHN_SDK_TEST_UNSET_CLIENT_ID_9F3A}",
+        SecretString::from(SECRET.to_owned()),
+    );
+    let expanded = cfg.expand_vars();
+    assert!(expanded.is_err() || cfg.validate().is_err());
+}
+
+// ---------------------------------------------------------------- calls
+
+#[tokio::test]
+async fn every_call_goes_to_the_api_with_the_configured_request() {
+    let mock = Arc::new(MockAuthNResolver::new());
+    mock.exchange_returns(Ok(MockAuthNResolver::issued(identity(), "token-1")));
+    let creds = ServiceCredentials::new(
+        Arc::clone(&mock) as Arc<dyn AuthNResolverApi>,
+        &config().with_scopes(["write", "read"]),
+    )
+    .unwrap();
+
+    for _ in 0..3 {
+        let ctx = creds.security_context().await.unwrap();
+        assert_eq!(ctx.bearer_token().unwrap().expose_secret(), "token-1");
+        assert_eq!(ctx.subject_id(), Uuid::from_u128(7));
+    }
+    let calls = mock.exchange_calls();
+    assert_eq!(calls.len(), 3, "no reuse of its own");
+    assert_eq!(calls[0].client_id, "svc");
+    assert_eq!(calls[0].client_secret.expose_secret(), SECRET);
+    assert_eq!(
+        calls[0].scopes.as_ref().unwrap().as_slice(),
+        ["read", "write"]
+    );
+    assert!(!calls[0].fresh);
+    assert!(calls[0].rejected_access_token.is_none());
+}
+
+#[tokio::test]
+async fn a_rejection_and_a_call_error_stay_apart() {
+    let mock = Arc::new(MockAuthNResolver::new());
+    mock.exchange_returns(Ok(MockAuthNResolver::credentials_rejected(
+        RejectionReason::InvalidClient,
+    )));
+    let err = credentials(&mock).security_context().await.unwrap_err();
+    assert!(matches!(
+        err,
+        ServiceCredentialsError::Rejected(ref r) if r.reason == RejectionReason::InvalidClient
+    ));
+
+    mock.exchange_returns(Err(CanonicalError::service_unavailable().create()));
+    let err = credentials(&mock).security_context().await.unwrap_err();
+    assert!(matches!(
+        err,
+        ServiceCredentialsError::Call(CanonicalError::ServiceUnavailable { .. })
+    ));
+}
+
+#[tokio::test]
+async fn refresh_without_a_rejected_bearer_makes_no_exchange() {
+    let mock = Arc::new(MockAuthNResolver::new());
+    let no_bearer = SecurityContext::builder()
+        .subject_id(Uuid::from_u128(7))
+        .subject_tenant_id(Uuid::from_u128(8))
+        .build()
+        .unwrap();
+    let err = credentials(&mock)
+        .refreshed_security_context(&no_bearer)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ServiceCredentialsError::NoRejectedBearer));
+    mock.assert_exchange_not_called();
+}
+
+#[tokio::test]
+async fn refresh_reports_the_rejected_token_and_returns_a_distinct_one() {
+    let mock = Arc::new(MockAuthNResolver::new());
+    mock.exchange_returns(Ok(MockAuthNResolver::issued(identity(), "token-B")));
+    let ctx = credentials(&mock)
+        .refreshed_security_context(&context_with_bearer("token-A"))
+        .await
+        .unwrap();
+    assert_eq!(ctx.bearer_token().unwrap().expose_secret(), "token-B");
+    let calls = mock.exchange_calls();
+    assert_eq!(
+        calls[0]
+            .rejected_access_token
+            .as_ref()
+            .unwrap()
+            .expose_secret(),
+        "token-A"
+    );
+}
+
+#[tokio::test]
+async fn refresh_returning_the_same_token_or_none_is_still_rejected() {
+    let mock = Arc::new(MockAuthNResolver::new());
+    mock.exchange_returns(Ok(MockAuthNResolver::issued(identity(), "token-A")));
+    let err = credentials(&mock)
+        .refreshed_security_context(&context_with_bearer("token-A"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ServiceCredentialsError::StillRejected));
+
+    mock.exchange_returns(Ok(ClientCredentialsOutcome::Issued(
+        crate::models::ClientCredentialsResult::new(
+            identity(),
+            crate::models::CachePolicy::NoStore,
+        ),
+    )));
+    let err = credentials(&mock)
+        .refreshed_security_context(&context_with_bearer("token-A"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ServiceCredentialsError::StillRejected));
+}
+
+#[tokio::test]
+async fn refresh_passes_rejections_and_call_errors_through() {
+    let mock = Arc::new(MockAuthNResolver::new());
+    mock.exchange_returns(Ok(MockAuthNResolver::credentials_rejected(
+        RejectionReason::UnauthorizedClient,
+    )));
+    assert!(matches!(
+        credentials(&mock)
+            .refreshed_security_context(&context_with_bearer("A"))
+            .await,
+        Err(ServiceCredentialsError::Rejected(_))
+    ));
+    mock.exchange_returns(Err(CanonicalError::internal("x").create()));
+    assert!(matches!(
+        credentials(&mock)
+            .refreshed_security_context(&context_with_bearer("A"))
+            .await,
+        Err(ServiceCredentialsError::Call(_))
+    ));
+}
+
+#[traced_test]
+#[tokio::test]
+async fn the_secret_never_reaches_debug_errors_or_logs() {
+    let mock = Arc::new(MockAuthNResolver::new());
+    let creds = credentials(&mock);
+    mock.exchange_returns(Err(CanonicalError::internal("boom").create()));
+    let call = creds.security_context().await.unwrap_err();
+    mock.exchange_returns(Ok(MockAuthNResolver::credentials_rejected(
+        RejectionReason::InvalidClient,
+    )));
+    let rejected = creds.security_context().await.unwrap_err();
+    tracing::info!(?creds, %call, %rejected, ?mock, "diagnostics");
+    for text in [
+        format!("{creds:?}"),
+        format!("{call} {call:?}"),
+        format!("{rejected} {rejected:?}"),
+        format!("{mock:?}"),
+    ] {
+        assert!(!text.contains("SENTINEL"), "{text}");
+    }
+    assert!(logs_contain("diagnostics"));
+    assert!(!logs_contain("SENTINEL"));
+}

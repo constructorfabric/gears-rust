@@ -3,7 +3,7 @@
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use authn_resolver_sdk::{AuthNResolverPluginClient, AuthNResolverPluginSpecV1};
+use authn_resolver_sdk::{AuthNResolverPluginBackend, AuthNResolverPluginSpecV1};
 use toolkit::Gear;
 use toolkit::context::GearCtx;
 use toolkit::gts::PluginV1;
@@ -29,7 +29,7 @@ const INSTANCE_SEGMENT: &str = "cf.builtin.static_authn_resolver.plugin.v1";
 )]
 #[derive(Default)]
 pub struct StaticAuthNPlugin {
-    service: OnceLock<Arc<dyn AuthNResolverPluginClient>>,
+    service: OnceLock<Arc<dyn AuthNResolverPluginBackend>>,
 }
 
 impl StaticAuthNPlugin {
@@ -68,7 +68,7 @@ impl Gear for StaticAuthNPlugin {
             "Loaded plugin configuration"
         );
 
-        let service: Arc<dyn AuthNResolverPluginClient> = Arc::new(Service::from_config(&cfg));
+        let service: Arc<dyn AuthNResolverPluginBackend> = Arc::new(Service::from_config(&cfg));
         self.service
             .set(Arc::clone(&service))
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;

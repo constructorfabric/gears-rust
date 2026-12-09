@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain::error::AuthNError;
 use crate::domain::metrics::{TOKEN_REJECTION_REASON_INVALID_TENANT, test_harness::MetricsHarness};
 use crate::test_support::test_fixtures::claims;
 use serde_json::json;
@@ -25,10 +26,7 @@ fn extract_subject_id_rejects_non_uuid_sub() {
     }));
 
     let err = extract_subject_id(&claims);
-    assert!(matches!(
-        err,
-        Err(AuthNResolverError::Unauthorized(msg)) if msg == "invalid subject id"
-    ));
+    assert!(matches!(err, Err(AuthNError::InvalidSubject)));
 }
 
 #[test]
@@ -38,10 +36,7 @@ fn extract_subject_id_rejects_missing_sub() {
     }));
 
     let err = extract_subject_id(&claims);
-    assert!(matches!(
-        err,
-        Err(AuthNResolverError::Unauthorized(msg)) if msg == "invalid subject id"
-    ));
+    assert!(matches!(err, Err(AuthNError::InvalidSubject)));
 }
 
 #[test]
@@ -66,10 +61,7 @@ fn extract_tenant_id_rejects_missing_claim() {
     }));
 
     let err = extract_tenant_id(&claims, "tenant_id", &MetricsHarness::new().metrics());
-    assert!(matches!(
-        err,
-        Err(AuthNResolverError::Unauthorized(msg)) if msg == "missing claim"
-    ));
+    assert!(matches!(err, Err(AuthNError::MissingClaim(_))));
 }
 
 #[test]
@@ -82,10 +74,7 @@ fn extract_tenant_id_records_invalid_tenant_rejection_metric() {
 
     let err = extract_tenant_id(&claims, "tenant_id", &metrics);
 
-    assert!(matches!(
-        err,
-        Err(AuthNResolverError::Unauthorized(msg)) if msg == "invalid tenant_id"
-    ));
+    assert!(matches!(err, Err(AuthNError::InvalidTenant)));
     harness.force_flush();
     assert_eq!(
         harness.counter_value(
@@ -274,10 +263,7 @@ fn map_rejects_invalid_subject_claim() {
     }));
 
     let err = map(&claims, &default_config(), &MetricsHarness::new().metrics());
-    assert!(matches!(
-        err,
-        Err(AuthNResolverError::Unauthorized(msg)) if msg == "invalid subject id"
-    ));
+    assert!(matches!(err, Err(AuthNError::InvalidSubject)));
 }
 
 #[test]
@@ -287,10 +273,7 @@ fn map_rejects_missing_tenant_claim() {
     }));
 
     let err = map(&claims, &default_config(), &MetricsHarness::new().metrics());
-    assert!(matches!(
-        err,
-        Err(AuthNResolverError::Unauthorized(msg)) if msg == "missing claim"
-    ));
+    assert!(matches!(err, Err(AuthNError::MissingClaim(_))));
 }
 
 #[test]

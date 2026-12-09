@@ -7,5 +7,6 @@ pub mod claim_mapper;
 pub mod error;
 pub mod metrics;
 pub mod ports;
+pub(crate) mod s2s_cache;
 pub mod token_type;
 pub mod validator;

@@ -254,7 +254,7 @@ flowchart TB
 
 ### Deployment Modes and Trust Model
 
-A PEP can call the AuthZ Resolver in process or through its internal REST endpoint. AuthN consumers use the in-process `AuthNResolverClient`.
+A PEP can call the AuthZ Resolver in process or through its internal REST endpoint. AuthN consumers call `AuthNResolverApi` through their `ClientHub`; in process it is the resolver's local client.
 
 **In-Process (Plugin):**
 - The PEP calls the resolver through its local `ClientHub`
@@ -372,63 +372,69 @@ api-gateway:
 ### Overview
 
 Authentication is performed by **AuthN middleware** within the gear that accepts the request. The middleware:
-1. Extracts the bearer token from the request
+1. Extracts the bearer token from the request (exactly one `Authorization` field, `Bearer` scheme)
 2. Calls **AuthN Resolver** to do authentication
-3. Receives `AuthenticationResult` containing validated subject identity
+3. Receives `Authenticated` with the validated subject identity, or `Rejected`
 4. Passes its `SecurityContext` to the gear's handler (PEP)
 
-The current [SDK result](../../../gears/system/authn-resolver/authn-resolver-sdk/src/models.rs) contains only `security_context`. The optional `VerifiedPrincipal` field, constructors and request extension described below are the target design in [ADR 0005](./ADR/0005-verified-principal-request-extension.md).
+The current [SDK result](../../../gears/system/authn-resolver/authn-resolver-sdk/src/models.rs) carries the security context, an optional `access_token` and the plugin's `CachePolicy`. The optional `VerifiedPrincipal` field, constructors and request extension described below are the target design in [ADR 0005](./ADR/0005-verified-principal-request-extension.md).
 
-Authentication is handled by the **AuthN Resolver** — a gear with plugins and a minimalist interface that validates bearer tokens and produces `AuthenticationResult`.
+Authentication is handled by the **AuthN Resolver** — a gear with plugins and a minimalist interface that validates bearer tokens and exchanges client credentials.
 
 **Gear Structure:**
 
 - **authn-resolver-sdk** — SDK package containing:
-  - `AuthNResolverClient` trait (public API for other gears)
-  - `AuthNResolverPluginClient` trait (API for plugins)
-  - `AuthenticationResult`, `SecurityContext` models
-  - `AuthNResolverError` error types
+  - `AuthNResolverApi` contract (public API for other gears)
+  - `AuthNResolverPluginBackend` contract (API for plugins)
+  - Request, outcome and result models (`AuthenticationRequest`, `AuthenticationOutcome`, `AuthenticationResult`, the client-credentials counterparts, `Rejection`, `CachePolicy`)
+  - `AuthNResolverBearerAuthenticator` (the transports' tenant-plane bearer adapter) and `ServiceCredentials` (a gear's own client credentials)
+  - `MockAuthNResolver` for consumer tests (feature `test-util`)
 
 - **authn-resolver** — Main gear that:
-  - Implements `AuthNResolverClient` trait
+  - Provides `AuthNResolverApi` (`#[toolkit::provides]`) and publishes the bearer adapter
   - Discovers and delegates to vendor-specific plugins via GTS types-registry
-  - Registers client in `ClientHub` for consumption by other gears
+  - Validates requests and normalises plugin errors at its boundary
 
-**Public Client Interface:**
+**Public Interface:**
 
 ```rust
-#[async_trait]
-pub trait AuthNResolverClient: Send + Sync {
-    /// Authenticate a bearer token and return the authentication result.
-    async fn authenticate(&self, bearer_token: &str) -> Result<AuthenticationResult, AuthNResolverError>;
+#[toolkit::contract(gear = "authn-resolver", version = "v1")]
+pub trait AuthNResolverApi: Send + Sync {
+    /// Validate a bearer token.
+    #[idempotency(SafeRead)]
+    async fn authenticate(&self, ctx: PlatformSecurityContext, req: AuthenticationRequest)
+        -> Result<AuthenticationOutcome, CanonicalError>;
 
-    /// Exchange OAuth2 client credentials for a SecurityContext (S2S authentication).
+    /// Exchange OAuth2 client credentials for an access token and its SecurityContext.
     /// See [S2S Authentication](#s2s-authentication-service-to-service) for details.
-    async fn exchange_client_credentials(&self, request: &ClientCredentialsRequest)
-        -> Result<AuthenticationResult, AuthNResolverError>;
+    #[idempotency(NonIdempotentWrite)]
+    async fn exchange_client_credentials(&self, ctx: PlatformSecurityContext, req: ClientCredentialsRequest)
+        -> Result<ClientCredentialsOutcome, CanonicalError>;
 }
 ```
 
-**Plugin Client Interface:**
+`AuthNResolverPluginBackend` has the same two methods; plugins implement it and register it under their GTS instance. Both are platform-plane contracts: `ctx` is a plane marker (`PlatformSecurityContext::outbound_marker()`), not the caller's identity; the token or credentials being checked are data in the request.
 
-```rust
-#[async_trait]
-pub trait AuthNResolverPluginClient: Send + Sync {
-    /// Authenticate a bearer token using vendor-specific validation logic.
-    async fn authenticate(&self, bearer_token: &str) -> Result<AuthenticationResult, AuthNResolverError>;
+**Answers and failures.** A "no" is a result: a rejected token is `Ok(AuthenticationOutcome::Rejected)` (reason `invalid` or `expired`), rejected client credentials `Ok(ClientCredentialsOutcome::Rejected)` (`invalid_client`, `invalid_scope`, `unauthorized_client`). A `CanonicalError` means only that the call failed: no plugin or an unavailable IdP (`ServiceUnavailable`), an unsupported exchange (`Unimplemented`), invalid input (`InvalidArgument`), anything else (`Internal`). A failure never becomes a rejection or anonymity. The resolver passes only these categories from a plugin, with a neutral message (a plugin `DeadlineExceeded` becomes `ServiceUnavailable`), and refuses a success with a nil subject or tenant as `Internal`.
 
-    /// Exchange client credentials for a SecurityContext (S2S authentication).
-    /// See [S2S Authentication](#s2s-authentication-service-to-service) for details.
-    async fn exchange_client_credentials(&self, request: &ClientCredentialsRequest)
-        -> Result<AuthenticationResult, AuthNResolverError>;
-}
-```
+**The effective bearer.** An `authenticate` result may carry an `access_token` (a plugin that exchanges the presented credential); the resulting `SecurityContext` then carries that token as its bearer, otherwise the presented one. A gateway forwarding the request sends exactly that one bearer upstream.
+
+**`fresh`.** `AuthenticationRequest::with_fresh(true)` re-runs the validation, bypassing result reuse in the SDK and the plugin (used by step-up). It re-runs validation under the plugin's own discovery/JWKS policy and is not an online revocation check. On an exchange, `fresh` bypasses result reuse: the OIDC plugin makes an issuance attempt (concurrent callers may share it, and the IdP may return the same token bytes); it does not promise a different token. A request carrying `rejected_access_token` uses compare-and-refresh whether or not `fresh` is set.
+
+#### Caching and the revocation window
+
+Result reuse is bounded by the plugin: every result carries a `CachePolicy` (`no-store`, or `max-age` measured from when the plugin produced it).
+
+- **Inbound (`authenticate`).** The OIDC plugin validates every call it receives; it does not store results. Each success reports how long the caller may reuse it: at most `jwt.authenticate_result_cache_ttl` (default 30 s, at most 300 s, `0s` = `no-store`) and never past the token's `exp`. In process nothing reuses it; an out-of-process consumer's SDK cache may. The static and Firebase plugins answer `no-store`.
+- **S2S (`exchange_client_credentials`).** The OIDC plugin stores issued tokens and serves them until their refresh point (70–80% of the stored lifetime), never past their own expiry.
+
+Caching changes how long a **result** is reused, not when a token stops working: a plugin that validates JWTs locally accepts a token until its `exp`, whether or not results are cached, and `fresh` is not an online revocation check. Revocation before `exp` depends on the IdP (short-lived tokens, introspection by a plugin that supports it). The reuse allowance is not a bound on detecting a removed signing key either: validation uses the plugin's JWKS cache, including bounded stale keys while the IdP is unreachable, and a result produced just before a key's removal stays reusable for its `max-age`, capped by the token's `exp`. A stateful check (such as step-up) passes `fresh = true` to avoid result reuse.
 
 **Architecture:**
 - **AuthN Middleware** — Extracts bearer token from request headers
 - **AuthN Resolver (Gear)** — Delegates to vendor-specific plugin
 - **AuthN Resolver Plugin** — Implements token validation logic (JWT, introspection, custom protocols, etc.)
-- **Output** — `AuthenticationResult` containing `SecurityContext`
+- **Output** — `Authenticated` with an `AuthenticationResult` (its `SecurityContext`), or `Rejected`
 
 **Request Flow:**
 
@@ -443,13 +449,13 @@ sequenceDiagram
 
     Client->>Middleware: Request + Bearer Token
     Middleware->>Middleware: Extract bearer_token from Authorization header
-    Middleware->>Resolver: authenticate(bearer_token)
-    Resolver->>Plugin: authenticate(bearer_token)
+    Middleware->>Resolver: authenticate(AuthenticationRequest)
+    Resolver->>Plugin: authenticate(AuthenticationRequest)
     Plugin->>IdP: Validate token (implementation-specific)
     IdP-->>Plugin: Token valid + claims
     Plugin->>Plugin: Map to AuthenticationResult
-    Plugin-->>Resolver: AuthenticationResult
-    Resolver-->>Middleware: AuthenticationResult
+    Plugin-->>Resolver: Authenticated(AuthenticationResult) or Rejected
+    Resolver-->>Middleware: Authenticated(AuthenticationResult) or Rejected
     Middleware->>Middleware: Insert SecurityContext into request extensions
     opt Proposed in ADR 0005: VerifiedPrincipal present
         Middleware->>Middleware: Insert VerifiedPrincipal into request extensions
@@ -1782,7 +1788,7 @@ For concrete examples demonstrating the authorization model in practice, see [AU
 
 Platform gears communicate with each other outside the context of an HTTP request — inter-gear calls, background processing, scheduled tasks. These interactions require a `SecurityContext` to pass through AuthZ. AuthN Resolver provides S2S authentication via the [OAuth 2.0 Client Credentials Grant (RFC 6749 §4.4)](https://datatracker.ietf.org/doc/html/rfc6749#section-4.4) pattern.
 
-A gear presents its OAuth2 credentials (`client_id`, `client_secret`, optional `scopes`) to AuthN Resolver. The AuthN plugin exchanges them with the vendor's IdP and returns a validated `SecurityContext` — the same `AuthenticationResult` that `authenticate()` returns for bearer tokens.
+A gear presents its OAuth2 credentials (`client_id`, `client_secret`, optional `scopes`) to AuthN Resolver. The AuthN plugin exchanges them with the vendor's IdP and answers `ClientCredentialsOutcome`: `Issued(ClientCredentialsResult)` — the validated identity, the issued `access_token` (a plugin may issue none) and its `CachePolicy` — or `Rejected(invalid_client | invalid_scope | unauthorized_client)`. The context comes from `result.security_context()`, whose bearer is the issued token. Gears acting as themselves use `ServiceCredentials` (SDK), which also handles a downstream `401`: `refreshed_security_context(&rejected)` returns a context with a different token, or `StillRejected` when the resolver has only the same token (or none) — the caller then fails instead of replaying the request.
 
 ### How It Works
 
@@ -1797,9 +1803,10 @@ sequenceDiagram
     AuthN->>Plugin: exchange_client_credentials(request)
     Plugin->>IdP: POST /token (client_credentials grant)
     IdP-->>Plugin: access_token + claims
-    Plugin->>Plugin: Map IdP response → SecurityContext
-    Plugin-->>AuthN: AuthenticationResult
-    AuthN-->>Gear: SecurityContext
+    Plugin->>Plugin: Validate the JWT, map claims → identity
+    Plugin-->>AuthN: Issued(result) or Rejected(reason)
+    AuthN-->>Gear: Issued(result) or Rejected(reason)
+    Gear->>Gear: result.security_context() → SecurityContext
     Gear->>Gear: Use SecurityContext for inter-gear calls
 ```
 
@@ -1819,7 +1826,7 @@ S2S `SecurityContext` flows through the standard AuthZ pipeline unchanged. The t
 
 ### Future Extensions
 
-- **Token lifetime propagation** — Plugin communicates token expiry to enable caller-side caching with proper TTL
+- **Token lifetime propagation** — shipped: results carry `expires_at` and a `CachePolicy`.
 - **Cached SecurityContext provider** — A wrapper that caches the `SecurityContext` and automatically refreshes it on expiry, so gears don't need to manage token lifecycle themselves
 
 ---

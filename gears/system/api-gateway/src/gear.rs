@@ -28,7 +28,7 @@ use tower_http::{
 };
 use tracing::debug;
 
-use authn_resolver_sdk::AuthNResolverClient;
+use authn_resolver_sdk::AuthNResolverApi;
 
 use cf_system_sdks::directory::{DirectoryClient, DirectoryGrpcClient};
 
@@ -64,7 +64,7 @@ pub struct ApiGateway {
     /// Store the finalized router from REST phase for serving
     pub(crate) final_router: Mutex<Option<axum::Router>>,
     /// `AuthN` Resolver client (resolved during init, `None` when `auth_disabled`)
-    pub(crate) authn_client: Mutex<Option<Arc<dyn AuthNResolverClient>>>,
+    pub(crate) authn_client: Mutex<Option<Arc<dyn AuthNResolverApi>>>,
     /// Inbound platform-plane authenticator (built in init from
     /// `config.internal_auth`, None in Profile 1). When present, the stack layers
     /// `internal_auth_middleware` ahead of the tenant plane so co-hosted internal
@@ -448,7 +448,7 @@ impl ApiGateway {
     pub(crate) fn apply_middleware_stack(
         &self,
         mut router: Router,
-        authn_client: Option<Arc<dyn AuthNResolverClient>>,
+        authn_client: Option<Arc<dyn AuthNResolverApi>>,
         bootstrap: bool,
     ) -> Result<(Router, middleware::throttling::ThrottleKeyPruner)> {
         // Build route policy once
@@ -1416,8 +1416,10 @@ impl toolkit::Gear for ApiGateway {
                 "Auth-disabled mode enabled with default tenant"
             );
         } else {
-            // Resolve AuthN Resolver client from ClientHub
-            let authn_client = ctx.client_hub().get::<dyn AuthNResolverClient>()?;
+            // Resolved in `init`, not lazily (SPEC §7 exception): the gateway
+            // fails fast at startup without a resolver, and `deps` guarantees a
+            // local provider is wired before `init`.
+            let authn_client = ctx.client_hub().get::<dyn AuthNResolverApi>()?;
             *self.authn_client.lock() = Some(authn_client);
             tracing::info!("AuthN Resolver client resolved from ClientHub");
         }

@@ -59,7 +59,7 @@ const BIND_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// operation is admitted before the producer is bound (readiness), and none after stop.
 ///
 /// `authn_resolver` is a dependency (D-194): a configured commercial identity must be able to
-/// authenticate at init, and the resolver publishes `AuthNResolverClient` in its own `init`, so
+/// authenticate at init, and the resolver publishes `AuthNResolverApi` in its own `init`, so
 /// without the edge the init order of the two gears would be arbitrary.
 ///
 /// Its GTS declarations — the permission catalog, the resource, error, reason and category types,

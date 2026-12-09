@@ -1,9 +1,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::Duration;
 
+use authn_resolver_sdk::ScopeSet;
 use httpmock::prelude::{GET, HttpMockResponse, MockServer, POST};
-use secrecy::SecretString;
 use serde_json::json;
 
 use super::*;
@@ -103,22 +103,41 @@ fn make_discovery(client: crate::infra::idp_http::IdpHttpClient) -> Arc<OidcDisc
 }
 
 fn make_request(client_id: &str, client_secret: &str) -> ClientCredentialsRequest {
-    ClientCredentialsRequest {
-        client_id: client_id.to_owned(),
-        client_secret: SecretString::from(client_secret),
-        scopes: vec![],
-    }
+    ClientCredentialsRequest::new(client_id, client_secret)
 }
 
-fn make_request_with_scopes(
-    client_id: &str,
-    client_secret: &str,
-    scopes: &[&str],
-) -> ClientCredentialsRequest {
-    ClientCredentialsRequest {
-        client_id: client_id.to_owned(),
-        client_secret: SecretString::from(client_secret),
-        scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
+fn token_client(retry_policy: RetryPolicyConfig) -> TokenClient {
+    let client = crate::infra::idp_http::IdpHttpClient::insecure_for_tests();
+    let discovery = make_discovery(client.clone());
+    TokenClient::new(
+        client,
+        discovery,
+        make_s2s_config("https://s2s.example.com"),
+        retry_policy,
+    )
+}
+
+/// One POST to a token endpoint answering `status` with `body`.
+async fn answer_to(status: u16, body: &str) -> (Result<TokenEndpointAnswer, AuthNError>, usize) {
+    let server = MockServer::start();
+    let body = body.to_owned();
+    let mock = server.mock(move |when, then| {
+        when.method(POST).path("/token");
+        then.status(status)
+            .header("content-type", "application/json")
+            .body(body);
+    });
+    let endpoint = url::Url::parse(&server.url("/token")).expect("endpoint");
+    let result = token_client(default_retry_policy_config())
+        .post_client_credentials(&endpoint, &make_request("svc", "secret"), "")
+        .await;
+    (result, mock.calls())
+}
+
+fn rejected_with(result: &Result<TokenEndpointAnswer, AuthNError>) -> Option<RejectionReason> {
+    match result {
+        Ok(TokenEndpointAnswer::Rejected(reason)) => Some(*reason),
+        _ => None,
     }
 }
 
@@ -186,42 +205,6 @@ fn spawn_counting_oidc_server_with_issuer_suffix(
     })
 }
 
-#[test]
-fn normalizes_scopes_by_trimming_deduping_and_sorting() {
-    let request = make_request_with_scopes("svc", "secret", &[" write ", "read", "read", ""]);
-    let identity = TokenClient::cache_identity(&request);
-
-    assert_eq!(identity.normalized_scopes, "read write");
-}
-
-#[test]
-fn cache_identity_reuses_scope_permutations() {
-    let first = make_request_with_scopes("svc", "secret", &["write", "read"]);
-    let second = make_request_with_scopes("svc", "secret", &[" read ", "write", "read"]);
-
-    assert_eq!(
-        TokenClient::cache_identity(&first).key,
-        TokenClient::cache_identity(&second).key
-    );
-}
-
-#[test]
-fn cache_identity_isolates_credentials_and_scope_sets() {
-    let base = make_request_with_scopes("svc", "secret-a", &["read", "write"]);
-    let different_secret = make_request_with_scopes("svc", "secret-b", &["read", "write"]);
-    let different_scopes = make_request_with_scopes("svc", "secret-a", &["read"]);
-
-    let base_identity = TokenClient::cache_identity(&base);
-    assert_ne!(
-        base_identity.key,
-        TokenClient::cache_identity(&different_secret).key
-    );
-    assert_ne!(
-        base_identity.key,
-        TokenClient::cache_identity(&different_scopes).key
-    );
-}
-
 #[tokio::test]
 async fn post_to_unreachable_endpoint_returns_idp_unreachable() {
     let client = crate::infra::idp_http::IdpHttpClient::insecure_for_tests_with_timeout(
@@ -232,11 +215,11 @@ async fn post_to_unreachable_endpoint_returns_idp_unreachable() {
     let tc = TokenClient::new(client, discovery, config, default_retry_policy_config());
 
     let request = make_request("svc", "secret");
-    let scopes = TokenClient::normalize_scopes(&request.scopes);
+    let scopes = "";
     let endpoint =
         url::Url::parse("http://127.0.0.1:1/token").expect("test endpoint URL should parse");
     let result = tc
-        .post_client_credentials(&endpoint, &request, &scopes)
+        .post_client_credentials(&endpoint, &request, scopes)
         .await;
     assert_eq!(
         result.unwrap_err(),
@@ -246,7 +229,7 @@ async fn post_to_unreachable_endpoint_returns_idp_unreachable() {
 }
 
 #[tokio::test]
-async fn post_to_endpoint_with_unsuccessful_status_returns_typed_error() -> anyhow::Result<()> {
+async fn a_401_without_a_known_error_is_a_refused_request() -> anyhow::Result<()> {
     let token_endpoint = spawn_sequenced_token_endpoint(vec![(401, None)])?;
     let client = crate::infra::idp_http::IdpHttpClient::insecure_for_tests();
     let discovery = make_discovery(client.clone());
@@ -254,16 +237,16 @@ async fn post_to_endpoint_with_unsuccessful_status_returns_typed_error() -> anyh
     let tc = TokenClient::new(client, discovery, config, default_retry_policy_config());
     let endpoint = url::Url::parse(&token_endpoint.endpoint())?;
     let request = make_request("svc", "secret");
-    let scopes = TokenClient::normalize_scopes(&request.scopes);
+    let scopes = "";
 
     let result = tc
-        .post_client_credentials(&endpoint, &request, &scopes)
+        .post_client_credentials(&endpoint, &request, scopes)
         .await;
 
-    assert!(matches!(
-        result,
-        Err(AuthNError::TokenEndpointUnsuccessfulStatus(401))
-    ));
+    assert!(
+        matches!(result, Err(AuthNError::TokenEndpointRefused)),
+        "{result:?}"
+    );
     Ok(())
 }
 
@@ -282,10 +265,10 @@ async fn post_to_endpoint_with_invalid_json_returns_parse_failure() -> anyhow::R
     let tc = TokenClient::new(client, discovery, config, default_retry_policy_config());
     let endpoint = url::Url::parse(&server.url("/token"))?;
     let request = make_request("svc", "secret");
-    let scopes = TokenClient::normalize_scopes(&request.scopes);
+    let scopes = "";
 
     let result = tc
-        .post_client_credentials(&endpoint, &request, &scopes)
+        .post_client_credentials(&endpoint, &request, scopes)
         .await;
 
     assert_eq!(result.unwrap_err(), AuthNError::TokenResponseParseFailed);
@@ -316,10 +299,10 @@ async fn token_endpoint_breaker_opens_after_retryable_failure_and_blocks_host() 
         .with_circuit_breakers(Arc::clone(&breakers));
     let endpoint_url = url::Url::parse(&endpoint)?;
     let request = make_request("svc", "secret");
-    let scopes = TokenClient::normalize_scopes(&request.scopes);
+    let scopes = "";
 
     let first = tc
-        .post_client_credentials(&endpoint_url, &request, &scopes)
+        .post_client_credentials(&endpoint_url, &request, scopes)
         .await;
     assert_eq!(first.unwrap_err(), AuthNError::IdpUnreachable);
     assert_eq!(
@@ -329,7 +312,7 @@ async fn token_endpoint_breaker_opens_after_retryable_failure_and_blocks_host() 
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     let second = tc
-        .post_client_credentials(&endpoint_url, &request, &scopes)
+        .post_client_credentials(&endpoint_url, &request, scopes)
         .await;
     assert_eq!(second.unwrap_err(), AuthNError::IdpUnreachable);
     assert_eq!(
@@ -338,74 +321,6 @@ async fn token_endpoint_breaker_opens_after_retryable_failure_and_blocks_host() 
         "open breaker should reject before making another token endpoint call"
     );
 
-    Ok(())
-}
-
-#[tokio::test]
-async fn cache_hit_returns_without_network() {
-    let client = crate::infra::idp_http::IdpHttpClient::insecure_for_tests();
-    let discovery = make_discovery(client.clone());
-    let config = make_s2s_config("https://s2s.example.com");
-    let issuer_trust = make_issuer_trust("https://s2s.example.com".to_owned());
-    let tc = TokenClient::new(client, discovery, config, default_retry_policy_config());
-
-    // Inject a cached token directly.
-    let request = make_request("svc-cached", "any");
-    let identity = TokenClient::cache_identity(&request);
-    tc.cache.insert(
-        &identity.key,
-        CachedToken {
-            access_token: "cached-jwt".to_owned(),
-            fetched_at: Instant::now(),
-            effective_ttl: Duration::from_mins(5),
-        },
-    );
-
-    let result = tc.exchange(&request, &issuer_trust).await;
-    assert_eq!(result.unwrap(), "cached-jwt");
-}
-
-#[tokio::test]
-async fn concurrent_same_key_miss_uses_single_token_endpoint_call() -> anyhow::Result<()> {
-    let oidc_server = spawn_counting_oidc_server_with_issuer_suffix(Duration::from_millis(75), "")?;
-    let discovery_url = oidc_server.discovery_url();
-    let token_calls = oidc_server.token_calls();
-    let client = crate::infra::idp_http::IdpHttpClient::insecure_for_tests();
-    let discovery = make_discovery(client.clone());
-    let config = make_s2s_config(&discovery_url);
-    let issuer_trust = Arc::new(make_issuer_trust(discovery_url));
-    let tc = Arc::new(TokenClient::new(
-        client,
-        discovery,
-        config,
-        default_retry_policy_config(),
-    ));
-
-    let mut handles = Vec::new();
-    for _ in 0..5 {
-        let tc_for_task = Arc::clone(&tc);
-        let issuer_trust_for_task = Arc::clone(&issuer_trust);
-        handles.push(tokio::spawn(async move {
-            let request = make_request_with_scopes("svc", "secret", &["write", "read", "read"]);
-            tc_for_task
-                .exchange(&request, issuer_trust_for_task.as_ref())
-                .await
-        }));
-    }
-
-    for handle in handles {
-        let token = handle
-            .await
-            .expect("single-flight task should join")
-            .expect("single-flight exchange should succeed");
-        assert_eq!(token, "single-flight-token");
-    }
-
-    assert_eq!(
-        token_calls.load(Ordering::SeqCst),
-        1,
-        "same-key concurrent misses should share one token endpoint call"
-    );
     Ok(())
 }
 
@@ -442,98 +357,236 @@ async fn exchange_rejects_untrusted_discovery_issuer_before_posting_credentials(
 }
 
 #[tokio::test]
-async fn single_flight_cleanup_preserves_reacquired_gate() {
-    let client = crate::infra::idp_http::IdpHttpClient::insecure_for_tests();
-    let discovery = make_discovery(client.clone());
-    let config = make_s2s_config("https://s2s.example.com");
-    let tc = TokenClient::new(client, discovery, config, default_retry_policy_config());
-    let key = "svc-key";
+async fn a_5xx_or_429_is_not_retried_and_is_idp_unreachable() -> anyhow::Result<()> {
+    for status in [500, 503, 429] {
+        let token_endpoint =
+            spawn_sequenced_token_endpoint(vec![(status, Some("1")), (200, None)])?;
+        let calls = token_endpoint.calls();
+        let tc = token_client(no_backoff_retries(3));
+        let endpoint_url = url::Url::parse(&token_endpoint.endpoint())?;
 
-    let first = tc.single_flight_gate(key);
-    let second = tc.single_flight_gate(key);
+        let result = tc
+            .post_client_credentials(&endpoint_url, &make_request("svc", "secret"), "")
+            .await;
 
-    tc.release_single_flight_gate(key, &first);
-    let stored = tc
-        .in_flight
-        .get(key)
-        .expect("reacquired gate should remain registered");
-    assert!(Arc::ptr_eq(stored.value(), &second));
-
-    drop(stored);
-    tc.release_single_flight_gate(key, &second);
-    assert!(!tc.in_flight.contains_key(key));
-}
-
-#[tokio::test]
-async fn retries_transient_5xx_then_succeeds() -> anyhow::Result<()> {
-    let token_endpoint = spawn_sequenced_token_endpoint(vec![(500, None), (200, None)])?;
-    let endpoint = token_endpoint.endpoint();
-    let calls = token_endpoint.calls();
-    let retry_policy = RetryPolicyConfig {
-        max_retries: 1,
-        backoff_base_ms: 1,
-        backoff_factor: 1,
-        max_backoff: std::time::Duration::from_millis(10),
-        jitter: false,
-    };
-    let client = crate::infra::idp_http::IdpHttpClient::insecure_for_tests();
-    let discovery = make_discovery(client.clone());
-    let config = make_s2s_config("https://s2s.example.com");
-    let tc = TokenClient::new(client, discovery, config, retry_policy);
-    let endpoint_url = url::Url::parse(&endpoint)?;
-
-    let request = make_request("svc", "secret");
-    let scopes = TokenClient::normalize_scopes(&request.scopes);
-    let token = tc
-        .post_client_credentials(&endpoint_url, &request, &scopes)
-        .await?;
-    assert_eq!(token.access_token, "retry-token");
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-
+        assert!(
+            matches!(result, Err(AuthNError::IdpUnreachable)),
+            "{status}: {result:?}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "{status}: one POST, no retry"
+        );
+    }
     Ok(())
 }
 
 #[tokio::test]
-async fn retries_429_using_retry_after_capped_by_max_backoff() -> anyhow::Result<()> {
-    let token_endpoint = spawn_sequenced_token_endpoint(vec![(429, Some("1")), (200, None)])?;
-    let endpoint = token_endpoint.endpoint();
-    let calls = token_endpoint.calls();
-    let retry_policy = RetryPolicyConfig {
-        max_retries: 1,
-        backoff_base_ms: 1,
-        backoff_factor: 1,
-        max_backoff: std::time::Duration::from_millis(120),
-        jitter: false,
-    };
-    let client = crate::infra::idp_http::IdpHttpClient::insecure_for_tests();
-    let discovery = make_discovery(client.clone());
-    let config = make_s2s_config("https://s2s.example.com");
-    let tc = TokenClient::new(client, discovery, config, retry_policy);
-    let endpoint_url = url::Url::parse(&endpoint)?;
+async fn a_bearer_token_is_issued_with_its_lifetime() {
+    let (result, calls) = answer_to(
+        200,
+        r#"{"access_token":"tok","token_type":"bearer","expires_in":120,"scope":"ignored"}"#,
+    )
+    .await;
+    match result {
+        Ok(TokenEndpointAnswer::Issued(issued)) => {
+            assert_eq!(issued.access_token.expose_secret(), "tok");
+            assert_eq!(issued.expires_in, Some(Duration::from_secs(120)));
+        }
+        other => panic!("expected Issued, got {other:?}"),
+    }
+    assert_eq!(calls, 1);
+}
 
-    let request = make_request("svc", "secret");
-    let scopes = TokenClient::normalize_scopes(&request.scopes);
-    let start = Instant::now();
-    let token = tc
-        .post_client_credentials(&endpoint_url, &request, &scopes)
-        .await?;
-    let elapsed = start.elapsed();
-    assert_eq!(token.access_token, "retry-token");
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert!(
-        elapsed >= Duration::from_millis(90),
-        "expected Retry-After cap delay (~120ms), got {elapsed:?}"
-    );
-    // Upper bound: the `Retry-After: 1` (1s) header must be capped to
-    // `max_backoff` (~120ms), not honored in full. Tolerant of scheduling and
-    // the two round-trips to the mock endpoint, but well below the 1s an
-    // uncapped wait would take.
-    assert!(
-        elapsed < Duration::from_millis(500),
-        "Retry-After (1s) should be capped to max_backoff (~120ms), not waited in full; got {elapsed:?}"
-    );
+#[tokio::test]
+async fn an_empty_or_non_bearer_token_is_unusable() {
+    for body in [
+        r#"{"access_token":"","token_type":"Bearer"}"#,
+        r#"{"access_token":"tok","token_type":"mac"}"#,
+        r#"{"access_token":"tok"}"#,
+    ] {
+        let (result, _) = answer_to(200, body).await;
+        assert!(
+            matches!(result, Err(AuthNError::TokenResponseUnusable)),
+            "{body}: {result:?}"
+        );
+    }
+}
 
-    Ok(())
+#[tokio::test]
+async fn known_credential_errors_are_rejections() {
+    let cases = [
+        (400, "invalid_client", RejectionReason::InvalidClient),
+        (401, "invalid_client", RejectionReason::InvalidClient),
+        (400, "invalid_scope", RejectionReason::InvalidScope),
+        (
+            400,
+            "unauthorized_client",
+            RejectionReason::UnauthorizedClient,
+        ),
+    ];
+    for (status, error, reason) in cases {
+        let body = format!(r#"{{"error":"{error}","error_description":"SENTINEL detail"}}"#);
+        let (result, _) = answer_to(status, &body).await;
+        assert_eq!(rejected_with(&result), Some(reason), "{status} {error}");
+    }
+}
+
+#[tokio::test]
+async fn other_refusals_are_request_or_configuration_errors() {
+    let cases = [
+        (400, r#"{"error":"invalid_request"}"#),
+        (400, r#"{"error":"unsupported_grant_type"}"#),
+        (400, r#"{"error":"something_new"}"#),
+        (401, r#"{"error":"invalid_scope"}"#),
+        (401, r#"{"error":"unauthorized_client"}"#),
+        (400, "not json"),
+    ];
+    for (status, body) in cases {
+        let (result, _) = answer_to(status, body).await;
+        assert!(
+            matches!(result, Err(AuthNError::TokenEndpointRefused)),
+            "{status} {body}: {result:?}"
+        );
+    }
+    for status in [403, 404, 409] {
+        let (result, _) = answer_to(status, r#"{"error":"invalid_client"}"#).await;
+        assert!(
+            matches!(result, Err(AuthNError::TokenEndpointUnsuccessfulStatus(s)) if s == status),
+            "{status}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_redirect_is_an_error_and_its_target_receives_nothing() {
+    let target = MockServer::start();
+    let target_mock = target.mock(|when, then| {
+        when.any_request();
+        then.status(200)
+            .body(r#"{"access_token":"tok","token_type":"Bearer"}"#);
+    });
+    let server = MockServer::start();
+    let location = target.url("/token");
+    server.mock(move |when, then| {
+        when.method(POST).path("/token");
+        then.status(307).header("location", location);
+    });
+    let endpoint = url::Url::parse(&server.url("/token")).expect("endpoint");
+
+    let result = token_client(default_retry_policy_config())
+        .post_client_credentials(&endpoint, &make_request("svc", "secret"), "")
+        .await;
+
+    assert!(
+        matches!(
+            result,
+            Err(AuthNError::TokenEndpointUnsuccessfulStatus(307))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(target_mock.calls(), 0, "the secret was not forwarded");
+}
+
+#[tokio::test]
+async fn a_same_origin_redirect_is_an_error_and_its_target_receives_nothing() {
+    let server = MockServer::start();
+    let target_mock = server.mock(|when, then| {
+        when.path("/elsewhere");
+        then.status(200)
+            .body(r#"{"access_token":"tok","token_type":"Bearer"}"#);
+    });
+    for status in [307, 308] {
+        let location = server.url("/elsewhere");
+        let mut redirect = server.mock(move |when, then| {
+            when.method(POST).path("/token");
+            then.status(status).header("location", location);
+        });
+        let endpoint = url::Url::parse(&server.url("/token")).expect("endpoint");
+
+        let result = token_client(default_retry_policy_config())
+            .post_client_credentials(&endpoint, &make_request("svc", "secret"), "")
+            .await;
+
+        assert!(
+            matches!(result, Err(AuthNError::TokenEndpointUnsuccessfulStatus(s)) if s == status),
+            "{status}: {result:?}"
+        );
+        redirect.delete();
+    }
+    assert_eq!(target_mock.calls(), 0, "the secret was not forwarded");
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_malformed_response_log_carries_no_credential_or_body() {
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(POST).path("/token");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(r#"{"access_token":"token-SENTINEL","token_type":"Bearer""#);
+    });
+    let endpoint = url::Url::parse(&server.url("/token")).expect("endpoint");
+    let request = make_request("svc", "secret-SENTINEL");
+
+    let result = token_client(default_retry_policy_config())
+        .post_client_credentials(&endpoint, &request, "")
+        .await;
+
+    assert!(
+        matches!(result, Err(AuthNError::TokenResponseParseFailed)),
+        "{result:?}"
+    );
+    assert!(logs_contain("malformed response"));
+    assert!(!logs_contain("SENTINEL"));
+    assert!(!logs_contain("EOF"), "no parser text");
+    assert!(!format!("{result:?}").contains("SENTINEL"));
+}
+
+#[tokio::test]
+async fn an_oversized_body_is_a_parse_failure() {
+    let big = format!(
+        r#"{{"access_token":"{}","token_type":"Bearer"}}"#,
+        "a".repeat(crate::infra::idp_http::HTTP_RESPONSE_BODY_SIZE_LIMIT_BYTES)
+    );
+    let (result, _) = answer_to(200, &big).await;
+    assert!(
+        matches!(result, Err(AuthNError::TokenResponseParseFailed)),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn scopes_are_sent_space_separated() {
+    let server = MockServer::start();
+    let mock = server.mock(|when, then| {
+        when.method(POST)
+            .path("/token")
+            .form_urlencoded_tuple("scope", "a b");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(r#"{"access_token":"tok","token_type":"Bearer"}"#);
+    });
+    let endpoint = url::Url::parse(&server.url("/token")).expect("endpoint");
+    let request =
+        make_request("svc", "secret").with_scopes(Some(ScopeSet::new(["b", "a"]).expect("scopes")));
+    let scopes = request
+        .scopes
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+
+    let result = token_client(default_retry_policy_config())
+        .post_client_credentials(&endpoint, &request, &scopes)
+        .await;
+
+    assert!(
+        matches!(result, Ok(TokenEndpointAnswer::Issued(_))),
+        "{result:?}"
+    );
+    mock.assert();
 }
 
 fn no_backoff_retries(max_retries: u32) -> RetryPolicyConfig {
@@ -555,10 +608,10 @@ async fn token_post_lost_after_sending_is_not_sent_again() -> anyhow::Result<()>
     let tc = TokenClient::new(client, discovery, config, no_backoff_retries(3));
     let endpoint_url = url::Url::parse(&format!("http://{}/token", endpoint.addr))?;
     let request = make_request("svc", "secret");
-    let scopes = TokenClient::normalize_scopes(&request.scopes);
+    let scopes = "";
 
     let result = tc
-        .post_client_credentials(&endpoint_url, &request, &scopes)
+        .post_client_credentials(&endpoint_url, &request, scopes)
         .await;
 
     assert_eq!(result.unwrap_err(), AuthNError::IdpUnreachable, "");
@@ -580,10 +633,10 @@ async fn token_body_stall_is_an_idp_failure() -> anyhow::Result<()> {
     let tc = TokenClient::new(client, discovery, config, no_backoff_retries(0));
     let endpoint_url = url::Url::parse(&format!("http://{}/token", endpoint.addr))?;
     let request = make_request("svc", "secret");
-    let scopes = TokenClient::normalize_scopes(&request.scopes);
+    let scopes = "";
 
     let result = tc
-        .post_client_credentials(&endpoint_url, &request, &scopes)
+        .post_client_credentials(&endpoint_url, &request, scopes)
         .await;
 
     assert_eq!(result.unwrap_err(), AuthNError::IdpUnreachable, "");

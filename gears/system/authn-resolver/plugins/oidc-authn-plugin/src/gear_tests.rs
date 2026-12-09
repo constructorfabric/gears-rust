@@ -24,7 +24,7 @@ fn normalize_priority_clamps_values_exceeding_i16_max() {
 mod publication {
     use std::sync::Arc;
 
-    use authn_resolver_sdk::{AuthNResolverPluginClient, AuthNResolverPluginSpecV1};
+    use authn_resolver_sdk::{AuthNResolverPluginBackend, AuthNResolverPluginSpecV1};
     use serde_json::{Value, json};
     use tokio_util::sync::CancellationToken;
     use toolkit::client_hub::{ClientHub, ClientScope};
@@ -99,7 +99,7 @@ mod publication {
         };
         assert!(
             ctx.client_hub()
-                .try_get_scoped::<dyn AuthNResolverPluginClient>(&ClientScope::gts_id(
+                .try_get_scoped::<dyn AuthNResolverPluginBackend>(&ClientScope::gts_id(
                     published.id()
                 ))
                 .is_some(),

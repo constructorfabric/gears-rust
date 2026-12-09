@@ -86,6 +86,8 @@ toolkit = { workspace = true, features = ["db"] }
 toolkit-db = { workspace = true, features = ["pg"] }
 
 [dev-dependencies]
+# The SDK mock replaces the hand-written resolver double in the gate tests.
+authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", path = "../../../system/authn-resolver/authn-resolver-sdk", features = ["test-util"] }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 # Gate deadline, retry and breaker tests use Tokio's paused test clock directly.
 tokio = { workspace = true, features = ["test-util"] }

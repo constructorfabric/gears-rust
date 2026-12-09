@@ -1,74 +1,56 @@
-//! `OAuth2` client credentials token exchange client with caching.
+//! `OAuth2` client credentials token exchange client.
 //!
 //! Implements the `client_credentials` grant (RFC 6749 section 4.4) against an
-//! `IdP` token endpoint. Obtained access tokens are cached per normalized
-//! client/scope/credential identity with bounded TTL.
+//! `IdP` token endpoint and classifies the answer (RFC 6749 §5.1–5.2). It
+//! caches nothing: the plugin's S2S token cache stores only tokens that passed
+//! JWT validation and claim mapping.
+//!
+//! Client authentication is `client_secret_post` (the credentials travel in
+//! the form body).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use authn_resolver_sdk::ClientCredentialsRequest;
-use dashmap::DashMap;
-use secrecy::ExposeSecret;
+use authn_resolver_sdk::{ClientCredentialsRequest, RejectionReason};
+use http::StatusCode;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use crate::config::{IssuerTrustConfig, RetryPolicyConfig, S2sConfig};
 use crate::domain::error::AuthNError;
-use crate::domain::ports::ClientCredentialsExchanger;
+use crate::domain::ports::{ClientCredentialsExchanger, IssuedAccessToken, TokenEndpointAnswer};
 use crate::infra::circuit_breaker::{HostCircuitBreakers, host_key};
-use crate::infra::idp_http::ResponseBodyError;
+use crate::infra::idp_http::{IdpResponse, ResponseBodyError};
 use crate::infra::oidc::{OidcConfig, OidcDiscovery};
-use crate::infra::retry::{
-    RetriedRequestError, is_local_client_failure, is_retryable_status, send_with_retry,
-};
-use crate::infra::single_flight::{
-    SingleFlightGate, release_single_flight_gate as release_gate,
-    single_flight_gate as acquire_gate,
-};
-use crate::infra::ttl_cache::{Timestamped, TtlCache};
+use crate::infra::retry::{is_local_client_failure, send_retrying_unsent};
 
-/// Cached S2S access token entry.
-#[derive(Debug, Clone)]
-struct CachedToken {
-    access_token: String,
-    fetched_at: Instant,
-    /// Per-token TTL derived from `min(expires_in, config.token_cache_ttl_secs)`.
-    effective_ttl: Duration,
-}
-
-impl Timestamped for CachedToken {
-    fn fetched_at(&self) -> Instant {
-        self.fetched_at
-    }
-
-    fn effective_ttl(&self) -> Option<Duration> {
-        Some(self.effective_ttl)
-    }
-}
-
-/// `OAuth2` token endpoint response (subset we use).
-#[derive(Debug, Deserialize)]
+/// A successful token endpoint response (the subset used). No `Debug`: it
+/// holds the token.
+#[derive(Deserialize)]
 struct TokenResponse {
-    access_token: String,
+    access_token: SecretString,
+    #[serde(default)]
+    token_type: Option<String>,
+    #[serde(default)]
     expires_in: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CacheIdentity {
-    key: String,
-    normalized_scopes: String,
+/// An error response (RFC 6749 §5.2), the one field read. `error_description`
+/// is never read, logged or forwarded.
+#[derive(Deserialize)]
+struct TokenErrorResponse {
+    error: String,
 }
 
-/// HTTP client for `OAuth2` `client_credentials` token exchange with caching.
+/// HTTP client for the `OAuth2` `client_credentials` grant.
 ///
 /// Created once during gear init and shared via `Arc`. Uses the same
-/// `crate::infra::idp_http::IdpHttpClient` and `OidcDiscovery` as the JWT validation path.
+/// `IdpHttpClient` and `OidcDiscovery` as the JWT validation path; token
+/// POSTs do not follow redirects.
 pub struct TokenClient {
     http_client: crate::infra::idp_http::IdpHttpClient,
     discovery: Arc<OidcDiscovery>,
-    cache: TtlCache<CachedToken>,
-    in_flight: DashMap<String, Arc<SingleFlightGate>>,
     s2s_config: S2sConfig,
     retry_policy: RetryPolicyConfig,
     circuit_breakers: Option<Arc<HostCircuitBreakers>>,
@@ -76,9 +58,7 @@ pub struct TokenClient {
 
 impl std::fmt::Debug for TokenClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TokenClient")
-            .field("cache_entries", &self.cache.len())
-            .finish_non_exhaustive()
+        f.debug_struct("TokenClient").finish_non_exhaustive()
     }
 }
 
@@ -93,15 +73,9 @@ impl TokenClient {
         s2s_config: S2sConfig,
         retry_policy: RetryPolicyConfig,
     ) -> Self {
-        let cache = TtlCache::new(
-            Duration::from_secs(s2s_config.token_cache_ttl_secs),
-            s2s_config.token_cache_max_entries,
-        );
         Self {
             http_client,
             discovery,
-            cache,
-            in_flight: DashMap::new(),
             s2s_config,
             retry_policy,
             circuit_breakers: None,
@@ -118,128 +92,21 @@ impl TokenClient {
         self
     }
 
-    /// Exchange client credentials for an access token (JWT string).
-    ///
-    /// Returns a cached token on cache hit. On cache miss, performs the full
-    /// `OAuth2` `client_credentials` grant against the `IdP` token endpoint.
-    #[allow(clippy::cognitive_complexity)]
+    /// Perform one `client_credentials` grant and classify the answer.
     pub(crate) async fn exchange(
         &self,
         request: &ClientCredentialsRequest,
         issuer_trust: &IssuerTrustConfig,
-    ) -> Result<String, AuthNError> {
-        let identity = Self::cache_identity(request);
-
-        if let Some(cached) = self.cache.get_fresh(&identity.key) {
-            debug!(client_id = %request.client_id, "S2S token cache hit");
-            return Ok(cached.access_token);
-        }
-
-        let gate = self.single_flight_gate(&identity.key);
-        let result = {
-            let _single_flight_guard = gate.mutex.lock().await;
-
-            if let Some(cached) = self.cache.get_fresh(&identity.key) {
-                debug!(client_id = %request.client_id, "S2S token cache hit after wait");
-                Ok(cached.access_token)
-            } else {
-                self.exchange_uncached(request, &identity, issuer_trust)
-                    .await
-            }
-        };
-        self.release_single_flight_gate(&identity.key, &gate);
-        result
-    }
-
-    async fn exchange_uncached(
-        &self,
-        request: &ClientCredentialsRequest,
-        identity: &CacheIdentity,
-        issuer_trust: &IssuerTrustConfig,
-    ) -> Result<String, AuthNError> {
-        info!(client_id = %request.client_id, "S2S token cache miss, fetching from IdP");
+    ) -> Result<TokenEndpointAnswer, AuthNError> {
+        debug!(client_id = %request.client_id, "requesting an S2S token from the IdP");
         let endpoint = self.resolve_token_endpoint(issuer_trust).await?;
-        let token_response = self
-            .post_client_credentials(&endpoint, request, &identity.normalized_scopes)
-            .await?;
-
-        let ttl_secs = token_response
-            .expires_in
-            .map_or(self.s2s_config.token_cache_ttl_secs, |expires_in| {
-                expires_in.min(self.s2s_config.token_cache_ttl_secs)
-            });
-        debug!(
-            client_id = %request.client_id,
-            ttl_secs,
-            "Caching S2S access token"
-        );
-
-        let cached = CachedToken {
-            access_token: token_response.access_token.clone(),
-            fetched_at: Instant::now(),
-            effective_ttl: Duration::from_secs(ttl_secs),
-        };
-        self.cache
-            .insert_with_eviction(&identity.key, cached, "S2S token");
-
-        Ok(token_response.access_token)
-    }
-
-    fn cache_identity(request: &ClientCredentialsRequest) -> CacheIdentity {
-        let normalized_scopes = Self::normalize_scopes(&request.scopes);
-        let credential_fingerprint =
-            Self::credential_fingerprint(request.client_secret.expose_secret());
-        let key = Self::build_cache_key(
-            &request.client_id,
-            &normalized_scopes,
-            &credential_fingerprint,
-        );
-        CacheIdentity {
-            key,
-            normalized_scopes,
-        }
-    }
-
-    fn normalize_scopes(scopes: &[String]) -> String {
-        let mut scope_parts = scopes
-            .iter()
-            .map(|scope| scope.trim())
-            .filter(|scope| !scope.is_empty())
-            .collect::<Vec<_>>();
-        scope_parts.sort_unstable();
-        scope_parts.dedup();
-        scope_parts.join(" ")
-    }
-
-    fn credential_fingerprint(secret: &str) -> String {
-        /// FNV-1a 64-bit — deterministic non-cryptographic fingerprint for cache busting.
-        fn fnv1a_64(bytes: &[u8]) -> u64 {
-            const BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-            const PRIME: u64 = 0x0000_0100_0000_01B3;
-            let mut hash = BASIS;
-            for &b in bytes {
-                hash ^= u64::from(b);
-                hash = hash.wrapping_mul(PRIME);
-            }
-            hash
-        }
-        format!("{:016x}", fnv1a_64(secret.as_bytes()))
-    }
-
-    fn build_cache_key(client_id: &str, normalized_scopes: &str, fingerprint: &str) -> String {
-        format!(
-            "client_id:{}:{client_id}|scopes:{}:{normalized_scopes}|secret_fnv1a:{fingerprint}",
-            client_id.len(),
-            normalized_scopes.len()
-        )
-    }
-
-    fn single_flight_gate(&self, key: &str) -> Arc<SingleFlightGate> {
-        acquire_gate(&self.in_flight, key)
-    }
-
-    fn release_single_flight_gate(&self, key: &str, gate: &Arc<SingleFlightGate>) {
-        release_gate(&self.in_flight, key, gate);
+        let scopes = request
+            .scopes
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        self.post_client_credentials(&endpoint, request, &scopes)
+            .await
     }
 
     /// Resolve the token endpoint URL from OIDC discovery metadata.
@@ -289,60 +156,55 @@ impl TokenClient {
         Err(AuthNError::TokenEndpointNotConfigured)
     }
 
-    /// POST `grant_type=client_credentials` to the token endpoint.
-    #[allow(clippy::cognitive_complexity)]
+    /// POST `grant_type=client_credentials` through the host's circuit
+    /// breaker, if any.
     async fn post_client_credentials(
         &self,
         endpoint: &url::Url,
         request: &ClientCredentialsRequest,
-        normalized_scopes: &str,
-    ) -> Result<TokenResponse, AuthNError> {
+        scopes: &str,
+    ) -> Result<TokenEndpointAnswer, AuthNError> {
         if let Some(circuit_breakers) = &self.circuit_breakers {
             let host = host_key(endpoint);
             return circuit_breakers
-                .call(&host, || async {
-                    self.post_client_credentials_unchecked(endpoint, request, normalized_scopes)
-                        .await
-                })
+                .call(&host, || self.post_once(endpoint, request, scopes))
                 .await;
         }
-
-        self.post_client_credentials_unchecked(endpoint, request, normalized_scopes)
-            .await
+        self.post_once(endpoint, request, scopes).await
     }
 
-    #[allow(clippy::cognitive_complexity)]
-    async fn post_client_credentials_unchecked(
+    /// POST `grant_type=client_credentials` once (retried only when the
+    /// request was certainly not sent) and classify the answer.
+    async fn post_once(
         &self,
         endpoint: &url::Url,
         request: &ClientCredentialsRequest,
-        normalized_scopes: &str,
-    ) -> Result<TokenResponse, AuthNError> {
+        scopes: &str,
+    ) -> Result<TokenEndpointAnswer, AuthNError> {
         let mut form = vec![
             ("grant_type", "client_credentials"),
-            ("client_id", &request.client_id),
+            ("client_id", request.client_id.as_str()),
             ("client_secret", request.client_secret.expose_secret()),
         ];
-
-        if !normalized_scopes.is_empty() {
-            form.push(("scope", normalized_scopes));
+        if !scopes.is_empty() {
+            form.push(("scope", scopes));
         }
         let token_endpoint_host = host_key(endpoint);
+        let requested_at = Instant::now();
 
-        let response = send_with_retry(&self.retry_policy, || {
+        let response = send_retrying_unsent(&self.retry_policy, || {
             self.http_client.post_form(endpoint, &form)
         })
         .await
-        .map_err(|error| match error {
-            RetriedRequestError::Transport(e) if is_local_client_failure(&e) => {
+        .map_err(|e| {
+            if is_local_client_failure(&e) {
                 warn!(
                     %token_endpoint_host,
                     error = %e,
                     "S2S token request not sent by the local HTTP client"
                 );
                 AuthNError::HttpClientUnavailable(e.to_string())
-            }
-            RetriedRequestError::Transport(e) => {
+            } else {
                 warn!(
                     %token_endpoint_host,
                     error = %e,
@@ -350,26 +212,23 @@ impl TokenClient {
                 );
                 AuthNError::IdpUnreachable
             }
-            RetriedRequestError::Status(status) if is_retryable_status(status) => {
-                warn!(
-                    %token_endpoint_host,
-                    %status,
-                    "S2S token endpoint exhausted retryable failures"
-                );
-                AuthNError::IdpUnreachable
-            }
-            RetriedRequestError::Status(status) => {
-                warn!(
-                    %token_endpoint_host,
-                    %status,
-                    "S2S token acquisition failed"
-                );
-                AuthNError::TokenEndpointUnsuccessfulStatus(status.as_u16())
-            }
         })?;
+        self.classify(response, &token_endpoint_host, requested_at)
+            .await
+    }
 
-        self.http_client
-            .read_json(response)
+    /// Classify a token endpoint response (RFC 6749 §5.1–5.2).
+    async fn classify(
+        &self,
+        response: IdpResponse,
+        token_endpoint_host: &str,
+        requested_at: Instant,
+    ) -> Result<TokenEndpointAnswer, AuthNError> {
+        let status = response.status();
+        Self::check_status(status, token_endpoint_host)?;
+        let body = self
+            .http_client
+            .read_body(response)
             .await
             .map_err(|error| match error {
                 // The body stalled or the connection dropped: the endpoint
@@ -377,20 +236,120 @@ impl TokenClient {
                 ResponseBodyError::Timeout(_) | ResponseBodyError::Read(_) => {
                     warn!(
                         %token_endpoint_host,
-                        %error,
                         "S2S token endpoint failed while sending the response body"
                     );
                     AuthNError::IdpUnreachable
                 }
                 ResponseBodyError::TooLarge { .. } | ResponseBodyError::Json(_) => {
-                    warn!(
-                        %token_endpoint_host,
-                        %error,
-                        "Failed to parse token endpoint response"
-                    );
+                    warn!(%token_endpoint_host, "S2S token endpoint response is too large");
                     AuthNError::TokenResponseParseFailed
                 }
-            })
+            })?;
+
+        if status.is_success() {
+            return Self::issued(&body, token_endpoint_host, requested_at);
+        }
+        Self::refused(status, &body, token_endpoint_host)
+    }
+
+    /// Refuse a status whose body is not read: `429`/`5xx` (unavailable),
+    /// `3xx` (not followed) and any `4xx` other than `400`/`401`.
+    fn check_status(status: StatusCode, token_endpoint_host: &str) -> Result<(), AuthNError> {
+        let unsuccessful = AuthNError::TokenEndpointUnsuccessfulStatus(status.as_u16());
+        let (error, problem) =
+            if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                (AuthNError::IdpUnreachable, "unavailable")
+            } else if status.is_redirection() {
+                (
+                    unsuccessful,
+                    "answered with a redirect, which is not followed",
+                )
+            } else if status.is_success()
+                || status == StatusCode::BAD_REQUEST
+                || status == StatusCode::UNAUTHORIZED
+            {
+                return Ok(());
+            } else {
+                (
+                    unsuccessful,
+                    "refused the request with an unexpected status",
+                )
+            };
+        warn!(%token_endpoint_host, %status, "S2S token endpoint {problem}");
+        Err(error)
+    }
+
+    /// A `2xx` answer: a non-empty bearer token, or `Internal`.
+    fn issued(
+        body: &[u8],
+        token_endpoint_host: &str,
+        requested_at: Instant,
+    ) -> Result<TokenEndpointAnswer, AuthNError> {
+        // The parse error is not logged: it can quote the body.
+        let Ok(response) = serde_json::from_slice::<TokenResponse>(body) else {
+            warn!(%token_endpoint_host, "S2S token endpoint returned a malformed response");
+            return Err(AuthNError::TokenResponseParseFailed);
+        };
+        let bearer = response
+            .token_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("bearer"));
+        if response.access_token.expose_secret().is_empty() || !bearer {
+            warn!(
+                %token_endpoint_host,
+                "S2S token endpoint returned an empty or non-Bearer token"
+            );
+            return Err(AuthNError::TokenResponseUnusable);
+        }
+        Ok(TokenEndpointAnswer::Issued(IssuedAccessToken {
+            access_token: response.access_token,
+            expires_in: response.expires_in.map(Duration::from_secs),
+            requested_at,
+        }))
+    }
+
+    /// A `400` / `401` answer: a rejection for the known pairs, `Internal`
+    /// otherwise.
+    fn refused(
+        status: StatusCode,
+        body: &[u8],
+        token_endpoint_host: &str,
+    ) -> Result<TokenEndpointAnswer, AuthNError> {
+        let error = serde_json::from_slice::<TokenErrorResponse>(body)
+            .ok()
+            .map(|e| e.error);
+        let reason = match (status, error.as_deref()) {
+            (StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED, Some("invalid_client")) => {
+                Some(RejectionReason::InvalidClient)
+            }
+            (StatusCode::BAD_REQUEST, Some("invalid_scope")) => Some(RejectionReason::InvalidScope),
+            (StatusCode::BAD_REQUEST, Some("unauthorized_client")) => {
+                Some(RejectionReason::UnauthorizedClient)
+            }
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            debug!(
+                %token_endpoint_host,
+                %status,
+                reason = reason.as_str(),
+                "S2S token endpoint rejected the client credentials"
+            );
+            return Ok(TokenEndpointAnswer::Rejected(reason));
+        }
+        // `invalid_request`, `unsupported_grant_type` or an unknown error: a
+        // plugin request or configuration problem. Only known codes are logged.
+        let known = matches!(
+            error.as_deref(),
+            Some("invalid_request" | "unsupported_grant_type" | "invalid_grant")
+        );
+        warn!(
+            %token_endpoint_host,
+            %status,
+            error = if known { error.as_deref().unwrap_or("") } else { "unrecognized" },
+            "S2S token endpoint refused the request"
+        );
+        Err(AuthNError::TokenEndpointRefused)
     }
 }
 
@@ -400,7 +359,7 @@ impl ClientCredentialsExchanger for TokenClient {
         &self,
         request: &ClientCredentialsRequest,
         issuer_trust: &IssuerTrustConfig,
-    ) -> Result<String, AuthNError> {
+    ) -> Result<TokenEndpointAnswer, AuthNError> {
         TokenClient::exchange(self, request, issuer_trust).await
     }
 }

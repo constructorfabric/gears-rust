@@ -186,6 +186,7 @@ pub fn plugin_config() -> OidcPluginConfig {
         s2s_claim_mapper: claim_mapper::default_config(),
         claim_mapper_options: claim_mapper::ClaimMapperOptions::default(),
         s2s_default_subject_type: TEST_S2S_DEFAULT_SUBJECT_TYPE.to_owned(),
+        authenticate_result_cache_ttl: std::time::Duration::from_secs(30),
         circuit_breaker: Some(default_circuit_breaker_config()),
         retry_policy: default_retry_policy_config(),
         s2s: default_s2s_config(),
@@ -228,6 +229,19 @@ impl MockOidcServer {
     ///
     /// Returns an error if the generated base URL is unexpectedly invalid.
     pub fn spawn() -> anyhow::Result<Self> {
+        Self::spawn_with_token_endpoint(default_token_response)
+    }
+
+    /// Spawn the mock server with `token` answering every token-endpoint POST; it receives
+    /// the request and the issuer the request was made under.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the generated base URL is unexpectedly invalid.
+    pub fn spawn_with_token_endpoint<F>(token: F) -> anyhow::Result<Self>
+    where
+        F: Fn(&HttpMockRequest, &str) -> HttpMockResponse + Send + Sync + 'static,
+    {
         let server = MockServer::start();
         url::Url::parse(&server.base_url())?;
         let discovery_requests = Arc::new(Mutex::new(HashMap::new()));
@@ -235,7 +249,7 @@ impl MockOidcServer {
 
         install_discovery_mock(&server, Arc::clone(&discovery_requests));
         install_jwks_mock(&server, Arc::clone(&jwks_requests));
-        install_token_mock(&server);
+        install_token_mock(&server, token);
 
         Ok(Self {
             server,
@@ -311,55 +325,69 @@ fn install_jwks_mock(server: &MockServer, jwks_requests: RequestCounters) {
     });
 }
 
-fn install_token_mock(server: &MockServer) {
+fn install_token_mock<F>(server: &MockServer, token: F)
+where
+    F: Fn(&HttpMockRequest, &str) -> HttpMockResponse + Send + Sync + 'static,
+{
     let base_url = server.base_url();
     server.mock(move |when, then| {
         when.method(POST)
             .path_suffix("/protocol/openid-connect/token");
         then.respond_with(move |req: &HttpMockRequest| {
-            let params = form_params(req);
-            let client_id = params.get("client_id").map_or("", String::as_str);
-            let client_secret = params.get("client_secret").map_or("", String::as_str);
-
-            if client_id != TEST_S2S_CLIENT_ID || client_secret != TEST_S2S_CLIENT_SECRET {
-                return json_response(
-                    401,
-                    &json!({
-                        "error": "invalid_client",
-                        "error_description": "Invalid client credentials",
-                    }),
-                );
-            }
-
             let uri = req.uri();
             let issuer_path = uri
                 .path()
                 .strip_suffix("/protocol/openid-connect/token")
                 .unwrap_or("");
-            let issuer = format!("{base_url}{issuer_path}");
-            let claims = json!({
-                "sub": "550e8400-e29b-41d4-a716-446655440333",
-                "iss": issuer,
-                "exp": future_exp(),
-                "client_id": TEST_S2S_CLIENT_ID,
-                "tenant_id": "550e8400-e29b-41d4-a716-446655440222",
-                "scope": params.get("scope").map_or("", String::as_str),
-            });
-            let access_token = sign_jwt(&claims, Some(TEST_KID));
-
-            json_response(
-                200,
-                &json!({
-                    "access_token": access_token,
-                    "token_type": "Bearer",
-                    "expires_in": 300,
-                }),
-            )
+            token(req, &format!("{base_url}{issuer_path}"))
         });
     });
 }
 
-fn form_params(req: &HttpMockRequest) -> HashMap<String, String> {
+/// The default token endpoint: the test client is issued a signed JWT carrying the requested
+/// scope; other credentials get `invalid_client`.
+fn default_token_response(req: &HttpMockRequest, issuer: &str) -> HttpMockResponse {
+    let params = form_params(req);
+    let client_id = params.get("client_id").map_or("", String::as_str);
+    let client_secret = params.get("client_secret").map_or("", String::as_str);
+
+    if client_id != TEST_S2S_CLIENT_ID || client_secret != TEST_S2S_CLIENT_SECRET {
+        return json_response(
+            401,
+            &json!({
+                "error": "invalid_client",
+                "error_description": "Invalid client credentials",
+            }),
+        );
+    }
+
+    let claims = json!({
+        "sub": "550e8400-e29b-41d4-a716-446655440333",
+        "iss": issuer,
+        "exp": future_exp(),
+        "client_id": TEST_S2S_CLIENT_ID,
+        "tenant_id": "550e8400-e29b-41d4-a716-446655440222",
+        "scope": params.get("scope").map_or("", String::as_str),
+    });
+    token_response(&sign_jwt(&claims, Some(TEST_KID)), 300)
+}
+
+/// A successful token-endpoint answer issuing `access_token` for `expires_in` seconds.
+#[must_use]
+pub fn token_response(access_token: &str, expires_in: u64) -> HttpMockResponse {
+    json_response(
+        200,
+        &json!({
+            "access_token": access_token,
+            "token_type": "Bearer",
+            "expires_in": expires_in,
+        }),
+    )
+}
+
+/// The form parameters of a token-endpoint POST.
+#[must_use]
+pub fn form_params(req: &HttpMockRequest) -> HashMap<String, String> {
     serde_urlencoded::from_bytes(req.body_ref()).unwrap_or_default()
 }
 
@@ -384,7 +412,9 @@ fn request_count(counters: &RequestCounters, issuer_path: &str) -> usize {
     })
 }
 
-fn json_response(status: u16, body: &serde_json::Value) -> HttpMockResponse {
+/// A JSON answer with `status`.
+#[must_use]
+pub fn json_response(status: u16, body: &serde_json::Value) -> HttpMockResponse {
     HttpMockResponse::builder()
         .status(status)
         .header("content-type", "application/json")
