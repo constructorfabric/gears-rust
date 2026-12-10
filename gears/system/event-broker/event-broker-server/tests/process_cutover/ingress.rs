@@ -1,8 +1,8 @@
 //! Exercises limits and route policy on the running worker and its gateway.
-use super::cutover::{OWNER, Pair};
+use super::cutover::{OWNER, Pair, Process};
 use anyhow::{Context as _, Result, ensure};
 use bytes::Bytes;
-use reqwest::{Body, StatusCode};
+use reqwest::{Body, Client, StatusCode};
 use serde_json::{Value, json};
 use std::{fs, io, path::Path, time::Duration};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
@@ -51,49 +51,90 @@ async fn the_broker_enforces_its_request_limits_and_keeps_streams_alive_after_he
     let pair = Pair::start().await?;
     configure(&pair)?;
     let mut broker = pair.broker("limits", &["--e2e-flight-control", "run"], Some(&pair.grpc))?;
-    let (base, page) = pair.authenticated_page(&mut broker).await?;
+    pair.run_with_failure_logs(&mut broker, &mut io::stdout(), async |broker| {
+        enforce_request_limits_and_keep_streams_alive(&pair, broker).await
+    })
+    .await?;
+    pair.finish()
+}
+
+async fn enforce_request_limits_and_keep_streams_alive(
+    pair: &Pair,
+    broker: &mut Process,
+) -> Result<()> {
+    let (base, page) = pair.authenticated_page(broker).await?;
     assert_eq!(page.status(), 200);
+    let client = unpooled_client()?;
     for chunked in [false, true] {
         for size in [CAP, CAP + 1] {
-            let mut bytes = br#"{"client_agent":"agent/"}"#.to_vec();
-            bytes.resize(size, b' ');
-            let body = if chunked {
-                Body::wrap_stream(tokio_stream::iter([Ok::<_, io::Error>(Bytes::from(bytes))]))
-            } else {
-                Body::from(bytes)
-            };
-            let response = pair
-                .client
-                .post(format!("{base}{GROUPS}"))
-                .bearer_auth(OWNER)
-                .header("traceparent", PARENT)
-                .header("content-type", "application/json")
-                .body(body)
-                .timeout(WATCHDOG)
-                .send()
-                .await?;
-            assert_eq!(
-                response.headers()["content-type"],
-                "application/problem+json"
-            );
-            let status = response.status();
-            let problem = response.json::<Value>().await?;
-            if size == CAP {
-                assert_eq!(status, 400);
-                assert_eq!(
-                    problem,
-                    json!({"type":"gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~","title":"Invalid Argument","status":400,"detail":"Request validation failed","instance":GROUPS,"trace_id":TRACE,"context":{"field_violations":[{"field":"client_agent","description":"must follow the RFC 9110 User-Agent grammar: product *( SP ( product / comment ) )","reason":"user_agent_grammar"}],"resource_type":"gts.cf.core.events.request.v1~"}})
-                );
-            } else {
-                assert_eq!(status, 413);
-                assert_eq!(
-                    problem,
-                    json!({"type":"about:blank","title":"Payload Too Large","status":413,"detail":"Payload Too Large","instance":GROUPS,"trace_id":TRACE,"context":{}})
-                );
-            }
+            enforce_request_limit(&client, &base, chunked, size).await?;
         }
     }
-    let url = pair.subscription(&base).await?;
+    keep_streams_alive(pair, &base).await?;
+    broker.terminate()?;
+    assert_eq!(broker.exited().await?.code(), Some(0));
+    Ok(())
+}
+
+// The broker answers an over-limit request from its head without reading the 16 MiB body and
+// closes the connection. A pooled connection checked out before that close is noticed makes the
+// next POST fail with a broken pipe while writing its body, so the matrix POSTs never reuse a
+// connection.
+fn unpooled_client() -> Result<Client> {
+    Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0)
+        .build()
+        .context("unpooled client build")
+}
+
+async fn enforce_request_limit(
+    client: &Client,
+    base: &str,
+    chunked: bool,
+    size: usize,
+) -> Result<()> {
+    let mut bytes = br#"{"client_agent":"agent/"}"#.to_vec();
+    bytes.resize(size, b' ');
+    let body = if chunked {
+        Body::wrap_stream(tokio_stream::iter([Ok::<_, io::Error>(Bytes::from(bytes))]))
+    } else {
+        Body::from(bytes)
+    };
+    let response = client
+        .post(format!("{base}{GROUPS}"))
+        .bearer_auth(OWNER)
+        .header("traceparent", PARENT)
+        .header("content-type", "application/json")
+        .body(body)
+        .timeout(WATCHDOG)
+        .send()
+        .await?;
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/problem+json"
+    );
+    let status = response.status();
+    let problem = response.json::<Value>().await?;
+    if size == CAP {
+        assert_eq!(status, 400);
+        assert_eq!(
+            problem,
+            json!({"type":"gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~","title":"Invalid Argument","status":400,"detail":"Request validation failed","instance":GROUPS,"trace_id":TRACE,"context":{"field_violations":[{"field":"client_agent","description":"must follow the RFC 9110 User-Agent grammar: product *( SP ( product / comment ) )","reason":"user_agent_grammar"}],"resource_type":"gts.cf.core.events.request.v1~"}})
+        );
+    } else {
+        assert_eq!(status, 413);
+        assert_eq!(
+            problem,
+            json!({"type":"about:blank","title":"Payload Too Large","status":413,"detail":"Payload Too Large","instance":GROUPS,"trace_id":TRACE,"context":{}})
+        );
+    }
+    Ok(())
+}
+
+async fn keep_streams_alive(pair: &Pair, base: &str) -> Result<()> {
+    let url = pair.subscription(base).await?;
     let mut stream = pair
         .client
         .get(url)
@@ -139,9 +180,7 @@ async fn the_broker_enforces_its_request_limits_and_keeps_streams_alive_after_he
     })
     .await??;
     drop(stream);
-    broker.terminate()?;
-    assert_eq!(broker.exited().await?.code(), Some(0));
-    pair.finish()
+    Ok(())
 }
 
 #[tokio::test]
@@ -159,35 +198,25 @@ async fn a_delayed_policy_call_reaches_the_request_deadline_and_the_draining_pro
         &["--e2e-flight-control", "run"],
         Some(&pair.grpc),
     )?;
-    let (base, page) = pair.authenticated_page(&mut broker).await?;
+    pair.run_with_failure_logs(&mut broker, &mut io::stdout(), async |broker| {
+        reach_the_request_deadline_and_keep_draining_probes_available(&pair, broker, &policy).await
+    })
+    .await?;
+    pair.finish()
+}
+
+async fn reach_the_request_deadline_and_keep_draining_probes_available(
+    pair: &Pair,
+    broker: &mut Process,
+    policy: &tokio::net::TcpListener,
+) -> Result<()> {
+    let (base, page) = pair.authenticated_page(broker).await?;
     assert_eq!(page.status(), 200);
-    let request = || {
-        pair.client
-            .post(format!("{base}{GROUPS}"))
-            .bearer_auth(OWNER)
-            .header("traceparent", PARENT)
-            .timeout(WATCHDOG)
-            .send()
-    };
-    let observe = || async {
-        let (socket, _) = timeout(WATCHDOG, policy.accept()).await??;
-        let mut peer = BufReader::new(socket);
-        let mut request = String::new();
-        timeout(WATCHDOG, peer.read_line(&mut request)).await??;
-        ensure!(
-            request.starts_with("POST /authz-resolver/v1/evaluate "),
-            "expected PDP route"
-        );
-        Ok::<_, anyhow::Error>(peer)
-    };
     let started = Instant::now();
     let (body, stream) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(2);
     let upload = Body::wrap_stream(tokio_stream::wrappers::ReceiverStream::new(stream));
     let client = tokio::spawn(
-        pair.client
-            .post(format!("{base}{GROUPS}"))
-            .bearer_auth(OWNER)
-            .header("traceparent", PARENT)
+        groups_post(pair, &base)
             .body(upload)
             .timeout(WATCHDOG)
             .send(),
@@ -199,7 +228,7 @@ async fn a_delayed_policy_call_reaches_the_request_deadline_and_the_draining_pro
     body.send(Ok(Bytes::from_static(br#""client_agent":"cutover"}"#)))
         .await?;
     drop(body);
-    let held = observe().await?;
+    let held = observe_policy_call(policy).await?;
     let response = timeout(WATCHDOG, client).await???;
     assert!(started.elapsed() >= LIMIT);
     assert_eq!(response.status(), 504);
@@ -212,8 +241,39 @@ async fn a_delayed_policy_call_reaches_the_request_deadline_and_the_draining_pro
         json!({"type":"gts://gts.cf.core.errors.err.v1~cf.core.err.deadline_exceeded.v1~","title":"Deadline Exceeded","status":504,"detail":"Request exceeded 30s timeout","instance":GROUPS,"trace_id":TRACE,"context":{"resource_type":"gts.cf.core.http.request.v1~"}})
     );
     drop(held);
-    let client = tokio::spawn(request());
-    let held = observe().await?;
+    keep_draining_probes_available(pair, broker, &base, policy).await?;
+    Ok(())
+}
+
+fn groups_post(pair: &Pair, base: &str) -> reqwest::RequestBuilder {
+    pair.client
+        .post(format!("{base}{GROUPS}"))
+        .bearer_auth(OWNER)
+        .header("traceparent", PARENT)
+}
+
+async fn observe_policy_call(
+    policy: &tokio::net::TcpListener,
+) -> Result<BufReader<tokio::net::TcpStream>> {
+    let (socket, _) = timeout(WATCHDOG, policy.accept()).await??;
+    let mut peer = BufReader::new(socket);
+    let mut request = String::new();
+    timeout(WATCHDOG, peer.read_line(&mut request)).await??;
+    ensure!(
+        request.starts_with("POST /authz-resolver/v1/evaluate "),
+        "expected PDP route"
+    );
+    Ok(peer)
+}
+
+async fn keep_draining_probes_available(
+    pair: &Pair,
+    broker: &mut Process,
+    base: &str,
+    policy: &tokio::net::TcpListener,
+) -> Result<()> {
+    let client = tokio::spawn(groups_post(pair, base).timeout(WATCHDOG).send());
+    let held = observe_policy_call(policy).await?;
     broker.terminate()?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -234,6 +294,112 @@ async fn a_delayed_policy_call_reaches_the_request_deadline_and_the_draining_pro
     drop(held);
     let _disconnected = timeout(WATCHDOG, client).await??;
     assert_eq!(broker.exited().await?.code(), Some(0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_exited_broker_fails_the_acceptance_check_with_its_status_and_logs() -> Result<()> {
+    let pair = Pair::start_at(([127, 0, 0, 1], 0).into()).await?;
+    let mut broker = pair.broker(
+        "forced-exit",
+        &["--e2e-flight-control", "run"],
+        Some(&pair.grpc),
+    )?;
+    let (_base, page) = pair.authenticated_page(&mut broker).await?;
+    assert_eq!(page.status(), 200);
+    broker.terminate()?;
+    let status = broker.exited().await?;
+    assert_eq!(status.code(), Some(0));
+    let log = broker.safe_log(&pair.workload)?;
+    let broker_first = log.lines().next().context("broker logged a first line")?;
+    let Err(failure) = pair.authenticated_page(&mut broker).await else {
+        panic!("authenticated_page must fail for an exited broker");
+    };
+    let rendered = format!("{failure:#}");
+    assert!(
+        rendered.contains(&format!(
+            "owned broker exited before HTTP acceptance ({status})"
+        )),
+        "unexpected failure report: {rendered}"
+    );
+    assert!(
+        rendered.contains(broker_first),
+        "failure report missed the broker log: {rendered}"
+    );
+    pair.finish()
+}
+
+#[tokio::test]
+async fn a_failed_scenario_prints_both_logs_and_returns_its_error_unchanged() -> Result<()> {
+    let mut pair = Pair::start_at(([127, 0, 0, 1], 0).into()).await?;
+    let mut broker = pair.broker(
+        "failed-scenario",
+        &["--e2e-flight-control", "run"],
+        Some(&pair.grpc),
+    )?;
+    let (_base, page) = pair.authenticated_page(&mut broker).await?;
+    assert_eq!(page.status(), 200);
+    broker.stop()?;
+    pair.stop_core()?;
+    let mut out = Vec::new();
+    let Err(error) = pair
+        .run_with_failure_logs(&mut broker, &mut out, async |_| -> Result<()> {
+            Err(anyhow::anyhow!("scenario failed"))
+        })
+        .await
+    else {
+        panic!("the scenario's error must reach the caller");
+    };
+    assert_eq!(format!("{error:#}"), "scenario failed");
+    assert_eq!(
+        String::from_utf8(out)?,
+        format!(
+            "owned broker log:\n{}\nCore log:\n{}\n",
+            broker.safe_log(&pair.workload)?,
+            pair.core_log()?
+        )
+    );
+    pair.finish()
+}
+
+#[tokio::test]
+async fn a_panicking_scenario_prints_both_logs_and_resumes_its_panic_unchanged() -> Result<()> {
+    let mut pair = Pair::start_at(([127, 0, 0, 1], 0).into()).await?;
+    let mut broker = pair.broker(
+        "panicking-scenario",
+        &["--e2e-flight-control", "run"],
+        Some(&pair.grpc),
+    )?;
+    let (_base, page) = pair.authenticated_page(&mut broker).await?;
+    assert_eq!(page.status(), 200);
+    broker.stop()?;
+    pair.stop_core()?;
+    let mut out = Vec::new();
+    let caught = std::thread::scope(|scope| {
+        scope
+            .spawn(|| -> Result<()> {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()?
+                    .block_on(pair.run_with_failure_logs(
+                        &mut broker,
+                        &mut out,
+                        async |_| -> Result<()> { panic!("scenario panicked") },
+                    ))
+            })
+            .join()
+    });
+    let Err(payload) = caught else {
+        panic!("the scenario's panic must reach the caller");
+    };
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"scenario panicked"));
+    assert_eq!(
+        String::from_utf8(out)?,
+        format!(
+            "owned broker log:\n{}\nCore log:\n{}\n",
+            broker.safe_log(&pair.workload)?,
+            pair.core_log()?
+        )
+    );
     pair.finish()
 }
 
