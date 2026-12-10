@@ -60,8 +60,9 @@ fn every_secret_holder_redacts_its_secrets_in_debug() {
         format!("{:?}", AuthenticationRequest::new(SECRET)),
         format!(
             "{:?}",
-            ClientCredentialsRequest::new("client", SECRET).after_rejection(SECRET)
+            ClientCredentialsRequest::new("client", SECRET).replacing(&SecretString::from(SECRET))
         ),
+        format!("{:?}", TokenSha256::of(SECRET)),
         format!(
             "{:?}",
             AuthenticationResult::new(identity(), CachePolicy::NoStore).with_access_token(SECRET)
@@ -119,7 +120,7 @@ fn client_credentials_request_golden_json() {
     let full = ClientCredentialsRequest::new("client", "secret")
         .with_scopes(Some(ScopeSet::new(["write", "read"]).unwrap()))
         .with_fresh(true)
-        .after_rejection("old-token");
+        .replacing(&SecretString::from("abc"));
     assert!(
         to_json(&full)
             == json!({
@@ -127,7 +128,7 @@ fn client_credentials_request_golden_json() {
                 "client_secret": "secret",
                 "scopes": ["read", "write"],
                 "fresh": true,
-                "rejected_access_token": "old-token",
+                "replace_token_sha256": ABC_SHA256,
             }),
         "the credential is the expected one"
     );
@@ -136,16 +137,95 @@ fn client_credentials_request_golden_json() {
         serde_json::from_value(json!({"client_id": "c", "client_secret": "s"})).unwrap();
     assert!(!parsed.fresh);
     assert!(parsed.scopes.is_none());
-    assert!(parsed.rejected_access_token.is_none());
+    assert!(parsed.replace_token_sha256.is_none());
 
     let parsed: ClientCredentialsRequest = serde_json::from_value(json!({
-        "client_id": "c", "client_secret": "s", "rejected_access_token": "old"
+        "client_id": "c", "client_secret": "s", "replace_token_sha256": ABC_SHA256
     }))
     .unwrap();
     assert!(
-        parsed.rejected_access_token.unwrap().expose_secret() == "old",
-        "the credential is the expected one"
+        parsed.replace_token_sha256 == Some(TokenSha256::of("abc")),
+        "the digest read back is the one sent"
     );
+}
+
+// ---------------------------------------------------------------- token digest
+
+/// SHA-256 of `abc` (FIPS 180-2 example), base64url without padding.
+const ABC_SHA256: &str = "ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0";
+
+#[test]
+fn the_digest_of_a_known_token_is_its_sha256_in_unpadded_base64url() {
+    assert!(
+        to_json(&TokenSha256::of("abc")) == json!(ABC_SHA256),
+        "the digest is not SHA-256 of the exact bytes"
+    );
+}
+
+#[test]
+fn the_digest_covers_the_exact_bearer_bytes() {
+    let token = TokenSha256::of("abc");
+    for other in ["Bearer abc", " abc", "abc ", "ABC", "ab"] {
+        assert!(
+            TokenSha256::of(other) != token,
+            "a different token has a different digest"
+        );
+    }
+    assert_eq!(
+        TokenSha256::of("abc"),
+        token,
+        "the same bytes give the same digest"
+    );
+}
+
+#[test]
+fn a_malformed_digest_is_refused_without_echoing_it() {
+    // The last character of a 43-character value carries two unused bits.
+    let non_canonical = format!("{}b", &ABC_SHA256[..42]);
+    assert!(serde_json::from_value::<TokenSha256>(json!(ABC_SHA256)).is_ok());
+    let malformed = [
+        json!(&ABC_SHA256[..42]),
+        json!(format!("{ABC_SHA256}A")),
+        json!(format!("{}=", &ABC_SHA256[..42])),
+        json!(format!("{ABC_SHA256}=")),
+        json!(ABC_SHA256.replace('-', "+")),
+        json!(ABC_SHA256.replace('_', "/")),
+        json!(format!("{}*", &ABC_SHA256[..42])),
+        json!(non_canonical),
+        json!(""),
+        json!(42),
+        json!(null),
+    ];
+    for value in malformed {
+        let Err(err) = serde_json::from_value::<TokenSha256>(value) else {
+            panic!("a malformed digest was accepted");
+        };
+        assert!(
+            !err.to_string().contains(&ABC_SHA256[..20]),
+            "the error echoes the value"
+        );
+    }
+    let err = serde_json::from_value::<ClientCredentialsRequest>(json!({
+        "client_id": "c", "client_secret": "s", "replace_token_sha256": non_canonical
+    }));
+    assert!(
+        err.is_err(),
+        "a request with a malformed digest was accepted"
+    );
+}
+
+#[test]
+fn a_digest_is_redacted_in_debug() {
+    assert!(
+        format!("{:?}", TokenSha256::of("abc")) == "TokenSha256([REDACTED])",
+        "the digest is printed"
+    );
+    let debug = format!(
+        "{:?}",
+        ClientCredentialsRequest::new("c", "s").replacing(&SecretString::from("abc"))
+    );
+    assert!(!debug.contains(&ABC_SHA256[..20]), "the digest is printed");
+    assert!(debug.contains("replace_token_sha256"));
 }
 
 #[test]
@@ -463,10 +543,19 @@ fn openapi_secrets_are_strings_and_fresh_defaults_to_false() {
     let cc = schema_of::<ClientCredentialsRequest>();
     assert_eq!(cc["properties"]["client_secret"]["type"], json!("string"));
     assert_eq!(cc["properties"]["fresh"]["default"], json!(false));
-    let rejected = &cc["properties"]["rejected_access_token"];
+    let digest = &cc["properties"]["replace_token_sha256"];
     assert!(
-        rejected["type"] == json!("string") || rejected["type"] == json!(["string", "null"]),
-        "{rejected}"
+        digest["type"] == json!("string") || digest["type"] == json!(["string", "null"]),
+        "{digest}"
+    );
+    assert_eq!(digest["minLength"], json!(43));
+    assert_eq!(digest["maxLength"], json!(43));
+    assert_eq!(digest["pattern"], json!("^[A-Za-z0-9_-]{43}$"));
+    assert!(
+        !cc["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("replace_token_sha256"))
     );
 }
 

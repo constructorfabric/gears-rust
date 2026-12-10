@@ -1,6 +1,7 @@
 //! Test support for the cache: a gated resolver and a clock on paused Tokio time.
 #![allow(clippy::expect_used)]
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
@@ -99,12 +100,25 @@ pub(super) struct TestTime {
     shift: &'static AtomicI64,
 }
 
+thread_local! {
+    /// The test time of the test running on this thread (a current-thread
+    /// runtime), for results that carry an expiry.
+    static CURRENT: Cell<Option<TestTime>> = const { Cell::new(None) };
+}
+
 impl TestTime {
     pub(super) fn start() -> Self {
-        Self {
+        let time = Self {
             start: Instant::now(),
             shift: Box::leak(Box::new(AtomicI64::new(0))),
-        }
+        };
+        CURRENT.set(Some(time));
+        time
+    }
+
+    /// The test time of this thread's latest [`Self::start`], if any.
+    pub(super) fn current() -> Option<Self> {
+        CURRENT.get()
     }
 
     pub(super) fn wall(self) -> UtcDateTime {

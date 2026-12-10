@@ -223,6 +223,29 @@ impl AuthNResolverApiRestResolvingClient {
             inner: CachedAuthNResolver::new(sanitized(resolver, from_gear, tuning), options)?,
         })
     }
+
+    /// As [`Self::with_options`], with a cache on controlled `time` (tests
+    /// only).
+    ///
+    /// # Errors
+    ///
+    /// When `options` do not pass [`AuthNClientOptions::validate`].
+    #[cfg(feature = "test-util")]
+    pub fn with_options_and_time(
+        resolver: Arc<dyn EndpointResolver>,
+        from_gear: impl Into<String>,
+        tuning: ClientTuning,
+        options: &AuthNClientOptions,
+        time: &crate::cache::CacheTime,
+    ) -> Result<Self, AuthNClientOptionsError> {
+        Ok(Self {
+            inner: CachedAuthNResolver::with_clock(
+                sanitized(resolver, from_gear, tuning),
+                options,
+                crate::cache::Clock::controlled(time),
+            )?,
+        })
+    }
 }
 
 /// The generated resolving client with every error normalised and unusable

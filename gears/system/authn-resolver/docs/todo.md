@@ -5,6 +5,7 @@ Paths are under `gears/system/authn-resolver/` unless they start with `libs/`, `
 "Port" = `git show c62bc192f:<path>` by file or hunk, adapted to the spec; never cherry-pick the commit.
 
 Rule: nothing written in one task is replaced by a later one — no shims, legacy adapters or placeholder behaviour.
+Exception: Task 5 corrects the S2S caching written in Tasks 2–3 (plan.md decision "S2S cache by token digest").
 Cargo features and docs appear in the task that gives them working behaviour.
 
 Every task, in addition to its own verification: `cargo fmt`, clippy clean (`make check GEAR=authn-resolver`,
@@ -199,6 +200,79 @@ the Task 3 fixture, architecture docs, and the full gate.
 
 **Dependencies:** Task 3
 **Files:** `authn-resolver-sdk/src/bearer.rs` tests, `authn-resolver/{Cargo.toml,src/main.rs,src/registered_gears.rs}` (bin), `examples/toolkit/api-contracts/api-contracts-consumer/{Cargo.toml,src/*}` (feature, bin, bridge gear), `config/oop-authn-resolver.yaml`, `config/oop-api-contracts-consumer-remote-authn.yaml`, `testing/e2e/suites/authn_resolver/{README.md,scenarios/remote.md,conftest.py,helpers.py,e2e.yaml,test_remote_authentication.py}`, `authn-resolver-sdk/tests/{remote_suite.rs,equivalence.rs}`, `authn-resolver-sdk/README.md`, `docs/arch/authorization/DESIGN.md`, `docs/arch/toolkit-oop/ADR/0008-cpt-cf-adr-two-plane-auth.md`, `docs/arch/toolkit-oop/{DESIGN,PRD}.md`
+
+---
+
+## Task 5: S2S cache by token digest
+
+**Description:** Correct the S2S token caching written in Tasks 2–3 (plan.md decision "S2S cache by token digest",
+SPEC §2, §3, §4, §5, §6.1, Success Criteria 3–4). One wire predicate, `replace_token_sha256`, serves both the SDK
+background refresh and the downstream-`401` path; the plugin cache is optional; OIDC no longer hands out the old
+token for a failed issuance; the SDK safety margin applies to `expires_at` only. Same branch and PR, before merge:
+the wire field is a breaking change once released, and the OIDC substitution must not ship. Commit order: SDK
+contract → OIDC plugin → SDK cache and helper → resolver tests → docs.
+
+**Steps:**
+1. **Contract** (`authn-resolver-sdk/src/models.rs`): `TokenSha256` (`[u8; 32]`, redacted `Debug`, never logged;
+   serde as exactly 43 canonical unpadded base64url characters with strict decoding, incl. unused trailing bits;
+   OpenAPI `string` with length 43); `ClientCredentialsRequest.replace_token_sha256: Option<TokenSha256>` replaces
+   `rejected_access_token`; `.replacing(&token)` replaces `.after_rejection(token)` and hashes once through
+   `toolkit_security::crypto::hash` (SHA-256 over the exact bearer bytes). A malformed value is a neutral `422` that
+   never echoes it. Golden JSON and exported OpenAPI updated. Rustdoc: `CachePolicy` is permission for the SDK to
+   reuse a result, independent of plugin storage, and a plugin may cache; `replace_token_sha256` takes precedence over
+   `fresh`.
+2. **OIDC plugin** (`plugins/oidc-authn-plugin/src/domain/s2s_cache.rs`): remove the refresh point (a plain call gets
+   any live entry); with `replace_token_sha256`, compare digests under the per-key lock after lookup by the full
+   credential key — a different live entry is returned, an equal digest or no live entry issues one shared POST; a
+   failed issuance returns its error and keeps the entry (remove the substitution, incl. the delayed-waiter path and
+   its 10s hold); a `Rejected` removes exactly the entry it would have replaced. Plugin PRD/DESIGN and
+   `config-example.yaml` comments drop the refresh-point text.
+3. **SDK cache** (`authn-resolver-sdk/src/cache/s2s.rs`): reuse lifetime `min(RPC start + MaxAge, RPC start + max_ttl,
+   expires_at − safety_margin)`, the expiry term absent when `expires_at` is unknown; the background load sends the
+   digest of the current token and stays a local kind distinct from the conditional load (callers keep the entry
+   during a background load; a conditional caller waits and checks the bearer); no progress (same bearer, or no later
+   usable deadline) applies the new policy first, then sets the next background attempt to the next window and not
+   before `min_backoff`, separate from failure backoff; the old entry is served on errors only to ordinary and
+   background callers, never to a conditional caller; a `Rejected` on a background load retires the entry. Keep the
+   delivery checks, directional joining, generation fencing and the `max_ttl = 0` path.
+4. **Helper and callers:** `ServiceCredentials::refreshed_security_context` uses `.replacing(&rejected)`; every other
+   use of `after_rejection` / `rejected_access_token` migrated.
+5. **Docs:** SDK README, `docs/arch/authorization/DESIGN.md` (plugin cache optional, background refresh by digest,
+   guarantees per resolver replica, short-lived tokens as a degraded mode), OIDC PRD/DESIGN; plan.md task checkbox.
+
+**Acceptance criteria:**
+- [x] `rg 'rejected_access_token|after_rejection'` finds nothing outside history; golden JSON and OpenAPI carry
+  `replace_token_sha256` present/absent; a known-answer test fixes the digest of a known token; malformed values
+  (length, padding, non-alphabet characters, non-canonical trailing bits) → neutral `422` without the value;
+  diagnostics gate: the digest is absent from Problem, `Debug`, spans, logs and mock messages. — The `rg` hits only
+  this file, plan.md and SPEC.md (history), and settings-service's unrelated `after_rejection`.
+- [x] OIDC: a plain call is a hit for any live entry; an equal digest → one POST for N concurrent callers, all get the
+  new token; a different digest → the live entry with zero POSTs; the digest wins over `fresh = true`; an error on
+  issuance is returned, the entry stays and the next plain call gets it, with no hold; a `Rejected` removes exactly
+  that entry and never a newer one.
+- [x] SDK (paused clock): reuse lifetime for a 60s token with the 30s margin (warm and cold), a 45s token, a slow RPC,
+  `MaxAge` shorter than the expiry term, unknown `expires_at`; the background load carries the current digest; no
+  progress: the same bearer with `MaxAge` → `NoStore` retires the entry, the same bearer with an equal deadline sets
+  the next attempt not before `min_backoff` and suppresses no ordinary, `fresh` or conditional call; a distinct
+  bearer with an equal expiry is stored and scheduled as no progress; a late background completion after a newer
+  rejection is fenced; a conditional caller never gets the old entry on an error; a `Rejected` on a background load
+  retires the entry.
+- [x] Remote (Task 3 fixture): staggered SDK caches with a held issuance — exact counts of SDK → resolver calls and of
+  token-endpoint POSTs, an ordinary caller completes before the held POST is released, one shared replacement per
+  cycle; the same bearer on two resolver replicas; a different, older bearer on replica B answers a `401` with zero
+  POSTs; a `401` after SDK eviction or `NoStore`; a definitive rejection during refresh; the SDK against a cacheless
+  test backend returning `MaxAge` and `NoStore`. The existing wall-clock cycle test in `remote_oidc.rs` stays as
+  wiring coverage, not as the acceptance test. — `remote_s2s.rs` on `CacheTime` (no sleeps or polling; POSTs and
+  RPCs awaited through announced arrivals, RPCs counted at a proxy in front of each replica); the wall-clock test
+  drives one cache at a time on 300s tokens with a 2s SDK `max_ttl`.
+- [x] SPEC Success Criteria 3 and 4 met; no other criterion regresses.
+
+**Verification:**
+- [x] `cargo test -p cf-gears-authn-resolver-sdk --all-features`; `cargo test -p cf-gears-oidc-authn-plugin -p cf-gears-authn-resolver`; `cargo test -p cf-gears-mini-chat` — all pass (SDK 150 lib + integration, OIDC 273 lib + integration, resolver all suites, mini-chat 1033); SDK clippy clean for `--all-features`, `rest-client`, `rest-client,test-util` and no default features.
+- [ ] `cargo clippy --workspace --all-targets -- -D warnings`; `make check && make test` (CI where the host lacks tools) — workspace clippy clean. `make check && make test` not run: the host lacks `cargo-hack` and `cargo-dylint` (`cargo-nextest` and `cargo-deny` are installed). Re-run in CI.
+
+**Dependencies:** Task 4
+**Files:** `authn-resolver-sdk/src/{models.rs,service_credentials.rs,cache/s2s.rs}` + tests, `authn-resolver-sdk/README.md`, `plugins/oidc-authn-plugin/{src/domain/s2s_cache.rs,tests/*,docs/{PRD,DESIGN}.md,docs/config-example.yaml}`, `authn-resolver/tests/remote_*.rs` + fixture, `docs/arch/authorization/DESIGN.md`, callers found by the `rg` above
 
 ---
 

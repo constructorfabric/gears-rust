@@ -12,12 +12,13 @@ bounded cache (inbound + S2S with refresh ahead of expiry) into the SDK's remote
 policy through `CachePolicy`. All consumers and test doubles move to the new contract and a shared
 `MockAuthNResolver`.
 
-Four tasks. No task writes code that a later task replaces: every piece is written once in its final form.
+Five tasks. No task writes code that a later task replaces: every piece is written once in its final form. Task 5
+is the recorded exception: it corrects S2S caching from Tasks 2–3 after the 2026-12-09 review, before merge.
 Each task ends with the workspace building, its tests green, and a review with the user.
 
 ## Delivery
 
-One PR (decided 2026-12-08), four tasks = four review checkpoints, commits crate by crate.
+One PR (decided 2026-12-08), five tasks = five review checkpoints, commits crate by crate.
 
 ## Architecture Decisions
 
@@ -92,6 +93,10 @@ Task 3  Out-of-process with the SDK cache
             ▼
 Task 4  Remote topology, docs, final gate
         (bootstrap bridge, remote + equivalence suites, architecture docs)
+            │
+            ▼
+Task 5  S2S cache by token digest
+        (replace_token_sha256, optional plugin cache, no substitution on failure, margin on expiry only)
 ```
 
 Inside Task 3, the REST part and the cache part are independent until the resolving client joins them;
@@ -105,6 +110,7 @@ Full task bodies (steps, acceptance criteria, verification, files) are in `todo.
 - [ ] Task 2: Contract, plugins, consumers (in-process, final semantics)
 - [ ] Task 3: Out-of-process with the SDK cache
 - [ ] Task 4: Remote topology, docs, final gate
+- [ ] Task 5: S2S cache by token digest
 
 Checkpoint after every task: `make check && make test` + review with the user. After Task 2 the contract and
 model shapes are frozen before they go over the wire.
@@ -158,11 +164,25 @@ model shapes are frozen before they go over the wire.
   rejected token while a distinct successful replacement remains current and reusable); plain `fresh`
   always issues. One retry, only for a bearer rejection on that hop. No production adopter in this change
   (mini-chat keeps Deferred). SPEC §2/§4/§5/§6.1 updated.
-- **S2S background refresh is a plain call** (2026-12-09; main production topology = remote resolver serving many
+- **S2S background refresh is a plain call** — superseded by the next item. (2026-12-09; main production topology = remote resolver serving many
   pods): the SDK background refresh sends `fresh=false`, and the OIDC token cache serves plain calls only before an
   entry's refresh point (70–80% of its stored lifetime), past it issuing one shared replacement. With `fresh=true`
   every consumer issued its own token each cycle and the plugin cache was shared only on a cold start. Cache levels,
   the contract and compare-and-refresh are unchanged. SPEC §4/§5/tests/acceptance 4 updated.
+- **S2S cache by token digest** (2026-12-09, after three codex reviews; supersedes the previous item; Task 5).
+  Main production topology: a remote resolver (a few replicas) serving tens of consumer pods; a plugin may have no
+  cache and no background work. Defects of the plain-call design: the SDK window and the plugin refresh point are
+  independent, so short-lived tokens cause repeated resolver calls; OIDC handed out the old token for a failed
+  issuance, masking errors; `rejected_access_token` put a bearer on the wire where a digest suffices. Decision: one
+  wire predicate `replace_token_sha256` (SHA-256 of the exact bearer bytes, 43 unpadded base64url characters) means
+  "issue a new token if this one is still current"; the SDK sends it for background refresh and for the `401` path
+  (`.replacing(&token)` replaces `.after_rejection`); the OIDC cache drops its refresh point, compares digests under
+  the per-key lock, keeps the entry on an error and removes it on `Rejected`; the plugin cache is optional and
+  `CachePolicy` is permission to reuse; the SDK margin applies to `expires_at` only. Rejected: S2S cache only in
+  `ServiceCredentials` (no cross-pod sharing), plugin-owned renewal (breaks the cacheless-plugin rule), a
+  `min_validity` floor (leaks into every hit, conflicts with compare-and-refresh), a plugin-issued opaque tag (not
+  recoverable from the bearer after a `401`, differs across replicas). Deferred: issuance rate limit, cold-pod floor
+  for short-lived tokens. SPEC §2/§3/§4/§5/§6.1/tests/criteria 3–4/Deferred updated.
 - **settings-service:** declares `#[consumes]` (option a); without a local provider its readiness requires directory
   resolution of an `authn-resolver` endpoint (an embedded `rest.enabled: false` resolver still satisfies the local binding),
   documented in its DESIGN/README.

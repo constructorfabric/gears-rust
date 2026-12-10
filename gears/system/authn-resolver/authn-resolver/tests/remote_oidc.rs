@@ -127,8 +127,8 @@ async fn a_burst_of_rejections_across_caches_is_one_post_and_one_new_token() {
     let burst: Vec<_> = (0..6)
         .map(|n| {
             let api = Arc::clone(&caches[n % 2]);
-            let rejected = token(&a).to_owned();
-            tokio::spawn(async move { exchange(&api, request().after_rejection(rejected)).await })
+            let rejected = secrecy::SecretString::from(token(&a).to_owned());
+            tokio::spawn(async move { exchange(&api, request().replacing(&rejected)).await })
         })
         .collect();
     let mut replacements = HashSet::new();
@@ -146,7 +146,7 @@ async fn a_burst_of_rejections_across_caches_is_one_post_and_one_new_token() {
         &fixed,
         request()
             .with_fresh(true)
-            .after_rejection(token(&a).to_owned()),
+            .replacing(&secrecy::SecretString::from(token(&a).to_owned())),
     )
     .await;
     assert!(replacements.contains(token(&held)), "the plugin's B");
@@ -209,45 +209,79 @@ async fn a_background_refresh_over_a_cold_plugin_entry_issues_a_new_token() {
     assert_eq!(idp.posts(), 3);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn independent_caches_share_one_post_per_refresh_cycle() {
-    let idp = MockIdp::spawn(Duration::from_secs(4));
-    let (_resolver, directory, _counting) = served(&idp, 100).await;
-    let caches: Vec<_> = (0..2)
-        .map(|_| remote_fixture::resolving(&directory, Some(&short_margin())))
-        .collect();
-
-    let mut per_cycle = Vec::new();
-    // Tokens live 4s; a cycle is 3s, about one plugin refresh (at 70-80%).
-    for cycle in 0..3 {
-        let before = idp.posts();
-        let end = tokio::time::Instant::now() + Duration::from_secs(3);
-        let mut last = [None, None];
-        while tokio::time::Instant::now() < end {
-            for (n, cache) in caches.iter().enumerate() {
-                last[n] = exchange(cache, request()).await;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        // Let both settle on the cycle's token before comparing.
-        for (n, cache) in caches.iter().enumerate() {
-            last[n] = exchange(cache, request()).await;
+/// Call `cache` alone until `done` holds for the token it serves (real clock, bounded). A
+/// failure names the hop counts: resolver calls and token-endpoint POSTs.
+async fn drive(
+    cache: &Arc<dyn AuthNResolverApi>,
+    hops: &(&Counting, &MockIdp),
+    mut done: impl FnMut(&str) -> bool,
+    what: &str,
+) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        let answer = exchange(cache, request()).await;
+        let token = token(&answer);
+        let (rpcs, posts) = (hops.0.exchanges(), hops.1.posts());
+        assert!(
+            !token.is_empty(),
+            "{what}: every call is issued ({rpcs} RPCs, {posts} POSTs)"
+        );
+        if done(token) {
+            return token.to_owned();
         }
         assert!(
-            !token(&last[0]).is_empty() && token(&last[0]) == token(&last[1]),
-            "cycle {cycle}: both caches end with the same token"
+            tokio::time::Instant::now() < deadline,
+            "{what}: timed out ({rpcs} RPCs, {posts} POSTs)"
         );
-        per_cycle.push(idp.posts() - before);
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
 
-    // The first cycle also issues the first token. A refresh per cache would be two POSTs
-    // per cycle.
-    assert!(
-        per_cycle.iter().skip(1).all(|&posts| posts >= 1),
-        "every cycle refreshes: {per_cycle:?}"
+/// Wiring coverage on the real clock (the deterministic acceptance is `remote_s2s.rs`): two
+/// independent SDK caches refreshing through one resolver replica share each replacement.
+/// Tokens live 300s; the SDK reuses them for 2s (`max_ttl`), so its background refresh runs
+/// about every 1.5s, away from the short-token degraded mode and second-level `exp`
+/// boundaries. Per cycle, cache A alone is called until it serves a new token (its refresh
+/// by digest: one POST), then cache B alone until it serves that token (taken from the
+/// plugin: no POST). Driving one cache at a time keeps the target from moving while the other
+/// catches up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn independent_caches_share_one_post_per_refresh_cycle() {
+    let idp = MockIdp::spawn(Duration::from_secs(300));
+    let (_resolver, directory, counting) = served(&idp, 100).await;
+    let options: AuthNClientOptions =
+        serde_json::from_value(json!({ "cache": { "s2s": { "max_ttl": "2s" } } }))
+            .expect("options");
+    let (a, b) = (
+        remote_fixture::resolving(&directory, Some(&options)),
+        remote_fixture::resolving(&directory, Some(&options)),
     );
-    assert!(
-        per_cycle.iter().skip(1).sum::<usize>() <= 3,
-        "about one POST per cycle: {per_cycle:?}"
-    );
+    let hops = (counting.as_ref(), &idp);
+
+    let mut current = drive(&a, &hops, |_| true, "cache A loads").await;
+    drive(
+        &b,
+        &hops,
+        |token| token == current,
+        "cache B gets the plugin's token",
+    )
+    .await;
+    assert_eq!(idp.posts(), 1, "one POST for the first token");
+
+    for cycle in 1..=2 {
+        let before = idp.posts();
+        let previous = current.clone();
+        current = drive(&a, &hops, |token| token != previous, "cache A refreshes").await;
+        assert_eq!(
+            idp.posts(),
+            before + 1,
+            "cycle {cycle}: one POST for cache A's refresh"
+        );
+        drive(&b, &hops, |token| token == current, "cache B catches up").await;
+        assert_eq!(
+            idp.posts(),
+            before + 1,
+            "cycle {cycle}: cache B takes the replacement without a POST"
+        );
+    }
 }

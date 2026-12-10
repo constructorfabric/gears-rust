@@ -261,7 +261,7 @@ Legacy system integration is handled through the pluggable AuthN Resolver plugin
 |--------|-------------|--------|
 | `AuthenticationResult` | A successful authentication: the validated identity (`WireSecurityContext`), an optional `access_token`, and the `CachePolicy` saying how long it may be reused. `AuthenticationOutcome` is `Authenticated(AuthenticationResult)` or `Rejected(Rejection)`. | `authn-resolver-sdk` models |
 | `SecurityContext` | Platform-wide identity context: `subject_id`, `subject_type`, `subject_tenant_id`, `token_scopes`, `bearer_token`. Built by the AuthN plugin, consumed by all downstream gears. | `toolkit-security` |
-| `ClientCredentialsRequest` | Request to exchange OAuth2 client credentials for an access token and its `SecurityContext`. Contains `client_id`, `client_secret` (secret), optional `scopes` (`ScopeSet`), `fresh`, and an optional `rejected_access_token` (compare-and-refresh). `ClientCredentialsOutcome` is `Issued(ClientCredentialsResult)` or `Rejected(Rejection)`. | `authn-resolver-sdk` models |
+| `ClientCredentialsRequest` | Request to exchange OAuth2 client credentials for an access token and its `SecurityContext`. Contains `client_id`, `client_secret` (secret), optional `scopes` (`ScopeSet`), `fresh`, and an optional `replace_token_sha256` (the SHA-256 digest of a token to replace: compare-and-refresh). `ClientCredentialsOutcome` is `Issued(ClientCredentialsResult)` or `Rejected(Rejection)`. | `authn-resolver-sdk` models |
 | `Rejection` | A refused credential: `RejectionReason` `invalid`, `expired`, `invalid_client`, `invalid_scope`, `unauthorized_client` (`unknown` for a reason added later). An answer, not an error. | `authn-resolver-sdk` error |
 
 **Relationships**:
@@ -502,7 +502,7 @@ Gears performing background work (scheduled jobs, event handlers, async processi
 - Validate obtained JWT via Token Validator
 - Map claims to `SecurityContext` via Claim Mapper
 - Cache the validated `ClientCredentialsResult` keyed by `(client_id, scopes, SHA-256(client_secret))`, reused until the earliest of the OAuth `expires_in`, the JWT `exp` and `token_cache.ttl` (a hit needs no re-validation; scope and credential variants stay isolated)
-- Answer `fresh` (never from the entry) and compare-and-refresh (`rejected_access_token`: a different live token, otherwise a forced issuance)
+- Answer `fresh` (never from the entry) and compare-and-refresh (`replace_token_sha256`: a live token whose digest differs, otherwise one shared issuance)
 
 ##### Responsibility boundaries
 
@@ -526,9 +526,11 @@ Does not manage client credentials (rotation, provisioning). Does not perform us
 
 **Call kinds** (read from the request; SPEC §5):
 
-- **plain** (`fresh = false`, no `rejected_access_token`): served from the stored entry before its **refresh point**, 70–80% of the entry's stored lifetime (jittered per entry). Past it, concurrent plain callers share one issuance that replaces the entry. If that issuance fails (or delivers a token already expired), plain callers get the still-valid entry, which stays stored, and further plain calls are served from it without a new issuance for 10 s; repeated attempts are also bounded by the token-endpoint circuit breaker.
-- **conditional** (`rejected_access_token` set, compare-and-refresh after a downstream `401`): served from the live entry when its token differs from the rejected one, otherwise issued as forced. Concurrent callers reporting the same token share one POST.
-- **forced** (`fresh = true`): never served from the entry; concurrent forced callers share one issuance and its outcome, including a failure. A confirmed rejection or the final error of an issuance a forced or conditional caller waits on removes exactly the entry it replaced, never a newer one.
+- **plain** (`fresh = false`, no `replace_token_sha256`): served from any live stored entry. There is no refresh point: renewal ahead of expiry is the SDK's background refresh, which sends the digest of the token it holds. A miss starts (or joins) one shared issuance.
+- **conditional** (`replace_token_sha256` set: an SDK background refresh, or compare-and-refresh after a downstream `401`): under the per-key lock, after lookup by the full credential key, a live entry whose token digest differs is returned (its own deadline and policy); an equal digest or no live entry issues one replacement, shared by concurrent requests for the key. The digest takes precedence over `fresh`.
+- **forced** (`fresh = true`): never served from the entry; concurrent forced callers share one issuance and its outcome, including a failure.
+
+A failed issuance never substitutes the old token: an error (the IdP did not answer, or answered with something unusable) is returned to every caller of that issuance and the entry stays; a `Rejected` removes exactly the entry the issuance would have replaced, never a newer one. The plugin does not hold back repeated attempts: the token-endpoint circuit breaker counts only an unreachable IdP (a transport failure, a dropped response body, `429` or `5xx`), so an HTTP success carrying an unusable token, or a `4xx` refusal, does not trip it (the plugin returns the error); repeated calls are spaced by the caller, such as the SDK's backoff in an out-of-process consumer.
 
 A caller cancelled mid-flight does not cancel the issuance for the others.
 
@@ -958,10 +960,10 @@ sequenceDiagram
     Resolver->>Plugin: exchange_client_credentials(request)
     Plugin->>Cache: get(cache_key, call kind)
 
-    alt Served from the entry (plain before its refresh point, or conditional with a different live token)
+    alt Served from the entry (plain with a live entry, or conditional with a different live token)
         Cache-->>Plugin: stored token (remainder as MaxAge)
         Plugin-->>Resolver: Issued(result)
-    else Issue (miss, past the refresh point, forced, or conditional with the rejected token) — one shared issuance per key
+    else Issue (miss, forced, or conditional with the same token digest) — one shared issuance per key
         Plugin->>Plugin: resolve_token_endpoint()
         Note over Plugin,IdP: Outbound POST wrapped by HTTP Client<br/>(request_timeout + retry policy)<br/>and by Circuit Breaker keyed on host.
         Plugin->>IdP: POST {token_endpoint}<br/>grant_type=client_credentials<br/>&client_id=...&client_secret=...&scope=...
@@ -984,7 +986,7 @@ sequenceDiagram
     Resolver-->>Gear: Issued(result) or Rejected
 ```
 
-**Description**: S2S credential exchange for gears performing background work. Only a token the plugin validated (same pipeline as `authenticate()`, then the S2S claim mapping) is stored; a stored token is served without re-validation, so the warm path is a map lookup. Cache identity is `(client_id, normalized_scopes, credential_fingerprint)`, where `credential_fingerprint` is a SHA-256 of `client_secret`, never stored raw or printed. A token is stored until the earliest of `expires_in`, JWT `exp` and `s2s_oauth.token_cache.ttl`; plain calls are served before the entry's refresh point (past it, only while a replacement fails), and conditional/forced calls follow the call kinds of the S2S component. When the IdP does not include a `subject_type` claim in the `client_credentials` token (common for many IdPs), the `s2s_oauth.default_subject_type` configuration provides a fallback value so that `SecurityContext.subject_type` is always populated for S2S flows.
+**Description**: S2S credential exchange for gears performing background work. Only a token the plugin validated (same pipeline as `authenticate()`, then the S2S claim mapping) is stored; a stored token is served without re-validation, so the warm path is a map lookup. Cache identity is `(client_id, normalized_scopes, credential_fingerprint)`, where `credential_fingerprint` is a SHA-256 of `client_secret`, never stored raw or printed. A token is stored until the earliest of `expires_in`, JWT `exp` and `s2s_oauth.token_cache.ttl`; plain calls are served from any live entry, and conditional/forced calls follow the call kinds of the S2S component. When the IdP does not include a `subject_type` claim in the `client_credentials` token (common for many IdPs), the `s2s_oauth.default_subject_type` configuration provides a fallback value so that `SecurityContext.subject_type` is always populated for S2S flows.
 
 #### First-Party vs Third-Party App Detection
 
@@ -1022,7 +1024,7 @@ Not applicable — this plugin uses **in-memory caches only**. No persistent dat
 - The S2S Token Cache stores the validated `ClientCredentialsResult`; a hit is a direct return with no re-validation. An issued token that is unusable or already expired counts as a failed issuance and is never stored
 - Reuse is bounded by the JWT `exp` even when the OAuth `expires_in` is longer, so no expired token is served
 - The key is `(client_id, scopes, SHA-256(client_secret))`: scopes as the validated, normalized `ScopeSet`; the secret only as its digest, never stored or printed
-- Past the refresh point a plain call starts (or joins) an issuance that replaces the entry; if it fails, plain callers keep the live entry and no new issuance starts for 10s. `fresh` is never served from the entry; a rejection, or the error of an issuance a forced or conditional caller waits on, removes exactly the entry it would replace
+- A plain call is served from any live entry; `fresh` is never served from the entry; a conditional call compares token digests under the per-key lock. A failed issuance never hands out the old token: an error keeps the entry and is returned, a rejection removes exactly the entry it would replace
 - The plugin's cache answers every consumer of the resolver; each out-of-process consumer also keeps its own SDK cache (see the SDK README), so a token travels consumer → resolver → token endpoint only when neither cache can answer
 - No raw tokens or raw secrets are used as cache keys
 - All bounded in-memory caches use least-recently-used (`LRU`) eviction when `max_entries` is reached; TTL / `stale_ttl` expiry rules apply independently
@@ -1055,7 +1057,7 @@ A failed call is a `CanonicalError`:
 
 1. **IdP unreachable (authenticate)** → Attempt from JWKS cache; if no usable cache exists → `ServiceUnavailable` → 503
 2. **JWKS/discovery fetch fails** → Attempt from cache; if no usable cache exists → `ServiceUnavailable` → 503
-3. **IdP unreachable (S2S)** → a plain call with a live stored token gets it (also past the refresh point, when the replacement fails); otherwise `ServiceUnavailable` → 503
+3. **IdP unreachable (S2S)** → a plain call with a live stored token gets it; an issuance (miss, forced, or conditional with the same digest) returns `ServiceUnavailable` → 503 and the stored token stays
 4. **Any validation failure** → `Rejected(invalid | expired)` → 401
 5. **Missing `tenant_id` claim** → `Rejected(invalid)` → 401
 6. **Invalid `sub` claim** → `Rejected(invalid)` (invalid subject id) → 401
@@ -1198,7 +1200,7 @@ Retryable failures (discovery and JWKS GETs): failures to connect (DNS, refused,
 
 #### Data Consistency
 
-Not applicable — the plugin has no persistent state. All caches are ephemeral and bounded by TTL plus `LRU` capacity limits. Cache staleness is bounded: JWKS fresh TTL = 1h (with forced refresh on unknown `kid`), JWKS stale TTL = 24h (served only when IdP is unreachable), discovery TTL = 1h, S2S stored token ≤ token expiry (served to plain calls before its 70–80% refresh point, and past it only while a replacement fails).
+Not applicable — the plugin has no persistent state. All caches are ephemeral and bounded by TTL plus `LRU` capacity limits. Cache staleness is bounded: JWKS fresh TTL = 1h (with forced refresh on unknown `kid`), JWKS stale TTL = 24h (served only when IdP is unreachable), discovery TTL = 1h, S2S stored token ≤ token expiry (served to plain calls while live; replaced on a conditional call carrying its digest).
 
 #### Recovery Architecture
 
@@ -1325,7 +1327,7 @@ Each outbound IdP call (discovery, JWKS, token) runs in a client span `outgoing_
 | Claim mapping — first-party client | Configured first_party_clients | `token_scopes = ["*"]` |
 | Claim mapping — third-party client | Configured first_party_clients | `token_scopes = [extracted scopes]` |
 | Claim mapping — optional `subject_type` absent | — | `subject_type = None` |
-| S2S exchange — cached result | Stored token before its refresh point | Stored token returned (remainder as `MaxAge`), no HTTP call, no re-validation |
+| S2S exchange — cached result | Live stored token | Stored token returned (remainder as `MaxAge`), no HTTP call, no re-validation |
 | S2S exchange — same `client_id`, different scopes | Pre-populated result cache for one scope set | Cache miss; token for the new scope set is acquired separately |
 | S2S exchange — same `client_id`, same scopes different order | Pre-populated result cache | Cache hit after scope normalization |
 | S2S exchange — same `client_id`, different `client_secret` | Pre-populated result cache for old credentials | Cache miss; stale entry is not reused across credential changes |
@@ -1355,7 +1357,7 @@ Each outbound IdP call (discovery, JWKS, token) runs in a client span `outgoing_
 | No multi-issuer federation per tenant | Scope | Each tenant is served by exactly one issuer. Multiple issuers serving the same tenant (cross-issuer federation) is not supported. If needed, consolidate at the IdP level or partition tenants so each has a single issuer. |
 | No JWKS pinning | Security | Optional JWKS key ID pinning for production environments is documented as a security consideration but not implemented in v1. |
 | No shared cache for out-of-process mode | Reliability | In out-of-process (sidecar) deployment, each instance maintains its own in-memory caches. Shared caching (e.g., Redis) for JWKS across instances is deferred. |
-| No background S2S refresh in the plugin | Design | The plugin refreshes on demand, at the first plain call past an entry's refresh point. Background refresh of eligible entries is done by the out-of-process SDK cache in each consumer (`authn-resolver-sdk`, SPEC §4), which calls the resolver ahead of expiry. |
+| No background S2S refresh in the plugin | Design | The plugin has no refresh point and no background work. Renewal ahead of expiry is done by the out-of-process SDK cache in each consumer (`authn-resolver-sdk`, SPEC §4), which calls the resolver with the digest of the token it holds; the plugin then returns a newer live token or issues one shared replacement. In-process callers have no SDK cache: they get the stored token until it expires, then a miss issues. |
 
 ## 5. Traceability
 

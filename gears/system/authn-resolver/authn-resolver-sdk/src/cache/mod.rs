@@ -44,12 +44,83 @@ use s2s::S2sCache;
 /// `Instant` arithmetic.
 const MAX_ENTRY_LIFETIME: Duration = Duration::from_hours(8760);
 
+/// Controlled time for the SDK cache of a resolving client, for tests that
+/// drive its refresh points and expiry without waiting (feature `test-util`).
+///
+/// Both clocks start at the real time of [`Self::new`] and stand still until
+/// [`Self::advance`] moves them forward together, so a test waiting on the
+/// network does not age the cache. Time never goes back: advancing saturates
+/// at [`Self::LIMIT`] past the start. Network timers keep real time.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Clone)]
+pub struct CacheTime(Arc<CacheTimeInner>);
+
+#[cfg(any(test, feature = "test-util"))]
+struct CacheTimeInner {
+    start: Now,
+    /// Nanoseconds past `start`, at most `LIMIT`.
+    elapsed: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl Default for CacheTime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl CacheTime {
+    /// How far past its start the time can go: ten years.
+    pub const LIMIT: Duration = Duration::from_hours(87_600);
+
+    /// The real time now, standing still.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Arc::new(CacheTimeInner {
+            start: Now {
+                monotonic: Instant::now(),
+                wall: UtcDateTime::now(),
+            },
+            elapsed: std::sync::atomic::AtomicU64::new(0),
+        }))
+    }
+
+    /// Move both clocks forward by `by`, saturating at [`Self::LIMIT`].
+    pub fn advance(&self, by: Duration) {
+        let limit = u64::try_from(Self::LIMIT.as_nanos()).unwrap_or(u64::MAX);
+        let by = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
+        // The closure always returns `Some`: the update cannot fail.
+        let _previous_elapsed = self.0.elapsed.fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |elapsed| Some(elapsed.saturating_add(by).min(limit)),
+        );
+    }
+
+    fn now(&self) -> Now {
+        let elapsed =
+            Duration::from_nanos(self.0.elapsed.load(std::sync::atomic::Ordering::SeqCst));
+        Now {
+            monotonic: self.0.start.monotonic + elapsed,
+            wall: self
+                .0
+                .start
+                .wall
+                .saturating_add(time::Duration::try_from(elapsed).unwrap_or(time::Duration::MAX)),
+        }
+    }
+}
+
 /// The wall clock and the jitter source, injectable for tests.
 #[derive(Clone)]
 pub(crate) struct Clock {
     wall: Arc<dyn Fn() -> UtcDateTime + Send + Sync>,
     /// A fraction in `[0, 1)`.
     jitter: Arc<dyn Fn() -> f64 + Send + Sync>,
+    /// Controlled time in place of both clocks (tests).
+    #[cfg(any(test, feature = "test-util"))]
+    controlled: Option<CacheTime>,
 }
 
 impl Clock {
@@ -58,6 +129,17 @@ impl Clock {
         Self {
             wall: Arc::new(UtcDateTime::now),
             jitter: Arc::new(random_fraction),
+            #[cfg(any(test, feature = "test-util"))]
+            controlled: None,
+        }
+    }
+
+    /// Both clocks read from `time`, and random jitter.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn controlled(time: &CacheTime) -> Self {
+        Self {
+            controlled: Some(time.clone()),
+            ..Self::system()
         }
     }
 
@@ -70,11 +152,16 @@ impl Clock {
         Self {
             wall: Arc::new(wall),
             jitter: Arc::new(jitter),
+            controlled: None,
         }
     }
 
     /// Both clocks, read together.
     fn now(&self) -> Now {
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(time) = &self.controlled {
+            return time.now();
+        }
         Now {
             monotonic: Instant::now(),
             wall: (self.wall)(),
@@ -275,3 +362,8 @@ impl AuthNResolverApi for CachedAuthNResolver {
         self.s2s.exchange(req).await
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "time_tests.rs"]
+mod time_tests;

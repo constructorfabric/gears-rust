@@ -65,8 +65,8 @@ pub use error::{Rejection, RejectionReason};
 pub use gts::AuthNResolverPluginSpecV1;
 pub use models::{
     AuthenticationOutcome, AuthenticationRequest, AuthenticationResult, CachePolicy,
-    ClientCredentialsOutcome, ClientCredentialsRequest, ClientCredentialsResult, WireCachePolicy,
-    WireSecret, WireSecurityContext,
+    ClientCredentialsOutcome, ClientCredentialsRequest, ClientCredentialsResult, TokenSha256,
+    WireCachePolicy, WireSecret, WireSecurityContext,
 };
 // REST projection: the HTTP binding (always), route registration
 // (`rest-server`) and the sanitised clients (`rest-client`).

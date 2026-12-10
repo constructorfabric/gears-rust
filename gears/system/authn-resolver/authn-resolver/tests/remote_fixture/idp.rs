@@ -1,11 +1,13 @@
 //! A mock `IdP` for the OIDC backend: discovery, JWKS and a token endpoint that counts its
 //! POSTs and issues a distinct signed token per POST, valid for a configurable lifetime.
+//! The endpoint can hold POSTs ([`MockIdp::hold`]), repeat its last token byte for byte
+//! ([`MockIdp::repeat`]) and refuse the client ([`MockIdp::revoke`]).
 //!
 //! Reduced from `oidc-authn-plugin/tests/common` (key material, signing, mocks, plugin
 //! builder); the TLS `IdP` there is not needed here.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use httpmock::prelude::{GET, HttpMockRequest, HttpMockResponse, MockServer, POST};
@@ -72,10 +74,44 @@ fn unix_now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
+/// Holds token-endpoint POSTs while closed. Open by default.
+#[derive(Clone, Default)]
+struct Gate(Arc<(Mutex<bool>, Condvar)>);
+
+impl Gate {
+    fn set(&self, held: bool) {
+        *self.0.0.lock().expect("gate") = held;
+        self.0.1.notify_all();
+    }
+
+    /// Wait while held, bounded so a failed test never hangs the mock server.
+    fn pass(&self) {
+        let (held, released) = &*self.0;
+        let guard = held.lock().expect("gate");
+        let (_guard, _timed_out) = released
+            .wait_timeout_while(guard, Duration::from_secs(15), |held| *held)
+            .expect("gate");
+    }
+}
+
+/// How the token endpoint answers, switchable at run time.
+#[derive(Default)]
+struct Behaviour {
+    gate: Gate,
+    /// Answer the last issued response again, byte for byte.
+    repeat: AtomicBool,
+    /// Refuse every client (`invalid_client`).
+    revoked: AtomicBool,
+    last: Mutex<Option<serde_json::Value>>,
+}
+
 /// The mock `IdP` and its token-endpoint POST counter.
 pub struct MockIdp {
     server: MockServer,
     posts: Arc<AtomicUsize>,
+    /// The POST count, published by the endpoint as each POST arrives.
+    arrived: tokio::sync::watch::Receiver<usize>,
+    behaviour: Arc<Behaviour>,
 }
 
 impl MockIdp {
@@ -117,20 +153,32 @@ impl MockIdp {
         });
         let posts = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&posts);
+        let (announce, arrived) = tokio::sync::watch::channel(0_usize);
+        let behaviour = Arc::new(Behaviour::default());
+        let endpoint = Arc::clone(&behaviour);
         let serial = AtomicU64::new(0);
         let issuer = format!("{base_url}/{REALM}");
         server.mock(move |when, then| {
             when.method(POST)
                 .path_suffix("/protocol/openid-connect/token");
             then.respond_with(move |req: &HttpMockRequest| {
-                counter.fetch_add(1, Ordering::SeqCst);
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                announce.send_modify(|count| *count = (*count).max(n));
+                endpoint.gate.pass();
                 let params: std::collections::HashMap<String, String> =
                     serde_urlencoded::from_bytes(req.body_ref()).unwrap_or_default();
                 let client_id = params.get("client_id").cloned().unwrap_or_default();
                 let known = !client_id.is_empty()
-                    && params.get("client_secret").map(String::as_str) == Some(CLIENT_SECRET);
+                    && params.get("client_secret").map(String::as_str) == Some(CLIENT_SECRET)
+                    && !endpoint.revoked.load(Ordering::SeqCst);
                 if !known {
                     return json_response(401, &json!({ "error": "invalid_client" }));
+                }
+                let mut last = endpoint.last.lock().expect("last response");
+                if endpoint.repeat.load(Ordering::SeqCst)
+                    && let Some(body) = last.as_ref()
+                {
+                    return json_response(200, body);
                 }
                 let n = serial.fetch_add(1, Ordering::SeqCst) + 1;
                 let claims = json!({
@@ -141,17 +189,53 @@ impl MockIdp {
                     "tenant_id": "550e8400-e29b-41d4-a716-446655440222",
                     "jti": format!("token-{n}"),
                 });
-                json_response(
-                    200,
-                    &json!({
-                        "access_token": sign(&claims),
-                        "token_type": "Bearer",
-                        "expires_in": lifetime.as_secs(),
-                    }),
-                )
+                let body = json!({
+                    "access_token": sign(&claims),
+                    "token_type": "Bearer",
+                    "expires_in": lifetime.as_secs(),
+                });
+                *last = Some(body.clone());
+                json_response(200, &body)
             });
         });
-        Self { server, posts }
+        Self {
+            server,
+            posts,
+            arrived,
+            behaviour,
+        }
+    }
+
+    /// Hold every POST from now on (each is counted on arrival), until [`Self::release`].
+    pub fn hold(&self) {
+        self.behaviour.gate.set(true);
+    }
+
+    /// Let held and later POSTs through.
+    pub fn release(&self) {
+        self.behaviour.gate.set(false);
+    }
+
+    /// Answer every POST with the last issued response, byte for byte, while `on`.
+    pub fn repeat(&self, on: bool) {
+        self.behaviour.repeat.store(on, Ordering::SeqCst);
+    }
+
+    /// Refuse every client from now on (`invalid_client`).
+    pub fn revoke(&self) {
+        self.behaviour.revoked.store(true, Ordering::SeqCst);
+    }
+
+    /// Wait until the token endpoint has received `n` POSTs, as it announces each arrival.
+    pub async fn until_posts(&self, n: usize) {
+        let mut arrived = self.arrived.clone();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            arrived.wait_for(|count| *count >= n),
+        )
+        .await
+        .expect("the IdP receives the POST")
+        .expect("the IdP is running");
     }
 
     /// Token-endpoint POSTs so far.

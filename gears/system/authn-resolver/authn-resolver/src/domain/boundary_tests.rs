@@ -7,8 +7,9 @@ use authn_resolver_sdk::testing::MockAuthNResolver;
 use authn_resolver_sdk::{
     AuthNResolverPluginBackend, AuthNResolverPluginSpecV1, AuthenticationOutcome,
     AuthenticationRequest, ClientCredentialsOutcome, ClientCredentialsRequest, RejectionReason,
-    WireSecurityContext,
+    TokenSha256, WireSecurityContext,
 };
+use secrecy::SecretString;
 use toolkit::ClientHub;
 use toolkit::client_hub::ClientScope;
 use toolkit::gts::PluginV1;
@@ -92,7 +93,7 @@ async fn empty_fields_are_invalid_arguments_and_never_reach_the_plugin() {
 }
 
 #[tokio::test]
-async fn fresh_and_the_rejected_token_reach_the_plugin() {
+async fn fresh_and_the_replaced_token_digest_reach_the_plugin() {
     let plugin = Arc::new(MockAuthNResolver::new());
     plugin.authenticate_returns(Ok(MockAuthNResolver::authenticated(identity())));
     plugin.exchange_returns(Ok(MockAuthNResolver::issued(identity(), "B")));
@@ -104,19 +105,14 @@ async fn fresh_and_the_rejected_token_reach_the_plugin() {
     service
         .exchange_client_credentials(
             marker(),
-            ClientCredentialsRequest::new("svc", "s").after_rejection("A"),
+            ClientCredentialsRequest::new("svc", "s").replacing(&SecretString::from("A")),
         )
         .await
         .unwrap();
     assert!(plugin.authenticate_calls()[0].fresh);
     assert!(
-        plugin.exchange_calls()[0]
-            .rejected_access_token
-            .as_ref()
-            .unwrap()
-            .expose_secret()
-            == "A",
-        "the credential is the expected one"
+        plugin.exchange_calls()[0].replace_token_sha256 == Some(TokenSha256::of("A")),
+        "the plugin did not get the digest of the replaced token"
     );
 }
 
@@ -237,7 +233,8 @@ async fn a_rejection_is_an_answer_logged_without_the_credential() {
         service
             .exchange_client_credentials(
                 marker(),
-                ClientCredentialsRequest::new("svc", SENTINEL).after_rejection(SENTINEL)
+                ClientCredentialsRequest::new("svc", SENTINEL)
+                    .replacing(&SecretString::from(SENTINEL))
             )
             .await
             .unwrap(),
@@ -247,6 +244,11 @@ async fn a_rejection_is_an_answer_logged_without_the_credential() {
     assert!(logs_contain("reason=\"expired\""));
     assert!(logs_contain("reason=\"invalid_client\""));
     assert!(!logs_contain("SENTINEL"));
+    let digest = serde_json::to_value(TokenSha256::of(SENTINEL)).unwrap();
+    assert!(
+        !logs_contain(digest.as_str().unwrap()),
+        "the digest of the replaced token is logged"
+    );
     assert!(!logs_contain("authn_resolver call failed"));
 }
 
