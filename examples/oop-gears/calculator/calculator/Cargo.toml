@@ -37,7 +37,12 @@ clap = { workspace = true }
 inventory = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
+# tests/oop_identity_test.rs: the tutorial's client/server pair over loopback TCP.
+tokio-stream = { workspace = true }
+toolkit-security = { workspace = true }
+secrecy = { workspace = true }
+uuid = { workspace = true }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage_nightly)'] }

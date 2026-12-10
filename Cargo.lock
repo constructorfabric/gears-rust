@@ -1098,12 +1098,16 @@ dependencies = [
  "cf-gears-grpc-hub",
  "cf-gears-toolkit",
  "cf-gears-toolkit-macros",
+ "cf-gears-toolkit-security",
  "cf-gears-toolkit-transport-grpc",
  "clap",
  "inventory",
+ "secrecy",
  "tokio",
+ "tokio-stream",
  "tonic",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
