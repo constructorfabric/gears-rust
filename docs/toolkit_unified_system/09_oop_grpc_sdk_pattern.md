@@ -485,7 +485,19 @@ impl GrpcServiceCapability for MyGear {
 ```
 
 `MyGearApi` takes no `SecurityContext`, so this service is platform-plane: the hub's internal auth
-(`internal_auth` configured, enforcement `required`) is its only check. A tenant-plane service (methods take `SecurityContext`) follows the rules under
+(`internal_auth` configured, enforcement `required`) is its only check. The hub then refuses a call
+that carries no internal token, and the hand-written client above, built with
+`MyGearServiceClient::new(channel)`, attaches none. A hand-written client builds the process's platform
+credential from the `internal_auth` configuration and wraps its channel with it:
+`build_internal_token_provider(&internal_auth_cfg, &cancel)` returns the provider, and
+`MyGearServiceClient::with_interceptor(channel, internal_auth_interceptor(Some(&provider), "my_gear"))`
+attaches its token to every call (both in `toolkit_contract::runtime::platform_credential`, feature
+`platform-credential`), as api-gateway's `proxy_credential` does (`gears/system/api-gateway/src/gear.rs`).
+The cluster SDK instead takes the provider the runtime passes to its client wiring
+(`tuning.internal_token_provider` in `gears/system/cluster/cluster-sdk/src/wiring.rs`) and applies the same
+interceptor (`client/remote.rs`). A generated client (`#[toolkit::consumes(..., transport = grpc)]`)
+attaches the internal token itself, but only for methods that take `&PlatformSecurityContext`; a method
+with no security-context parameter, like `do_something` here, attaches nothing. A tenant-plane service (methods take `SecurityContext`) follows the rules under
 [Provider](#provider): the client sends only the caller's bearer (`attach_bearer`), and the server
 re-validates it (for example with `AuthNResolverBearerAuthenticator`) and takes the subject and the
 tenant from the result. `attach_secctx` / `extract_secctx` carry an unsigned `SecurityContext` without

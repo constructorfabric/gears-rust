@@ -115,9 +115,23 @@ impl GrpcServiceCapability for CalculatorGear {
 grpc-hub checks only the platform-plane internal token; it does not authenticate the caller's bearer.
 A service that acts for the caller re-validates the bearer itself and takes the subject and the tenant
 from the result. The registration above takes the AuthN resolver from the gear's `ClientHub`, so the
-gear's process must run it:
+gear's process must run it. Unlike the calculator example, the server keeps the authenticator, and the
+domain method takes the caller's context:
 
 ```rust
+pub struct CalculatorServiceImpl {
+    service: Arc<Service>,
+    authenticator: DynBearerAuthenticator,
+}
+
+impl CalculatorServiceImpl {
+    pub fn new(service: Arc<Service>, authenticator: DynBearerAuthenticator) -> Self {
+        Self { service, authenticator }
+    }
+}
+
+// The domain service: `pub fn add(&self, ctx: &SecurityContext, a: i64, b: i64) -> i64`
+
 #[tonic::async_trait]
 impl CalculatorService for CalculatorServiceImpl {
     async fn add(&self, request: Request<AddRequest>) -> Result<Response<AddResponse>, Status> {
@@ -131,7 +145,12 @@ impl CalculatorService for CalculatorServiceImpl {
             .authenticator
             .authenticate(token)
             .await
-            .map_err(|_| Status::unauthenticated("invalid bearer"))?;
+            .map_err(|e| match e {
+                AuthNError::InvalidToken => Status::unauthenticated("invalid bearer"),
+                AuthNError::Unavailable => Status::unavailable("authentication unavailable"),
+                // `AuthNError` is `#[non_exhaustive]`: anything else is not the caller's fault.
+                _ => Status::internal("authentication failed"),
+            })?;
         let req = request.into_inner();
         Ok(Response::new(AddResponse {
             sum: self.service.add(&ctx, req.a, req.b),
@@ -142,8 +161,9 @@ impl CalculatorService for CalculatorServiceImpl {
 
 A hub with `internal_auth` must run with `internal_auth_enforcement: permissive` for such a service,
 because a tenant-plane call carries the bearer and no internal token. grpc-hub accepts `permissive` only
-on a loopback, UDS or `none` listener: on a network address it refuses to start without `required`
-enforcement. See
+on a loopback, UDS, Windows named-pipe or `none` listener: on a network address it refuses to start
+without `required` enforcement, unless `allow_unauthenticated_tcp` is set. That setting is for development only: with it
+the hub starts on a network address under `permissive` enforcement and only logs a warning. See
 [the OoP gRPC guide](https://github.com/constructorfabric/gears-rust/blob/main/docs/toolkit_unified_system/09_oop_grpc_sdk_pattern.md#provider)
 for what that implies. The `api-contracts` example
 (`examples/toolkit/api-contracts/api-contracts/src/grpc_gear.rs`) runs this setup.

@@ -58,6 +58,10 @@ const VALID_BEARER: &str = "valid-user-bearer";
 const AUTH_USER: Uuid = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_0a0a);
 const AUTH_TENANT: Uuid = Uuid::from_u128(0xaaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa);
 
+/// Bearers on which the resolver fails instead of judging the token.
+const BACKEND_DOWN_BEARER: &str = "resolver-unavailable";
+const BACKEND_FAILING_BEARER: &str = "resolver-failing";
+
 /// A user and tenant nobody authenticated: the caller just names them.
 const NAMED_USER: Uuid = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_0b0b);
 const NAMED_TENANT: Uuid = Uuid::from_u128(0xbbbb_bbbb_bbbb_bbbb_bbbb_bbbb_bbbb_bbbb);
@@ -73,11 +77,14 @@ impl BearerAuthenticator for TestResolver {
         &self,
         token: &str,
     ) -> impl Future<Output = Result<SecurityContext, AuthNError>> + Send {
-        let valid = token == VALID_BEARER;
+        let outcome = match token {
+            VALID_BEARER => Ok(()),
+            BACKEND_DOWN_BEARER => Err(AuthNError::Unavailable),
+            BACKEND_FAILING_BEARER => Err(AuthNError::Other("resolver failed".to_owned())),
+            _ => Err(AuthNError::InvalidToken),
+        };
         async move {
-            if !valid {
-                return Err(AuthNError::InvalidToken);
-            }
+            outcome?;
             SecurityContext::builder()
                 .subject_id(AUTH_USER)
                 .subject_tenant_id(AUTH_TENANT)
@@ -130,7 +137,12 @@ impl CalculatorService for CalculatorServiceImpl {
             .authenticator
             .authenticate(token)
             .await
-            .map_err(|_| Status::unauthenticated("invalid bearer"))?;
+            .map_err(|e| match e {
+                AuthNError::InvalidToken => Status::unauthenticated("invalid bearer"),
+                AuthNError::Unavailable => Status::unavailable("authentication unavailable"),
+                // `AuthNError` is `#[non_exhaustive]`: anything else is not the caller's fault.
+                _ => Status::internal("authentication failed"),
+            })?;
         let req = request.into_inner();
         Ok(Response::new(AddResponse {
             sum: self.service.add(&ctx, req.a, req.b),
@@ -336,6 +348,40 @@ async fn tutorial_server_refuses_an_invalid_bearer() {
 
     assert!(is_unauthenticated(&outcome), "{outcome:?}");
     assert_eq!(*acted_for.lock().unwrap(), None);
+}
+
+/// The resolver fails instead of rejecting the token: the caller gets
+/// `UNAVAILABLE` (retryable) or `INTERNAL`, not `UNAUTHENTICATED`, and the
+/// service acts for nobody.
+#[tokio::test]
+async fn tutorial_server_reports_a_failing_resolver_as_such() {
+    for (bearer, expected) in [
+        (BACKEND_DOWN_BEARER, Code::Unavailable),
+        (BACKEND_FAILING_BEARER, Code::Internal),
+    ] {
+        let (uri, acted_for) = tutorial_server().await;
+        let caller = SecurityContext::builder()
+            .subject_id(AUTH_USER)
+            .subject_tenant_id(AUTH_TENANT)
+            .bearer_token(bearer.to_owned())
+            .build()
+            .expect("context");
+
+        let outcome = call(
+            uri,
+            Call {
+                bearer_of: Some(&caller),
+                ..Call::default()
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(&outcome, Err(s) if s.code() == expected),
+            "{bearer}: {outcome:?}"
+        );
+        assert_eq!(*acted_for.lock().unwrap(), None);
+    }
 }
 
 /// Positive control: the tutorial's client with a valid bearer is served, for
