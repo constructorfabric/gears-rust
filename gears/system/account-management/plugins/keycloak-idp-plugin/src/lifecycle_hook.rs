@@ -1,0 +1,68 @@
+//! The plugin's principal-lifecycle hook.
+//!
+//! The plugin keeps a copy of a tenant's name: a `mode = created` realm
+//! carries it as its `displayName`, which stock sign-in pages show. When AM
+//! erases a deleted tenant's name it tells the gears that keep copies
+//! through [`PrincipalLifecycleEvent::TenantErased`]; this hook is how the
+//! plugin hears it. Every other event is handled by the existing
+//! `IdpPluginClient` calls (the realm goes at `deprovision_tenant`), so the
+//! hook accepts it without doing anything.
+
+use std::sync::Arc;
+
+use account_management_sdk::{
+    PrincipalLifecycleEvent, PrincipalLifecycleHookError, PrincipalLifecycleHookV1,
+};
+use async_trait::async_trait;
+use toolkit_security::SecurityContext;
+
+use crate::domain::error::PluginError;
+use crate::domain::tenant_facade::TenantFacade;
+
+/// Replaces the realm display name of an erased tenant.
+pub struct KeycloakLifecycleHook {
+    pub(crate) tenant_facade: Arc<TenantFacade>,
+}
+
+#[async_trait]
+impl PrincipalLifecycleHookV1 for KeycloakLifecycleHook {
+    async fn on_event(
+        &self,
+        _ctx: &SecurityContext,
+        event: &PrincipalLifecycleEvent,
+    ) -> Result<(), PrincipalLifecycleHookError> {
+        match event {
+            PrincipalLifecycleEvent::TenantErased { tenant_id } => self
+                .tenant_facade
+                .erase_realm_display_name(*tenant_id)
+                .await
+                .map_err(|err| translate_hook_failure(&err)),
+            // `#[non_exhaustive]`: an event this plugin does not act on is
+            // handled, per the hook contract.
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Transient Keycloak or `CredStore` failures are retryable (AM answers 503
+/// and the erasure is retried); anything else needs an operator.
+fn translate_hook_failure(err: &PluginError) -> PrincipalLifecycleHookError {
+    let retryable = match err {
+        PluginError::KcRest { status, .. } => status.is_retryable(),
+        PluginError::CredStoreRead { .. } => true,
+        _ => false,
+    };
+    if retryable {
+        PrincipalLifecycleHookError::Retryable {
+            detail: err.to_string(),
+        }
+    } else {
+        PrincipalLifecycleHookError::Terminal {
+            detail: err.to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "lifecycle_hook_tests.rs"]
+mod lifecycle_hook_tests;

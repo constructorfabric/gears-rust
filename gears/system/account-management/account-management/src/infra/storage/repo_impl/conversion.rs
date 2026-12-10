@@ -22,12 +22,13 @@
 //!
 //! Two repo-specific behaviours are pinned here:
 //!
-//! * `insert_pending` detects the partial-unique violation on
-//!   `ux_conversion_requests_pending` (single pending row per tenant)
-//!   via `is_unique_violation` and re-reads the existing pending row to
-//!   surface [`DomainError::PendingExists`] with the existing request
-//!   id. Other DB errors funnel through `map_scope_err` /
-//!   `classify_db_err_to_domain` like the tenant repo.
+//! * `insert_pending` re-checks that the tenant is still `Active` in the
+//!   INSERT's SERIALIZABLE transaction, detects the partial-unique
+//!   violation on `ux_conversion_requests_pending` (single pending row
+//!   per tenant) and re-reads the existing pending row to surface
+//!   [`DomainError::PendingExists`] with the existing request id. Other
+//!   DB errors funnel through `classify_db_err_to_domain` like the
+//!   tenant repo.
 //! * Each `transition_pending_to_*` is a single guarded `UPDATE …
 //!   WHERE id = ? AND status = pending AND deleted_at IS NULL`. On
 //!   `rows_affected == 0` the impl re-reads the row to distinguish
@@ -51,9 +52,7 @@ use time::OffsetDateTime;
 use toolkit_db::odata::sea_orm_filter::{
     FieldToColumn, LimitCfg, ODataFieldMapping, PaginateOdataTryError, paginate_odata_try,
 };
-use toolkit_db::secure::{
-    DbTx, SecureEntityExt, SecureInsertExt, SecureUpdateExt, is_unique_violation,
-};
+use toolkit_db::secure::{DbTx, SecureEntityExt, SecureInsertExt, SecureUpdateExt};
 use toolkit_odata::filter::{FilterOp, ODataValue};
 use toolkit_odata::{ODataQuery, Page, SortDir};
 use toolkit_security::AccessScope;
@@ -358,25 +357,48 @@ async fn insert_pending(
         cancelled_comment: ActiveValue::Set(None),
         rejected_comment: ActiveValue::Set(None),
     };
-    let conn = repo.db.conn()?;
-    let insert_res = conversion_requests::Entity::insert(am)
-        .secure()
-        // INSERT path: `scope_unchecked` per the entity-level contract
-        // (Scopable INSERT-time clamps are not the right model — the
-        // row is being created and cannot yet be filtered against the
-        // caller's scope). Authorization for the operation as a whole
-        // is enforced upstream at the service-layer dual-consent role
-        // check on the caller-supplied `ConversionCaller`. Mirrors the
-        // `tenants` INSERT posture in
-        // `repo_impl::lifecycle::insert_provisioning`.
-        .scope_unchecked(scope)
-        .map_err(map_scope_err)?
-        .exec_with_returning(&conn)
-        .await;
+    let tenant_id = new.tenant_id;
+    let scope_owned = scope.clone();
+    // The service checked the tenant before building `new`, outside any
+    // transaction. Re-check it here, in the same SERIALIZABLE transaction
+    // as the INSERT: a soft delete (and an erasure after it) that commits
+    // in between would otherwise leave a pending request on a deleted
+    // tenant, carrying the name the erasure has already replaced. A soft
+    // delete racing this transaction conflicts with it (it writes the
+    // tenant row read here and reads the pending rows written here), so
+    // one of the two retries and sees the other's outcome.
+    let insert_res = with_serializable_retry(&repo.db, move || {
+        let scope = scope_owned.clone();
+        let am = am.clone();
+        Box::new(move |tx: &DbTx<'_>| {
+            Box::pin(async move {
+                ensure_tenant_active_tx(tx, tenant_id).await?;
+                conversion_requests::Entity::insert(am)
+                    .secure()
+                    // INSERT path: `scope_unchecked` per the entity-level
+                    // contract (Scopable INSERT-time clamps are not the
+                    // right model — the row is being created and cannot
+                    // yet be filtered against the caller's scope).
+                    // Authorization for the operation as a whole is
+                    // enforced upstream at the service-layer dual-consent
+                    // role check on the caller-supplied
+                    // `ConversionCaller`. Mirrors the `tenants` INSERT
+                    // posture in `repo_impl::lifecycle::insert_provisioning`.
+                    .scope_unchecked(&scope)
+                    .map_err(map_scope_to_tx)?
+                    .exec_with_returning(tx)
+                    .await
+                    .map_err(map_scope_to_tx)
+            })
+        })
+    })
+    .await;
 
     match insert_res {
         Ok(model) => entity_to_conversion(model),
-        Err(toolkit_db::secure::ScopeError::Db(db_err)) if is_unique_violation(&db_err) => {
+        // A unique violation leaves the transaction and is classified
+        // as `AlreadyExists`; the INSERT is the only write in it.
+        Err(DomainError::AlreadyExists { .. }) => {
             // Partial-unique-index violation on
             // `ux_conversion_requests_pending` — re-read the existing
             // pending row to surface [`DomainError::PendingExists`]
@@ -385,6 +407,7 @@ async fn insert_pending(
             // Today the only non-PK unique on the table is the pending
             // partial-unique; the fall-through `Internal` arm covers a
             // hypothetical PK collision so a contract change is loud.
+            let conn = repo.db.conn()?;
             let existing = conversion_requests::Entity::find()
                 .secure()
                 // Read uses `allow_all` for the same reason the INSERT
@@ -416,17 +439,53 @@ async fn insert_pending(
                          duplicate request_id PK)",
                         new.tenant_id
                     ),
-                    // Preserve the SQLSTATE chain for operator triage
-                    // of a real PK collision — without it, the
-                    // post-lookup fall-through arm has no upstream
-                    // diagnostic to inspect, asymmetric with
-                    // `map_scope_err` which preserves the cause on
-                    // every other DB error path.
-                    cause: Some(Box::new(db_err)),
+                    // The driver error itself was logged on `am.db` when
+                    // the retry helper classified it.
+                    cause: None,
                 }),
             }
         }
-        Err(other) => Err(map_scope_err(other)),
+        Err(other) => Err(other),
+    }
+}
+
+/// Re-read the tenant a conversion is requested for inside the INSERT's
+/// transaction and refuse it unless it is still `Active`, with the same
+/// errors as the service's pre-check: missing, `Provisioning` or
+/// `Deleted` is `NotFound`, `Suspended` is `Validation`.
+async fn ensure_tenant_active_tx(tx: &DbTx<'_>, tenant_id: Uuid) -> Result<(), TxError> {
+    let row = tenants::Entity::find()
+        .secure()
+        // Structural re-read, like the tenant reload in
+        // `apply_conversion_approval`: the caller was authorized by the
+        // service before the INSERT was built.
+        .scope_with(&AccessScope::allow_all())
+        .filter(Condition::all().add(tenants::Column::Id.eq(tenant_id)))
+        .one(tx)
+        .await
+        .map_err(map_scope_to_tx)?;
+    let not_found = || {
+        TxError::Domain(DomainError::NotFound {
+            detail: format!("tenant {tenant_id} not found"),
+            resource: tenant_id.to_string(),
+        })
+    };
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    match TenantStatus::from_smallint(row.status) {
+        Some(TenantStatus::Active) => Ok(()),
+        Some(TenantStatus::Suspended) => Err(TxError::Domain(DomainError::Validation {
+            detail: format!(
+                "tenant {tenant_id} is not active (status={})",
+                TenantStatus::Suspended.as_str()
+            ),
+        })),
+        Some(TenantStatus::Provisioning | TenantStatus::Deleted) => Err(not_found()),
+        None => Err(TxError::Domain(DomainError::Internal {
+            diagnostic: format!("tenants.status out-of-domain value: {}", row.status),
+            cause: None,
+        })),
     }
 }
 
@@ -635,7 +694,7 @@ where
             // Re-read with `allow_all` so a narrowed caller scope
             // cannot turn `AlreadyResolved` into a misleading
             // `NotFound`; mirrors the rationale in the
-            // `is_unique_violation` re-read above. Permanent posture:
+            // unique-violation re-read in `insert_pending`. Permanent posture:
             // the entity is `no_tenant, no_resource` and the read is
             // a diagnostic disambiguation on a row we already touched.
             .scope_with(&AccessScope::allow_all())

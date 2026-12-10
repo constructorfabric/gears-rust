@@ -233,9 +233,13 @@ pub async fn unsuspend_tenant(
 /// `cross_tenant_denied` (403), `not_found` (404 — tenant missing or
 /// AM-internal `provisioning`), `aborted` (409 — serialization-
 /// conflict retry budget exhausted), `internal` (500 — a hook failed
-/// terminally; the name is already erased), `service_unavailable`
-/// (503 — PDP / DB transport failure, or a hook failed retryably; the
-/// name is already erased and a retry delivers the event again).
+/// terminally after the write, or an unexpected failure that may have
+/// come before it), `service_unavailable` (503 — the PDP or the DB was
+/// unavailable before the write, so the name may not be erased yet, or
+/// a hook failed retryably after the write, so it is). Only a hook
+/// failure guarantees the name is already erased; either way the same
+/// call is safe to retry and erases the name or delivers the event
+/// again.
 #[tracing::instrument(
     skip(svc, ctx),
     fields(tenant_id = %tenant_id, request_id = Empty)

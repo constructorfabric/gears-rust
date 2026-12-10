@@ -17,14 +17,17 @@ use futures::stream::{self, StreamExt};
 use time::OffsetDateTime;
 use toolkit_security::AccessScope;
 use tracing::warn;
+use uuid::Uuid;
 
 use account_management_sdk::{
-    IdpDeprovisionFailure, IdpDeprovisionTenantRequest, IdpTenantContext,
+    IdpDeprovisionFailure, IdpDeprovisionTenantRequest, IdpTenantContext, PrincipalLifecycleEvent,
 };
 
 use crate::domain::metrics::{AM_DEPENDENCY_HEALTH, AM_TENANT_RETENTION, MetricKind, emit_metric};
-use crate::domain::system_actor::for_retention_sweep;
+use crate::domain::principal_lifecycle::into_hook_error;
+use crate::domain::system_actor::{for_principal_lifecycle_tenant_hook, for_retention_sweep};
 use crate::domain::tenant::hooks::{HookError, TenantHardDeleteHook};
+use crate::domain::tenant::model::erased_tenant_name;
 use crate::domain::tenant::repo::TenantRepo;
 use crate::domain::tenant::retention::{
     HardDeleteEligibility, HardDeleteOutcome, HardDeleteResult, TenantRetentionRow,
@@ -287,6 +290,39 @@ impl<R: TenantRepo> TenantService<R> {
     // @cpt-end:cpt-cf-account-management-dod-tenant-hierarchy-management-hard-delete-leaf-first:p1:inst-dod-hard-delete-leaf-first
     // @cpt-end:cpt-cf-account-management-algo-tenant-hierarchy-management-hard-delete-leaf-first-scheduler:p1:inst-algo-hdel-service
 
+    /// Deliver `TenantErased` again when the tenant about to be
+    /// hard-deleted carries its erased name (step 0b of
+    /// [`Self::process_single_hard_delete`]). `Some(outcome)` stops this
+    /// row's hard delete: a hook failure maps like a cascade-hook one, a
+    /// failed read like the preflight's. `None` lets it go on, also for
+    /// a tenant that was never erased or a service with no hooks wired.
+    async fn redeliver_tenant_erased(&self, tenant_id: Uuid) -> Option<HardDeleteOutcome> {
+        let lifecycle = self.lifecycle.as_ref()?;
+        let erased = match self
+            .repo
+            .find_by_id(&AccessScope::allow_all(), tenant_id)
+            .await
+        {
+            Ok(row) => row.is_some_and(|t| t.name == erased_tenant_name(tenant_id)),
+            Err(err) => {
+                warn!(
+                    target: "am.retention",
+                    tenant_id = %tenant_id,
+                    error = %err,
+                    "hard_delete erasure check failed; routing to StorageError outcome"
+                );
+                return Some(HardDeleteOutcome::StorageError);
+            }
+        };
+        if !erased {
+            return None;
+        }
+        let ctx = for_principal_lifecycle_tenant_hook(tenant_id);
+        let event = PrincipalLifecycleEvent::TenantErased { tenant_id };
+        let err = lifecycle.notify(&ctx, &event).await.err()?;
+        Some(redelivery_failure_outcome(tenant_id, into_hook_error(err)))
+    }
+
     #[allow(
         clippy::cognitive_complexity,
         reason = "single linear pipeline: hooks -> idp -> db teardown; splitting obscures the flow"
@@ -329,6 +365,18 @@ impl<R: TenantRepo> TenantService<R> {
                 );
                 return HardDeleteOutcome::StorageError;
             }
+        }
+
+        // 0b. An erased tenant hears `TenantErased` once more before it
+        //     goes. The erasure delivered it in-band, but a hook that
+        //     failed there is retried only by the client repeating the
+        //     erasure, and the tenant can reach the end of its window
+        //     first; after the teardown nothing could deliver it. A
+        //     tenant that was never erased gets no `TenantErased`. A
+        //     failure defers or parks the row like a cascade hook, before
+        //     any `TenantHardDelete` goes out.
+        if let Some(outcome) = self.redeliver_tenant_erased(row.id).await {
+            return outcome;
         }
 
         // 1. Cascade hooks — run all, surface the strongest non-ok outcome.
@@ -575,6 +623,32 @@ impl<R: TenantRepo> TenantService<R> {
                 );
                 HardDeleteOutcome::StorageError
             }
+        }
+    }
+}
+
+/// Outcome of a hard delete held back because a hook failed the repeated
+/// `TenantErased`: deferred to the next tick when retryable, parked when
+/// terminal, as for a failing cascade hook.
+fn redelivery_failure_outcome(tenant_id: Uuid, err: HookError) -> HardDeleteOutcome {
+    match err {
+        HookError::Retryable { detail } => {
+            warn!(
+                target: "am.retention",
+                tenant_id = %tenant_id,
+                detail,
+                "hard_delete deferred: TenantErased re-delivery failed retryably"
+            );
+            HardDeleteOutcome::CascadeRetryable
+        }
+        HookError::Terminal { detail } => {
+            warn!(
+                target: "am.retention",
+                tenant_id = %tenant_id,
+                detail,
+                "hard_delete skipped: TenantErased re-delivery failed terminally"
+            );
+            HardDeleteOutcome::CascadeTerminal
         }
     }
 }

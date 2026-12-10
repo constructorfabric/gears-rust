@@ -1451,3 +1451,59 @@ async fn erasure_rewrites_only_the_erased_tenants_conversion_rows() {
         "a repeated erasure must leave the row as it was"
     );
 }
+
+/// A conversion request checks the tenant before it inserts the row,
+/// outside any transaction. If a soft delete and an erasure both commit
+/// in between, the delayed INSERT must be refused rather than store the
+/// name the erasure has just replaced on a deleted tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversion_insert_after_delete_and_erasure_is_refused() {
+    use account_management::infra::storage::entity::conversion_requests;
+    let h = setup_sqlite().await.expect("harness");
+    let root = Uuid::from_u128(0x9E20);
+    let child = Uuid::from_u128(0x9E21);
+    seed_root(&h, root).await;
+    create_active_child(&h, child, root, "Jane Example", false, 1).await;
+    let conv_repo = ConversionRepoImpl::new(Arc::clone(&h.provider));
+    let now = fixed_now();
+
+    // What the service built while the child was still active.
+    let delayed = NewConversionRequest {
+        id: Uuid::new_v4(),
+        tenant_id: child,
+        parent_id: Some(root),
+        child_tenant_name: "Jane Example".into(),
+        initiator_side: ConversionSide::Parent,
+        target_mode: TargetMode::SelfManaged,
+        requested_by: Uuid::new_v4(),
+        requested_at: now,
+        expires_at: now + TimeDuration::days(7),
+        requested_comment: None,
+    };
+    h.repo
+        .schedule_deletion(&allow_all(), child, Uuid::from_u128(0xDE1), now, None)
+        .await
+        .expect("soft delete");
+    h.repo
+        .erase_tenant_name(&allow_all(), child, now)
+        .await
+        .expect("erase");
+
+    let err = conv_repo
+        .insert_pending(&allow_all(), &delayed)
+        .await
+        .expect_err("the INSERT must re-check the tenant");
+    assert!(
+        matches!(err, DomainError::NotFound { .. }),
+        "a deleted tenant is not found, as in the service's own check: {err:?}"
+    );
+    let conn = h.provider.conn().expect("conn");
+    let rows = conversion_requests::Entity::find()
+        .secure()
+        .scope_with(&AccessScope::allow_all())
+        .filter(Condition::all().add(conversion_requests::Column::TenantId.eq(child)))
+        .all(&conn)
+        .await
+        .expect("read conversion rows");
+    assert!(rows.is_empty(), "nothing was stored: {rows:?}");
+}

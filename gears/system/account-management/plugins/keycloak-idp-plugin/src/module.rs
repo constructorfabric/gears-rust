@@ -2,8 +2,10 @@
 
 use std::sync::Arc;
 
-use account_management_sdk::IdpPluginSpecV1;
 use account_management_sdk::idp::IdpPluginClient;
+use account_management_sdk::{
+    IdpPluginSpecV1, PrincipalLifecycleHookSpecV1, PrincipalLifecycleHookV1,
+};
 use async_trait::async_trait;
 use credstore_sdk::SecretRef;
 use toolkit::gts::PluginV1;
@@ -30,9 +32,13 @@ use crate::domain::user_facade::UserFacade;
 use crate::idp_impl::KeycloakIdpPlugin;
 use crate::infra::kc_http::ReqwestKcTransport;
 use crate::infra::metrics::build_default_adapter;
+use crate::lifecycle_hook::KeycloakLifecycleHook;
 
 /// The GTS segment of this plugin's instance.
 const INSTANCE_SEGMENT: &str = "cf.builtin.keycloak_idp.plugin.v1";
+
+/// The GTS segment of the plugin's principal-lifecycle hook instance.
+const HOOK_INSTANCE_SEGMENT: &str = "cf.builtin.keycloak_idp.lifecycle_hook.v1";
 
 /// Keycloak `IdP` plugin. Set AM's `idp.vendor` to `"keycloak"` to select it.
 /// No runtime dependency on account-management: the host may omit AM.
@@ -42,7 +48,8 @@ const INSTANCE_SEGMENT: &str = "cf.builtin.keycloak_idp.plugin.v1";
 /// application `init`. `init` builds the transport (reading the optional TLS
 /// CA bundle from `CredStore`), pre-warms the bootstrap admin token — failing
 /// fast as before — and binds the scoped `IdpPluginClient` to the admitted
-/// instance.
+/// instance. It also publishes and binds a principal-lifecycle hook, through
+/// which AM tells the plugin that a tenant's name was erased.
 #[toolkit::gear(
     name = "keycloak-idp-plugin",
     deps = [credstore],
@@ -52,8 +59,8 @@ const INSTANCE_SEGMENT: &str = "cf.builtin.keycloak_idp.plugin.v1";
 pub struct KeycloakIdpPluginGear;
 
 impl KeycloakIdpPluginGear {
-    /// The publication's config-only documents: the plugin instance, unless
-    /// the plugin is disabled.
+    /// The publication's config-only documents: the plugin instance and the
+    /// principal-lifecycle hook instance, unless the plugin is disabled.
     fn plugin_instance(
         inputs: &GtsPublicationInputs<'_>,
     ) -> anyhow::Result<Vec<(GtsId, serde_json::Value)>> {
@@ -68,11 +75,23 @@ impl KeycloakIdpPluginGear {
         // vendor knob, not the namespace, selects between them.
         let (id, document) = PluginV1::<IdpPluginSpecV1>::build_registration(
             INSTANCE_SEGMENT,
-            probe.vendor,
+            probe.vendor.as_str(),
             probe.priority,
         )
         .map_err(|e| anyhow::anyhow!("keycloak-idp-plugin: build_registration: {e}"))?;
-        Ok(vec![(GtsId::try_new(id.as_ref())?, document)])
+        // AM delivers every event to every hook instance; `vendor` and
+        // `priority` are recorded but play no part.
+        let (hook_id, hook_document) =
+            PluginV1::<PrincipalLifecycleHookSpecV1>::build_registration(
+                HOOK_INSTANCE_SEGMENT,
+                probe.vendor,
+                0,
+            )
+            .map_err(|e| anyhow::anyhow!("keycloak-idp-plugin: build_registration (hook): {e}"))?;
+        Ok(vec![
+            (GtsId::try_new(id.as_ref())?, document),
+            (GtsId::try_new(hook_id.as_ref())?, hook_document),
+        ])
     }
 }
 
@@ -235,6 +254,12 @@ impl Gear for KeycloakIdpPluginGear {
             Arc::clone(&failure_metrics),
         ));
 
+        // The plugin keeps a copy of a tenant's name (a created realm's
+        // display name); this hook replaces it when AM erases the name.
+        let hook: Arc<dyn PrincipalLifecycleHookV1> = Arc::new(KeycloakLifecycleHook {
+            tenant_facade: Arc::clone(&tenant_facade),
+        });
+
         let plugin = Arc::new(KeycloakIdpPlugin {
             tenant_facade,
             user_facade,
@@ -257,13 +282,21 @@ impl Gear for KeycloakIdpPluginGear {
             ctx.gts_publication_manifest()?.documents(),
             &plugin_dyn,
         )?;
+        // AM discovers hooks on every delivery, so binding after its init
+        // is fine.
+        bind_plugin_instances::<PrincipalLifecycleHookSpecV1, _>(
+            &ctx.client_hub(),
+            ctx.gts_publication_manifest()?.documents(),
+            &hook,
+        )?;
 
         tracing::info!(
             module = "keycloak-idp-plugin",
             keycloak_base_url = %cfg.keycloak.base_url,
             vendor = %cfg.vendor,
             priority = cfg.priority,
-            "registered scoped IdpPluginClient (tenant, user, and machine-identity halves)"
+            "registered scoped IdpPluginClient (tenant, user, and machine-identity halves) \
+             and principal-lifecycle hook"
         );
 
         Ok(())

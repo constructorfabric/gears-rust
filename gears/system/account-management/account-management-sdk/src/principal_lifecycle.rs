@@ -47,7 +47,8 @@
 //! * **At least once.** A failed operation is retried — by the client for a
 //!   user delete or a tenant erasure, by the next retention tick for a tenant
 //!   hard-delete — and every hook sees the event again, including hooks that
-//!   succeeded the first time. Hooks MUST be idempotent.
+//!   succeeded the first time. The hard delete of an erased tenant also
+//!   delivers `TenantErased` once more. Hooks MUST be idempotent.
 //! * **Cancellable.** AM awaits the hook under a time budget and drops it
 //!   when the budget runs out, when the caller of the operation goes away,
 //!   or when AM shuts down; the hook then stops at whatever await point it
@@ -68,10 +69,14 @@
 //!   the tenant back never gets the erased name. AM reports the erasure as
 //!   done only once every hook has succeeded; until then the client retries
 //!   it, and each retry delivers the event again.
-//! * **Erasure is not deletion.** A hard delete never delivers
-//!   `TenantErased`, and an erasure never delivers `TenantHardDelete`. A
-//!   gear that keeps a deleted tenant's name — for reports on the periods
-//!   the tenant existed in, say — keeps it until it hears `TenantErased`.
+//! * **Erasure is not deletion.** The hard delete of a tenant that was never
+//!   erased never delivers `TenantErased`, and an erasure never delivers
+//!   `TenantHardDelete`. A gear that keeps a deleted tenant's name — for
+//!   reports on the periods the tenant existed in, say — keeps it until it
+//!   hears `TenantErased`. The hard delete of an erased tenant delivers
+//!   `TenantErased` once more before `TenantHardDelete`, and does not
+//!   proceed until every hook has taken it, so a delivery that failed at
+//!   erasure time and was never retried still reaches every hook.
 //! * **Already authorized.** AM has authorized the operation before it
 //!   delivers the event. The `SecurityContext` passed along identifies the
 //!   actor for audit only — the end user for a user delete or a tenant
@@ -105,12 +110,12 @@ pub enum PrincipalLifecycleEvent {
     TenantHardDelete { tenant_id: Uuid },
     /// The name of a soft-deleted tenant was erased under its account's
     /// deletion: AM replaced it with the tenant's id. A gear that keeps a
-    /// copy of the tenant's name, or a name the tenant gave to something it
-    /// owned, MUST remove it and show the id instead.
+    /// copy of the tenant's name MUST remove it and show the id instead.
     ///
-    /// Delivered only by an explicit erasure, never by a soft or hard
-    /// delete. The tenant stays soft-deleted and is hard-deleted at the end
-    /// of its retention window as before.
+    /// Delivered by an explicit erasure, and once more by the hard delete
+    /// of an erased tenant; never for a tenant whose name was not erased.
+    /// The tenant stays soft-deleted and is hard-deleted at the end of its
+    /// retention window as before.
     TenantErased { tenant_id: Uuid },
 }
 

@@ -73,20 +73,24 @@ pub(crate) fn build_tenant_hard_delete_hook(
         async move {
             let ctx = for_principal_lifecycle_tenant_hook(tenant_id);
             let event = PrincipalLifecycleEvent::TenantHardDelete { tenant_id };
-            notifier
-                .notify(&ctx, &event)
-                .await
-                .map_err(|err| match err {
-                    PrincipalLifecycleHookError::Terminal { detail } => HookError::Terminal {
-                        detail: format!("principal-lifecycle hook: {detail}"),
-                    },
-                    other => HookError::Retryable {
-                        detail: format!("principal-lifecycle hook: {other}"),
-                    },
-                })
+            notifier.notify(&ctx, &event).await.map_err(into_hook_error)
         }
         .boxed()
     })
+}
+
+/// Map a delivery failure inside the hard-delete pipeline onto the
+/// cascade-hook outcome: terminal parks the tenant, anything else defers
+/// it to the next retention tick.
+pub(crate) fn into_hook_error(err: PrincipalLifecycleHookError) -> HookError {
+    match err {
+        PrincipalLifecycleHookError::Terminal { detail } => HookError::Terminal {
+            detail: format!("principal-lifecycle hook: {detail}"),
+        },
+        other => HookError::Retryable {
+            detail: format!("principal-lifecycle hook: {other}"),
+        },
+    }
 }
 
 #[cfg(test)]

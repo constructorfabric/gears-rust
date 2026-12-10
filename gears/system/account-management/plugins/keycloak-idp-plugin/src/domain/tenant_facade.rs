@@ -1681,6 +1681,93 @@ impl TenantFacade {
         }
     }
 
+    /// Replace the `displayName` of the realm this plugin created for
+    /// `tenant_id` with the tenant id, after AM erased the tenant's name.
+    ///
+    /// A `mode = created` realm (`realm-<tenant id>`) gets the tenant's
+    /// name as its display name at provisioning (see
+    /// [`Self::create_realm`]), and stock Keycloak sign-in pages show it
+    /// without authentication. A realm that is absent, or that does not
+    /// carry this tenant's ownership marker, is left alone: the `shared`
+    /// and `adopted` bindings write no display name from the tenant name.
+    /// Idempotent, and bounded by `provision_timeout_ms` like the sagas.
+    ///
+    /// # Errors
+    ///
+    /// * [`PluginError::BootstrapPermsMissing`] when Keycloak answers 403.
+    /// * [`PluginError::KcRest`] on any other failed probe or update,
+    ///   including a timeout ([`KcStatusKind::Timeout`]).
+    pub async fn erase_realm_display_name(&self, tenant_id: Uuid) -> Result<(), PluginError> {
+        let realm_name = format!("realm-{tenant_id}");
+        let realm = realm_name.as_str();
+        let erase = async {
+            let probe = self
+                .kc_factory
+                .with_reactive_401_bootstrap(|bootstrap| async move {
+                    self.probe_realm(&bootstrap, realm, tenant_id).await
+                })
+                .await?;
+            if probe != RealmProbe::OwnedByUs {
+                return Ok(());
+            }
+            self.kc_factory
+                .with_reactive_401_bootstrap(|bootstrap| async move {
+                    self.put_realm_display_name(&bootstrap, realm, tenant_id)
+                        .await
+                })
+                .await
+        };
+        let timeout = std::time::Duration::from_millis(self.cfg.provision_timeout_ms);
+        tokio::time::timeout(timeout, erase)
+            .await
+            .unwrap_or_else(|_elapsed| {
+                Err(PluginError::KcRest {
+                    method: "PUT",
+                    path_template: "/admin/realms/{realm}".into(),
+                    status: KcStatusKind::Timeout,
+                    body_first_2kb: format!(
+                        "realm display-name erasure timed out after {}ms (provision_timeout_ms)",
+                        self.cfg.provision_timeout_ms
+                    ),
+                })
+            })
+    }
+
+    /// `PUT /admin/realms/{realm}` with only `displayName`, set to the
+    /// tenant id: Keycloak updates the fields a partial representation
+    /// carries and leaves the rest. A 404 means the realm went after the
+    /// probe, which leaves nothing holding the name.
+    async fn put_realm_display_name(
+        &self,
+        bootstrap: &KcAdminClient,
+        realm_name: &str,
+        tenant_id: Uuid,
+    ) -> Result<(), PluginError> {
+        let url = format!(
+            "{}admin/realms/{}",
+            self.kc_factory.base_url_str(),
+            encode_component(realm_name),
+        );
+        let payload = serde_json::json!({ "displayName": tenant_id.to_string() });
+        let (status, body) = bootstrap
+            .raw_request("PUT", &url, Some(&payload), "/admin/realms/{realm}")
+            .await?;
+        if (200..=299).contains(&status) || status == 404 {
+            Ok(())
+        } else if status == 403 {
+            Err(PluginError::BootstrapPermsMissing {
+                realm: realm_name.into(),
+            })
+        } else {
+            Err(PluginError::KcRest {
+                method: "PUT",
+                path_template: "/admin/realms/{realm}".into(),
+                status: KcStatusKind::Http(status),
+                body_first_2kb: truncate_2kb(&body),
+            })
+        }
+    }
+
     /// Bootstrap admin creates the realm via
     /// `POST /admin/realms` with the canonical payload merged on top of
     /// `cfg.realm_defaults` (any operator-supplied keys win unless they

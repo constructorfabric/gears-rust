@@ -6,7 +6,10 @@
 //! deletion is the explicit act that ends both: AM replaces the name
 //! with the tenant's id, then tells other gears through
 //! [`PrincipalLifecycleEvent::TenantErased`] so they drop their copies.
-//! A deletion, soft or hard, never does either.
+//! A deletion, soft or hard, never erases. The hard delete of an erased
+//! tenant delivers `TenantErased` once more (see the retention pipeline),
+//! so a delivery that failed here still reaches every hook even if the
+//! client never retries.
 
 use account_management_sdk::{PrincipalLifecycleEvent, Tenant};
 use time::OffsetDateTime;
@@ -47,6 +50,9 @@ impl<R: TenantRepo> TenantService<R> {
     ///   retryably, and [`DomainError::Internal`] when one failed
     ///   terminally. The name is already erased in both cases; a retry
     ///   delivers the event again.
+    /// - [`DomainError::ServiceUnavailable`] also when the PDP or the DB
+    ///   is unavailable before the write; the name may then still be in
+    ///   place, and a retry erases it.
     // @cpt-begin:cpt-cf-account-management-flow-tenant-hierarchy-management-erase-tenant:p1:inst-flow-erase-service
     // @cpt-begin:cpt-cf-account-management-dod-tenant-hierarchy-management-tenant-erasure:p1:inst-dod-tenant-erasure-service
     pub async fn erase_tenant(

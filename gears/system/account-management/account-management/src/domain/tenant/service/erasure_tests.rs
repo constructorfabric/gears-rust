@@ -520,8 +520,101 @@ async fn an_erased_tenant_is_still_hard_deleted_at_the_end_of_its_window() {
         notifier.events(),
         vec![
             PrincipalLifecycleEvent::TenantErased { tenant_id: CHILD },
+            PrincipalLifecycleEvent::TenantErased { tenant_id: CHILD },
             PrincipalLifecycleEvent::TenantHardDelete { tenant_id: CHILD },
         ],
-        "each act delivers its own event, once"
+        "the hard delete repeats TenantErased before TenantHardDelete"
+    );
+    let seen = notifier.seen();
+    assert_eq!(
+        seen[1].name_in_am.as_deref(),
+        Some(CHILD.to_string().as_str()),
+        "the repeat goes out while the erased row is still there"
+    );
+    assert_ne!(
+        seen[1].subject_id,
+        ctx().subject_id(),
+        "the repeat is AM's own, not the erasing caller's"
+    );
+}
+
+/// The client never retried an erasure whose delivery failed, and the
+/// tenant reached the end of its window: the hard delete still delivers
+/// `TenantErased` before the tenant is gone.
+#[tokio::test]
+async fn a_delivery_that_failed_at_erasure_reaches_the_hooks_before_the_hard_delete() {
+    let repo = Arc::new(FakeTenantRepo::with_root(ROOT));
+    let notifier = RecordingNotifier::answering(
+        repo.clone(),
+        vec![Err(PrincipalLifecycleHookError::Retryable {
+            detail: "usage store down".to_owned(),
+        })],
+    );
+    let svc = service(repo.clone(), mock_enforcer(), 0).with_principal_lifecycle(notifier.clone());
+    svc.register_hard_delete_hook(build_tenant_hard_delete_hook(notifier.clone()));
+    create_child(&svc).await;
+    svc.delete_tenant(&ctx(), CHILD).await.expect("soft delete");
+    let failed = svc.erase_tenant(&ctx(), CHILD).await;
+    assert!(
+        matches!(failed, Err(DomainError::ServiceUnavailable { .. })),
+        "{failed:?}"
+    );
+
+    let result = svc.hard_delete_batch(64).await;
+
+    assert_eq!(result.cleaned, 1);
+    assert_eq!(
+        notifier.events(),
+        vec![
+            PrincipalLifecycleEvent::TenantErased { tenant_id: CHILD },
+            PrincipalLifecycleEvent::TenantErased { tenant_id: CHILD },
+            PrincipalLifecycleEvent::TenantHardDelete { tenant_id: CHILD },
+        ],
+        "every hook hears TenantErased before the tenant is gone"
+    );
+}
+
+/// A hook that fails the repeated `TenantErased` holds the hard delete
+/// back, without a `TenantHardDelete`, until it takes the event.
+#[tokio::test]
+async fn a_hook_failing_the_repeated_tenant_erased_holds_the_hard_delete_back() {
+    let repo = Arc::new(FakeTenantRepo::with_root(ROOT));
+    let notifier = RecordingNotifier::answering(
+        repo.clone(),
+        vec![
+            Ok(()),
+            Err(PrincipalLifecycleHookError::Retryable {
+                detail: "usage store down".to_owned(),
+            }),
+        ],
+    );
+    let svc = service(repo.clone(), mock_enforcer(), 0).with_principal_lifecycle(notifier.clone());
+    svc.register_hard_delete_hook(build_tenant_hard_delete_hook(notifier.clone()));
+    create_child(&svc).await;
+    svc.delete_tenant(&ctx(), CHILD).await.expect("soft delete");
+    svc.erase_tenant(&ctx(), CHILD).await.expect("erase");
+
+    let first = svc.hard_delete_batch(64).await;
+
+    assert_eq!((first.cleaned, first.deferred), (0, 1));
+    assert_eq!(
+        notifier.events(),
+        vec![PrincipalLifecycleEvent::TenantErased { tenant_id: CHILD }; 2],
+        "no TenantHardDelete while a hook has not taken TenantErased"
+    );
+    assert!(
+        repo.find_by_id_unchecked(CHILD).is_some(),
+        "the tenant is kept"
+    );
+
+    let second = svc.hard_delete_batch(64).await;
+
+    assert_eq!(second.cleaned, 1);
+    assert_eq!(
+        notifier.events()[2..],
+        [
+            PrincipalLifecycleEvent::TenantErased { tenant_id: CHILD },
+            PrincipalLifecycleEvent::TenantHardDelete { tenant_id: CHILD },
+        ]
     );
 }
