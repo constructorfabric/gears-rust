@@ -1151,7 +1151,7 @@ mod credentials_tests {
         );
         let calls = mock.exchange_calls();
         assert_eq!(calls.len(), 1);
-        assert!(!calls[0].fresh && calls[0].rejected_access_token.is_none());
+        assert!(!calls[0].fresh && calls[0].replace_token_sha256.is_none());
     }
 
     /// OAGW refusing the bearer is not answered with a forced refresh: the reconcile loop keeps
@@ -1180,7 +1180,7 @@ mod credentials_tests {
         assert!(
             calls
                 .iter()
-                .all(|c| !c.fresh && c.rejected_access_token.is_none())
+                .all(|c| !c.fresh && c.replace_token_sha256.is_none())
         );
     }
 

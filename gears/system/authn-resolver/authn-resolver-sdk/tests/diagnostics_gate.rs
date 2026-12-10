@@ -4,7 +4,8 @@
 //! `401`, a canonical `401`, a plaintext `503` with `Retry-After`, and a `200` whose outcome
 //! tag is the secret (so the decoder's own diagnostic would carry it). Through the
 //! fixed-endpoint and the resolving client and the bearer adapter, no result, error text or
-//! log line carries it, and each result keeps its category.
+//! log line carries it, and each result keeps its category. The exchange also asks to replace
+//! a token, so neither that token nor its digest may appear either.
 //!
 //! One test in its own binary: the logs are captured in memory only (never echoed to the
 //! output) by a private subscriber recording every target (the SDK's, the transport's), scoped to this test's current-thread runtime, so the
@@ -16,9 +17,10 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use authn_resolver_sdk::{
     AuthNResolverApi, AuthNResolverApiRestClient, AuthNResolverApiRestResolvingClient,
-    AuthNResolverBearerAuthenticator, AuthenticationRequest, ClientCredentialsRequest,
+    AuthNResolverBearerAuthenticator, AuthenticationRequest, ClientCredentialsRequest, TokenSha256,
 };
 use axum::routing::post;
+use secrecy::SecretString;
 use serde_json::json;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_contract::runtime::config::ClientConfig;
@@ -111,10 +113,24 @@ fn clients(endpoint: &str) -> [(&'static str, Arc<dyn AuthNResolverApi>); 2] {
     ]
 }
 
+/// The wire form of the digest of the sentinel, the token the exchange asks to replace.
+fn digest() -> String {
+    serde_json::to_value(TokenSha256::of(SENTINEL))
+        .expect("a digest")
+        .as_str()
+        .expect("a string")
+        .to_owned()
+}
+
+/// Whether `text` is free of the sentinel and of its digest.
+fn free_of_secrets(text: &str) -> bool {
+    !text.contains(SENTINEL) && !text.contains(&digest())
+}
+
 /// Whether `value`'s `Debug` form, which includes everything its `Display` shows, is free of
-/// the sentinel.
+/// the sentinel and its digest.
 fn clean(value: &impl std::fmt::Debug) -> bool {
-    !format!("{value:?}").contains(SENTINEL)
+    free_of_secrets(&format!("{value:?}"))
 }
 
 /// What a case expects of the SDK result.
@@ -213,7 +229,8 @@ async fn peer_failure_text_never_reaches_a_result_the_adapter_or_the_logs() {
             let issued = api
                 .exchange_client_credentials(
                     PlatformSecurityContext::outbound_marker(),
-                    ClientCredentialsRequest::new("svc", "secret"),
+                    ClientCredentialsRequest::new("svc", "secret")
+                        .replacing(&SecretString::from(SENTINEL)),
                 )
                 .await;
             let (Err(authn), Err(exchange)) = (&authenticated, &issued) else {
@@ -250,7 +267,7 @@ async fn peer_failure_text_never_reaches_a_result_the_adapter_or_the_logs() {
         );
     }
     assert!(
-        !captured.contains(SENTINEL),
-        "no log line carries peer text"
+        free_of_secrets(&captured),
+        "no log line carries peer text, the replaced token or its digest"
     );
 }

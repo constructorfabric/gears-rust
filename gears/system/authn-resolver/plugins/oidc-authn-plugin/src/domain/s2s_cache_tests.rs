@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use authn_resolver_sdk::{
     CachePolicy, ClientCredentialsOutcome, ClientCredentialsRequest, ClientCredentialsResult,
-    RejectionReason, WireSecret, WireSecurityContext,
+    RejectionReason, WireSecurityContext,
 };
+use secrecy::SecretString;
 use tokio::sync::Semaphore;
 use toolkit_canonical_errors::CanonicalError;
 use uuid::Uuid;
@@ -14,14 +15,13 @@ use super::*;
 
 const HOUR: Duration = Duration::from_secs(3600);
 
-/// A window with a fixed refresh point at 75% of the lifetime.
-const FIXED: RefreshWindow = RefreshWindow {
-    from: 0.75,
-    to: 0.75,
-};
-
 fn cache(ttl: Duration) -> S2sTokenCache {
-    S2sTokenCache::with_window(ttl, 10, FIXED)
+    S2sTokenCache::new(ttl, 10)
+}
+
+/// `request()` asking to replace `token` (compare-and-refresh).
+fn replacing(token: &str) -> ClientCredentialsRequest {
+    request().replacing(&SecretString::from(token.to_owned()))
 }
 
 fn request() -> ClientCredentialsRequest {
@@ -127,7 +127,7 @@ fn max_age(outcome: &ClientCredentialsOutcome) -> Option<Duration> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_plain_call_before_the_refresh_point_is_a_hit_with_the_remainder() {
+async fn a_plain_call_is_a_hit_with_the_remainder() {
     let cache = cache(HOUR);
     let loader = Loader::new(vec![Ok(issued("t1", HOUR))]);
 
@@ -176,66 +176,117 @@ async fn a_zero_ttl_stores_nothing_and_answers_no_store() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn past_the_refresh_point_concurrent_plain_calls_share_one_replacement() {
+async fn a_plain_call_is_a_hit_for_any_live_entry() {
     let cache = cache(HOUR);
     let loader = Loader::new(vec![Ok(issued("t1", HOUR))]);
     call(&cache, &request(), &loader).await.unwrap();
-    tokio::time::advance(HOUR.mul_f64(0.76)).await;
+    // No refresh point: renewal ahead of expiry is the SDK's job.
+    tokio::time::advance(Duration::from_secs(3599)).await;
 
-    let held = Loader::held(vec![Ok(issued("t2", HOUR))]);
-    let plain = request();
-    let (a, b) = tokio::join!(call(&cache, &plain, &held), async {
-        tokio::task::yield_now().await;
-        held.release();
-        call(&cache, &request(), &held).await
-    },);
+    let late = call(&cache, &request(), &loader).await.unwrap();
 
     assert!(
-        token(&a.unwrap()) == "t2",
-        "the credential is the expected one"
+        token(&late) == "t1",
+        "a live entry is served to a plain call"
     );
-    assert!(
-        token(&b.unwrap()) == "t2",
-        "the credential is the expected one"
+    assert_eq!(max_age(&late), Some(Duration::from_secs(1)));
+    assert_eq!(
+        loader.runs(),
+        1,
+        "no issuance for a plain call with a live entry"
     );
-    assert_eq!(held.runs(), 1, "one POST for both plain callers");
-    let after = call(&cache, &request(), &loader).await.unwrap();
-    assert!(token(&after) == "t2", "the replacement is stored");
-    assert_eq!(max_age(&after), Some(HOUR));
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_failed_replacement_serves_the_live_entry_and_keeps_it() {
+async fn concurrent_callers_replacing_the_stored_token_share_one_issuance() {
     let cache = cache(HOUR);
-    let loader = Loader::new(vec![
-        Ok(issued("t1", HOUR)),
-        Err(unavailable()),
-        Ok(issued("t2", HOUR)),
-    ]);
+    let first = Loader::new(vec![Ok(issued("t1", HOUR))]);
+    call(&cache, &request(), &first).await.unwrap();
+
+    let held = Loader::held(vec![Ok(issued("t2", HOUR))]);
+    let conditional = replacing("t1");
+    let mut callers: Vec<_> = (0..5)
+        .map(|_| Box::pin(call(&cache, &conditional, &held)))
+        .collect();
+    for caller in &mut callers {
+        assert!(
+            tokio::time::timeout(Duration::ZERO, caller).await.is_err(),
+            "a caller replacing the stored token waits for the issuance"
+        );
+    }
+    // A plain caller is served the live entry while the issuance is held.
+    let plain = call(&cache, &request(), &held).await.unwrap();
+    assert!(
+        token(&plain) == "t1",
+        "a plain call does not wait for the issuance"
+    );
+    held.release();
+
+    for caller in callers {
+        let outcome = caller.await.unwrap();
+        assert!(token(&outcome) == "t2", "every caller gets the replacement");
+    }
+    assert_eq!(
+        held.runs(),
+        1,
+        "one POST for every caller with the same digest"
+    );
+    let after = call(&cache, &request(), &held).await.unwrap();
+    assert!(token(&after) == "t2", "the replacement is stored");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_digest_takes_precedence_over_fresh() {
+    let cache = cache(HOUR);
+    let loader = Loader::new(vec![Ok(issued("t1", HOUR)), Ok(issued("t2", HOUR))]);
     call(&cache, &request(), &loader).await.unwrap();
-    tokio::time::advance(HOUR.mul_f64(0.8)).await;
 
-    let during_outage = call(&cache, &request(), &loader).await.unwrap();
+    let other = call(&cache, &replacing("older").with_fresh(true), &loader)
+        .await
+        .unwrap();
     assert!(
-        token(&during_outage) == "t1",
-        "the credential is the expected one"
+        token(&other) == "t1",
+        "a different digest gets the live entry"
     );
-    assert_eq!(max_age(&during_outage), Some(HOUR.mul_f64(0.2)));
+    assert_eq!(
+        loader.runs(),
+        1,
+        "no POST for a different digest, even with fresh"
+    );
 
-    let within_backoff = call(&cache, &request(), &loader).await.unwrap();
-    assert!(
-        token(&within_backoff) == "t1",
-        "served without a new issuance"
-    );
+    let same = call(&cache, &replacing("t1").with_fresh(true), &loader)
+        .await
+        .unwrap();
+    assert!(token(&same) == "t2", "an equal digest issues");
     assert_eq!(loader.runs(), 2);
+}
 
-    tokio::time::advance(REFRESH_RETRY_BACKOFF).await;
-    let recovered = call(&cache, &request(), &loader).await.unwrap();
-    assert!(
-        token(&recovered) == "t2",
-        "after the backoff a plain call issues again"
-    );
-    assert_eq!(loader.runs(), 3);
+#[tokio::test(start_paused = true)]
+async fn a_failed_issuance_returns_its_error_and_keeps_the_entry() {
+    for failing in [replacing("t1"), request().with_fresh(true)] {
+        let cache = cache(HOUR);
+        let loader = Loader::new(vec![
+            Ok(issued("t1", HOUR)),
+            Err(unavailable()),
+            Ok(issued("t2", HOUR)),
+        ]);
+        call(&cache, &request(), &loader).await.unwrap();
+
+        let failed = call(&cache, &failing, &loader).await;
+        assert!(
+            matches!(failed, Err(CanonicalError::ServiceUnavailable { .. })),
+            "the issuance error is returned, never the old token"
+        );
+
+        let plain = call(&cache, &request(), &loader).await.unwrap();
+        assert!(token(&plain) == "t1", "the entry stays after an error");
+        assert_eq!(loader.runs(), 2, "the next plain call is a hit");
+
+        // No hold: the next replacement attempt reaches the endpoint at once.
+        let again = call(&cache, &replacing("t1"), &loader).await.unwrap();
+        assert!(token(&again) == "t2", "a new attempt issues immediately");
+        assert_eq!(loader.runs(), 3);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -287,7 +338,7 @@ async fn a_conditional_call_gets_a_differing_entry_without_issuing() {
     let loader = Loader::new(vec![Ok(issued("t1", HOUR))]);
     call(&cache, &request(), &loader).await.unwrap();
 
-    let conditional = request().after_rejection(WireSecret::from("older"));
+    let conditional = request().replacing(&SecretString::from("older"));
     let outcome = call(&cache, &conditional, &loader).await.unwrap();
 
     assert!(
@@ -303,7 +354,7 @@ async fn a_conditional_call_with_the_stored_token_issues_a_replacement() {
     let loader = Loader::new(vec![Ok(issued("t1", HOUR)), Ok(issued("t2", HOUR))]);
     call(&cache, &request(), &loader).await.unwrap();
 
-    let conditional = request().after_rejection(WireSecret::from("t1"));
+    let conditional = request().replacing(&SecretString::from("t1"));
     let outcome = call(&cache, &conditional, &loader).await.unwrap();
 
     assert!(
@@ -314,24 +365,6 @@ async fn a_conditional_call_with_the_stored_token_issues_a_replacement() {
         token(&call(&cache, &request(), &loader).await.unwrap()) == "t2",
         "the credential is the expected one"
     );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_forced_failure_removes_the_entry_it_replaced() {
-    let cache = cache(HOUR);
-    let loader = Loader::new(vec![
-        Ok(issued("t1", HOUR)),
-        Err(unavailable()),
-        Ok(issued("t2", HOUR)),
-    ]);
-    call(&cache, &request(), &loader).await.unwrap();
-
-    call(&cache, &request().with_fresh(true), &loader)
-        .await
-        .unwrap_err();
-    let next = call(&cache, &request(), &loader).await.unwrap();
-
-    assert!(token(&next) == "t2", "the old entry was not served again");
 }
 
 #[tokio::test(start_paused = true)]
@@ -357,13 +390,29 @@ async fn a_rejection_removes_the_replaced_entry_and_is_answered() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_late_failure_never_removes_a_newer_entry() {
+async fn a_rejection_of_a_replacement_removes_the_entry_it_replaced() {
+    let cache = cache(HOUR);
+    let loader = Loader::new(vec![
+        Ok(issued("t1", HOUR)),
+        Ok(Loaded::Rejected(RejectionReason::InvalidClient)),
+        Ok(issued("t2", HOUR)),
+    ]);
+    call(&cache, &request(), &loader).await.unwrap();
+
+    let rejected = call(&cache, &replacing("t1"), &loader).await.unwrap();
+    assert!(matches!(rejected, ClientCredentialsOutcome::Rejected(_)));
+    let next = call(&cache, &request(), &loader).await.unwrap();
+    assert!(token(&next) == "t2", "the rejected key's entry is gone");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_rejection_never_removes_a_newer_entry() {
     let cache = cache(HOUR);
     let key = CacheKey::of(&request());
     let loader = Loader::new(vec![Ok(issued("t1", HOUR)), Ok(issued("t2", HOUR))]);
     call(&cache, &request(), &loader).await.unwrap();
 
-    // A forced issuance that replaces t1 fails only after t1 was replaced
+    // An issuance that replaces t1 is rejected only after t1 was replaced
     // by t2: it must leave t2 alone.
     let replaced = {
         let state = cache.inner.lock();
@@ -377,12 +426,14 @@ async fn a_late_failure_never_removes_a_newer_entry() {
         .unwrap();
     let flight = Flight {
         id: u64::MAX,
-        forced: AtomicBool::new(true),
         outcome: watch::channel(None).1,
     };
-    cache
-        .inner
-        .complete(&key, &flight, replaced, Err(unavailable()));
+    cache.inner.complete(
+        &key,
+        &flight,
+        replaced,
+        Ok(Loaded::Rejected(RejectionReason::InvalidClient)),
+    );
 
     assert!(
         token(&call(&cache, &request(), &loader).await.unwrap()) == "t2",
@@ -427,17 +478,6 @@ async fn different_secrets_are_different_keys() {
     );
 }
 
-#[test]
-fn the_refresh_point_lies_inside_the_window() {
-    for seq in 0..200 {
-        let point = RefreshWindow::DEFAULT.point(HOUR, seq);
-        assert!(
-            point >= HOUR.mul_f64(0.70) && point <= HOUR.mul_f64(0.80),
-            "{point:?}"
-        );
-    }
-}
-
 /// A wall clock the test moves by hand.
 #[derive(Clone)]
 struct TestWall(Arc<std::sync::atomic::AtomicI64>);
@@ -465,7 +505,7 @@ impl TestWall {
 }
 
 fn cache_on(wall: &TestWall, ttl: Duration, max_entries: usize) -> S2sTokenCache {
-    S2sTokenCache::with_clock(ttl, max_entries, FIXED, wall.clock())
+    S2sTokenCache::with_clock(ttl, max_entries, wall.clock())
 }
 
 /// A token valid for `valid_for` from the test wall's current time.
@@ -536,7 +576,7 @@ async fn max_age_is_bounded_by_the_wall_clock_expiry() {
 
 #[tokio::test(start_paused = true)]
 async fn concurrent_distinct_keys_never_leave_more_than_max_entries() {
-    let cache = S2sTokenCache::with_window(HOUR, 1, FIXED);
+    let cache = S2sTokenCache::new(HOUR, 1);
     let a = ClientCredentialsRequest::new("svc-a", "secret");
     let b = ClientCredentialsRequest::new("svc-b", "secret");
     let held_a = Loader::held(vec![Ok(issued("ta", HOUR))]);
@@ -600,21 +640,21 @@ async fn an_already_expired_replacement_never_displaces_the_live_entry() {
     // The replacement's one-second credential lapses before it is committed.
     let lapsing = expiring("t2", Duration::from_secs(1), &wall);
     let late = wall.clone();
+    let conditional = replacing("t1");
     let outcome = cache
         .get(
-            CacheKey::of(&request()),
-            CallKind::Plain,
+            CacheKey::of(&conditional),
+            CallKind::of(&conditional),
             move || async move {
                 late.advance(Duration::from_secs(2));
                 Ok(lapsing)
             },
         )
-        .await
-        .unwrap();
+        .await;
 
     assert!(
-        token(&outcome) == "t1",
-        "the plain caller gets the live entry"
+        matches!(outcome, Err(CanonicalError::ServiceUnavailable { .. })),
+        "a failed replacement is an error, never the old token"
     );
     let unused = Loader::new(vec![]);
     let next = call(&cache, &request(), &unused).await.unwrap();
@@ -624,7 +664,7 @@ async fn an_already_expired_replacement_never_displaces_the_live_entry() {
 
 #[tokio::test(start_paused = true)]
 async fn a_miss_for_other_credentials_never_displaces_a_stored_token() {
-    let cache = S2sTokenCache::with_window(HOUR, 1, FIXED);
+    let cache = S2sTokenCache::new(HOUR, 1);
     let a = Loader::new(vec![Ok(issued("ta", HOUR))]);
     call(&cache, &request(), &a).await.unwrap();
 
@@ -639,41 +679,9 @@ async fn a_miss_for_other_credentials_never_displaces_a_stored_token() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn repeated_failed_refreshes_are_bounded_by_the_backoff() {
-    let cache = cache(HOUR);
-    let loader = Loader::new(
-        std::iter::once(Ok(issued("t1", HOUR)))
-            .chain(
-                std::iter::repeat_with(|| Err(CanonicalError::internal("unusable").create()))
-                    .take(3),
-            )
-            .collect(),
-    );
-    call(&cache, &request(), &loader).await.unwrap();
-    tokio::time::advance(HOUR.mul_f64(0.8)).await;
-
-    for _ in 0..20 {
-        let served = call(&cache, &request(), &loader).await.unwrap();
-        assert!(token(&served) == "t1", "the credential is the expected one");
-    }
-    assert_eq!(loader.runs(), 2, "one replacement attempt per backoff");
-
-    tokio::time::advance(REFRESH_RETRY_BACKOFF).await;
-    for _ in 0..20 {
-        call(&cache, &request(), &loader).await.unwrap();
-    }
-    assert_eq!(loader.runs(), 3);
-
-    // A forced call is never held off.
-    let forced = ClientCredentialsRequest::new("svc", "secret").with_fresh(true);
-    assert!(call(&cache, &forced, &loader).await.is_err());
-    assert_eq!(loader.runs(), 4);
-}
-
-#[tokio::test(start_paused = true)]
 #[tracing_test::traced_test]
 async fn eviction_logs_carry_no_credential_or_fingerprint() {
-    let cache = S2sTokenCache::with_window(HOUR, 1, FIXED);
+    let cache = S2sTokenCache::new(HOUR, 1);
     let first = ClientCredentialsRequest::new("client-SENTINEL-a", "secret-SENTINEL-a");
     let second = ClientCredentialsRequest::new("client-SENTINEL-b", "secret-SENTINEL-b");
     let loader = Loader::new(vec![
@@ -701,56 +709,50 @@ async fn eviction_logs_carry_no_credential_or_fingerprint() {
 }
 
 /// A plain waiter that resumes only after the token its issuance delivered has
-/// expired: it falls back to the entry that token replaced only while nothing
-/// has changed the slot since.
-async fn delayed_waiter_after(
-    invalidate: bool,
-) -> Result<ClientCredentialsOutcome, CanonicalError> {
+/// expired gets an error, even though the cache holds a newer live token by
+/// then: a failed delivery is never replaced by another entry.
+#[tokio::test(start_paused = true)]
+async fn a_delayed_plain_waiter_never_falls_back_to_another_entry() {
     let wall = TestWall::new();
     let cache = cache_on(&wall, HOUR, 10);
-    let first = Loader::new(vec![Ok(expiring("t1", HOUR, &wall))]);
-    call(&cache, &request(), &first).await.unwrap();
-    tokio::time::advance(Duration::from_secs(2800)).await;
-    wall.advance(Duration::from_secs(2800));
+    let key = CacheKey::of(&request());
 
-    let held = Loader::held(vec![Ok(expiring("t2", Duration::from_secs(100), &wall))]);
+    // A cold miss: the plain waiter starts the issuance and is parked.
+    let held = Loader::held(vec![Ok(expiring("t1", Duration::from_secs(100), &wall))]);
     let plain = request();
     let mut waiter = Box::pin(call(&cache, &plain, &held));
-    // Poll once: the waiter starts the issuance, then is not polled again.
     assert!(
         tokio::time::timeout(Duration::ZERO, &mut waiter)
             .await
-            .is_err()
+            .is_err(),
+        "the waiter waits for the issuance"
     );
+    let mut published = {
+        let state = cache.inner.lock();
+        state
+            .slots
+            .get(&key)
+            .and_then(|slot| slot.flight.as_ref())
+            .map(|flight| flight.outcome.clone())
+            .expect("a running issuance")
+    };
     held.release();
-    for _ in 0..10 {
-        tokio::task::yield_now().await;
-    }
+    let live = published
+        .wait_for(Option::is_some)
+        .await
+        .map(|outcome| matches!(outcome.as_ref(), Some(FlightOutcome::Token(_))))
+        .expect("the issuance publishes");
+    assert!(live, "the issuance published a live token");
 
-    if invalidate {
-        let forced = request().with_fresh(true);
-        let rejecting = Loader::new(vec![Ok(Loaded::Rejected(RejectionReason::InvalidClient))]);
-        let outcome = call(&cache, &forced, &rejecting).await.unwrap();
-        assert!(matches!(outcome, ClientCredentialsOutcome::Rejected(_)));
-    }
+    // The delivered token expires; a newer live entry is stored meanwhile.
     wall.advance(Duration::from_secs(200));
-    waiter.await
-}
+    let newer = Loader::new(vec![Ok(expiring("t2", HOUR, &wall))]);
+    let stored = call(&cache, &request(), &newer).await.unwrap();
+    assert!(token(&stored) == "t2", "a newer entry is stored");
 
-#[tokio::test(start_paused = true)]
-async fn a_delayed_waiter_falls_back_to_the_replaced_entry_that_still_holds() {
-    let outcome = delayed_waiter_after(false).await.unwrap();
-    assert!(
-        token(&outcome) == "t1",
-        "the credential is the expected one"
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_delayed_waiter_never_falls_back_past_a_later_rejection() {
-    let outcome = delayed_waiter_after(true).await;
+    let outcome = waiter.await;
     assert!(
         matches!(outcome, Err(CanonicalError::ServiceUnavailable { .. })),
-        "{outcome:?}"
+        "the parked waiter gets its failed delivery, not another entry"
     );
 }

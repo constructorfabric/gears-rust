@@ -1,6 +1,6 @@
 #![allow(clippy::expect_used, clippy::panic)]
 //! The S2S token cache against a real token endpoint (SPEC §5): POSTs counted at the `IdP` for
-//! plain, conditional (`after_rejection`) and forced (`fresh`) exchanges, concurrent and
+//! plain, conditional (`replacing`) and forced (`fresh`) exchanges, concurrent and
 //! staggered. Every POST issues a distinct signed token unless a test says otherwise.
 //!
 //! Overlap is established, not timed: the endpoint holds each POST behind a [`Gate`] until the
@@ -23,6 +23,7 @@ use authn_resolver_sdk::{
 use httpmock::prelude::{HttpMockRequest, HttpMockResponse};
 use oidc_authn_plugin::authenticate::OidcAuthNPlugin;
 use oidc_authn_plugin::config::S2sConfig;
+use secrecy::SecretString;
 use serde_json::json;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::PlatformSecurityContext;
@@ -254,7 +255,7 @@ async fn simultaneous_conditional_callers_share_one_post() {
     idp.gate.hold();
 
     let mut calls: Vec<Call> = (0..8)
-        .map(|_| idp.call(plain().after_rejection(a.as_str())))
+        .map(|_| idp.call(plain().replacing(&SecretString::from(a.as_str()))))
         .collect();
     park(&mut calls).await;
     idp.until_posts(2).await;
@@ -283,7 +284,11 @@ async fn staggered_conditional_callers_get_the_current_token_without_posting() {
     let mut tokens = Vec::new();
     for _ in 0..5 {
         tokens.push(token(
-            exchange(&idp.plugin, plain().after_rejection(a.as_str())).await,
+            exchange(
+                &idp.plugin,
+                plain().replacing(&SecretString::from(a.as_str())),
+            )
+            .await,
         ));
     }
 
@@ -370,7 +375,13 @@ async fn the_idp_repeating_the_rejected_token_is_issued_once() {
     let idp = Platform::new(Answer::Same);
     let a = token(exchange(&idp.plugin, plain()).await);
 
-    let again = token(exchange(&idp.plugin, plain().after_rejection(a.as_str())).await);
+    let again = token(
+        exchange(
+            &idp.plugin,
+            plain().replacing(&SecretString::from(a.as_str())),
+        )
+        .await,
+    );
 
     assert_eq!(again, a);
     assert_eq!(idp.posts(), 2);

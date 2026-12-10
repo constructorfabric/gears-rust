@@ -58,7 +58,7 @@ the **plugin** decides how long a given result is safe to reuse (it knows the se
 stateless JWT vs stateful lookup, tokens without an expiry), the **SDK** has its own settings (freshness ceiling,
 limits, S2S tuning), and `expires_at` bounds everything. No layer can extend the lifetime.
 S2S gears obtain tokens through `exchange_client_credentials()`, and the SDK caches that method too,
-refreshing ahead of expiry.
+refreshing ahead of expiry; this works the same whether or not the plugin caches tokens.
 
 Cache levels:
 
@@ -66,10 +66,12 @@ Cache levels:
 |---|---|---|
 | SDK (`CachedAuthNResolver`) | in `AuthNResolverApiRestResolvingClient`: authenticate + exchange | none until #6106: `provides` hands out `LocalClient`, as in `main` |
 | Resolver | none | none |
-| Plugin | its own caches (JWKS, keys, S2S token cache) + `CachePolicy` | same |
+| Plugin | optional caches of its own (OIDC: JWKS, keys, S2S token cache) + `CachePolicy` | same |
 
-Expensive operations are cached by the plugin. Its cache lives in the resolver process and is shared by all gears
-and remote processes. The SDK cache saves the network hop.
+A plugin may cache expensive operations; such a cache lives in the resolver process and is shared by all gears and
+remote processes of that resolver replica (with a remote resolver, the main production topology, it is the only level
+shared across consumer pods). The SDK cache saves the network hop and renews S2S tokens ahead of expiry. A plugin
+with no cache and no background work is valid: the SDK stays correct, only sharing across consumers is lost.
 
 Issues closed:
 
@@ -200,7 +202,8 @@ pub trait AuthNResolverPluginBackend: Send + Sync { /* the same two methods */ }
 | Type | Fields | Notes |
 |---|---|---|
 | `AuthenticationRequest` | `bearer_token: WireSecret`, `fresh: bool` | `new(token)` → `fresh=false`; `.with_fresh(true)`; a missing JSON `fresh` field = `false` |
-| `ClientCredentialsRequest` | `client_id`, `client_secret: WireSecret`, `scopes: Option<ScopeSet>`, `fresh: bool`, `rejected_access_token: Option<WireSecret>` | `None` scopes = IdP defaults; an empty array on the wire is an error (§6.1); `.after_rejection(token)` sets `rejected_access_token` (compare-and-refresh, §4); not part of the cache key |
+| `ClientCredentialsRequest` | `client_id`, `client_secret: WireSecret`, `scopes: Option<ScopeSet>`, `fresh: bool`, `replace_token_sha256: Option<TokenSha256>` | `None` scopes = IdP defaults; an empty array on the wire is an error (§6.1); `.replacing(&token)` sets `replace_token_sha256` to the digest of `token` (compare-and-refresh, §4): "issue a new token if this one is still current"; takes precedence over `fresh`; not part of the cache key |
+| `TokenSha256` | `[u8; 32]` | SHA-256 over the exact bearer bytes (no `Bearer ` prefix, no trimming, no JWT re-encoding), full length, no HMAC, no truncation; wire: exactly 43 canonical unpadded base64url characters (the encoding of DPoP `ath`, RFC 9449 §4.2), decoded strictly (non-canonical trailing bits rejected; a malformed value → `422`, never echoed); redacted `Debug`; never logged (§3, Boundaries) |
 | `AuthenticationOutcome` | `Authenticated(AuthenticationResult)` \| `Rejected(Rejection)` | wire: tag field `outcome` = `authenticated` / `rejected` (§6.1) |
 | `ClientCredentialsOutcome` | `Issued(ClientCredentialsResult)` \| `Rejected(Rejection)` | wire: `outcome` = `issued` / `rejected` |
 | `Rejection` | `reason: RejectionReason` | no diagnostic text |
@@ -235,7 +238,7 @@ for in-process consumers who prefer `?`. That `CanonicalError` never crosses the
 
 S2S helper. A gear that acts as itself (e.g. a background job on behalf of a root tenant) calls
 `exchange_client_credentials()` every time it needs a context and keeps neither the token nor the
-`SecurityContext`: reuse is the job of the SDK cache (remote) and the plugin cache (in-process). To avoid each
+`SecurityContext`: reuse is the job of the SDK cache (remote) and the plugin cache, if the plugin has one (in-process). To avoid each
 gear re-implementing the config section and the call, the SDK provides:
 - `ClientCredentialsConfig` — a config section: `client_id`, `client_secret` (`SecretString`, redacted in `Debug`),
   optional `scopes`; implements `ExpandVars` for both fields (`${VAR}` deployments), skips the secret on serialize;
@@ -245,7 +248,7 @@ gear re-implementing the config section and the call, the SDK provides:
   `async fn security_context(&self) -> Result<SecurityContext, ServiceCredentialsError>` builds the request, calls
   the exchange with `PlatformSecurityContext::outbound_marker()` and returns the context;
   `async fn refreshed_security_context(&self, rejected: &SecurityContext)` asks for a replacement of the rejected
-  bearer (`after_rejection`): it requires a present rejected bearer (none → `NoRejectedBearer`, zero exchanges) and returns the
+  bearer (`.replacing(&rejected bearer)`): it requires a present rejected bearer (none → `NoRejectedBearer`, zero exchanges) and returns the
   context only if its bearer is present and differs from the rejected one; otherwise
   `ServiceCredentialsError::StillRejected`, so the caller does not replay. `ServiceCredentialsError`
   (`#[non_exhaustive]`) keeps `Rejected(Rejection)` — a configuration error here — apart from `Call(CanonicalError)`.
@@ -257,9 +260,10 @@ retry **once**, only for a `401` attributable to the bearer sent on that hop (th
 i.e. before execution), only the failed call and within its original deadline, using
 `refreshed_security_context(&rejected)`; then return the error — never loop. The SDK never replays a call itself.
 A replacement with a different subject or tenant (credential rotation) must be checked by the caller before replay.
-Issuance is bounded by compare-and-refresh (§4, §5), not by time: per resolver process and per SDK cache, at most one
-issuance per rejected token while a distinct successful replacement remains current and reusable; resolver replicas,
-eviction, restart or an ambiguous IdP response can add more. No production call site adopts the retry in this
+Issuance is bounded by compare-and-refresh (§4, §5), not by time: per resolver replica (with a caching plugin) and per
+SDK cache, at most one issuance per replaced token while a distinct successful replacement remains current and
+reusable. Another replica, a plugin without a cache, eviction, restart or an ambiguous IdP response can add more;
+there is no fleet-wide bound (an issuance rate limit is Deferred). No production call site adopts the retry in this
 change: mini-chat's OAGW facade gives no reliable signal that its bearer was rejected, so it keeps today's deferred
 handling; orders does not adopt it either.
 
@@ -279,7 +283,7 @@ Server side (what the resolver answers):
 |---|---|---|
 | Malformed JSON | `InvalidArgument` | `400` |
 | Wrong Content-Type | `InvalidArgument` | `415` |
-| JSON of the wrong shape or type, `scopes: []` (rejected by `ScopeSet` during deserialization) | `InvalidArgument` | `422` |
+| JSON of the wrong shape or type, `scopes: []` (rejected by `ScopeSet` during deserialization), a malformed `replace_token_sha256` | `InvalidArgument` | `422` |
 | Empty `bearer_token` / `client_id` / `client_secret` (domain validation, same on local and REST paths) | `InvalidArgument` | `400` |
 | Calling workload failed authentication (missing/invalid internal token, `MIXED_CREDENTIALS`) | from the middleware | `401` |
 | Body above the limit | `InvalidArgument` | `413` |
@@ -332,7 +336,7 @@ A decorator implementing `AuthNResolverApi` over `Arc<dyn AuthNResolverApi>`.
   directory-resolving client; `consumes` registers it. Each `consumes` creates its own resolving client,
   so every gear in a remote process has its own cache instance.
 - **Where not:**
-  - in-process: `provides` publishes `LocalClient` without a cache (as in `main`); the plugin caches expensive
+  - in-process: `provides` publishes `LocalClient` without a cache (as in `main`); the plugin may cache expensive
     operations (§5). An SDK layer for local binding comes after the decision on
     [#6106 (comment)](https://github.com/constructorfabric/gears-rust/issues/6106#issuecomment-7510242332), see Deferred;
   - on the server: the REST routes are served by a gear-owned `LocalClient` (§6.2); there is no resolver-level cache.
@@ -340,8 +344,10 @@ A decorator implementing `AuthNResolverApi` over `Arc<dyn AuthNResolverApi>`.
   client_secret), Option<ScopeSet>)` with a random key drawn when each cache is built, because a client secret may
   have low entropy.
   Keys and fingerprints are never logged or printed by `Debug`.
-- **Reuse lifetime (intersection rule):** `min(remaining MaxAge from the plugin, expires_at, max_ttl from SDK settings)`;
-  for S2S additionally minus `safety_margin`.
+- **Reuse lifetime (intersection rule):** `min(remaining MaxAge from the plugin, expires_at, max_ttl from SDK settings)`,
+  `MaxAge` and `max_ttl` counted from the start of the RPC. For S2S the margin applies to the expiry only:
+  `min(RPC start + MaxAge, RPC start + max_ttl, expires_at − safety_margin)`; without a known `expires_at` that term
+  is absent. `MaxAge` is the plugin's permission to reuse; the margin keeps a token from expiring in use.
   Time is stored as monotonic + wall clock. `NoStore`, or an unknown expiry without `MaxAge`, is not cached.
   A hit returns `CachePolicy::MaxAge(remaining)`; the client counts the remainder from the start of the RPC.
 - **Delivery check:** a result past its `expires_at` at delivery is never handed out, whether it comes from the
@@ -366,27 +372,37 @@ A decorator implementing `AuthNResolverApi` over `Arc<dyn AuthNResolverApi>`.
   | Kind | Trigger | Passed to the plugin | What callers get meanwhile |
   |---|---|---|---|
   | ordinary | miss | `fresh=false` | wait for the load |
-  | background (S2S only) | the first call inside the 70–80% window of the lifetime (jittered); no timers | `fresh=false`: a plain call, so a token the plugin cache already shares with other consumers is reused; the plugin issues once its own entry is past its refresh point (§5) | the current entry, while it is within every reuse bound |
+  | background (S2S only) | the first call inside the 70–80% window of the lifetime (jittered); no timers | `fresh=false` + `replace_token_sha256` = digest of the current entry's token: a distinct live token the plugin already holds (another consumer's replacement) comes back, otherwise the plugin issues | the current entry, while it is within every reuse bound |
   | forced | `fresh: true` from the caller | `fresh=true` | the current entry is closed for serving immediately; the call waits for the load |
 
-  **Background refresh is a plain call** so that the plugin cache is shared in steady state, not only on a cold
-  start: with a remote resolver (the main production topology) N consumer processes of one resolver replica cause
-  about one issuance per key and refresh cycle, not N. Sending `fresh=true` here would make every consumer issue its
-  own token every cycle. The window is computed from the reuse lifetime observed when the entry was stored (after a
-  plugin hit the client does not know when the token was issued). A result with the same bearer is stored like any
-  other (its deadline never goes past `expires_at`) and the next window is computed from its remaining lifetime:
-  there is no immediate second call and no automatic `fresh=true`. Because the plugin's refresh point (§5) lies inside
-  the same 70–80% window of the plugin entry, such repeats end after a call or two per cycle.
+  **Background refresh asks to replace the token it holds.** It sends the digest of the current token, so the answer
+  does not depend on the plugin's timing: a plugin cache that already holds a newer token returns it, one that still
+  holds the same token issues one replacement shared by concurrent requests for that digest, and a plugin without a
+  cache issues. With a remote resolver (the main production topology) N consumer processes of one resolver replica
+  thus cause about one issuance per key and refresh cycle, not N; a plain call would keep returning the old token, and
+  `fresh=true` would make every consumer issue its own. The window is computed from the reuse lifetime observed when
+  the entry was stored (after a plugin hit the client does not know when the token was issued). Background and
+  conditional (`401`) loads send the same predicate but stay distinct local kinds: during a background load callers
+  keep getting the current entry; a conditional caller waits and checks the returned bearer.
+
+  **No progress.** When a background load returns the same bearer, or a result with no later usable deadline, the
+  result's policy is applied first (a `NoStore` or a shorter `MaxAge` retires or shortens the entry), then the next
+  background attempt is set to the next window and not earlier than `min_backoff` from now. This is not failure
+  backoff: ordinary, `fresh` and conditional calls are not suppressed.
+
+  **Short-lived tokens** (a lifetime comparable to `safety_margin`, e.g. 60s with the 30s default) are a documented
+  degraded mode: a pod whose reuse lifetime comes out empty stores nothing and makes one resolver call per S2S call
+  until the plugin's entry is replaced. Not addressed in V1 (Deferred).
 
   A forced load does not join an ordinary or background load already in flight (either may be completed from the
   plugin cache); it coalesces only with another forced load.
-  **Compare-and-refresh (S2S only).** A request with `rejected_access_token` (after a downstream `401`): if a
-  successful, currently stored entry within every SDK reuse bound (plugin `MaxAge`, `max_ttl`, safety margin, delivery
-  check; `NoStore` never qualifies) holds a present token different from the rejected one, it is returned without a
-  load; otherwise the call is a forced load sent with `fresh = true` and the same `rejected_access_token`. Joining is
+  **Compare-and-refresh (S2S only).** A request with `replace_token_sha256` (after a downstream `401`, through
+  `.replacing(&rejected)`): if a successful, currently stored entry within every SDK reuse bound (plugin `MaxAge`,
+  `max_ttl`, safety margin, delivery check; `NoStore` never qualifies) holds a present token whose digest differs, it
+  is returned without a load; otherwise the call is a conditional load sent with the same digest (`fresh` does not
+  change it: the digest takes precedence). The SDK compares digests; it never keeps the rejected bearer. Joining is
   directional: a conditional caller may join an unconditional (plain `fresh`) load or a background load and then
-  compare the returned bearer (a background load may legitimately return the rejected token; on a match the caller
-  starts its own conditional load); an unconditional caller never joins a conditional load, which the plugin may
+  compare the returned bearer (on a match the caller starts its own conditional load); an unconditional caller never joins a conditional load, which the plugin may
   complete from its cache.
   Conditional callers coalesce only when their rejected tokens match; a caller with a different rejected token
   waits for the in-flight load and then rechecks against its own token (or joins a load known to issue).
@@ -398,7 +414,8 @@ A decorator implementing `AuthNResolverApi` over `Arc<dyn AuthNResolverApi>`.
 - **Failures and rejections (S2S):** rejections and errors are not cached as results. After an error or a rejection
   on a key, jittered exponential backoff applies until `retry_at`. Inside the window:
   - an ordinary or background call with a valid entry gets the entry (fallback only after `ServiceUnavailable` /
-    `DeadlineExceeded`, and only while the entry is within every reuse bound);
+    `DeadlineExceeded`, and only while the entry is within every reuse bound); a conditional (`401`) caller never
+    gets the old entry as a fallback; a `Rejected` on a background load retires the entry;
   - a call without a valid entry gets the last outcome without a new load: the same `Rejected`, or
     `ServiceUnavailable` with `retry_after`. Repeating a `Rejected` for the backoff window is the only negative
     caching, bounded by `max_backoff`;
@@ -416,7 +433,7 @@ A decorator implementing `AuthNResolverApi` over `Arc<dyn AuthNResolverApi>`.
   | `cache.inbound.max_entries` / `max_in_flight` | 10 000 / 256 | memory and protection against a validation stampede |
   | `cache.s2s.max_ttl` | 1h | ceiling for `exchange_client_credentials`; `0` = do not cache |
   | `cache.s2s.max_entries` | 1024 | entries + in-flight loads + backoff records |
-  | `cache.s2s.safety_margin` | 30s | margin before expiry |
+  | `cache.s2s.safety_margin` | 30s | margin before `expires_at` (not subtracted from `MaxAge`) |
   | `cache.s2s.min_backoff` / `max_backoff` | 1s / 60s | behaviour on IdP errors and rejections |
   | `cache.s2s.acquisition_timeout` | 30s | timeout of a single load |
 
@@ -435,11 +452,13 @@ needed because only the plugin knows whether its check sees revocation (stateles
 what lifetime a token without `exp` has, and it can decide per result. There are no tags, no push invalidation,
 no caching of rejections beyond the S2S backoff window, and no keys that include request metadata (see Deferred).
 
-**Rule for plugins (in DESIGN and in the `CachePolicy` docs):** if a plugin allows reusing the result of an
-expensive operation (a network call: introspection, token endpoint), it caches that operation itself. Otherwise
-in-process consumers, which have no SDK cache until #6106, would run the operation on every call while remote
-consumers would not. A hit in the plugin cache returns the remaining lifetime; `fresh` bypasses the plugin cache.
-A plugin may skip caching cheap operations (local JWT validation).
+**Plugins and caching (in DESIGN and in the `CachePolicy` docs).** A plugin may cache results and need not.
+`CachePolicy` is the plugin's permission for the SDK to reuse a result, independent of whether the plugin stores it.
+A plugin without a cache runs the operation on every call that reaches it: in-process consumers have no SDK cache
+until #6106, so an expensive operation (introspection, token endpoint) then runs on every in-process call, while
+remote consumers are bounded by their SDK cache. A plugin that caches returns the remaining lifetime on a hit,
+bypasses its cache for `fresh`, and applies compare-and-refresh for `replace_token_sha256` (below). Renewal ahead of
+expiry is the SDK's job; a plugin needs no background work.
 
 **Caching window vs revocation window (in DESIGN, ADR-0008 and the `fresh` docs).** `MaxAge` bounds how long a
 decision is reused; it does not make a plugin see revocation it cannot see. For a stateless JWT check, a token
@@ -461,19 +480,15 @@ and the SDK S2S ceiling, bounded by the token's expiry.
     of `expires_in`, JWT `exp` and `token_cache.ttl` (`token_client.rs:223`, `authenticate.rs:332`);
   - `expires_at = min(JWT exp, OAuth expires_in)`; `MaxAge` = remaining of the stored deadline; a hit returns the
     remainder (`ExchangedToken::rebase`);
-  - `fresh` bypasses the read. With `rejected_access_token`, the cache returns its validated, live entry (its own
-    deadline and policy only — it cannot know a consumer's SDK limits) when that token is present and differs from the
-    rejected one; otherwise it issues. Concurrent forced issuances for a key share one POST and one outcome, including
-    a failure; an unconditional `fresh` never completes from the cache;
-  - **refresh point for plain calls.** A plain call (`fresh=false`, no `rejected_access_token`) is served from the
-    entry only before its refresh point, 70–80% of the entry's stored lifetime (jittered per entry). Past that point
-    the call issues and replaces the entry; concurrent plain calls for the key share that one POST (a conditional or
-    forced caller may join it under the rules above). If that issuance fails, a plain caller still gets the live entry
-    (it is still valid) and the entry is not removed; repeated attempts are bounded by the existing token-endpoint
-    circuit breaker. This pairs with the SDK background refresh being a plain call (§4): consumers' refreshes reuse
-    one shared replacement instead of each issuing their own;
-  - a confirmed rejection or a final error of a forced load removes exactly the entry
-    it replaced, never a newer one;
+  - a plain call gets any live entry (no refresh point of its own: renewal ahead of expiry comes from the SDK);
+  - `fresh` bypasses the read and always issues; concurrent forced issuances for a key share one POST and one outcome,
+    including a failure;
+  - with `replace_token_sha256` (it takes precedence over `fresh`), under the per-key lock and after lookup by the full
+    credential key: a live entry whose token digest differs is returned (its own deadline and policy only — it cannot
+    know a consumer's SDK limits); an equal digest or no live entry → issue, concurrent requests for the key sharing
+    one POST and one outcome. The IdP may return identical bytes; the caller detects that;
+  - a failed issuance never substitutes the old token: an error (the IdP did not answer or answered garbage) keeps
+    the entry and is returned; a `Rejected` removes exactly the entry it would have replaced, never a newer one;
   - secret fingerprint: FNV-1a → SHA-256, never printed.
 - **OIDC, token endpoint responses** (RFC 6749 §5.1–5.2):
   - the error body is parsed with a size bound; known pairs of status and `error` map to `Rejected`:
@@ -578,8 +593,12 @@ Common to both routes:
 | `client_id` | string | yes | non-empty (`400`) |
 | `client_secret` | string | yes | non-empty (`400`) |
 | `scopes` | string[] | no | absent = IdP default scopes; `[]` → `422`; `ScopeSet` canonicalization and limits |
-| `fresh` | bool | no, `false` | get a new token, bypassing caches (subject to S2S backoff, §4); when `rejected_access_token` is present, compare-and-refresh applies regardless of `fresh` |
-| `rejected_access_token` | string | no | the token a downstream service rejected; the resolver returns a different live token if it has one, otherwise issues (§4); never logged |
+| `fresh` | bool | no, `false` | get a new token, bypassing caches (subject to S2S backoff, §4); when `replace_token_sha256` is present, compare-and-refresh applies regardless of `fresh` |
+| `replace_token_sha256` | string | no | SHA-256 of the token to replace (§2 `TokenSha256`), 43 unpadded base64url characters: the resolver returns a different live token if it has one, otherwise issues (§4, §5); malformed → `422`; never logged or echoed |
+
+This branch replaces `rejected_access_token` with `replace_token_sha256` before the contract ships, in one
+coordinated change: request DTOs ignore unknown fields, so a peer of the other version would treat a conditional
+request as an ordinary one. Mixed versions are not deployed.
 
 ```json
 // 200 — token issued
@@ -753,18 +772,23 @@ hold secrets or fingerprints.
   - error mapping, including `DeadlineExceeded` → `Unavailable` in the bearer adapter;
   - cache on a paused clock: hit/miss, remaining TTL, `expires_at` bounds and the delivery check, `NoStore` with
     coalesced waiters, `Rejected` not cached, single-flight, caller cancellation, ordinary/background/forced
-    transitions (a background load is sent with `fresh=false`; a same-bearer result is stored and the next window
-    is computed from its remaining lifetime, with no immediate second call; a conditional caller that joined a
-    background load and got its rejected token back starts its own conditional load), `fresh` fencing and a late
+    transitions (a background load carries the digest of the current token; no progress — the same bearer, or no
+    later deadline — applies the new policy first, incl. `MaxAge` → `NoStore`, and delays the next attempt to the
+    next window and at least `min_backoff`, without suppressing other calls; a conditional caller that joined a
+    background load and got its rejected token back starts its own conditional load; the old entry is served on a
+    background error, never to a conditional caller; a `Rejected` on a background load retires the entry), `fresh` fencing and a late
     response, backoff (`Rejected` repeated, `ServiceUnavailable` with
     `retry_after`, priority over `fresh`), fallback only on `ServiceUnavailable`/`DeadlineExceeded`, refresh ahead
     of expiry, the shared `max_entries` bound with many keys, a clock jump, a short TTL, a slow RPC, a second secret
-    with the same `client_id`.
+    with the same `client_id`; the S2S reuse lifetime `min(RPC start + MaxAge, RPC start + max_ttl, expires_at −
+    safety_margin)` (60s token with the 30s margin warm and cold, 45s token, a slow RPC, unknown `expires_at`);
+    `TokenSha256`: known-answer wire value, malformed and non-canonical encodings → `422`, absent from diagnostics.
 - **Unit (plugins):** OIDC policy (30s default TTL, 0s, ceiling, exp); only validated tokens enter the token cache;
   JWT `exp` shorter than `expires_in`; an unusable token once, then a good one — the next exchange recovers without
-  waiting for the old TTL; remainder on a token cache hit; `fresh` bypasses the read; refresh point: a plain call
-  before it is a hit, past it issues once for concurrent plain callers and replaces the entry, a failed issuance there
-  returns the live entry without removing it; a forced rejection followed by
+  waiting for the old TTL; remainder on a token cache hit; `fresh` bypasses the read; a plain call gets any live
+  entry; `replace_token_sha256`: an equal digest issues once for concurrent callers, a different digest gets the live
+  entry, the digest wins over `fresh`; a failed issuance returns the error and keeps the entry (no substitution of the
+  old token), a `Rejected` removes exactly that entry; a forced rejection followed by
   an ordinary exchange on the same key; error body parsing (`invalid_client` 400/401, `invalid_scope`,
   `unauthorized_client`, unknown error, oversized body); `token_type` check; granted `scope`; no retry after an
   ambiguous POST; SHA-256 fingerprint; redacted `Debug`; Firebase/static policies and rejections.
@@ -778,10 +802,12 @@ hold secrets or fingerprints.
     S2S fallback, bearer adapter mapping, `access_token` over REST;
   - call counts per hop consumer → resolver → plugin → **token endpoint**: two normal calls = one network call;
     `NoStore` every time; `fresh` reaches the plugin; N concurrent S2S calls = one issuance; background refresh
-    with a cold plugin entry issues a new token (token and deadline differ before and after); two independent SDK
-    caches on one resolver over two refresh cycles: token-endpoint POSTs are about one per cycle, not one per
-    cache, and both caches end each cycle with the same token (a cold-start-only count would not catch a refresh
-    that bypasses the plugin cache);
+    issues a new token (token and deadline differ before and after); staggered SDK caches on one resolver with a
+    held issuance (deterministic, not wall-clock polling): SDK → resolver calls and token-endpoint POSTs counted
+    separately with exact expected values, an ordinary caller completes before the held POST is released, and the
+    caches share one replacement per cycle; the same bearer on two resolver replicas, a different older bearer on
+    replica B, a `401` after SDK eviction or `NoStore`, a definitive rejection during refresh; the SDK against a
+    plugin without a cache returning `MaxAge` and `NoStore`;
   - HTTP surface on the final listener with middleware: `400`/`415`/`422`/`413` (body limit at exactly 64 KiB and
     one byte above, for both operations), `501`, `503`, `no-store` on handler responses; for every documented error,
     the HTTP status, the Problem and the OpenAPI entry are checked separately;
@@ -839,15 +865,17 @@ hold secrets or fingerprints.
    policy does not reach the network once its result is stored (not when the storage was full); after a `NoStore` load completes, the next admitted call starts a new load (callers that joined
    it while in flight share its result); a `fresh` call always runs a forced validation at the plugin — concurrent
    `fresh` calls may share one — except inside the S2S backoff window or when capacity refuses the key before loading;
-   an exchange carrying `rejected_access_token` follows compare-and-refresh instead (a distinct live token is returned
+   an exchange carrying `replace_token_sha256` follows compare-and-refresh instead (a distinct live token is returned
    without issuance, §4). In-process, `provides` hands out `LocalClient` without an SDK cache (behaviour as in `main`);
    REST routes are served by a gear-owned `LocalClient` without a server-side cache.
-4. S2S in the SDK cache: background refresh is a plain call and replaces the token ahead of expiry (counted at the
-   token endpoint; token and deadline change across a cycle); several SDK caches on one resolver share the plugin's
-   replacement, about one issuance per key and cycle rather than one per cache; one load for N concurrent calls,
-   backoff on IdP errors and rejections with the defined behaviour inside the window, fallback only on `ServiceUnavailable`/`DeadlineExceeded` — covered by tests (DoD #5566). The OIDC
-   token cache stores only validated tokens, returns the remaining lifetime on a hit, and past an entry's refresh
-   point issues one shared replacement for plain calls (§5).
+4. S2S in the SDK cache: background refresh carries the digest of the current token and replaces it ahead of expiry
+   (counted at the token endpoint; token and deadline change across a cycle); SDK caches served by one resolver
+   replica share the plugin's replacement, about one issuance per key and cycle rather than one per cache (per
+   replica; no fleet-wide bound); without a plugin cache the SDK stays correct; one load for N concurrent calls,
+   backoff on IdP errors and rejections with the defined behaviour inside the window, fallback only on
+   `ServiceUnavailable`/`DeadlineExceeded` and never to a conditional caller — covered by deterministic tests
+   (DoD #5566). The OIDC token cache stores only validated tokens, returns the remaining lifetime on a hit, applies
+   compare-and-refresh by digest, and never substitutes the old token for a failed issuance (§5).
 5. Both methods work through local and directory-resolved remote binding with equivalent security contexts; integration
    tests cover remote success, rejected credentials, unavailable and slow resolver, unauthorized workload, bearer
    adapter mapping, and the stock bootstrap of an OoP binary without a local resolver (DoD #5521, #5764).
@@ -902,6 +930,10 @@ hold secrets or fingerprints.
   the decision on [#6106 (comment)](https://github.com/constructorfabric/gears-rust/issues/6106#issuecomment-7510242332).
 - Resolver-level cache (shared by gears and replicas), L2 / external store (for example through `ClusterCacheApi`),
   S2S tokens shared between replicas. No contract change.
+- Issuance rate limit at the resolver (per calling workload and in aggregate): compare-and-refresh bounds issuance
+  per replica, not across the fleet.
+- Cold-pod floor for short-lived tokens (§4 degraded mode): after delivering a token it cannot store, the SDK would
+  send that token's digest on the next miss. SDK-only, no contract change.
 - Replacing `deps = [authn_resolver]` with ordering derived from `#[consumes]` (follow-up in #6106).
 - Plugin control of caching beyond `CachePolicy`: push invalidation of revoked tokens across processes,
   caching rejections beyond the S2S backoff window, cache keys that include request metadata (together with #6006).

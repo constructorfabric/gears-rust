@@ -132,6 +132,8 @@ pub struct Counting {
     pub inner: Arc<dyn AuthNResolverPluginBackend>,
     authenticate: std::sync::atomic::AtomicUsize,
     exchange: std::sync::atomic::AtomicUsize,
+    /// The exchange count, announced as each call arrives.
+    exchanged: tokio::sync::watch::Sender<usize>,
 }
 
 impl Counting {
@@ -140,11 +142,24 @@ impl Counting {
             inner,
             authenticate: std::sync::atomic::AtomicUsize::new(0),
             exchange: std::sync::atomic::AtomicUsize::new(0),
+            exchanged: tokio::sync::watch::channel(0).0,
         })
     }
 
     pub fn exchanges(&self) -> usize {
         self.exchange.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Wait until `n` exchanges have reached the backend, as each announces its arrival.
+    pub async fn until_exchanges(&self, n: usize) {
+        let mut exchanged = self.exchanged.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            exchanged.wait_for(|count| *count >= n),
+        )
+        .await
+        .expect("the exchange reaches the backend")
+        .expect("the counter is alive");
     }
 
     pub fn authentications(&self) -> usize {
@@ -169,8 +184,11 @@ impl AuthNResolverPluginBackend for Counting {
         ctx: PlatformSecurityContext,
         req: ClientCredentialsRequest,
     ) -> Result<ClientCredentialsOutcome, CanonicalError> {
-        self.exchange
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let n = self
+            .exchange
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        self.exchanged.send_modify(|count| *count = (*count).max(n));
         self.inner.exchange_client_credentials(ctx, req).await
     }
 }
@@ -517,6 +535,22 @@ pub fn resolving_with_timeout(
     resolving_tuned(directory, tuning, None)
 }
 
+/// A resolving client whose SDK cache reads its clocks `time` ahead of real time.
+pub fn resolving_at(
+    directory: &Arc<Directory>,
+    options: &AuthNClientOptions,
+    time: &authn_resolver_sdk::cache::CacheTime,
+) -> Arc<dyn AuthNResolverApi> {
+    let resolver = Arc::clone(directory) as Arc<dyn EndpointResolver>;
+    let tuning = ClientTuning::default().with_internal_token_provider(Some(internal_token()));
+    Arc::new(
+        AuthNResolverApiRestResolvingClient::with_options_and_time(
+            resolver, GEAR, tuning, options, time,
+        )
+        .expect("valid options"),
+    )
+}
+
 /// The fixed-endpoint (uncached) client on `base_url`.
 pub fn fixed(base_url: &str) -> Arc<dyn AuthNResolverApi> {
     let config = ClientConfig::new(base_url).with_internal_token_provider(Some(internal_token()));
@@ -734,8 +768,8 @@ pub async fn post_raw(
 
 /// A plaintext HTTP proxy in front of a resolver that counts the requests it forwards, per
 /// path: the consumer-to-resolver hop observed apart from the backend's own count.
-/// Requests per path.
-type Counts = Arc<Mutex<HashMap<String, usize>>>;
+/// Requests per path, announced as each request arrives.
+type Counts = Arc<tokio::sync::watch::Sender<HashMap<String, usize>>>;
 
 pub struct CountingProxy {
     pub base_url: String,
@@ -746,12 +780,19 @@ pub struct CountingProxy {
 impl CountingProxy {
     /// Requests forwarded to `path`.
     pub fn requests(&self, path: &str) -> usize {
-        self.requests
-            .lock()
-            .unwrap()
-            .get(path)
-            .copied()
-            .unwrap_or(0)
+        self.requests.borrow().get(path).copied().unwrap_or(0)
+    }
+
+    /// Wait until `n` requests to `path` have arrived, as the proxy announces each.
+    pub async fn until_requests(&self, path: &str, n: usize) {
+        let mut arrived = self.requests.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            arrived.wait_for(|counts| counts.get(path).copied().unwrap_or(0) >= n),
+        )
+        .await
+        .expect("the request reaches the proxy")
+        .expect("the proxy is running");
     }
 }
 
@@ -767,7 +808,7 @@ pub async fn counting_proxy(target: &str) -> CountingProxy {
         .await
         .expect("a free port");
     let base_url = format!("http://{}", listener.local_addr().expect("an address"));
-    let requests: Counts = Arc::default();
+    let requests: Counts = Arc::new(tokio::sync::watch::channel(HashMap::new()).0);
     let state = (target.to_owned(), Arc::clone(&requests));
     let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
         let state = state.clone();
@@ -792,11 +833,7 @@ async fn forward(
     request: axum::extract::Request,
 ) -> axum::response::Response {
     let (parts, body) = request.into_parts();
-    *requests
-        .lock()
-        .unwrap()
-        .entry(parts.uri.path().to_owned())
-        .or_default() += 1;
+    requests.send_modify(|counts| *counts.entry(parts.uri.path().to_owned()).or_default() += 1);
     let bytes = axum::body::to_bytes(body, usize::MAX)
         .await
         .expect("a request body");

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use authn_resolver_sdk::testing::MockAuthNResolver;
 use authn_resolver_sdk::{
     AuthNResolverPluginBackend, AuthNResolverPluginSpecV1, AuthenticationOutcome,
-    AuthenticationResult, CachePolicy, RejectionReason, WireSecurityContext,
+    AuthenticationResult, CachePolicy, RejectionReason, TokenSha256, WireSecurityContext,
 };
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -349,6 +349,46 @@ async fn invalid_requests_are_refused_before_the_plugin() {
     }
     plugin.assert_authenticate_not_called();
     plugin.assert_exchange_not_called();
+}
+
+/// SHA-256 of `abc` in unpadded base64url.
+const ABC_SHA256: &str = "ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0";
+
+#[tokio::test]
+async fn a_malformed_token_digest_is_a_neutral_422() {
+    let plugin = Arc::new(MockAuthNResolver::new());
+    let router = enabled(&plugin).await;
+    let malformed = [
+        format!("{}b", &ABC_SHA256[..42]),
+        format!("{ABC_SHA256}="),
+        ABC_SHA256[..42].to_owned(),
+        ABC_SHA256.replace('-', "+"),
+    ];
+    for digest in malformed {
+        let body =
+            json!({ "client_id": "svc", "client_secret": "x", "replace_token_sha256": digest });
+        let (status, cache, body) = send(&router, json_post(EXCHANGE, &body)).await;
+        assert!(
+            status == StatusCode::UNPROCESSABLE_ENTITY,
+            "a malformed digest got {status}"
+        );
+        assert_eq!(cache.as_deref(), Some("no-store"));
+        assert!(
+            !body.contains(&ABC_SHA256[..20]),
+            "the 422 echoes the digest"
+        );
+    }
+    plugin.assert_exchange_not_called();
+
+    plugin.exchange_returns(Ok(MockAuthNResolver::issued(identity(), "B")));
+    let body =
+        json!({ "client_id": "svc", "client_secret": "x", "replace_token_sha256": ABC_SHA256 });
+    let (status, _, _) = send(&router, json_post(EXCHANGE, &body)).await;
+    assert!(status == StatusCode::OK, "a canonical digest got {status}");
+    assert!(
+        plugin.exchange_calls()[0].replace_token_sha256 == Some(TokenSha256::of("abc")),
+        "the plugin did not get the digest sent"
+    );
 }
 
 /// A JSON body of exactly `size` bytes for `path`, padded inside a string field.

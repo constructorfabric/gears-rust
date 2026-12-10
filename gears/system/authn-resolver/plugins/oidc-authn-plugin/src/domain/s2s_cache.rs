@@ -6,21 +6,22 @@
 //!
 //! A call is one of three kinds, read from the request:
 //!
-//! - **plain** (`fresh = false`, no `rejected_access_token`): served from the
-//!   entry before its refresh point (70–80% of its stored lifetime, jittered per
-//!   entry). Past it the call joins or starts an issuance and the result
-//!   replaces the entry. If that issuance fails (an issued token that is
-//!   unusable or already expired counts as failed), a plain caller gets the
-//!   live entry, which stays stored, and further plain calls are served from
-//!   it without a new issuance for [`REFRESH_RETRY_BACKOFF`];
-//! - **conditional** (`rejected_access_token` set): served from the live entry
-//!   when its token differs from the rejected one; otherwise as forced;
+//! - **plain** (`fresh = false`, no `replace_token_sha256`): served from any
+//!   live entry; there is no refresh point (renewal ahead of expiry is the
+//!   SDK's job). Without one, the call joins or starts an issuance;
+//! - **conditional** (`replace_token_sha256` set, which takes precedence over
+//!   `fresh`): compared under the lock after the lookup by the full key — a
+//!   live entry whose token digest differs is served; an equal digest or no
+//!   live entry joins or starts an issuance. The `IdP` may return identical
+//!   bytes; the caller detects that;
 //! - **forced** (`fresh = true`): never served from the entry.
 //!
 //! One issuance per key runs at a time, in its own task, so a cancelled caller
-//! does not cancel it for the others. A rejection, or the error of an issuance
-//! a forced or conditional caller waits on, removes exactly the entry that
-//! issuance replaces, never a newer one.
+//! does not cancel it for the others, and every caller waiting on it shares
+//! its outcome. A failed issuance never hands out the old token: an error (an
+//! issued token that is unusable or already expired counts as one) is
+//! returned and keeps the entry; a rejection removes exactly the entry that
+//! issuance would replace, never a newer one.
 //!
 //! At most `max_entries` tokens are stored: storing a validated token evicts
 //! the least recently used other entry. An issuance in flight takes no space,
@@ -28,14 +29,12 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::hash::{BuildHasher, RandomState};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use authn_resolver_sdk::{
     CachePolicy, ClientCredentialsOutcome, ClientCredentialsRequest, ClientCredentialsResult,
-    Rejection, RejectionReason, ScopeSet, WireSecret,
+    Rejection, RejectionReason, ScopeSet, TokenSha256,
 };
 use time::UtcDateTime;
 use tokio::sync::watch;
@@ -59,29 +58,6 @@ pub enum Loaded {
     Rejected(RejectionReason),
 }
 
-/// Where the refresh point of an entry lies, as fractions of its lifetime.
-#[derive(Debug, Clone, Copy)]
-pub struct RefreshWindow {
-    pub from: f64,
-    pub to: f64,
-}
-
-impl RefreshWindow {
-    /// The production window, 70–80% of the stored lifetime.
-    pub const DEFAULT: Self = Self {
-        from: 0.70,
-        to: 0.80,
-    };
-
-    fn point(self, lifetime: Duration, seq: u64) -> Duration {
-        // A per-entry draw from std's random hasher keys; no crate needed.
-        let draw = RandomState::new().hash_one(seq) % 1_001;
-        #[allow(clippy::cast_precision_loss)]
-        let fraction = self.from + (self.to - self.from) * (draw as f64 / 1_000.0);
-        lifetime.mul_f64(fraction.clamp(0.0, 1.0))
-    }
-}
-
 /// The cache key: client id, scopes and a SHA-256 of the secret. Never printed.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
@@ -101,15 +77,16 @@ impl CacheKey {
 }
 
 /// The kind of a call (see the module docs).
-pub enum CallKind<'a> {
+#[derive(Clone, Copy)]
+pub enum CallKind {
     Plain,
-    Conditional(&'a WireSecret),
+    Conditional(TokenSha256),
     Forced,
 }
 
-impl<'a> CallKind<'a> {
-    pub fn of(request: &'a ClientCredentialsRequest) -> Self {
-        match (&request.rejected_access_token, request.fresh) {
+impl CallKind {
+    pub fn of(request: &ClientCredentialsRequest) -> Self {
+        match (request.replace_token_sha256, request.fresh) {
             (Some(rejected), _) => Self::Conditional(rejected),
             (None, true) => Self::Forced,
             (None, false) => Self::Plain,
@@ -128,7 +105,6 @@ struct StoredToken {
     /// The credential's own expiry, by the wall clock: a forward wall-clock
     /// correction past it ends the token even before `deadline`.
     expires_at: Option<UtcDateTime>,
-    refresh_at: Instant,
 }
 
 impl StoredToken {
@@ -162,37 +138,21 @@ impl StoredToken {
 
 #[derive(Clone)]
 enum FlightOutcome {
-    /// The token, and the slot's generation right after the issuance
-    /// committed it.
-    Token(Arc<StoredToken>, u64),
+    Token(Arc<StoredToken>),
     Rejected(RejectionReason),
     Failed(CanonicalError),
 }
 
 struct Flight {
     id: u64,
-    /// Set when a forced or conditional caller waits on it: its error then
-    /// removes the entry it replaces.
-    forced: AtomicBool,
     outcome: watch::Receiver<Option<FlightOutcome>>,
 }
-
-/// How long a failed plain refresh keeps serving the live entry before the
-/// next plain call tries again. Bounds repeated replacements of a token the
-/// endpoint keeps answering unusably (the breaker sees those as successes).
-pub const REFRESH_RETRY_BACKOFF: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct Slot {
     entry: Option<Arc<StoredToken>>,
     flight: Option<Arc<Flight>>,
     last_used: Option<Instant>,
-    /// After a failed plain refresh: plain calls are served from the entry
-    /// until then.
-    retry_at: Option<Instant>,
-    /// Changes whenever the entry is stored, removed or evicted, but not when
-    /// it merely expires: fences the fallback of a delayed waiter.
-    generation: u64,
 }
 
 impl Slot {
@@ -212,7 +172,6 @@ pub type WallClock = Arc<dyn Fn() -> UtcDateTime + Send + Sync>;
 struct Inner {
     ttl: Duration,
     max_entries: usize,
-    window: RefreshWindow,
     wall: WallClock,
     state: Mutex<State>,
 }
@@ -236,24 +195,14 @@ impl S2sTokenCache {
     /// A cache keeping each token at most `ttl` (`0` stores nothing) and at
     /// most `max_entries` keys.
     pub fn new(ttl: Duration, max_entries: usize) -> Self {
-        Self::with_window(ttl, max_entries, RefreshWindow::DEFAULT)
+        Self::with_clock(ttl, max_entries, Arc::new(UtcDateTime::now))
     }
 
-    pub fn with_window(ttl: Duration, max_entries: usize, window: RefreshWindow) -> Self {
-        Self::with_clock(ttl, max_entries, window, Arc::new(UtcDateTime::now))
-    }
-
-    pub fn with_clock(
-        ttl: Duration,
-        max_entries: usize,
-        window: RefreshWindow,
-        wall: WallClock,
-    ) -> Self {
+    pub fn with_clock(ttl: Duration, max_entries: usize, wall: WallClock) -> Self {
         Self {
             inner: Arc::new(Inner {
                 ttl,
                 max_entries: max_entries.max(1),
-                window,
                 wall,
                 state: Mutex::new(State {
                     slots: HashMap::new(),
@@ -268,47 +217,39 @@ impl S2sTokenCache {
     ///
     /// # Errors
     ///
-    /// The issuance error, unless a plain caller can be served the live entry.
+    /// The error of the issuance the call waited on.
     pub async fn get<L, F>(
         &self,
         key: CacheKey,
-        kind: CallKind<'_>,
+        kind: CallKind,
         load: L,
     ) -> Result<ClientCredentialsOutcome, CanonicalError>
     where
         L: FnOnce() -> F,
         F: Future<Output = Result<Loaded, CanonicalError>> + Send + 'static,
     {
-        let plain = matches!(kind, CallKind::Plain);
         let flight = {
             let now = Instant::now();
             let wall = (self.inner.wall)();
             let mut state = self.inner.lock();
             let slot = Inner::slot(&mut state, &key, now, wall);
-            let retry_at = slot.retry_at;
             if let Some(entry) = slot.entry.as_ref() {
                 let served = match kind {
-                    CallKind::Plain => {
-                        now < entry.refresh_at || retry_at.is_some_and(|at| now < at)
-                    }
-                    CallKind::Conditional(rejected) => entry
+                    CallKind::Plain => true,
+                    CallKind::Conditional(replace) => entry
                         .result
                         .access_token
                         .as_ref()
-                        .is_some_and(|token| !token.same_as(rejected)),
+                        .is_some_and(|token| TokenSha256::of(token.expose_secret()) != replace),
                     CallKind::Forced => false,
                 };
                 if served && let Some(answer) = entry.answer(now, wall) {
                     return Ok(answer);
                 }
             }
-            // What a plain caller falls back to if the issuance it waits on
-            // delivers a token that expired before it resumed.
-            let fallback = slot.entry.clone();
-            let flight = if let Some(flight) = &slot.flight {
-                if !plain {
-                    flight.forced.store(true, Ordering::Release);
-                }
+            // Every issuance issues a new token, so any running one serves
+            // every kind of caller that got this far.
+            if let Some(flight) = &slot.flight {
                 Arc::clone(flight)
             } else {
                 let (tx, rx) = watch::channel(None);
@@ -316,11 +257,7 @@ impl S2sTokenCache {
                 state.next_seq += 1;
                 let slot = Inner::slot(&mut state, &key, now, wall);
                 let replaces = slot.entry.as_ref().map(|entry| entry.seq);
-                let flight = Arc::new(Flight {
-                    id,
-                    forced: AtomicBool::new(!plain),
-                    outcome: rx,
-                });
+                let flight = Arc::new(Flight { id, outcome: rx });
                 slot.flight = Some(Arc::clone(&flight));
                 drop(state);
                 let work = load();
@@ -347,10 +284,8 @@ impl S2sTokenCache {
                     .in_current_span(),
                 );
                 flight
-            };
-            (flight, fallback)
+            }
         };
-        let (flight, fallback) = flight;
 
         let mut outcome = flight.outcome.clone();
         let outcome = match outcome.wait_for(Option::is_some).await {
@@ -358,39 +293,20 @@ impl S2sTokenCache {
             // The task ended without an outcome: it panicked.
             Err(_) => None,
         };
-        let now = Instant::now();
-        let wall = (self.inner.wall)();
-        let error = match outcome {
-            Some(FlightOutcome::Token(token, generation)) => {
-                if let Some(answer) = token.answer(now, wall) {
-                    return Ok(answer);
-                }
-                // This waiter resumed after the token expired: the entry it
-                // replaced may still hold, unless the slot changed since (a
-                // rejection, a forced failure, an eviction, a newer token).
-                if plain
-                    && self.inner.unchanged_since(&key, generation)
-                    && let Some(answer) = fallback.and_then(|entry| entry.answer(now, wall))
-                {
-                    return Ok(answer);
-                }
-                expired_before_delivery()
-            }
+        match outcome {
+            // A waiter that resumed after the token expired gets an error,
+            // never the entry that token replaced.
+            Some(FlightOutcome::Token(token)) => token
+                .answer(Instant::now(), (self.inner.wall)())
+                .ok_or_else(expired_before_delivery),
             Some(FlightOutcome::Rejected(reason)) => {
-                return Ok(ClientCredentialsOutcome::Rejected(Rejection::new(reason)));
+                Ok(ClientCredentialsOutcome::Rejected(Rejection::new(reason)))
             }
-            Some(FlightOutcome::Failed(error)) => error,
-            None => CanonicalError::internal("the S2S token issuance did not complete").create(),
-        };
-        if plain
-            && let Some(answer) = self
-                .inner
-                .live_entry(&key)
-                .and_then(|entry| entry.answer(now, wall))
-        {
-            return Ok(answer);
+            Some(FlightOutcome::Failed(error)) => Err(error),
+            None => {
+                Err(CanonicalError::internal("the S2S token issuance did not complete").create())
+            }
         }
-        Err(error)
     }
 }
 
@@ -429,11 +345,6 @@ impl Inner {
         slot
     }
 
-    fn live_entry(&self, key: &CacheKey) -> Option<Arc<StoredToken>> {
-        let state = self.lock();
-        state.slots.get(key).and_then(|slot| slot.entry.clone())
-    }
-
     /// Keep at most `max_entries` stored tokens: concurrent issuances for
     /// distinct keys may each store one. Evicts the least recently used other
     /// keys' entries.
@@ -460,11 +371,8 @@ impl Inner {
                 max_entries = self.max_entries,
                 "S2S token cache at capacity, evicting least-recently-used entry"
             );
-            let generation = state.next_seq;
-            state.next_seq += 1;
             if let Some(slot) = state.slots.get_mut(&oldest) {
                 slot.entry = None;
-                slot.generation = generation;
                 if slot.is_empty() {
                     state.slots.remove(&oldest);
                 }
@@ -485,7 +393,6 @@ impl Inner {
         let mut state = self.lock();
         let seq = state.next_seq;
         state.next_seq += 1;
-        let forced = flight.forced.load(Ordering::Acquire);
         let outcome = match result {
             Ok(Loaded::Issued(issued)) => {
                 let lifetime = issued.valid_for.min(self.ttl);
@@ -498,36 +405,26 @@ impl Inner {
                     stored,
                     deadline: now + lifetime,
                     expires_at,
-                    refresh_at: now + self.window.point(lifetime, seq),
                 });
                 if token.is_live(now, wall) {
                     if stored {
                         let slot = Self::slot(&mut state, key, now, wall);
                         slot.entry = Some(Arc::clone(&token));
-                        slot.retry_at = None;
-                        slot.generation = seq;
                         self.trim(&mut state, key);
                     }
-                    let generation = state.slots.get(key).map_or(seq, |slot| slot.generation);
-                    FlightOutcome::Token(token, generation)
+                    FlightOutcome::Token(token)
                 } else {
                     // Expired by either clock before it could be committed:
                     // a failed load, which never displaces a live entry.
-                    Self::failed(
-                        &mut state,
-                        key,
-                        forced,
-                        replaces,
-                        now,
-                        expired_before_delivery(),
-                    )
+                    FlightOutcome::Failed(expired_before_delivery())
                 }
             }
             Ok(Loaded::Rejected(reason)) => {
                 Self::remove_replaced(&mut state, key, replaces);
                 FlightOutcome::Rejected(reason)
             }
-            Err(error) => Self::failed(&mut state, key, forced, replaces, now, error),
+            // An error keeps the entry: it is returned, never substituted.
+            Err(error) => FlightOutcome::Failed(error),
         };
         if let Some(slot) = state.slots.get_mut(key) {
             if slot
@@ -544,43 +441,14 @@ impl Inner {
         outcome
     }
 
-    /// A failed issuance: a forced one removes the entry it replaces; a plain
-    /// one leaves it and holds further plain refreshes off for the backoff.
-    fn failed(
-        state: &mut State,
-        key: &CacheKey,
-        forced: bool,
-        replaces: Option<u64>,
-        now: Instant,
-        error: CanonicalError,
-    ) -> FlightOutcome {
-        if forced {
-            Self::remove_replaced(state, key, replaces);
-        } else if let Some(slot) = state.slots.get_mut(key)
-            && slot.entry.is_some()
-        {
-            slot.retry_at = Some(now + REFRESH_RETRY_BACKOFF);
-        }
-        FlightOutcome::Failed(error)
-    }
-
+    /// Remove the entry `replaces` if it is still the stored one.
     fn remove_replaced(state: &mut State, key: &CacheKey, replaces: Option<u64>) {
-        let generation = state.next_seq;
-        state.next_seq += 1;
         if let Some(slot) = state.slots.get_mut(key)
+            && replaces.is_some()
             && slot.entry.as_ref().map(|entry| entry.seq) == replaces
         {
             slot.entry = None;
-            slot.generation = generation;
         }
-    }
-
-    /// Whether the slot for `key` is still at `generation`.
-    fn unchanged_since(&self, key: &CacheKey, generation: u64) -> bool {
-        self.lock()
-            .slots
-            .get(key)
-            .is_some_and(|slot| slot.generation == generation)
     }
 }
 

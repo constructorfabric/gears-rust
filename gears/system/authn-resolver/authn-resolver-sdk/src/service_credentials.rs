@@ -211,9 +211,7 @@ impl ServiceCredentials {
         let rejected_bearer = rejected
             .bearer_token()
             .ok_or(ServiceCredentialsError::NoRejectedBearer)?;
-        let request = self
-            .request()
-            .after_rejection(WireSecret::from(rejected_bearer.clone()));
+        let request = self.request().replacing(rejected_bearer);
         let replacement = self.exchange(request).await?;
         match replacement.bearer_token() {
             Some(bearer)

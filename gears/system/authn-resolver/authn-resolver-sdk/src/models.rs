@@ -106,6 +106,70 @@ impl<'de> Deserialize<'de> for WireSecret {
     }
 }
 
+/// SHA-256 of an access token's exact bytes (no `Bearer ` prefix, no
+/// trimming, no re-encoding), for comparing tokens without sending them.
+///
+/// Wire form: exactly 43 canonical unpadded base64url characters (the encoding
+/// of `DPoP` `ath`, RFC 9449 §4.2), decoded strictly; a malformed value is
+/// refused without being echoed. `Debug` prints `TokenSha256([REDACTED])`;
+/// never log a digest. Equality is compared in constant time.
+#[derive(Clone, Copy)]
+pub struct TokenSha256([u8; 32]);
+
+impl TokenSha256 {
+    /// Length of the wire form.
+    const WIRE_LEN: usize = 43;
+
+    /// The digest of `token`, taken over its exact bytes.
+    #[must_use]
+    pub fn of(token: &str) -> Self {
+        Self(toolkit_security::crypto::hash::Sha256::digest(
+            token.as_bytes(),
+        ))
+    }
+}
+
+impl PartialEq for TokenSha256 {
+    fn eq(&self, other: &Self) -> bool {
+        toolkit_security::crypto::constant_time_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for TokenSha256 {}
+
+impl fmt::Debug for TokenSha256 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TokenSha256([REDACTED])")
+    }
+}
+
+impl Serialize for TokenSha256 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use base64::Engine as _;
+        serializer.serialize_str(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for TokenSha256 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use base64::Engine as _;
+        // Fixed messages: the value is never echoed.
+        let malformed =
+            || serde::de::Error::custom("expected 43 unpadded base64url characters (SHA-256)");
+        let text = String::deserialize(deserializer).map_err(|_| malformed())?;
+        if text.len() != Self::WIRE_LEN {
+            return Err(malformed());
+        }
+        // The engine refuses padding and non-zero unused trailing bits.
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(text.as_bytes())
+            .map_err(|_| malformed())?;
+        <[u8; 32]>::try_from(bytes.as_slice())
+            .map(Self)
+            .map_err(|_| malformed())
+    }
+}
+
 /// Request to validate a bearer token. `Debug` omits the token.
 #[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[non_exhaustive]
@@ -150,7 +214,7 @@ impl fmt::Debug for AuthenticationRequest {
 }
 
 /// Request to exchange `OAuth2` client credentials (`client_credentials`
-/// grant). `Debug` omits the secret and the rejected token.
+/// grant). `Debug` omits the secret and the digest.
 #[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[non_exhaustive]
 pub struct ClientCredentialsRequest {
@@ -165,17 +229,24 @@ pub struct ClientCredentialsRequest {
     #[schema(value_type = Option<Vec<String>>, min_items = 1)]
     pub scopes: Option<ScopeSet>,
     /// Obtain a new token, bypassing caches (subject to the SDK's S2S backoff).
-    /// When [`Self::rejected_access_token`] is set, compare-and-refresh applies
-    /// regardless of this flag.
+    /// [`Self::replace_token_sha256`] takes precedence over this flag.
     #[serde(default)]
     #[schema(default = false)]
     pub fresh: bool,
-    /// The token a downstream service rejected: the resolver returns a
-    /// different live token when it holds one, and issues otherwise. Never
-    /// logged; not part of any cache key.
+    /// Compare-and-refresh: "issue a new token if this one is still current".
+    /// The digest of the token to replace (one a downstream service rejected,
+    /// or the one the SDK is renewing): a distinct live token is returned when
+    /// one is held, otherwise one is issued (the `IdP` may return identical
+    /// bytes). Takes precedence over [`Self::fresh`]; not part of any cache
+    /// key; never logged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = Option<String>)]
-    pub rejected_access_token: Option<WireSecret>,
+    #[schema(
+        value_type = Option<String>,
+        min_length = 43,
+        max_length = 43,
+        pattern = "^[A-Za-z0-9_-]{43}$"
+    )]
+    pub replace_token_sha256: Option<TokenSha256>,
 }
 
 impl ClientCredentialsRequest {
@@ -187,7 +258,7 @@ impl ClientCredentialsRequest {
             client_secret: client_secret.into(),
             scopes: None,
             fresh: false,
-            rejected_access_token: None,
+            replace_token_sha256: None,
         }
     }
 
@@ -205,12 +276,13 @@ impl ClientCredentialsRequest {
         self
     }
 
-    /// Ask for a replacement of `rejected`, a token a downstream service
-    /// refused (compare-and-refresh): a different live token comes back if one
-    /// is held, otherwise a new one is issued.
+    /// Ask for a replacement of `token` (compare-and-refresh), e.g. one a
+    /// downstream service refused: a different live token comes back if one
+    /// is held, otherwise a new one is issued. Sends only the digest of the
+    /// exact bytes of `token`, never the token.
     #[must_use]
-    pub fn after_rejection(mut self, rejected: impl Into<WireSecret>) -> Self {
-        self.rejected_access_token = Some(rejected.into());
+    pub fn replacing(mut self, token: &SecretString) -> Self {
+        self.replace_token_sha256 = Some(TokenSha256::of(token.expose_secret()));
         self
     }
 }
@@ -222,10 +294,7 @@ impl fmt::Debug for ClientCredentialsRequest {
             .field("client_secret", &self.client_secret)
             .field("scopes", &self.scopes)
             .field("fresh", &self.fresh)
-            .field(
-                "rejected_access_token",
-                &self.rejected_access_token.as_ref().map(|_| "[REDACTED]"),
-            )
+            .field("replace_token_sha256", &self.replace_token_sha256)
             .finish_non_exhaustive()
     }
 }
@@ -237,12 +306,15 @@ impl fmt::Debug for ClientCredentialsRequest {
 /// lives. Every layer above may shorten the reuse but never extend it, and
 /// `expires_at` bounds it in any case.
 ///
-/// **Rule for plugins:** if a plugin allows reusing the result of an expensive
-/// operation (a network call: introspection, a token endpoint), it caches that
-/// operation itself and returns the *remaining* lifetime on a hit. In-process
-/// consumers have no SDK cache, so a plugin that relied on one would run the
-/// operation on every call. Cheap operations (local JWT validation) may skip
-/// caching. `fresh` requests bypass the plugin's cache.
+/// **Plugins and caching.** A `CachePolicy` is the plugin's permission for the
+/// SDK to reuse a result, independent of whether the plugin stores it. A plugin
+/// may cache and need not: without a cache it runs the operation on every call
+/// that reaches it, and in-process consumers have no SDK cache, so an expensive
+/// operation (introspection, a token endpoint) then runs on every in-process
+/// call. A plugin that caches returns the *remaining* lifetime on a hit,
+/// bypasses its cache for `fresh`, and applies compare-and-refresh for
+/// [`ClientCredentialsRequest::replace_token_sha256`]. Renewal ahead of expiry
+/// is the SDK's job; a plugin needs no background work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "ReadCachePolicy", into = "WireCachePolicy")]
 #[non_exhaustive]

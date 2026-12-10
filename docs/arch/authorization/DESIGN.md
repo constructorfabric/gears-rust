@@ -419,14 +419,14 @@ pub trait AuthNResolverApi: Send + Sync {
 
 **The effective bearer.** An `authenticate` result may carry an `access_token` (a plugin that exchanges the presented credential); the resulting `SecurityContext` then carries that token as its bearer, otherwise the presented one. A gateway forwarding the request sends exactly that one bearer upstream.
 
-**`fresh`.** `AuthenticationRequest::with_fresh(true)` re-runs the validation, bypassing result reuse in the SDK and the plugin (used by step-up). It re-runs validation under the plugin's own discovery/JWKS policy and is not an online revocation check. On an exchange, `fresh` bypasses result reuse: the OIDC plugin makes an issuance attempt (concurrent callers may share it, and the IdP may return the same token bytes); it does not promise a different token. A request carrying `rejected_access_token` uses compare-and-refresh whether or not `fresh` is set.
+**`fresh`.** `AuthenticationRequest::with_fresh(true)` re-runs the validation, bypassing result reuse in the SDK and the plugin (used by step-up). It re-runs validation under the plugin's own discovery/JWKS policy and is not an online revocation check. On an exchange, `fresh` bypasses result reuse: the OIDC plugin makes an issuance attempt (concurrent callers may share it, and the IdP may return the same token bytes); it does not promise a different token. A request carrying `replace_token_sha256` (the SHA-256 digest of a token a downstream service refused, set by `.replacing(&token)`; the bearer itself never travels) uses compare-and-refresh, which takes precedence over `fresh`.
 
 #### Caching and the revocation window
 
 Result reuse is bounded by the plugin: every result carries a `CachePolicy` (`no-store`, or `max-age` measured from when the plugin produced it).
 
 - **Inbound (`authenticate`).** The OIDC plugin validates every call it receives; it does not store results. Each success reports how long the caller may reuse it: at most `jwt.authenticate_result_cache_ttl` (default 30 s, at most 300 s, `0s` = `no-store`) and never past the token's `exp`. In process nothing reuses it; an out-of-process consumer's SDK cache may. The static and Firebase plugins answer `no-store`.
-- **S2S (`exchange_client_credentials`).** The OIDC plugin stores issued tokens and serves them until their refresh point (70–80% of the stored lifetime), never past their own expiry.
+- **S2S (`exchange_client_credentials`).** The OIDC plugin stores issued tokens and serves any live one, never past its own expiry; it has no refresh point of its own. Renewal ahead of expiry comes from the SDK's background refresh by digest ([AuthN Caching and Topologies](#authn-caching-and-topologies)).
 
 Caching changes how long a **result** is reused, not when a token stops working: a plugin that validates JWTs locally accepts a token until its `exp`, whether or not results are cached, and `fresh` is not an online revocation check. Revocation before `exp` depends on the IdP (short-lived tokens, introspection by a plugin that supports it). The reuse allowance is not a bound on detecting a removed signing key either: validation uses the plugin's JWKS cache, including bounded stale keys while the IdP is unreachable, and a result produced just before a key's removal stays reusable for its `max-age`, capped by the token's `exp`. A stateful check (such as step-up) passes `fresh = true` to avoid result reuse.
 
@@ -623,14 +623,34 @@ timed-out resolver is `503` to the caller, never `401` and never anonymous.
 
 The plugin's caches live in the resolver process and are shared by every gear and remote process; the SDK cache saves
 the network hop. A result is reused until the earliest of the plugin's `MaxAge`, the SDK's `max_ttl` and the
-identity's `expires_at`; no layer extends it. S2S results are also refreshed ahead of expiry, with jitter and
-single-flight. Only the plugin controls caching, through `CachePolicy` (`NoStore` or `MaxAge`): it alone knows whether
-its check can see revocation and what lifetime a token without an expiry has.
+identity's `expires_at` (for S2S, minus the SDK `safety_margin`, which applies to the expiry only); no layer extends
+it. Only the plugin controls caching, through `CachePolicy` (`NoStore` or `MaxAge`): it alone knows whether its check
+can see revocation and what lifetime a token without an expiry has.
 
-**Rule for plugins.** A plugin that allows reuse of an expensive operation's result (a network call: introspection, a
-token endpoint) caches that operation itself; otherwise in-process consumers, which have no SDK cache, would repeat it on
-every call. A hit in the plugin cache returns the remaining lifetime, and `fresh` bypasses it. Cheap operations (local
-JWT validation) need no plugin cache.
+**Plugins and caching.** A plugin may cache results and need not. `CachePolicy` is the plugin's permission for the SDK
+to reuse a result, independent of whether the plugin stores it. A plugin without a cache runs the operation on every
+call that reaches it: in-process consumers have no SDK cache, so an expensive operation (introspection, a token
+endpoint) then runs on every in-process call, while remote consumers are bounded by their SDK cache. A plugin that
+caches returns the remaining lifetime on a hit, bypasses its cache for `fresh`, and applies compare-and-refresh for
+`replace_token_sha256`: a live token whose digest differs is returned, otherwise one replacement is issued and shared
+by concurrent requests. A failed issuance never hands out the old token. Renewal ahead of expiry is the SDK's job; a
+plugin needs no background work. Cheap operations (local JWT validation) need no plugin cache.
+
+**S2S refresh by digest.** The SDK refreshes an S2S token in the background at the first call past a jittered 70–80%
+point of its reuse lifetime, sending the digest of the token it holds; callers keep the current token meanwhile. A
+plugin cache that already holds a newer token (another consumer's replacement) returns it; one that still holds the
+same token issues one replacement shared by concurrent requests for that digest; a plugin without a cache issues. The
+same predicate serves a downstream `401` (`ServiceCredentials::refreshed_security_context`). The guarantee is **per
+resolver replica** and holds while the replica's replacement stays current and reusable: the consumers of one replica
+then cause about one issuance per key and refresh cycle. It is not a bound: if the IdP returns the same bytes, a POST's
+outcome is ambiguous, or the replica's cache evicts or retires the replacement, the same digest can cause another
+issuance there. There is **no fleet-wide bound**: each replica has its own plugin cache, so replicas holding the same
+token each issue their own replacement, and a replica holding a different (older) live token answers a `401` on a
+newer one with its own. If the background call returns the same
+token, or no later usable deadline, its policy applies first and the next background attempt waits at least
+`min_backoff`; other calls are not held back. **Short-lived tokens** (a lifetime comparable to `safety_margin`, e.g.
+60 s with the 30 s default) are a degraded mode: a consumer whose reuse lifetime comes out empty stores nothing and
+makes one resolver call per S2S call until the plugin's entry is replaced.
 
 **Caching window vs revocation window.** `MaxAge` bounds how long a decision is reused; it does not make a plugin see
 revocation it cannot see. For a stateless JWT check, a token revoked at the IdP keeps passing until `exp` while its key
@@ -1918,8 +1938,8 @@ These questions require further design work.
     - **Cache identity** — the SDK keys S2S results by `client_id`, scopes and an HMAC of the secret under a key random per cache; the OIDC plugin by `client_id`, scopes and a SHA-256 of the secret. Neither stores or prints the secret.
     - **`expires_at`** — shipped on the wire identity and on `SecurityContext`.
     - **Cached provider** — `ServiceCredentials` (SDK) over the remote client's cache, with refresh ahead of expiry, jitter, single-flight and backoff; no separate wrapper type.
-    - **Plugin-level caching** — required for expensive operations (the rule above).
-    - **Invalidation** — expiry-based; a rotated secret is a new key, and a downstream `401` triggers compare-and-refresh (`rejected_access_token`), which returns a different token or reports that none is available.
+    - **Plugin-level caching** — optional; `CachePolicy` is permission for the SDK to reuse a result (see Plugins and caching above).
+    - **Invalidation** — expiry-based; a rotated secret is a new key, and a downstream `401` triggers compare-and-refresh (`replace_token_sha256`, the digest of the refused token), which returns a different token or reports that none is available.
 
 10. **Mandatory enforcement of returned constraints** - The SDK `PolicyEnforcer` always compiles returned constraints, but nothing forces a PEP to use the result. Decision-only gates drop the compiled `AccessScope` and treat a conditional permit as a plain yes (for example event-broker's gates, OAGW proxy calls and the mini-chat catalog), and direct callers of `AuthZResolverApi::evaluate` need not compile constraints at all. Should the platform require every PEP to compile returned constraints and to verify that the target satisfies the full `AccessScope`, or explicitly allow gates that touch no rows to ignore it? The answer also decides whether `permit_on_first_permit` can be added to batch evaluation, which is deferred because the PDP would stop on a permit before the PEP knows whether its constraints cover the target.
 

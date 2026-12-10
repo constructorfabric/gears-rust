@@ -110,5 +110,6 @@ s2s_oauth:
   token_cache:
     ttl: 300s                         # a token is stored until min(expires_in, JWT exp, this value)
     max_entries: 100                  # LRU eviction on overflow
-  # Plain calls are served from the stored token until its refresh point (70-80% of its stored
-  # lifetime); past it one shared issuance replaces it. The secret is sent as `client_secret_post`.
+  # Plain calls are served from any live stored token; renewal ahead of expiry comes from the
+  # SDK's background refresh, which asks to replace the token by its digest. The secret is sent
+  # as `client_secret_post`.
