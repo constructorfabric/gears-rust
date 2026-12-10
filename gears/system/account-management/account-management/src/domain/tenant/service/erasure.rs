@@ -30,8 +30,8 @@ impl<R: TenantRepo> TenantService<R> {
     /// tenant's id, then deliver
     /// [`PrincipalLifecycleEvent::TenantErased`] to every registered
     /// principal-lifecycle hook. Status, `deleted_at` and the retention
-    /// timer are unchanged; the tenant is hard-deleted when its window
-    /// ends, exactly as without the erasure.
+    /// timer are unchanged; when the window ends, the hard delete first
+    /// delivers `TenantErased` again and waits for every hook to take it.
     ///
     /// Idempotent end to end: erasing an erased tenant writes nothing
     /// and delivers the event again, so a client that saw a hook failure

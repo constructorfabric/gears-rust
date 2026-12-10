@@ -1690,35 +1690,51 @@ impl TenantFacade {
     /// without authentication. A realm that is absent, or that does not
     /// carry this tenant's ownership marker, is left alone: the `shared`
     /// and `adopted` bindings write no display name from the tenant name.
-    /// Idempotent, and bounded by `provision_timeout_ms` like the sagas.
+    ///
+    /// The update writes back the representation just read with only
+    /// `displayName` changed: Keycloak resets some settings that a partial
+    /// representation leaves out (the OAuth 2.0 device-flow lifespan and
+    /// polling interval, for one). Emits `realm.name_erased` on success,
+    /// whether or not a realm was updated. Idempotent, and bounded by
+    /// `provision_timeout_ms` like the sagas.
     ///
     /// # Errors
     ///
     /// * [`PluginError::BootstrapPermsMissing`] when Keycloak answers 403.
-    /// * [`PluginError::KcRest`] on any other failed probe or update,
+    /// * [`PluginError::KcRest`] on any other failed read or update,
     ///   including a timeout ([`KcStatusKind::Timeout`]).
-    pub async fn erase_realm_display_name(&self, tenant_id: Uuid) -> Result<(), PluginError> {
+    pub async fn erase_realm_display_name(
+        &self,
+        actor: &SecurityContext,
+        tenant_id: Uuid,
+    ) -> Result<(), PluginError> {
         let realm_name = format!("realm-{tenant_id}");
         let realm = realm_name.as_str();
         let erase = async {
-            let probe = self
+            let owned = self
                 .kc_factory
                 .with_reactive_401_bootstrap(|bootstrap| async move {
-                    self.probe_realm(&bootstrap, realm, tenant_id).await
+                    self.read_owned_realm(&bootstrap, realm, tenant_id).await
                 })
                 .await?;
-            if probe != RealmProbe::OwnedByUs {
-                return Ok(());
-            }
+            let Some(mut representation) = owned else {
+                return Ok(false);
+            };
+            representation.insert(
+                "displayName".into(),
+                serde_json::Value::String(tenant_id.to_string()),
+            );
+            let payload = serde_json::Value::Object(representation);
+            let payload = &payload;
             self.kc_factory
                 .with_reactive_401_bootstrap(|bootstrap| async move {
-                    self.put_realm_display_name(&bootstrap, realm, tenant_id)
-                        .await
+                    self.put_realm(&bootstrap, realm, payload).await
                 })
-                .await
+                .await?;
+            Ok(true)
         };
         let timeout = std::time::Duration::from_millis(self.cfg.provision_timeout_ms);
-        tokio::time::timeout(timeout, erase)
+        let updated = tokio::time::timeout(timeout, erase)
             .await
             .unwrap_or_else(|_elapsed| {
                 Err(PluginError::KcRest {
@@ -1730,27 +1746,71 @@ impl TenantFacade {
                         self.cfg.provision_timeout_ms
                     ),
                 })
-            })
+            })?;
+        audit::emit_realm_name_erased(actor, tenant_id, realm, updated);
+        Ok(())
     }
 
-    /// `PUT /admin/realms/{realm}` with only `displayName`, set to the
-    /// tenant id: Keycloak updates the fields a partial representation
-    /// carries and leaves the rest. A 404 means the realm went after the
-    /// probe, which leaves nothing holding the name.
-    async fn put_realm_display_name(
+    /// `GET /admin/realms/{realm}`: the realm representation when the
+    /// realm carries `tenant_id`'s ownership marker, `None` when it is
+    /// absent (404) or not ours. 403 →
+    /// [`PluginError::BootstrapPermsMissing`]; any other non-2xx →
+    /// [`PluginError::KcRest`].
+    async fn read_owned_realm(
         &self,
         bootstrap: &KcAdminClient,
         realm_name: &str,
         tenant_id: Uuid,
+    ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, PluginError> {
+        let url = format!(
+            "{}admin/realms/{}",
+            self.kc_factory.base_url_str(),
+            encode_component(realm_name),
+        );
+        let (status, body) = bootstrap
+            .raw_request("GET", &url, None, "/admin/realms/{realm}")
+            .await?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if status == 403 {
+            return Err(PluginError::BootstrapPermsMissing {
+                realm: realm_name.into(),
+            });
+        }
+        if !(200..=299).contains(&status) {
+            return Err(PluginError::KcRest {
+                method: "GET",
+                path_template: "/admin/realms/{realm}".into(),
+                status: KcStatusKind::Http(status),
+                body_first_2kb: truncate_2kb(&body),
+            });
+        }
+        if realm_owner_tenant_id(&body) != Some(tenant_id) {
+            return Ok(None);
+        }
+        // The marker was read from this body, so it parses as an object.
+        match serde_json::from_str(&body) {
+            Ok(serde_json::Value::Object(map)) => Ok(Some(map)),
+            _ => Ok(None),
+        }
+    }
+
+    /// `PUT /admin/realms/{realm}` with `payload`. A 404 means the realm
+    /// went after it was read, which leaves nothing holding the name.
+    async fn put_realm(
+        &self,
+        bootstrap: &KcAdminClient,
+        realm_name: &str,
+        payload: &serde_json::Value,
     ) -> Result<(), PluginError> {
         let url = format!(
             "{}admin/realms/{}",
             self.kc_factory.base_url_str(),
             encode_component(realm_name),
         );
-        let payload = serde_json::json!({ "displayName": tenant_id.to_string() });
         let (status, body) = bootstrap
-            .raw_request("PUT", &url, Some(&payload), "/admin/realms/{realm}")
+            .raw_request("PUT", &url, Some(payload), "/admin/realms/{realm}")
             .await?;
         if (200..=299).contains(&status) || status == 404 {
             Ok(())

@@ -108,7 +108,7 @@ use crate::domain::tenant::context::TenantContext;
 use crate::domain::tenant::hooks::TenantHardDeleteHook;
 use crate::domain::tenant::model::{
     ChildCountFilter, NewTenant, TenantAncestorRow, TenantModel, TenantName, TenantStatus,
-    verify_tenant_name,
+    reject_reserved_tenant_name, verify_tenant_name,
 };
 use crate::domain::tenant::repo::TenantRepo;
 use crate::domain::tenant::resource_checker::ResourceOwnershipChecker;
@@ -811,6 +811,7 @@ impl<R: TenantRepo> TenantService<R> {
         // Normalize the owned name, then check the fixed DTO contract before
         // any write or IdP call. Opaque provisioning metadata is not cloned.
         input.name = verify_tenant_name("create_tenant", input.name)?.into_inner();
+        reject_reserved_tenant_name("create_tenant", input.child_id, &input.name)?;
         input.validate().map_err(|error| DomainError::Validation {
             detail: format!("create_tenant: {error}"),
         })?;
@@ -1824,6 +1825,9 @@ impl<R: TenantRepo> TenantService<R> {
             .take()
             .map(|name| verify_tenant_name("update_tenant", name).map(TenantName::into_inner))
             .transpose()?;
+        if let Some(name) = patch.name.as_deref() {
+            reject_reserved_tenant_name("update_tenant", id, name)?;
+        }
         patch.validate().map_err(|error| DomainError::Validation {
             detail: format!("update_tenant: {error}"),
         })?;

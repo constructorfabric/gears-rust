@@ -292,12 +292,16 @@ impl<R: TenantRepo> TenantService<R> {
 
     /// Deliver `TenantErased` again when the tenant about to be
     /// hard-deleted carries its erased name (step 0b of
-    /// [`Self::process_single_hard_delete`]). `Some(outcome)` stops this
+    /// [`Self::process_single_hard_delete`]). `Err(outcome)` stops this
     /// row's hard delete: a hook failure maps like a cascade-hook one, a
-    /// failed read like the preflight's. `None` lets it go on, also for
-    /// a tenant that was never erased or a service with no hooks wired.
-    async fn redeliver_tenant_erased(&self, tenant_id: Uuid) -> Option<HardDeleteOutcome> {
-        let lifecycle = self.lifecycle.as_ref()?;
+    /// failed read like the preflight's. `Ok(erasure_seen)` lets it go
+    /// on, and is what the teardown fences on: `true` once the event was
+    /// delivered, or when no hooks are wired and none is owed; `false`
+    /// for a tenant that was not erased when checked.
+    async fn redeliver_tenant_erased(&self, tenant_id: Uuid) -> Result<bool, HardDeleteOutcome> {
+        let Some(lifecycle) = self.lifecycle.as_ref() else {
+            return Ok(true);
+        };
         let erased = match self
             .repo
             .find_by_id(&AccessScope::allow_all(), tenant_id)
@@ -311,16 +315,19 @@ impl<R: TenantRepo> TenantService<R> {
                     error = %err,
                     "hard_delete erasure check failed; routing to StorageError outcome"
                 );
-                return Some(HardDeleteOutcome::StorageError);
+                return Err(HardDeleteOutcome::StorageError);
             }
         };
         if !erased {
-            return None;
+            return Ok(false);
         }
         let ctx = for_principal_lifecycle_tenant_hook(tenant_id);
         let event = PrincipalLifecycleEvent::TenantErased { tenant_id };
-        let err = lifecycle.notify(&ctx, &event).await.err()?;
-        Some(redelivery_failure_outcome(tenant_id, into_hook_error(err)))
+        lifecycle
+            .notify(&ctx, &event)
+            .await
+            .map(|()| true)
+            .map_err(|err| redelivery_failure_outcome(tenant_id, into_hook_error(err)))
     }
 
     #[allow(
@@ -375,9 +382,10 @@ impl<R: TenantRepo> TenantService<R> {
         //     tenant that was never erased gets no `TenantErased`. A
         //     failure defers or parks the row like a cascade hook, before
         //     any `TenantHardDelete` goes out.
-        if let Some(outcome) = self.redeliver_tenant_erased(row.id).await {
-            return outcome;
-        }
+        let erasure_seen = match self.redeliver_tenant_erased(row.id).await {
+            Ok(seen) => seen,
+            Err(outcome) => return outcome,
+        };
 
         // 1. Cascade hooks — run all, surface the strongest non-ok outcome.
         let mut strongest: Option<HookError> = None;
@@ -595,10 +603,17 @@ impl<R: TenantRepo> TenantService<R> {
         // 3. DB teardown — fenced on the same `claimed_by` token the
         //    preflight verified, so a peer that re-claimed the row
         //    during the hooks/IdP window short-circuits to
-        //    `NotEligible` instead of double-tearing-down state.
+        //    `NotEligible` instead of double-tearing-down state, and on
+        //    `erasure_seen`, so an erasure that committed after step 0b
+        //    defers the teardown until `TenantErased` is delivered.
         match self
             .repo
-            .hard_delete_one(&AccessScope::allow_all(), row.id, row.claimed_by)
+            .hard_delete_one(
+                &AccessScope::allow_all(),
+                row.id,
+                row.claimed_by,
+                erasure_seen,
+            )
             .await
         {
             // Translate `Cleaned` → `IdpUnsupported` when the IdP

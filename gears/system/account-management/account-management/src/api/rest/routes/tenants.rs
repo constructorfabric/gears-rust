@@ -238,8 +238,10 @@ pub(super) fn register_tenants_routes(mut router: Router, openapi: &dyn OpenApiR
         .description(
             "Erase a soft-deleted tenant's name under its account's deletion: AM replaces \
              `name` with the tenant id, then tells the gears that keep a copy of the name to \
-             drop it. `status`, `deleted_at` and the retention timer are unchanged; the \
-             tenant is hard-deleted when its retention window ends, as without the erasure. \
+             drop it. `status`, `deleted_at` and the retention timer are unchanged. The \
+             tenant is still hard-deleted when its retention window ends, but only after \
+             every hook has taken `TenantErased` once more; a hook that keeps failing holds \
+             the hard delete back, as a failing cleanup hook does for any tenant. \
              Only a `deleted` tenant can be erased (`failed_precondition` otherwise; delete \
              it first). A deletion alone never erases. Idempotent: a second call writes \
              nothing and tells the other gears again, so a 503 is retried with the same \

@@ -189,6 +189,33 @@ pub fn emit_realm_created(actor: &SecurityContext, tenant_id: Uuid, realm_name: 
     );
 }
 
+/// `kind = "realm.name_erased"` — emitted when the plugin handled
+/// `TenantErased`: `realm_updated` is `true` when it replaced the display
+/// name of the tenant's created realm with the tenant id, `false` when no
+/// realm of the tenant held the name (absent, or not created for it). The
+/// former name is never recorded.
+pub fn emit_realm_name_erased(
+    actor: &SecurityContext,
+    tenant_id: Uuid,
+    realm_name: &str,
+    realm_updated: bool,
+) {
+    let (actor_subject_id, actor_subject_type, actor_subject_type_raw, actor_tenant_id) =
+        common_fields(actor);
+    tracing::info!(
+        target: "keycloak_idp_plugin.events",
+        kind = "realm.name_erased",
+        %actor_subject_id,
+        actor_subject_type,
+        actor_subject_type_raw,
+        %actor_tenant_id,
+        %tenant_id,
+        realm_name,
+        realm_updated,
+        "realm name erased"
+    );
+}
+
 /// `kind = "realm.removed"` — emitted alongside `tenant.unbound` when a
 /// Created-mode last-tenant teardown also `DELETE`s the realm.
 pub fn emit_realm_removed(actor: &SecurityContext, tenant_id: Uuid, realm_name: &str) {

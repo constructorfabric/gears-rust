@@ -2,7 +2,6 @@
 //! calls are covered with the tenant facade in `tenant_facade_tests.rs`.
 
 use super::*;
-use crate::domain::error::KcStatusKind;
 
 fn kc_rest(status: KcStatusKind) -> PluginError {
     PluginError::KcRest {
@@ -20,6 +19,8 @@ fn transient_failures_are_retryable() {
         kc_rest(KcStatusKind::Http(429)),
         kc_rest(KcStatusKind::Timeout),
         kc_rest(KcStatusKind::Transport),
+        // A 2xx whose body could not be read.
+        kc_rest(KcStatusKind::Http(200)),
         PluginError::CredStoreRead {
             detail: "openbao warming up".into(),
         },

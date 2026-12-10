@@ -114,8 +114,9 @@ pub enum PrincipalLifecycleEvent {
     ///
     /// Delivered by an explicit erasure, and once more by the hard delete
     /// of an erased tenant; never for a tenant whose name was not erased.
-    /// The tenant stays soft-deleted and is hard-deleted at the end of its
-    /// retention window as before.
+    /// The tenant stays soft-deleted, and its retention window is unchanged;
+    /// at the end of it the hard delete waits until every hook has taken this
+    /// event once more.
     TenantErased { tenant_id: Uuid },
 }
 

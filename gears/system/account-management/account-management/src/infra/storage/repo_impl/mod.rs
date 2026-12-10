@@ -285,8 +285,9 @@ impl TenantRepo for TenantRepoImpl {
         scope: &AccessScope,
         id: Uuid,
         claimed_by: Uuid,
+        erasure_seen: bool,
     ) -> Result<HardDeleteOutcome, DomainError> {
-        lifecycle::hard_delete_one(self, scope, id, claimed_by).await
+        lifecycle::hard_delete_one(self, scope, id, claimed_by, erasure_seen).await
     }
 
     async fn mark_provisioning_terminal_failure(

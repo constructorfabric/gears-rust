@@ -5476,8 +5476,9 @@ async fn realm_puts(server: &MockServer, realm: &str) -> Vec<serde_json::Value> 
 }
 
 /// A created realm carries the tenant's name as its display name; after
-/// AM erases the name, the plugin replaces it with the tenant id and
-/// sends nothing else.
+/// AM erases the name, the plugin writes the realm back with the tenant
+/// id as its display name and every other setting as read, so Keycloak
+/// cannot reset what a partial update would leave out.
 #[tokio::test]
 async fn erasure_replaces_the_display_name_of_our_created_realm() {
     let server = MockServer::start().await;
@@ -5485,12 +5486,13 @@ async fn erasure_replaces_the_display_name_of_our_created_realm() {
         let tenant_uuid = Uuid::new_v4();
         let realm = format!("realm-{tenant_uuid}");
         mount_token_endpoints(&server, &realm).await;
+        let mut stored = realm_body_with_owner(&realm, tenant_uuid);
+        stored["displayName"] = serde_json::json!("Jane Doe Consulting");
+        stored["oauth2DeviceCodeLifespan"] = serde_json::json!(120);
+        stored["oauth2DevicePollingInterval"] = serde_json::json!(10);
         Mock::given(method("GET"))
             .and(path(format!("/admin/realms/{realm}")))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(realm_body_with_owner(&realm, tenant_uuid)),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(stored.clone()))
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
@@ -5500,14 +5502,13 @@ async fn erasure_replaces_the_display_name_of_our_created_realm() {
             .await;
 
         build_facade(&server)
-            .erase_realm_display_name(tenant_uuid)
+            .erase_realm_display_name(&build_system_ctx(Uuid::nil()), tenant_uuid)
             .await
             .expect("erasure");
 
-        assert_eq!(
-            realm_puts(&server, &realm).await,
-            vec![serde_json::json!({ "displayName": tenant_uuid.to_string() })]
-        );
+        let mut expected = stored;
+        expected["displayName"] = serde_json::json!(tenant_uuid.to_string());
+        assert_eq!(realm_puts(&server, &realm).await, vec![expected]);
     })
     .await;
 }
@@ -5540,7 +5541,7 @@ async fn erasure_leaves_absent_and_foreign_realms_alone() {
                 .await;
 
             build_facade(&server)
-                .erase_realm_display_name(tenant_uuid)
+                .erase_realm_display_name(&build_system_ctx(Uuid::nil()), tenant_uuid)
                 .await
                 .unwrap_or_else(|e| panic!("{case}: {e}"));
 
@@ -5574,7 +5575,7 @@ async fn erasure_update_failure_surfaces_the_status() {
             .await;
 
         let err = build_facade(&server)
-            .erase_realm_display_name(tenant_uuid)
+            .erase_realm_display_name(&build_system_ctx(Uuid::nil()), tenant_uuid)
             .await
             .expect_err("503 on the update");
         assert!(

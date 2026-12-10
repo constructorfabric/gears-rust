@@ -221,6 +221,32 @@ pub fn erased_tenant_name(tenant_id: Uuid) -> String {
     tenant_id.hyphenated().to_string()
 }
 
+/// Refuse a name equal to [`erased_tenant_name`] of the tenant itself.
+/// That value marks an erased name, and the hard delete repeats
+/// `TenantErased` for a tenant that carries it, so only an erasure may
+/// set it: a create or rename that did would later report an erasure
+/// nobody asked for. Every other name, a UUID-shaped one included, stays
+/// valid.
+///
+/// # Errors
+///
+/// [`DomainError::Validation`] when `name` is the tenant's erased name;
+/// `label` prefixes the detail with the calling operation.
+pub fn reject_reserved_tenant_name(
+    label: &'static str,
+    tenant_id: Uuid,
+    name: &str,
+) -> Result<(), DomainError> {
+    if name == erased_tenant_name(tenant_id) {
+        return Err(DomainError::Validation {
+            detail: format!(
+                "{label}: name MUST not be the tenant's own id; that value marks an erased name"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Lift a SDK [`account_management_sdk::TenantStatus`] (3-variant,
 /// public surface) into the AM-internal 4-variant
 /// [`TenantStatus`]. Infallible because the SDK type cannot represent

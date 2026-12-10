@@ -588,11 +588,20 @@ pub trait TenantRepo: Send + Sync {
     /// closes the duplicate-cascade-hooks / duplicate-`IdP`-deprovision
     /// race that opens whenever the hooks + `IdP` step exceeds the
     /// claim TTL.
+    ///
+    /// `erasure_seen` is `true` when this run of the pipeline found the
+    /// tenant erased and delivered `TenantErased` (or has no hooks to
+    /// deliver it to). When it is `false` and the row now carries its
+    /// erased name, an erasure committed after the pipeline's check: the
+    /// implementation MUST return [`HardDeleteOutcome::CascadeRetryable`]
+    /// without writing, so the next tick delivers `TenantErased` before
+    /// the tenant goes.
     async fn hard_delete_one(
         &self,
         scope: &AccessScope,
         id: Uuid,
         claimed_by: Uuid,
+        erasure_seen: bool,
     ) -> Result<HardDeleteOutcome, DomainError>;
 
     /// Stamp `terminal_failure_at = now` on a `Provisioning` row that

@@ -16,7 +16,7 @@ use account_management_sdk::{
 use async_trait::async_trait;
 use toolkit_security::SecurityContext;
 
-use crate::domain::error::PluginError;
+use crate::domain::error::{KcStatusKind, PluginError};
 use crate::domain::tenant_facade::TenantFacade;
 
 /// Replaces the realm display name of an erased tenant.
@@ -28,13 +28,13 @@ pub struct KeycloakLifecycleHook {
 impl PrincipalLifecycleHookV1 for KeycloakLifecycleHook {
     async fn on_event(
         &self,
-        _ctx: &SecurityContext,
+        ctx: &SecurityContext,
         event: &PrincipalLifecycleEvent,
     ) -> Result<(), PrincipalLifecycleHookError> {
         match event {
             PrincipalLifecycleEvent::TenantErased { tenant_id } => self
                 .tenant_facade
-                .erase_realm_display_name(*tenant_id)
+                .erase_realm_display_name(ctx, *tenant_id)
                 .await
                 .map_err(|err| translate_hook_failure(&err)),
             // `#[non_exhaustive]`: an event this plugin does not act on is
@@ -46,10 +46,19 @@ impl PrincipalLifecycleHookV1 for KeycloakLifecycleHook {
 
 /// Transient Keycloak or `CredStore` failures are retryable (AM answers 503
 /// and the erasure is retried); anything else needs an operator.
+///
+/// A 2xx reaches here only when its body could not be read: the transport
+/// keeps the observed status on a body-read failure (see `kc_http`), which
+/// is a transport blip, not a refusal. Treating it as terminal would park
+/// the tenant's hard delete for an operator.
 fn translate_hook_failure(err: &PluginError) -> PrincipalLifecycleHookError {
     let retryable = match err {
+        PluginError::KcRest {
+            status: KcStatusKind::Http(200..=299),
+            ..
+        }
+        | PluginError::CredStoreRead { .. } => true,
         PluginError::KcRest { status, .. } => status.is_retryable(),
-        PluginError::CredStoreRead { .. } => true,
         _ => false,
     };
     if retryable {

@@ -618,3 +618,122 @@ async fn a_hook_failing_the_repeated_tenant_erased_holds_the_hard_delete_back() 
         ]
     );
 }
+
+/// The tenant's own id marks an erased name, so no create or rename may
+/// set it; another UUID-shaped name stays valid.
+#[tokio::test]
+async fn a_tenant_cannot_take_its_own_id_as_a_name() {
+    let repo = Arc::new(FakeTenantRepo::with_root(ROOT));
+    let svc = service(repo.clone(), mock_enforcer(), 90 * 24 * 3600);
+
+    let created = svc
+        .create_tenant(
+            &ctx(),
+            CreateTenantRequest::new(
+                CHILD,
+                ROOT,
+                CHILD.to_string(),
+                gts::GtsTypeId::new(CUSTOMER_TENANT_TYPE_ID),
+            ),
+        )
+        .await;
+    assert!(
+        matches!(created, Err(DomainError::Validation { .. })),
+        "{created:?}"
+    );
+
+    create_child(&svc).await;
+    let renamed = svc
+        .update_tenant(
+            &ctx(),
+            CHILD,
+            account_management_sdk::UpdateTenantRequest::new().with_name(CHILD.to_string()),
+        )
+        .await;
+    assert!(
+        matches!(renamed, Err(DomainError::Validation { .. })),
+        "{renamed:?}"
+    );
+    assert_eq!(stored_name(&repo, CHILD), CHILD_NAME, "nothing was written");
+
+    let other_uuid = Uuid::from_u128(0x77).to_string();
+    let renamed = svc
+        .update_tenant(
+            &ctx(),
+            CHILD,
+            account_management_sdk::UpdateTenantRequest::new().with_name(other_uuid.clone()),
+        )
+        .await
+        .expect("another UUID-shaped name is valid");
+    assert_eq!(renamed.name, other_uuid);
+}
+
+/// An erasure that commits while the hard delete is already running,
+/// after its `TenantErased` check and before its teardown, must not lose
+/// its event: the teardown defers, and the next tick delivers
+/// `TenantErased` before the tenant goes.
+#[tokio::test]
+async fn an_erasure_during_the_hard_delete_defers_the_teardown() {
+    use futures::FutureExt;
+
+    use crate::domain::tenant::hooks::{HookError, TenantHardDeleteHook};
+
+    let repo = Arc::new(FakeTenantRepo::with_root(ROOT));
+    let notifier = RecordingNotifier::new(repo.clone());
+    let svc = service(repo.clone(), mock_enforcer(), 0).with_principal_lifecycle(notifier.clone());
+    create_child(&svc).await;
+    svc.delete_tenant(&ctx(), CHILD).await.expect("soft delete");
+    // Cascade hooks run between the check and the teardown; this one
+    // stands in for an erasure whose own delivery failed.
+    let eraser = repo.clone();
+    let erase_midway: TenantHardDeleteHook = Arc::new(move |tenant_id| {
+        let repo = eraser.clone();
+        async move {
+            repo.erase_tenant_name(
+                &AccessScope::allow_all(),
+                tenant_id,
+                time::OffsetDateTime::now_utc(),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| HookError::Terminal {
+                detail: e.to_string(),
+            })
+        }
+        .boxed()
+    });
+    svc.register_hard_delete_hook(erase_midway);
+    svc.register_hard_delete_hook(build_tenant_hard_delete_hook(notifier.clone()));
+
+    let first = svc.hard_delete_batch(64).await;
+
+    assert_eq!(
+        (first.cleaned, first.deferred),
+        (0, 1),
+        "the teardown defers"
+    );
+    assert_eq!(
+        stored_name(&repo, CHILD),
+        CHILD.to_string(),
+        "the erased tenant is kept"
+    );
+    assert!(
+        !notifier
+            .events()
+            .contains(&PrincipalLifecycleEvent::TenantErased { tenant_id: CHILD }),
+        "nothing has delivered TenantErased yet"
+    );
+
+    let second = svc.hard_delete_batch(64).await;
+
+    assert_eq!(second.cleaned, 1);
+    assert_eq!(
+        notifier.events(),
+        vec![
+            PrincipalLifecycleEvent::TenantHardDelete { tenant_id: CHILD },
+            PrincipalLifecycleEvent::TenantErased { tenant_id: CHILD },
+            PrincipalLifecycleEvent::TenantHardDelete { tenant_id: CHILD },
+        ],
+        "TenantErased reaches the hooks before the tenant goes"
+    );
+}

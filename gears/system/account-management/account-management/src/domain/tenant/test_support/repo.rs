@@ -1634,6 +1634,7 @@ impl TenantRepo for FakeTenantRepo {
         _scope: &AccessScope,
         id: Uuid,
         claimed_by: Uuid,
+        erasure_seen: bool,
     ) -> Result<HardDeleteOutcome, DomainError> {
         let mut state = self.state.lock().expect("lock");
         let existing = state.tenants.get(&id).cloned();
@@ -1649,6 +1650,10 @@ impl TenantRepo for FakeTenantRepo {
         // proceed and double up the cascade.
         if state.claims.get(&id).copied() != Some(claimed_by) {
             return Ok(HardDeleteOutcome::NotEligible);
+        }
+        // Erasure fence — mirrors production.
+        if !erasure_seen && row.name == crate::domain::tenant::model::erased_tenant_name(id) {
+            return Ok(HardDeleteOutcome::CascadeRetryable);
         }
         // Child-existence guard.
         let has_children = state.tenants.values().any(|t| t.parent_id == Some(id));
@@ -2010,7 +2015,7 @@ mod repo_contract_tests {
         }
 
         let outcome = repo
-            .hard_delete_one(&AccessScope::allow_all(), id, worker)
+            .hard_delete_one(&AccessScope::allow_all(), id, worker, false)
             .await
             .expect("hard delete");
 
