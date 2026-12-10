@@ -243,10 +243,7 @@ fn uncovered_selected_cell_fails_coverage_and_pin_is_unresolvable() {
         reason(&lc, PredicateId::CatalogSlotCoverage),
         Some(Reason::CatalogPredicateFailed)
     );
-    assert!(matches!(
-        lc.pin,
-        PinOutcome::Unresolvable(Reason::PinUnresolvable)
-    ));
+    assert_eq!(lc.pin, PinOutcome::Unresolvable(Reason::PinUnresolvable));
     assert_uncovered_slot_keeps_every_row(&lc, Some("x"));
     // Rule 7: an unselected uncovered cell is ignored.
     let lc = map_line(
@@ -273,10 +270,7 @@ fn uncovered_selected_cell_fails_coverage_and_pin_is_unresolvable() {
         code(&lc, PredicateId::CatalogSlotCoverage).as_deref(),
         Some("dim-value-unknown")
     );
-    assert!(matches!(
-        lc.pin,
-        PinOutcome::Unresolvable(Reason::PinUnresolvable)
-    ));
+    assert_eq!(lc.pin, PinOutcome::Unresolvable(Reason::PinUnresolvable));
     assert_uncovered_slot_keeps_every_row(&lc, Some("z"));
 }
 
@@ -351,10 +345,7 @@ fn selected_null_on_dimensioned_item_passes_only_via_bound_default() {
         verdict(&lc, PredicateId::CatalogSlotCoverage),
         Verdict::Failed
     );
-    assert!(matches!(
-        lc.pin,
-        PinOutcome::Unresolvable(Reason::PinUnresolvable)
-    ));
+    assert_eq!(lc.pin, PinOutcome::Unresolvable(Reason::PinUnresolvable));
     // No default slot in the matrix: fails with `dim-value-unknown`.
     let lc = map_line(&req(None), &answer(vec![cell(Some("x"), bound())]), day());
     assert_eq!(

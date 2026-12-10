@@ -37,7 +37,7 @@ use crate::infra::storage::entity::ch_decimal128_9::scaled_mantissa;
 /// A storage-typed value ready to be bound to a `ClickHouse` `?` placeholder.
 ///
 /// Each variant maps to a column type in `usage_records` / `usage_type_catalog`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SqlBind {
     /// `UUID` column bind.
     Uuid(Uuid),

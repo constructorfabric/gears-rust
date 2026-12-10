@@ -229,13 +229,13 @@ async fn invoice_totals_narrow_only_after_all_actual_rows_and_reject_mixed_metad
         )
         .await;
     }
-    assert!(matches!(
+    assert_eq!(
         repo.read_ar_invoice_carried(&s, tenant, payer, "overflow", "EUR")
             .await,
         Err(RepoError::Money(
             bss_ledger_sdk::MoneyError::AmountOutOfRange
         ))
-    ));
+    );
     for (id, functional) in [("mixed", None), ("mixed", Some("1"))] {
         insert_ar(&db, ar(tenant, payer, Uuid::now_v7(), id, "1", functional)).await;
     }
@@ -258,13 +258,13 @@ async fn invoice_totals_narrow_only_after_all_actual_rows_and_reject_mixed_metad
         )
         .await;
     }
-    assert!(matches!(
+    assert_eq!(
         repo.read_ar_invoice_carried(&s, tenant, payer, "functional-overflow", "EUR")
             .await,
         Err(RepoError::Money(
             bss_ledger_sdk::MoneyError::AmountOutOfRange
         ))
-    ));
+    );
     let mut fscale = ar(
         tenant,
         payer,

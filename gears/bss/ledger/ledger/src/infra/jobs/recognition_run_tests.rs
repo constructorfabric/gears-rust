@@ -13,9 +13,14 @@ use super::RecognitionRunReport;
 #[test]
 fn report_default_is_all_zero() {
     let report = RecognitionRunReport::default();
-    assert_eq!(report.pairs, 0);
-    assert_eq!(report.triggered, 0);
-    assert_eq!(report.failed, 0);
+    assert_eq!(
+        report,
+        RecognitionRunReport {
+            pairs: 0,
+            triggered: 0,
+            failed: 0
+        }
+    );
 }
 
 #[test]

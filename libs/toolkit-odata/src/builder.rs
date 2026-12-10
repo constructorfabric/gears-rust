@@ -397,9 +397,13 @@ mod tests {
             .order_by(NAME, SortDir::Asc)
             .build();
 
-        assert_eq!(query.order.0.len(), 1);
-        assert_eq!(query.order.0[0].field, "name");
-        assert_eq!(query.order.0[0].dir, SortDir::Asc);
+        assert_eq!(
+            query.order,
+            ODataOrderBy(vec![OrderKey {
+                field: "name".to_owned(),
+                dir: SortDir::Asc,
+            }])
+        );
     }
 
     #[test]
@@ -409,11 +413,19 @@ mod tests {
             .order_by(AGE, SortDir::Desc)
             .build();
 
-        assert_eq!(query.order.0.len(), 2);
-        assert_eq!(query.order.0[0].field, "name");
-        assert_eq!(query.order.0[0].dir, SortDir::Asc);
-        assert_eq!(query.order.0[1].field, "age");
-        assert_eq!(query.order.0[1].dir, SortDir::Desc);
+        assert_eq!(
+            query.order,
+            ODataOrderBy(vec![
+                OrderKey {
+                    field: "name".to_owned(),
+                    dir: SortDir::Asc,
+                },
+                OrderKey {
+                    field: "age".to_owned(),
+                    dir: SortDir::Desc,
+                },
+            ])
+        );
     }
 
     #[test]
@@ -487,7 +499,7 @@ mod tests {
             .filter(ID.eq(user_id))
             .build();
 
-        assert_eq!(query1.filter_hash, query2.filter_hash);
+        assert_eq!(query1, query2);
         assert!(query1.filter_hash.is_some());
     }
 

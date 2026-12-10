@@ -201,7 +201,7 @@ pub struct FiscalPeriodRow {
 
 /// Errors surfaced by the foundation repositories.
 #[domain_model]
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RepoError {
     /// A new repository input violates its shape or operation contract.
     #[error("invalid ledger request: {0}")]

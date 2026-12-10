@@ -365,7 +365,7 @@ fn metadata_filter_binds_key_and_every_value() {
 
     assert_eq!(clauses, vec!["metadata[?] IN (?, ?)".to_owned()]);
     assert_eq!(ctx.binds.len(), 3, "one key bind plus one bind per value");
-    assert!(matches!(&ctx.binds[0], SqlBind::Str(s) if s == "region"));
+    assert_eq!(ctx.binds[0], SqlBind::Str("region".into()));
 }
 
 /// A caller `$filter` is translated conjunct by conjunct into the single
@@ -424,12 +424,12 @@ fn push_filter_appends_every_conjunct_in_order_with_its_binds() {
     );
 
     assert_eq!(ctx.binds.len(), 5);
-    assert!(matches!(&ctx.binds[2], SqlBind::Uuid(u) if *u == tenant));
+    assert_eq!(ctx.binds[2], SqlBind::Uuid(tenant));
     assert!(matches!(
         &ctx.binds[3],
         SqlBind::DateTime64Micros(1_767_225_600_000_000)
     ));
-    assert!(matches!(&ctx.binds[4], SqlBind::Str(s) if s == "active"));
+    assert_eq!(ctx.binds[4], SqlBind::Str("active".into()));
 }
 
 /// An empty `AND` — which the gateway can send — adds no clause and no bind,
@@ -750,8 +750,8 @@ fn catalog_lookup_sql_binds_one_str_per_distinct_gts_id() {
     );
     assert_eq!(ctx.binds.len(), 2, "one bind per distinct gts_id");
     // `BTreeSet` order: RAM_GTS sorts before VCPU_GTS.
-    assert!(matches!(&ctx.binds[0], SqlBind::Str(s) if s == RAM_GTS));
-    assert!(matches!(&ctx.binds[1], SqlBind::Str(s) if s == VCPU_GTS));
+    assert_eq!(ctx.binds[0], SqlBind::Str(RAM_GTS.into()));
+    assert_eq!(ctx.binds[1], SqlBind::Str(VCPU_GTS.into()));
     assert!(
         !sql.contains(VCPU_GTS),
         "identifiers are bound, never inlined into the SQL text"

@@ -128,9 +128,7 @@ fn grpc_with_stream_reconnect() {
 fn legacy_sse_reconnect_key_still_deserializes() {
     let legacy = grpc_reconnect_under_key("sse_reconnect");
     let current = grpc_reconnect_under_key("stream_reconnect");
-    assert_eq!(legacy.max_attempts, current.max_attempts);
-    assert_eq!(legacy.base_delay, current.base_delay);
-    assert_eq!(legacy.max_delay, current.max_delay);
+    assert_eq!(legacy, current);
     assert_eq!(legacy.max_attempts, Some(3));
     assert_eq!(legacy.base_delay, Some(Duration::from_secs(1)));
 }
