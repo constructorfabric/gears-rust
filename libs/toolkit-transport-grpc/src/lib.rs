@@ -112,6 +112,12 @@ pub fn attach_bearer<C: BearerContext>(metadata: &mut MetadataMap, ctx: &C) -> R
 
 /// Encode `SecurityContext` into gRPC metadata.
 ///
+/// For in-process gRPC metadata only (Profile 1). The blob is unsigned and
+/// does not carry the bearer token, so the receiver cannot verify it: never
+/// use it to carry the caller's identity to another process. Across a process
+/// boundary send the bearer with [`attach_bearer`] and let the receiver
+/// re-validate it (`cpt-cf-adr-two-plane-auth`).
+///
 /// # Errors
 /// Returns `Status::internal` if encoding fails.
 pub fn attach_secctx(meta: &mut MetadataMap, ctx: &SecurityContext) -> Result<(), Status> {
@@ -122,6 +128,12 @@ pub fn attach_secctx(meta: &mut MetadataMap, ctx: &SecurityContext) -> Result<()
 }
 
 /// Decode `SecurityContext` from gRPC metadata.
+///
+/// This authenticates nothing: it decodes whatever subject, tenant and scopes
+/// the sender put into the unsigned `x-secctx-bin` value. For in-process gRPC
+/// metadata only (Profile 1). Do not trust the result for a request that
+/// crossed a process boundary; such a server re-validates the caller's bearer
+/// (the `authorization` metadata) with a `BearerAuthenticator` instead.
 ///
 /// # Errors
 /// Returns `Status::unauthenticated` if the metadata is missing or decoding fails.

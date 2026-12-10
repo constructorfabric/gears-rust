@@ -454,46 +454,43 @@ impl MyGearService for MyGearGrpcServer {
 
 ### Gear registration with gRPC
 
+The gear registers its server with grpc-hub (`GrpcServiceCapability`), which serves it behind the hub's
+internal-auth layer and publishes it in the directory. The gear does not start a tonic server of its own:
+a `tonic::transport::Server::builder()` in the gear has no internal-auth layer and bypasses the hub's
+checks on a network listener.
+
 ```rust
 // my_gear/src/gear.rs
 #[toolkit::gear(
     name = "my_gear",
-    capabilities = [stateful],
-    client = my_gear_sdk::MyGearApi,
-    lifecycle(entry = "serve", stop_timeout = "30s")
+    capabilities = [grpc],
+    client = my_gear_sdk::MyGearApi
 )]
 pub struct MyGear {
     service: Arc<crate::domain::service::MyService>,
 }
 
-impl MyGear {
-    pub fn new() -> Self {
-        Self {
-            service: Arc::new(crate::domain::service::MyService::new()),
-        }
-    }
-
-    async fn serve(
-        self: Arc<Self>,
-        cancel: CancellationToken,
-        ready: ReadySignal,
-    ) -> anyhow::Result<()> {
-        // Create gRPC server
-        let addr = "0.0.0.0:50051".parse()?;
-        let grpc_server = MyGearGrpcServer::new(self.service.clone());
-
-        // Start server
-        let server_future = tonic::transport::Server::builder()
-            .add_service(my_gear_sdk::proto::my_gear_service_server::MyGearServiceServer::new(grpc_server))
-            .serve_with_shutdown(addr, cancel.cancelled());
-
-        ready.notify();
-
-        server_future.await?;
-        Ok(())
+#[async_trait]
+impl GrpcServiceCapability for MyGear {
+    async fn get_grpc_services(&self, _ctx: &GearCtx) -> anyhow::Result<Vec<RegisterGrpcServiceFn>> {
+        let server = my_gear_sdk::MyGearServiceServer::new(MyGearGrpcServer::new(self.service.clone()));
+        Ok(vec![RegisterGrpcServiceFn {
+            service_name: my_gear_sdk::SERVICE_NAME,
+            register: Box::new(move |routes| {
+                routes.add_service(server.clone());
+            }),
+        }])
     }
 }
 ```
+
+`MyGearApi` takes no `SecurityContext`, so this service is platform-plane: the hub's internal auth
+(`internal_auth` configured, enforcement `required`) is its only check. A tenant-plane service (methods take `SecurityContext`) follows the rules under
+[Provider](#provider): the client sends only the caller's bearer (`attach_bearer`), and the server
+re-validates it (for example with `AuthNResolverBearerAuthenticator`) and takes the subject and the
+tenant from the result. `attach_secctx` / `extract_secctx` carry an unsigned `SecurityContext` without
+the bearer and are for in-process gRPC metadata only; never act on a context decoded from a request
+that crossed a process boundary.
 
 > The `client = ...` attribute validates the trait at compile time and exposes MODULE_NAME, but does not auto-register the client into ClientHub. You must still register it explicitly in your `init()` method using `ctx.client_hub().register::<dyn my_gear_sdk::MyGearApi>(client)`.
 
@@ -549,7 +546,8 @@ async fn test_grpc_client() {
 - [ ] Prefer `#[toolkit::grpc_contract]` + `#[toolkit::consumes(..., transport = grpc)]`; write the client by hand only when the macros cannot express it.
 - [ ] Create `*-sdk` crate with API trait, types, gRPC client, and wiring helpers.
 - [ ] Define `.proto` file and generate gRPC stubs in SDK.
-- [ ] Implement gRPC server in gear crate.
+- [ ] Implement gRPC server in gear crate and register it with grpc-hub (`GrpcServiceCapability`); do not start a tonic server of your own.
+- [ ] Tenant-plane contract: send only the caller's bearer (`attach_bearer`) and re-validate it in the server; never `attach_secctx` / `extract_secctx` across processes.
 - [ ] Use `toolkit_transport_grpc::client` utilities for connections.
 - [ ] Register both local and remote clients in gear.
 - [ ] Use `CancellationToken` for coordinated shutdown.

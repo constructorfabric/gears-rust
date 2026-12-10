@@ -9,11 +9,11 @@ sidebar:
 One codebase compiles into three deployment shapes. What changes between them is configuration (`runtime.type`, backend
 selection, bootstrap entry point) — the gear code is identical.
 
-| Shape           | Where gears run                            | How they talk                            |
-|-----------------|--------------------------------------------|------------------------------------------|
-| **Single-node** | one process (edge, on-prem, dev)           | in-process via `ClientHub`               |
-| **Multi-node**  | across processes/machines, no orchestrator | gRPC, `SecurityContext` over headers     |
-| **Kubernetes**  | containerized services                     | cluster DNS discovery, external gateways |
+| Shape           | Where gears run                            | How they talk                                         |
+|-----------------|--------------------------------------------|-------------------------------------------------------|
+| **Single-node** | one process (edge, on-prem, dev)           | in-process via `ClientHub`                            |
+| **Multi-node**  | across processes/machines, no orchestrator | gRPC; the caller's bearer is re-validated on each hop |
+| **Kubernetes**  | containerized services                     | cluster DNS discovery, external gateways              |
 
 ## Why one codebase can do this
 
