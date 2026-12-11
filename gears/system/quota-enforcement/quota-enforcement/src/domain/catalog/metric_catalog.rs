@@ -23,6 +23,7 @@ use serde_json::json;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use toolkit_macros::domain_model;
+use toolkit_security::SecurityContext;
 
 use super::model::{CatalogEntry, ServedMetric, build_entry, derives_from, validate};
 use crate::domain::error::DomainError;
@@ -289,6 +290,23 @@ impl MetricCatalog {
     ) -> Result<(), DomainError> {
         let missing = self.missing(ids);
         self.read_on_first_use(missing).await
+    }
+
+    /// Ask the registry for `types` as `ctx`, the caller of a Quota or Policy
+    /// write, so the registry can authorize that caller. The catalogue's own
+    /// reads stay on the platform plane and decide whether a type is
+    /// registered; nothing is cached from this read.
+    ///
+    /// # Errors
+    ///
+    /// [`DomainError::RegistryRefusedCaller`] when the registry refuses the
+    /// caller; [`DomainError::TypesRegistryUnavailable`] when the read fails.
+    pub async fn authorize_caller(
+        &self,
+        ctx: &SecurityContext,
+        types: &[&GtsTypeId],
+    ) -> Result<(), DomainError> {
+        self.registry.authorize_caller(ctx, types).await
     }
 
     /// Read the metric types the active Quotas and Policies name, so a

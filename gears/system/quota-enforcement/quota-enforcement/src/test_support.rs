@@ -45,8 +45,8 @@ use toolkit::client_hub::{ClientHub, ClientScope};
 use toolkit::gts::PluginV1;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
-use types_registry_sdk::PlatformTypesRegistryApi;
 use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
+use types_registry_sdk::{PlatformTypesRegistryApi, TypesRegistryApi};
 use uuid::Uuid;
 
 use crate::domain::catalog::MetricCatalog;
@@ -1096,10 +1096,13 @@ pub fn catalog_over(
     metrics: Arc<dyn QeMetrics>,
 ) -> Arc<MetricCatalog> {
     Arc::new(MetricCatalog::new(
-        Arc::new(PlatformTypeRegistry::new(
-            Arc::clone(registry) as Arc<dyn PlatformTypesRegistryApi>,
-            std::time::Duration::from_secs(5),
-        )),
+        Arc::new(
+            PlatformTypeRegistry::new(
+                Arc::clone(registry) as Arc<dyn PlatformTypesRegistryApi>,
+                std::time::Duration::from_secs(5),
+            )
+            .with_tenant(Arc::clone(registry) as Arc<dyn TypesRegistryApi>),
+        ),
         metrics,
         crate::config::CatalogSection::default().unknown_memory(),
     ))

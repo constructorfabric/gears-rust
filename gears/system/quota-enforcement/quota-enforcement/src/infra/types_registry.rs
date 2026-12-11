@@ -1,6 +1,8 @@
 //! `PlatformTypeRegistry`: the [`TypeRegistry`] port over the platform-plane
 //! contract of `types-registry` (ADR-0012). Every read asks the registry
 //! itself, never the client's cached copy, and is bounded by a time limit.
+//! The one tenant-plane read is the caller check of a Quota or Policy write,
+//! through `TypesRegistryApi` under the caller's context.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,19 +12,23 @@ use async_trait::async_trait;
 use gts::{GtsId, GtsTypeId};
 use parking_lot::Mutex;
 use serde_json::Value;
-use toolkit_security::PlatformSecurityContext;
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_security::{PlatformSecurityContext, SecurityContext};
 use types_registry_sdk::models::MAX_BATCH_GET_KEYS;
 use types_registry_sdk::{
     BatchGetEntitiesRequest, BatchGetItem, EntityField, EntityKey, EntityLookup, FieldSelection,
-    LifecycleStatus, PlatformTypesRegistryApi, Projection, TypeSchema, Validator,
+    LifecycleStatus, PlatformTypesRegistryApi, Projection, ReadOptions, TypeSchema,
+    TypesRegistryApi, TypesRegistryApiExt, Validator,
 };
 
-use crate::domain::error::DomainError;
+use crate::domain::error::{DomainError, RegistryRefusal};
 use crate::domain::ports::type_registry::{RegisteredType, TypeEtag, TypeRead, TypeRegistry};
 
 /// The adapter over the platform registry client `init` resolved from the hub.
 pub struct PlatformTypeRegistry {
     registry: Arc<dyn PlatformTypesRegistryApi>,
+    /// The tenant client of the caller check; without it the check fails.
+    tenant: Option<Arc<dyn TypesRegistryApi>>,
     deadline: Duration,
     /// The last answer the registry gave for each type: the registry
     /// revalidates a read against the answer itself, not its etag alone.
@@ -35,9 +41,17 @@ impl PlatformTypeRegistry {
     pub fn new(registry: Arc<dyn PlatformTypesRegistryApi>, deadline: Duration) -> Self {
         Self {
             registry,
+            tenant: None,
             deadline,
             found: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Check the caller of a Quota or Policy write through `tenant`.
+    #[must_use]
+    pub fn with_tenant(mut self, tenant: Arc<dyn TypesRegistryApi>) -> Self {
+        self.tenant = Some(tenant);
+        self
     }
 
     /// One batch read of at most [`MAX_BATCH_GET_KEYS`] keys.
@@ -177,6 +191,45 @@ impl TypeRegistry for PlatformTypeRegistry {
             self.read_chunk(chunk, &mut out).await?;
         }
         Ok(out)
+    }
+
+    async fn authorize_caller(
+        &self,
+        ctx: &SecurityContext,
+        types: &[&GtsTypeId],
+    ) -> Result<(), DomainError> {
+        let Some(tenant) = &self.tenant else {
+            return Err(DomainError::TypesRegistryUnavailable(
+                "no tenant client to check the caller with".to_owned(),
+            ));
+        };
+        let ids: Vec<GtsTypeId> = types.iter().map(|id| (*id).clone()).collect();
+        // The answer, an absent type included, is the catalogue's to judge.
+        let read = tenant.batch_get_type_schemas(ctx, &ids, ReadOptions::default());
+        match tokio::time::timeout(self.deadline, read).await {
+            Ok(Ok(_)) => {}
+            // The registry refused the caller: its refusal, not an outage.
+            Ok(Err(
+                refusal @ (CanonicalError::Unauthenticated { .. }
+                | CanonicalError::PermissionDenied { .. }),
+            )) => {
+                return Err(DomainError::RegistryRefusedCaller(RegistryRefusal(
+                    Box::new(refusal),
+                )));
+            }
+            Ok(Err(error)) => {
+                return Err(DomainError::TypesRegistryUnavailable(format!(
+                    "checking the caller failed: {error}"
+                )));
+            }
+            Err(_) => {
+                return Err(DomainError::TypesRegistryUnavailable(format!(
+                    "checking the caller reached its time limit of {:?}",
+                    self.deadline
+                )));
+            }
+        }
+        Ok(())
     }
 }
 

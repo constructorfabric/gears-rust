@@ -76,10 +76,17 @@ Chosen option: (b).
 * QE reads a metric type from the registry by its id. It keeps no listing and no index: a request and a Quota name
   the metric type, and no other registered object decides how a metric is served.
 * QE reads through the platform-plane contract of types-registry, `PlatformTypesRegistryApi`, as other platform gears
-  do. That contract has the conditional read; the older `TypesRegistryClient` does not. Every read asks the registry
-  itself, not the cached copy of the registry client.
-* The catalogue does not use the cache that types-registry designs for its SDK client, for two reasons. That cache is
-  not implemented. And by its design it confirms an entry with the registry on the request path after a freshness
+  do. That contract has the conditional read; the older `TypesRegistryClient` does not. Every catalogue read asks the
+  registry itself, not the cached copy of the registry client.
+* A Quota or Policy write of QE's API also asks the registry for the types it names through the tenant-plane contract,
+  `TypesRegistryApi`, under the caller's `SecurityContext`, so the registry can authorize the caller naming them. The
+  read may be answered from the registry client's cache: a global type is readable by every authenticated caller, so
+  that cache shares it across callers. This read decides nothing about the type and fills no catalogue entry; a refusal
+  (401 or 403) is answered to that caller as the registry gave it, not as an outage (in a bulk call with the item's
+  position, as every item error). A usage path (a debit, rollback, lease or snapshot call, a Quota read)
+  makes no such read: what may be used was named by a write.
+* The catalogue does not use the cache that types-registry designs for its SDK client, for two reasons. That cache was
+  not implemented when this was decided. And by its design it confirms an entry with the registry on the request path after a freshness
   window and fails the read when the registry does not answer, while QE must keep serving a metric it holds (below).
   The catalogue therefore has two
   parts. The entry that QE builds from a type document, with the compiled schema, the traits, and the served or

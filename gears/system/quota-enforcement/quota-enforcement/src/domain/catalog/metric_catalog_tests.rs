@@ -1136,6 +1136,14 @@ impl HeldRead {
 
 #[async_trait::async_trait]
 impl crate::domain::ports::type_registry::TypeRegistry for HeldRead {
+    async fn authorize_caller(
+        &self,
+        ctx: &toolkit_security::SecurityContext,
+        types: &[&GtsTypeId],
+    ) -> Result<(), DomainError> {
+        self.inner.authorize_caller(ctx, types).await
+    }
+
     async fn read_types(
         &self,
         reads: Vec<(

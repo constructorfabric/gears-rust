@@ -10,6 +10,7 @@ use quota_enforcement_sdk::{EnvironmentInputs, PolicySchemaSnapshot, PolicyScope
 use serde_json::Value;
 use std::sync::Arc;
 use toolkit_macros::domain_model;
+use toolkit_security::SecurityContext;
 
 /// Persisted schema limits, distinct from compiled artifact cache limits.
 #[domain_model]
@@ -68,6 +69,17 @@ impl CatalogPolicySchemas {
 
 #[async_trait]
 impl PolicySchemas for CatalogPolicySchemas {
+    async fn authorize_caller(
+        &self,
+        ctx: &SecurityContext,
+        scope: &PolicyScope,
+    ) -> Result<(), DomainError> {
+        let PolicyScope::Metric { metric } = scope else {
+            return Ok(());
+        };
+        self.catalog.authorize_caller(ctx, &[metric.as_gts()]).await
+    }
+
     async fn snapshot(
         &self,
         scope: &PolicyScope,

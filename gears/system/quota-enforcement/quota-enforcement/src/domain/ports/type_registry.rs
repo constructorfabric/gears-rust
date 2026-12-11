@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use gts::{GtsTypeId, PayloadValidator};
 use serde_json::Value;
 use toolkit_macros::domain_model;
+use toolkit_security::SecurityContext;
 
 use crate::domain::error::DomainError;
 
@@ -66,4 +67,21 @@ pub trait TypeRegistry: Send + Sync {
         &self,
         reads: Vec<(GtsTypeId, Option<TypeEtag>)>,
     ) -> Result<HashMap<GtsTypeId, TypeRead>, DomainError>;
+
+    /// Ask the registry for `types` under `ctx`, the caller of a Quota or
+    /// Policy write, through the tenant-plane contract, so the registry can
+    /// authorize that caller. Whether a type is registered is the answer of
+    /// [`read_types`](Self::read_types), not of this read.
+    ///
+    /// # Errors
+    ///
+    /// - [`DomainError::RegistryRefusedCaller`] when the registry refuses the
+    ///   caller.
+    /// - [`DomainError::TypesRegistryUnavailable`] when the read fails or
+    ///   reaches its time limit.
+    async fn authorize_caller(
+        &self,
+        ctx: &SecurityContext,
+        types: &[&GtsTypeId],
+    ) -> Result<(), DomainError>;
 }
