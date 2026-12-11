@@ -679,8 +679,8 @@ pub fn service_with_metrics(
 
 /// Wire a [`ClientHub`] whose types-registry advertises one usage-collector
 /// plugin instance but does **not** register a scoped client under it, so
-/// `Service::get_plugin` resolves an instance id yet fails with
-/// `PluginUnavailable` — the structural-unready path.
+/// `Service::get_plugin` fails during resolution with `PluginUnavailable` and
+/// caches nothing — the structural-unready path.
 #[must_use]
 pub fn hub_registry_only(suffix: &str, vendor: &str) -> Arc<ClientHub> {
     let hub = Arc::new(ClientHub::default());

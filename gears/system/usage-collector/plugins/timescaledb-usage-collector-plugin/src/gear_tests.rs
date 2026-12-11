@@ -54,20 +54,26 @@ fn the_manifest_is_the_configured_instance() {
 }
 
 /// An invalid configuration fails the publication, so nothing reaches the
-/// registry: an empty DSN, and a nonempty one that does not parse. A
-/// well-formed DSN of an unavailable database is published (see
-/// `the_manifest_is_the_configured_instance`).
+/// registry: an empty DSN, a nonempty one that does not parse, and one whose
+/// parse error would repeat part of it. A well-formed DSN of an unavailable
+/// database is published (see `the_manifest_is_the_configured_instance`).
 #[test]
 fn an_invalid_config_fails_the_manifest() {
-    for dsn in ["", "not a dsn"] {
+    for dsn in [
+        "",
+        "not a dsn",
+        // sqlx repeats an unknown `sslmode` value, up to the next `&`, in its error.
+        "postgres://uc@db/uc?sslmode=require?password=s3cret",
+    ] {
         let config = StaticConfig(json!({ "config": { "database_url": dsn } }));
         let err = TimescaleDbUsageCollectorPlugin
             .descriptor()
             .build_gts_manifest(&config)
             .expect_err("an invalid configuration must not be published");
+        let err = format!("{err:#}");
         assert!(
-            !format!("{err:#}").contains("not a dsn"),
-            "the error must not echo the DSN: {err:#}"
+            !err.contains("not a dsn") && !err.contains("s3cret"),
+            "the error must not echo the DSN: {err}"
         );
     }
 }

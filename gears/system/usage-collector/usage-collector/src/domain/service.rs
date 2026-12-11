@@ -2119,13 +2119,15 @@ impl Service {
     ///
     /// Returns [`DomainError::TypesRegistryUnavailable`] when the registry is
     /// unavailable or discovery exceeds [`DISCOVERY_BUDGET`],
-    /// [`DomainError::Internal`] when the registry refuses the platform
-    /// credential or answers malformed (in both cases the selector stays
-    /// uncached so the next dispatch retries),
-    /// [`DomainError::PluginNotFound`] when no instance bound in this process
-    /// matches the configured vendor, [`DomainError::InvalidPluginInstance`] on malformed instance
-    /// content, and [`DomainError::PluginUnavailable`] when the scoped client is
-    /// not registered under the resolved scope.
+    /// [`DomainError::Internal`] on any other registry failure (for example a
+    /// refused platform credential or a malformed page),
+    /// [`DomainError::PluginNotFound`] when no valid instance of the configured
+    /// vendor is listed, [`DomainError::PluginUnavailable`] when one is listed
+    /// but no instance of the vendor is bound in this process (or the resolved
+    /// instance's client is no longer registered), and
+    /// [`DomainError::InvalidPluginInstance`] when a bound instance is listed
+    /// without content or with content that does not decode. No failure is
+    /// cached: the next dispatch reads the registry again.
     // @cpt-flow:cpt-cf-usage-collector-flow-foundation-plugin-host-binding:p1
     // @cpt-algo:cpt-cf-usage-collector-algo-foundation-plugin-host-binding:p2
     // @cpt-dod:cpt-cf-usage-collector-dod-foundation-fr-pluggable-storage:p1
@@ -2343,9 +2345,13 @@ fn registry_failure(error: &CanonicalError) -> DomainError {
             diagnostic = error.diagnostic().unwrap_or_default(),
             "usage-collector plugin discovery failed on a non-retryable registry error"
         );
-        DomainError::Internal("plugin discovery failed".to_owned())
+        DomainError::Internal(DISCOVERY_FAILED_DETAIL.to_owned())
     }
 }
+
+/// The fixed detail of a non-outage discovery failure: the registry's own text
+/// stays in the operator log.
+const DISCOVERY_FAILED_DETAIL: &str = "plugin discovery failed";
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

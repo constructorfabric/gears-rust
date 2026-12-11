@@ -190,7 +190,7 @@ async fn registry_failures_are_outages_only_when_retryable() {
             );
         } else {
             assert!(
-                matches!(result, Some(DomainError::Internal(_))),
+                matches!(&result, Some(DomainError::Internal(d)) if d == DISCOVERY_FAILED_DETAIL),
                 "{error:?} -> {result:?}"
             );
         }
