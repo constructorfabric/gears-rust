@@ -644,6 +644,20 @@ mod seam_support;
 use acceptance_support::AcceptanceFixture;
 use bss_pricing_sdk::acceptance::SellabilityV1;
 
+/// The hold-policy read writes nothing: no receipt, command or audit row (D-559).
+#[tokio::test]
+async fn hold_policy_read_writes_nothing() {
+    let f = AcceptanceFixture::new().await;
+    let before = f.counts().await;
+    let policy = bss_pricing::config::SellerHoldPolicy {
+        version: std::num::NonZeroU64::new(7).unwrap(),
+        duration_seconds: std::num::NonZeroU32::new(3600).unwrap(),
+    };
+    let answer = f.service(policy).hold_policy(&f.ctx).await.unwrap();
+    assert_eq!((answer.version, answer.duration_seconds), (7, 3600));
+    assert_eq!(f.counts().await, before);
+}
+
 #[tokio::test]
 async fn acceptance_retry_does_not_refresh_the_deadline() {
     let f = AcceptanceFixture::new().await;

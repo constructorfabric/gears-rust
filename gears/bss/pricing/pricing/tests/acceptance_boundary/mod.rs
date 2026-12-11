@@ -56,8 +56,15 @@ impl authz_resolver_sdk::AuthZResolverApi for Pdp {
                 .with_detail("test PDP unavailable")
                 .create());
         }
+        // A subject type names the one action it is granted on every resource, except
+        // `plan-read`, which is granted `read` on plans only.
+        let kind = request.subject.subject_type.as_deref();
+        let decision = kind == Some(request.action.name.as_str())
+            || (kind == Some("plan-read")
+                && request.action.name == "read"
+                && request.resource.resource_type == "gts.cf.bss.pricing.plan.v1~");
         Ok(EvaluationResponse {
-            decision: request.subject.subject_type.as_deref() == Some(request.action.name.as_str()),
+            decision,
             context: EvaluationResponseContext {
                 constraints: vec![Constraint {
                     predicates: vec![Predicate::In(InPredicate::new(
@@ -323,4 +330,178 @@ fn boundary_failures_keep_canonical_categories_and_concrete_metadata() {
         problem["context"]["violations"][0]["subject"],
         "UsageMeterSemanticsV1"
     );
+}
+
+#[tokio::test]
+async fn hold_policy_answers_the_configured_policy_behind_a_collection_level_plan_read() {
+    let (db, _dir, _) = database().await;
+    let pdp = pdp(vec![ctx("read").subject_tenant_id()]);
+    let policy = SellerHoldPolicy {
+        version: std::num::NonZeroU64::new(7).unwrap(),
+        duration_seconds: std::num::NonZeroU32::new(3600).unwrap(),
+    };
+    let service = CommercialTermsService::new(
+        Arc::new(
+            AuthoringState::new(db, Arc::new(toolkit::ClientHub::new()))
+                .await
+                .unwrap(),
+        ),
+        Arc::new(authz_resolver_sdk::PolicyEnforcer::new(pdp.clone())),
+        clock(),
+        policy,
+    );
+    let answer = service.hold_policy(&ctx("read")).await.unwrap();
+    assert_eq!((answer.version, answer.duration_seconds), (7, 3600));
+    // A caller the PDP refuses `plan:read` is denied; the PDP being down is unavailable.
+    assert_eq!(
+        service
+            .hold_policy(&ctx("denied"))
+            .await
+            .unwrap_err()
+            .status_code(),
+        403
+    );
+    assert_eq!(
+        service
+            .hold_policy(&ctx("outage"))
+            .await
+            .unwrap_err()
+            .status_code(),
+        503
+    );
+    // Every request names the plan collection: `plan` type, `read` action, no resource id.
+    let requests = pdp.requests.lock();
+    assert_eq!(requests.len(), 3);
+    for request in requests.iter() {
+        assert_eq!(
+            request.resource.resource_type,
+            "gts.cf.bss.pricing.plan.v1~"
+        );
+        assert_eq!(request.action.name, "read");
+        assert_eq!(request.resource.id, None);
+        assert_eq!(request.subject.id, ctx("read").subject_id());
+    }
+}
+
+/// D-558: an assessment is a read. A caller the PDP grants only `read` actions assesses a basket
+/// it could not `check`; one refused `plan:read` is denied before anything is read.
+#[tokio::test]
+async fn assessment_needs_read_grants_never_acceptance_create() {
+    use bss_pricing::api::pricing_assessment::PricingAssessmentProvider;
+    use bss_pricing_sdk::assessment::{
+        AssessmentLineQuery, AssessmentVerdict, BasketAssessmentQuery, PricingAssessmentV1,
+    };
+    let f = super::acceptance_support::AcceptanceFixture::new().await;
+    let tenant = f.ctx.subject_tenant_id();
+    let pdp = pdp(vec![tenant]);
+    let service = Arc::new(CommercialTermsService::new(
+        f.fixture.state.clone(),
+        Arc::new(authz_resolver_sdk::PolicyEnforcer::new(pdp.clone())),
+        f.clock.clone(),
+        SellerHoldPolicy::default(),
+    ));
+    let caller = |kind: &str| {
+        SecurityContext::builder()
+            .subject_id(f.ctx.subject_id())
+            .subject_tenant_id(tenant)
+            .subject_type(kind)
+            .build()
+            .unwrap()
+    };
+    let q = &f.query;
+    let basket = BasketAssessmentQuery {
+        tenant_axes: q.tenant_axes.clone(),
+        assessment_id: Uuid::now_v7(),
+        lines: vec![AssessmentLineQuery {
+            line_key: "a".into(),
+            plan_id: q.plan_id,
+            plan_revision_id: q.plan_revision_id,
+            selections: q.selections.clone(),
+            quantity: q.quantity,
+            market: q.market.clone(),
+            start_at: Some(q.start_at),
+            term: None,
+            billing_terms: None,
+        }],
+    };
+    let assessment = PricingAssessmentProvider::new(service.clone());
+    let answer = assessment
+        .assess(&caller("read"), basket.clone())
+        .await
+        .unwrap();
+    assert!(!answer.results.is_empty());
+    assert!(
+        answer
+            .results
+            .iter()
+            .all(|r| r.verdict == AssessmentVerdict::Passed),
+        "{:?}",
+        answer.results
+    );
+    // Every decision asked was a read: the plan revision, then the bound price.
+    let asked: Vec<(String, String)> = pdp
+        .requests
+        .lock()
+        .iter()
+        .map(|r| (r.resource.resource_type.clone(), r.action.name.clone()))
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            ("gts.cf.bss.pricing.plan.v1~".to_owned(), "read".to_owned()),
+            ("gts.cf.bss.pricing.price.v1~".to_owned(), "read".to_owned()),
+        ]
+    );
+    // The same caller may not admit the sale.
+    assert_eq!(
+        SellabilityProvider::new(service)
+            .check(&caller("read"), q.clone(), f.meta.clone())
+            .await
+            .unwrap_err()
+            .status_code(),
+        403
+    );
+    // `plan-read` may read the plan but not its bound price: the price refusal fails the whole
+    // call, after the plan was granted.
+    pdp.requests.lock().clear();
+    assert_eq!(
+        assessment
+            .assess(&caller("plan-read"), basket.clone())
+            .await
+            .unwrap_err()
+            .status_code(),
+        403
+    );
+    let asked: Vec<(String, String)> = pdp
+        .requests
+        .lock()
+        .iter()
+        .map(|r| (r.resource.resource_type.clone(), r.action.name.clone()))
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            ("gts.cf.bss.pricing.plan.v1~".to_owned(), "read".to_owned()),
+            ("gts.cf.bss.pricing.price.v1~".to_owned(), "read".to_owned()),
+        ]
+    );
+    for (kind, status) in [("denied", 403), ("outage", 503)] {
+        assert_eq!(
+            assessment
+                .assess(&caller(kind), basket.clone())
+                .await
+                .unwrap_err()
+                .status_code(),
+            status
+        );
+    }
+    assert_eq!(
+        assessment
+            .assess(&SecurityContext::anonymous(), basket)
+            .await
+            .unwrap_err()
+            .status_code(),
+        401
+    );
+    assert_eq!(f.counts().await, (0, 0, 0));
 }

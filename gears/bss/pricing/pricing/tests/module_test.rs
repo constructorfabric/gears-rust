@@ -524,6 +524,10 @@ async fn init_registers_both_commercial_ports_separately_from_read() {
             .is_ok()
     );
     assert!(hub.get::<dyn SellabilityV1>().is_ok());
+    assert!(
+        hub.get::<dyn bss_pricing_sdk::assessment::PricingAssessmentV1>()
+            .is_ok()
+    );
     let acceptance = hub.get::<dyn PricingAcceptanceV1>().unwrap();
     let tenant = uuid::Uuid::new_v4();
     let ctx = toolkit_security::SecurityContext::builder()
