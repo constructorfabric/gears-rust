@@ -97,6 +97,39 @@ fn realm_owner_tenant_id(body: &str) -> Option<Uuid> {
     Uuid::parse_str(raw).ok()
 }
 
+/// Realm fields Keycloak resets or removes when a realm update leaves them
+/// out (`DefaultExportImportManager::updateRealm`, Keycloak 26): it always
+/// sets the OAuth 2.0 device-flow lifespan and polling interval from the
+/// body; without `attributes` it resets the CIBA and PAR settings kept
+/// there, and with them it removes every attribute the map omits, the
+/// ownership marker included; and the stored browser security headers are
+/// such attributes unless `browserSecurityHeaders` is sent too.
+const ERASURE_CARRIED_REALM_FIELDS: [&str; 4] = [
+    "oauth2DeviceCodeLifespan",
+    "oauth2DevicePollingInterval",
+    "attributes",
+    "browserSecurityHeaders",
+];
+
+/// The body of the erasure's realm update: `displayName` set to the tenant
+/// id, plus [`ERASURE_CARRIED_REALM_FIELDS`] as `read`. Nothing else, so the
+/// update cannot undo a change an operator made to another setting after
+/// the read.
+fn erasure_update_body(
+    read: &serde_json::Map<String, serde_json::Value>,
+    tenant_id: Uuid,
+) -> serde_json::Value {
+    let mut body: serde_json::Map<String, serde_json::Value> = ERASURE_CARRIED_REALM_FIELDS
+        .iter()
+        .filter_map(|field| read.get(*field).map(|v| ((*field).to_owned(), v.clone())))
+        .collect();
+    body.insert(
+        "displayName".into(),
+        serde_json::Value::String(tenant_id.to_string()),
+    );
+    serde_json::Value::Object(body)
+}
+
 /// Decoded `provisioning_metadata` input (PRD "Explicit Realm Binding" wire shape).
 #[domain_model]
 #[derive(Debug)]
@@ -1691,12 +1724,19 @@ impl TenantFacade {
     /// carry this tenant's ownership marker, is left alone: the `shared`
     /// and `adopted` bindings write no display name from the tenant name.
     ///
-    /// The update writes back the representation just read with only
-    /// `displayName` changed: Keycloak resets some settings that a partial
-    /// representation leaves out (the OAuth 2.0 device-flow lifespan and
-    /// polling interval, for one). Emits `realm.name_erased` on success,
-    /// whether or not a realm was updated. Idempotent, and bounded by
-    /// `provision_timeout_ms` like the sagas.
+    /// The update body is the new `displayName` plus the few fields
+    /// Keycloak resets or removes when a body leaves them out, taken from
+    /// the read just before it (see [`erasure_update_body`]). Every other
+    /// setting, `enabled`, `notBefore` and the brute-force and password
+    /// policies among them, stays out of the body and keeps the value it
+    /// has when the update lands, so an operator change made since the read
+    /// is not undone.
+    ///
+    /// Returns whether a display name was replaced: `false` when no realm
+    /// of the tenant held the name, including a realm that went between
+    /// the read and the update. Emits `realm.name_erased` with that
+    /// outcome. Idempotent, and bounded by `provision_timeout_ms` like the
+    /// sagas.
     ///
     /// # Errors
     ///
@@ -1707,7 +1747,7 @@ impl TenantFacade {
         &self,
         actor: &SecurityContext,
         tenant_id: Uuid,
-    ) -> Result<(), PluginError> {
+    ) -> Result<bool, PluginError> {
         let realm_name = format!("realm-{tenant_id}");
         let realm = realm_name.as_str();
         let erase = async {
@@ -1717,21 +1757,16 @@ impl TenantFacade {
                     self.read_owned_realm(&bootstrap, realm, tenant_id).await
                 })
                 .await?;
-            let Some(mut representation) = owned else {
+            let Some(representation) = owned else {
                 return Ok(false);
             };
-            representation.insert(
-                "displayName".into(),
-                serde_json::Value::String(tenant_id.to_string()),
-            );
-            let payload = serde_json::Value::Object(representation);
+            let payload = erasure_update_body(&representation, tenant_id);
             let payload = &payload;
             self.kc_factory
                 .with_reactive_401_bootstrap(|bootstrap| async move {
                     self.put_realm(&bootstrap, realm, payload).await
                 })
-                .await?;
-            Ok(true)
+                .await
         };
         let timeout = std::time::Duration::from_millis(self.cfg.provision_timeout_ms);
         let updated = tokio::time::timeout(timeout, erase)
@@ -1748,7 +1783,7 @@ impl TenantFacade {
                 })
             })?;
         audit::emit_realm_name_erased(actor, tenant_id, realm, updated);
-        Ok(())
+        Ok(updated)
     }
 
     /// `GET /admin/realms/{realm}`: the realm representation when the
@@ -1796,14 +1831,15 @@ impl TenantFacade {
         }
     }
 
-    /// `PUT /admin/realms/{realm}` with `payload`. A 404 means the realm
-    /// went after it was read, which leaves nothing holding the name.
+    /// `PUT /admin/realms/{realm}` with `payload`: `true` once Keycloak
+    /// applied it, `false` on a 404, which means the realm went after it
+    /// was read and leaves nothing holding the name.
     async fn put_realm(
         &self,
         bootstrap: &KcAdminClient,
         realm_name: &str,
         payload: &serde_json::Value,
-    ) -> Result<(), PluginError> {
+    ) -> Result<bool, PluginError> {
         let url = format!(
             "{}admin/realms/{}",
             self.kc_factory.base_url_str(),
@@ -1812,8 +1848,10 @@ impl TenantFacade {
         let (status, body) = bootstrap
             .raw_request("PUT", &url, Some(payload), "/admin/realms/{realm}")
             .await?;
-        if (200..=299).contains(&status) || status == 404 {
-            Ok(())
+        if (200..=299).contains(&status) {
+            Ok(true)
+        } else if status == 404 {
+            Ok(false)
         } else if status == 403 {
             Err(PluginError::BootstrapPermsMissing {
                 realm: realm_name.into(),

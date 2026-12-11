@@ -77,6 +77,13 @@
 //!   `TenantErased` once more before `TenantHardDelete`, and does not
 //!   proceed until every hook has taken it, so a delivery that failed at
 //!   erasure time and was never retried still reaches every hook.
+//! * **An erasure can arrive during a hard delete.** An erasure that
+//!   commits while the hard delete is already delivering `TenantHardDelete`
+//!   reaches a hook after that event. AM then keeps the tenant, and its next
+//!   attempt delivers `TenantErased` and `TenantHardDelete` again, in that
+//!   order, before the tenant goes. A hook MUST therefore handle
+//!   `TenantErased` for a tenant whose `TenantHardDelete` it has already
+//!   handled.
 //! * **Already authorized.** AM has authorized the operation before it
 //!   delivers the event. The `SecurityContext` passed along identifies the
 //!   actor for audit only — the end user for a user delete or a tenant
@@ -114,6 +121,11 @@ pub enum PrincipalLifecycleEvent {
     ///
     /// Delivered by an explicit erasure, and once more by the hard delete
     /// of an erased tenant; never for a tenant whose name was not erased.
+    /// AM tells an erased name by its value, the tenant's own id, which
+    /// create and rename refuse. A tenant that took its own id as a name
+    /// before that was refused counts as erased, so its hard delete delivers
+    /// this event as well; a copy of such a name already holds the id, so
+    /// the event changes nothing in it.
     /// The tenant stays soft-deleted, and its retention window is unchanged;
     /// at the end of it the hard delete waits until every hook has taken this
     /// event once more.

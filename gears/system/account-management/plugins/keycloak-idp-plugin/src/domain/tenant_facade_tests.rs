@@ -5476,9 +5476,11 @@ async fn realm_puts(server: &MockServer, realm: &str) -> Vec<serde_json::Value> 
 }
 
 /// A created realm carries the tenant's name as its display name; after
-/// AM erases the name, the plugin writes the realm back with the tenant
-/// id as its display name and every other setting as read, so Keycloak
-/// cannot reset what a partial update would leave out.
+/// AM erases the name, the plugin sets the tenant id as the display name.
+/// The update also carries, as read, the fields Keycloak would reset or
+/// drop if the body left them out: the device-flow pair, the whole
+/// attributes map (CIBA and PAR settings, the ownership marker) and the
+/// browser security headers. Nothing else.
 #[tokio::test]
 async fn erasure_replaces_the_display_name_of_our_created_realm() {
     let server = MockServer::start().await;
@@ -5486,13 +5488,71 @@ async fn erasure_replaces_the_display_name_of_our_created_realm() {
         let tenant_uuid = Uuid::new_v4();
         let realm = format!("realm-{tenant_uuid}");
         mount_token_endpoints(&server, &realm).await;
+        let attributes = serde_json::json!({
+            "cf.provisioning.tenant_id": tenant_uuid.to_string(),
+            "cibaBackchannelTokenDeliveryMode": "ping",
+            "cibaExpiresIn": "300",
+            "cibaInterval": "7",
+            "cibaAuthRequestedUserHint": "login_hint",
+            "parRequestUriLifespan": "90",
+        });
+        let headers = serde_json::json!({ "xFrameOptions": "DENY" });
         let mut stored = realm_body_with_owner(&realm, tenant_uuid);
+        stored["attributes"] = attributes.clone();
         stored["displayName"] = serde_json::json!("Jane Doe Consulting");
         stored["oauth2DeviceCodeLifespan"] = serde_json::json!(120);
         stored["oauth2DevicePollingInterval"] = serde_json::json!(10);
+        stored["browserSecurityHeaders"] = headers.clone();
+        stored["sslRequired"] = serde_json::json!("external");
         Mock::given(method("GET"))
             .and(path(format!("/admin/realms/{realm}")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(stored.clone()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(stored))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        let updated = build_facade(&server)
+            .erase_realm_display_name(&build_system_ctx(Uuid::nil()), tenant_uuid)
+            .await
+            .expect("erasure");
+
+        assert!(updated);
+        let expected = serde_json::json!({
+            "displayName": tenant_uuid.to_string(),
+            "oauth2DeviceCodeLifespan": 120,
+            "oauth2DevicePollingInterval": 10,
+            "attributes": attributes,
+            "browserSecurityHeaders": headers,
+        });
+        assert_eq!(realm_puts(&server, &realm).await, vec![expected]);
+    })
+    .await;
+}
+
+/// Realm security settings the erasure read can be stale when its update
+/// lands: an operator may disable the realm or revoke its sessions (a
+/// not-before) in between. Keycloak applies each of these fields when the
+/// body carries it, so the erasure's update carries none of them.
+#[tokio::test]
+async fn erasure_does_not_write_back_realm_security_settings() {
+    let server = MockServer::start().await;
+    temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+        let tenant_uuid = Uuid::new_v4();
+        let realm = format!("realm-{tenant_uuid}");
+        mount_token_endpoints(&server, &realm).await;
+        let mut stored = realm_body_with_owner(&realm, tenant_uuid);
+        stored["displayName"] = serde_json::json!("Jane Doe Consulting");
+        stored["enabled"] = serde_json::json!(true);
+        stored["notBefore"] = serde_json::json!(0);
+        stored["bruteForceProtected"] = serde_json::json!(false);
+        stored["passwordPolicy"] = serde_json::json!("length(8)");
+        Mock::given(method("GET"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(stored))
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
@@ -5506,9 +5566,61 @@ async fn erasure_replaces_the_display_name_of_our_created_realm() {
             .await
             .expect("erasure");
 
-        let mut expected = stored;
-        expected["displayName"] = serde_json::json!(tenant_uuid.to_string());
-        assert_eq!(realm_puts(&server, &realm).await, vec![expected]);
+        let puts = realm_puts(&server, &realm).await;
+        assert_eq!(puts.len(), 1, "one update");
+        assert_eq!(
+            puts[0]["displayName"],
+            serde_json::json!(tenant_uuid.to_string())
+        );
+        let replayed: Vec<&str> = [
+            "enabled",
+            "notBefore",
+            "bruteForceProtected",
+            "passwordPolicy",
+        ]
+        .into_iter()
+        .filter(|k| puts[0].get(*k).is_some())
+        .collect();
+        assert_eq!(
+            replayed,
+            Vec::<&str>::new(),
+            "security settings written back"
+        );
+    })
+    .await;
+}
+
+/// A realm that goes between the read and the update answers the update
+/// with 404: nothing holds the name any more, so the erasure succeeds, and
+/// reports that it replaced no display name.
+#[tokio::test]
+async fn erasure_of_a_realm_gone_before_the_update_replaces_nothing() {
+    let server = MockServer::start().await;
+    temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+        let tenant_uuid = Uuid::new_v4();
+        let realm = format!("realm-{tenant_uuid}");
+        mount_token_endpoints(&server, &realm).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(realm_body_with_owner(&realm, tenant_uuid)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+            .mount(&server)
+            .await;
+
+        let updated = build_facade(&server)
+            .erase_realm_display_name(&build_system_ctx(Uuid::nil()), tenant_uuid)
+            .await
+            .expect("a realm that is gone holds no name");
+
+        assert!(!updated);
+        assert_eq!(realm_puts(&server, &realm).await.len(), 1);
     })
     .await;
 }
@@ -5540,11 +5652,12 @@ async fn erasure_leaves_absent_and_foreign_realms_alone() {
                 .mount(&server)
                 .await;
 
-            build_facade(&server)
+            let updated = build_facade(&server)
                 .erase_realm_display_name(&build_system_ctx(Uuid::nil()), tenant_uuid)
                 .await
                 .unwrap_or_else(|e| panic!("{case}: {e}"));
 
+            assert!(!updated, "{case}");
             assert!(realm_puts(&server, &realm).await.is_empty(), "{case}");
         })
         .await;

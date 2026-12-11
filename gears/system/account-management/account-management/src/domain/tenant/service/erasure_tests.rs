@@ -670,8 +670,10 @@ async fn a_tenant_cannot_take_its_own_id_as_a_name() {
 
 /// An erasure that commits while the hard delete is already running,
 /// after its `TenantErased` check and before its teardown, must not lose
-/// its event: the teardown defers, and the next tick delivers
-/// `TenantErased` before the tenant goes.
+/// its event. The `TenantHardDelete` that went out before the erasure
+/// cannot be taken back, as the SDK contract says; the teardown defers,
+/// and the next tick delivers `TenantErased` and then `TenantHardDelete`
+/// again before the tenant goes.
 #[tokio::test]
 async fn an_erasure_during_the_hard_delete_defers_the_teardown() {
     use futures::FutureExt;
@@ -734,6 +736,6 @@ async fn an_erasure_during_the_hard_delete_defers_the_teardown() {
             PrincipalLifecycleEvent::TenantErased { tenant_id: CHILD },
             PrincipalLifecycleEvent::TenantHardDelete { tenant_id: CHILD },
         ],
-        "TenantErased reaches the hooks before the tenant goes"
+        "the tenant goes only after TenantErased and a TenantHardDelete that follows it"
     );
 }
