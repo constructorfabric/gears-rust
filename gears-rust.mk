@@ -908,21 +908,26 @@ test-fips: install-tools
 
 GM_PG_TAG := $(shell sed -n 's/^pub const POSTGRES_TAG: &str = "\(.*\)";/\1/p' libs/test-containers/src/lib.rs)
 GM_MARIADB_TAG := $(shell sed -n 's/^pub const MARIADB_TAG: &str = "\(.*\)";/\1/p' libs/test-containers/src/lib.rs)
-GM_PG_URL := postgres://postgres:pass@127.0.0.1:55432/postgres
-GM_MARIADB_URL := mysql://root:root@127.0.0.1:53306/mysql
 
 ## Run the github-mirror gear's suite on PostgreSQL and MariaDB (Docker required)
+##
+## Docker picks the host ports (`127.0.0.1::<port>`), read back with `docker port`.
+## A fixed host port lies in the kernel's ephemeral range and can already be held
+## by a container or connection of an earlier lane on the same runner.
 test-github-mirror-db: install-tools
 	$(call print_target_banner)
 	@docker rm -f gm-test-postgres gm-test-mariadb >/dev/null 2>&1 || true
-	docker run -d --name gm-test-postgres -e POSTGRES_PASSWORD=pass -p 55432:5432 postgres:$(GM_PG_TAG)
-	docker run -d --name gm-test-mariadb -e MARIADB_ROOT_PASSWORD=root -p 53306:3306 mariadb:$(GM_MARIADB_TAG)
+	docker run -d --name gm-test-postgres -e POSTGRES_PASSWORD=pass -p 127.0.0.1::5432 postgres:$(GM_PG_TAG)
+	docker run -d --name gm-test-mariadb -e MARIADB_ROOT_PASSWORD=root -p 127.0.0.1::3306 mariadb:$(GM_MARIADB_TAG)
 	@for i in $$(seq 1 120); do docker exec gm-test-postgres pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break; sleep 1; done; \
 		docker exec gm-test-postgres pg_isready -h 127.0.0.1 -U postgres
 	@for i in $$(seq 1 120); do docker exec gm-test-mariadb mariadb-admin ping -h 127.0.0.1 -uroot -proot >/dev/null 2>&1 && break; sleep 1; done; \
 		docker exec gm-test-mariadb mariadb-admin ping -h 127.0.0.1 -uroot -proot
-	GM_TEST_DATABASE_URL=$(GM_PG_URL) cargo nextest run -p cf-gears-github-mirror --features integration --no-fail-fast; pg=$$?; \
-	GM_TEST_DATABASE_URL=$(GM_MARIADB_URL) cargo nextest run -p cf-gears-github-mirror --features integration --no-fail-fast; maria=$$?; \
+	pg_addr=$$(docker port gm-test-postgres 5432/tcp) && maria_addr=$$(docker port gm-test-mariadb 3306/tcp) \
+		|| { docker rm -f gm-test-postgres gm-test-mariadb >/dev/null; exit 1; }; \
+	echo "PostgreSQL on $$pg_addr, MariaDB on $$maria_addr"; \
+	GM_TEST_DATABASE_URL=postgres://postgres:pass@$$pg_addr/postgres cargo nextest run -p cf-gears-github-mirror --features integration --no-fail-fast; pg=$$?; \
+	GM_TEST_DATABASE_URL=mysql://root:root@$$maria_addr/mysql cargo nextest run -p cf-gears-github-mirror --features integration --no-fail-fast; maria=$$?; \
 	docker rm -f gm-test-postgres gm-test-mariadb >/dev/null; \
 	test $$pg -eq 0 && test $$maria -eq 0
 
