@@ -11,6 +11,7 @@ on:
       - '.cargo/**'
       - '.clusterfuzzlite/**'
       - 'tools/fuzz/**'
+      - '.github/workflows/clusterfuzzlite.yml'
       - '!**/tests/**'
       - '!testing/**'
       - '!**/*.md'
@@ -42,6 +43,12 @@ jobs:
       - name: Build Fuzzers (${{ matrix.sanitizer }})
         id: build
         uses: google/clusterfuzzlite/actions/build_fuzzers@v1
+        # No ClusterFuzz deployment: nothing uploads a corpus, build or coverage
+        # here, and looking for one pages GET /actions/artifacts without end
+        # (upstream loop runs until it sees total_count items; the API returns
+        # fewer), which spends the whole GITHUB_TOKEN budget of the repository.
+        env:
+          NO_CLUSTERFUZZ_DEPLOYMENT: 'true'
         with:
           language: rust
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -50,6 +57,8 @@ jobs:
       - name: Run Fuzzers (${{ matrix.sanitizer }})
         id: run
         uses: google/clusterfuzzlite/actions/run_fuzzers@v1
+        env:
+          NO_CLUSTERFUZZ_DEPLOYMENT: 'true'  # see Build Fuzzers
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           fuzz-seconds: 600
