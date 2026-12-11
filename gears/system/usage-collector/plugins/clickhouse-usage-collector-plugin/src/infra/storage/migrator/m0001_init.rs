@@ -87,7 +87,7 @@ fn catalog() -> Table {
         // Discriminants must match `entity::UsageTypeKindCode`.
         .column(
             "kind",
-            "Enum8('counter' = 1, 'gauge' = 2)",
+            KIND_COLUMN_TYPE,
             "Counter or gauge classification; stored verbatim",
         )
         .column(
@@ -109,6 +109,16 @@ fn catalog() -> Table {
 /// `gts_id`. The table carries no TTL and no time column, so it is not
 /// partitioned.
 pub const CATALOG_ORDER_BY: &[&str] = &["gts_id"];
+
+/// Type of `usage_type_catalog.kind`. Discriminants must match
+/// `entity::UsageTypeKindCode`; the value names are mirrored by
+/// `query::translate::KIND_VALUES`, which a test keeps in step with this.
+pub const KIND_COLUMN_TYPE: &str = "Enum8('counter' = 1, 'gauge' = 2)";
+
+/// Type of `usage_records.status`. Discriminants must match
+/// `entity::UsageRecordStatusCode`; the value names are mirrored by
+/// `query::translate::STATUS_VALUES`, which a test keeps in step with this.
+pub const STATUS_COLUMN_TYPE: &str = "Enum8('active' = 1, 'inactive' = 2)";
 
 /// The `ReplacingMergeTree` version column of both tables. Merges and `FINAL`
 /// keep the row with the highest value; without it they keep the last insert.
@@ -186,7 +196,7 @@ fn records() -> Table {
         // Discriminants must match `entity::UsageRecordStatusCode`.
         .column(
             "status",
-            "Enum8('active' = 1, 'inactive' = 2)",
+            STATUS_COLUMN_TYPE,
             "Lifecycle status; transitions are new versioned rows, never in-place UPDATE",
         )
         .column(

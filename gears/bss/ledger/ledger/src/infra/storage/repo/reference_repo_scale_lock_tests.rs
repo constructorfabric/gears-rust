@@ -149,11 +149,9 @@ async fn a_first_registration_that_disagrees_with_posted_lines_is_locked() {
     seed_line(&db, tenant).await;
     let scope = AccessScope::for_tenant(tenant);
     for (currency, scale) in [("TKA", 3), ("TKB", 2)] {
-        assert!(
-            matches!(
-                register(&repo, &db, tenant, currency, scale).await,
-                Err(RepoError::CurrencyScaleLocked(code)) if code == currency
-            ),
+        assert_eq!(
+            register(&repo, &db, tenant, currency, scale).await,
+            Err(RepoError::CurrencyScaleLocked(currency.to_owned())),
             "{currency}@{scale}"
         );
         assert!(

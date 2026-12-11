@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-license-resolver"
-version = "0.3.1"
+version = "0.3.3"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -20,8 +20,9 @@ workspace = true
 [dependencies]
 # Local dependencies
 license-resolver-sdk = { workspace = true, features = ["rest-client", "rest-server"] }
-types-registry-sdk = { workspace = true }
-types-registry = { workspace = true }
+# The registry is consumed (`#[toolkit::consumes]`), never linked: `rest-client`
+# lets the runtime wire a remote registry when none runs in this process.
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 
 # ToolKit dependencies
 toolkit = { workspace = true }

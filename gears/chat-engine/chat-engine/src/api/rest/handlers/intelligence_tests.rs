@@ -5,7 +5,7 @@ use serde_json::json;
 #[test]
 fn patch_body_deserializes_none_policy() {
     let body: PatchRetentionPolicyBody = serde_json::from_value(json!({"type": "none"})).unwrap();
-    assert!(matches!(body.policy, RetentionPolicy::None));
+    assert_eq!(body.policy, RetentionPolicy::None);
 }
 
 #[test]

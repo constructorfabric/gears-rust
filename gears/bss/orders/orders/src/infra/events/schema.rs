@@ -1,11 +1,12 @@
 //! GTS documents for the Orders event contract (DESIGN §4.7): the Orders topic instance, the
-//! abstract order-event base and the eleven final event types. They are GTS inventory entries
-//! that `types-registry` seeds at its own init, before the `init` of any gear that depends on
-//! it; Event Broker loads them from `types-registry` and the producer prepares them before
-//! readiness. The schemas are the published contract consumers validate against.
+//! abstract order-event base and the eleven final event types. They are declared to the crate's
+//! local GTS collector, so `bss-orders` publishes them with its other declarations and the
+//! runtime admits them before any application `init`; Event Broker loads them from
+//! `types-registry` and the producer prepares them before readiness. The schemas are the
+//! published contract consumers validate against.
 use event_broker_sdk::gts::TopicV1;
 use serde_json::{Value, json};
-use toolkit_gts::gts_instance;
+use toolkit_gts::local::gts_instance;
 
 use bss_orders_sdk::catalog::OrderState;
 
@@ -411,24 +412,34 @@ fn final_type(id: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
+// Each hand-written schema goes to both collectors, as the `toolkit_gts::local` macros do: the
+// crate's own (what `bss-orders` publishes) and the process-wide one (what an embedded registry
+// seeds).
+const EVENT_BASE_DECLARATION: toolkit_gts::InventoryTypeSchema = toolkit_gts::InventoryTypeSchema {
+    type_id: EVENT_BASE,
+    schema_fn: || abstract_base().to_string(),
+};
+
+toolkit_gts::inventory::submit! { EVENT_BASE_DECLARATION }
 toolkit_gts::inventory::submit! {
-    toolkit_gts::InventoryTypeSchema {
-        type_id: EVENT_BASE,
-        schema_fn: || abstract_base().to_string(),
-    }
+    crate::__toolkit_gts_inventory::TypeSchema(EVENT_BASE_DECLARATION)
 }
 
 macro_rules! submit_final_types {
     ($($kind:ident),+ $(,)?) => {$(
-        toolkit_gts::inventory::submit! {
-            toolkit_gts::InventoryTypeSchema {
+        const _: () = {
+            const DECLARATION: toolkit_gts::InventoryTypeSchema = toolkit_gts::InventoryTypeSchema {
                 type_id: <super::payload::$kind as super::payload::EventKind>::TYPE_ID,
                 schema_fn: || {
                     final_type(<super::payload::$kind as super::payload::EventKind>::TYPE_ID)
                         .to_string()
                 },
+            };
+            toolkit_gts::inventory::submit! { DECLARATION }
+            toolkit_gts::inventory::submit! {
+                crate::__toolkit_gts_inventory::TypeSchema(DECLARATION)
             }
-        }
+        };
     )+};
 }
 

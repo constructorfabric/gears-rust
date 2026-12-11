@@ -843,6 +843,14 @@ async fn concurrent_checkpoint_contenders_on_one_snapshot_never_fork() -> anyhow
 async fn cleanup_sweeps_expired_markers_and_preserves_live_replaced_and_unresolved()
 -> anyhow::Result<()> {
     let pg = Pg::new().await?;
+    // The leases below are set from the database clock, which measures their age: the
+    // container's clock can run behind the host's (WSL2 after the host sleeps).
+    let now = time::OffsetDateTime::from_unix_timestamp_nanos(
+        i128::from(
+            pg.scalar("SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint AS n")
+                .await?,
+        ) * 1000,
+    )?;
     let (runtime, _) = pg.role("runtime").await?;
     create(&runtime, 1).await?;
     // (a) expired settled refusal → deleted.
@@ -865,14 +873,12 @@ async fn cleanup_sweeps_expired_markers_and_preserves_live_replaced_and_unresolv
                 lock.replace(&target, proposed).await?;
                 let mut attempt = super::executions::attempt();
                 attempt.idempotency_execution_id = u(203);
-                attempt.lease_until =
-                    Some(time::OffsetDateTime::now_utc() - time::Duration::hours(1));
+                attempt.lease_until = Some(now - time::Duration::hours(1));
                 lock.insert_commercial_attempt(attempt).await?;
                 let mut registry = super::executions::registry(201);
                 registry.execution_id = u(203);
-                registry.lease_expires_at =
-                    Some(time::OffsetDateTime::now_utc() - time::Duration::hours(1));
-                registry.expires_at = time::OffsetDateTime::now_utc() - time::Duration::days(1);
+                registry.lease_expires_at = Some(now - time::Duration::hours(1));
+                registry.expires_at = now - time::Duration::days(1);
                 let principal = AccessScope::single(
                     toolkit_security::access_scope::ScopeConstraint::new(vec![
                         toolkit_security::access_scope::ScopeFilter::eq("principal_scope", "actor"),
@@ -894,7 +900,7 @@ async fn cleanup_sweeps_expired_markers_and_preserves_live_replaced_and_unresolv
     let discovered = crate::infra::maintenance::scope::discover_expired_idempotency(
         &maintenance,
         &grant,
-        time::OffsetDateTime::now_utc(),
+        now,
         10,
     )
     .await?;

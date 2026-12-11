@@ -39,6 +39,11 @@ use uuid::Uuid;
 struct Request {
     scope: AccessScope,
     related_scope: AccessScope,
+    /// A fresh check on the service read path (D-555): the receipt's prices are read in its
+    /// catalog tenant, not under a price read of the caller's own. Its SKUs are read as the
+    /// caller in every case, and Products judges a service caller of another tenant by its own
+    /// service read (products P-D-283).
+    service: bool,
     digest: bss_pricing_sdk::Digest,
     query: FulfilmentQuery,
     key: Option<CommandScope>,
@@ -153,18 +158,16 @@ impl CommercialTermsService {
         meta: Option<CommandMeta>,
     ) -> Result<(Arc<Request>, toolkit_db::Db, Uuid), CanonicalError> {
         let tenant = query.tenant_axes.seller_tenant_id;
-        let scope = self
-            .scope(
-                ctx,
-                tenant,
-                if meta.is_some() {
-                    actions::HOLD
-                } else {
-                    actions::READ
-                },
-                Some(query.acceptance.acceptance_id),
+        let id = query.acceptance.acceptance_id;
+        // A hold keeps its own gate; a fresh check reads like the receipt (D-555).
+        let (scope, service) = if meta.is_some() {
+            (
+                self.scope(ctx, tenant, actions::HOLD, Some(id)).await?,
+                false,
             )
-            .await?;
+        } else {
+            self.read_scope(ctx, tenant, id).await?
+        };
         if let Some(meta) = &meta {
             crate::api::rest::preconditions::validate_idempotency_key(&meta.idempotency_key)?;
         }
@@ -173,6 +176,7 @@ impl CommercialTermsService {
         let r = Arc::new(Request {
             scope,
             related_scope,
+            service,
             digest: fulfilment_digest(&query),
             query,
             key: meta.map(|m| CommandScope {
@@ -222,9 +226,15 @@ impl CommercialTermsService {
         let reader = PricingReadProvider::new(self.state.clone(), self.enforcer.clone());
         let mut prices = Vec::with_capacity(receipt.bindings.len());
         for binding in &receipt.bindings {
-            let scope = reader
-                .scope(ctx, tenant, &resource_types::PRICE, binding.price.price_id)
-                .await?;
+            // On the service read path the authorized receipt is the grant: its own prices are
+            // read in its catalog tenant, the scope's tenant projection, as its hold rows are.
+            let scope = if r.service {
+                r.related_scope.clone()
+            } else {
+                reader
+                    .scope(ctx, tenant, &resource_types::PRICE, binding.price.price_id)
+                    .await?
+            };
             let row = price_repo::find(&conn, &scope, tenant, binding.price.price_id)
                 .await?
                 .ok_or_else(|| CanonicalError::from(R::PermissionDenied))?;
@@ -232,6 +242,9 @@ impl CommercialTermsService {
         }
         let registry = reference_registry::resolve(&self.state.hub)
             .map_err(|e| support::registry_unavailable(&e))?;
+        // The live SKUs are read as the caller in the catalog tenant on both paths. A service
+        // principal of another tenant is judged by Products' service read there (D-555, products
+        // P-D-283); nothing is read as pricing's system actor.
         let ids: Vec<Uuid> = receipt.bindings.iter().map(|b| b.sku_id).collect();
         let found = registry
             .skus_for_write(ctx, tenant, &ids)

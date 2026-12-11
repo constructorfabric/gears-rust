@@ -46,7 +46,7 @@ use crate::models::{BarrierMode, Capability, EvaluationResponse};
 /// `UnadvertisedCapabilities`), and downstream crates consume this enum
 /// through a pinned toolkit, so exhaustive matches there must not break on a
 /// cargo-compatible patch release.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConstraintCompileError {
     /// Constraints were required but the PDP returned none.

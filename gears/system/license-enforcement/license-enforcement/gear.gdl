@@ -5,10 +5,14 @@ gdl_version = "1.0"
 # Gearbox product metadata for License Enforcement.
 #
 # Projected from #[toolkit::gear]: id, runtime_caps (db, rest, stateful), colocated_deps
-# (types-registry, authz-resolver, tenant-resolver).
+# (authz-resolver, tenant-resolver). The registry is consumed, not a colocated
+# dep: it may run in another process.
+
+TR_SDK = cargo(crate_name = "cf-gears-types-registry-sdk", lib = "types_registry_sdk", path = "../../types-registry/types-registry-sdk", features = ["rest-client"])
 
 gear(
-    deps = ["types-registry", "authz-resolver", "tenant-resolver"],
+    deps = ["authz-resolver", "tenant-resolver"],
+    consumes = [consume(contract = "PlatformTypesRegistryApi", rust = "types_registry_sdk::PlatformTypesRegistryApi", sdk = TR_SDK)],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/system/license-enforcement/license-enforcement"),
     maturity = "preview",
     implementation = "in-progress",

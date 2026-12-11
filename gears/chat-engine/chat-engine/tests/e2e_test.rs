@@ -285,7 +285,7 @@ fn it_retention_policy_serde_flat_tagged_roundtrip() {
         let v = serde_json::to_value(&variant).expect("serialize");
         assert_eq!(v, expected, "RetentionPolicy {variant:?}");
         let restored: RetentionPolicy = serde_json::from_value(v).expect("deserialize");
-        assert_eq!(serde_json::to_value(&restored).unwrap(), expected);
+        assert_eq!(restored, variant);
     }
 }
 

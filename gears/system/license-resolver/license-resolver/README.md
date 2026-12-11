@@ -8,7 +8,8 @@ The `cf-gears-license-resolver` gear provides:
 
 - **Principal mapping** — Maps a principal subject (principal type + id) to the Subject contract type configured for its principal type or its nearest ancestor; an unmapped principal is not granted
 - **Contract validation** — Resolves the Subject / Resource contract types from types-registry and validates the request against them (schemas + `admitted_subjects`) before anything else runs
-- **Plugin discovery** — Finds license-resolver plugins via GTS types-registry
+- **Plugin discovery** — Finds license-resolver plugins via GTS types-registry, among the instances whose client is bound in this process
+- **Registry** — Consumes `PlatformTypesRegistryApi` and does not link types-registry, so the registry may run in this process or in another. The runtime publishes the SDK's licensing base types and plugin spec before `init`
 - **Vendor-based selection** — Selects a plugin by vendor and priority, memoized after the first resolution
 - **Fail-closed semantics** — A non-conforming request, a missing plugin and an unreachable backend all yield an error; none of them can produce a granted decision
 - **ClientHub and REST** — Registers `PlatformLicenseResolverApi` and `LicenseResolverApi` in ClientHub and hosts them at `POST /license-resolver/v1/platform/is-licensed` (service credential, platform services only) and `POST /license-resolver/v1/is-licensed` (bearer token, any authenticated principal, answers only about that principal)
@@ -112,7 +113,7 @@ Every label comes from a bounded set. `contract_type` carries a real type id onl
 
 ## Writing a Plugin
 
-Implement `LicenseResolverPluginClient` from `cf-gears-license-resolver-sdk` and register a GTS instance derived from `LicenseResolverPluginSpecV1`, plus a scoped ClientHub entry keyed by that instance id. Requests reaching a plugin already conform to a registered contract.
+Implement `LicenseResolverPluginClient` from `cf-gears-license-resolver-sdk`, publish a GTS instance derived from `LicenseResolverPluginSpecV1` through `gts_publication`, and in `init` bind the client to it with `bind_plugin_instances`. An instance registered through the legacy `TypesRegistryClient` lands only in an in-process registry's legacy catalogue, which the gateway does not read. Requests reaching a plugin already conform to a registered contract.
 
 ## Testing
 

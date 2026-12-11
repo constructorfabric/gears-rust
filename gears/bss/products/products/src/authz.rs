@@ -23,7 +23,32 @@ pub mod actions {
     pub const APPROVE: &str = "approve";
     pub const SETTINGS: &str = "settings";
     pub const REFERENCE: &str = "reference";
-    pub const ALL: &[&str] = &[READ, AUTHOR, SUBMIT, APPROVE, SETTINGS, REFERENCE];
+    /// A platform service principal's read of SKU heads through the in-process registry, in a
+    /// tenant other than its own, with that tenant as the decision's context tenant (P-D-283).
+    pub const SERVICE_READ: &str = "service_read";
+    pub const ALL: &[&str] = &[
+        READ,
+        AUTHOR,
+        SUBMIT,
+        APPROVE,
+        SETTINGS,
+        REFERENCE,
+        SERVICE_READ,
+    ];
+}
+/// The platform service subject types (P-D-283): the platform's service subject type, and its
+/// pre-rename spelling, which an account provisioned before the rename may still carry. The
+/// same two types as pricing's service read path (pricing D-555).
+pub const SERVICE_SUBJECT_TYPES: [&str; 2] = [
+    toolkit_gts::gts_id!("cf.core.security.subject_service.v1~"),
+    toolkit_gts::gts_id!("cf.core.security.subject_service_principal.v1~"),
+];
+/// Whether `ctx` is a platform service subject ([`SERVICE_SUBJECT_TYPES`]). The type only
+/// selects which question the PDP is asked; it grants nothing by itself.
+#[must_use]
+pub fn is_service_subject(ctx: &SecurityContext) -> bool {
+    ctx.subject_type()
+        .is_some_and(|t| SERVICE_SUBJECT_TYPES.contains(&t))
 }
 /// Every resource is scoped by its owning tenant and optional row identity.
 pub const SUPPORTED_PROPERTIES: &[&str] =
@@ -100,7 +125,8 @@ pub enum AuthzError {
 /// only cost an `IN` list of every descendant tenant, deleted ones included, on every scope
 /// check — thousands of bind parameters under a root tenant with thousands of descendants,
 /// and a deny once the PDP's expansion cap is crossed. An `EQ` also stays decidable in memory,
-/// which `scope_holds` needs for `caller_can_approve`.
+/// which `scope_holds` needs for `caller_can_approve`. The one read in a tenant the caller names
+/// is [`access_scope_in`] (P-D-283).
 ///
 /// # Errors
 ///
@@ -113,9 +139,48 @@ pub async fn access_scope(
     action: &str,
     owner_tenant_id: Option<Uuid>,
 ) -> Result<AccessScope, AuthzError> {
+    ask(enforcer, ctx, resource, action, owner_tenant_id, None).await
+}
+
+/// The PEP gate of a read in a tenant the caller names, which is not its own (P-D-283, amending
+/// P-D-265 for that read): a platform service principal homed at the platform root reads a
+/// seller's SKUs through the in-process registry, for example.
+///
+/// The request is still [`TenantMode::RootOnly`], with `tenant` as the decision's context tenant
+/// and as the `OWNER_TENANT_ID` property, its single target, so the PDP judges the subject's
+/// grant in that tenant and answers `EQ(owner_tenant_id, tenant)` or denies. As on a write, the
+/// compiled scope must hold `tenant`, else the read is denied: a scope of the tenant the role is
+/// assigned at, or a degraded flat-`In` decision, is not trusted to have checked it.
+///
+/// # Errors
+///
+/// As [`access_scope`].
+pub async fn access_scope_in(
+    enforcer: &PolicyEnforcer,
+    ctx: &SecurityContext,
+    resource: &ResourceType,
+    action: &str,
+    tenant: Uuid,
+) -> Result<AccessScope, AuthzError> {
+    ask(enforcer, ctx, resource, action, Some(tenant), Some(tenant)).await
+}
+
+/// [`access_scope`] and [`access_scope_in`]: `context_tenant` is the tenant the PDP judges in;
+/// `None` leaves it to the PDP, which takes the subject's tenant.
+async fn ask(
+    enforcer: &PolicyEnforcer,
+    ctx: &SecurityContext,
+    resource: &ResourceType,
+    action: &str,
+    owner_tenant_id: Option<Uuid>,
+    context_tenant: Option<Uuid>,
+) -> Result<AccessScope, AuthzError> {
     let mut request = AccessRequest::new()
         .require_constraints(true)
         .tenant_mode(TenantMode::RootOnly);
+    if let Some(tenant) = context_tenant {
+        request = request.context_tenant_id(tenant);
+    }
     if let Some(tenant) = owner_tenant_id {
         request = request.resource_property(pep_properties::OWNER_TENANT_ID, tenant);
     }
@@ -170,12 +235,19 @@ pub async fn access_scope(
     // the compiled scope here — a target outside the caller's authorized tenants
     // is a cross-tenant write and is denied. Reads pass `owner_tenant_id = None`
     // and use the scope as the SQL filter, so this membership check is
-    // write-only, and `Some(target)` is the whole of what selects it.
+    // write-only, and `Some(target)` is the whole of what selects it. The one
+    // exception is a read in a named tenant (`access_scope_in`, P-D-283), which
+    // must hold that tenant in the same way.
     if let Some(target) = owner_tenant_id
         && !scope.contains_uuid(pep_properties::OWNER_TENANT_ID, target)
     {
+        let verb = if context_tenant.is_some() {
+            "read"
+        } else {
+            "write"
+        };
         return Err(denial(format!(
-            "subject not authorized to write resources owned by tenant {target}"
+            "subject not authorized to {verb} resources owned by tenant {target}"
         )));
     }
     Ok(scope)
@@ -187,7 +259,7 @@ pub const CONSTRAINT_COMPILATION_FAILED: &str = "constraint_compilation_failed";
 fn authz_type_schema_json(gts_id: &str, title: &str) -> serde_json::Value {
     serde_json::json!({
         "$id": format!("gts://{gts_id}"),
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$schema": "http://json-schema.org/draft-07/schema#",
         "title": title,
         "type": "object",
     })
@@ -195,11 +267,12 @@ fn authz_type_schema_json(gts_id: &str, title: &str) -> serde_json::Value {
 
 /// Stub type-schemas for every authz label ([`labels::ALL`]). The platform
 /// RBAC role-definition validator resolves a rule's `target_type` through the
-/// types-registry, so registering these lets a custom catalog role target
+/// types-registry, so publishing these lets a custom catalog role target
 /// this gear's authz labels.
 ///
-/// **Registered from `Gear::init`** (P-D-204): a refused
-/// registration fails the boot, as in the sibling pricing gear.
+/// **Published with the gear's declarations before `init`** (P-D-204): the
+/// runtime admits them ahead of the application group, and a refused document
+/// fails the boot, as in the sibling pricing gear.
 #[must_use]
 pub fn authz_label_type_schemas() -> Vec<serde_json::Value> {
     labels::ALL

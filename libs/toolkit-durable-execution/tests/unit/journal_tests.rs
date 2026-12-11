@@ -542,12 +542,12 @@ fn cancellation_racing_with_final_success_keeps_the_run_successful() {
     );
     assert_eq!(journal.run.next_attempt_at, None);
     assert_eq!(journal.lease_until, None);
-    let before = serde_json::to_value(&journal).unwrap();
+    let before = journal.clone();
     assert_eq!(
         journal.complete(claim, Value::Null, now),
         Err(DomainError::LeaseLost)
     );
-    assert_eq!(serde_json::to_value(&journal).unwrap(), before);
+    assert_eq!(journal, before);
 }
 
 #[test]
@@ -571,24 +571,24 @@ fn rejected_continuations_do_not_change_journal_or_stop_history() {
         journal
             .request_cancel_at(0, now, Some("keep this reason"))
             .unwrap();
-        let before = serde_json::to_value(&journal).unwrap();
+        let before = journal.clone();
         assert_eq!(
             journal.continue_execution(1, RunStatus::Cancelled, &definition, now),
             Err(DomainError::ConcurrentUpdate)
         );
-        assert_eq!(serde_json::to_value(&journal).unwrap(), before);
+        assert_eq!(journal, before);
         assert!(matches!(
             journal.continue_execution(0, RunStatus::Failed, &definition, now),
             Err(DomainError::InvalidState(_))
         ));
-        assert_eq!(serde_json::to_value(&journal).unwrap(), before);
+        assert_eq!(journal, before);
         journal.delivery_generation = i64::MAX;
-        let before_overflow = serde_json::to_value(&journal).unwrap();
+        let before_overflow = journal.clone();
         assert_eq!(
             journal.continue_execution(0, RunStatus::Cancelled, &definition, now),
             Err(DomainError::Internal("delivery generation overflow"))
         );
-        assert_eq!(serde_json::to_value(&journal).unwrap(), before_overflow);
+        assert_eq!(journal, before_overflow);
     }
 }
 

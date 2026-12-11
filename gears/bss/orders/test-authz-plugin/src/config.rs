@@ -90,6 +90,10 @@ pub struct Rule {
     /// `*` must be non-empty, so a bare `*` is refused).
     pub resource_type: String,
 
+    /// How `resource_type` is compared with the request's resource type.
+    #[serde(default)]
+    pub resource_type_match: ResourceTypeMatch,
+
     /// Action names, or exactly `["*"]` for any action.
     pub actions: Vec<String>,
 
@@ -116,8 +120,25 @@ pub struct Grant {
     /// `*` must be non-empty, so a bare `*` is refused).
     pub resource_type: String,
 
+    /// How `resource_type` is compared with the request's resource type.
+    #[serde(default)]
+    pub resource_type_match: ResourceTypeMatch,
+
     /// Action name, or `*` for any action.
     pub action: String,
+}
+
+/// How a rule's or grant's `resource_type` is compared with the request's resource type.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceTypeMatch {
+    /// Equal to `resource_type`, or starting with its head when it ends with `*`.
+    #[default]
+    Exact,
+    /// Starting with `resource_type`, which then carries no `*`. A type family can so be
+    /// spelled as its complete base GTS type id, which the repository's GTS identifier check
+    /// accepts in a gear's checked-in config, where it refuses a `*`.
+    Prefix,
 }
 
 /// Subject selector of a rule or grant.
@@ -168,7 +189,7 @@ pub struct Delegation {
 }
 
 /// A policy the evaluator refuses to load.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
     /// Two rules or grants share an id.
     #[error("policy id `{0}` is declared more than once across rules and grants")]
@@ -244,7 +265,7 @@ impl OrdersTestAuthZPluginConfig {
 
 impl Rule {
     fn validate(&self) -> Result<(), ConfigError> {
-        validate_resource_type(&self.id, &self.resource_type)?;
+        validate_resource_type(&self.id, &self.resource_type, self.resource_type_match)?;
         if self.actions.is_empty() {
             return Err(ConfigError::EmptyActions(self.id.clone()));
         }
@@ -279,7 +300,7 @@ impl Rule {
 
 impl Grant {
     fn validate(&self) -> Result<(), ConfigError> {
-        validate_resource_type(&self.id, &self.resource_type)?;
+        validate_resource_type(&self.id, &self.resource_type, self.resource_type_match)?;
         if self.action.is_empty() {
             return Err(ConfigError::EmptyActions(self.id.clone()));
         }
@@ -324,14 +345,21 @@ impl PredicateSpec {
 }
 
 /// A resource type is non-empty; `*` is accepted only as its last character (a prefix match)
-/// and then only after a non-empty head.
-fn validate_resource_type(id: &str, resource_type: &str) -> Result<(), ConfigError> {
+/// and then only after a non-empty head, and never with an explicit prefix match.
+fn validate_resource_type(
+    id: &str,
+    resource_type: &str,
+    matching: ResourceTypeMatch,
+) -> Result<(), ConfigError> {
     if resource_type.is_empty() {
         return Err(ConfigError::EmptyResourceType(id.to_owned()));
     }
-    let head = resource_type
-        .strip_suffix(WILDCARD)
-        .unwrap_or(resource_type);
+    let head = match matching {
+        ResourceTypeMatch::Exact => resource_type
+            .strip_suffix(WILDCARD)
+            .unwrap_or(resource_type),
+        ResourceTypeMatch::Prefix => resource_type,
+    };
     if head.contains(WILDCARD) || head.is_empty() {
         return Err(ConfigError::Wildcard(id.to_owned()));
     }

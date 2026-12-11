@@ -41,16 +41,23 @@ async fn pricing_alone_initializes_serves_authoring_routes_and_stops() {
         http::{Request, StatusCode},
         routing::get,
     };
-    use std::sync::{Arc, atomic::Ordering};
+    use std::sync::Arc;
     use toolkit::lifecycle::Runnable;
     use tower::ServiceExt as _;
 
     let harness = rest_support::Harness::new().await.unwrap();
-    assert_eq!(
-        harness.registry.calls.load(Ordering::SeqCst),
-        1,
-        "real init must register schemas"
-    );
+    let published: Vec<&serde_json::Value> = harness
+        .manifest
+        .documents()
+        .iter()
+        .map(|(_, doc)| doc)
+        .collect();
+    for schema in bss_pricing::authz::authz_label_type_schemas() {
+        assert!(
+            published.contains(&&schema),
+            "the publication must carry every authz label schema: {schema}"
+        );
+    }
     let (empty, openapi) = harness.router(Router::new()).unwrap();
     assert!(empty.has_routes());
     // 61: run 9.7's batch checks read, run 9.8b's plans counts, cancel and end, the book's

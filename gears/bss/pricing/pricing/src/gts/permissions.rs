@@ -6,7 +6,8 @@
     reason = "the gts_instance! expansion carries the GTS id as a string literal; de0901 is a dylint lint plain rustc does not know"
 )]
 use crate::authz::{actions, labels};
-use toolkit_gts::{AuthzPermissionV1, gts_instance};
+use toolkit_gts::AuthzPermissionV1;
+use toolkit_gts::local::gts_instance;
 
 gts_instance! {
     #[gts_static(PRICE_BOOK_READ)]
@@ -198,6 +199,16 @@ gts_instance! {
     }
 }
 
+gts_instance! {
+    #[gts_static(ACCEPTANCE_SERVICE_READ)]
+    AuthzPermissionV1 {
+        id:gts_id!("cf.toolkit.authz.permission.v1~cf.bss.pricing.acceptance_service_read.v1"),
+        resource_type:labels::ACCEPTANCE.to_owned(),
+        action:actions::SERVICE_READ.to_owned(),
+        display_name:"Read acceptance as a service".to_owned(),
+    }
+}
+
 /// Enumerate the exact typed permissions registered by this catalog.
 #[must_use]
 pub fn all() -> Vec<&'static AuthzPermissionV1> {
@@ -221,5 +232,6 @@ pub fn all() -> Vec<&'static AuthzPermissionV1> {
         &ACCEPTANCE_CREATE,
         &ACCEPTANCE_HOLD,
         &ACCEPTANCE_READ,
+        &ACCEPTANCE_SERVICE_READ,
     ]
 }

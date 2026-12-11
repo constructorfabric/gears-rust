@@ -1351,8 +1351,18 @@ mod tests {
         assert_eq!(result.messages.len(), 1);
         let msg = &result.messages[0];
         assert_eq!(msg.content.len(), 2);
-        assert!(matches!(&msg.content[0], ContentPart::Text { text } if text == "Describe this"));
-        assert!(matches!(&msg.content[1], ContentPart::Image { file_id } if file_id == "file-abc"));
+        assert_eq!(
+            &msg.content[0],
+            &ContentPart::Text {
+                text: "Describe this".into()
+            }
+        );
+        assert_eq!(
+            &msg.content[1],
+            &ContentPart::Image {
+                file_id: "file-abc".into()
+            }
+        );
     }
 
     #[test]
@@ -1380,8 +1390,18 @@ mod tests {
         .unwrap();
         let msg = &result.messages[0];
         assert_eq!(msg.content.len(), 3);
-        assert!(matches!(&msg.content[1], ContentPart::Image { file_id } if file_id == "file-1"));
-        assert!(matches!(&msg.content[2], ContentPart::Image { file_id } if file_id == "file-2"));
+        assert_eq!(
+            &msg.content[1],
+            &ContentPart::Image {
+                file_id: "file-1".into()
+            }
+        );
+        assert_eq!(
+            &msg.content[2],
+            &ContentPart::Image {
+                file_id: "file-2".into()
+            }
+        );
     }
 
     #[test]
@@ -1468,7 +1488,12 @@ mod tests {
     fn build_user_message_helper_text_only() {
         let msg = super::build_user_message("hello", &[]);
         assert_eq!(msg.content.len(), 1);
-        assert!(matches!(&msg.content[0], ContentPart::Text { text } if text == "hello"));
+        assert_eq!(
+            &msg.content[0],
+            &ContentPart::Text {
+                text: "hello".into()
+            }
+        );
     }
 
     #[test]
@@ -1476,8 +1501,23 @@ mod tests {
         let ids = vec!["f1".to_owned(), "f2".to_owned()];
         let msg = super::build_user_message("look", &ids);
         assert_eq!(msg.content.len(), 3);
-        assert!(matches!(&msg.content[0], ContentPart::Text { text } if text == "look"));
-        assert!(matches!(&msg.content[1], ContentPart::Image { file_id } if file_id == "f1"));
-        assert!(matches!(&msg.content[2], ContentPart::Image { file_id } if file_id == "f2"));
+        assert_eq!(
+            &msg.content[0],
+            &ContentPart::Text {
+                text: "look".into()
+            }
+        );
+        assert_eq!(
+            &msg.content[1],
+            &ContentPart::Image {
+                file_id: "f1".into()
+            }
+        );
+        assert_eq!(
+            &msg.content[2],
+            &ContentPart::Image {
+                file_id: "f2".into()
+            }
+        );
     }
 }

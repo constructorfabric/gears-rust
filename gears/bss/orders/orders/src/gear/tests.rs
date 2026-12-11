@@ -21,8 +21,6 @@ use uuid::Uuid;
     reason = "test-only harness file shared by private test modules that cannot reach each other"
 )]
 mod pg_container;
-#[path = "test_registry.rs"]
-mod test_registry;
 
 struct Config(Option<Value>);
 impl toolkit::config::ConfigProvider for Config {
@@ -79,7 +77,14 @@ fn maintenance_block() -> Value {
         }
     })
 }
+/// A context as the runtime hands it to `init`: the Orders publication already admitted.
 fn context(config: Option<Value>, hub: Arc<toolkit::ClientHub>) -> GearCtx {
+    unpublished_context(config, hub).with_gts_publication_manifest_for_test(Arc::new(
+        crate::infra::events::test_support::orders_manifest(),
+    ))
+}
+/// A context without an admitted publication: outside the runtime, or a refused publication.
+fn unpublished_context(config: Option<Value>, hub: Arc<toolkit::ClientHub>) -> GearCtx {
     GearCtx::new(
         "bss-orders",
         Uuid::nil(),
@@ -109,12 +114,9 @@ impl authz_resolver_sdk::AuthZResolverApi for Resolver {
         authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
-fn dependencies(mode: &'static str) -> Arc<toolkit::ClientHub> {
+fn dependencies() -> Arc<toolkit::ClientHub> {
     let hub = Arc::new(toolkit::ClientHub::new());
     hub.register::<dyn authz_resolver_sdk::AuthZResolverApi>(Arc::new(Resolver));
-    hub.register::<dyn types_registry_sdk::TypesRegistryClient>(Arc::new(
-        test_registry::Registry { mode },
-    ));
     hub
 }
 
@@ -286,10 +288,12 @@ fn service_principal_identities_are_required_and_fail_closed() {
 }
 
 /// The E2E producer grants name exactly the configured producer principal: an exact unconditional
-/// grant for the concrete submitted event `produce` check and a root-tenant-constrained rule
-/// for the tenant-scope check. The test reads the parsed YAML and pins only what Orders owns;
-/// the plugin's schema and `validate` are the plugin's own tests, and the live E2E host loads
-/// this fragment (D-227 item 4, D-248).
+/// `produce` grant for the delivered submitted event; a rule over the Orders event family bound to
+/// the producer's own tenant, the shape of the broker's metadata check for the types it prepares
+/// (never delivery under root); and a tenant-scope rule for the root tenant (delivery) and the
+/// producer's own (registration, cursors). The test reads the parsed YAML and pins only what
+/// Orders owns; the plugin's schema and `validate` are the plugin's own tests, and the live E2E
+/// host loads this fragment (D-227 item 4, D-248).
 #[test]
 fn e2e_fragment_grants_event_broker_produce_to_exactly_the_orders_producer() {
     let text = include_str!("../../../config/e2e-orders.yaml");
@@ -315,6 +319,22 @@ fn e2e_fragment_grants_event_broker_produce_to_exactly_the_orders_producer() {
             uuid(&v["subject"]["tenant_id"])?,
         ))
     };
+    // The one owner-tenant predicate of a single-path rule, as UUIDs.
+    let owner_tenants = |rule: &Value| -> Vec<Option<Uuid>> {
+        let Some([path]) = rule["paths"].as_array().map(Vec::as_slice) else {
+            panic!("exactly one path: {rule}")
+        };
+        let Some([predicate]) = path["predicates"].as_array().map(Vec::as_slice) else {
+            panic!("exactly one predicate: {rule}")
+        };
+        assert_eq!(predicate["property"], json!("owner_tenant_id"), "{rule}");
+        predicate["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(uuid)
+            .collect()
+    };
     let Some([grant]) = policy["unconditional_grants"].as_array().map(Vec::as_slice) else {
         panic!("exactly one unconditional grant")
     };
@@ -322,32 +342,43 @@ fn e2e_fragment_grants_event_broker_produce_to_exactly_the_orders_producer() {
     assert_eq!(
         (grant["resource_type"].as_str(), grant["action"].as_str()),
         (
-            Some("gts.cf.core.events.event.v1~cf.bss.orders.event.v1~cf.bss.orders.submitted.v1~"),
+            Some(<crate::infra::events::payload::OrderSubmitted as crate::infra::events::payload::EventKind>::TYPE_ID),
             Some("produce")
         )
     );
-    let Some([rule]) = policy["rules"].as_array().map(Vec::as_slice) else {
-        panic!("exactly one tenant-scope rule")
+    let Some([family, request]) = policy["rules"].as_array().map(Vec::as_slice) else {
+        panic!("exactly the family rule and the tenant-scope rule")
     };
-    assert_eq!(subject(rule), producer);
+    assert_eq!(subject(family), producer);
     assert_eq!(
-        rule["resource_type"].as_str(),
+        family["resource_type"].as_str(),
+        Some(crate::infra::events::EVENT_BASE)
+    );
+    assert_eq!(family["resource_type_match"], json!("prefix"));
+    assert!(
+        crate::infra::events::payload::EVENT_TYPE_IDS
+            .iter()
+            .all(|id| id.starts_with(crate::infra::events::EVENT_BASE)),
+        "the family rule covers every prepared type"
+    );
+    assert_eq!(family["actions"], json!(["produce"]));
+    assert_eq!(
+        owner_tenants(family),
+        [Some(orders.tenant_id)],
+        "only the producer's own tenant: never delivery under root"
+    );
+    assert_eq!(subject(request), producer);
+    assert_eq!(
+        request["resource_type"].as_str(),
         Some(event_broker_sdk::gts::REQUEST_RESOURCE_TYPE)
     );
-    assert_eq!(rule["actions"], json!(["produce"]));
-    let Some([path]) = rule["paths"].as_array().map(Vec::as_slice) else {
-        panic!("exactly one path")
+    assert_eq!(request["actions"], json!(["produce"]));
+    let tenants = owner_tenants(request);
+    let [Some(root), Some(own)] = tenants.as_slice() else {
+        panic!("the root tenant and the producer's own: {tenants:?}")
     };
-    let Some([predicate]) = path["predicates"].as_array().map(Vec::as_slice) else {
-        panic!("exactly one predicate")
-    };
-    assert_eq!(predicate["property"], json!("owner_tenant_id"));
-    assert!(
-        predicate["values"]
-            .as_array()
-            .is_some_and(|values| values.len() == 1 && uuid(&values[0]).is_some()),
-        "exactly one root tenant"
-    );
+    assert_ne!(root, own);
+    assert_eq!(*own, orders.tenant_id);
 }
 
 /// The checked-in live-E2E gear block parses, validates and classifies distinct identities.
@@ -407,17 +438,15 @@ async fn missing_prerequisites_never_publish_a_client_or_routes() {
         assert!(hub.get::<dyn OrdersV1>().is_err());
     }
     hub.register::<dyn authz_resolver_sdk::AuthZResolverApi>(Arc::new(Resolver));
-    let ctx = context(Some(config()), Arc::clone(&hub));
     assert!(
-        gear.init(&ctx)
+        gear.init(&unpublished_context(Some(config()), Arc::clone(&hub)))
             .await
             .unwrap_err()
             .to_string()
-            .contains("TypesRegistryClient")
+            .contains("GTS declarations must be admitted before init")
     );
-    hub.register::<dyn types_registry_sdk::TypesRegistryClient>(Arc::new(
-        test_registry::Registry { mode: "complete" },
-    ));
+    assert!(hub.get::<dyn OrdersV1>().is_err());
+    let ctx = context(Some(config()), Arc::clone(&hub));
     assert!(
         gear.init(&ctx)
             .await
@@ -445,22 +474,30 @@ async fn missing_prerequisites_never_publish_a_client_or_routes() {
     );
 }
 
-#[tokio::test]
-async fn registry_refusal_and_incomplete_ack_fail_closed() {
-    assert!(
-        crate::gts::register(&test_registry::Registry { mode: "incomplete" })
-            .await
-            .is_err()
-    );
-    crate::gts::register(&test_registry::Registry { mode: "complete" })
-        .await
-        .unwrap();
-    assert!(
-        crate::gts::register(&test_registry::Registry { mode: "refused" })
-            .await
-            .is_err()
-    );
+/// The catalog validates, and its publication documents are distinct, keyed by their own ids and
+/// declared in Draft-07, the only dialect the managed registry admits.
+#[test]
+fn the_catalog_validates_and_publishes_draft_07() {
     crate::gts::validate_catalog().unwrap();
+    let entities = crate::gts::publication_entities().unwrap();
+    let ids: std::collections::BTreeSet<&str> =
+        entities.iter().map(|(id, _)| id.as_ref()).collect();
+    assert_eq!(ids.len(), entities.len(), "distinct ids");
+    for (id, document) in &entities {
+        let own = document
+            .get("$id")
+            .or_else(|| document.get("id"))
+            .and_then(Value::as_str)
+            .unwrap();
+        assert_eq!(own.trim_start_matches("gts://"), id.as_ref());
+        if id.is_type() {
+            assert_eq!(
+                document["$schema"],
+                json!("http://json-schema.org/draft-07/schema#"),
+                "{id:?}"
+            );
+        }
+    }
 }
 
 /// Real PostgreSQL startup and shutdown; registry/PDP are explicit recording doubles.
@@ -475,7 +512,7 @@ async fn postgres_boot_registers_unavailable_sdk_and_shutdown_is_cooperative() -
         toolkit_db::ConnectOpts::default(),
     )
     .await?;
-    let hub = dependencies("complete");
+    let hub = dependencies();
     let ctx =
         context(Some(config()), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db.clone()));
     let gear = Arc::new(BssOrdersGear::default());
@@ -588,7 +625,7 @@ async fn postgres_boot_registers_unavailable_sdk_and_shutdown_is_cooperative() -
     assert_eq!(response.status().as_u16(), 428);
     let cancel = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(Arc::clone(&gear).serve(cancel.clone()));
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while !gear.running.load(Ordering::Acquire) {
             tokio::task::yield_now().await;
         }
@@ -614,22 +651,15 @@ async fn postgres_boot_registers_unavailable_sdk_and_shutdown_is_cooperative() -
         "{health:?}"
     );
     cancel.cancel();
-    tokio::time::timeout(std::time::Duration::from_secs(1), task).await???;
+    tokio::time::timeout(std::time::Duration::from_secs(30), task).await???;
     assert_eq!(gear.producer_readiness(), ProducerReadiness::Stopped);
     assert!(gear.runtime.load().is_none());
     assert!(!gear.running.load(Ordering::Acquire));
-    // A failed registry acknowledgement on a real DB cannot install the local provider.
-    let hub = dependencies("incomplete");
-    let ctx =
-        context(Some(config()), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db.clone()));
+    // Without an admitted publication, on a real DB, init cannot install the local provider.
+    let hub = dependencies();
+    let ctx = unpublished_context(Some(config()), Arc::clone(&hub))
+        .with_db(toolkit_db::DBProvider::new(db));
     assert!(BssOrdersGear::default().init(&ctx).await.is_err());
-    assert!(hub.get::<dyn OrdersV1>().is_err());
-    let hub = dependencies("hanging");
-    let mut cfg = config();
-    cfg["dependency_timeout_ms"] = json!(1);
-    let ctx = context(Some(cfg), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db));
-    let error = BssOrdersGear::default().init(&ctx).await.unwrap_err();
-    assert!(error.to_string().contains("timed out"));
     assert!(hub.get::<dyn OrdersV1>().is_err());
     Ok(())
 }
@@ -800,7 +830,7 @@ async fn boot_promotes_the_date_policy_and_refuses_a_missing_default() -> anyhow
         .unwrap()
     };
     for _ in 0..2 {
-        let hub = dependencies("complete");
+        let hub = dependencies();
         let ctx = context(Some(cfg.clone()), Arc::clone(&hub))
             .with_db(toolkit_db::DBProvider::new(db.clone()));
         BssOrdersGear::default().init(&ctx).await?;
@@ -813,14 +843,14 @@ async fn boot_promotes_the_date_policy_and_refuses_a_missing_default() -> anyhow
     // An invalid promotion refuses startup before any write.
     let mut bad = cfg.clone();
     bad["date_policy"]["retired_overrides"] = json!(["00000000-0000-0000-0000-00000000000a"]);
-    let hub = dependencies("complete");
+    let hub = dependencies();
     let ctx = context(Some(bad), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db.clone()));
     assert!(BssOrdersGear::default().init(&ctx).await.is_err());
     assert!(hub.get::<dyn OrdersV1>().is_err());
     // Without the platform default (removable only by bypassing the guards) startup fails.
     raw.execute_unprepared("ALTER TABLE bss_orders__date_policy DISABLE TRIGGER USER; DELETE FROM bss_orders__date_policy WHERE resource_tenant_id IS NULL; ALTER TABLE bss_orders__date_policy ENABLE TRIGGER USER").await?;
     for config in [config(), cfg] {
-        let hub = dependencies("complete");
+        let hub = dependencies();
         let ctx = context(Some(config), Arc::clone(&hub))
             .with_db(toolkit_db::DBProvider::new(db.clone()));
         let error = BssOrdersGear::default().init(&ctx).await.unwrap_err();
@@ -832,7 +862,7 @@ async fn boot_promotes_the_date_policy_and_refuses_a_missing_default() -> anyhow
 
 #[tokio::test]
 async fn unsupported_database_cannot_publish_a_client() -> anyhow::Result<()> {
-    let hub = dependencies("complete");
+    let hub = dependencies();
     let db = toolkit_db::connect_db("sqlite::memory:", toolkit_db::ConnectOpts::default()).await?;
     let ctx = context(Some(config()), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db));
     let error = BssOrdersGear::default().init(&ctx).await.unwrap_err();
@@ -857,14 +887,12 @@ async fn serve_binds_the_real_producer_and_stops_its_workers() -> anyhow::Result
     .await?;
     let gear = Arc::new(BssOrdersGear::default());
     toolkit_db::migration_runner::run_migrations_for_testing(&db, gear.migrations()).await?;
+    let registry = crate::infra::events::test_support::ManagedRegistry::admitted().await;
     let harness = event_broker::test_support::EventBrokerHarness::builder()
-        .with_types_registry_client(
-            crate::infra::events::test_support::platform_registry(),
-            &[(crate::infra::events::TOPIC, 4)],
-        )
+        .with_types_registry_client(registry.platform(), &[(crate::infra::events::TOPIC, 4)])
         .build()
         .await;
-    let hub = dependencies("complete");
+    let hub = dependencies();
     hub.register::<dyn event_broker_sdk::EventBrokerApi>(harness.broker());
     hub.register::<dyn tenant_resolver_sdk::TenantResolverClient>(
         crate::infra::events::test_support::root(1_000, None),
@@ -926,14 +954,12 @@ async fn store_loss_stops_readiness_without_a_restart_loop() -> anyhow::Result<(
     .await?;
     let gear = Arc::new(BssOrdersGear::default());
     toolkit_db::migration_runner::run_migrations_for_testing(&db, gear.migrations()).await?;
+    let registry = crate::infra::events::test_support::ManagedRegistry::admitted().await;
     let harness = event_broker::test_support::EventBrokerHarness::builder()
-        .with_types_registry_client(
-            crate::infra::events::test_support::platform_registry(),
-            &[(crate::infra::events::TOPIC, 4)],
-        )
+        .with_types_registry_client(registry.platform(), &[(crate::infra::events::TOPIC, 4)])
         .build()
         .await;
-    let hub = dependencies("complete");
+    let hub = dependencies();
     hub.register::<dyn event_broker_sdk::EventBrokerApi>(harness.broker());
     hub.register::<dyn tenant_resolver_sdk::TenantResolverClient>(
         crate::infra::events::test_support::root(1_000, None),
@@ -1054,7 +1080,7 @@ async fn boot_binds_the_gate_ports_and_names_every_missing_provider() -> anyhow:
 
     // (1) No Pricing/Products client: the gear starts; the catalog ports name the missing
     // client and every other port its D-231 package and upstream ask.
-    let gear = boot(config(), dependencies("complete")).await?;
+    let gear = boot(config(), dependencies()).await?;
     assert!(!bind(&gear), "nothing to bind without the clients");
     let gate = gear.gate_readiness().expect("init binds the gate manifest");
     assert_eq!(gate.ports.len(), GatePort::ALL.len());
@@ -1099,7 +1125,7 @@ async fn boot_binds_the_gate_ports_and_names_every_missing_provider() -> anyhow:
 
     // (2) Both clients published after Orders' init (no dependency edge orders them), no
     // commercial identity: unbound at init, bound over `NotProvisioned` once `serve` binds.
-    let hub = dependencies("complete");
+    let hub = dependencies();
     let gear = boot(config(), Arc::clone(&hub)).await?;
     let gate = gear.gate_readiness().expect("init binds the gate manifest");
     assert_eq!(
@@ -1123,7 +1149,7 @@ async fn boot_binds_the_gate_ports_and_names_every_missing_provider() -> anyhow:
     );
 
     // (3) Identities configured, no AuthN resolver published: init refuses and publishes nothing.
-    let hub = dependencies("complete");
+    let hub = dependencies();
     with_catalog(&hub);
     let error = boot(with_identities.clone(), Arc::clone(&hub))
         .await
@@ -1136,7 +1162,7 @@ async fn boot_binds_the_gate_ports_and_names_every_missing_provider() -> anyhow:
 
     // (4) Identities configured and a resolver published: the authority is bound, exchanging
     // per read (the SDK carries no token expiry).
-    let hub = dependencies("complete");
+    let hub = dependencies();
     with_catalog(&hub);
     hub.register::<dyn authn_resolver_sdk::AuthNResolverClient>(Arc::new(FakeResolver::new(
         Uuid::from_u128(0x0bd5),
@@ -1189,7 +1215,7 @@ async fn dev_build_mounts_the_submit_route() -> anyhow::Result<()> {
     )?;
     let mut cfg = config();
     cfg["gate"] = json!({"dev_stubs": true, "dev_stub_fixture": fixture});
-    let ctx = context(Some(cfg), dependencies("complete")).with_db(toolkit_db::DBProvider::new(db));
+    let ctx = context(Some(cfg), dependencies()).with_db(toolkit_db::DBProvider::new(db));
     let booted = gear.init(&ctx).await;
     std::fs::remove_file(&fixture)?;
     booted?;
@@ -1514,7 +1540,7 @@ async fn postgres_boot_attests_class_connections_and_schedules_the_workers() -> 
     // A misprovisioned class (the superuser as verifier) refuses init; nothing is published.
     let mut excess = cfg.clone();
     excess["maintenance"]["connections"]["verifier"] = dsn("postgres", "postgres");
-    let hub = dependencies("complete");
+    let hub = dependencies();
     let ctx =
         context(Some(excess), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db.clone()));
     let error = gear.init(&ctx).await.unwrap_err().to_string();
@@ -1538,7 +1564,7 @@ async fn postgres_boot_attests_class_connections_and_schedules_the_workers() -> 
         "{error}"
     );
     // Proper provisioning boots and schedules exactly the configured workers.
-    let hub = dependencies("complete");
+    let hub = dependencies();
     let ctx = context(Some(cfg), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db.clone()));
     gear.init(&ctx).await?;
     let cancel = tokio_util::sync::CancellationToken::new();

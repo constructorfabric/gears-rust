@@ -1,9 +1,11 @@
-//! The seventeen grantable Products permissions, registered as GTS instances. A derived usage type
-//! has one, `author` (P-D-231): its reads are `sku:read` (O-3).
+//! The eighteen grantable Products permissions, registered as GTS instances. A derived usage type
+//! has one, `author` (P-D-231): its reads are `sku:read` (O-3). `sku:service_read` is a service
+//! principal's SKU read in another tenant through the in-process registry (P-D-283).
 #![allow(unknown_lints)]
 #![allow(de0901_gts_string_pattern)]
 use crate::authz::{actions, labels};
-use toolkit_gts::{AuthzPermissionV1, gts_instance};
+use toolkit_gts::AuthzPermissionV1;
+use toolkit_gts::local::gts_instance;
 
 gts_instance! {
     #[gts_static(SKU_READ)]
@@ -62,6 +64,16 @@ gts_instance! {
         resource_type:labels::SKU.to_owned(),
         action:actions::REFERENCE.to_owned(),
         display_name:"Reference sku".to_owned(),
+    }
+}
+
+gts_instance! {
+    #[gts_static(SKU_SERVICE_READ)]
+    AuthzPermissionV1 {
+        id:gts_id!("cf.toolkit.authz.permission.v1~cf.bss.products.sku_service_read.v1"),
+        resource_type:labels::SKU.to_owned(),
+        action:actions::SERVICE_READ.to_owned(),
+        display_name:"Read sku as a service".to_owned(),
     }
 }
 
@@ -185,6 +197,7 @@ pub fn all() -> Vec<&'static AuthzPermissionV1> {
         &SKU_APPROVE,
         &SKU_SETTINGS,
         &SKU_REFERENCE,
+        &SKU_SERVICE_READ,
         &CATEGORY_READ,
         &CATEGORY_AUTHOR,
         &CATEGORY_SUBMIT,

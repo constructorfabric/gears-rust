@@ -170,11 +170,13 @@ impl ApiGateway {
             .await
             .map_err(|e| anyhow::anyhow!("gateway_proxy: {e}"))?;
 
-        // Build the inbound platform-plane authenticator (None in Profile 1).
+        // Build the inbound platform-plane authenticator (None in Profile 1), or
+        // take the one the host registered in the ClientHub (`RunOptions::with_clients`).
         // Done here so a misconfigured `internal_auth` fails init rather than
         // surfacing later as a per-request 500 on co-hosted internal routes.
+        let injected = ctx.client_hub().try_get_local::<DynInternalAuthenticator>();
         *self.internal_authenticator.lock() =
-            build_internal_authenticator(cfg.internal_auth.as_ref()).await?;
+            select_internal_authenticator(cfg.internal_auth.as_ref(), injected).await?;
 
         Ok(())
     }
@@ -1571,6 +1573,28 @@ async fn build_internal_authenticator(
         .map_err(|e| anyhow::anyhow!("api-gateway: {e}"))
 }
 
+/// The inbound platform-plane validator: the one the host registered in the
+/// `ClientHub` as a [`DynInternalAuthenticator`] (a host-built validator, such
+/// as an `OAuth2` client-credentials one, that no `InternalAuthConfig`
+/// provider describes), else the one `internal_auth` configures. Both at once
+/// is an error, so neither can silently replace the other. An injected
+/// validator covers the inbound direction only: with `internal_auth` unset,
+/// the reverse proxy's `DirectoryService` polls carry no credential, as in
+/// Profile 1.
+async fn select_internal_authenticator(
+    cfg: Option<&InternalAuthConfig>,
+    injected: Option<Arc<DynInternalAuthenticator>>,
+) -> Result<Option<DynInternalAuthenticator>> {
+    match (cfg, injected) {
+        (Some(_), Some(_)) => Err(anyhow::anyhow!(
+            "api-gateway: `internal_auth` is configured and the host also registered a \
+             platform-plane authenticator; configure one of them"
+        )),
+        (None, Some(injected)) => Ok(Some(DynInternalAuthenticator::clone(&injected))),
+        (cfg, None) => build_internal_authenticator(cfg).await,
+    }
+}
+
 /// Enrich throttled operations with their zones' numeric limits.
 ///
 /// The toolkit registry emits only zone *names* (`x-throttling-*-zone`)
@@ -1801,6 +1825,59 @@ mod tests {
             .await
             .expect_err("kube provider must error without the k8s-auth feature");
         assert!(err.to_string().contains("k8s-auth"));
+    }
+
+    fn shared_secret_config() -> InternalAuthConfig {
+        InternalAuthConfig::SharedSecret {
+            secret: "dev-internal-token".to_owned().into(),
+            peer_name: "toolkit-internal".to_owned(),
+        }
+    }
+
+    async fn shared_secret_authenticator() -> Arc<DynInternalAuthenticator> {
+        let auth = build_internal_authenticator(Some(&shared_secret_config()))
+            .await
+            .unwrap()
+            .expect("shared-secret authenticator");
+        Arc::new(auth)
+    }
+
+    /// A host-registered validator is used when `internal_auth` is not set.
+    #[tokio::test]
+    async fn select_internal_authenticator_takes_the_injected_one() {
+        let injected = shared_secret_authenticator().await;
+        let auth = select_internal_authenticator(None, Some(injected))
+            .await
+            .unwrap();
+        assert!(auth.is_some());
+    }
+
+    /// Configuration and injection at once fail init: neither may silently
+    /// replace the other.
+    #[tokio::test]
+    async fn select_internal_authenticator_refuses_config_and_injection() {
+        let injected = shared_secret_authenticator().await;
+        let err = select_internal_authenticator(Some(&shared_secret_config()), Some(injected))
+            .await
+            .expect_err("config and injection together must fail");
+        assert!(err.to_string().contains("configure one of them"), "{err}");
+    }
+
+    /// Without an injected validator, configuration decides, as before.
+    #[tokio::test]
+    async fn select_internal_authenticator_falls_back_to_config() {
+        assert!(
+            select_internal_authenticator(None, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            select_internal_authenticator(Some(&shared_secret_config()), None)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// Profile 1 (no inbound authenticator): the middleware stack still builds

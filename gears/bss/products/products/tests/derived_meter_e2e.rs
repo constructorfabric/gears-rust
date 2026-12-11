@@ -48,9 +48,6 @@ use toolkit::{Gear, GearCtx};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
 use tower::ServiceExt;
-use types_registry_sdk::{
-    GtsInstance, GtsTypeSchema, InstanceQuery, RegisterResult, TypeSchemaQuery, TypesRegistryClient,
-};
 use uuid::Uuid;
 
 const CLOUDLET_UNIT: &str = "cloudlet\u{b7}hour";
@@ -177,78 +174,6 @@ impl UsageTypeCatalog for RawInputs {
     }
 }
 
-/// The `TypesRegistryClient` Products' init registers its authz labels with; nothing else is asked of it.
-struct Accepting;
-#[async_trait]
-impl TypesRegistryClient for Accepting {
-    async fn register(&self, _entities: Vec<Value>) -> Result<Vec<RegisterResult>, CanonicalError> {
-        Ok(Vec::new())
-    }
-    async fn register_type_schemas(
-        &self,
-        _type_schemas: Vec<Value>,
-    ) -> Result<Vec<RegisterResult>, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_type_schema(&self, _type_id: &str) -> Result<GtsTypeSchema, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_type_schema_by_uuid(
-        &self,
-        _type_uuid: Uuid,
-    ) -> Result<GtsTypeSchema, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_type_schemas(
-        &self,
-        _type_ids: Vec<String>,
-    ) -> std::collections::HashMap<String, Result<GtsTypeSchema, CanonicalError>> {
-        std::collections::HashMap::new()
-    }
-    async fn get_type_schemas_by_uuid(
-        &self,
-        _type_uuids: Vec<Uuid>,
-    ) -> std::collections::HashMap<Uuid, Result<GtsTypeSchema, CanonicalError>> {
-        std::collections::HashMap::new()
-    }
-    async fn list_type_schemas(
-        &self,
-        _query: TypeSchemaQuery,
-    ) -> Result<Vec<GtsTypeSchema>, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn register_instances(
-        &self,
-        _instances: Vec<Value>,
-    ) -> Result<Vec<RegisterResult>, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_instance(&self, _id: &str) -> Result<GtsInstance, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_instance_by_uuid(&self, _uuid: Uuid) -> Result<GtsInstance, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_instances(
-        &self,
-        _ids: Vec<String>,
-    ) -> std::collections::HashMap<String, Result<GtsInstance, CanonicalError>> {
-        std::collections::HashMap::new()
-    }
-    async fn get_instances_by_uuid(
-        &self,
-        _uuids: Vec<Uuid>,
-    ) -> std::collections::HashMap<Uuid, Result<GtsInstance, CanonicalError>> {
-        std::collections::HashMap::new()
-    }
-    async fn list_instances(
-        &self,
-        _query: InstanceQuery,
-    ) -> Result<Vec<GtsInstance>, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-}
-
 struct NoConfig;
 impl toolkit::config::ConfigProvider for NoConfig {
     fn get_gear_config(&self, _gear: &str) -> Option<&Value> {
@@ -326,7 +251,6 @@ impl Deployment {
         let (products_db, products_dsn) = database(&products_dir, gear.migrations()).await;
         let hub = Arc::new(toolkit::ClientHub::new());
         hub.register::<dyn AuthZResolverApi>(products_authz);
-        hub.register::<dyn TypesRegistryClient>(Arc::new(Accepting));
         hub.register::<dyn UsageTypeCatalog>(Arc::new(RawInputs));
         let ctx = GearCtx::new(
             "bss-products",
@@ -335,7 +259,13 @@ impl Deployment {
             hub.clone(),
             tokio_util::sync::CancellationToken::new(),
         )
-        .with_db(toolkit_db::DBProvider::new(products_db));
+        .with_db(toolkit_db::DBProvider::new(products_db))
+        // The manifest the runtime would have published, and admitted, before `init`.
+        .with_gts_publication_manifest_for_test(Arc::new(
+            toolkit::gts_publication::GtsPublicationCapability::descriptor(&gear)
+                .build_gts_manifest(&NoConfig)
+                .unwrap(),
+        ));
         gear.init(&ctx).await.unwrap();
         let products = gear
             .register_rest(&ctx, Router::new(), &OpenApiRegistryImpl::new())

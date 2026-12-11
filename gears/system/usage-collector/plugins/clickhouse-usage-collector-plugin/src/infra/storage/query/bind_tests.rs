@@ -42,7 +42,7 @@ fn datetime_converts_to_epoch_micros_bind() {
 #[test]
 fn string_converts_to_str_bind() {
     let v = odata_value_to_bind(&ODataValue::String("active".to_owned())).unwrap();
-    assert!(matches!(v, SqlBind::Str(s) if s == "active"));
+    assert_eq!(v, SqlBind::Str("active".into()));
 }
 
 #[test]
@@ -104,7 +104,7 @@ fn numeric_with_trailing_zeros_beyond_scale_9_is_accepted() {
         BigDecimal::from_str("1.1000000000").unwrap(),
     ))
     .unwrap();
-    assert!(matches!(v, SqlBind::Decimal(d) if d == Decimal::new(11, 1)));
+    assert_eq!(v, SqlBind::Decimal(Decimal::new(11, 1)));
 }
 
 #[test]

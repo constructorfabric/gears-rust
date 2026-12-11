@@ -133,10 +133,35 @@ impl AuthZResolverApi for Revocable {
 }
 
 /// The frozen basis over the platform default (no date required), on today's UTC date, so the
-/// engine's date-basis guard sees the proposed date it transitions on.
-#[derive(Default)]
+/// engine's date-basis guard sees the proposed date it transitions on. "Today" is the database's:
+/// the guard reads `clock_timestamp()`, and the container's clock can drift from the host's
+/// (WSL2 after the host sleeps).
 struct TodayDates {
     prepared: AtomicUsize,
+    db: sea_orm::DatabaseConnection,
+}
+impl TodayDates {
+    fn new(t: &T) -> Self {
+        Self {
+            prepared: AtomicUsize::new(0),
+            db: t.env.pg.raw.clone(),
+        }
+    }
+}
+
+/// Today's UTC date on the database clock, the one the engine's date-basis guard reads.
+async fn db_today(db: &sea_orm::DatabaseConnection) -> time::Date {
+    let days: i64 = db
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT ((clock_timestamp() AT TIME ZONE 'UTC')::date - DATE '1970-01-01')::bigint AS n",
+        ))
+        .await
+        .expect("the database answers its clock")
+        .expect("one row")
+        .try_get("", "n")
+        .expect("a day count");
+    OffsetDateTime::UNIX_EPOCH.date() + time::Duration::days(days)
 }
 #[async_trait]
 impl PreviewDates for TodayDates {
@@ -154,7 +179,7 @@ impl PreviewDates for TodayDates {
             revision: 1,
         };
         let policy = DatePolicySnapshot::effective(resource_tenant_id, &[row])?;
-        let today = OffsetDateTime::now_utc().date();
+        let today = db_today(&self.db).await;
         Ok(DateBasis::resolve(resource_tenant_id, policy, today, lines))
     }
 }
@@ -417,7 +442,7 @@ async fn setup_with_bindings(
     if custom.is_some() {
         h.orchestrator = h.orchestrator.with_catalog(bindings.clone());
     }
-    let dates = Arc::new(TodayDates::default());
+    let dates = Arc::new(TodayDates::new(&t));
     let authority = Arc::new(Authority::default());
     let limiter = PerCallerLimiter::new(
         CallerLimiter::Submit,
@@ -922,12 +947,25 @@ async fn a_denied_caller_is_refused_before_any_port_call() {
 async fn the_eleventh_submit_in_a_minute_is_throttled() {
     let f = setup(fixture(), 10).await;
     let v = draft(&f, 1).await;
+    // A budget of ten that does not refill while the test runs: a per-minute quota of ten gives
+    // a token back every six seconds, and ten submits against a loaded container can take that.
+    let svc = SubmitService::new(
+        Arc::new(ArcSwapOption::from(Some(Arc::clone(&f.engine)))),
+        Arc::new(f.t.reads_with(f.pdp.clone())),
+        f.h.orchestrator.clone(),
+        f.dates.clone(),
+        f.authority.clone(),
+        PerCallerLimiter::without_refill(CallerLimiter::Submit, NonZeroU32::new(10).unwrap(), 100),
+        200,
+    );
     let stranger = user(STRANGER.0, STRANGER.1);
     for n in 0..10 {
-        let answer = submit(&f, &stranger, &v, &format!("m25-t-{n}")).await;
+        let answer = submit_with(&svc, &stranger, &v, &format!("m25-t-{n}")).await;
         assert!(matches!(answer, Err(OrdersError::Refused(_))), "{answer:?}");
     }
-    let answer = submit(&f, &stranger, &v, "m25-t-10").await.unwrap_err();
+    let answer = submit_with(&svc, &stranger, &v, "m25-t-10")
+        .await
+        .unwrap_err();
     assert!(matches!(answer, OrdersError::Other { .. }), "{answer:?}");
     no_port_called(&f);
 }
@@ -2057,7 +2095,7 @@ async fn a_recovered_attempt_on_a_later_utc_day_refuses_date_cascade_invalid() {
         revision: 1,
     };
     let policy = DatePolicySnapshot::effective(u(RESOURCE), &[row]).unwrap();
-    let yesterday = OffsetDateTime::now_utc().date().previous_day().unwrap();
+    let yesterday = db_today(&f.t.env.pg.raw).await.previous_day().unwrap();
     let lines: Vec<(Uuid, SuppliedDates)> = v
         .lines
         .iter()

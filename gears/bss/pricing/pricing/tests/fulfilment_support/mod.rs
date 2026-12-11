@@ -171,3 +171,74 @@ impl authz_resolver_sdk::AuthZResolverApi for ReceiptGrant {
         authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
+
+/// One decision a [`ServiceGrant`] was asked: resource type, action, context tenant and mode.
+pub type Decision = (
+    String,
+    String,
+    Option<Uuid>,
+    Option<authz_resolver_sdk::models::TenantMode>,
+);
+
+/// D-555: a policy whose scope is `In([holds])`. A platform service subject holds only
+/// `acceptance:service_read`; any other subject holds every grant. Every decision is recorded.
+pub struct ServiceGrant {
+    pub holds: Uuid,
+    pub seen: parking_lot::Mutex<Vec<Decision>>,
+}
+impl ServiceGrant {
+    pub fn new(holds: Uuid) -> Arc<Self> {
+        Arc::new(Self {
+            holds,
+            seen: parking_lot::Mutex::new(Vec::new()),
+        })
+    }
+    /// Every decision asked so far, in order.
+    pub fn seen(&self) -> Vec<Decision> {
+        self.seen.lock().clone()
+    }
+}
+#[async_trait::async_trait]
+impl authz_resolver_sdk::AuthZResolverApi for ServiceGrant {
+    async fn evaluate(
+        &self,
+        _: toolkit_security::PlatformSecurityContext,
+        request: authz_resolver_sdk::EvaluationRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationResponse, CanonicalError> {
+        use authz_resolver_sdk::{
+            Constraint, EvaluationResponse, EvaluationResponseContext, InPredicate, Predicate,
+        };
+        let tc = request.context.tenant_context;
+        self.seen.lock().push((
+            request.resource.resource_type.clone(),
+            request.action.name.clone(),
+            tc.as_ref().and_then(|tc| tc.root_id),
+            tc.map(|tc| tc.mode),
+        ));
+        let service = request
+            .subject
+            .subject_type
+            .as_deref()
+            .is_some_and(|t| bss_pricing::authz::SERVICE_SUBJECT_TYPES.contains(&t));
+        Ok(EvaluationResponse {
+            decision: !service || request.action.name == "service_read",
+            context: EvaluationResponseContext {
+                constraints: vec![Constraint {
+                    predicates: vec![Predicate::In(InPredicate::new(
+                        toolkit_security::pep_properties::OWNER_TENANT_ID,
+                        vec![self.holds],
+                    ))],
+                }],
+                deny_reason: None,
+            },
+        })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+}

@@ -119,3 +119,30 @@ fn local_or_absent_wiring_is_accepted() {
         refuse_remote_wiring(&cfg, "license-resolver").unwrap();
     }
 }
+
+/// The manifest carries the SDK's licensing bases and plugin spec, so a
+/// registry in another process can admit contracts and plugin instances.
+#[test]
+fn the_manifest_publishes_the_sdk_types() {
+    use gts::GtsSchema;
+    use license_resolver_sdk::LicenseResolverPluginSpecV1;
+    use license_resolver_sdk::gts::{LicenseResourceV1, LicenseSubjectV1};
+    use toolkit::gts_publication::GtsPublicationCapability;
+
+    let manifest = LicenseResolver
+        .descriptor()
+        .build_gts_manifest(&StaticConfigProvider { root: json!({}) })
+        .expect("manifest");
+    let ids: Vec<&str> = manifest
+        .documents()
+        .iter()
+        .map(|(gts_id, _)| gts_id.as_ref())
+        .collect();
+    for id in [
+        <LicenseSubjectV1<()> as GtsSchema>::TYPE_ID,
+        <LicenseResourceV1<()> as GtsSchema>::TYPE_ID,
+        LicenseResolverPluginSpecV1::TYPE_ID,
+    ] {
+        assert!(ids.contains(&id), "{id} is published: {ids:?}");
+    }
+}

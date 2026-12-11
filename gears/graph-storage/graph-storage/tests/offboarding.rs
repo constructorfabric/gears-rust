@@ -1229,7 +1229,7 @@ mod platform {
         let answer = directory_over(Scripted::Hang)
             .state(&anyone(), Uuid::now_v7(), Duration::from_secs(2))
             .await;
-        assert!(matches!(answer, Err(DomainError::Deadline)), "{answer:?}");
+        assert_eq!(answer, Err(DomainError::Deadline));
     }
 
     /// Each resolver failure keeps its meaning: a refusal is not an outage,

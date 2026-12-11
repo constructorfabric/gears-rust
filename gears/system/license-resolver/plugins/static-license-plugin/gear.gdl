@@ -5,10 +5,11 @@ gdl_version = "1.0"
 # Gearbox product metadata for the Static License Plugin.
 #
 # Fills license-resolver's extension point, declared by `implements`; this plugin's
-# vendor and priority are read from source.
+# vendor and priority are read from source. Its instance is published by the
+# runtime (`gts_publication`), so it links no registry gear.
 
 gear(
-    deps = ["types-registry"],
+    deps = [],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/system/license-resolver/plugins/static-license-plugin"),
     maturity = "preview",
     name = "Static License Plugin",

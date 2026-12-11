@@ -191,19 +191,18 @@ async fn replay_completed_fallback_rebuilds_result_from_version_row() {
         null_complete_result(&env.stack.dsn, plan.upload_id).await;
         let replay = env.complete(file_id, plan.upload_id).await;
 
-        assert_eq!(replay.version_id, first.version_id, "{row}");
-        assert_eq!(replay.size, first.size, "{row}");
-        assert_eq!(replay.hash_algorithm, first.hash_algorithm, "{row}");
-        assert_eq!(replay.content_hash, first.content_hash, "{row}");
-        assert_eq!(replay.hash_mode, HashMode::WholeSha256, "{row}");
-        assert_eq!(replay.part_count, first.part_count, "{row}");
-        assert_eq!(replay.manifest, first.manifest, "{row}");
-        assert_eq!(replay.bind_state, expected_state, "{row}");
+        // `own_etag`: Bound derives the ETag from (file, version).
         assert_eq!(
-            replay.etag, own_etag,
-            "{row}: Bound derives the ETag from (file, version)"
+            replay,
+            CompletedMultipartUpload {
+                hash_mode: HashMode::WholeSha256,
+                bind_state: expected_state,
+                etag: own_etag,
+                current_etag: None,
+                ..first.clone()
+            },
+            "{row}"
         );
-        assert_eq!(replay.current_etag, None, "{row}");
     }
 }
 
@@ -269,10 +268,11 @@ async fn replay_after_a_later_rebind_keeps_reporting_the_won_bind() {
     let env = build_env().await;
     let (file_id, plan_a) = env.session_with_part(b"AAAAA", true).await;
     let completed_a = env.complete(file_id, plan_a.upload_id).await;
-    let original_etag = completed_a
-        .etag
-        .clone()
-        .expect("a Bound completion carries an etag");
+    assert_eq!(completed_a.bind_state, BindState::Bound);
+    assert!(
+        completed_a.etag.is_some(),
+        "a Bound completion carries an etag"
+    );
     let plan_b = env.add_session_with_part(file_id, b"BBBBB", false).await;
     env.complete(file_id, plan_b.upload_id).await;
     let rebound = env
@@ -287,18 +287,7 @@ async fn replay_after_a_later_rebind_keeps_reporting_the_won_bind() {
             null_complete_result(&env.stack.dsn, plan_a.upload_id).await;
         }
         let replay = env.complete(file_id, plan_a.upload_id).await;
-        assert_eq!(
-            replay.bind_state,
-            BindState::Bound,
-            "snapshot wiped={wiped}"
-        );
-        assert_eq!(
-            replay.etag.as_deref(),
-            Some(original_etag.as_str()),
-            "wiped={wiped}"
-        );
-        assert_eq!(replay.version_id, plan_a.version_id, "wiped={wiped}");
-        assert_eq!(replay.current_etag, None, "wiped={wiped}");
+        assert_eq!(replay, completed_a, "snapshot wiped={wiped}");
     }
 }
 

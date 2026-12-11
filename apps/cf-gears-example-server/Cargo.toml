@@ -52,7 +52,10 @@ static-idp = ["dep:static-idp-plugin"]
 file-storage = ["dep:file_storage"]
 # The FX rate-provider subsystem: the core gear + its source plugins. Independent
 # of bss-ledger — the ledger discovers the composite lazily at runtime via the
-# types-registry, so neither feature requires the other.
+# types-registry, so neither feature requires the other. A *configured* core gear
+# publishes its composite instance under the ledger-owned
+# `RateProviderPluginSpecV1`: without `bss-ledger` here, that type must already be
+# admitted by a ledger deployment sharing the registry.
 bss-rate-provider = [
     "dep:bss_rate_provider",
     "dep:bss_rate_provider_ecb_plugin",

@@ -341,9 +341,9 @@ async fn pooled_state() -> (
             .await
             .unwrap(),
     );
-    // Let the outbox's first reconcile pass run on the empty queue, so that only a wake, or the
-    // reconciler's next pass a minute later, can move a row written after this.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Wait for the outbox's first reconcile pass to run on the empty queue, so that only a wake,
+    // or the reconciler's next pass a minute later, can move a row written after this.
+    state.first_reconcile_pass().await;
     (state, Uuid::new_v4(), dsn, broker)
 }
 

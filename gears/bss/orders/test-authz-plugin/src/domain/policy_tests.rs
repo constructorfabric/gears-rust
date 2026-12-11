@@ -473,7 +473,10 @@ rules:
     actions: ["read"]
     paths: []
 "#;
-    assert!(matches!(compile(yaml), Err(ConfigError::EmptyPaths(id)) if id == "no-paths"));
+    assert_eq!(
+        compile(yaml).unwrap_err(),
+        ConfigError::EmptyPaths("no-paths".to_owned())
+    );
 }
 
 #[test]
@@ -508,6 +511,27 @@ unconditional_grants:
     )));
     assert!(any_action.decision);
     assert!(any_action.context.constraints.is_empty());
+}
+
+#[test]
+fn an_explicit_prefix_match_admits_the_family_and_nothing_else() {
+    let yaml = r#"
+unconditional_grants:
+  - id: "events-family"
+    subject: { id: "0e0e0000-0000-4000-8000-000000000005" }
+    resource_type: "gts.cf.core.events."
+    resource_type_match: "prefix"
+    action: "produce"
+"#;
+    let policy = compile(yaml).expect("compiles");
+    let family = policy.evaluate(&without_required_constraints(request(
+        PRODUCER, EVENT_TYPE, "produce",
+    )));
+    assert!(family.decision);
+    assert!(family.context.constraints.is_empty());
+    assert_plain_deny(&policy.evaluate(&without_required_constraints(request(
+        PRODUCER, ORDER, "produce",
+    ))));
 }
 
 #[test]
@@ -820,4 +844,86 @@ fn owner_tenant_bypass_shapes_are_denied_and_the_braced_uuid_is_the_same_identit
             .evaluate(&event_broker_tenant_check(Some(json!(braced))))
             .decision
     );
+}
+
+/// The Orders E2E fragment, compiled alone: the Event Broker producer rows the launcher appends.
+fn fragment_policy() -> Policy {
+    let parsed: HashMap<String, Value> =
+        serde_saphyr::from_str(include_str!("../../../config/e2e-orders.yaml"))
+            .expect("the fragment parses");
+    let config: OrdersTestAuthZPluginConfig =
+        serde_json::from_value(parsed["bss-orders-test-authz-plugin"]["config"].clone())
+            .expect("the fragment block is a plugin config");
+    Policy::compile(&config).expect("the fragment compiles")
+}
+
+/// Event Broker's property-less `produce` check on a concrete event type, for an event owned by
+/// `owner`: the metadata check sends the producer's own tenant, publish the event's tenant.
+fn produce_event(event_type: &str, owner: &str) -> EvaluationRequest {
+    without_required_constraints(with_resource_property(
+        with_subject_tenant(request(PRODUCER, event_type, "produce"), PRODUCER_TENANT),
+        "owner_tenant_id",
+        json!(owner),
+    ))
+}
+
+/// What the fragment decides for the shapes Event Broker sends the Orders producer: every
+/// prepared type is visible for its own tenant, only the submitted event is deliverable under
+/// root, and registration and cursor reads (its own tenant) and delivery (root) pass the
+/// tenant-scope check.
+#[test]
+fn the_fragment_lets_the_producer_prepare_every_type_and_deliver_only_submitted() {
+    let policy = fragment_policy();
+    let family = "gts.cf.core.events.event.v1~cf.bss.orders.event.v1~cf.bss.orders.";
+    for kind in [
+        "submitted",
+        "approved",
+        "rejected",
+        "amended",
+        "held",
+        "resumed",
+        "cancelled",
+        "expired",
+        "completed",
+        "fulfillment_failed",
+        "acceptance_recorded",
+    ] {
+        let event_type = format!("{family}{kind}.v1~");
+        assert!(
+            policy
+                .evaluate(&produce_event(&event_type, PRODUCER_TENANT))
+                .decision,
+            "{kind}: visible for the producer's own tenant"
+        );
+        assert_eq!(
+            policy
+                .evaluate(&produce_event(&event_type, ROOT_TENANT))
+                .decision,
+            kind == "submitted",
+            "{kind}: deliverable under root only once delivered"
+        );
+    }
+    for tenant in [ROOT_TENANT, PRODUCER_TENANT] {
+        let request = without_required_constraints(with_resource_property(
+            with_subject_tenant(
+                request(PRODUCER, EVENTS_REQUEST, "produce"),
+                PRODUCER_TENANT,
+            ),
+            "owner_tenant_id",
+            json!(tenant),
+        ));
+        assert!(
+            policy.evaluate(&request).decision,
+            "request produce for {tenant}"
+        );
+    }
+    let foreign = without_required_constraints(with_resource_property(
+        with_subject_tenant(
+            request(PRODUCER, EVENTS_REQUEST, "produce"),
+            PRODUCER_TENANT,
+        ),
+        "owner_tenant_id",
+        json!(TENANT_A),
+    ));
+    assert!(!policy.evaluate(&foreign).decision, "no other tenant");
 }

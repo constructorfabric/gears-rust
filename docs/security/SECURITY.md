@@ -416,9 +416,29 @@ Gears applications can be built with FIPS-validated cryptography by enabling the
 
 | Target | Validated module | How it routes |
 |---|---|---|
-| Linux (x86_64, aarch64) | **AWS-LC FIPS Provider v2** — CMVP cert [#4816](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/4816) (FIPS 140-3) | `rustls/fips` + `aws-lc-fips-sys`; activated via target-gated shim `cf-gears-rustls-fips-shim` |
+| Linux (x86_64, aarch64) | **AWS-LC 4 Cryptographic Module (static)** — CMVP cert [#5596](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5596) (FIPS 140-3). Version details: [Linux module version](#linux-module-version) | `rustls/fips` + `aws-lc-fips-sys`; activated via target-gated shim `cf-gears-rustls-fips-shim` |
 | macOS (any arch) | **Apple corecrypto User-Space Module** — per-macOS-major CMVP cert (search by *"Apple corecrypto Module"* on the [CMVP database](https://csrc.nist.gov/projects/cryptographic-module-validation-program/validated-modules/search)) | In-tree `cf-gears-rustls-corecrypto-provider` over `Security.framework` + `CommonCrypto` |
 | Windows (x86_64) | **Microsoft Windows CNG** — Cryptographic Primitives Library (`bcryptprimitives.dll`, loaded via `bcrypt.dll`); per-Windows-build CMVP cert, currently **FIPS 140-2** validated (**FIPS 140-3 in CMVP processing** — see [What this does NOT claim](#what-this-does-not-claim)) | Community `rustls-cng-crypto` (caret-pinned `0.1.x`); requires OS-level FIPS-mode via `HKLM\System\CurrentControlSet\Control\Lsa\FipsAlgorithmPolicy = 1` |
+
+#### Linux module version
+
+- `aws-lc-fips-sys` 0.14.2 (pulled in by `aws-lc-rs` 1.18) builds AWS-LC FIPS **4.2.0**. On Linux x86_64 and
+  aarch64 it links the module statically, so the static-library certificate applies.
+- 4.2.0 is a release of the AWS-LC FIPS 4.x branch (`fips-2025-09-12-lts`). The validated commit on that branch is
+  4.0.0: CMVP certificates [#5596](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5596) (static) and [#5595](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5595) (dynamic), issued 2026-11-19.
+  Both list ML-KEM and ML-DSA.
+- AWS states that a later release on a validated branch is covered by that branch's certificates, under the FedRAMP
+  Update Stream definition, with no separate submission
+  ([AWS-LC FIPS.md](https://github.com/aws/aws-lc/blob/main/crypto/fipsmodule/FIPS.md#validations)).
+- The certificate and its security policy name only 4.0.0. A customer that requires the exact version on the
+  certificate needs 4.0.0, which no `aws-lc-fips-sys` release ships (0.14.0 and 0.14.1 ship 4.1.0; 0.14.2 to 0.14.4
+  ship 4.2.0).
+- AWS-LC FIPS 5 is in CMVP review (Modules In Process list, since 2026-10). Moving to it is a separate decision once
+  it is validated.
+- Our manifests do not pin `aws-lc-fips-sys`; the `aws-lc-rs` version selects it. The `aws-lc-rs` 1.18 bump (#4725)
+  moved it from 0.13 (AWS-LC FIPS 3.x) to 0.14 (4.x). Until then this document cited #4816, which covers AWS-LC
+  FIPS 2.0. A bump that changes the FIPS branch changes the certificate, so it goes through the release check in
+  [FIPS PRD §9](fips/PRD.md#9-acceptance-criteria).
 
 ```sh
 cargo build -p cf-gears-server --features fips
@@ -437,14 +457,14 @@ cargo build -p cf-gears-server --features fips
 
 ### Algorithm scope on the wire
 
-Under `--features fips`, the `ClientHello` and `ServerHello` offer **only** FIPS-Approved algorithms. No ChaCha20-Poly1305, X25519, X25519MLKEM768 / post-quantum hybrids, Ed25519, MD5, or SHA-1 (outside the SP 800-131A legacy signature-verify allowance).
+Under `--features fips`, the `ClientHello` and `ServerHello` offer **only** FIPS-Approved algorithms. No ChaCha20-Poly1305, plain X25519, Ed25519, MD5, or SHA-1 (outside the SP 800-131A legacy signature-verify allowance). Hybrid ML-KEM key exchange (FIPS 203) is allowed; which groups each platform offers, and what Gears does and does not claim about post-quantum cryptography, is decided in [ADR 0006](fips/adrs/0006-post-quantum-scope.md).
 
 | Category | Algorithms |
 |---|---|
 | TLS versions | TLS 1.2, TLS 1.3 (no TLS 1.0/1.1). **macOS is TLS 1.3-only** under FIPS — see TLS 1.2 PRF note below. |
 | TLS 1.3 cipher suites | `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384` |
 | TLS 1.2 cipher suites | `ECDHE_{ECDSA,RSA}_WITH_AES_{128,256}_GCM_SHA{256,384}` (×4 — Linux + Windows only) |
-| Key exchange | NIST P-256, P-384 ECDHE |
+| Key exchange | NIST P-256, P-384 ECDHE; hybrid ML-KEM groups per platform as listed in [ADR 0006](fips/adrs/0006-post-quantum-scope.md) (today Linux offers `X25519MLKEM768`; macOS and Windows offer none yet) |
 | Signature verify | ECDSA P-256/P-384/P-521, RSA-PSS, RSA PKCS#1 v1.5 (SHA-256/384/512) |
 | Signature sign (server-side / mTLS) | Same scope as verify; routed through the validated module (`SecKeyCreateSignature` on macOS, `BCryptSignHash` on Windows, `EVP_PKEY_sign` on Linux) |
 | Hash / HMAC / HKDF | SHA-256, SHA-384 (HKDF is an Approved KDF per NIST SP 800-56C) |
@@ -473,7 +493,7 @@ A FIPS 140-3 claim is only valid when the running OS version lies inside the **O
 | Target | Runtime gate | Behaviour on mismatch |
 |---|---|---|
 | macOS | `cf_gears_rustls_corecrypto_provider::oe::validate_oe()` reads `kern.osproductversion` via `sysctlbyname` and matches against [`SUPPORTED_OE_MACOS_MAJOR`](../../libs/rustls-corecrypto-provider/src/oe.rs). Fires as a side-effect of the first `fips_provider()` call. | Under `--features fips`: **panic** (deliberate fail-closed — cannot be silently caught by an intermediate `Result`-handling caller). Override via `CF_GEARS_FIPS_OE_OVERRIDE=1` for CI on pre-release macOS only. |
-| Linux | Not yet implemented at runtime. | OE coverage verified manually per release (CMVP cert search for cert #4816). Tracked as **TODO-8** in [FIPS PRD §13](fips/PRD.md#13-open-questions). |
+| Linux | Not yet implemented at runtime. | OE coverage verified manually per release against cert #5596 (see [Linux module version](#linux-module-version)). Tracked as **TODO-8** in [FIPS PRD §13](fips/PRD.md#13-open-questions). |
 | Windows | OS-level FIPS-mode flag check (via `rustls-cng-crypto`'s empty-provider gate). Build-number-vs-CMVP-OE check not yet implemented at runtime. | If `FipsAlgorithmPolicy = 0`: bootstrap refuses to install the provider. Build-number OE check tracked as **TODO-8**. |
 
 ### Runtime failure modes
@@ -518,7 +538,7 @@ Recorded in file-storage **ADR-0006** (`cpt-cf-file-storage-adr-content-hash-mod
 
 Before relying on the FIPS claim in a deployment:
 
-- **OS FIPS mode** — confirm the OS is in an approved state: Windows `HKLM\System\CurrentControlSet\Control\Lsa\FipsAlgorithmPolicy = 1`; macOS major version inside [`SUPPORTED_OE_MACOS_MAJOR`](../../libs/rustls-corecrypto-provider/src/oe.rs); Linux OE inside CMVP cert [#4816](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/4816).
+- **OS FIPS mode** — confirm the OS is in an approved state: Windows `HKLM\System\CurrentControlSet\Control\Lsa\FipsAlgorithmPolicy = 1`; macOS major version inside [`SUPPORTED_OE_MACOS_MAJOR`](../../libs/rustls-corecrypto-provider/src/oe.rs); Linux OE inside CMVP cert [#5596](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5596).
 - **Static-linkage check** — run the linkage smoke (`otool -L` on macOS, `dumpbin /imports` on Windows) and confirm only the OS-supplied / validated crypto module is loaded — see [How to verify a build is FIPS-conformant](#how-to-verify-a-build-is-fips-conformant).
 - **No-sccache FIPS build job** — build the FIPS provider in a dedicated CI job with `sccache` disabled, so AWS-LC FIPS integrity / self-test artifacts are produced fresh rather than served from a compilation cache.
 
@@ -537,8 +557,10 @@ A reboot is required after either change. See Microsoft's [FIPS 140 validation r
 ```sh
 # 1. Wire-level — what the ClientHello actually offers:
 cargo run -p cf-gears-fips-probe --features fips -- --url https://www.howsmyssl.com/a/check
-# Expected: given_cipher_suites = AES-GCM only, given_named_groups = secp256r1/secp384r1,
-#           post_quantum_key_agreement: false, [OK] No ChaCha20 in ClientHello.
+# Expected: given_cipher_suites = AES-GCM only, [OK] No ChaCha20 in ClientHello.
+#           given_named_groups / post_quantum_key_agreement: per the platform row in
+#           docs/security/fips/adrs/0006-post-quantum-scope.md (Linux offers a hybrid ML-KEM group;
+#           macOS and Windows offer secp256r1/secp384r1 only until their ML-KEM work lands).
 
 # 2. Dep-graph regression (cheap, no compile step):
 cargo tree --target aarch64-apple-darwin -p cf-gears-example-server --features fips \
@@ -570,7 +592,7 @@ See [`examples/cf-gears-fips-probe/README.md`](../../examples/cf-gears-fips-prob
 ### What this does NOT claim
 
 - **Gears itself is not on the CMVP Validated Modules list.** The validated modules are Apple corecrypto, AWS-LC FIPS Provider, and Microsoft Windows CNG. Gears are *consumers* of those modules.
-- **The Windows path is FIPS 140-2 today, not 140-3.** The Windows CNG module that Gears routes through — the Cryptographic Primitives Library (`bcryptprimitives.dll`) — holds a CMVP **FIPS 140-2** certificate per Windows build; Microsoft's FIPS 140-3 validation of the Windows cryptographic modules is still in CMVP processing. A `--features fips` Windows binary therefore carries a **140-2** claim on the TLS data plane until the 140-3 certificate is issued. Linux (AWS-LC, cert [#4816](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/4816)) and macOS (Apple corecrypto) carry **140-3** claims.
+- **The Windows path is FIPS 140-2 today, not 140-3.** The Windows CNG module that Gears routes through — the Cryptographic Primitives Library (`bcryptprimitives.dll`) — holds a CMVP **FIPS 140-2** certificate per Windows build; Microsoft's FIPS 140-3 validation of the Windows cryptographic modules is still in CMVP processing. A `--features fips` Windows binary therefore carries a **140-2** claim on the TLS data plane until the 140-3 certificate is issued. Linux (AWS-LC 4, cert [#5596](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5596)) and macOS (Apple corecrypto) carry **140-3** claims.
 - **CMVP OE-coverage is the deployment's responsibility.** A FIPS claim is void if the running OS version is not inside the cert's OE. The macOS runtime gate is fail-closed; Linux + Windows OE coverage is verified manually per release.
 - **`CryptoProvider::fips() = true` is a runtime witness, not just design intent.** On macOS it reflects the OE check (`oe::fips_witness_ok`); on Windows, the OS FIPS-mode flag. On Linux, runtime OE-validation is not yet implemented; OE coverage is verified manually per release via the §release-checklist CMVP-cert search.
 - **TLS 1.2 PRF on macOS is not CAVS-listed.** Apple corecrypto exposes generic HMAC primitives but not a CAVS-listed dedicated TLS PRF (unlike `aws-lc-fips`'s `tls_prf::Algorithm`). Consequence: `fips_provider()` on macOS is TLS-1.3-only; customers requiring TLS 1.2 on macOS+FIPS must accept that those connections do not carry a FIPS claim.

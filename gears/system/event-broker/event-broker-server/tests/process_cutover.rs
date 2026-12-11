@@ -495,7 +495,8 @@ async fn an_exited_broker_cannot_take_credit_for_another_listeners_page() -> Res
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let pair = Pair::start_at(listener.local_addr()?).await?;
     let mut broker = pair.broker("completed-check", &["check"], None)?;
-    assert_eq!(broker.exited().await?.code(), Some(0));
+    let status = broker.exited().await?;
+    assert_eq!(status.code(), Some(0));
     let page = json!({"items":[],"page_info":{"next_cursor":null,"prev_cursor":null,"limit":25}});
     let serve = async {
         loop {
@@ -522,8 +523,8 @@ async fn an_exited_broker_cannot_take_credit_for_another_listeners_page() -> Res
             .err()
             .context("an exited broker was credited with the response")?;
         assert_eq!(
-            failure.to_string(),
-            "owned broker exited before HTTP acceptance"
+            failure.root_cause().to_string(),
+            format!("owned broker exited before HTTP acceptance ({status})")
         );
         Ok::<(), anyhow::Error>(())
     };

@@ -59,7 +59,7 @@ pub enum ActivityStatus {
 }
 
 /// Persisted state of one activity within a run.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActivityRun {
     /// Activity id within the run.
     pub id: ActivityId,
@@ -84,7 +84,7 @@ pub struct ActivityRun {
     pub finished_at: Option<DateTime<Utc>>,
 }
 /// Record of a single activity attempt.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActivityAttempt {
     /// 1-based attempt number, counted over the activity lifetime.
     pub number: u32,
@@ -102,7 +102,7 @@ pub struct ActivityAttempt {
     pub error_code: Option<String>,
 }
 /// Persisted state of a durable run.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Run {
     /// Unique run id.
     pub id: RunId,
@@ -135,7 +135,7 @@ pub struct Run {
 }
 
 /// Archived state of one execution epoch, taken before an explicit retry or resume.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExecutionSnapshot {
     /// Cause of the epoch's stop or compensation; `None` if it ran forward only.
     pub compensation_cause: Option<super::execution::Cause>,

@@ -712,6 +712,25 @@ fn resource_and_action_census_is_exact() {
     );
 }
 
+/// With the database, the PDP and a valid configuration in place, the missing
+/// admitted manifest alone refuses `init`, before anything is published.
+#[tokio::test]
+async fn init_without_an_admitted_manifest_is_refused() {
+    let (outcome, hub) = rest_support::Harness::init_without_manifest(serde_json::json!({}))
+        .await
+        .unwrap();
+    let msg = format!("{:#}", outcome.unwrap_err());
+    assert!(
+        msg.contains("GTS declarations must be admitted before init"),
+        "{msg}"
+    );
+    assert!(msg.contains("admitted GTS manifest"), "{msg}");
+    assert!(
+        hub.get::<dyn bss_products_sdk::sku_usage::SkuUsageV1>()
+            .is_err()
+    );
+}
+
 #[tokio::test]
 async fn absent_pdp_is_a_named_unconfigured_dependency() {
     let error = rest_support::Harness::with_dependencies(serde_json::json!({}), false)
