@@ -1,11 +1,12 @@
 //! The reconcile itself, one declaration at a time.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use toolkit_macros::domain_model;
 
+use secrecy::ExposeSecret as _;
 use serde_json::Value;
 use settings_service_sdk::SettingKey;
-use settings_service_sdk::gts::SETTING_TYPE_BASE;
 use settings_service_sdk::models::{
     ContributedClassification, ContributedDeclaration, ScopeClass, SettingMode,
 };
@@ -23,6 +24,7 @@ use crate::domain::declaration::{
     Declaration, DeclarationDraft, DeclarationMetadata, DeclarationRepository, DeclarationStatus,
 };
 use crate::domain::error::DomainError;
+use crate::domain::ports::{NoSecretManager, SecretManager};
 use crate::domain::validation::{TypeValidator, ValueTypeRefusal};
 use crate::domain::value::{ValueDraft, ValueRepository};
 
@@ -93,7 +95,45 @@ pub struct ContributionService<D, Cat, V, S> {
     values: V,
     validator: Arc<dyn TypeValidator>,
     registrar: Arc<dyn SettingTypeRegistrar>,
+    secrets: Arc<dyn SecretManager>,
     sink: S,
+}
+
+/// Why a credential carried to a new major is held for review. Neither names
+/// anything of the credential: what refused it is not said, a violation's
+/// text being free to quote the value it refuses.
+const CREDENTIAL_DOES_NOT_FIT: &str =
+    "the stored credential does not fit the type of this major; set it again";
+const CREDENTIAL_NOT_READ: &str = "the stored credential could not be read to be checked against the type of this major; \
+     set it again";
+
+/// What the credentials an upgrade would carry came to when each was checked
+/// against the successor's type, read before the upgrade's transaction.
+///
+/// The Credential Store is not asked from inside a transaction. A store that
+/// runs in this process opens a connection of its own to answer, and the
+/// database layer refuses a connection to a task that holds a transaction, so
+/// a read made there fails however healthy the store is. The credentials are
+/// therefore read first, and the upgrade takes each verdict by the row and the
+/// reference it was read under. A row it finds no verdict for was written
+/// after the read, and the upgrade does not carry what nobody checked.
+#[domain_model]
+#[derive(Debug, Clone, Default)]
+pub struct CredentialChecks {
+    /// Why a credential is held for review, or `None` when it fits, by the
+    /// value row and the reference the row held when it was read.
+    verdicts: HashMap<(Uuid, String), Option<String>>,
+}
+
+/// How a declaration reached the reconcile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// Contributed by a call: the value type is a separate type the caller
+    /// names, and the setting's own type is composed and registered here.
+    Call,
+    /// Read off the setting's own published type: the type is in the
+    /// registry already, and it is its own value type.
+    PublishedType,
 }
 
 /// What the key admitted: the parts of the contributed key the reconcile
@@ -102,7 +142,6 @@ struct Admitted<'k> {
     category_slug: &'k str,
     leaf: &'k str,
     major: u32,
-    stripped_path: &'k str,
 }
 
 /// What the reconcile derived from a contributed declaration and its type.
@@ -190,6 +229,36 @@ fn major_of(declaration: &Declaration) -> Option<u32> {
     SettingKey::parse(&declaration.key).ok().map(|k| k.major())
 }
 
+/// The declaration a contribution of `major` would upgrade: the active one of
+/// the highest major on the path, when `major` is above every major the path
+/// has used. `None` when the contribution is anything but an upgrade.
+fn predecessor_of(on_path: &[Declaration], major: u32) -> Option<&Declaration> {
+    let highest = on_path.iter().filter_map(major_of).max()?;
+    if major <= highest {
+        return None;
+    }
+    on_path
+        .iter()
+        .find(|d| major_of(d) == Some(highest) && d.status.is_active())
+}
+
+/// The refusal of a declaration that would move a setting across the secret
+/// boundary, at the same major or at the next.
+fn secretness_changed(key: &SettingKey, stored_secret: bool) -> ItemError {
+    let (stored, declared) = if stored_secret {
+        ("a secret", "not one")
+    } else {
+        ("not a secret", "one")
+    };
+    refused(
+        reason::SECRETNESS_CHANGED,
+        format!(
+            "`{key}` is stored as {stored} and is now declared as {declared}; stored values are \
+             not moved across the secret boundary — declare the setting under another name"
+        ),
+    )
+}
+
 fn metadata_differs(existing: &Declaration, metadata: &DeclarationMetadata) -> bool {
     existing.mode != metadata.mode
         || existing.description != metadata.description
@@ -244,7 +313,6 @@ fn admit(key: &SettingKey) -> Result<Admitted<'_>, ItemError> {
         category_slug,
         leaf: key.leaf_slug(),
         major: key.major(),
-        stripped_path: key.version_stripped_path(),
     })
     // @cpt-end:cpt-cf-settings-service-algo-module-contributions-key:p1:inst-mc-key-4
     // @cpt-end:cpt-cf-settings-service-algo-module-contributions-key:p1:inst-mc-key-3
@@ -272,14 +340,25 @@ where
             values,
             validator,
             registrar,
+            secrets: Arc::new(NoSecretManager),
             sink,
         }
+    }
+
+    /// Read the credentials a major upgrade carries across from `secrets`, to
+    /// check each against the successor's type. Without it none can be read,
+    /// and a setting whose tenants hold credentials is not upgraded.
+    #[must_use]
+    pub fn with_secrets(mut self, secrets: Arc<dyn SecretManager>) -> Self {
+        self.secrets = secrets;
+        self
     }
 
     /// Reconcile one contributed declaration, matched by its version-stripped path.
     ///
     /// Runs inside the caller's transaction: a refusal writes nothing, and an
-    /// infrastructure failure rolls back whatever was written.
+    /// infrastructure failure rolls back whatever was written. `checks` is
+    /// what [`Self::credentials_of_call`] read before that transaction.
     ///
     /// # Errors
     /// [`ItemError::Refused`] with a stable reason, or [`ItemError::Failed`]
@@ -291,13 +370,86 @@ where
         owner_module: &str,
         request_id: &str,
         contributed: &ContributedDeclaration,
+        checks: &CredentialChecks,
+    ) -> Result<Outcome, ItemError> {
+        // A key under the published-setting base names a type its gear
+        // publishes. Composing a type for it here would put a second, different
+        // document under an id the gear owns.
+        if contributed.key.is_declared_by_type() {
+            return Err(refused(
+                reason::DECLARED_BY_TYPE,
+                format!(
+                    "`{}` is declared by publishing its type with the owning gear's GTS                      manifest, not by this call",
+                    contributed.key
+                ),
+            ));
+        }
+        self.reconcile(
+            conn,
+            owner_module,
+            request_id,
+            contributed,
+            Origin::Call,
+            checks,
+        )
+        .await
+    }
+
+    /// Reconcile one declaration read off a setting's own published type
+    /// (see [`super::published`]).
+    ///
+    /// The same reconcile as [`Self::reconcile_one`], except that no type is
+    /// composed or registered — the registry admitted the gear's own — and the
+    /// declaration's value type is the setting's own key. `checks` is what
+    /// [`Self::credentials_of_published`] read before the transaction.
+    ///
+    /// # Errors
+    /// As [`Self::reconcile_one`]; a key that is not under the
+    /// published-setting base, or a value type other than the key, is
+    /// [`ItemError::Failed`]: the caller built the declaration wrongly.
+    pub async fn reconcile_published<C: DBRunner>(
+        &self,
+        conn: &C,
+        owner_module: &str,
+        request_id: &str,
+        contributed: &ContributedDeclaration,
+        checks: &CredentialChecks,
+    ) -> Result<Outcome, ItemError> {
+        let key = &contributed.key;
+        if !key.is_declared_by_type() || contributed.value_type_id != key.as_str() {
+            return Err(ItemError::Failed(DomainError::Internal {
+                diagnostic: format!(
+                    "`{key}` was handed over as a published setting type with value type `{}`",
+                    contributed.value_type_id
+                ),
+            }));
+        }
+        self.reconcile(
+            conn,
+            owner_module,
+            request_id,
+            contributed,
+            Origin::PublishedType,
+            checks,
+        )
+        .await
+    }
+
+    async fn reconcile<C: DBRunner>(
+        &self,
+        conn: &C,
+        owner_module: &str,
+        request_id: &str,
+        contributed: &ContributedDeclaration,
+        origin: Origin,
+        checks: &CredentialChecks,
     ) -> Result<Outcome, ItemError> {
         let scope = AccessScope::allow_all();
         let key = &contributed.key;
         let admitted = admit(key)?;
 
         // @cpt-begin:cpt-cf-settings-service-algo-module-contributions-reconcile:p1:inst-mc-rec-1
-        let derived = self.derive(contributed).await?;
+        let derived = self.derive(contributed, origin).await?;
         // @cpt-end:cpt-cf-settings-service-algo-module-contributions-reconcile:p1:inst-mc-rec-1
         // @cpt-begin:cpt-cf-settings-service-algo-module-contributions-reconcile:p1:inst-mc-rec-2
         check_display_name(contributed)?;
@@ -306,9 +458,7 @@ where
         // @cpt-end:cpt-cf-settings-service-algo-module-contributions-reconcile:p1:inst-mc-rec-2
 
         // @cpt-begin:cpt-cf-settings-service-flow-module-contributions-register:p1:inst-mc-reg-4
-        let on_path = self
-            .declarations_on_path(conn, &scope, admitted.stripped_path)
-            .await?;
+        let on_path = self.declarations_on_path(conn, &scope, key).await?;
         let same_major = on_path
             .iter()
             .find(|d| major_of(d) == Some(admitted.major))
@@ -340,6 +490,7 @@ where
                     contributed,
                     &admitted,
                     &derived,
+                    origin,
                 )
                 .await
             }
@@ -390,6 +541,8 @@ where
                             &admitted,
                             &derived,
                             predecessor,
+                            origin,
+                            checks,
                         )
                         .await
                     }
@@ -405,6 +558,7 @@ where
                             contributed,
                             &admitted,
                             &derived,
+                            origin,
                         )
                         .await
                     }
@@ -469,16 +623,24 @@ where
 
     /// Classification, secret handling and the flags, derived from the value
     /// type's traits and what the caller supplied.
-    async fn derive(&self, contributed: &ContributedDeclaration) -> Result<Derived, ItemError> {
+    async fn derive(
+        &self,
+        contributed: &ContributedDeclaration,
+        origin: Origin,
+    ) -> Result<Derived, ItemError> {
         // The value type has to be one before anything is derived from it,
         // on every reconcile — a first registration, a same-major update, a
         // reactivation and an upgrade all derive first.
         // A refusal of the type refuses this item; a failure of the lookup
         // keeps its own name and fails the item as it is.
-        if let Err(refusal) = self
-            .validator
-            .ensure_value_type(&contributed.value_type_id)
-            .await?
+        // A published setting type is its own value type and was admitted by
+        // the registry: there is no separate type to vet, and the traits read
+        // next fail closed when the registry does not hold it.
+        if origin == Origin::Call
+            && let Err(refusal) = self
+                .validator
+                .ensure_value_type(&contributed.value_type_id)
+                .await?
         {
             return Err(value_type_refused(refusal));
         }
@@ -560,16 +722,22 @@ where
         }
     }
 
-    /// Every major on the stripped path, whatever its status.
+    /// Every major on the key's stripped path under the key's own base,
+    /// whatever its status.
+    ///
+    /// The same derived half under the other base is another setting: a
+    /// setting does not move between the two ways of declaring it by sharing
+    /// a path.
     ///
     /// The LIKE prefix is re-checked exactly because `_` is a wildcard there.
     async fn declarations_on_path<C: DBRunner>(
         &self,
         conn: &C,
         scope: &AccessScope,
-        stripped_path: &str,
+        key: &SettingKey,
     ) -> Result<Vec<Declaration>, ItemError> {
-        let prefix = format!("{SETTING_TYPE_BASE}{stripped_path}.v");
+        let stripped_path = key.version_stripped_path();
+        let prefix = format!("{}{stripped_path}.v", key.base_type());
         Ok(self
             .declarations
             .find_by_key_prefix(conn, scope, &prefix)
@@ -579,6 +747,43 @@ where
                 SettingKey::parse(&d.key).is_ok_and(|k| k.version_stripped_path() == stripped_path)
             })
             .collect())
+    }
+
+    /// Refuses `key` while another active declaration holds `leaf` in the
+    /// category.
+    ///
+    /// A category holds one active setting of a name, whichever way it is
+    /// declared and whoever owns it; the path of `key` is under its own base
+    /// and its own vendor and package, so the holder is found here and not
+    /// among the majors of the path. Asked before anything is written: the
+    /// store's own rule would fail the transaction, and with it the pass that
+    /// declares every other setting.
+    async fn leaf_is_free<C: DBRunner>(
+        &self,
+        conn: &C,
+        scope: &AccessScope,
+        key: &SettingKey,
+        category_id: Uuid,
+        leaf: &str,
+        own: Option<Uuid>,
+    ) -> Result<(), ItemError> {
+        let holder = self
+            .declarations
+            .find_active_by_leaf(conn, scope, category_id, leaf)
+            .await?
+            .filter(|holder| Some(holder.id) != own);
+        match holder {
+            None => Ok(()),
+            Some(holder) => Err(refused(
+                reason::LEAF_NAME_TAKEN,
+                format!(
+                    "`{key}` is not declared: `{}` is the active `{leaf}` of its category, and a \
+                     category holds one active setting of a name; the owner of that one retires \
+                     it first",
+                    holder.key
+                ),
+            )),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -591,15 +796,24 @@ where
         contributed: &ContributedDeclaration,
         admitted: &Admitted<'_>,
         derived: &Derived,
+        origin: Origin,
     ) -> Result<Outcome, ItemError> {
         let key = &contributed.key;
         // @cpt-begin:cpt-cf-settings-service-algo-module-contributions-reconcile:p1:inst-mc-rec-3
         let category_id = self
             .category_for(conn, scope, admitted.category_slug)
             .await?;
-        self.registrar
-            .register_setting_type(key, &contributed.value_type_id)
+        // Nothing on this key's own path holds the name by now: a
+        // predecessor is retired before its successor comes here.
+        self.leaf_is_free(conn, scope, key, category_id, admitted.leaf, None)
             .await?;
+        // A published setting type is in the registry already: its gear put
+        // it there, and that is where this declaration was read from.
+        if origin == Origin::Call {
+            self.registrar
+                .register_setting_type(key, &contributed.value_type_id)
+                .await?;
+        }
         let draft = DeclarationDraft {
             key: key.to_string(),
             leaf_slug: admitted.leaf.to_owned(),
@@ -658,6 +872,14 @@ where
                 ),
             ));
         }
+        // A setting declared by its own type keeps its value type by
+        // construction, and its type may still change sides of the secret
+        // boundary in place. The row would then say one thing of where a
+        // value is held and the type another, and the values already stored
+        // would stay where the old side put them.
+        if existing.has_secret_trait != derived.has_secret_trait {
+            return Err(secretness_changed(key, existing.has_secret_trait));
+        }
         // @cpt-end:cpt-cf-settings-service-algo-module-contributions-reconcile:p1:inst-mc-rec-4
         // The other behavior-affecting fields ride the same rule: a changed
         // Schema Default or scope class at the same major would alter a live
@@ -686,7 +908,16 @@ where
         if existing.status.is_retired() {
             // @cpt-begin:cpt-cf-settings-service-algo-module-contributions-reconcile:p1:inst-mc-rec-6
             // Revive in place: the row keeps its id and its values stay where
-            // they are.
+            // they are. The name may have been taken while it sat retired.
+            self.leaf_is_free(
+                conn,
+                scope,
+                key,
+                existing.category_id,
+                &existing.leaf_slug,
+                Some(existing.id),
+            )
+            .await?;
             let redefines = metadata.redefines(&existing);
             self.declarations
                 .update_metadata(conn, scope, existing.id, metadata, None, redefines)
@@ -704,8 +935,16 @@ where
             // sat retired. Every retained value is re-validated before it goes
             // live again; what fails is flagged with its detail and falls
             // through on read rather than being served or discarded.
+            // A credential is left as it stands: the type of a secret setting
+            // is held to its major, and a flag an upgrade put on a credential
+            // it read is not taken off by a pass that reads none.
             for row in self.values.find_all(conn, scope, existing.id).await? {
-                let detail = self.revalidate(&contributed.value_type_id, &row).await?;
+                let Some(value) = &row.value else {
+                    continue;
+                };
+                let detail = self
+                    .revalidate_inline(&contributed.value_type_id, value)
+                    .await?;
                 if detail.is_some() != row.needs_review {
                     self.values.flag(conn, scope, row.id, detail).await?;
                 }
@@ -773,20 +1012,80 @@ where
         admitted: &Admitted<'_>,
         derived: &Derived,
         predecessor: Declaration,
+        origin: Origin,
+        checks: &CredentialChecks,
     ) -> Result<Outcome, ItemError> {
         // @cpt-begin:cpt-cf-settings-service-algo-module-contributions-upgrade:p1:inst-mc-up-4
         // @cpt-begin:cpt-cf-settings-service-algo-module-contributions-upgrade:p1:inst-mc-up-1
+        // @cpt-begin:cpt-cf-settings-service-algo-module-contributions-upgrade:p1:inst-mc-up-3
+        // @cpt-begin:cpt-cf-settings-service-state-typed-value-validation-review:p1:inst-tvv-state-1
+        // Every value the predecessor holds moves to the successor at the same
+        // scope. A copy that no longer validates is stored flagged, never
+        // coerced and never dropped: an administrator sees it and the resolver
+        // falls through it. The rows are read under an update lock, after the
+        // declaration's own: the copy is of the latest committed rows whatever
+        // snapshot this transaction started from, and a write that was gated
+        // while the predecessor was still active either committed before the
+        // declaration's lock was taken — and is copied here — or waits on that
+        // lock and is refused when it sees the row retired.
+        //
+        // They are checked before anything is written. A credential is
+        // checked like any other value, but not from here: the store is not
+        // asked inside a transaction, so each was read before this one began
+        // and its verdict is taken by the row and the reference it was read
+        // under. A row with no verdict was written since, and refuses the
+        // upgrade with nothing written; the caller reads again and retries.
+        self.declarations
+            .lock_for_update(conn, scope, predecessor.id)
+            .await?;
+        // The predecessor was chosen before its lock was taken, and it may
+        // have been retired in between: by its owner, or by another replica
+        // that carried it to a major of its own. What that leaves of the path
+        // is not this row's to say — a higher major may stand there now, or
+        // have come and gone — so nothing is decided from here. Nothing has
+        // been written; the caller reads the path again and reconciles the
+        // item against it as it now is.
+        let predecessor_key = SettingKey::parse(&predecessor.key).map_err(|err| {
+            ItemError::Failed(DomainError::Internal {
+                diagnostic: format!("stored key `{}` does not parse: {err}", predecessor.key),
+            })
+        })?;
+        let predecessor = self.reload(conn, scope, &predecessor_key).await?;
+        if !predecessor.status.is_active() {
+            return Err(refused(
+                reason::PATH_CHANGED,
+                format!(
+                    "`{}` is not upgraded from `{}`, which was retired while the upgrade was \
+                     being made; the path is read again",
+                    contributed.key, predecessor.key
+                ),
+            ));
+        }
+        // The copy below carries each value as it is stored, a reference as a
+        // reference and an inline value inline. Across the secret boundary
+        // that would file plaintext under a secret setting, or references
+        // under a setting read inline, so the upgrade is refused before
+        // anything is retired. It is judged against the predecessor as it is
+        // under its lock, the one whose values would be carried.
+        if predecessor.has_secret_trait != derived.has_secret_trait {
+            return Err(secretness_changed(
+                &contributed.key,
+                predecessor.has_secret_trait,
+            ));
+        }
+        let carried = self.values.lock_all(conn, scope, predecessor.id).await?;
+        let mut reviews = Vec::with_capacity(carried.len());
+        for row in &carried {
+            reviews.push(self.revalidate(contributed, checks, row).await?);
+        }
+        // @cpt-end:cpt-cf-settings-service-state-typed-value-validation-review:p1:inst-tvv-state-1
+        // @cpt-end:cpt-cf-settings-service-algo-module-contributions-upgrade:p1:inst-mc-up-3
         // The predecessor retires first, and only because it must: the two
         // majors share a leaf name in one category, and `uq_declaration_category_slug`
         // admits one active row for that pair. Everything here is one
         // transaction, so nothing outside it ever sees the moment where the
         // path has no active major, and a failure anywhere leaves the
         // predecessor active and untouched. Its values stay where they are.
-        let predecessor_key = SettingKey::parse(&predecessor.key).map_err(|err| {
-            ItemError::Failed(DomainError::Internal {
-                diagnostic: format!("stored key `{}` does not parse: {err}", predecessor.key),
-            })
-        })?;
         self.declarations
             .set_status(
                 conn,
@@ -810,6 +1109,7 @@ where
                 contributed,
                 admitted,
                 derived,
+                origin,
             )
             .await?;
         if registered != Outcome::Registered {
@@ -821,18 +1121,7 @@ where
         // @cpt-end:cpt-cf-settings-service-algo-module-contributions-upgrade:p1:inst-mc-up-2
         // @cpt-begin:cpt-cf-settings-service-algo-module-contributions-upgrade:p1:inst-mc-up-3
         // @cpt-begin:cpt-cf-settings-service-state-typed-value-validation-review:p1:inst-tvv-state-1
-        // Every value the predecessor holds moves to the successor at the same
-        // scope. A copy that no longer validates is stored flagged, never
-        // coerced and never dropped: an administrator sees it and the resolver
-        // falls through it. The rows are read under an update lock: the copy
-        // is of the latest committed rows whatever snapshot this transaction
-        // started from, and a write that was gated while the predecessor was
-        // still active either committed before the retirement above took the
-        // declaration's lock — and is copied here — or waits on that lock and
-        // is refused when it sees the row retired.
-        let carried = self.values.lock_all(conn, scope, predecessor.id).await?;
-        for row in carried {
-            let detail = self.revalidate(&contributed.value_type_id, &row).await?;
+        for (row, detail) in carried.into_iter().zip(reviews) {
             self.values
                 .insert(
                     conn,
@@ -876,24 +1165,271 @@ where
         // @cpt-end:cpt-cf-settings-service-algo-module-contributions-upgrade:p1:inst-mc-up-5
     }
 
-    /// Re-validate a retained value against a value type, returning the detail
-    /// of what refused it, or `None` when it still validates.
+    /// Re-validate a value an upgrade carries against the successor's type,
+    /// returning why it is held for review, or `None` when it still validates.
     ///
-    /// A secret row carries a reference rather than a value, and a reference is
-    /// not the credential's shape: there is nothing here to validate.
+    /// A secret row carries a reference and no value. Its credential was read
+    /// and checked before the transaction ([`Self::check_credentials`]), and
+    /// the verdict is taken here by the row and the reference it holds now.
     async fn revalidate(
         &self,
-        value_type_id: &str,
+        contributed: &ContributedDeclaration,
+        checks: &CredentialChecks,
         row: &crate::domain::value::StoredValue,
     ) -> Result<Option<String>, ItemError> {
-        let Some(value) = &row.value else {
+        if let Some(value) = &row.value {
+            return self
+                .revalidate_inline(&contributed.value_type_id, value)
+                .await;
+        }
+        let Some(secret_ref) = &row.secret_ref else {
             return Ok(None);
         };
+        match checks.verdicts.get(&(row.id, secret_ref.clone())) {
+            Some(verdict) => Ok(verdict.clone()),
+            None => Err(refused(
+                reason::CREDENTIALS_CHANGED,
+                format!(
+                    "`{}` is not upgraded: a credential of its predecessor was set while the \
+                     credentials were being checked against its type; the predecessor stays \
+                     active with its values",
+                    contributed.key
+                ),
+            )),
+        }
+    }
+
+    /// Read and check the credentials a contribution call would carry to a
+    /// next major, before the transaction of [`Self::reconcile_one`].
+    ///
+    /// # Errors
+    /// As [`Self::check_credentials`].
+    pub async fn credentials_of_call<C: DBRunner>(
+        &self,
+        conn: &C,
+        owner_module: &str,
+        request_id: &str,
+        contributed: &ContributedDeclaration,
+    ) -> Result<CredentialChecks, ItemError> {
+        if contributed.key.is_declared_by_type() {
+            return Ok(CredentialChecks::default());
+        }
+        self.check_credentials(conn, owner_module, request_id, contributed, Origin::Call)
+            .await
+    }
+
+    /// Read and check the credentials a published setting type would carry
+    /// to a next major, before the transaction of
+    /// [`Self::reconcile_published`].
+    ///
+    /// # Errors
+    /// As [`Self::check_credentials`].
+    pub async fn credentials_of_published<C: DBRunner>(
+        &self,
+        conn: &C,
+        owner_module: &str,
+        request_id: &str,
+        contributed: &ContributedDeclaration,
+    ) -> Result<CredentialChecks, ItemError> {
+        let key = &contributed.key;
+        if !key.is_declared_by_type() || contributed.value_type_id != key.as_str() {
+            return Ok(CredentialChecks::default());
+        }
+        self.check_credentials(
+            conn,
+            owner_module,
+            request_id,
+            contributed,
+            Origin::PublishedType,
+        )
+        .await
+    }
+
+    /// Read from the Credential Store, and check against the successor's
+    /// type, every credential the reconcile of `contributed` would carry to a
+    /// next major. Runs **outside** any transaction, on a connection of its
+    /// own: see [`CredentialChecks`].
+    ///
+    /// Nothing is read unless the reconcile would get as far as the copy: the
+    /// contribution is a higher major over an active secret predecessor its
+    /// module owns, and nothing the reconcile checks first refuses it. What
+    /// the reconcile would refuse, it refuses itself; here that is only a
+    /// reason to read no credential.
+    ///
+    /// One `secret_use` record is written for each credential read, under
+    /// the predecessor's key — the setting whose credential it is, and the
+    /// one that exists whatever becomes of the upgrade — in the tenant that
+    /// holds it, the value masked. It is written on this connection and not
+    /// in the upgrade's transaction, so a read stays recorded when the
+    /// upgrade is refused or rolled back.
+    ///
+    /// # Errors
+    /// [`ItemError::Refused`] as `secret_store_unavailable` when the store
+    /// cannot answer; [`ItemError::Failed`] when a repository, the validator
+    /// or the audit sink failed.
+    async fn check_credentials<C: DBRunner>(
+        &self,
+        conn: &C,
+        owner_module: &str,
+        request_id: &str,
+        contributed: &ContributedDeclaration,
+        origin: Origin,
+    ) -> Result<CredentialChecks, ItemError> {
+        let mut checks = CredentialChecks::default();
+        let scope = AccessScope::allow_all();
+        let key = &contributed.key;
+        let Ok(admitted) = admit(key) else {
+            return Ok(checks);
+        };
+        let on_path = self.declarations_on_path(conn, &scope, key).await?;
+        let Some(predecessor) = predecessor_of(&on_path, admitted.major) else {
+            return Ok(checks);
+        };
+        if !predecessor.has_secret_trait
+            || predecessor.owner_module.as_deref() != Some(owner_module)
+        {
+            return Ok(checks);
+        }
+        match self.vetted(contributed, origin).await {
+            Ok(derived) if derived.has_secret_trait => {}
+            Ok(_) | Err(ItemError::Refused { .. }) => return Ok(checks),
+            Err(failed) => return Err(failed),
+        }
+        for row in self.values.find_all(conn, &scope, predecessor.id).await? {
+            let (None, Some(secret_ref)) = (&row.value, &row.secret_ref) else {
+                continue;
+            };
+            let verdict = self
+                .check_credential(
+                    conn,
+                    contributed,
+                    &predecessor.key,
+                    owner_module,
+                    request_id,
+                    row.tenant_id,
+                    secret_ref,
+                )
+                .await?;
+            checks
+                .verdicts
+                .insert((row.id, secret_ref.clone()), verdict);
+        }
+        Ok(checks)
+    }
+
+    /// What the reconcile derives from a declaration and checks of it before
+    /// it reads a row: the same refusals, in the same order.
+    async fn vetted(
+        &self,
+        contributed: &ContributedDeclaration,
+        origin: Origin,
+    ) -> Result<Derived, ItemError> {
+        let derived = self.derive(contributed, origin).await?;
+        check_display_name(contributed)?;
+        check_contributed_description(contributed)?;
+        self.check_default(contributed).await?;
+        Ok(derived)
+    }
+
+    /// Read one credential and say why it is held for review under the
+    /// successor's type, or `None` when it fits.
+    ///
+    /// A credential the store does not hold, or hands over unreadable, cannot
+    /// be said to fit and is held for review. A store that cannot answer
+    /// refuses the upgrade.
+    #[allow(clippy::too_many_arguments)]
+    async fn check_credential<C: DBRunner>(
+        &self,
+        conn: &C,
+        contributed: &ContributedDeclaration,
+        predecessor_key: &str,
+        owner_module: &str,
+        request_id: &str,
+        tenant_id: Uuid,
+        secret_ref: &str,
+    ) -> Result<Option<String>, ItemError> {
+        let plaintext = match self
+            .secrets
+            .resolve_plaintext(predecessor_key, tenant_id, secret_ref)
+            .await
+        {
+            Ok(plaintext) => plaintext,
+            Err(DomainError::Unavailable { .. }) => {
+                return Err(refused(
+                    reason::SECRET_STORE_UNAVAILABLE,
+                    format!(
+                        "`{}` is not upgraded: the credentials its tenants hold could not be \
+                         read to be checked against its type; the predecessor stays active with \
+                         its values, and the upgrade is tried again at the next start",
+                        contributed.key
+                    ),
+                ));
+            }
+            Err(_) => return Ok(Some(CREDENTIAL_NOT_READ.to_owned())),
+        };
+        // The credential was read, whatever comes of the check: the record is
+        // of the read, in the tenant whose credential it is, the value masked.
+        let record = AuditRecord::new(
+            predecessor_key,
+            Some(tenant_id),
+            owner_module,
+            ActorTenant::machine(),
+            AuditOperation::SecretUse,
+            request_id,
+        )
+        .by_module()
+        .with_post_image(AuditValue::Masked);
+        self.sink
+            .append(conn, &AccessScope::allow_all(), record)
+            .await?;
+        let fits = self
+            .credential_fits(&contributed.value_type_id, plaintext.expose_secret())
+            .await?;
+        Ok((!fits).then(|| CREDENTIAL_DOES_NOT_FIT.to_owned()))
+    }
+
+    /// Re-validate a value held inline against a value type, returning the
+    /// detail of what refused it, or `None` when it still validates.
+    async fn revalidate_inline(
+        &self,
+        value_type_id: &str,
+        value: &Value,
+    ) -> Result<Option<String>, ItemError> {
         let result = self.validator.validate_value(value_type_id, value).await?;
         Ok(result
             .violations
             .first()
             .map(|first| format!("{} — {}", first.field, first.message)))
+    }
+
+    /// Whether the stored text of a credential is an instance of a type.
+    ///
+    /// The store keeps a string as itself and anything else as its JSON text,
+    /// so the value that was stored is either the text or what the text
+    /// parses to; it fits when either does.
+    async fn credential_fits(&self, value_type_id: &str, text: &str) -> Result<bool, ItemError> {
+        let as_text = Value::String(text.to_owned());
+        if self
+            .validator
+            .validate_value(value_type_id, &as_text)
+            .await?
+            .violations
+            .is_empty()
+        {
+            return Ok(true);
+        }
+        let Ok(parsed) = serde_json::from_str::<Value>(text) else {
+            return Ok(false);
+        };
+        if parsed.is_string() {
+            return Ok(false);
+        }
+        Ok(self
+            .validator
+            .validate_value(value_type_id, &parsed)
+            .await?
+            .violations
+            .is_empty())
     }
 
     async fn category_for<C: DBRunner>(
