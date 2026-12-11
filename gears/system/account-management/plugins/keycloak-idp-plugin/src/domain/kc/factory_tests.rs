@@ -504,9 +504,9 @@ async fn health_probe_surfaces_503_as_kcrest_http() {
 }
 
 #[tokio::test]
-async fn health_probe_surfaces_unreachable_as_transport() {
+async fn health_probe_surfaces_unreachable_as_connect() {
     // 127.0.0.1:1 is the canonical "almost certainly unbound" port —
-    // connection refused immediately, surfacing as `Transport`. We
+    // connection refused immediately, surfacing as `Connect`. We
     // don't drop a real wiremock server because the OS may reuse the
     // released port for a different listener, returning unexpected
     // status codes.
@@ -517,11 +517,11 @@ async fn health_probe_surfaces_unreachable_as_transport() {
             err,
             PluginError::KcRest {
                 method: "GET",
-                status: KcStatusKind::Transport | KcStatusKind::Timeout,
+                status: KcStatusKind::Connect,
                 ..
             }
         ),
-        "expected Transport/Timeout, got {err:?}",
+        "expected Connect, got {err:?}",
     );
 }
 

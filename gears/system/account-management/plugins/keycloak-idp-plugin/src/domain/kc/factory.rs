@@ -17,7 +17,7 @@ use credstore_sdk::SecretRef;
 use secrecy::{ExposeSecret, SecretString};
 use toolkit_macros::domain_model;
 
-use crate::config::KeycloakConfig;
+use crate::config::{KeycloakConfig, REALM_CREATE_TIMEOUT_FLOOR_MS};
 use crate::domain::credstore::CredStoreReader;
 use crate::domain::error::{KcStatusKind, PluginError, redact_secrets};
 use crate::domain::kc::client::KcAdminClient;
@@ -266,6 +266,21 @@ impl KeycloakAdminClientFactory {
     #[must_use]
     pub fn base_url_str(&self) -> &str {
         self.base_url.as_str()
+    }
+
+    /// Request timeout for `POST /admin/realms`
+    /// (`keycloak.realm_create_timeout_ms`), which replaces the client-wide
+    /// `http_request_timeout_ms` for that one call. Module init always fills
+    /// the key in; a factory built from a config that skipped init uses
+    /// [`REALM_CREATE_TIMEOUT_FLOOR_MS`], what init derives for the default
+    /// timeouts.
+    #[must_use]
+    pub fn realm_create_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            self.cfg
+                .realm_create_timeout_ms
+                .unwrap_or(REALM_CREATE_TIMEOUT_FLOOR_MS),
+        )
     }
 
     /// Plugin-internal preflight invoked at the start of provision/deprovision
