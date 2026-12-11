@@ -5,8 +5,8 @@
 //! [`WireSecret`], whose `Debug` is redacted; types that hold one have a
 //! hand-written `Debug` that names the field without its value.
 //!
-//! The JSON forms are the wire format of the REST projection and are frozen by
-//! golden tests: a "no" is an outcome (`"outcome": "rejected"`), never an error.
+//! The JSON forms are the wire format of the REST projection, frozen by golden
+//! tests.
 
 use std::fmt;
 use std::time::Duration;
@@ -262,13 +262,11 @@ pub struct ClientCredentialsRequest {
     #[serde(default)]
     #[schema(default = false)]
     pub fresh: bool,
-    /// SHA-256 of the bearer the caller wants to replace. For the same credentials
-    /// and scopes, reuse a live cached token if its digest differs. Otherwise
-    /// attempt issuance.
-    ///
-    /// The SDK's S2S backoff applies. This condition takes precedence over
-    /// [`Self::fresh`]. The `IdP` may issue identical token bytes. The digest is
-    /// excluded from the cache key and must never appear in diagnostics.
+    /// SHA-256 of the bearer the caller wants replaced (compare-and-refresh): for
+    /// the same credentials and scopes, a live cached token with a different
+    /// digest is reused, otherwise a token is issued (the SDK's S2S backoff
+    /// applies). Takes precedence over [`Self::fresh`]. The `IdP` may issue
+    /// identical token bytes. Not part of the cache key; never in diagnostics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(
         value_type = Option<String>,
@@ -306,9 +304,8 @@ impl ClientCredentialsRequest {
         self
     }
 
-    /// Ask for a replacement of `token` (compare-and-refresh), e.g. one a
-    /// downstream service refused: a different live token comes back if one
-    /// is held, otherwise a new one is issued. Sends only the digest of the
+    /// Ask for a replacement of `token`, e.g. one a downstream service refused
+    /// (see [`Self::replace_if_token_sha256`]). Sends only the digest of the
     /// exact bytes of `token`, never the token.
     #[must_use]
     pub fn replacing(mut self, token: &SecretString) -> Self {
@@ -338,11 +335,10 @@ impl fmt::Debug for ClientCredentialsRequest {
 ///
 /// **Plugins and caching.** A `CachePolicy` is the plugin's permission for the
 /// SDK to reuse a result, independent of whether the plugin stores it. A plugin
-/// may cache and need not: without a cache it runs the operation on every call
-/// that reaches it, and in-process consumers have no SDK cache, so an expensive
-/// operation (introspection, a token endpoint) then runs on every in-process
-/// call. A plugin that caches returns the *remaining* lifetime on a hit,
-/// bypasses its cache for `fresh`, and applies compare-and-refresh for
+/// need not cache, but in-process consumers have no SDK cache: without a plugin
+/// cache an expensive operation (introspection, a token endpoint) runs on every
+/// in-process call. A plugin that caches returns the *remaining* lifetime on a
+/// hit, bypasses its cache for `fresh`, and applies compare-and-refresh for
 /// [`ClientCredentialsRequest::replace_if_token_sha256`]. Renewal ahead of expiry
 /// is the SDK's job; a plugin needs no background work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

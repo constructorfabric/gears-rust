@@ -17,8 +17,7 @@ use toolkit_gts::gts_id;
 /// Stable plugin instance suffix used by `AuthN` resolver plugin selection.
 pub const INSTANCE_SUFFIX: &str = "cf.builtin.oidc_authn_resolver.plugin.v1";
 
-/// Upper bound on `jwt.authenticate_result_cache_ttl`: bounds how long a
-/// revoked token or removed signing key can stay accepted by caching callers.
+/// Upper bound on `jwt.authenticate_result_cache_ttl` (see that field for why).
 pub const MAX_AUTHENTICATE_RESULT_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// The plugin gear configuration.

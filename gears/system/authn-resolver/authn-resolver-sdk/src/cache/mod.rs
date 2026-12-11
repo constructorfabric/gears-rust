@@ -6,10 +6,8 @@
 //! credential's `expires_at`, or the consumer's `max_ttl`. Keys are digests;
 //! tokens, secrets and keys are never logged or printed.
 //!
-//! Primitives ported from the abandoned `issue-5566` branch: [`Deadline`]
-//! (monotonic + wall clock), [`lock_or_reset`], [`spawn_in_caller_context`].
-//! Every load runs as its own task, so a cancelled caller never cancels the
-//! load others wait for.
+//! Every load runs as its own task (`spawn_in_caller_context`), so a
+//! cancelled caller never cancels the load others wait for.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -303,8 +301,7 @@ fn overloaded() -> CanonicalError {
         .create()
 }
 
-/// [`AuthNResolverApi`] with the SDK cache in front of `inner`: only the
-/// resolving REST client uses it, so the cache is not a public type.
+/// [`AuthNResolverApi`] with the SDK cache in front of `inner`.
 pub(crate) struct CachedAuthNResolver {
     inbound: InboundCache,
     s2s: S2sCache,

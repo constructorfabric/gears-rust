@@ -1,7 +1,8 @@
 #![allow(clippy::expect_used, clippy::panic)]
-//! The S2S token cache against a real token endpoint (authn-resolver DESIGN §4.2): POSTs counted at the `IdP` for
-//! plain, conditional (`replacing`) and forced (`fresh`) exchanges, concurrent and
-//! staggered. Every POST issues a distinct signed token unless a test says otherwise.
+//! The S2S token cache against a real token endpoint (authn-resolver DESIGN §4.2): POSTs
+//! counted at the `IdP` for plain, conditional (`replacing`) and forced (`fresh`) exchanges,
+//! concurrent and staggered. Every POST issues a distinct signed token unless a test says
+//! otherwise.
 //!
 //! Overlap is established, not timed: the endpoint holds each POST behind a [`Gate`] until the
 //! test releases it, and joining callers are polled to `Pending` while it is held. Issued
@@ -488,10 +489,9 @@ async fn granted_scopes(
     )
 }
 
-/// The OAuth response's top-level `scope` never sets the granted scopes: a conflicting one is
-/// ignored, and the exchange grants what authenticating the issued token grants — the signed
-/// claims for a third-party client, everything for a first-party one, with or without
-/// requested scopes.
+/// The OAuth response's top-level `scope` is ignored: an exchange grants what authenticating the
+/// issued token grants (the signed claims for a third party, everything for a first party), with
+/// or without requested scopes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_conflicting_response_scope_grants_nothing() {
     for response_scope in [None, Some("admin:all")] {

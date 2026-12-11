@@ -3,10 +3,10 @@
     clippy::unwrap_used,
     reason = "integration tests: a failed fixture or assertion step is a test failure"
 )]
-//! Failures of the remote hop through the fixture: an unreachable
-//! resolver, a resolver slower than the transport deadline (the direct result, the
-//! bearer adapter and the S2S fallback), an S2S load past `acquisition_timeout`, a
-//! plugin-side timeout, calls per hop, and `require_tls` against a plaintext endpoint.
+//! Failures of the remote hop through the fixture: an unreachable resolver, a resolver slower
+//! than the transport deadline (the direct result, the bearer adapter and the S2S fallback),
+//! an S2S load past `acquisition_timeout`, a plugin-side timeout, calls per hop, and
+//! `require_tls` against a plaintext endpoint.
 
 mod remote_fixture;
 
@@ -178,10 +178,9 @@ async fn an_unreachable_resolver_is_unavailable_on_both_operations_and_at_the_ad
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resolver_slower_than_the_transport_is_deadline_exceeded_and_s2s_falls_back() {
-    // The SDK cache runs on controlled time, started before the token is issued: real time
-    // spent starting hosts or waiting on the network ages nothing. A ten-second token
-    // without a safety margin: the background refresh point falls between 7s and 8s, the
-    // entry serves until 10s.
+    // The SDK cache runs on controlled time, started before the token is issued, so host
+    // startup and network waits age nothing. A ten-second token without a safety margin: the
+    // background refresh point falls between 7s and 8s, the entry serves until 10s.
     let time = CacheTime::new();
     let lifetime = Duration::from_secs(10);
     let backend = Arc::new(Switchable {
@@ -225,10 +224,9 @@ async fn a_resolver_slower_than_the_transport_is_deadline_exceeded_and_s2s_falls
         "the entry serves meanwhile"
     );
     counting.until_exchanges(2).await;
-    // A conditional call replacing the entry's token is the barrier that the refresh
-    // settled: it joins the running background load and fails with it after the 300ms
-    // transport deadline, or, started after that, meets the backoff the failure began.
-    // Neither reaches the resolver.
+    // Barrier: a conditional call replacing the entry's token joins the background load and
+    // fails with it, or, started later, meets the backoff the failure began. Neither reaches
+    // the resolver.
     let settled = tokio::time::timeout(
         Duration::from_secs(10),
         exchange(

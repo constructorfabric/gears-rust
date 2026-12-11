@@ -97,10 +97,9 @@ pub mod option {
         }
     }
 
-    /// Accepts a string only. Every other `visit_*` that serde's defaults would
-    /// report with the value itself (an "invalid type: integer" quoting it) is overridden
-    /// with the fixed description; sequences, maps and enums are reported by
-    /// kind only, so their defaults are kept.
+    /// Accepts a string only. Every other `visit_*` whose serde default quotes
+    /// the value is overridden with the fixed description; sequences, maps and
+    /// enums are reported by kind only, so their defaults are kept.
     struct InstantVisitor;
 
     impl de::Visitor<'_> for InstantVisitor {

@@ -3,20 +3,18 @@
     clippy::unwrap_used,
     reason = "integration tests: a failed fixture or assertion step is a test failure"
 )]
-//! S2S cache by token digest through the remote fixture: independent
-//! SDK caches ("pods") refreshing against one resolver replica with a held issuance, two
-//! replicas, a downstream `401` after the SDK lost its entry, a definitive rejection during a
-//! refresh, and the SDK over a backend without a cache.
+//! S2S cache by token digest through the remote fixture: independent SDK caches ("pods")
+//! refreshing against one resolver replica with a held issuance, two replicas, a downstream
+//! `401` after the SDK lost its entry, a definitive rejection during a refresh, and the SDK
+//! over a backend without a cache.
 //!
 //! Counts are exact: exchange requests reaching a replica (a counting proxy in front of it,
-//! cross-checked with its backend) and token-endpoint POSTs, both awaited through the
-//! arrival each announces. Each
-//! pod's cache runs on its own controlled time ([`CacheTime`]): moving it past the refresh
-//! point and making one call starts the background load; once its arrival is observed, a
-//! conditional call for the old token joins that load and completes with it, a barrier that
-//! adds no resolver call.
-//! Nothing waits for the real clock. Tokens are compared through booleans only, so a failure
-//! never prints one.
+//! cross-checked with its backend) and token-endpoint POSTs, both awaited through the arrival
+//! each announces. Each pod's cache runs on its own controlled time ([`CacheTime`]): moving it
+//! past the refresh point and making one call starts the background load; once its arrival is
+//! observed, a conditional call for the old token joins that load, a barrier that adds no
+//! resolver call. Nothing waits for the real clock. Tokens are compared through booleans only,
+//! so a failure never prints one.
 
 mod remote_fixture;
 
@@ -351,9 +349,8 @@ async fn a_401_after_the_sdk_lost_its_entry_is_answered_by_the_plugin() {
     );
 }
 
-/// A definitive rejection during a background refresh retires the SDK entry: the barrier,
-/// started once the held background POST arrived, gets the rejection, and the next call gets it from the backoff window, without a call to
-/// the resolver.
+/// A definitive rejection during a background refresh retires the SDK entry: the barrier gets
+/// the rejection, and the next call gets it from the backoff window without a resolver call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rejection_during_a_refresh_retires_the_entry() {
     let idp = MockIdp::spawn(Duration::from_secs(300));

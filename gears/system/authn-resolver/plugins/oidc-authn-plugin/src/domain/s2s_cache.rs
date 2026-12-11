@@ -7,8 +7,8 @@
 //! A call is one of three kinds, read from the request:
 //!
 //! - **plain** (`fresh = false`, no `replace_if_token_sha256`): served from any
-//!   live entry; there is no refresh point (renewal ahead of expiry is the
-//!   SDK's job). Without one, the call joins or starts an issuance;
+//!   live entry, otherwise joins or starts an issuance. There is no refresh
+//!   point: renewal ahead of expiry is the SDK's job;
 //! - **conditional** (`replace_if_token_sha256` set, which takes precedence over
 //!   `fresh`): compared under the lock after the lookup by the full key — a
 //!   live entry whose token digest differs is served; an equal digest or no

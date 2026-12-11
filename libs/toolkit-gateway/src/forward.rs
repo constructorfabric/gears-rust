@@ -4,14 +4,13 @@
 //! forwards the request to the owning gear's endpoint via a
 //! [`toolkit_http::HttpClient`], and returns the upstream response. On a
 //! tenant-authenticated request (a [`SecurityContext`] with a bearer in the
-//! request extensions) every incoming `Authorization` value is replaced by
-//! exactly one sensitive `Authorization: Bearer` carrying the context's
-//! effective bearer, which is the access token when the resolver returned
-//! one, for per-hop re-validation (ADR-0008). Other traffic keeps its
-//! `Authorization` as-is. Hop-by-hop headers are dropped, and platform-plane
-//! (`x-toolkit-internal-token`) and client-supplied `x-forwarded-*` / `x-real-ip` headers are
-//! stripped so an external caller cannot spoof the system plane or the
-//! forwarding chain.
+//! request extensions) every incoming `Authorization` value is replaced by one
+//! sensitive `Authorization: Bearer` with the context's effective bearer (the
+//! access token when the resolver returned one), for per-hop re-validation
+//! (ADR-0008); other traffic keeps its `Authorization` as-is. Hop-by-hop
+//! headers are dropped, and platform-plane (`x-toolkit-internal-token`) and
+//! client-supplied `x-forwarded-*` / `x-real-ip` headers are stripped so an
+//! external caller cannot spoof the system plane or the forwarding chain.
 
 use std::sync::Arc;
 
@@ -152,9 +151,9 @@ fn build_target_url(target: &RouteMatch, uri: &http::Uri) -> String {
 ///
 /// Fails closed unless the receiving hop's own parser
 /// ([`toolkit_http_middleware::extract_bearer_http`]) reads the header back as
-/// exactly these bytes, so an empty, whitespace-bearing or non-ASCII token is
-/// never sent and never trimmed into a different credential: the caller
-/// answers `500` and forwards nothing, never the presented credential.
+/// exactly these bytes: an empty, whitespace-bearing or non-ASCII token is never
+/// sent or trimmed into a different credential. The caller then answers `500`
+/// and forwards nothing, not even the presented credential.
 fn effective_bearer(req: &Request) -> Result<Option<SecretString>, Unforwardable> {
     let Some(bearer) = req
         .extensions()
@@ -440,9 +439,8 @@ mod tests {
         );
     }
 
-    /// Every effective bearer the receiving hop would not parse back to the same bytes is
-    /// refused before anything is sent: not a header value, empty, surrounding or embedded
-    /// whitespace, non-ASCII.
+    /// A bearer the receiving hop would not parse back unchanged is refused before anything
+    /// is sent.
     #[tokio::test]
     async fn an_unforwardable_bearer_fails_closed() {
         let (url, seen) = recording_upstream().await;

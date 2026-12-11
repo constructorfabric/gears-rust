@@ -313,7 +313,6 @@ mod tests {
         assert_ne!(service.subject_id("uid-a"), service.subject_id("uid-b"));
     }
 
-    /// The refusal log never carries text taken from the token.
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn a_refusal_log_carries_nothing_from_the_token() {
@@ -341,8 +340,6 @@ mod tests {
         assert!(!logs_contain(SENTINEL));
     }
 
-    /// A key outage is the platform's problem and is an error (503); anything
-    /// about the token is a rejection.
     #[tokio::test]
     async fn a_key_outage_is_unavailable_and_a_refused_token_is_rejected() {
         let token = crate::firebase::tests::signed_claims(serde_json::json!({}));

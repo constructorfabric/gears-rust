@@ -1,10 +1,9 @@
 //! The commercial service authority (D-194, DESIGN `#contract-08-commercial-service-authorization`;
 //! Q13): the gate reads Pricing and Products as the Orders service principal configured for the
 //! seller, never as the buyer. The principal comes from the platform `AuthN` S2S path,
-//! `AuthNResolverApi::exchange_client_credentials`, the call mini-chat makes for its OAGW
-//! provisioning context (`gears/mini-chat/mini-chat/src/gear.rs`): the context comes from the
-//! issued `ClientCredentialsResult` (its identity, the issued token as its bearer), never a
-//! hand-built one.
+//! `AuthNResolverApi::exchange_client_credentials`: the context comes from the issued
+//! `ClientCredentialsResult` (its identity, the issued token as its bearer), never a hand-built
+//! one.
 //!
 //! The token inside the context is never logged or persisted: logs name the seller and the error
 //! kind only.

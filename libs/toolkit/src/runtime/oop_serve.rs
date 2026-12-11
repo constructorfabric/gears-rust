@@ -177,10 +177,9 @@ pub struct OopServeOptions {
     /// Address the main HTTP server binds to (gear routes + probes).
     pub listen_addr: std::net::SocketAddr,
     /// A listener the caller already bound, served instead of binding
-    /// `listen_addr`: the caller holds its port from the moment it is chosen,
-    /// so no other process can take it in between. `listen_addr` keeps the
-    /// requested address for the `advertise_uri` port rewrite and becomes the
-    /// listener's address once serving.
+    /// `listen_addr`, so no other process can take the port in between.
+    /// `listen_addr` keeps the requested address for the `advertise_uri` port
+    /// rewrite and becomes the listener's address once serving.
     pub listener: Option<std::net::TcpListener>,
     /// Optional separate address for probe endpoints (sidecar port). When set,
     /// probes are served here *and* on the main listener.

@@ -214,7 +214,7 @@ async fn authenticate_answers_the_outcome_without_echoing_the_token() {
 }
 
 /// A plugin that hands back the presented bearer as the access token: the field is omitted, so
-/// the presented bearer is never echoed (the SDK falls back to it, the same effective bearer).
+/// the presented bearer is never echoed.
 #[tokio::test]
 async fn an_access_token_equal_to_the_presented_bearer_is_omitted() {
     let plugin = Arc::new(MockAuthNResolver::new());

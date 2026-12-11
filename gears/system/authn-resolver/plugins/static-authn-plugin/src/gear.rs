@@ -51,8 +51,7 @@ impl StaticAuthNPlugin {
 #[async_trait]
 impl Gear for StaticAuthNPlugin {
     async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
-        // `mode` is required: a missing section or mode fails here, never
-        // falling back to `accept_all`.
+        // No fallback to `accept_all`: a missing section or `mode` fails here.
         let cfg: StaticAuthNPluginConfig = ctx
             .config_expanded()
             .context("the static AuthN plugin needs a configuration with an explicit `mode`")?;

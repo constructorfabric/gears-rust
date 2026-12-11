@@ -9,8 +9,8 @@
 //! shared by independent caches.
 //!
 //! Tokens are compared through booleans and set sizes only, so a failure never prints one.
-//! Refresh tests run on the real clock (a real `IdP` and listener), with tokens valid for a
-//! few seconds.
+//! Refresh tests advance the SDK cache's controlled time (`CacheTime`); the real clock only
+//! bounds the waits.
 
 mod remote_fixture;
 
@@ -223,9 +223,8 @@ async fn bounded<F: std::future::Future>(call: F) -> F::Output {
 }
 
 /// A conditional call replacing `old` on `cache`, running: it joins the cache's background
-/// load and completes with it. Should it start only after the load settled, the SDK answers
-/// it from the stored replacement without a call. Either way its completion means the load
-/// settled.
+/// load, or, started after the load settled, is answered from the stored replacement without
+/// a call. Either way its completion means the load settled.
 fn barrier(cache: &Arc<dyn AuthNResolverApi>, old: &Issued) -> tokio::task::JoinHandle<Issued> {
     let cache = Arc::clone(cache);
     let request = request().replacing(&secrecy::SecretString::from(token(old).to_owned()));
@@ -233,13 +232,10 @@ fn barrier(cache: &Arc<dyn AuthNResolverApi>, old: &Issued) -> tokio::task::Join
 }
 
 /// Wiring coverage (the deterministic acceptance is `remote_s2s.rs`): two independent SDK
-/// caches, as two pods, refreshing through one resolver replica share each replacement.
-/// Tokens live 300s; the SDK reuses them for 2s (`max_ttl`), so a cache's background refresh
-/// point falls between 1.4s and 1.6s of its own controlled clock. Per cycle, cache A's clock
-/// moves past that point and one call starts A's refresh (by digest: one POST, held until
-/// it arrives); then B's clock moves and one call starts B's refresh, which the plugin
-/// answers with A's replacement (no POST; awaited on its resolver call). A conditional call
-/// on each cache is the barrier that its refresh settled.
+/// caches ("pods") refreshing through one resolver replica share each replacement. Tokens
+/// live 300s; the SDK reuses them for 2s (`max_ttl`), so a cache's background refresh point
+/// falls between 1.4s and 1.6s of its own controlled clock. Per cycle, A's refresh costs one
+/// POST; B's refresh, by the same digest, gets A's replacement from the plugin without one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn independent_caches_share_one_post_per_refresh_cycle() {
     let idp = MockIdp::spawn(Duration::from_secs(300));

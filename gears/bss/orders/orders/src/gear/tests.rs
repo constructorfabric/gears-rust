@@ -1161,7 +1161,7 @@ async fn boot_binds_the_gate_ports_and_names_every_missing_provider() -> anyhow:
     assert!(hub.get::<dyn OrdersV1>().is_err());
 
     // (4) Identities configured and a resolver published: the authority is bound, exchanging
-    // per read (the SDK carries no token expiry).
+    // per read.
     let hub = dependencies();
     with_catalog(&hub);
     hub.register::<dyn authn_resolver_sdk::AuthNResolverApi>(fake_resolver(

@@ -3,11 +3,11 @@
     clippy::unwrap_used,
     reason = "integration tests: a failed fixture or assertion step is a test failure"
 )]
-//! Local versus REST: one resolver over one backend, called in process and
-//! over the wire, gives the same security context — subject, optional `subject_type`,
-//! tenant, exact scopes, `expires_at` and the restored bearer (the presented token, or
-//! the backend's `access_token`) — for both operations, and for the static plugin with and
-//! without a configured S2S bearer.
+//! Local versus REST: one resolver over one backend, called in process and over the wire,
+//! gives the same security context — subject, optional `subject_type`, tenant, exact scopes,
+//! `expires_at` and the restored bearer (the presented token, or the backend's
+//! `access_token`) — for both operations, and for the static plugin with and without a
+//! configured S2S bearer.
 //!
 //! Contexts are compared through a view without the bearer; bearers are compared as
 //! booleans, so a failure prints no credential.

@@ -1,8 +1,6 @@
-//! Rejections: the "no" answers of the `AuthN` resolver.
-//!
-//! A rejected token or rejected client credentials are an outcome
-//! (`Ok(…::Rejected)`), never a `CanonicalError`: an error means only that the
-//! call failed. Classification of errors is by category, never by text.
+//! Rejections: the "no" answers of the `AuthN` resolver, returned as
+//! `Ok(…::Rejected)`, never as a `CanonicalError`. Errors are classified by
+//! category, never by text.
 
 use serde::{Deserialize, Serialize};
 use toolkit_canonical_errors::CanonicalError;
@@ -23,8 +21,7 @@ impl Rejection {
         Self { reason }
     }
 
-    /// `Unauthenticated`, for in-process consumers that turn a rejection into
-    /// an error with `into_result`. It never crosses the network.
+    /// This rejection as `Unauthenticated`, the error `into_result` returns.
     #[must_use]
     pub fn into_canonical(self) -> CanonicalError {
         CanonicalError::unauthenticated()

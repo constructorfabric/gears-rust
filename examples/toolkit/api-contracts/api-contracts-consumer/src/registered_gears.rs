@@ -4,9 +4,9 @@
 // This binary links ONLY:
 //   * the target consumer gear (this crate's own library), and
 //   * the tenant-plane authn stack it needs to turn a bearer token into a
-//     `SecurityContext` locally (authn-resolver + static-authn-plugin). The plugin is published to and
-//     selected from the platform types registry, found in the directory: no
-//     registry is embedded.
+//     `SecurityContext` locally (authn-resolver + static-authn-plugin). The
+//     plugin is published to and selected from the platform types registry,
+//     found in the directory: no registry is embedded.
 //
 // It deliberately does NOT link the provider gear (`cf-api-contracts`): the
 // PaymentApi contract is resolved over REST from the SEPARATE provider process via

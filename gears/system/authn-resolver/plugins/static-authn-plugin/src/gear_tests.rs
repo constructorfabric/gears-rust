@@ -195,7 +195,6 @@ async fn init_refuses_a_missing_mode() {
     assert!(!bound(&ctx.client_hub()));
 }
 
-/// Both modes start when named explicitly.
 #[tokio::test]
 async fn init_accepts_each_explicit_mode() {
     for mode in ["accept_all", "static_tokens"] {

@@ -1082,9 +1082,8 @@ async fn test_invalid_token_returns_401() {
     assert_eq!(problem.context["reason"], "AUTHN_FAILED");
 }
 
-/// A malformed `Authorization` input — duplicate fields, an empty token, whitespace inside it,
-/// another scheme — is refused at the gateway with the receiving hop's rule: `401`
-/// `INVALID_BEARER`, the resolver never called and the handler (or proxy) never reached.
+/// A malformed `Authorization` input is refused at the gateway by the receiving hop's rule:
+/// `401 INVALID_BEARER`, with neither the resolver nor the handler (or proxy) reached.
 #[tokio::test]
 async fn a_malformed_authorization_is_refused_before_the_resolver() {
     let cases: [(&str, &[&str]); 5] = [

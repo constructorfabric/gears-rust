@@ -2,11 +2,11 @@
 //!
 //! Built only with `--features oop_module`. Runs the `authn-resolver` gear as its
 //! own `OoP` unit: connects to flight-control's `DirectoryService` (via
-//! `TOOLKIT_DIRECTORY_ENDPOINT`), and with `rest.enabled: true` in its config serves
+//! `TOOLKIT_DIRECTORY_ENDPOINT`), and with `rest.enabled: true` serves
 //! `/authn-resolver/v1` at internal visibility and registers itself in the
 //! directory, so workers without a local resolver authenticate through it. The
-//! plugin is the static one. Plugin publication and selection go to the platform's
-//! types registry, resolved through the directory like the resolver itself.
+//! plugin is the static one; its publication and selection go to the platform's
+//! types registry, resolved through the directory.
 
 mod registered_gears;
 

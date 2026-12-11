@@ -49,15 +49,10 @@ pub trait AuthNResolverApi: Send + Sync {
     /// security context. Issues a token at the `IdP`, so it is never retried
     /// automatically.
     ///
-    /// A gear acting as itself calls this every time it needs a context and
-    /// keeps neither the token nor the context: reuse is the job of the SDK
-    /// cache (remote) and the plugin's token cache (in process); see
-    /// [`ServiceCredentials`](crate::ServiceCredentials). After a downstream
-    /// `401` attributable to the bearer sent on that hop, retry the failed call
-    /// **once**, within its original deadline, with a context from
-    /// [`ServiceCredentials::refreshed_security_context`](crate::ServiceCredentials::refreshed_security_context)
-    /// (compare-and-refresh), check its subject and tenant, then return the
-    /// error — never loop. The SDK never replays a call itself.
+    /// A gear acting as itself calls this through
+    /// [`ServiceCredentials`](crate::ServiceCredentials) every time it needs a
+    /// context; see the [`service_credentials`](crate::service_credentials)
+    /// module docs for reuse and the one retry after a downstream `401`.
     ///
     /// # Errors
     ///

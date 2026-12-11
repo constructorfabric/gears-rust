@@ -268,8 +268,8 @@ async fn every_authenticate_and_fresh_reach_the_selected_backend() {
     );
 }
 
-/// An `authenticate` result carrying an access token: both the API's context and the bearer
-/// adapter's context carry the access token, not the presented one.
+/// Both the API's and the bearer adapter's context carry the backend's access token, not the
+/// presented one.
 #[tokio::test]
 async fn an_access_token_is_the_effective_bearer_on_both_paths() {
     let plugin = Arc::new(MockAuthNResolver::new());

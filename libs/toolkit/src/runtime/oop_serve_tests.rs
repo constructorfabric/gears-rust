@@ -554,10 +554,9 @@ async fn ephemeral_listen_port_updates_advertise_uri() {
     assert!(result.is_ok(), "server shutdown should succeed: {result:?}");
 }
 
-/// A listener the caller bound is served as is: the port the caller holds is
-/// the port the host answers on, with no bind in between. The advertised URI
-/// follows the usual rule: a port equal to the requested one is rewritten to
-/// the listener's, any other (a load balancer's) is kept.
+/// A caller-bound listener is served as is, with no bind in between. An
+/// advertised port equal to the requested one is rewritten to the listener's;
+/// any other (a load balancer's) is kept.
 #[tokio::test]
 async fn a_caller_bound_listener_is_served() {
     for (requested, advertised, expected) in [

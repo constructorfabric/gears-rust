@@ -74,14 +74,13 @@ const UNCLASSIFIED_DESCRIPTION: &str = "request body could not be processed";
 /// explicitly instead of relying on `?`'s automatic conversion.
 ///
 /// Every violation is reported against `body` with a fixed description per
-/// failure kind. axum's `body_text()` is never used: serde's message quotes
-/// input values, unknown field names and map keys, and its path names them
-/// too, so a secret anywhere in the body could reach the Problem. All data
-/// errors share one description (serde's own classification, not its
-/// message); syntax/EOF, content type and size stay distinguishable through
-/// their descriptions, reason codes and statuses (`400`/`422`/`415`/`413`).
-/// Naming the offending declared field is left to a future extractor that
-/// can tell declared names from input.
+/// failure kind, never axum's `body_text()`: serde's message and path quote
+/// input values, unknown field names and map keys, so a secret anywhere in the
+/// body could reach the Problem. All data errors share one description;
+/// syntax/EOF, content type and size stay distinguishable by description,
+/// reason code and status (`400`/`422`/`415`/`413`). Naming the offending
+/// declared field is left to a future extractor that can tell declared names
+/// from input.
 pub fn json_rejection_to_canonical(rejection: &JsonRejection) -> CanonicalError {
     let code = json_rejection_code(rejection);
     // `.status()` is inherent on every axum rejection type (incl. nested

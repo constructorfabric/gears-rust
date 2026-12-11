@@ -123,8 +123,8 @@ fn invalid_token_category(kind: &jsonwebtoken::errors::ErrorKind) -> &'static st
 #[derive(Debug)]
 pub enum Refusal {
     /// Malformed, wrong algorithm, wrong issuer, or badly signed. A fixed
-    /// category: nothing from the token, which is unverified when most of
-    /// these are decided, reaches the refusal or the log.
+    /// category: nothing from the (unverified) token reaches the refusal or
+    /// the log.
     NotAValidToken(&'static str),
     /// Well formed and correctly signed, but past its `exp`.
     Expired,
@@ -656,7 +656,6 @@ pub(crate) mod tests {
         assert_eq!(verified.uid, ADMIN_UID);
     }
 
-    /// The result carries the token's own `exp`.
     #[test]
     fn the_verified_expiry_is_the_tokens_exp() {
         let exp = chrono::Utc::now().timestamp() + 1234;
@@ -666,7 +665,6 @@ pub(crate) mod tests {
         assert_eq!(verified.expires_at.unix_timestamp(), exp);
     }
 
-    /// An `exp` with no RFC 3339 form is not a valid token.
     #[test]
     fn an_unrepresentable_expiry_is_not_a_valid_token() {
         let far = 253_402_300_800_i64; // 10000-01-01T00:00:00Z

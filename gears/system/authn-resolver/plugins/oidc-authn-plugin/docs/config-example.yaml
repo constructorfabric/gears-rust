@@ -82,9 +82,9 @@ retry_policy:
   jitter: true                        # full jitter in [0, computed_backoff] — false = wait exactly computed_backoff
   # Discovery and JWKS GETs retry: failures to connect (DNS, refused, TLS handshake), HTTP 5xx,
   #   HTTP 429 (Retry-After honored).
-  # The S2S token POST retries ONLY a failure to connect (the request was not sent): a 429/5xx answers
-  #   ServiceUnavailable at once and a connection lost after sending is never retried, so one call
-  #   issues at most one token. max_retries and the backoff bound those connect retries only.
+  # The S2S token POST retries ONLY a failure to connect, so one call issues at most one token:
+  #   a 429/5xx answers ServiceUnavailable at once. max_retries and the backoff bound those
+  #   connect retries only.
   # NOT retried: request timeout, connection lost after sending, HTTP 4xx other than 429, 2xx with
   #   unparseable body.
   # Retries run INSIDE each circuit-breaker call — one logical operation = one breaker attempt.

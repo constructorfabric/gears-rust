@@ -30,8 +30,7 @@ use crate::domain::{AuthNResolverLocalClient, Service};
 /// it happens on the first API call, after every plugin bound its client in `init`.
 ///
 /// `AuthNResolverApi` is provided through `#[toolkit::provides]`: the local
-/// factory wraps the [`Service`] built in `init` in a [`AuthNResolverLocalClient`]
-/// (no SDK cache in process; the plugin decides what it reuses).
+/// factory wraps the [`Service`] built in `init` in a [`AuthNResolverLocalClient`].
 ///
 /// With `rest.enabled` (off by default) the gear also serves the contract's
 /// internal REST projection (`/authn-resolver/v1`) and is advertised in the

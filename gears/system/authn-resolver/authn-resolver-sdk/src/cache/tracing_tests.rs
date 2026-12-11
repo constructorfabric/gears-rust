@@ -1,7 +1,7 @@
 #![allow(clippy::expect_used)]
-//! A cache load runs as its own task inside the caller's span and on the
-//! caller's subscriber (authn-resolver DESIGN §4.1), even when that subscriber is not the
-//! global one and the load runs on another worker thread.
+//! A cache load runs as its own task inside the caller's span and on the caller's
+//! subscriber (authn-resolver DESIGN §4.1), even when that subscriber is not the global one
+//! and the load runs on another worker thread.
 //!
 //! The scoped subscriber is registered before the test's own callsites are
 //! first hit, so their interest is computed with it in place, whatever other

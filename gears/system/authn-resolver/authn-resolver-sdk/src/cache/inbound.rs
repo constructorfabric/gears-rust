@@ -5,10 +5,9 @@
 //!   counted from the start of the RPC, and the credential's `expires_at`.
 //!   `NoStore` (or `max_ttl = 0`) is never stored. A hit answers
 //!   `MaxAge(remaining)`.
-//! - **Delivery check:** a success past its `expires_at` when handed out is
-//!   answered `Rejected(expired)`, from the cache or from a shared load. A live
-//!   result whose reuse budget ran out in transit is still delivered to the
-//!   callers of that load.
+//! - **Delivery check:** a success past its `expires_at` when handed out (from
+//!   the cache or a shared load) is `Rejected(expired)`. A live result whose
+//!   reuse budget ran out in transit still reaches that load's callers.
 //! - **Single flight** per key and kind. An ordinary call joins an ordinary
 //!   load, else a forced one; a forced call (`fresh`) closes the entry and joins
 //!   only a forced load. A load started before the latest forced one never
@@ -78,8 +77,7 @@ struct Flight {
 #[derive(Default)]
 struct Loads {
     flights: Vec<Flight>,
-    /// The latest forced load: older loads never store and no new caller
-    /// joins them.
+    /// The latest forced load: older loads never store and are not joined.
     fence: u64,
 }
 
@@ -410,9 +408,7 @@ fn hand_out(
                     RejectionReason::Expired,
                 )));
             }
-            // A stored or shared result answers its remaining reuse; a result
-            // the cache took no part in, or whose budget ran out in transit,
-            // is not reused downstream either.
+            // No live reuse budget (bypass, or ran out in transit): `NoStore`.
             result.cache = match reuse {
                 Some(reuse) if reuse.is_live(now) => CachePolicy::MaxAge(reuse.remaining(now)),
                 _ => CachePolicy::NoStore,

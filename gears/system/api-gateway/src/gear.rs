@@ -1417,9 +1417,8 @@ impl toolkit::Gear for ApiGateway {
                 "Auth-disabled mode enabled with default tenant"
             );
         } else {
-            // Resolved in `init`, not lazily (an exception to authn-resolver DESIGN §3.4): the gateway
-            // fails fast at startup without a resolver, and `deps` guarantees a
-            // local provider is wired before `init`.
+            // Resolved eagerly in `init` (an exception to authn-resolver DESIGN §3.4): the
+            // gateway fails fast without a resolver, and `deps` wires a local provider first.
             let authn_client = ctx.client_hub().get::<dyn AuthNResolverApi>()?;
             *self.authn_client.lock() = Some(authn_client);
             tracing::info!("AuthN Resolver client resolved from ClientHub");

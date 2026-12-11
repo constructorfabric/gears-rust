@@ -49,8 +49,9 @@ A gear consumes the resolver with
 plus `consume(contract = "AuthNResolverApi", ...)` in its `gear.gdl`, and the `rest-client`
 feature on this SDK. With a resolver in the same process, `ClientHub` serves it locally. Without
 one, proxy wiring installs `AuthNResolverApiRestResolvingClient`, which resolves `authn-resolver`
-in the directory on each call that reaches the network (a cache hit resolves nothing). `#[consumes]` also registers a readiness dependency: a host without
-a local resolver is ready only once an `authn-resolver` endpoint resolves.
+in the directory on each call that reaches the network. `#[consumes]` also registers a readiness
+dependency: a host without a local resolver is ready only once an `authn-resolver` endpoint
+resolves.
 
 Only a dedicated resolver is reachable: one with `rest.enabled: true` serves
 `/authn-resolver/v1` and advertises itself in the directory. A resolver embedded in another host
@@ -62,50 +63,41 @@ Only a dedicated resolver is reachable: one with `rest.enabled: true` serves
 | `AuthNResolverApiRestResolvingClient::with_options(.., &options)` | directory | the given `AuthNClientOptions` (validated) |
 | `AuthNResolverApiRestClient::new(ClientConfig)` | fixed | none |
 
-Both enforce the bearer rule before any request: a token over 16 KiB (`MAX_PRESENTED_TOKEN_BYTES`) or
-with a C0 control byte (`0x00`-`0x1F`) is answered `Rejected(Invalid)` without an RPC, and the resolving
-client does so before its cache.
+Both enforce the bearer rule before any request (the resolving client before its cache): a token
+over 16 KiB (`MAX_PRESENTED_TOKEN_BYTES`) or with a C0 control byte (`0x00`-`0x1F`) is answered
+`Rejected(Invalid)` without an RPC.
 
-Both normalise every call error by category: the error is rebuilt with fixed text, keeping
-only its category and `retry_after`, so nothing a peer wrote reaches the caller or its logs. A
-`200` success whose identity has a nil subject or tenant is `Internal`, never a success.
+Both rebuild every call error with fixed text, keeping only its category and `retry_after`, so
+nothing a peer wrote reaches the caller or its logs. A `200` success whose identity has a nil
+subject or tenant is `Internal`.
 
 ### The SDK cache
 
-`CachedAuthNResolver` (feature `rest-client`) sits in front of the remote client:
+`CachedAuthNResolver` (feature `rest-client`) sits in front of the remote client. The full rules
+are in [DESIGN §4.1](../docs/DESIGN.md#41-sdk-cache-behaviour); in short:
 
 - **`authenticate`** — keyed by SHA-256 of the token. A result is reused for
-  `min(plugin MaxAge, expires_at, max_ttl)`, counted from the start of the call, never past
-  the credential's expiry on either the monotonic or the wall clock. `NoStore` is shared only
-  with callers already waiting on that call; `Rejected` and errors are never reused. Concurrent
-  callers of one token share one call. `fresh` forces a new call that never joins an ordinary
-  one; an ordinary caller joins a running ordinary call, else a running forced one.
+  `min(plugin MaxAge, expires_at, max_ttl)`, counted from the start of the call. `NoStore`,
+  `Rejected` and errors are not stored. Concurrent callers of one token share one call; `fresh`
+  forces a new one.
 - **`exchange_client_credentials`** — keyed by client id, an HMAC of the secret under a random
-  key drawn when the cache is built (each client has its own), and the scopes. A token is
-  reused until the earliest of the plugin's `MaxAge` and `max_ttl` (both counted from the start
-  of the call) and its `expires_at` minus `safety_margin`; the margin applies to the expiry
-  only, and without an `expires_at` that term is absent. A token whose reuse comes out empty is
-  not stored.
+  per-cache key, and the scopes. A token is reused until the earliest of the plugin's `MaxAge`,
+  `max_ttl` (both from the start of the call) and `expires_at − safety_margin`.
 - **Background refresh by digest.** The first call past a jittered 70–80% point of the reuse
-  lifetime starts a background call that sends the SHA-256 digest of the token it holds
-  (`replace_if_token_sha256`): a plugin cache that already holds a newer token returns it, one that
-  still holds the same token issues one replacement shared by every consumer of that resolver
-  replica, and a plugin without a cache issues. Callers keep the current token meanwhile. If
-  the call returns the same token, or no later usable deadline, its policy applies first, then
-  the next background call waits at least `min_backoff`; other calls are not held back.
+  lifetime starts a background call carrying the SHA-256 digest of the held token
+  (`replace_if_token_sha256`): a caching plugin returns a newer token it holds, or issues one
+  replacement shared by every consumer of that resolver replica. Callers keep the current token
+  meanwhile.
 - **Failures.** After an error or a rejection the key backs off (`min_backoff` doubling up to
   `max_backoff`): inside the window the last `Rejected`, or `ServiceUnavailable` with
-  `retry_after`, is answered without a call. A live entry still serves ordinary callers after
-  `ServiceUnavailable` / `DeadlineExceeded` only; a `Rejected` on a background call retires it.
-  `.replacing(&token)` is compare-and-refresh (a stored live token whose digest differs, or a
-  call carrying the digest); its caller never gets the old token on an error.
-  `acquisition_timeout` bounds each issuance.
+  `retry_after`, is answered without a call. A live token keeps serving ordinary callers after
+  `ServiceUnavailable` / `DeadlineExceeded` only. `acquisition_timeout` bounds each issuance.
 - **Short-lived tokens.** A token living not much longer than `safety_margin` (60s with the
   30s default) is a degraded mode: when its reuse comes out empty, every call reaches the
   resolver until the plugin replaces the token.
 
-Keys and tokens never appear in `Debug` output or logs. Loads run as their own tasks in the
-caller's span, so a cancelled caller does not cancel them for others.
+Keys and tokens never appear in `Debug` output or logs. A cancelled caller does not cancel a
+shared call for the others.
 
 ### Options
 
@@ -197,11 +189,9 @@ let ctx = match outcome {
 ### `fresh`
 
 `AuthenticationRequest::new(token).with_fresh(true)` re-runs the validation, bypassing result
-reuse in the SDK and the plugin — for checks that must not use a reused result. It does not prove
-a recent login or a stronger authentication method: step-up belongs to the IdP and the application.
-It is not an online revocation check: a plugin that validates JWTs locally still accepts a token
-until its `exp`. Caching changes how long a *result* is reused; revocation depends on the
-token's own lifetime and the IdP.
+reuse in the SDK and the plugin. It does not prove a recent login or a stronger authentication
+method: step-up belongs to the IdP and the application. Nor is it an online revocation check: a
+plugin that validates JWTs locally still accepts a revoked token until its `exp`.
 
 ## Exchanging client credentials
 
@@ -212,13 +202,14 @@ Rejected credentials are `Ok(ClientCredentialsOutcome::Rejected)` (`InvalidClien
 `result.security_context()?`, whose bearer is the issued `access_token` — a plugin may issue none
 (static without a configured token), so check the bearer before sending it downstream.
 
-- `.with_fresh(true)` bypasses result reuse: the OIDC plugin makes an issuance attempt, which
-  concurrent callers may share and which may return the same token bytes; the static plugin
-  returns its configured token. It does not promise a different token.
+- `.with_fresh(true)` bypasses result reuse. The OIDC plugin makes an issuance attempt, which
+  concurrent callers may share; the static plugin returns its configured token. It does not
+  promise a different token.
 - `.replacing(&token)` asks for a replacement of a token a downstream service refused
   (compare-and-refresh). Only the SHA-256 digest of the token travels
   (`replace_if_token_sha256`, 43 base64url characters): a different live token if one is held,
-  otherwise an issuance. It takes precedence over `fresh`.
+  otherwise an issuance. The caller never gets the old token back on an error. It takes
+  precedence over `fresh`.
 
 A gear acting as itself uses `ServiceCredentials` and asks for a context every time it needs one,
 never keeping the token or the context:
@@ -365,14 +356,15 @@ impl AuthNResolverPluginBackend for MyPlugin {
 ```
 
 The plugin decides how long a result may be reused (`CachePolicy::NoStore` or
-`CachePolicy::MaxAge`): the policy is permission for the SDK to reuse it, whether or not the
-plugin stores it. A plugin may cache and need not; one without a cache runs the operation on
-every call that reaches it (in-process callers have no SDK cache). A plugin that caches returns
-the remaining lifetime on a hit, bypasses its cache for `fresh`, and for `replace_if_token_sha256`
-returns a live token whose digest differs or issues one replacement. Renewal ahead of expiry is
-the SDK's job; a plugin needs no background work.
-Its errors are normalised by the resolver: only `InvalidArgument`, `Unimplemented`,
-`ServiceUnavailable` and `Internal` pass (with a neutral message), a `DeadlineExceeded` becomes
+`CachePolicy::MaxAge`); the policy permits the SDK to reuse it, whether or not the plugin stores
+it. A plugin need not cache, but one without a cache runs the operation on every call that
+reaches it (in-process callers have no SDK cache). A plugin that caches returns the remaining
+lifetime on a hit, bypasses its cache for `fresh`, and for `replace_if_token_sha256` returns a
+live token whose digest differs or issues one replacement. Renewal ahead of expiry is the SDK's
+job. The full rules are in [DESIGN §4.2](../docs/DESIGN.md#42-rules-for-plugins).
+
+The resolver normalises plugin errors: only `InvalidArgument`, `Unimplemented`,
+`ServiceUnavailable` and `Internal` pass (with a neutral message), `DeadlineExceeded` becomes
 `ServiceUnavailable`, and anything else `Internal`.
 
 ## License

@@ -387,7 +387,6 @@ async fn serve(backend: Backend, directory: &Arc<Directory>, config: Value) -> R
 pub struct Directory(Mutex<Vec<(String, String, String)>>);
 
 impl Directory {
-    /// The REST endpoints registered under `authn-resolver`.
     /// Lists `uri` under the resolver's gear without a resolver behind it: an endpoint
     /// nothing serves, or a listener the test controls.
     pub fn list(&self, uri: &str) {
@@ -397,6 +396,7 @@ impl Directory {
             .push((GEAR.to_owned(), format!("listed {uri}"), uri.to_owned()));
     }
 
+    /// The REST endpoints registered under `authn-resolver`.
     pub fn listed(&self) -> Vec<String> {
         self.0
             .lock()
@@ -682,8 +682,9 @@ pub struct Reply {
 }
 
 impl Reply {
-    /// Whether the body is the canonical Problem authn-resolver DESIGN §3.3 gives `status`: the media type, the
-    /// `status` and exactly the category's `type`. A status outside that table never matches.
+    /// Whether the body is the canonical Problem authn-resolver DESIGN §3.3 gives `status`: the
+    /// media type, the `status` and exactly the category's `type`. A status outside that table
+    /// never matches.
     pub fn is_problem(&self, status: u16) -> bool {
         let category = match status {
             400 | 413 | 415 | 422 => "invalid_argument",
@@ -777,11 +778,11 @@ pub async fn post_raw(
     read(response).await
 }
 
-/// A plaintext HTTP proxy in front of a resolver that counts the requests it forwards, per
-/// path: the consumer-to-resolver hop observed apart from the backend's own count.
 /// Requests per path, announced as each request arrives.
 type Counts = Arc<tokio::sync::watch::Sender<HashMap<String, usize>>>;
 
+/// A plaintext HTTP proxy in front of a resolver that counts the requests it forwards, per
+/// path: the consumer-to-resolver hop observed apart from the backend's own count.
 pub struct CountingProxy {
     pub base_url: String,
     requests: Counts,

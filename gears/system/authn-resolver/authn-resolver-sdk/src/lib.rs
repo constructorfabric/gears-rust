@@ -70,8 +70,6 @@ pub use models::{
     ClientCredentialsResult, MAX_AUTHENTICATION_REQUEST_BYTES, MAX_PRESENTED_TOKEN_BYTES,
     TokenSha256, WireCachePolicy, WireSecret, WireSecurityContext,
 };
-// REST projection: the HTTP binding (always), route registration
-// (`rest-server`) and the sanitised clients (`rest-client`).
 pub use options::{
     AuthNClientOptions, AuthNClientOptionsError, CacheSettings, InboundCacheSettings,
     S2sCacheSettings,

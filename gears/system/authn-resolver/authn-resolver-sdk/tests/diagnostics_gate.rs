@@ -7,8 +7,8 @@
 //! log line carries it, and each result keeps its category. The exchange also asks to replace
 //! a token, so neither that token nor its digest may appear either.
 //!
-//! One test in its own binary: the logs are captured in memory only (never echoed to the
-//! output) by a private subscriber recording every target (the SDK's, the transport's), scoped to this test's current-thread runtime, so the
+//! One test in its own binary: a private subscriber records every target (the SDK's, the
+//! transport's) in memory only. It is scoped to this test's current-thread runtime, so the
 //! client's tasks log into it. Control events prove those targets are captured. Assertions
 //! are booleans with fixed messages: nothing captured or returned is printed.
 

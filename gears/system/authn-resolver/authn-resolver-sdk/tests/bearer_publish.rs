@@ -2,11 +2,11 @@
     clippy::expect_used,
     reason = "integration tests: a failed expectation is the test failing"
 )]
-//! The bootstrap helper as a host uses it (authn-resolver DESIGN §3.8): a bridge
-//! gear takes the `AuthNResolverApi` from its own Hub view (where the
-//! `#[consumes]` proxy lives) and publishes a `DynBearerAuthenticator` into the
-//! process Hub, unless an authenticator is already there. The published
-//! adapter maps outcomes per authn-resolver DESIGN §3.3 and never turns a failure into a success.
+//! The bootstrap helper as a host uses it (authn-resolver DESIGN §3.8): a bridge gear takes
+//! the `AuthNResolverApi` from its own Hub view (where the `#[consumes]` proxy lives) and
+//! publishes a `DynBearerAuthenticator` into the process Hub, unless one is already there.
+//! The published adapter maps outcomes per authn-resolver DESIGN §3.3 and never turns a
+//! failure into a success.
 
 use std::sync::Arc;
 

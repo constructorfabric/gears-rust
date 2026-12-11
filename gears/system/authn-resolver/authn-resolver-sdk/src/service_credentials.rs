@@ -4,8 +4,7 @@
 //! `OAuth2` client; [`ServiceCredentials`] binds it to the `AuthN` resolver and
 //! returns a [`SecurityContext`] on every call. It keeps no token and no
 //! context: reuse is the job of the SDK cache (remote binding) and of the
-//! plugin's token cache (in process). Call [`ServiceCredentials::security_context`]
-//! every time a context is needed.
+//! plugin's token cache (in process).
 //!
 //! # Downstream `401`
 //!
@@ -87,10 +86,9 @@ impl ClientCredentialsConfig {
     ///
     /// # Errors
     ///
-    /// When `client_id` or `client_secret` is blank, `client_id` is not printable
-    /// ASCII (RFC 6749 `VSCHAR`), or `scopes` is not a valid
-    /// scope set (empty, too many, too long, not a scope token). The error
-    /// names the field, never a value.
+    /// When `client_id` or `client_secret` is blank, `client_id` is not
+    /// printable ASCII (RFC 6749 `VSCHAR`), or `scopes` is not a valid
+    /// [`ScopeSet`]. The error names the field, never a value.
     pub fn validate(&self) -> Result<(), ClientCredentialsConfigError> {
         self.scope_set().map(|_| ())
     }

@@ -1,49 +1,46 @@
 //! The S2S (`exchange_client_credentials`) cache (authn-resolver DESIGN §4.1).
 //!
-//! - **Key:** `(client_id, HMAC-SHA-256(cache key, client_secret), scopes)`;
-//!   the key is random per cache, so a low-entropy secret cannot be guessed from
-//!   a key. Never printed.
+//! - **Key:** `(client_id, HMAC-SHA-256(k, client_secret), scopes)` with `k`
+//!   random per cache, so a low-entropy secret cannot be guessed from a key.
+//!   Never printed.
 //! - **Reuse:** until the earliest of the plugin's `MaxAge` and `max_ttl`
 //!   (both counted from the start of the RPC) and `expires_at` minus
-//!   `safety_margin` (absent when the expiry is unknown). A result past
-//!   `expires_at` at delivery counts as a failed load.
-//! - **Loads:** ordinary (miss, `fresh=false`); background (the first call
-//!   past the jittered 70–80% point of the stored lifetime, `fresh=false`
-//!   with the digest of the current token, callers keep the entry); forced
-//!   (`fresh`, sets the entry aside, joins only another forced load);
-//!   conditional (`replace_if_token_sha256`: a stored different token is
-//!   returned without a load, otherwise a load that carries the digest and
-//!   sets the entry aside). An entry set aside is not served while the load
-//!   runs; it comes back only if the key's next settled load is an outage. A conditional caller
-//!   may join a plain load and accepts only an eligible replacement (a
-//!   present, different token within every reuse bound); otherwise it starts
-//!   its own conditional load.
-//! - **No progress:** a background result with the same bearer, or with no
-//!   later reuse deadline, is applied first (`NoStore` retires the entry),
-//!   then the next background attempt is no earlier than `min_backoff`. This
-//!   is not failure backoff: no other call is held off.
+//!   `safety_margin` (absent when the expiry is unknown).
+//! - **Loads:** ordinary (miss, `fresh=false`); background (first call past
+//!   the jittered 70–80% point of the stored lifetime, `fresh=false` with the
+//!   current token's digest; callers keep the entry); forced (`fresh`; sets
+//!   the entry aside, joins only a forced load); conditional
+//!   (`replace_if_token_sha256`: a stored different token is returned without
+//!   a load, else a load carrying the digest sets the entry aside). A
+//!   set-aside entry is not served while the load runs and comes back only if
+//!   the key's next settled load is an outage. A conditional caller may join a
+//!   forced or plain load but accepts only an eligible replacement (a present,
+//!   different token within every reuse bound); otherwise it starts its own.
+//! - **No progress:** a background result with the same bearer or no later
+//!   reuse deadline still applies (`NoStore` retires the entry), but the next
+//!   background attempt waits at least `min_backoff`. Not a failure backoff:
+//!   no other call is held off.
 //! - **Fencing:** a load older than the latest forced/conditional load, or
 //!   than the latest load that settled the key, changes nothing, and no new
 //!   caller joins it.
-//! - **Backoff:** after an error or a rejection, jittered exponential, from
+//! - **Backoff:** after an error or a rejection, jittered exponential from
 //!   `min_backoff` to `max_backoff`. Inside the window no call reaches the
-//!   resolver (not even `fresh`, and no conditional shortcut applies):
-//!   ordinary calls are served a live entry
-//!   after `ServiceUnavailable`/`DeadlineExceeded`; everything else (forced
-//!   and conditional calls included) gets the last outcome — the same
-//!   `Rejected`, or `ServiceUnavailable` with `retry_after`. Any other error
-//!   and a rejection (also on a background load) drop the entry, a set-aside
-//!   one included.
+//!   resolver (`fresh` included) and no conditional shortcut applies: after
+//!   `ServiceUnavailable`/`DeadlineExceeded` ordinary calls are served a live
+//!   entry; every other call gets the last outcome (the same `Rejected`, or
+//!   `ServiceUnavailable` with `retry_after`). A rejection or any other error
+//!   (also from a background load) drops the entry, a set-aside one included.
 //! - **Capacity:** `max_entries` bounds stored entries, running loads and
-//!   backoff records together; a new key past it gets `ServiceUnavailable`
-//!   without a load. An entry set aside keeps its unit, and gives it up to
-//!   the load of its own key when nothing else is free.
-//! - **Expiry:** checked on both clocks at every delivery; a delivery found
-//!   expired by a waiter counts once as a failed load of its generation.
+//!   backoff records together; a new load past it is refused with
+//!   `ServiceUnavailable` (a background refresh waits instead). A set-aside
+//!   entry keeps its unit, and gives it up to its own key's load when nothing
+//!   else is free.
+//! - **Expiry:** checked on both clocks at every delivery; an expired delivery
+//!   counts once as a failed load of its generation.
 //! - **Identity:** a success with a nil subject or tenant is `Internal`.
 //! - **Bypass:** `max_ttl = 0` sends every call through (a conditional call
 //!   still with `fresh = true`); if the secret cannot be keyed, the call fails
-//!   with `ServiceUnavailable` rather than skip the limits.
+//!   with `Internal` rather than skip the limits.
 //! - **Timeout:** each load is bounded by `acquisition_timeout`
 //!   (`ServiceUnavailable`).
 
@@ -182,8 +179,7 @@ impl Pending {
 #[derive(Default)]
 struct Slot {
     entry: Option<Entry>,
-    /// The entry a forced or conditional load took out of service. It is
-    /// served again only if the key's next settled load is an outage.
+    /// The entry a forced or conditional load took out of service.
     set_aside: Option<Entry>,
     backoff: Option<Backoff>,
     /// Every running load, superseded ones included.
@@ -488,9 +484,8 @@ impl S2sCache {
 
         match kind {
             Kind::Ordinary | Kind::Background => {
-                // A live entry inside a backoff window means the last load
-                // was an outage: a rejection or any other error drops the
-                // entry when it settles.
+                // A live entry inside a backoff window implies an outage:
+                // every other failure drops the entry when it settles.
                 if let Some(entry) = slot.live_entry(now) {
                     let hit = hit(entry, now);
                     let refresh = slot.in_backoff(now).is_none()
@@ -529,7 +524,6 @@ impl S2sCache {
                 }
             }
             Kind::Conditional(rejected) => {
-                // Backoff wins over compare-and-refresh too.
                 if let Some(backoff) = slot.in_backoff(now) {
                     return Step::Done(last_outcome(backoff, now));
                 }
@@ -556,8 +550,7 @@ impl S2sCache {
                 slot.set_entry_aside();
             }
         }
-        // Every new load is one more unit; joining a load is free. An entry
-        // set aside gives its unit up to the load of its own key.
+        // Every new load is one more unit; joining a load is free.
         if !has_room(&state, max_entries, now)
             && let Some(slot) = state.slots.get_mut(key)
         {
@@ -753,9 +746,7 @@ fn settle(shared: &Shared, key: &Key, id: u64, started: Option<Now>, outcome: Ou
             slot.failures = 0;
             slot.set_aside = None;
             let token = digest_of(result);
-            // A background load that brings neither a new bearer nor a later
-            // deadline makes no progress: its result still applies, but the
-            // next background attempt waits at least `min_backoff`.
+            // A background load without progress (see the module docs).
             let stalled = kind == Some(Kind::Background)
                 && slot.entry.as_ref().is_some_and(|old| {
                     old.token == token

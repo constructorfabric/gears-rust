@@ -201,22 +201,20 @@ impl MockAuthNResolver {
         self.exchange.count()
     }
 
-    /// Panic unless `authenticate` was never called. The message names the
-    /// count only.
+    /// Assert that `authenticate` was never called.
     ///
     /// # Panics
     ///
-    /// When `authenticate` was called.
+    /// When it was called.
     pub fn assert_authenticate_not_called(&self) {
         self.authenticate.assert_not_called();
     }
 
-    /// Panic unless `exchange_client_credentials` was never called. The
-    /// message names the count only.
+    /// Assert that `exchange_client_credentials` was never called.
     ///
     /// # Panics
     ///
-    /// When `exchange_client_credentials` was called.
+    /// When it was called.
     pub fn assert_exchange_not_called(&self) {
         self.exchange.assert_not_called();
     }

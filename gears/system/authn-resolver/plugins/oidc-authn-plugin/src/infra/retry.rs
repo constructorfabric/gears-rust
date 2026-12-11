@@ -208,8 +208,7 @@ where
 /// Send a request that must not be repeated once it may have reached the
 /// `IdP` (the token POST): only a failure to connect is retried
 /// ([`is_retryable_transport`]), so one call issues at most one token. Any
-/// response, whatever its status, is returned as is: a `429` or `5xx` is not
-/// retried here.
+/// response is returned as is, a `429` or `5xx` included.
 ///
 /// # Errors
 ///
