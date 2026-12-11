@@ -157,6 +157,18 @@ impl AcceptanceFixture {
             policy,
         ))
     }
+    /// [`Self::service`] under `enforcer`, with the default hold policy.
+    pub fn service_with(
+        &self,
+        enforcer: authz_resolver_sdk::PolicyEnforcer,
+    ) -> Arc<CommercialTermsService> {
+        Arc::new(CommercialTermsService::new(
+            self.fixture.state.clone(),
+            Arc::new(enforcer),
+            self.clock.clone(),
+            SellerHoldPolicy::default(),
+        ))
+    }
     pub async fn counts(&self) -> (i64, i64, i64) {
         use sea_orm::{ConnectionTrait, Database, Statement};
         let db = Database::connect(&self.fixture.dsn).await.unwrap();

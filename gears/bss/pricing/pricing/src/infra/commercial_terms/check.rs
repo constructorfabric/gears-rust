@@ -7,9 +7,10 @@ use crate::{
     },
     authz::{actions, resource_types},
     domain::{
-        book,
+        RuleError, book,
         commercial_terms::{
-            SaleObservation, validate_commercial_terms, validate_new_sale_observation,
+            PriceOnSale, PriceStanding, SaleObservation, SlotRules, validate_commercial_terms,
+            validate_new_sale_observation, validate_price_on_sale,
         },
     },
     infra::{
@@ -18,7 +19,7 @@ use crate::{
         reference_registry,
         storage::{
             RepoError,
-            entity::{acceptance, commercial_command},
+            entity::{acceptance, commercial_command, price},
             repo::{
                 acceptance_repo, audit_repo,
                 commercial_command_repo::{self, CommandScope},
@@ -32,9 +33,12 @@ use bss_pricing_sdk::{
         AcceptanceReceipt, AcceptedPlanLabel, CommandMeta, CommercialReason as R, NewSaleQuery,
     },
     digest::{request_digest, selected_bindings_digest, terms_digest},
-    read::AcceptedBinding,
+    read::{AcceptedBinding, BindingSelection, ResolvedBindings},
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::secure::{AccessScope, DBRunner};
 use toolkit_security::SecurityContext;
@@ -153,15 +157,9 @@ impl CommercialTermsService {
             )
             .await?;
             let resolved = project_resolution(&snapshot)?;
-            let bindings = selected(&request.query, &resolved)?;
-            for binding in &bindings {
-                let price_scope = reader
-                    .scope(ctx, tenant, &resource_types::PRICE, binding.price.price_id)
-                    .await?;
-                price_repo::find(&db.conn()?, &price_scope, tenant, binding.price.price_id)
-                    .await?
-                    .ok_or_else(|| CanonicalError::from(R::PermissionDenied))?;
-            }
+            let bindings = selected(request.query.plan_id, &request.query.selections, &resolved)?;
+            self.authorize_prices(ctx, &reader, tenant, &bindings)
+                .await?;
             let evidence = self
                 .observe(ctx, &request.query, &snapshot, &bindings, captured_on)
                 .await?;
@@ -191,6 +189,62 @@ impl CommercialTermsService {
         .await
         .map_err(failure)
     }
+    /// The price half of the read authorization a sale shares with `resolve`: `price:read` on
+    /// each distinct selected binding's price, which must then be visible in that scope. A price
+    /// two bindings share is asked once.
+    pub(super) async fn authorize_prices(
+        &self,
+        ctx: &SecurityContext,
+        reader: &PricingReadProvider,
+        tenant: Uuid,
+        bindings: &[AcceptedBinding],
+    ) -> Result<(), DoorError> {
+        let db = self.state.db.db();
+        let mut asked = BTreeSet::new();
+        for binding in bindings {
+            if !asked.insert(binding.price.price_id) {
+                continue;
+            }
+            let price_scope = reader
+                .scope(ctx, tenant, &resource_types::PRICE, binding.price.price_id)
+                .await?;
+            price_repo::find(&db.conn()?, &price_scope, tenant, binding.price.price_id)
+                .await?
+                .ok_or_else(|| CanonicalError::from(R::PermissionDenied))?;
+        }
+        Ok(())
+    }
+    /// The live SKU of each binding, in binding order, read from Products as the caller in the
+    /// catalog tenant: one batch read, then a single read for any SKU the batch left out.
+    /// # Errors
+    /// A definite Products refusal as Products gave it; anything else is unavailability.
+    pub(super) async fn live_skus(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        bindings: &[AcceptedBinding],
+    ) -> Result<Vec<bss_products_sdk::models::Sku>, CanonicalError> {
+        let registry = reference_registry::resolve(&self.state.hub)
+            .map_err(|e| support::registry_unavailable(&e))?;
+        let ids: Vec<Uuid> = bindings.iter().map(|b| b.sku_id).collect();
+        let found = registry
+            .skus_for_write(ctx, tenant, &ids)
+            .await
+            .map_err(errors::products)?;
+        let by_id: BTreeMap<Uuid, bss_products_sdk::models::Sku> =
+            found.into_iter().map(|sku| (sku.id, sku)).collect();
+        let mut skus = Vec::with_capacity(bindings.len());
+        for b in bindings {
+            skus.push(match by_id.get(&b.sku_id).cloned() {
+                Some(sku) => sku,
+                None => registry
+                    .sku_for_write(ctx, tenant, b.sku_id)
+                    .await
+                    .map_err(errors::products)?,
+            });
+        }
+        Ok(skus)
+    }
     async fn observe(
         &self,
         ctx: &SecurityContext,
@@ -200,58 +254,95 @@ impl CommercialTermsService {
         captured_on: time::Date,
     ) -> Result<serde_json::Value, DoorError> {
         let mut evidence = Vec::new();
-        let registry = reference_registry::resolve(&self.state.hub)
-            .map_err(|e| support::registry_unavailable(&e))?;
         let tenant = q.tenant_axes.seller_tenant_id;
-        let ids: Vec<Uuid> = bindings.iter().map(|b| b.sku_id).collect();
-        let found = registry
-            .skus_for_write(ctx, tenant, &ids)
-            .await
-            .map_err(errors::products)?;
-        let by_id: BTreeMap<Uuid, bss_products_sdk::models::Sku> =
-            found.into_iter().map(|sku| (sku.id, sku)).collect();
-        let mut observations = Vec::with_capacity(bindings.len());
+        // Every SKU is read before any meter is resolved, so when Products fails and a meter
+        // would also refuse, the caller sees the Products error. That precedence is deliberate:
+        // the SKUs are one batch read the meters then reuse, and either error refuses the sale.
+        let skus = self.live_skus(ctx, tenant, bindings).await?;
         // D-524: the book sells on the acceptance day and on the start day, as a price must.
         let book_valid = book_sells_on(s, [captured_on, q.start_at.date()]);
-        for b in bindings {
-            let sku = match by_id.get(&b.sku_id).cloned() {
-                Some(sku) => sku,
-                None => registry
-                    .sku_for_write(ctx, tenant, b.sku_id)
-                    .await
-                    .map_err(errors::products)?,
-            };
+        // The revision was caught up before it was read, so its stored state is today's.
+        let revision_is_current = s.generation.plan.published_rev == Some(s.revision.rev_no)
+            && s.revision.state == "published";
+        for (b, sku) in bindings.iter().zip(&skus) {
             if let Some(policy) = &b.usage_rating_policy {
                 let meter =
-                    meter_semantics::resolve(&self.state.hub, ctx, &(&policy.content).into(), &sku)
+                    meter_semantics::resolve(&self.state.hub, ctx, &(&policy.content).into(), sku)
                         .await?;
                 evidence.push(serde_json::json!({"entry_id": b.price_book_entry_id, "sku_revision": sku.revision.to_string(), "meter": meter}));
             }
-            observations.push(SaleObservation {
-                revision_is_current: s.generation.plan.published_rev == Some(s.revision.rev_no)
-                    && s.revision.state == "published",
-                revision_available: s
-                    .revision
-                    .available_from
-                    .is_none_or(|d| d <= q.start_at.date()),
-                sku_active: sku.lifecycle == bss_products_sdk::models::Lifecycle::Published
-                    && !sku.retire_pending,
-                sku_sellable: sku.sellable,
-                covered: true,
-                book_valid,
-            });
         }
-        for observation in &observations {
-            validate_new_sale_observation(observation).map_err(CanonicalError::from)?;
-        }
+        // Every meter answered before any SKU's sale is judged, as an assessment judges them.
+        judge_skus(s, revision_is_current, &skus, q.start_at.date(), book_valid)
+            .map_err(CanonicalError::from)?;
         validate_commercial_terms(q, bindings).map_err(CanonicalError::from)?;
         Ok(serde_json::Value::Array(evidence))
     }
 }
+/// The live facts of one selected binding's sale, its SKU judged as Products answered it and the
+/// revision's availability on `start`. Whether the revision is current is the caller's: `check`
+/// reads it from rows it caught up, an assessment from the state the read judged for today.
+pub(super) fn sale_observation(
+    s: &ReadSnapshot,
+    revision_is_current: bool,
+    sku: &bss_products_sdk::models::Sku,
+    start: time::Date,
+    book_valid: bool,
+) -> SaleObservation {
+    SaleObservation {
+        revision_is_current,
+        revision_available: revision_available_on(s, start),
+        sku_active: sku.lifecycle == bss_products_sdk::models::Lifecycle::Published
+            && !sku.retire_pending,
+        sku_sellable: sku.sellable,
+        covered: true,
+        book_valid,
+    }
+}
+/// Judge the sale of each live SKU, in order, as [`sale_observation`] observes it on `start`: the
+/// first refusal, if any. `check` and an assessment both judge a line's SKUs through this.
+pub(super) fn judge_skus(
+    s: &ReadSnapshot,
+    revision_is_current: bool,
+    skus: &[bss_products_sdk::models::Sku],
+    start: time::Date,
+    book_valid: bool,
+) -> Result<(), RuleError> {
+    for sku in skus {
+        validate_new_sale_observation(&sale_observation(
+            s,
+            revision_is_current,
+            sku,
+            start,
+            book_valid,
+        ))?;
+    }
+    Ok(())
+}
+/// Whether the revision is available on `start`: it has no availability date or reached it.
+pub(super) fn revision_available_on(s: &ReadSnapshot, start: time::Date) -> bool {
+    s.revision.available_from.is_none_or(|d| d <= start)
+}
 /// D-524: whether the revision's book, as the snapshot read it, sells on each of the two days.
-fn book_sells_on(s: &ReadSnapshot, days: [time::Date; 2]) -> bool {
+pub(super) fn book_sells_on(s: &ReadSnapshot, days: [time::Date; 2]) -> bool {
     let stored = s.generation.book();
     book::sells_on_each(stored.valid_from, stored.valid_until, &days)
+}
+/// The stored facts of a selected price, as [`validate_price_on_sale`] judges them.
+pub(super) fn price_on_sale(p: &price::Model) -> PriceOnSale {
+    let standing = if p.temporary_until.is_some() {
+        PriceStanding::Temporary
+    } else if p.closed_explicitly || p.state != crate::domain::price::PriceState::Approved.as_str()
+    {
+        PriceStanding::Closed
+    } else {
+        PriceStanding::Open
+    };
+    PriceOnSale {
+        standing,
+        effective_from: p.effective_from,
+        effective_to: p.effective_to,
+    }
 }
 /// A complete detached observation, consumed only after its local rows still match.
 struct Capture {
@@ -312,17 +403,8 @@ async fn commit(
             .rows
             .get(&b.price.price_id)
             .ok_or_else(|| CanonicalError::from(R::ResolutionChanged))?;
-        if p.temporary_until.is_some() {
-            return Err(CanonicalError::from(R::UnsupportedTerms).into());
-        }
-        if p.closed_explicitly
-            || p.state != "approved"
-            || [now.date(), r.query.start_at.date()]
-                .iter()
-                .any(|d| *d < p.effective_from || p.effective_to.is_some_and(|end| *d >= end))
-        {
-            return Err(CanonicalError::from(R::PriceClosed).into());
-        }
+        validate_price_on_sale(&price_on_sale(p), &[now.date(), r.query.start_at.date()])
+            .map_err(CanonicalError::from)?;
     }
     let hold_until = now + time::Duration::seconds(i64::from(policy.duration_seconds.get()));
     if r.query.start_at >= hold_until {
@@ -367,35 +449,30 @@ async fn commit(
     }
     Ok(wire::decode_acceptance(&winner.receipt_json)?)
 }
-fn selected(
-    q: &NewSaleQuery,
-    resolved: &bss_pricing_sdk::read::ResolvedBindings,
+/// The selected binding of every selection: `IncompleteSelection` unless the selections name each
+/// item of the resolved revision of `plan_id` exactly once, `ResolutionChanged` for a selection
+/// whose cell does not resolve to a binding. Every slot is judged by [`SlotRules::binding`], and
+/// an incomplete selection wins over a changed resolution whichever slot shows it.
+pub(super) fn selected(
+    plan_id: Uuid,
+    selections: &[BindingSelection],
+    resolved: &ResolvedBindings,
 ) -> Result<Vec<AcceptedBinding>, CanonicalError> {
-    let items = resolved
-        .cells
+    let rules = SlotRules::new(resolved, selections);
+    if resolved.plan_id != plan_id || rules.unselected().next().is_some() {
+        return Err(R::IncompleteSelection.into());
+    }
+    let slots: Vec<Result<AcceptedBinding, R>> =
+        selections.iter().map(|s| rules.binding(s)).collect();
+    if slots
         .iter()
-        .map(|c| c.selection.item_id)
-        .collect::<std::collections::BTreeSet<_>>();
-    if resolved.plan_id != q.plan_id
-        || items.len() != q.selections.len()
-        || q.selections
-            .iter()
-            .map(|s| s.item_id)
-            .collect::<std::collections::BTreeSet<_>>()
-            != items
+        .any(|slot| matches!(slot, Err(R::IncompleteSelection)))
     {
         return Err(R::IncompleteSelection.into());
     }
-    q.selections
-        .iter()
-        .map(|selection| {
-            resolved
-                .cells
-                .iter()
-                .find(|c| c.selection == *selection)
-                .and_then(|c| c.binding.clone())
-                .ok_or_else(|| R::ResolutionChanged.into())
-        })
+    slots
+        .into_iter()
+        .map(|slot| slot.map_err(CanonicalError::from))
         .collect()
 }
 async fn replay(tx: &impl DBRunner, r: &Request) -> Result<Option<AcceptanceReceipt>, DoorError> {

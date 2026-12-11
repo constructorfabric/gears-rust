@@ -1,7 +1,7 @@
 //! Pricing resource labels and the deny-by-default PEP gate.
 
 use authz_resolver_sdk::models::TenantMode;
-use authz_resolver_sdk::pep::{AccessRequest, ResourceType};
+use authz_resolver_sdk::pep::{AccessCheck, AccessRequest, ResourceType};
 use authz_resolver_sdk::{AccessDenial, PolicyEnforcer};
 use toolkit_security::{AccessScope, ScopeFilter, SecurityContext, pep_properties};
 use uuid::Uuid;
@@ -309,6 +309,64 @@ async fn scope_in(
 ) -> Result<AccessScope, AuthzError> {
     let owner_tenant_id = owner_tenant_id.map(|t| t.0);
     let resource_id = resource_id.map(|r| r.0);
+    let request = request_for(owner_tenant_id, resource_id, context_tenant);
+    let scope = enforcer
+        .access_scope_with(ctx, rt, action, resource_id, &request)
+        .await
+        .map_err(|e| enforcer_failure(ctx, rt, action, resource_id, owner_tenant_id, &e))?;
+    target_held(ctx, rt, action, resource_id, owner_tenant_id, scope)
+}
+
+/// [`access_scope`] for many resources of one type at once: one scope per id of `ids`, in order,
+/// each decided as [`access_scope`] decides it with `owner_tenant_id` and that id. The decisions
+/// are asked in batches of at most [`authz_resolver_sdk::MAX_BATCH_ITEMS`] through the enforcer's
+/// `deny_on_first_deny` batch call, so a basket of many resources costs one PDP round trip per
+/// batch rather than one per resource. An empty `ids` asks nothing.
+///
+/// # Errors
+///
+/// As [`access_scope`], for the first id the PDP denies or whose scope does not hold
+/// `owner_tenant_id`; the whole call is refused. The batch call does not say which id was
+/// denied, so the denial record names no resource id.
+pub async fn access_scopes(
+    enforcer: &PolicyEnforcer,
+    ctx: &SecurityContext,
+    rt: &ResourceType,
+    action: &str,
+    owner_tenant_id: OwnerTenant,
+    ids: &[Uuid],
+) -> Result<Vec<AccessScope>, AuthzError> {
+    let owner = Some(owner_tenant_id.0);
+    let mut scopes = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(authz_resolver_sdk::MAX_BATCH_ITEMS) {
+        let checks: Vec<AccessCheck<'_>> = chunk
+            .iter()
+            .map(|id| AccessCheck {
+                resource: rt,
+                action,
+                resource_id: Some(*id),
+                request: request_for(owner, Some(*id), None),
+            })
+            .collect();
+        let granted = enforcer
+            .access_scope_deny_on_first_deny(ctx, &checks)
+            .await
+            .map_err(|e| enforcer_failure(ctx, rt, action, None, owner, &e))?;
+        for (id, scope) in chunk.iter().zip(granted) {
+            scopes.push(target_held(ctx, rt, action, Some(*id), owner, scope)?);
+        }
+    }
+    Ok(scopes)
+}
+
+/// The request every gate of this module sends: constraints required, the caller's tenant only
+/// (D-523), the owner and resource hints when given, and `context_tenant` as the decision's
+/// context tenant when given.
+fn request_for(
+    owner_tenant_id: Option<Uuid>,
+    resource_id: Option<Uuid>,
+    context_tenant: Option<Uuid>,
+) -> AccessRequest {
     let mut request = AccessRequest::new()
         .require_constraints(true)
         .tenant_mode(TenantMode::RootOnly);
@@ -321,82 +379,100 @@ async fn scope_in(
     if let Some(rid) = resource_id {
         request = request.resource_property(pep_properties::RESOURCE_ID, rid);
     }
-    let scope = enforcer
-        .access_scope_with(ctx, rt, action, resource_id, &request)
-        .await
-        .map_err(|e| match e {
-            authz_resolver_sdk::EnforcerError::AccessDenied(AccessDenial::Pdp { ref reason }) => {
-                let reason = reason.as_ref().map_or_else(
-                    || e.to_string(),
-                    |dr| match &dr.details {
-                        Some(details) => format!("{}: {details}", dr.error_code),
-                        None => dr.error_code.clone(),
-                    },
-                );
-                denied(pdp_denial(
-                    ctx,
-                    rt,
-                    action,
-                    resource_id,
-                    owner_tenant_id,
-                    reason,
-                ))
-            }
-            // A PEP-local refusal carries no PDP reason; its Display names it.
-            authz_resolver_sdk::EnforcerError::AccessDenied(_) => denied(pdp_denial(
+    request
+}
+
+/// An enforcer failure as this module classifies it: a denial (logged), an unreachable PDP, or
+/// an internal failure.
+fn enforcer_failure(
+    ctx: &SecurityContext,
+    rt: &ResourceType,
+    action: &str,
+    resource_id: Option<Uuid>,
+    owner_tenant_id: Option<Uuid>,
+    e: &authz_resolver_sdk::EnforcerError,
+) -> AuthzError {
+    match e {
+        authz_resolver_sdk::EnforcerError::AccessDenied(AccessDenial::Pdp { reason }) => {
+            let reason = reason.as_ref().map_or_else(
+                || e.to_string(),
+                |dr| match &dr.details {
+                    Some(details) => format!("{}: {details}", dr.error_code),
+                    None => dr.error_code.clone(),
+                },
+            );
+            denied(pdp_denial(
                 ctx,
                 rt,
                 action,
                 resource_id,
                 owner_tenant_id,
-                e.to_string(),
-            )),
-            authz_resolver_sdk::EnforcerError::CompileFailed(ref compile_err) => {
-                // The compiler diagnostic names PDP predicates and properties — an
-                // internal detail, not something the PDP told the caller. It goes
-                // server-side only, with the same operands [`denied`] logs for a PDP
-                // denial, so this line can be tied back to the 403 it explains. The
-                // caller gets a stable machine token distinct from an actual PDP
-                // denial, rather than the leaking diagnostic.
-                tracing::warn!(
-                    target: "pricing.authz.deny",
-                    subject_principal_id = %ctx.subject_id(),
-                    subject_tenant_id = %ctx.subject_tenant_id(),
-                    resource_type = %rt.name(),
-                    action,
-                    resource_id = ?resource_id,
-                    owner_tenant_id = ?owner_tenant_id,
-                    error = %compile_err,
-                    "authz constraint compilation failed"
-                );
-                AuthzError::Denied(Box::new(pdp_denial(
-                    ctx,
-                    rt,
-                    action,
-                    resource_id,
-                    owner_tenant_id,
-                    "constraint_compilation_failed".to_owned(),
-                )))
-            }
-            authz_resolver_sdk::EnforcerError::EvaluationFailed(_) => {
-                AuthzError::Unavailable(e.to_string())
-            }
-            ref unknown => {
-                tracing::error!(
-                    target: "pricing.authz.internal",
-                    error = %unknown,
-                    "authz failed with an unknown outcome"
-                );
-                AuthzError::Internal("authorization failed with an unknown outcome".to_owned())
-            }
-        })?;
+                reason,
+            ))
+        }
+        // A PEP-local refusal carries no PDP reason; its Display names it.
+        authz_resolver_sdk::EnforcerError::AccessDenied(_) => denied(pdp_denial(
+            ctx,
+            rt,
+            action,
+            resource_id,
+            owner_tenant_id,
+            e.to_string(),
+        )),
+        authz_resolver_sdk::EnforcerError::CompileFailed(compile_err) => {
+            // The compiler diagnostic names PDP predicates and properties — an
+            // internal detail, not something the PDP told the caller. It goes
+            // server-side only, with the same operands [`denied`] logs for a PDP
+            // denial, so this line can be tied back to the 403 it explains. The
+            // caller gets a stable machine token distinct from an actual PDP
+            // denial, rather than the leaking diagnostic.
+            tracing::warn!(
+                target: "pricing.authz.deny",
+                subject_principal_id = %ctx.subject_id(),
+                subject_tenant_id = %ctx.subject_tenant_id(),
+                resource_type = %rt.name(),
+                action,
+                resource_id = ?resource_id,
+                owner_tenant_id = ?owner_tenant_id,
+                error = %compile_err,
+                "authz constraint compilation failed"
+            );
+            AuthzError::Denied(Box::new(pdp_denial(
+                ctx,
+                rt,
+                action,
+                resource_id,
+                owner_tenant_id,
+                "constraint_compilation_failed".to_owned(),
+            )))
+        }
+        authz_resolver_sdk::EnforcerError::EvaluationFailed(_) => {
+            AuthzError::Unavailable(e.to_string())
+        }
+        unknown => {
+            tracing::error!(
+                target: "pricing.authz.internal",
+                error = %unknown,
+                "authz failed with an unknown outcome"
+            );
+            AuthzError::Internal("authorization failed with an unknown outcome".to_owned())
+        }
+    }
+}
 
-    // Write paths anchor to a target tenant: the degraded flat-`In` PDP decision
-    // does NOT re-validate `owner_tenant_id`, so assert the target is a member of
-    // the compiled scope here — a target outside the caller's authorized tenants is
-    // a cross-tenant write and is denied. Reads pass `owner_tenant_id = None` and
-    // use the scope as the SQL filter, so this membership check is write-only, and
-    // `Some(target)` is the whole of what selects it.
+/// Write paths anchor to a target tenant: the degraded flat-`In` PDP decision does NOT
+/// re-validate `owner_tenant_id`, so assert the target is a member of the compiled scope here — a
+/// target outside the caller's authorized tenants is a cross-tenant write and is denied. Reads
+/// pass `owner_tenant_id = None` and use the scope as the SQL filter, so this membership check is
+/// write-only, and `Some(target)` is the whole of what selects it.
+fn target_held(
+    ctx: &SecurityContext,
+    rt: &ResourceType,
+    action: &str,
+    resource_id: Option<Uuid>,
+    owner_tenant_id: Option<Uuid>,
+    scope: AccessScope,
+) -> Result<AccessScope, AuthzError> {
     if let Some(target) = owner_tenant_id
         && !scope.contains_uuid(pep_properties::OWNER_TENANT_ID, target)
     {

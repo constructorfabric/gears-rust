@@ -2,14 +2,14 @@
 use super::{RuleError, book, money, usage_policy};
 use bss_pricing_sdk::{
     Digest,
-    acceptance::{CommercialReason as R, NewSaleQuery, Term},
+    acceptance::{CommercialReason as R, Market, NewSaleQuery, Term},
     digest::{billing_terms_digest, money_digest, policy_digest, template_digest, terms_digest},
     numeric,
-    read::{AcceptedBinding, ChargeKind, PriceModel},
+    read::{AcceptedBinding, BindingSelection, ChargeKind, PriceModel, ResolvedBindings},
     terms::{BillingAnchor, BillingCycle, RatingWindow, Rounding, TermsSource},
 };
-use std::collections::BTreeSet;
-use time::{Month, Time, UtcOffset};
+use std::collections::{BTreeMap, BTreeSet};
+use time::{Date, Month, Time, UtcOffset};
 
 /// Verified live facts, constructed inside Pricing, never accepted from an SDK caller.
 #[toolkit_macros::domain_model]
@@ -31,18 +31,29 @@ pub struct SaleObservation {
 /// # Errors
 /// `NotSellable` for ineligible revision, book or SKU facts, `ResolutionChanged` for coverage loss.
 pub fn validate_new_sale_observation(o: &SaleObservation) -> Result<(), RuleError> {
-    if !o.revision_is_current
-        || !o.revision_available
-        || !o.book_valid
-        || !o.sku_active
-        || !o.sku_sellable
-    {
+    validate_revision_on_sale(o.revision_is_current, o.revision_available)?;
+    if !o.book_valid || !o.sku_active || !o.sku_sellable {
         return Err(R::NotSellable.into());
     }
     if !o.covered {
         return Err(R::ResolutionChanged.into());
     }
     Ok(())
+}
+/// The revision half of [`validate_new_sale_observation`]: the revision is the plan's current
+/// one and available on the sale's start day. A purchase assessment judges it on its own, before
+/// any SKU is observed (D-568).
+/// # Errors
+/// `NotSellable` when either fact does not hold.
+pub fn validate_revision_on_sale(
+    revision_is_current: bool,
+    revision_available: bool,
+) -> Result<(), RuleError> {
+    if revision_is_current && revision_available {
+        Ok(())
+    } else {
+        Err(R::NotSellable.into())
+    }
 }
 /// Validate shape, integrity and per-entry compatibility without choosing or rewriting terms.
 /// `bindings` must contain one selected cell for every revision item; Task 5's live resolver
@@ -77,20 +88,7 @@ pub fn validate_commercial_terms(
     }
     validate_billing_terms(q)?;
     validate_selections(q, bindings)?;
-    // The shape only, never the current currency table: every binding's price currency must
-    // equal the market's (`validate_binding`), and each price took its currency from a book the
-    // table knew when the price was written. An issued quote then replays whatever the table
-    // says later.
-    if !book::currency_code(&q.market.currency) {
-        return Err(R::CurrencyMismatch.into());
-    }
-    if q.market
-        .region
-        .as_ref()
-        .is_some_and(|r| r.trim().is_empty())
-    {
-        return Err(R::MarketMismatch.into());
-    }
+    validate_market(&q.market)?;
     for b in bindings {
         validate_binding(q, b)?;
     }
@@ -164,11 +162,135 @@ fn validate_selections(q: &NewSaleQuery, bindings: &[AcceptedBinding]) -> Result
     }
     Ok(())
 }
-fn validate_binding(q: &NewSaleQuery, b: &AcceptedBinding) -> Result<(), RuleError> {
-    if b.price_book_entry_id.is_nil() || b.price_book_entry_id != b.price.price_book_entry_id {
-        return Err(R::BindingEntryMismatch.into());
+/// The market's own shape: a currency code and, when given, a non-blank region.
+///
+/// The shape only, never the current currency table: every binding's price currency must equal
+/// the market's ([`validate_binding_market`]), and each price took its currency from a book the
+/// table knew when the price was written. An issued quote then replays whatever the table says
+/// later.
+/// # Errors
+/// `CurrencyMismatch` for a currency that is no code, `MarketMismatch` for a blank region.
+pub fn validate_market(market: &Market) -> Result<(), RuleError> {
+    if !book::currency_code(&market.currency) {
+        return Err(R::CurrencyMismatch.into());
     }
-    if b.price.currency.code() != q.market.currency {
+    if market.region.as_ref().is_some_and(|r| r.trim().is_empty()) {
+        return Err(R::MarketMismatch.into());
+    }
+    Ok(())
+}
+/// `market-consistency` of a purchase assessment (D-568): the market's own shape
+/// ([`validate_market`]), then the revision book's currency. Every price of a book is in the
+/// book's currency, so a market in another currency matches no binding, as a sale refuses it per
+/// binding ([`validate_binding_market`]). The region is judged per slot, not here.
+/// # Errors
+/// The refusal of [`validate_market`], else `CurrencyMismatch` when `book_currency` is not the
+/// market's currency.
+pub fn validate_book_market(book_currency: &str, market: &Market) -> Result<(), RuleError> {
+    validate_market(market)?;
+    if book_currency != market.currency {
+        return Err(R::CurrencyMismatch.into());
+    }
+    Ok(())
+}
+/// Where one selected price stands for a new sale, before its window is judged.
+#[toolkit_macros::domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PriceStanding {
+    /// The price has a temporary end (`temporary_until`): no sale takes it.
+    Temporary,
+    /// The price was closed by an explicit `end`, or is not approved.
+    Closed,
+    /// An approved price, neither temporary nor closed explicitly.
+    Open,
+}
+/// The stored facts of one selected price that a new sale judges (D-524): where it stands and
+/// its half-open effective window.
+#[toolkit_macros::domain_model]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriceOnSale {
+    /// Where the price stands, whatever its window.
+    pub standing: PriceStanding,
+    /// First day the price is in force.
+    pub effective_from: Date,
+    /// First day the price is no longer in force, when it ends.
+    pub effective_to: Option<Date>,
+}
+/// Whether a selected price sells on each of `days`, as a new sale judges it on the acceptance
+/// day and the activation day: `check` at commit, a purchase assessment on today and its judged
+/// day (D-568).
+/// # Errors
+/// `UnsupportedTerms` for a temporary price; `PriceClosed` for a price closed explicitly, not
+/// approved, or not in force on one of `days`.
+pub fn validate_price_on_sale(p: &PriceOnSale, days: &[Date]) -> Result<(), RuleError> {
+    match p.standing {
+        PriceStanding::Temporary => return Err(R::UnsupportedTerms.into()),
+        PriceStanding::Closed => return Err(R::PriceClosed.into()),
+        PriceStanding::Open => {}
+    }
+    if days
+        .iter()
+        .any(|d| *d < p.effective_from || p.effective_to.is_some_and(|end| *d >= end))
+    {
+        return Err(R::PriceClosed.into());
+    }
+    Ok(())
+}
+/// The per-slot selection rules a sale and a purchase assessment share, over one line's
+/// selections of one resolved revision.
+#[toolkit_macros::domain_model]
+pub struct SlotRules<'a> {
+    resolved: &'a ResolvedBindings,
+    /// The items of the resolved revision.
+    items: BTreeSet<uuid::Uuid>,
+    /// How many of the line's selections name each item.
+    named: BTreeMap<uuid::Uuid, usize>,
+}
+impl<'a> SlotRules<'a> {
+    #[must_use]
+    pub fn new(resolved: &'a ResolvedBindings, selections: &[BindingSelection]) -> Self {
+        let mut named: BTreeMap<uuid::Uuid, usize> = BTreeMap::new();
+        for s in selections {
+            *named.entry(s.item_id).or_default() += 1;
+        }
+        Self {
+            resolved,
+            items: resolved.cells.iter().map(|c| c.selection.item_id).collect(),
+            named,
+        }
+    }
+    /// The binding of one slot: `IncompleteSelection` for an item the revision does not hold or
+    /// the selections name more than once, `ResolutionChanged` for a cell that does not exist or
+    /// is not covered.
+    /// # Errors
+    /// The slot's commercial reason, as above.
+    pub fn binding(&self, s: &BindingSelection) -> Result<AcceptedBinding, R> {
+        if !self.items.contains(&s.item_id) || self.named.get(&s.item_id).copied().unwrap_or(0) > 1
+        {
+            return Err(R::IncompleteSelection);
+        }
+        self.resolved
+            .cells
+            .iter()
+            .find(|c| c.selection == *s)
+            .and_then(|c| c.binding.clone())
+            .ok_or(R::ResolutionChanged)
+    }
+    /// The revision's items no selection names, in item order: each makes the selection
+    /// incomplete.
+    pub fn unselected(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
+        self.items
+            .iter()
+            .copied()
+            .filter(|item| !self.named.contains_key(item))
+    }
+}
+/// One selected binding against the market: its price's currency, its own dimension cell, and
+/// the market's region when the binding is a `region` cell.
+/// # Errors
+/// `CurrencyMismatch`, `DimensionMismatch` or `MarketMismatch`, the first that applies.
+pub fn validate_binding_market(market: &Market, b: &AcceptedBinding) -> Result<(), RuleError> {
+    if b.price.currency.code() != market.currency {
         return Err(R::CurrencyMismatch.into());
     }
     if b.dimension_key
@@ -182,9 +304,16 @@ fn validate_binding(q: &NewSaleQuery, b: &AcceptedBinding) -> Result<(), RuleErr
     {
         return Err(R::DimensionMismatch.into());
     }
-    if b.dimension_key.as_deref() == Some("region") && b.dimension_value != q.market.region {
+    if b.dimension_key.as_deref() == Some("region") && b.dimension_value != market.region {
         return Err(R::MarketMismatch.into());
     }
+    Ok(())
+}
+fn validate_binding(q: &NewSaleQuery, b: &AcceptedBinding) -> Result<(), RuleError> {
+    if b.price_book_entry_id.is_nil() || b.price_book_entry_id != b.price.price_book_entry_id {
+        return Err(R::BindingEntryMismatch.into());
+    }
+    validate_binding_market(&q.market, b)?;
     validate_model_and_policy(q, b)?;
     validate_money(b)?;
     validate_invoice(b)?;
@@ -349,4 +478,82 @@ pub fn validate_activation_window(
         return Err(R::ActivationOutsideAcceptedWindow.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::macros::date;
+
+    fn open(from: Date, to: Option<Date>) -> PriceOnSale {
+        PriceOnSale {
+            standing: PriceStanding::Open,
+            effective_from: from,
+            effective_to: to,
+        }
+    }
+
+    fn reason(result: Result<(), RuleError>) -> Option<R> {
+        result.err().and_then(|e| e.reason)
+    }
+
+    /// A price sells only when it is open and in force on every asked day; its end day is the
+    /// first day it no longer sells.
+    #[test]
+    fn a_price_sells_only_when_open_and_in_force_on_every_day() {
+        let (today, later) = (date!(2026 - 10 - 01), date!(2026 - 10 - 05));
+        assert!(validate_price_on_sale(&open(today, None), &[today, later]).is_ok());
+        assert!(
+            validate_price_on_sale(&open(today, Some(date!(2026 - 10 - 06))), &[today, later])
+                .is_ok()
+        );
+        assert_eq!(
+            reason(validate_price_on_sale(
+                &open(today, Some(later)),
+                &[today, later]
+            )),
+            Some(R::PriceClosed),
+            "ends on the later day"
+        );
+        assert_eq!(
+            reason(validate_price_on_sale(&open(later, None), &[today, later])),
+            Some(R::PriceClosed),
+            "starts after today"
+        );
+        let mut temporary = open(today, None);
+        temporary.standing = PriceStanding::Temporary;
+        assert_eq!(
+            reason(validate_price_on_sale(&temporary, &[today])),
+            Some(R::UnsupportedTerms)
+        );
+        let mut closed = open(today, None);
+        closed.standing = PriceStanding::Closed;
+        assert_eq!(
+            reason(validate_price_on_sale(&closed, &[today])),
+            Some(R::PriceClosed)
+        );
+    }
+
+    /// The book's market rule: the market's own shape first, then the book's currency.
+    #[test]
+    fn a_book_market_needs_a_well_formed_market_in_the_book_currency() {
+        let market = |currency: &str, region: Option<&str>| Market {
+            currency: currency.to_owned(),
+            region: region.map(str::to_owned),
+        };
+        assert!(validate_book_market("EUR", &market("EUR", Some("eu"))).is_ok());
+        assert!(validate_book_market("EUR", &market("EUR", None)).is_ok());
+        assert_eq!(
+            reason(validate_book_market("EUR", &market("USD", None))),
+            Some(R::CurrencyMismatch)
+        );
+        assert_eq!(
+            reason(validate_book_market("EUR", &market("EUR", Some(" ")))),
+            Some(R::MarketMismatch)
+        );
+        assert_eq!(
+            reason(validate_book_market("EUR", &market("eur", None))),
+            Some(R::CurrencyMismatch)
+        );
+    }
 }

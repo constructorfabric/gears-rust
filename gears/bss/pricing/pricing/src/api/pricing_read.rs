@@ -74,6 +74,34 @@ impl PricingReadProvider {
             }
         })
     }
+    /// [`Self::scope`] for many resources of one type at once (D-568): one scope per id of `ids`,
+    /// in order, decided in the enforcer's batch call ([`authz::access_scopes`]). The first
+    /// refusal fails the whole call, as it does when each id is asked alone.
+    pub(crate) async fn scopes(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        resource: &ResourceType,
+        ids: &[Uuid],
+    ) -> Result<Vec<AccessScope>, CanonicalError> {
+        authenticate(ctx)?;
+        authz::access_scopes(
+            &self.enforcer,
+            ctx,
+            resource,
+            actions::READ,
+            OwnerTenant(tenant),
+            ids,
+        )
+        .await
+        .map_err(|e| {
+            if resource.name() == resource_types::PRICE.name() {
+                pricing_reads::price_denied(e)
+            } else {
+                pricing_reads::plan_denied(e)
+            }
+        })
+    }
     /// The plan lists' gate (D-540, D-541): `plan:read` in the catalog's tenant with no resource
     /// id, the explicit tenant a hint the PDP constraints must contain. The scope it compiles
     /// narrows the storage read, so a plan the caller may not read is left out of the answer

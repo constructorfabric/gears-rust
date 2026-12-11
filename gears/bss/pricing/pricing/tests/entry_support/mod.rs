@@ -190,6 +190,73 @@ pub fn enforcer_for(tenant: Uuid) -> authz_resolver_sdk::PolicyEnforcer {
         every_subject: false,
     }))
 }
+/// How many decisions an enforcer from [`counting_enforcer_for`] asked the decision point:
+/// single evaluations, batch calls and the evaluations those batches carried.
+#[derive(Default)]
+pub struct PdpCalls {
+    pub single: std::sync::atomic::AtomicUsize,
+    pub batches: std::sync::atomic::AtomicUsize,
+    pub batch_items: std::sync::atomic::AtomicUsize,
+}
+impl PdpCalls {
+    /// `(single, batches, batch_items)` as counted so far.
+    pub fn counts(&self) -> (usize, usize, usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (
+            self.single.load(SeqCst),
+            self.batches.load(SeqCst),
+            self.batch_items.load(SeqCst),
+        )
+    }
+}
+/// [`enforcer_for`]'s policy, counting each call it answers in [`PdpCalls`].
+struct Counting {
+    inner: Resolver,
+    calls: Arc<PdpCalls>,
+}
+#[async_trait::async_trait]
+impl authz_resolver_sdk::AuthZResolverApi for Counting {
+    async fn evaluate(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        request: authz_resolver_sdk::EvaluationRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationResponse, toolkit_canonical_errors::CanonicalError>
+    {
+        self.calls
+            .single
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.evaluate(ctx, request).await
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, toolkit_canonical_errors::CanonicalError>
+    {
+        self.calls
+            .batches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.calls
+            .batch_items
+            .fetch_add(req.evaluations.len(), std::sync::atomic::Ordering::SeqCst);
+        // The inner policy answers each evaluation alone, so these are not counted as singles.
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(&self.inner, ctx, req).await
+    }
+}
+/// [`enforcer_for`] whose decision calls are counted in the returned [`PdpCalls`].
+pub fn counting_enforcer_for(tenant: Uuid) -> (authz_resolver_sdk::PolicyEnforcer, Arc<PdpCalls>) {
+    let calls = Arc::new(PdpCalls::default());
+    let enforcer = authz_resolver_sdk::PolicyEnforcer::new(Arc::new(Counting {
+        inner: Resolver {
+            tenant,
+            allow: true,
+            every_subject: false,
+        },
+        calls: calls.clone(),
+    }));
+    (enforcer, calls)
+}
 /// A migrated file-backed database whose every statement the returned recorder sees
 /// (toolkit-db `QueryRecorder`): provider, recorder, tenant and DSN. The migrations' own
 /// statements are cleared.

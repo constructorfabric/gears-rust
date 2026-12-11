@@ -487,7 +487,9 @@ async fn snapshot(
 /// Finish a snapshot: the matrix, then the tenant settings and each SKU version as pricing's
 /// system actor (D-424). `ctx` is the caller who already passed `plan:read`. It is not the
 /// Products subject. Called outside any transaction: the Settings Service's reader cannot answer
-/// inside one (D-557).
+/// inside one (D-557). A purchase assessment takes the same steps itself
+/// ([`resolve_matrix`], then [`project_inputs`]), reading the settings once per call and each SKU
+/// version once per distinct SKU and day (D-568).
 pub async fn finish(
     state: &AuthoringState,
     stored: &mut ReadSnapshot,
@@ -497,20 +499,45 @@ pub async fn finish(
     item: Option<Uuid>,
     pins: &[Pin],
 ) -> Result<(), CanonicalError> {
-    stored.resolved = resolve::matrix(&stored.context, date, pins)
-        .map_err(|e| plan_invalid("pins", e.code))?
-        .into_iter()
-        .filter(|r| item.is_none_or(|id| r.item_id == id))
-        .collect();
+    resolve_matrix(stored, date, item, pins)?;
     let settings = state.tenant_settings(tenant).await?;
     // @cpt-begin:cpt-cf-bss-pricing-flow-read-contract-events:p1:inst-read-contract-events-flow-4
-    stored.versions = versions_as_of(
+    let versions = versions_as_of(
         &state.hub,
         tenant,
         stored.resolved.iter().map(|r| r.sku_id),
         date,
     )
     .await?;
+    project_inputs(stored, versions, &settings.defaults);
+    // @cpt-end:cpt-cf-bss-pricing-flow-read-contract-events:p1:inst-read-contract-events-flow-4
+    Ok(())
+}
+/// The first step of [`finish`]: the snapshot's price matrix on `date`, narrowed to `item` when
+/// one is named.
+/// # Errors
+/// 400 on `pins` when the matrix refuses the pins.
+pub fn resolve_matrix(
+    stored: &mut ReadSnapshot,
+    date: Date,
+    item: Option<Uuid>,
+    pins: &[Pin],
+) -> Result<(), CanonicalError> {
+    stored.resolved = resolve::matrix(&stored.context, date, pins)
+        .map_err(|e| plan_invalid("pins", e.code))?
+        .into_iter()
+        .filter(|r| item.is_none_or(|id| r.item_id == id))
+        .collect();
+    Ok(())
+}
+/// The last step of [`finish`]: the SKU versions the matrix's SKUs read as of its date, and each
+/// resolved item's invoice inputs from its entry, its SKU version and the tenant `defaults`.
+pub fn project_inputs(
+    stored: &mut ReadSnapshot,
+    versions: BTreeMap<Uuid, SkuVersion>,
+    defaults: &resolve::TenantDefaults,
+) {
+    stored.versions = versions;
     stored.inputs = stored
         .resolved
         .iter()
@@ -527,12 +554,10 @@ pub async fn finish(
                 resolve::invoice_inputs(
                     entry_override,
                     stored.versions.get(&item.sku_id),
-                    &settings.defaults,
+                    defaults,
                     item.charge_kind,
                 ),
             )
         })
         .collect();
-    // @cpt-end:cpt-cf-bss-pricing-flow-read-contract-events:p1:inst-read-contract-events-flow-4
-    Ok(())
 }
