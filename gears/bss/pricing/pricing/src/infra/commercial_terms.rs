@@ -1,4 +1,5 @@
 //! Shared authorized commercial boundary over immutable versioned receipts.
+mod assess;
 mod check;
 pub mod errors;
 mod fulfilment;
@@ -14,6 +15,7 @@ use crate::{
 };
 use authz_resolver_sdk::PolicyEnforcer;
 use bss_pricing_sdk::acceptance::{AcceptanceQuery, AcceptanceReceipt, CommercialReason};
+use bss_pricing_sdk::assessment::HoldPolicy;
 use std::sync::Arc;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::secure::AccessScope;
@@ -118,5 +120,30 @@ impl CommercialTermsService {
                 .map_err(errors::storage)?
                 .ok_or_else(|| CanonicalError::from(CommercialReason::ReceiptNotFound))?;
         wire::decode_acceptance(&row.receipt_json).map_err(errors::storage)
+    }
+    /// The deployment's seller hold policy (D-559). It is configuration, not catalog data, so
+    /// the gate is the collection-level `plan:read` in the caller's own tenant, with no resource
+    /// id: a caller who may read its catalog may read the policy its holds will follow. Nothing
+    /// is stored or written.
+    pub async fn hold_policy(&self, ctx: &SecurityContext) -> Result<HoldPolicy, CanonicalError> {
+        if !crate::api::rest::authoring::support::authenticated(ctx) {
+            return Err(CanonicalError::unauthenticated()
+                .with_reason("AUTHENTICATION_REQUIRED")
+                .create());
+        }
+        authz::access_scope(
+            &self.enforcer,
+            ctx,
+            &resource_types::PLAN,
+            actions::READ,
+            Some(OwnerTenant(ctx.subject_tenant_id())),
+            None,
+        )
+        .await
+        .map_err(errors::authorization)?;
+        Ok(HoldPolicy {
+            version: self.policy.version.get(),
+            duration_seconds: self.policy.duration_seconds.get(),
+        })
     }
 }

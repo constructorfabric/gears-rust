@@ -149,7 +149,13 @@ pub async fn list_page(
             has_more: page.has_more,
         })
         .collect();
-    let mut merged = merge::merge(prepared.order, prepared.limit, &prepared.keys, views);
+    let mut merged = merge::merge(
+        prepared.sort,
+        prepared.order,
+        prepared.limit,
+        &prepared.keys,
+        views,
+    );
     // A forbidden source can become readable again on a continuation. Preserve its
     // last returned unit so restoring the grant cannot replay an earlier page.
     for source in &sources {
@@ -166,6 +172,7 @@ pub async fn list_page(
         .collect();
     let next_cursor = if merged.has_more {
         Some(cursor::encode(
+            prepared.sort,
             prepared.order,
             &prepared.hash,
             &merged.keys,
@@ -360,6 +367,7 @@ async fn ask_page(
     };
     let query = SourcePageQuery {
         narrowing: prepared.narrowing.clone(),
+        sort: prepared.sort,
         order: prepared.order,
         limit: prepared.limit,
         after,

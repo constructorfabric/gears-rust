@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use bss_approvals_sdk::{InboxUnit, Order, SortKey};
+use bss_approvals_sdk::{InboxUnit, Order, SortField, SortKey};
 
 use super::merge::{self, SourceAnswer};
 use crate::test_support::{self, page_after};
@@ -18,12 +18,25 @@ fn page(
     limit: u32,
     keys: &BTreeMap<String, Option<SortKey>>,
 ) -> merge::MergedPage {
+    page_in(names, catalog, SortField::SubmittedAt, order, limit, keys)
+}
+
+/// One merged round in `sort` and `order`, each source answering its keyset page after its key.
+fn page_in(
+    names: &[&str],
+    catalog: &HashMap<&str, Vec<InboxUnit>>,
+    sort: SortField,
+    order: Order,
+    limit: u32,
+    keys: &BTreeMap<String, Option<SortKey>>,
+) -> merge::MergedPage {
     let pages: Vec<SourceAnswer> = names
         .iter()
         .map(|name| {
             let after = keys.get(*name).copied().flatten();
             let (units, has_more) = page_after(
                 catalog.get(name).map_or(&[], Vec::as_slice),
+                sort,
                 order,
                 limit,
                 after,
@@ -35,7 +48,7 @@ fn page(
             }
         })
         .collect();
-    merge::merge(order, limit, keys, pages)
+    merge::merge(sort, order, limit, keys, pages)
 }
 
 fn walk(
@@ -44,10 +57,22 @@ fn walk(
     order: Order,
     limit: u32,
 ) -> Vec<u128> {
+    walk_in(names, catalog, SortField::SubmittedAt, order, limit)
+}
+
+/// Every page of a walk in `sort` and `order`, each continuation after the keys the last page
+/// left.
+fn walk_in(
+    names: &[&str],
+    catalog: &HashMap<&str, Vec<InboxUnit>>,
+    sort: SortField,
+    order: Order,
+    limit: u32,
+) -> Vec<u128> {
     let mut keys = BTreeMap::new();
     let mut out = Vec::new();
     for _ in 0..100 {
-        let merged = page(names, catalog, order, limit, &keys);
+        let merged = page_in(names, catalog, sort, order, limit, &keys);
         assert!(
             !merged.units.is_empty() || !merged.has_more,
             "a cursor that takes nothing must not continue"
@@ -232,4 +257,146 @@ fn every_unit_appears_once_for_limit_1_2_and_50() {
             assert_eq!(seen, expected, "{order:?} {limit}");
         }
     }
+}
+
+/// `(source, submitted_at secs, id, escalates_at secs)`: one unit of a source catalog.
+type EscalatingRow<'a> = (&'a str, i64, u128, Option<i64>);
+
+/// The rows as source catalogs.
+fn escalating<'a>(rows: &'a [EscalatingRow<'a>]) -> HashMap<&'a str, Vec<InboxUnit>> {
+    let mut out: HashMap<&str, Vec<InboxUnit>> = HashMap::new();
+    for (name, secs, id, escalates) in rows {
+        let mut unit = test_support::unit(name, *secs, *id);
+        unit.escalates_at = escalates.map(test_support::at);
+        out.entry(*name).or_default().push(unit);
+    }
+    out
+}
+
+#[test]
+fn escalates_at_orders_by_escalation_then_submission_then_id() {
+    // Ids 1..=3 escalate (3 and 2 at the same instant, so `submitted_at` decides between them);
+    // 4 and 5 never do.
+    let rows = escalating(&[
+        ("a", 10, 1, Some(300)),
+        ("a", 20, 2, Some(100)),
+        ("a", 30, 3, Some(100)),
+        ("a", 40, 4, None),
+        ("a", 50, 5, None),
+    ]);
+    assert_eq!(
+        walk_in(&["a"], &rows, SortField::EscalatesAt, Order::Asc, 10),
+        vec![2, 3, 1, 4, 5]
+    );
+    assert_eq!(
+        walk_in(&["a"], &rows, SortField::EscalatesAt, Order::Desc, 10),
+        vec![1, 3, 2, 5, 4]
+    );
+}
+
+#[test]
+fn a_null_escalates_at_is_last_in_both_directions() {
+    // The units that never escalate are the oldest and the newest submitted: neither end of the
+    // submitted order pulls them ahead of a unit that escalates.
+    let rows = escalating(&[
+        ("a", 1, 1, None),
+        ("a", 5, 2, Some(50)),
+        ("a", 6, 3, Some(60)),
+        ("a", 9, 4, None),
+    ]);
+    // The whole walk is pinned, every unit exactly once: the units that escalate by
+    // `escalates_at`, then the null group by `(submitted_at, id)`, both in the asked direction.
+    // A page of one and a page that takes everything walk the same order.
+    for limit in [1, 50] {
+        assert_eq!(
+            walk_in(&["a"], &rows, SortField::EscalatesAt, Order::Asc, limit),
+            vec![2, 3, 1, 4],
+            "asc {limit}"
+        );
+        assert_eq!(
+            walk_in(&["a"], &rows, SortField::EscalatesAt, Order::Desc, limit),
+            vec![3, 2, 4, 1],
+            "desc {limit}"
+        );
+    }
+}
+
+#[test]
+fn escalates_at_merges_mixed_sources_and_one_without_escalation() {
+    // `orders` escalates; `pricing` has no escalation, so all its keys are null and its page is
+    // its submitted order, which the null group keeps.
+    let rows = escalating(&[
+        ("orders", 30, 1, Some(500)),
+        ("orders", 10, 2, Some(200)),
+        ("orders", 20, 3, None),
+        ("pricing", 5, 4, None),
+        ("pricing", 25, 5, None),
+        ("products", 15, 6, Some(200)),
+    ]);
+    let names = ["orders", "pricing", "products"];
+    for limit in [1, 2, 50] {
+        assert_eq!(
+            walk_in(&names, &rows, SortField::EscalatesAt, Order::Asc, limit),
+            vec![2, 6, 1, 4, 3, 5],
+            "asc {limit}"
+        );
+        assert_eq!(
+            walk_in(&names, &rows, SortField::EscalatesAt, Order::Desc, limit),
+            vec![1, 6, 2, 5, 3, 4],
+            "desc {limit}"
+        );
+    }
+}
+
+#[test]
+fn an_escalates_at_page_continues_across_two_rounds_without_a_gap_or_a_repeat() {
+    let rows = escalating(&[
+        ("a", 1, 1, Some(40)),
+        ("a", 2, 2, None),
+        ("a", 3, 3, Some(10)),
+        ("b", 4, 4, Some(30)),
+        ("b", 5, 5, None),
+        ("b", 6, 6, Some(20)),
+    ]);
+    let names = ["a", "b"];
+    let first = page_in(
+        &names,
+        &rows,
+        SortField::EscalatesAt,
+        Order::Asc,
+        3,
+        &BTreeMap::new(),
+    );
+    assert_eq!(ids_of(&first.units), vec![3, 6, 4]);
+    assert!(first.has_more);
+    // Each source's key is the last unit taken from it, escalation included.
+    let a = first.keys["a"].expect("a moved");
+    assert_eq!(
+        (a.id.as_u128(), a.escalates_at),
+        (3, Some(test_support::at(10)))
+    );
+    let b = first.keys["b"].expect("b moved");
+    assert_eq!(
+        (b.id.as_u128(), b.escalates_at),
+        (4, Some(test_support::at(30)))
+    );
+    let second = page_in(
+        &names,
+        &rows,
+        SortField::EscalatesAt,
+        Order::Asc,
+        3,
+        &first.keys,
+    );
+    assert_eq!(ids_of(&second.units), vec![1, 2, 5]);
+    assert!(!second.has_more);
+}
+
+#[test]
+fn submitted_at_ignores_escalates_at() {
+    let rows = escalating(&[("a", 1, 1, None), ("a", 2, 2, Some(1)), ("b", 3, 3, None)]);
+    assert_eq!(
+        walk_in(&["a", "b"], &rows, SortField::SubmittedAt, Order::Asc, 1),
+        vec![1, 2, 3]
+    );
 }

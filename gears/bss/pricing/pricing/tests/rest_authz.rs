@@ -200,7 +200,8 @@ fn the_authentication_and_authz_parsers_have_positive_controls() {
     // D-501 adds the shared authorization gate of the three PricingReadV1 point reads, and D-540
     // the gate the published plan list shares with the plan labels read (D-541); it names no
     // resource.
-    // D-506 adds the shared commercial service gate (four SDK methods).
+    // D-506 adds the shared commercial service gate (four SDK methods), and D-559 the seller
+    // hold-policy read's collection-level `plan:read`.
     // Both needles are also the approvals inbox's source, whose page and counts judge the caller
     // as the list and the counts doors do, once, in one helper (D-490); its card and votes call
     // the doors. The source's page also authenticates once more before it asks its read grant and
@@ -209,7 +210,7 @@ fn the_authentication_and_authz_parsers_have_positive_controls() {
     // 60 ask the PDP.
     for (needle, routes, more) in [
         ("require_authenticated(", 61, 3),
-        ("authz::access_scope(", 60, 6),
+        ("authz::access_scope(", 60, 7),
     ] {
         assert_eq!(census::count_in_functions(census::CONTROL, needle), 2);
         assert_eq!(census::production_count(needle), routes + more, "{needle}");

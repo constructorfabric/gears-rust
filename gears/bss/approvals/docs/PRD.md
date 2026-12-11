@@ -1,5 +1,5 @@
 Created:  2026-10-01 by Virtuozzo International GmbH
-Updated:  2026-10-01 by Virtuozzo International GmbH
+Updated:  2026-12-04 by Virtuozzo International GmbH
 
 # PRD — BSS Approvals Inbox
 
@@ -70,7 +70,8 @@ The inbox runs in the same process as the gears it reads. It has no database of 
 
 ### 4.1 In Scope
 
-- One list, ordered by submission time and then by unit id, paged with a cursor.
+- One list, ordered by submission time and then by unit id, or by when a unit escalates (AP-D-12), paged with a cursor.
+- Free-text search over the units' snapshots, in the list and in the count (AP-D-12).
 - One count of that same narrowing, summed over the readable sources.
 - One card, resolved to the single gear that holds the unit.
 - Approve, reject and withdraw, forwarded to that gear's own vote door without rewriting the answer.
@@ -92,7 +93,13 @@ The inbox MUST serve one paged list, one count and one card of approval units, a
 
 The configured source names are non-blank and unique. A duplicate or a blank name fails the boot. A source's counts name only the closed kind set: a kind that is absent is zero, and a kind field outside the set does not decode.
 
-The list orders by `submitted_at` as an instant and then by the unit id, in the same direction, newest first when the caller omits the order. A continuation uses the cursor's order. A gear the caller may not read is omitted and named forbidden. A gear that does not answer is omitted and named unavailable; the list and the counts still answer the gears that did, and fail only when every gear is down or every gear forbids the caller (AP-D-5). A continuation does not resume a gear the cursor recorded as down. The count includes only the readable sources.
+The list orders by `submitted_at` as an instant and then by the unit id, in the same direction, newest first when the caller omits the order. On request it orders by `escalates_at`, then `submitted_at`, then the unit id, all in the asked direction, with every unit that has no `escalates_at` last in both directions (AP-D-12). A continuation uses the cursor's order and sort.
+
+Each unit carries `escalates_at`: when it escalates if it is still undecided then, or null when its gear has no escalation or the escalation clock is paused. Pricing and products have no escalation and answer null.
+
+The list and the count take `q`, a free-text search: a unit is kept when the text occurs, case-insensitively, in a string value of its snapshot. The text is trimmed, a blank one is absent, and one longer than 200 characters is refused. Each gear filters its own units, so the list and the count keep the same units. Submitter and voter names are not searched (AP-D-12).
+
+A gear the caller may not read is omitted and named forbidden. A gear that does not answer is omitted and named unavailable; the list and the counts still answer the gears that did, and fail only when every gear is down or every gear forbids the caller (AP-D-5). A continuation does not resume a gear the cursor recorded as down. The count includes only the readable sources.
 
 The card asks every configured source. One hit wins. Two hits are an error naming both. A vote is that gear's own answer: status, headers and body, unchanged. The caller sends `Idempotency-Key` on approve, reject and withdraw; the inbox never mints one (AP-D-6).
 
@@ -106,7 +113,7 @@ The inbox MUST NOT own a database table and MUST NOT open a database connection.
 
 ## 7. Public Library Interfaces
 
-The source port is the SDK crate `cf-gears-bss-approvals-sdk`. A gear registers `ApprovalSourceV1` in ClientHub under its own scope. The port's methods are `page`, `counts`, `get` and one `vote`.
+The source port is the SDK crate `cf-gears-bss-approvals-sdk`. A gear registers `ApprovalSourceV1` in ClientHub under its own scope. The port's methods are `page`, `counts`, `get` and one `vote`. A page is asked with a narrowing (which carries `q`), a sort (`SortField`) and a direction; the SDK's `SortKey::cmp_in` is the order a page keeps.
 
 ## 8. Use Cases
 
@@ -117,6 +124,8 @@ The approver opens one unit and votes. The inbox finds the single source that ho
 ## 9. Acceptance Criteria
 
 - A walk of a mixed set of units, in either order, returns every unit once.
+- A walk by `escalates_at`, in either direction, puts every unit without one last and, while no unit's `escalates_at` changes during the walk, returns every unit once. A unit whose `escalates_at` changes mid-walk (decided, paused, re-armed) may be repeated or skipped, so a client de-duplicates by id.
+- A search keeps the same units in the list and in the count, and a continuation that drops or changes the search is refused.
 - A forbidden source is named and contributes nothing. A source that does not answer is named unavailable and contributes nothing; the read fails only when every source is down.
 - The card distinguishes one holder, two holders, a refusal, an unavailable source and a miss.
 - A vote forwarded through the inbox is byte-for-byte the owning door's answer.
@@ -131,6 +140,7 @@ The approver opens one unit and votes. The inbox finds the single source that ho
 ## 11. Assumptions
 
 - The caller compares submission times as instants, and unit ids in lower-case hex order. The inbox uses that same order.
+- A gear that serves `escalates_at` pages by `(escalates_at, submitted_at, id)` with a null last; a gear without escalation answers null on every unit and pages by `(submitted_at, id)`, which is the same order.
 - A source applies the keyset with its own list door. The inbox does not issue a second predicate.
 - Stored instants are whole microseconds, so an instant compare across gears is exact.
 

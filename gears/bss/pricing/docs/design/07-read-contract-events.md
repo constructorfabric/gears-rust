@@ -302,10 +302,12 @@ commercial endpoint or partially implemented success response is introduced by p
 
 ### Commercial provider boundary — Task 5b (D-506)
 
-ClientHub now registers three independent SDK capabilities. PricingReadV1 keeps the reads
-(resolve, price, current_revision, published_plans, plan_labels) and no write. SellabilityProvider and PricingAcceptanceProvider share one
+ClientHub registers independent SDK capabilities. PricingReadV1 keeps the reads
+(resolve, price, current_revision, published_plans, plan_labels) and no write. PricingAssessmentProvider
+shares the same CommercialTermsService and adds the non-binding assessment (D-558); the service also
+answers the hold-policy read (D-559). SellabilityProvider and PricingAcceptanceProvider share one
 CommercialTermsService with AuthoringState, PolicyEnforcer, Clock and SellerHoldPolicy. Explicit
-Contract IR marks check/hold IdempotentWrite; every other C01 method is SafeRead.
+Contract IR marks check/hold IdempotentWrite; every other C01 method, `PricingAssessmentV1::assess` included, is SafeRead.
 
 | Method | PDP resource/action | Current delivery |
 | --- | --- | --- |
@@ -313,6 +315,8 @@ Contract IR marks check/hold IdempotentWrite; every other C01 method is SafeRead
 | SellabilityV1::check_fulfilment | acceptance:read, receipt id | Fresh original-binding eligibility (D-508) |
 | PricingAcceptanceV1::acceptance | acceptance:read, receipt id | Stored immutable receipt read |
 | PricingAcceptanceV1::hold | acceptance:hold, receipt id | Atomic frozen first hold and command replay (D-508) |
+| PricingAssessmentV1::assess | plan:read on each revision, price:read on each distinct selected binding's price | Read-only unit transaction over at most `ASSESSMENT_LINES_MAX` lines; no acceptance, command or audit row, no revision catch-up; a dependency's fault on one line leaves that line's dependent predicates unevaluable (D-558) |
+| PricingAssessmentV1::hold_policy | plan:read, collection in the caller's tenant | The configured `seller_hold_policy`; no storage access (D-559) |
 
 The resource label is `gts.cf.bss.pricing.acceptance.v1~`. SecurityContext supplies caller identity;
 CommandMeta has only an idempotency key. The requested seller/catalog must belong to the PDP scope,
