@@ -229,16 +229,17 @@ pub struct ClientCredentialsRequest {
     #[schema(value_type = Option<Vec<String>>, min_items = 1)]
     pub scopes: Option<ScopeSet>,
     /// Obtain a new token, bypassing caches (subject to the SDK's S2S backoff).
-    /// [`Self::replace_token_sha256`] takes precedence over this flag.
+    /// [`Self::replace_if_token_sha256`] takes precedence over this flag.
     #[serde(default)]
     #[schema(default = false)]
     pub fresh: bool,
-    /// Compare-and-refresh: "issue a new token if this one is still current".
-    /// The digest of the token to replace (one a downstream service rejected,
-    /// or the one the SDK is renewing): a distinct live token is returned when
-    /// one is held, otherwise one is issued (the `IdP` may return identical
-    /// bytes). Takes precedence over [`Self::fresh`]; not part of any cache
-    /// key; never logged.
+    /// SHA-256 of the bearer the caller wants to replace. For the same credentials
+    /// and scopes, reuse a live cached token if its digest differs. Otherwise
+    /// attempt issuance.
+    ///
+    /// The SDK's S2S backoff applies. This condition takes precedence over
+    /// [`Self::fresh`]. The `IdP` may issue identical token bytes. The digest is
+    /// excluded from the cache key and must never appear in diagnostics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(
         value_type = Option<String>,
@@ -246,7 +247,7 @@ pub struct ClientCredentialsRequest {
         max_length = 43,
         pattern = "^[A-Za-z0-9_-]{43}$"
     )]
-    pub replace_token_sha256: Option<TokenSha256>,
+    pub replace_if_token_sha256: Option<TokenSha256>,
 }
 
 impl ClientCredentialsRequest {
@@ -258,7 +259,7 @@ impl ClientCredentialsRequest {
             client_secret: client_secret.into(),
             scopes: None,
             fresh: false,
-            replace_token_sha256: None,
+            replace_if_token_sha256: None,
         }
     }
 
@@ -282,7 +283,7 @@ impl ClientCredentialsRequest {
     /// exact bytes of `token`, never the token.
     #[must_use]
     pub fn replacing(mut self, token: &SecretString) -> Self {
-        self.replace_token_sha256 = Some(TokenSha256::of(token.expose_secret()));
+        self.replace_if_token_sha256 = Some(TokenSha256::of(token.expose_secret()));
         self
     }
 }
@@ -294,7 +295,7 @@ impl fmt::Debug for ClientCredentialsRequest {
             .field("client_secret", &self.client_secret)
             .field("scopes", &self.scopes)
             .field("fresh", &self.fresh)
-            .field("replace_token_sha256", &self.replace_token_sha256)
+            .field("replace_if_token_sha256", &self.replace_if_token_sha256)
             .finish_non_exhaustive()
     }
 }
@@ -313,7 +314,7 @@ impl fmt::Debug for ClientCredentialsRequest {
 /// operation (introspection, a token endpoint) then runs on every in-process
 /// call. A plugin that caches returns the *remaining* lifetime on a hit,
 /// bypasses its cache for `fresh`, and applies compare-and-refresh for
-/// [`ClientCredentialsRequest::replace_token_sha256`]. Renewal ahead of expiry
+/// [`ClientCredentialsRequest::replace_if_token_sha256`]. Renewal ahead of expiry
 /// is the SDK's job; a plugin needs no background work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "ReadCachePolicy", into = "WireCachePolicy")]

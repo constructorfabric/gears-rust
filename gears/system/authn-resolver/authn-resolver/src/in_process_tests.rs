@@ -1,4 +1,4 @@
-//! In-process integration (Task 2): the resolver gear and a plugin gear on one Hub, reached
+//! In-process integration: the resolver gear and a plugin gear on one Hub, reached
 //! the way consumers reach them — `dyn AuthNResolverApi` and the published
 //! `DynBearerAuthenticator` — with the real static plugin, and with the SDK mock as the
 //! selected backend where a call has to be observed.

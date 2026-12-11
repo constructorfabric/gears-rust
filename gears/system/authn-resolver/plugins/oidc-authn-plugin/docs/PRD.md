@@ -273,7 +273,7 @@ The plugin MUST implement OAuth2 `client_credentials` grant (RFC 6749 §4.4) to 
 
 - [x] `p2` - **ID**: `cpt-cf-authn-plugin-fr-s2s-caching`
 
-The plugin MUST store only validated S2S tokens, keyed by `(client_id, normalized_scopes, credential_fingerprint)`, until the earliest of the OAuth `expires_in`, the JWT `exp` and `s2s_oauth.token_cache.ttl`; plain calls are served from any live entry (renewal ahead of expiry is the SDK's background refresh). A request carrying `replace_token_sha256` gets a live entry whose token digest differs; an equal digest or no live entry issues one replacement shared by concurrent requests. A failed issuance MUST NOT hand out the old token: an error keeps the entry and is returned, and a rejection removes exactly the entry it would have replaced.
+The plugin MUST store only validated S2S tokens, keyed by `(client_id, normalized_scopes, credential_fingerprint)`, until the earliest of the OAuth `expires_in`, the JWT `exp` and `s2s_oauth.token_cache.ttl`; plain calls are served from any live entry (renewal ahead of expiry is the SDK's background refresh). A request carrying `replace_if_token_sha256` gets a live entry whose token digest differs; an equal digest or no live entry issues one replacement shared by concurrent requests. A failed issuance MUST NOT hand out the old token: an error keeps the entry and is returned, and a rejection removes exactly the entry it would have replaced.
 
 `normalized_scopes` is the requested `ScopeSet` in canonical form (deduplicated, sorted). Absent `scopes` requests the IdP's default scopes and is its own key; an explicit empty set and a blank or whitespace-bearing scope item are invalid input, refused before the plugin.
 

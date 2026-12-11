@@ -3,7 +3,7 @@
     reason = "a failed expectation in the helpers is the test failing"
 )]
 //! The settings-service `#[toolkit::consumes]` declaration for the `AuthN`
-//! resolver (SPEC §6.2, todo Task 3 step 8).
+//! resolver (authn-resolver DESIGN §3.4).
 //!
 //! The runtime replays each linked `ConsumerRegistration` after `init`: a
 //! `Local` outcome is marked readiness-resolved, a `Remote` one gates

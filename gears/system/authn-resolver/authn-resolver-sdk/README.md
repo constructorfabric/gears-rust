@@ -84,7 +84,7 @@ only its category and `retry_after`, so nothing a peer wrote reaches the caller 
   not stored.
 - **Background refresh by digest.** The first call past a jittered 70–80% point of the reuse
   lifetime starts a background call that sends the SHA-256 digest of the token it holds
-  (`replace_token_sha256`): a plugin cache that already holds a newer token returns it, one that
+  (`replace_if_token_sha256`): a plugin cache that already holds a newer token returns it, one that
   still holds the same token issues one replacement shared by every consumer of that resolver
   replica, and a plugin without a cache issues. Callers keep the current token meanwhile. If
   the call returns the same token, or no later usable deadline, its policy applies first, then
@@ -137,7 +137,10 @@ gears:
           require_tls: true
 ```
 
-The client then refuses an `http://` endpoint before sending anything.
+The client then refuses an `http://` endpoint before sending anything. The fixed-endpoint
+`AuthNResolverApiRestClient` takes the same `require_tls` in its `ClientConfig`. In production,
+every consumer of a remote resolver sets it, unless a mesh authenticates both peers, encrypts the
+hop and blocks direct access to the resolver's port.
 
 ## Authenticating a token
 
@@ -190,7 +193,8 @@ let ctx = match outcome {
 ### `fresh`
 
 `AuthenticationRequest::new(token).with_fresh(true)` re-runs the validation, bypassing result
-reuse in the SDK and the plugin — for checks that must not use a reused result, such as step-up.
+reuse in the SDK and the plugin — for checks that must not use a reused result. It does not prove
+a recent login or a stronger authentication method: step-up belongs to the IdP and the application.
 It is not an online revocation check: a plugin that validates JWTs locally still accepts a token
 until its `exp`. Caching changes how long a *result* is reused; revocation depends on the
 token's own lifetime and the IdP.
@@ -209,7 +213,7 @@ Rejected credentials are `Ok(ClientCredentialsOutcome::Rejected)` (`InvalidClien
   returns its configured token. It does not promise a different token.
 - `.replacing(&token)` asks for a replacement of a token a downstream service refused
   (compare-and-refresh). Only the SHA-256 digest of the token travels
-  (`replace_token_sha256`, 43 base64url characters): a different live token if one is held,
+  (`replace_if_token_sha256`, 43 base64url characters): a different live token if one is held,
   otherwise an issuance. It takes precedence over `fresh`.
 
 A gear acting as itself uses `ServiceCredentials` and asks for a context every time it needs one,
@@ -315,7 +319,7 @@ hub.register::<dyn AuthNResolverApi>(mock.clone());
 
 // … exercise the consumer …
 assert_eq!(mock.authenticate_call_count(), 1);
-assert!(mock.exchange_calls()[0].replace_token_sha256.is_none());
+assert!(mock.exchange_calls()[0].replace_if_token_sha256.is_none());
 ```
 
 `authenticate_returns` / `exchange_returns` answer every call the same way; `on_authenticate` /
@@ -360,7 +364,7 @@ The plugin decides how long a result may be reused (`CachePolicy::NoStore` or
 `CachePolicy::MaxAge`): the policy is permission for the SDK to reuse it, whether or not the
 plugin stores it. A plugin may cache and need not; one without a cache runs the operation on
 every call that reaches it (in-process callers have no SDK cache). A plugin that caches returns
-the remaining lifetime on a hit, bypasses its cache for `fresh`, and for `replace_token_sha256`
+the remaining lifetime on a hit, bypasses its cache for `fresh`, and for `replace_if_token_sha256`
 returns a live token whose digest differs or issues one replacement. Renewal ahead of expiry is
 the SDK's job; a plugin needs no background work.
 Its errors are normalised by the resolver: only `InvalidArgument`, `Unimplemented`,

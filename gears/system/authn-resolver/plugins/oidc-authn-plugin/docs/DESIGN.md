@@ -261,7 +261,7 @@ Legacy system integration is handled through the pluggable AuthN Resolver plugin
 |--------|-------------|--------|
 | `AuthenticationResult` | A successful authentication: the validated identity (`WireSecurityContext`), an optional `access_token`, and the `CachePolicy` saying how long it may be reused. `AuthenticationOutcome` is `Authenticated(AuthenticationResult)` or `Rejected(Rejection)`. | `authn-resolver-sdk` models |
 | `SecurityContext` | Platform-wide identity context: `subject_id`, `subject_type`, `subject_tenant_id`, `token_scopes`, `bearer_token`. Built by the AuthN plugin, consumed by all downstream gears. | `toolkit-security` |
-| `ClientCredentialsRequest` | Request to exchange OAuth2 client credentials for an access token and its `SecurityContext`. Contains `client_id`, `client_secret` (secret), optional `scopes` (`ScopeSet`), `fresh`, and an optional `replace_token_sha256` (the SHA-256 digest of a token to replace: compare-and-refresh). `ClientCredentialsOutcome` is `Issued(ClientCredentialsResult)` or `Rejected(Rejection)`. | `authn-resolver-sdk` models |
+| `ClientCredentialsRequest` | Request to exchange OAuth2 client credentials for an access token and its `SecurityContext`. Contains `client_id`, `client_secret` (secret), optional `scopes` (`ScopeSet`), `fresh`, and an optional `replace_if_token_sha256` (the SHA-256 digest of a token to replace: compare-and-refresh). `ClientCredentialsOutcome` is `Issued(ClientCredentialsResult)` or `Rejected(Rejection)`. | `authn-resolver-sdk` models |
 | `Rejection` | A refused credential: `RejectionReason` `invalid`, `expired`, `invalid_client`, `invalid_scope`, `unauthorized_client` (`unknown` for a reason added later). An answer, not an error. | `authn-resolver-sdk` error |
 
 **Relationships**:
@@ -356,9 +356,10 @@ Provides local JWT validation without per-request IdP network calls. This is the
 - Decode JWT header (unverified) to extract `iss` and `kid`
 - Verify issuer against configured trusted issuers allowlist
 - Lookup JWKS from cache (fetch from IdP via OIDC Discovery on miss)
-- Find signing key by `kid` (refresh JWKS on unknown `kid` for key rotation)
+- Enforce the issuer's JOSE `typ`, when the matched entry pins one
+- Find signing key by `kid` and algorithm (refresh JWKS on unknown `kid` for key rotation)
 - Verify JWT signature (RS256/ES256)
-- Validate `exp`, `aud`, `iss` claims
+- Validate `iss`, `exp`, `nbf`, `iat` and `aud` claims
 - Validate required custom claims are present (e.g., `tenant_id`)
 - Delegate claim extraction to Claim Mapper
 
@@ -377,9 +378,9 @@ Does not perform opaque token introspection. Does not evaluate authorization pol
 |-----------|------|---------|-------------|
 | `jwt.supported_algorithms` | string[] | `["RS256", "ES256"]` | Supported JWT signing algorithms. `none` is never accepted — configuration validation rejects it even if explicitly listed. |
 | `jwt.authenticate_result_cache_ttl` | duration | `30s` | How long a successful `authenticate` result may be reused (reported as `CachePolicy::MaxAge`, never past the token's `exp`). At most `300s`; `0s` reports `no-store`. Reuse does not extend a token's validity: revocation before `exp` is up to the IdP. |
-| `jwt.clock_skew_leeway` | duration | `60s` | Maximum clock skew tolerance for `exp` and `iat` claim validation. Allows tokens to be accepted up to this duration past expiry to account for clock drift between the IdP and the platform. |
-| `jwt.require_audience` | boolean | `false` | Whether `aud` claim is required. When `false`, missing `aud` passes; when `true`, missing `aud` → `Rejected(invalid)`. |
-| `jwt.expected_audience` | string[] | — | Accepted audience values. Supports `*` as a substring wildcard (e.g., `https://*.example.com`). No other wildcards (`?`, `**`) are supported. If present and JWT has `aud`, at least one `aud` value must match at least one pattern. |
+| `jwt.clock_skew_leeway` | duration | `60s` | Tolerated clock drift between the IdP and the platform. A token whose `nbf` or `iat` lies up to this far in the future is accepted. A token past its `exp` is `Rejected(expired)` even inside the leeway: the leeway only keeps the signature check from failing first. At most `300s`; a trusted issuer entry may override it. |
+| `jwt.require_audience` | boolean | `false` | Whether `aud` claim is required. When `false`, missing `aud` passes; when `true`, missing `aud` → `Rejected(invalid)`. A trusted issuer entry with its own `expected_audience` requires `aud` for that issuer regardless. The plugin logs a warning at startup when neither `require_audience` nor `expected_audience` is set. Production deployments should require an audience (epic #6433). |
+| `jwt.expected_audience` | string[] | — | Accepted audience values. Supports `*` as a substring wildcard (e.g., `https://*.example.com`). No other wildcards (`?`, `**`) are supported. If present and JWT has `aud`, at least one `aud` value must match at least one pattern; non-string entries of an `aud` array are ignored. A trusted issuer entry may override the list. |
 | `jwt.trusted_issuers` | array | — | Ordered trusted issuer entries. Entries are evaluated top-to-bottom, and the first match wins. Each entry must define exactly one of `issuer` or `issuer_pattern`, and optional `discovery_url`. If `discovery_url` is omitted, the matched token `iss` value is used as the discovery base URL. If `discovery_url` contains `{issuer}`, the placeholder is replaced with the actual `iss` value from the token after the entry is matched. |
 
 **Trusted issuer entry format**:
@@ -392,11 +393,15 @@ trusted_issuers:
   - issuer: "https://idp.corp.example.com"
 ```
 
+An entry may also override, for the issuers it matches, `expected_audience` (then `aud` is required for them), `jose_typ` (the required JOSE `typ` header, compared case-insensitively; `typ` is not checked when absent) and `clock_skew_leeway_secs` (at most 300).
+
+> **Tenant ownership is not checked.** The plugin takes `subject_tenant_id` from a claim and does not verify that the issuer owns that tenant. With an `issuer_pattern` that matches one Keycloak realm per customer, an administrator of any matching realm can issue a token for another customer's tenant, and it passes. Use a pattern, or several exact issuers with separate administrators, only when the tenant claim is set by a mapper the platform controls and realm administrators cannot change, or when the platform administers every matching realm.
+
 **Operations**:
 
 | Operation | Input | Output | Key Behavior |
 |-----------|-------|--------|-------------|
-| `validate_jwt` | `bearer_token: string` | `AuthenticationResult` | 1. Reject non-JWT tokens (not three base64url segments). 2. Decode header and payload (unverified) to extract `alg` and `kid` from the header, `iss` from the payload. 3. Reject `alg: none` unconditionally. 4. Match `iss` against `jwt.trusted_issuers` in declaration order (`issuer` = exact match, `issuer_pattern` = regex match); the first matching entry wins. 5. Resolve the discovery base URL from the matched entry (`discovery_url` with `{issuer}` placeholder resolved if present, otherwise the actual token `iss`) and use it for OIDC Discovery on cache miss. 6. Find key by `kid` (refresh JWKS on unknown `kid` for key rotation). 7. Verify signature against configured `jwt.supported_algorithms`. 8. Validate `exp` (must be in future, accounting for `jwt.clock_skew_leeway`). 9. Validate `aud` per `jwt.require_audience` / `jwt.expected_audience` rules. 10. Validate `jwt.required_claims` present. 11. Delegate to Claim Mapper with `jwt.claim_mapping` → `SecurityContext`. |
+| `validate_jwt` | `bearer_token: string` | `AuthenticationResult` | 1. Reject non-JWT tokens (not three base64url segments). 2. Decode the header (unverified): `alg`, `kid`, `typ`. Reject an `alg` outside `jwt.supported_algorithms` (`none` is never accepted). 3. Read `iss` from the payload (unverified). 4. Match `iss` against `jwt.trusted_issuers` in declaration order (`issuer` = exact match, `issuer_pattern` = regex match); the first matching entry wins and supplies the effective audience, `typ` and leeway. 5. If the entry pins `jose_typ`, require the header `typ` to match. 6. Resolve the discovery base URL from the matched entry (`discovery_url` with `{issuer}` placeholder resolved if present, otherwise the actual token `iss`). Discovery requires the document's `issuer` to equal the token `iss`; the discovery, `jwks_uri` and `token_endpoint` URLs must be `https`. 7. Find the key by `kid` whose JWK `alg`, when present, agrees with the header `alg` (refresh JWKS on unknown `kid` for key rotation). 8. Verify the signature, `iss` again, `exp` and `nbf` with the leeway, and the presence of `aud` when required. 9. Reject an `iat` further in the future than the leeway. 10. If `aud` is present and an expected audience is configured, require a match. 11. Reject a token past its `exp` as `Rejected(expired)`, even inside the leeway. 12. Validate `jwt.required_claims` present. 13. Delegate to Claim Mapper with `jwt.claim_mapping` → `SecurityContext`. |
 
 #### Claim Mapper
 
@@ -502,7 +507,7 @@ Gears performing background work (scheduled jobs, event handlers, async processi
 - Validate obtained JWT via Token Validator
 - Map claims to `SecurityContext` via Claim Mapper
 - Cache the validated `ClientCredentialsResult` keyed by `(client_id, scopes, SHA-256(client_secret))`, reused until the earliest of the OAuth `expires_in`, the JWT `exp` and `token_cache.ttl` (a hit needs no re-validation; scope and credential variants stay isolated)
-- Answer `fresh` (never from the entry) and compare-and-refresh (`replace_token_sha256`: a live token whose digest differs, otherwise one shared issuance)
+- Answer `fresh` (never from the entry) and compare-and-refresh (`replace_if_token_sha256`: a live token whose digest differs, otherwise one shared issuance)
 
 ##### Responsibility boundaries
 
@@ -524,10 +529,10 @@ Does not manage client credentials (rotation, provisioning). Does not perform us
 | `s2s_oauth.token_cache.ttl` | duration | `300s` | Max TTL for cached access tokens |
 | `s2s_oauth.token_cache.max_entries` | integer | `100` | Max stored S2S tokens. Storing a validated token evicts the least-recently-used (`LRU`) other entry; an issuance in flight takes no space. |
 
-**Call kinds** (read from the request; SPEC §5):
+**Call kinds** (read from the request; [resolver DESIGN §4.2](../../../docs/DESIGN.md#42-rules-for-plugins)):
 
-- **plain** (`fresh = false`, no `replace_token_sha256`): served from any live stored entry. There is no refresh point: renewal ahead of expiry is the SDK's background refresh, which sends the digest of the token it holds. A miss starts (or joins) one shared issuance.
-- **conditional** (`replace_token_sha256` set: an SDK background refresh, or compare-and-refresh after a downstream `401`): under the per-key lock, after lookup by the full credential key, a live entry whose token digest differs is returned (its own deadline and policy); an equal digest or no live entry issues one replacement, shared by concurrent requests for the key. The digest takes precedence over `fresh`.
+- **plain** (`fresh = false`, no `replace_if_token_sha256`): served from any live stored entry. There is no refresh point: renewal ahead of expiry is the SDK's background refresh, which sends the digest of the token it holds. A miss starts (or joins) one shared issuance.
+- **conditional** (`replace_if_token_sha256` set: an SDK background refresh, or compare-and-refresh after a downstream `401`): under the per-key lock, after lookup by the full credential key, a live entry whose token digest differs is returned (its own deadline and policy); an equal digest or no live entry issues one replacement, shared by concurrent requests for the key. The digest takes precedence over `fresh`.
 - **forced** (`fresh = true`): never served from the entry; concurrent forced callers share one issuance and its outcome, including a failure.
 
 A failed issuance never substitutes the old token: an error (the IdP did not answer, or answered with something unusable) is returned to every caller of that issuance and the entry stays; a `Rejected` removes exactly the entry the issuance would have replaced, never a newer one. The plugin does not hold back repeated attempts: the token-endpoint circuit breaker counts only an unreachable IdP (a transport failure, a dropped response body, `429` or `5xx`), so an HTTP success carrying an unusable token, or a `4xx` refusal, does not trip it (the plugin returns the error); repeated calls are spaced by the caller, such as the SDK's backoff in an out-of-process consumer.
@@ -1015,7 +1020,7 @@ Not applicable — this plugin uses **in-memory caches only**. No persistent dat
 |-------|-----|-------|-----|-------------|---------|
 | JWKS Cache | issuer URL | JWKS key set | fresh: 1h, stale: 24h | 10 | Cached signing keys for JWT validation. Stale entries served when IdP unreachable; entries past `stale_ttl` are evicted; capacity overflow uses `LRU`. |
 | Discovery Cache | resolved discovery base URL | OIDC configuration | 1h | 10 | Cached OIDC discovery endpoints. Capacity overflow uses `LRU`. |
-| S2S Token Cache | `client_id + scopes + SHA-256(client_secret)` | validated `ClientCredentialsResult` | min(`token_cache.ttl` (default 300s), OAuth `expires_in`, JWT `exp`); refreshed past a jittered 70–80% of it | 100 | Issued and validated S2S results (service identity + access token), shared by every consumer of this resolver. A hit returns the result without re-validation. Storing a token evicts the least recently used other entry; an issuance in flight takes no space. |
+| S2S Token Cache | `client_id + scopes + SHA-256(client_secret)` | validated `ClientCredentialsResult` | min(`token_cache.ttl` (default 300s), OAuth `expires_in`, JWT `exp`); no refresh point, a plain call gets any live entry | 100 | Issued and validated S2S results (service identity + access token), shared by every consumer of this resolver. A hit returns the result without re-validation. Storing a token evicts the least recently used other entry; an issuance in flight takes no space. |
 
 **Cache invariants**:
 - All caches support concurrent access (thread-safe)
@@ -1080,7 +1085,7 @@ Retry hints, by boundary:
 | **Data Governance** | No persistent data store; in-memory caches only. Cache entries are ephemeral and bounded by TTL and `LRU` capacity limits. |
 | **API Versioning & Evolution** | Covered by the `cpt-cf-authn-plugin-constraint-versioning` constraint. SDK trait stability is a versioning policy, not a separate design domain for this plugin. |
 | **Capacity and Cost Budgets** | The plugin is stateless with bounded in-memory caches. Infrastructure cost is negligible — no dedicated compute, storage, or database. The primary external cost driver (IdP API calls) is bounded by S2S exchange volume. |
-| **Event Architecture** | Plugin is synchronous request-response; no domain events are produced or consumed. Authentication outcomes are captured via structured audit logs and metrics, not events. |
+| **Event Architecture** | Plugin is synchronous request-response; no domain events are produced or consumed. Authentication outcomes are captured via metrics today; structured audit logs are planned (see Audit Logging). |
 | **Deployment Architecture** | Plugin deploys as an in-process library loaded by the host gear. Deployment topology is determined by the host gear's deployment model. No standalone deployment artifacts, containers, or orchestration are required. |
 
 ### Security Architecture
@@ -1105,7 +1110,9 @@ Retry hints, by boundary:
 
 #### Audit Logging
 
-Authentication events are emitted as structured log entries for compliance and incident investigation. Bearer tokens are never included in audit logs.
+**Status: planned, not implemented.** Today the plugin records authentication and S2S outcomes as metrics (see Observability) and logs IdP and JWKS failures at `WARN`, without tokens or secrets. It does not emit a structured event per authentication decision yet. The event set below is the target; its design, including which events the resolver, the plugin and the consuming host emit (a result reused from the SDK cache never reaches the plugin), is tracked in #6430.
+
+Target events, emitted as structured log entries for compliance and incident investigation. Bearer tokens are never included in audit logs.
 
 | Event | Fields | When Emitted |
 |-------|--------|-------------|
@@ -1124,8 +1131,10 @@ Authentication events are emitted as structured log entries for compliance and i
 
 | Threat | Mitigation |
 |--------|-----------|
-| **Token replay** | Short-lived tokens (5–15 min lifetime enforced by IdP); `exp` claim validation |
-| **Key confusion / algorithm substitution** | Validate `alg` header matches expected algorithms; `none` is rejected unconditionally (step 3 of `validate_jwt`, before any further processing); algorithms restricted to configured allowlist; configuration validation rejects `none` even if explicitly listed in `jwt.supported_algorithms` |
+| **Token replay** | Short-lived tokens (5–15 min lifetime configured at the IdP; the plugin does not enforce a maximum lifetime); `exp` claim validation |
+| **Key confusion / algorithm substitution** | Validate `alg` header matches expected algorithms; `none` is rejected unconditionally (step 2 of `validate_jwt`, before any further processing); algorithms restricted to configured allowlist; a JWK whose `alg` disagrees with the header `alg` is not used; configuration validation rejects `none` even if explicitly listed in `jwt.supported_algorithms` |
+| **Token substitution (ID token or a token for another API)** | Only partly mitigated: `aud` is optional by default and `typ` is checked only for issuers that pin `jose_typ`. A JWT of a trusted issuer that carries the mapped claims is accepted unless an audience or `typ` is configured. Required audience and access-token purpose are planned in epic #6433 |
+| **Tenant spoofing by a trusted issuer** | Not mitigated by the plugin: the tenant comes from a claim and issuer ownership of tenants is not checked. See the note under the trusted issuer entry format |
 | **Issuer spoofing** | Strict `jwt.trusted_issuers` allowlist; no dynamic discovery of new issuers. Ordered evaluation makes precedence explicit; operators must place specific entries before broad regex patterns and review patterns carefully. The first successful use of an `issuer_pattern` entry is logged at `WARN` to aid auditing. |
 | **JWKS cache poisoning** | JWKS fetched only from `jwks_uri` resolved from trusted issuer's `.well-known/openid-configuration`; HTTPS with certificate validation |
 | **Credential leakage** | `SecretString` types for all tokens and secrets; no logging; env var injection for credentials |
@@ -1357,7 +1366,9 @@ Each outbound IdP call (discovery, JWKS, token) runs in a client span `outgoing_
 | No multi-issuer federation per tenant | Scope | Each tenant is served by exactly one issuer. Multiple issuers serving the same tenant (cross-issuer federation) is not supported. If needed, consolidate at the IdP level or partition tenants so each has a single issuer. |
 | No JWKS pinning | Security | Optional JWKS key ID pinning for production environments is documented as a security consideration but not implemented in v1. |
 | No shared cache for out-of-process mode | Reliability | In out-of-process (sidecar) deployment, each instance maintains its own in-memory caches. Shared caching (e.g., Redis) for JWKS across instances is deferred. |
-| No background S2S refresh in the plugin | Design | The plugin has no refresh point and no background work. Renewal ahead of expiry is done by the out-of-process SDK cache in each consumer (`authn-resolver-sdk`, SPEC §4), which calls the resolver with the digest of the token it holds; the plugin then returns a newer live token or issues one shared replacement. In-process callers have no SDK cache: they get the stored token until it expires, then a miss issues. |
+| Signing-key removal is not immediate | Security | A removed key keeps validating until the JWKS cache drops it (fresh 1h; stale up to 24h while the IdP is unreachable), and a result obtained just before that can be reused for its `MaxAge` (30s default, 300s maximum) by remote consumers. |
+| `client_secret_basic` not supported | Scope | The token endpoint is called with `client_secret_post` only. |
+| No background S2S refresh in the plugin | Design | The plugin has no refresh point and no background work. Renewal ahead of expiry is done by the out-of-process SDK cache in each consumer (`authn-resolver-sdk`, [resolver DESIGN §4.1](../../../docs/DESIGN.md#41-sdk-cache-behaviour)), which calls the resolver with the digest of the token it holds; the plugin then returns a newer live token or issues one shared replacement. In-process callers have no SDK cache: they get the stored token until it expires, then a miss issues. |
 
 ## 5. Traceability
 

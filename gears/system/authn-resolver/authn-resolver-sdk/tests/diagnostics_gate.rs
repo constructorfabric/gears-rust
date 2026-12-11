@@ -1,6 +1,6 @@
 #![cfg(feature = "rest-client")]
 #![allow(clippy::expect_used)]
-//! The diagnostics gate (Task 3): a misbehaving peer puts a synthetic secret in a plaintext
+//! The diagnostics gate: a misbehaving peer puts a synthetic secret in a plaintext
 //! `401`, a canonical `401`, a plaintext `503` with `Retry-After`, and a `200` whose outcome
 //! tag is the secret (so the decoder's own diagnostic would carry it). Through the
 //! fixed-endpoint and the resolving client and the bearer adapter, no result, error text or

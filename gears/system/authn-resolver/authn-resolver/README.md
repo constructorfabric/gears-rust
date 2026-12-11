@@ -49,8 +49,8 @@ publication capability. None depends on the registry gear crate or declares it i
 
 ## Usage
 
-The primary consumer is the API Gateway's authentication middleware, through the published
-`DynBearerAuthenticator`. A gear calling the contract directly:
+The primary consumer is the API Gateway's authentication middleware, which calls `AuthNResolverApi` directly. ToolKit
+middleware of other gears goes through the published `DynBearerAuthenticator`. A gear calling the contract directly:
 
 ```rust
 use authn_resolver_sdk::{AuthNResolverApi, AuthenticationRequest};

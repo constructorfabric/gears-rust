@@ -1,4 +1,4 @@
-//! The S2S (`exchange_client_credentials`) cache (SPEC §4).
+//! The S2S (`exchange_client_credentials`) cache (authn-resolver DESIGN §4.1).
 //!
 //! - **Key:** `(client_id, HMAC-SHA-256(cache key, client_secret), scopes)`;
 //!   the key is random per cache, so a low-entropy secret cannot be guessed from
@@ -11,7 +11,7 @@
 //!   past the jittered 70–80% point of the stored lifetime, `fresh=false`
 //!   with the digest of the current token, callers keep the entry); forced
 //!   (`fresh`, sets the entry aside, joins only another forced load);
-//!   conditional (`replace_token_sha256`: a stored different token is
+//!   conditional (`replace_if_token_sha256`: a stored different token is
 //!   returned without a load, otherwise a load that carries the digest and
 //!   sets the entry aside). An entry set aside is not served while the load
 //!   runs; it comes back only if the key's next settled load is an outage. A conditional caller
@@ -362,7 +362,7 @@ impl S2sCache {
         let shared = &self.shared;
         if shared.settings.max_ttl.is_zero() {
             // A conditional acquisition is always a fresh one.
-            req.fresh |= req.replace_token_sha256.is_some();
+            req.fresh |= req.replace_if_token_sha256.is_some();
             let outcome = bounded(shared, req).await;
             let now = shared.clock.now();
             if delivered_expired(&outcome, None, now) {
@@ -384,7 +384,7 @@ impl S2sCache {
             secret,
             scopes: req.scopes.clone(),
         };
-        let kind = match req.replace_token_sha256 {
+        let kind = match req.replace_if_token_sha256 {
             Some(rejected) => Kind::Conditional(rejected),
             None if req.fresh => Kind::Forced,
             None => Kind::Ordinary,
@@ -607,7 +607,7 @@ fn launch(
         ClientCredentialsRequest::new(req.client_id.clone(), req.client_secret.clone())
             .with_scopes(req.scopes.clone())
             .with_fresh(matches!(kind, Kind::Forced | Kind::Conditional(_)));
-    request.replace_token_sha256 = match kind {
+    request.replace_if_token_sha256 = match kind {
         Kind::Conditional(rejected) => Some(rejected),
         // Replace the token the entry holds: a plugin that already holds a
         // newer one returns it, otherwise one replacement is issued.

@@ -1,4 +1,4 @@
-//! REST projection of [`AuthNResolverApi`] (SPEC §6.1).
+//! REST projection of [`AuthNResolverApi`] (authn-resolver DESIGN §3.3).
 //!
 //! `#[toolkit::rest_contract]` emits, behind `rest-client`, the generated
 //! fixed-endpoint and directory-resolving clients, and behind `rest-server`

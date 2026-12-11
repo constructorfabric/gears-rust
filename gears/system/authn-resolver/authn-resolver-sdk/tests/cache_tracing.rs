@@ -1,7 +1,7 @@
 #![cfg(feature = "rest-client")]
 #![allow(clippy::expect_used)]
 //! A cache load runs as its own task inside the caller's span and on the
-//! caller's subscriber (SPEC §4), even when that subscriber is not the
+//! caller's subscriber (authn-resolver DESIGN §4.1), even when that subscriber is not the
 //! global one and the load runs on another worker thread.
 //!
 //! One test in its own binary: a scoped subscriber in a binary whose other

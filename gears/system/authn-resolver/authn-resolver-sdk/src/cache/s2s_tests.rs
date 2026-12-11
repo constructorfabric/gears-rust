@@ -37,7 +37,7 @@ fn replacing(token: &str) -> ClientCredentialsRequest {
 
 /// The number `n` of the test token `tok-{n}` whose digest `req` carries.
 fn replaced(req: &ClientCredentialsRequest) -> Option<usize> {
-    let digest = req.replace_token_sha256?;
+    let digest = req.replace_if_token_sha256?;
     (0..1000).find(|n| TokenSha256::of(&format!("tok-{n}")) == digest)
 }
 
@@ -287,7 +287,7 @@ async fn a_conditional_caller_joins_a_plain_load_and_issues_when_it_returns_the_
     // The first (plain) load answers tok-1 from the plugin cache; a load
     // after a rejection issues tok-2.
     fake.mock.on_exchange(|req| {
-        let n = if req.replace_token_sha256.is_some() {
+        let n = if req.replace_if_token_sha256.is_some() {
             2
         } else {
             1
@@ -568,7 +568,7 @@ async fn a_conditional_caller_needs_an_eligible_replacement_from_a_plain_load() 
     for plain in ineligible {
         let (fake, time) = (Fake::new(), TestTime::start());
         fake.mock.on_exchange(move |req| {
-            if req.replace_token_sha256.is_some() {
+            if req.replace_if_token_sha256.is_some() {
                 Ok(issued(9, SECONDS(300)))
             } else {
                 Ok(ClientCredentialsOutcome::Issued(plain.clone()))
@@ -1416,7 +1416,7 @@ async fn an_issuance_expired_at_publication_keeps_no_pending_unit() {
     assert!(unavailable(&delayed.await));
 }
 
-// ------------------------------------------------------- Task 5: reuse lifetime
+// ------------------------------------------------------- reuse lifetime
 
 /// The reuse of a result delivered `answered` after the RPC started, with
 /// `policy` and an expiry `expires_in` after the RPC start, under default
@@ -1461,7 +1461,7 @@ fn policy_of(outcome: &Outcome) -> CachePolicy {
     policy(outcome)
 }
 
-/// SPEC §4: `min(RPC start + MaxAge, RPC start + max_ttl, expires_at −
+/// authn-resolver DESIGN §4.1: `min(RPC start + MaxAge, RPC start + max_ttl, expires_at −
 /// safety_margin)`; the expiry term is absent when `expires_at` is unknown.
 #[tokio::test(start_paused = true)]
 async fn the_safety_margin_applies_to_the_expiry_only() {
@@ -1544,7 +1544,7 @@ async fn a_slow_rpc_counts_max_age_from_its_start() {
     );
 }
 
-// ------------------------------------------------------- Task 5: no progress
+// ------------------------------------------------------- no progress
 
 /// A resolver answering `tok-1` with `MaxAge` 100s expiring at a fixed wall
 /// instant first, then whatever `next` gives for each later call (by the
@@ -1686,7 +1686,7 @@ async fn no_progress_suppresses_no_other_call() {
     assert_eq!(fake.mock.exchange_call_count(), 4);
 }
 
-// ------------------------------------------------- Task 5: background failures
+// ------------------------------------------------- background failures
 
 /// A `Rejected` on a background load retires the entry.
 #[tokio::test(start_paused = true)]
@@ -1762,7 +1762,7 @@ async fn a_late_background_completion_after_a_newer_rejection_is_fenced() {
             )))
         } else {
             Ok(issued(
-                if req.replace_token_sha256.is_some() {
+                if req.replace_if_token_sha256.is_some() {
                     2
                 } else {
                     1

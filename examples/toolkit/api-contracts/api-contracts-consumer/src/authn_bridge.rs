@@ -1,5 +1,5 @@
 //! The `authn-bridge` gear (feature `oop_remote_authn`): tenant-plane `AuthN` for a
-//! worker without a local resolver (SPEC section 6.2).
+//! worker without a local resolver (authn-resolver DESIGN §3.8).
 //!
 //! `#[toolkit::consumes]` wires `AuthNResolverApi` for this gear: with no resolver in
 //! the process, a client resolving `authn-resolver` in the directory, which also

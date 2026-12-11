@@ -3,8 +3,8 @@
     clippy::unwrap_used,
     reason = "integration tests: a failed fixture or assertion step is a test failure"
 )]
-//! The resolving client's SDK cache and the REST boundary through the remote fixture (Task 3
-//! step 9), against a mock backend whose calls are observed: one network call per reusable
+//! The resolving client's SDK cache and the REST boundary through the remote fixture,
+//! against a mock backend whose calls are observed: one network call per reusable
 //! token, `NoStore` every time, `fresh` reaching the plugin, defaults vs given ceilings,
 //! neutral Problems for backend failures, and a transport deadline shorter than the resolver.
 

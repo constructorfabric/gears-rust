@@ -129,7 +129,7 @@ async fn every_call_goes_to_the_api_with_the_configured_request() {
         ["read", "write"]
     );
     assert!(!calls[0].fresh);
-    assert!(calls[0].replace_token_sha256.is_none());
+    assert!(calls[0].replace_if_token_sha256.is_none());
 }
 
 #[tokio::test]
@@ -182,7 +182,7 @@ async fn refresh_reports_the_rejected_token_and_returns_a_distinct_one() {
     );
     let calls = mock.exchange_calls();
     assert!(
-        calls[0].replace_token_sha256 == Some(crate::TokenSha256::of("token-A")),
+        calls[0].replace_if_token_sha256 == Some(crate::TokenSha256::of("token-A")),
         "the request does not carry the digest of the rejected bearer"
     );
 }

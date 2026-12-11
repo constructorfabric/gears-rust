@@ -1,4 +1,4 @@
-//! Sanitised REST clients for [`AuthNResolverApi`] (SPEC §6.1, §6.2).
+//! Sanitised REST clients for [`AuthNResolverApi`] (authn-resolver DESIGN §3.2, §3.3).
 //!
 //! The generated clients turn every failure (a canonical Problem from the
 //! resolver, a plaintext HTTP failure, a transport error) into a
@@ -185,7 +185,7 @@ impl AuthNResolverApi for AuthNResolverApiRestClient {
 }
 
 /// [`AuthNResolverApi`] over REST through the directory, with the SDK cache
-/// (SPEC §4) in front. Built by `#[toolkit::consumes]` with the default
+/// (authn-resolver DESIGN §4.1) in front. Built by `#[toolkit::consumes]` with the default
 /// options; each instance has its own cache.
 ///
 /// Errors are normalised and a success with an unusable identity is refused

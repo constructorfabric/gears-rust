@@ -72,7 +72,7 @@ tokio = { workspace = true, features = ["time", "macros", "rt"] }
 tokio-util = { workspace = true }
 # Step-up: the presented token is validated by the platform's AuthN resolver,
 # fetched from the hub at first use; the freshness claims are read from it.
-authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.47", path = "../../system/authn-resolver/authn-resolver-sdk", features = ["rest-client"] }
+authn-resolver-sdk = { workspace = true, features = ["rest-client"] }
 # Write-path counters.
 opentelemetry = { workspace = true }
 # Reading the session token's `sub` (unverified, for subject binding only).
@@ -92,7 +92,7 @@ futures-util = { workspace = true }
 
 [dev-dependencies]
 # The SDK mock replaces the hand-written resolver doubles in the step-up tests.
-authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", path = "../../system/authn-resolver/authn-resolver-sdk", features = ["test-util"] }
+authn-resolver-sdk = { workspace = true, features = ["test-util"] }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 serde_json = { workspace = true }
 # The manifest admission test boots the real types registry under the host

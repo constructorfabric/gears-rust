@@ -1,4 +1,4 @@
-//! `CachedAuthNResolver`: the SDK cache of the out-of-process client (SPEC §4).
+//! `CachedAuthNResolver`: the SDK cache of the out-of-process client (authn-resolver DESIGN §4.1).
 //!
 //! A decorator over `Arc<dyn AuthNResolverApi>` used only by the resolving REST
 //! client: in process nothing caches in the SDK (the plugin decides what it

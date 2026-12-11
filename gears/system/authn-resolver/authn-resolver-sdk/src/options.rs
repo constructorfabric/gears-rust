@@ -1,4 +1,4 @@
-//! Options of the out-of-process client (SPEC §4): the SDK cache.
+//! Options of the out-of-process client (authn-resolver DESIGN §4.1): the SDK cache.
 //!
 //! Until the `consumes` wiring carries options (#6106), `#[toolkit::consumes]`
 //! builds the resolving client with [`AuthNClientOptions::default`];
@@ -44,7 +44,7 @@ pub struct CacheSettings {
 #[non_exhaustive]
 #[allow(
     clippy::struct_field_names,
-    reason = "the names are the documented config keys (SPEC §4)"
+    reason = "the names are the documented config keys (SDK README, Options)"
 )]
 pub struct InboundCacheSettings {
     /// Freshness ceiling; `0` = do not cache. Default 300s (the plugin

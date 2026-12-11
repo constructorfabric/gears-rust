@@ -71,7 +71,7 @@ toolkit-canonical-errors = { workspace = true }
 # The D-194 commercial service principal (Q13): `exchange_client_credentials` turns the configured
 # seller identity into the SecurityContext the gate presents to Pricing and Products. No workspace
 # entry exists; path form as mini-chat, settings-service and api-gateway declare it.
-authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.47", path = "../../../system/authn-resolver/authn-resolver-sdk", features = ["rest-client"] }
+authn-resolver-sdk = { workspace = true, features = ["rest-client"] }
 # The `deps = [authn_resolver]` gear-macro edge re-exports `::authn_resolver`, so the gear crate
 # must be a direct dependency (init ordering, D-194; not used in code), as mini-chat and
 # api-gateway declare it.
@@ -87,7 +87,7 @@ toolkit-db = { workspace = true, features = ["pg"] }
 
 [dev-dependencies]
 # The SDK mock replaces the hand-written resolver double in the gate tests.
-authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", path = "../../../system/authn-resolver/authn-resolver-sdk", features = ["test-util"] }
+authn-resolver-sdk = { workspace = true, features = ["test-util"] }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 # Gate deadline, retry and breaker tests use Tokio's paused test clock directly.
 tokio = { workspace = true, features = ["test-util"] }

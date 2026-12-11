@@ -15,7 +15,8 @@ per-hop validation in an out-of-process topology is
 
 The resolver is an integration point: it selects a vendor plugin through the Types
 Registry and delegates to it. Token validation and credential exchange live in the
-plugin. The contract is specified in [docs/SPEC.md](docs/SPEC.md).
+plugin. Requirements are in [docs/PRD.md](docs/PRD.md), the design in
+[docs/DESIGN.md](docs/DESIGN.md).
 
 ## Crates
 

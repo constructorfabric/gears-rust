@@ -1,6 +1,6 @@
 # AuthN resolver e2e suite
 
-The committed end-to-end check of the remote AuthN topology (SPEC section 6.2): a worker
+The committed end-to-end check of the remote AuthN topology ([AuthN Resolver DESIGN §3.8](../../../../gears/system/authn-resolver/docs/DESIGN.md#38-deployment-topology)): a worker
 without a local resolver authenticates every bearer through the dedicated resolver
 process, found in the directory. Self-managed (`launcher: pytest`): `conftest.py` builds
 and boots the processes below on loopback and tears them down after the session.
@@ -31,8 +31,9 @@ decides on, readiness following the resolver's registration, and the worker's an
 when the resolver is gone.
 
 Everything else stays in Rust: workload credential refusal on the resolver's routes,
-the full SPEC section 6.1 status and Problem matrix, a slow resolver and
-`DeadlineExceeded`, the SDK cache, wire goldens and local-versus-REST equivalence
+the full DESIGN §3.3 status and Problem matrix, a slow resolver and
+`DeadlineExceeded`, the SDK cache, conditional S2S exchange with
+`replace_if_token_sha256`, wire goldens and local-versus-REST equivalence
 (`authn-resolver/tests/remote_*.rs`, `authn-resolver-sdk/tests/`).
 
 ## Execution rules

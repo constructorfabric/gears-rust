@@ -2,11 +2,11 @@
     clippy::expect_used,
     reason = "integration tests: a failed expectation is the test failing"
 )]
-//! The bootstrap helper as a host uses it (SPEC section 6.2, Task 4 step 1): a bridge
+//! The bootstrap helper as a host uses it (authn-resolver DESIGN §3.8): a bridge
 //! gear takes the `AuthNResolverApi` from its own Hub view (where the
 //! `#[consumes]` proxy lives) and publishes a `DynBearerAuthenticator` into the
 //! process Hub, unless an authenticator is already there. The published
-//! adapter maps outcomes per SPEC section 3 and never turns a failure into a success.
+//! adapter maps outcomes per authn-resolver DESIGN §3.3 and never turns a failure into a success.
 
 use std::sync::Arc;
 
@@ -153,7 +153,7 @@ fn without_a_resolver_in_the_source_nothing_is_published() {
     assert!(process.try_get::<DynBearerAuthenticator>().is_none());
 }
 
-/// The SPEC section 3 mapping through the published adapter: a rejection is an
+/// The authn-resolver DESIGN §3.3 mapping through the published adapter: a rejection is an
 /// invalid token, unavailability and deadlines are `Unavailable` (retryable),
 /// everything else is `Other` with fixed text; none is a success.
 #[tokio::test]
@@ -212,7 +212,7 @@ async fn the_published_adapter_maps_outcomes() {
         let Err(error) = result else {
             panic!("{case}: a failure is never a success");
         };
-        assert!(expected(&error), "{case}: mapped per SPEC section 3");
+        assert!(expected(&error), "{case}: mapped per DESIGN section 3.3");
         assert!(
             !format!("{error:?}").contains(SENTINEL),
             "{case}: no backend text"

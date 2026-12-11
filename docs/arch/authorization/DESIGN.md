@@ -415,20 +415,7 @@ pub trait AuthNResolverApi: Send + Sync {
 
 `AuthNResolverPluginBackend` has the same two methods; plugins implement it and register it under their GTS instance. Both are platform-plane contracts: `ctx` is a plane marker (`PlatformSecurityContext::outbound_marker()`), not the caller's identity; the token or credentials being checked are data in the request.
 
-**Answers and failures.** A "no" is a result: a rejected token is `Ok(AuthenticationOutcome::Rejected)` (reason `invalid` or `expired`), rejected client credentials `Ok(ClientCredentialsOutcome::Rejected)` (`invalid_client`, `invalid_scope`, `unauthorized_client`). A `CanonicalError` means only that the call failed: no plugin or an unavailable IdP (`ServiceUnavailable`), an unsupported exchange (`Unimplemented`), invalid input (`InvalidArgument`), anything else (`Internal`). A failure never becomes a rejection or anonymity. The resolver passes only these categories from a plugin, with a neutral message (a plugin `DeadlineExceeded` becomes `ServiceUnavailable`), and refuses a success with a nil subject or tenant as `Internal`.
-
-**The effective bearer.** An `authenticate` result may carry an `access_token` (a plugin that exchanges the presented credential); the resulting `SecurityContext` then carries that token as its bearer, otherwise the presented one. A gateway forwarding the request sends exactly that one bearer upstream.
-
-**`fresh`.** `AuthenticationRequest::with_fresh(true)` re-runs the validation, bypassing result reuse in the SDK and the plugin (used by step-up). It re-runs validation under the plugin's own discovery/JWKS policy and is not an online revocation check. On an exchange, `fresh` bypasses result reuse: the OIDC plugin makes an issuance attempt (concurrent callers may share it, and the IdP may return the same token bytes); it does not promise a different token. A request carrying `replace_token_sha256` (the SHA-256 digest of a token a downstream service refused, set by `.replacing(&token)`; the bearer itself never travels) uses compare-and-refresh, which takes precedence over `fresh`.
-
-#### Caching and the revocation window
-
-Result reuse is bounded by the plugin: every result carries a `CachePolicy` (`no-store`, or `max-age` measured from when the plugin produced it).
-
-- **Inbound (`authenticate`).** The OIDC plugin validates every call it receives; it does not store results. Each success reports how long the caller may reuse it: at most `jwt.authenticate_result_cache_ttl` (default 30 s, at most 300 s, `0s` = `no-store`) and never past the token's `exp`. In process nothing reuses it; an out-of-process consumer's SDK cache may. The static and Firebase plugins answer `no-store`.
-- **S2S (`exchange_client_credentials`).** The OIDC plugin stores issued tokens and serves any live one, never past its own expiry; it has no refresh point of its own. Renewal ahead of expiry comes from the SDK's background refresh by digest ([AuthN Caching and Topologies](#authn-caching-and-topologies)).
-
-Caching changes how long a **result** is reused, not when a token stops working: a plugin that validates JWTs locally accepts a token until its `exp`, whether or not results are cached, and `fresh` is not an online revocation check. Revocation before `exp` depends on the IdP (short-lived tokens, introspection by a plugin that supports it). The reuse allowance is not a bound on detecting a removed signing key either: validation uses the plugin's JWKS cache, including bounded stale keys while the IdP is unreachable, and a result produced just before a key's removal stays reusable for its `max-age`, capped by the token's `exp`. A stateful check (such as step-up) passes `fresh = true` to avoid result reuse.
+A rejected token or rejected credentials are a `Rejected` outcome, not an error; a `CanonicalError` means only that the call failed, and a failure never becomes a rejection or anonymity. Outcomes and error categories, the effective bearer (`access_token`), `fresh`, result reuse and the out-of-process topology are specified in the gear's own documents: [PRD](../../../gears/system/authn-resolver/docs/PRD.md) and [DESIGN](../../../gears/system/authn-resolver/docs/DESIGN.md). What the rest of the platform relies on is summarized in [AuthN Caching and Topologies](#authn-caching-and-topologies).
 
 **Architecture:**
 - **AuthN Middleware** — Extracts bearer token from request headers
@@ -602,62 +589,23 @@ This plugin design covers:
 
 ### AuthN Caching and Topologies
 
-The full contract is in the [AuthN resolver SPEC](../../../gears/system/authn-resolver/docs/SPEC.md); this section
-summarizes what the rest of the platform relies on.
+The AuthN Resolver gear has its own [PRD](../../../gears/system/authn-resolver/docs/PRD.md), [DESIGN](../../../gears/system/authn-resolver/docs/DESIGN.md) and
+[ADRs](../../../gears/system/authn-resolver/docs/ADR/). This section lists only what the rest of the platform relies on.
 
-**Topologies.** A gear that runs the resolver gear in its process uses the resolver's local client. A gear without one
-declares `#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]` and reaches
-the dedicated resolver — the one instance with `rest.enabled: true`, found through the directory; embedded resolvers
-are not advertised. The resolver's internal routes are authenticated by the caller's workload credential; the token
-being checked is data in the body. Every hop validates the bearer it received, in process or through the remote
-resolver ([ADR-0008](../toolkit-oop/ADR/0008-cpt-cf-adr-two-plane-auth.md#remote-authn-topology)). An unreachable or
-timed-out resolver is `503` to the caller, never `401` and never anonymous.
-
-**Cache levels.**
-
-| Level | Remote consumer | In-process consumer |
-|---|---|---|
-| SDK | `authenticate` and `exchange_client_credentials` results, in the directory-resolving REST client | none |
-| Resolver | none | none |
-| Plugin | its own caches (JWKS, keys, S2S tokens) and the result's `CachePolicy` | same |
-
-The plugin's caches live in the resolver process and are shared by every gear and remote process; the SDK cache saves
-the network hop. A result is reused until the earliest of the plugin's `MaxAge`, the SDK's `max_ttl` and the
-identity's `expires_at` (for S2S, minus the SDK `safety_margin`, which applies to the expiry only); no layer extends
-it. Only the plugin controls caching, through `CachePolicy` (`NoStore` or `MaxAge`): it alone knows whether its check
-can see revocation and what lifetime a token without an expiry has.
-
-**Plugins and caching.** A plugin may cache results and need not. `CachePolicy` is the plugin's permission for the SDK
-to reuse a result, independent of whether the plugin stores it. A plugin without a cache runs the operation on every
-call that reaches it: in-process consumers have no SDK cache, so an expensive operation (introspection, a token
-endpoint) then runs on every in-process call, while remote consumers are bounded by their SDK cache. A plugin that
-caches returns the remaining lifetime on a hit, bypasses its cache for `fresh`, and applies compare-and-refresh for
-`replace_token_sha256`: a live token whose digest differs is returned, otherwise one replacement is issued and shared
-by concurrent requests. A failed issuance never hands out the old token. Renewal ahead of expiry is the SDK's job; a
-plugin needs no background work. Cheap operations (local JWT validation) need no plugin cache.
-
-**S2S refresh by digest.** The SDK refreshes an S2S token in the background at the first call past a jittered 70–80%
-point of its reuse lifetime, sending the digest of the token it holds; callers keep the current token meanwhile. A
-plugin cache that already holds a newer token (another consumer's replacement) returns it; one that still holds the
-same token issues one replacement shared by concurrent requests for that digest; a plugin without a cache issues. The
-same predicate serves a downstream `401` (`ServiceCredentials::refreshed_security_context`). The guarantee is **per
-resolver replica** and holds while the replica's replacement stays current and reusable: the consumers of one replica
-then cause about one issuance per key and refresh cycle. It is not a bound: if the IdP returns the same bytes, a POST's
-outcome is ambiguous, or the replica's cache evicts or retires the replacement, the same digest can cause another
-issuance there. There is **no fleet-wide bound**: each replica has its own plugin cache, so replicas holding the same
-token each issue their own replacement, and a replica holding a different (older) live token answers a `401` on a
-newer one with its own. If the background call returns the same
-token, or no later usable deadline, its policy applies first and the next background attempt waits at least
-`min_backoff`; other calls are not held back. **Short-lived tokens** (a lifetime comparable to `safety_margin`, e.g.
-60 s with the 30 s default) are a degraded mode: a consumer whose reuse lifetime comes out empty stores nothing and
-makes one resolver call per S2S call until the plugin's entry is replaced.
-
-**Caching window vs revocation window.** `MaxAge` bounds how long a decision is reused; it does not make a plugin see
-revocation it cannot see. For a stateless JWT check, a token revoked at the IdP keeps passing until `exp` while its key
-and claims are unchanged; a key removal is visible after the JWKS refresh (a bounded stale key set may serve during an
-IdP outage) plus the result-reuse window. For a stateful lookup, staleness is the source's freshness plus the remaining
-`MaxAge`. `fresh = true` re-runs the check and bypasses result reuse in the SDK and the plugin; it is not an online
-revocation check.
+- **Topologies.** A host that runs the resolver gear uses its local client. A host without one consumes
+  `AuthNResolverApi` from the dedicated resolver, found through the directory. Every hop validates the bearer it
+  received ([ADR-0008](../toolkit-oop/ADR/0008-cpt-cf-adr-two-plane-auth.md#remote-authn-topology)). An unreachable
+  resolver is `503` to the caller, never `401` and never anonymous.
+- **Result reuse.** Only the out-of-process SDK client caches results; the resolver does not, and a plugin may keep
+  caches of its own. The plugin grants reuse per result through `CachePolicy`. A result is reused until the earliest of
+  the plugin's `MaxAge`, the SDK's ceiling and the credential's `expires_at`; no layer extends it
+  ([ADR: cache levels](../../../gears/system/authn-resolver/docs/ADR/0001-cpt-cf-authn-resolver-adr-cache-levels.md)).
+- **S2S tokens.** The SDK renews a token ahead of its expiry, and after a downstream `401` a gear asks for a
+  replacement, both by the digest of the token held. The consumers of one resolver replica share the replacement; there
+  is no fleet-wide bound
+  ([why a digest](../../../gears/system/authn-resolver/docs/DESIGN.md#42-rules-for-plugins)).
+- **Revocation.** Reuse changes how long a result is served again, not when a token stops working. `fresh` re-runs the
+  validation and bypasses reuse; it is not an online revocation check.
 
 ---
 
@@ -1893,7 +1841,7 @@ S2S `SecurityContext` flows through the standard AuthZ pipeline unchanged. The t
 ### Future Extensions
 
 - **Token lifetime propagation** — shipped: results carry `expires_at` and a `CachePolicy`.
-- **Cached SecurityContext provider** — shipped: `ServiceCredentials` over a remote resolver gets its results from the SDK cache, which refreshes them ahead of expiry; in process, the plugin's S2S token cache answers (see [AuthN Caching and Topologies](#authn-caching-and-topologies)).
+- **Cached SecurityContext provider** — shipped: `ServiceCredentials` in the AuthN SDK (see [AuthN Caching and Topologies](#authn-caching-and-topologies)).
 
 ---
 
@@ -1933,13 +1881,7 @@ These questions require further design work.
       - How do industry multi-tenant platforms (Azure AD Conditional Access, AWS IAM, Google Cloud IAP) handle MFA in the context of delegated authorization?
       - What is the interaction between MFA and token scopes? Should third-party apps be able to request MFA-elevated scopes?
 
-9. **S2S SecurityContext caching** — *Resolved* by the AuthN resolver contract rework ([SPEC](../../../gears/system/authn-resolver/docs/SPEC.md), [AuthN Caching and Topologies](#authn-caching-and-topologies)):
-    - **TTL strategy** — the plugin decides per result (`CachePolicy`); the SDK applies its own ceiling (S2S `max_ttl`, default 1h) and `expires_at` bounds both. The static plugin answers `NoStore`.
-    - **Cache identity** — the SDK keys S2S results by `client_id`, scopes and an HMAC of the secret under a key random per cache; the OIDC plugin by `client_id`, scopes and a SHA-256 of the secret. Neither stores or prints the secret.
-    - **`expires_at`** — shipped on the wire identity and on `SecurityContext`.
-    - **Cached provider** — `ServiceCredentials` (SDK) over the remote client's cache, with refresh ahead of expiry, jitter, single-flight and backoff; no separate wrapper type.
-    - **Plugin-level caching** — optional; `CachePolicy` is permission for the SDK to reuse a result (see Plugins and caching above).
-    - **Invalidation** — expiry-based; a rotated secret is a new key, and a downstream `401` triggers compare-and-refresh (`replace_token_sha256`, the digest of the refused token), which returns a different token or reports that none is available.
+9. **S2S SecurityContext caching** — *Resolved*: results carry `expires_at` and a `CachePolicy`, the out-of-process SDK client caches and renews them, and `ServiceCredentials` is the provider. See [AuthN Caching and Topologies](#authn-caching-and-topologies) and the [AuthN Resolver DESIGN](../../../gears/system/authn-resolver/docs/DESIGN.md).
 
 10. **Mandatory enforcement of returned constraints** - The SDK `PolicyEnforcer` always compiles returned constraints, but nothing forces a PEP to use the result. Decision-only gates drop the compiled `AccessScope` and treat a conditional permit as a plain yes (for example event-broker's gates, OAGW proxy calls and the mini-chat catalog), and direct callers of `AuthZResolverApi::evaluate` need not compile constraints at all. Should the platform require every PEP to compile returned constraints and to verify that the target satisfies the full `AccessScope`, or explicitly allow gates that touch no rows to ignore it? The answer also decides whether `permit_on_first_permit` can be added to batch evaluation, which is deferred because the PDP would stop on a permit before the PEP knows whether its constraints cover the target.
 

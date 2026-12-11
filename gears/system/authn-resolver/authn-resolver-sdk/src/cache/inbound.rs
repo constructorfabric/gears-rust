@@ -1,4 +1,4 @@
-//! The inbound (`authenticate`) cache (SPEC §4).
+//! The inbound (`authenticate`) cache (authn-resolver DESIGN §4.1).
 //!
 //! - **Key:** SHA-256 of the token.
 //! - **Reuse:** until the earliest of the plugin's `MaxAge` and `max_ttl`, both

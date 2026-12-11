@@ -1,6 +1,6 @@
 # Remote AuthN topology scenarios
 
-End-to-end scenarios for a worker without a local AuthN resolver (SPEC section 6.2). The
+End-to-end scenarios for a worker without a local AuthN resolver ([AuthN Resolver DESIGN §3.8](../../../../../gears/system/authn-resolver/docs/DESIGN.md#38-deployment-topology)). The
 worker's `authn-bridge` gear consumes `AuthNResolverApi` from `authn-resolver`, which
 the directory resolves to the dedicated resolver process (`rest.enabled: true`), and
 publishes the worker's tenant bearer authenticator over it. flight-control's embedded

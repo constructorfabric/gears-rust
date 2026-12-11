@@ -1,4 +1,4 @@
-//! The resolver boundary (SPEC §3): validation, error normalisation, unusable
+//! The resolver boundary (authn-resolver DESIGN §3.3): validation, error normalisation, unusable
 //! successes and the rejection event, on the path both bindings share.
 
 use std::sync::Arc;
@@ -111,7 +111,7 @@ async fn fresh_and_the_replaced_token_digest_reach_the_plugin() {
         .unwrap();
     assert!(plugin.authenticate_calls()[0].fresh);
     assert!(
-        plugin.exchange_calls()[0].replace_token_sha256 == Some(TokenSha256::of("A")),
+        plugin.exchange_calls()[0].replace_if_token_sha256 == Some(TokenSha256::of("A")),
         "the plugin did not get the digest of the replaced token"
     );
 }
