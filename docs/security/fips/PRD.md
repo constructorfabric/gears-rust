@@ -38,8 +38,9 @@ the ADRs in [`adrs/`](adrs/).
 - A single `--features fips` build flag produces a binary whose TLS data plane routes every cryptographic primitive
   through a CMVP-validated module on Linux, macOS, and Windows.
 - The wire-level cipher-suite, key-exchange, and signature-algorithm profile observable from `ClientHello` contains only
-  FIPS-Approved algorithms — no ChaCha20-Poly1305, no X25519, no Ed25519, no MD5, no SHA-1 outside the legacy
-  signature-verify allowance.
+  FIPS-Approved algorithms — no ChaCha20-Poly1305, no Ed25519, no MD5, no SHA-1 outside the legacy
+  signature-verify allowance, and no X25519 except inside the ML-KEM-first hybrid `X25519MLKEM768`
+  ([ADR 0006](adrs/0006-post-quantum-scope.md)).
 - A defensible FIPS-claim audit trail exists end-to-end: linkage smoke, dep-graph regression, runtime OE check (macOS),
   wire-level probe, CMVP cert search per release.
 - The dep graph contains no non-FIPS-validated crypto primitive crate that could be reached at build-time under
@@ -53,7 +54,7 @@ the ADRs in [`adrs/`](adrs/).
 | OE          | Operational Environment — the specific OS version + hardware combination listed on a CMVP certificate. A binary running outside the OE has no valid FIPS claim.       |
 | CAVS        | Cryptographic Algorithm Validation System — NIST's per-algorithm test program. CAVS validation is one prerequisite for the composite CMVP module certification.       |
 | corecrypto  | Apple's user-space cryptographic module, CMVP-validated per macOS release. Accessed via `Security.framework` / `CommonCrypto`.                                        |
-| AWS-LC FIPS | The FIPS-validated build of AWS Labs Cryptography library, CMVP cert #4816. Used as the Linux backend via `rustls/fips`.                                              |
+| AWS-LC FIPS | The FIPS-validated build of AWS Labs Cryptography library: AWS-LC 4 Cryptographic Module, CMVP cert #5596 (static). Used as the Linux backend via `rustls/fips`. Version mapping: [SECURITY.md](../SECURITY.md#linux-module-version). |
 | CNG         | Cryptography Next Generation — Microsoft Windows' OS-supplied crypto framework (`bcrypt.dll` / `ncrypt.dll`), CMVP-validated per Windows build.                       |
 | FIPS-mode   | OS-level configuration that restricts the system crypto to FIPS-Approved algorithms. On Windows: `HKLM\System\CurrentControlSet\Control\Lsa\FipsAlgorithmPolicy = 1`. |
 | HKDF        | HMAC-based Extract-and-Expand Key Derivation Function (RFC 5869). Approved KDF per NIST SP 800-56C.                                                                   |
@@ -214,11 +215,14 @@ signing — through the CMVP-validated module.
 - [ ] `p1` - **ID**: `cpt-toolkit-fips-fr-wire-profile`
 
 The system **MUST** restrict the wire-level cipher-suite list, key-exchange group list, and signature scheme list under
-`--features fips` to FIPS-Approved algorithms: AES-128/256-GCM, ECDHE on NIST P-256/P-384, ECDSA on P-256/P-384/P-521,
+`--features fips` to FIPS-Approved algorithms: AES-128/256-GCM, ECDHE on NIST P-256/P-384, hybrid ML-KEM (FIPS 203)
+key exchange groups as listed in [ADR 0006](adrs/0006-post-quantum-scope.md), ECDSA on P-256/P-384/P-521,
 RSA-PSS and RSA-PKCS#1 v1.5 with SHA-256/384/512, HKDF over SHA-256/384, SHA-2 family hash, HMAC-SHA-2 family.
 
-- **Rationale**: A `ClientHello` that offers a non-Approved algorithm (ChaCha20-Poly1305, X25519, MLKEM, Ed25519) is a
-  wire-level FIPS claim violation even if the negotiated suite is Approved.
+- **Rationale**: A `ClientHello` that offers a non-Approved algorithm (ChaCha20-Poly1305, plain X25519, Ed25519) is a
+  wire-level FIPS claim violation even if the negotiated suite is Approved. A hybrid group is Approved when its first
+  component is Approved and runs in the validated module (NIST SP 800-56C Rev. 2; RFC 10024 §5). So
+  `X25519MLKEM768` is allowed only while its ML-KEM runs in the validated module, and plain X25519 is not.
 - **Actors**: `cpt-toolkit-fips-actor-tls-peer`
 - **Acceptance Evidence**: `tests/fips_provider_invariants.rs` (G-6 regression:
   `fips_provider_has_only_aes_gcm_cipher_suites`, `fips_provider_has_only_nist_kx_groups`,
@@ -441,7 +445,8 @@ TLS state machine. Only the crypto-primitive backend behind a `cfg` branch MUST 
    corecrypto on macOS, AWS-LC FIPS on Linux, CNG on Windows).
 3. The HTTP client constructs a `rustls::ClientConfig` with `require_ems = true` (TLS 1.2) and
    `protocol_versions = &[TLS13]` available.
-4. On `GET https://api.partner.example/`, rustls negotiates an AES-GCM cipher suite, P-256 or P-384 kx group, and
+4. On `GET https://api.partner.example/`, rustls negotiates an AES-GCM cipher suite, a key exchange group from the
+   platform's list in [ADR 0006](adrs/0006-post-quantum-scope.md) (a hybrid ML-KEM group or P-256 / P-384), and
    ECDSA / RSA-PSS / RSA-PKCS#1 signature scheme; every primitive routes through the CMVP-validated module.
 
 **Postconditions**:
@@ -505,13 +510,22 @@ TLS state machine. Only the crypto-primitive backend behind a `cfg` branch MUST 
   `bcrypt.dll`.
 - [ ] `cargo test -p cf-gears-rustls-corecrypto-provider --features fips --test fips_provider_invariants` passes.
 - [ ] `cargo run -p cf-gears-fips-probe --features fips -- --url https://www.howsmyssl.com/a/check` reports
-  `given_cipher_suites` containing only AES-GCM, `given_named_groups` only `secp256r1` / `secp384r1`,
-  `post_quantum_key_agreement: false`.
+  `given_cipher_suites` containing only AES-GCM, and `given_named_groups` / `post_quantum_key_agreement` matching
+  the platform's current `fips` row in [ADR 0006](adrs/0006-post-quantum-scope.md) §Platform status (today: Linux also
+  offers `X25519MLKEM768`; macOS and Windows offer only `secp256r1` / `secp384r1`).
 - [ ] Apple corecrypto CMVP cert search
   at <https://csrc.nist.gov/projects/cryptographic-module-validation-program/validated-modules/search> confirms that the
   macOS version targeted by this release is inside the OE of an active corecrypto cert.
 - [ ] Microsoft Windows CNG CMVP cert search confirms the same for the targeted Windows build.
-- [ ] AWS-LC FIPS Provider CMVP cert (#4816) confirms the targeted Linux distribution and kernel are in OE.
+- [ ] AWS-LC 4 CMVP cert (#5596, static; the Linux build links statically) confirms the targeted Linux distribution,
+  kernel and architecture are in OE, and the built AWS-LC FIPS version (`awslc_version_string`) is a release of the
+  validated 4.x branch. The release evidence records both, per [SECURITY.md](../SECURITY.md#linux-module-version).
+- [ ] For each platform, the cited CMVP certificate of the module version actually built lists as Approved every
+  algorithm that the post-quantum parts of the `fips` build's wire offer depend on: ML-KEM for each hybrid group offered or accepted
+  ([ADR 0006](adrs/0006-post-quantum-scope.md) §Platform status; today Linux `X25519MLKEM768`), ECDH on P-256 and
+  P-384 for the P-curve hybrids (`SecP256r1MLKEM768`, `SecP384r1MLKEM1024`; RFC 10024 §5), and ML-DSA for each
+  signature scheme advertised (today Linux ML-DSA-44/65/87). This applies whether or not ADR 0006 claims it yet.
+  If the certificate does not list it, remove it from that platform's `fips` provider or block the release.
 - [ ] Manual smoke on a Windows host: positive case (FIPS-mode on → AES-GCM-only `ClientHello`); negative case (
   FIPS-mode off → bootstrap refusal).
 
@@ -520,7 +534,7 @@ TLS state machine. Only the crypto-primitive backend behind a `cfg` branch MUST 
 | Dependency                                               | Description                                                                                                                                          | Criticality |
 |----------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------|-------------|
 | `rustls` 0.23                                            | TLS state machine (handshake, record layer, alerts). Memory-safe Rust.                                                                               | `p1`        |
-| `aws-lc-fips-sys`                                        | Linux FIPS-validated crypto module (CMVP cert #4816). Activated via `rustls/fips`.                                                                   | `p1`        |
+| `aws-lc-fips-sys`                                        | Linux FIPS-validated crypto module (AWS-LC FIPS 4.x, CMVP cert #5596). Activated via `rustls/fips`.                                                                   | `p1`        |
 | Apple corecrypto / `Security.framework` / `CommonCrypto` | macOS OS-supplied CMVP-validated module. Routed via in-tree `cf-gears-rustls-corecrypto-provider`.                                                         | `p1`        |
 | Microsoft Windows CNG (`bcrypt.dll`)                     | Windows OS-supplied CMVP-validated module. Routed via `rustls-cng-crypto` (community crate, caret-pinned `0.1.x`).                                   | `p1`        |
 | `cf-gears-rustls-fips-shim` (in-tree)                          | Target-conditional feature shim activating `rustls/fips` only on non-macOS, non-Windows targets.                                                     | `p1`        |
@@ -588,6 +602,7 @@ TLS state machine. Only the crypto-primitive backend behind a `cfg` branch MUST 
     - [ADR 0003 — Windows FIPS via `rustls-cng-crypto`](adrs/0003-windows-fips-via-rustls-cng-crypto.md)
     - [ADR 0004 — macOS server-side TLS via corecrypto](adrs/0004-macos-server-side-tls-via-corecrypto.md)
     - [ADR 0005 — Workspace-level FIPS dependency policy via cargo-deny](adrs/0005-fips-dependency-policy.md)
+    - [ADR 0006 — Post-quantum scope of the FIPS build](adrs/0006-post-quantum-scope.md)
 - **Implementation pointers**:
     - [`libs/toolkit/src/bootstrap/crypto.rs`](../../../libs/toolkit/src/bootstrap/crypto.rs) — provider dispatch +
       install.

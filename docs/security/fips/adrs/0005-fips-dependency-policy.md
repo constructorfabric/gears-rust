@@ -141,7 +141,7 @@ Phase B remains open for third-party/transitive crypto; these controls do not ce
 ## Traceability
 
 - **DESIGN**: [`deny-fips.toml`](../../../../deny-fips.toml), [`Makefile`](../../../../Makefile) (`fips-policy` target).
-- **Related ADRs**: [ADR 0001](0001-macos-fips-via-corecrypto-provider.md), [ADR 0002](0002-fips-feature-target-conditional-shim.md), [ADR 0003](0003-windows-fips-via-rustls-cng-crypto.md), [ADR 0004](0004-macos-server-side-tls-via-corecrypto.md).
+- **Related ADRs**: [ADR 0001](0001-macos-fips-via-corecrypto-provider.md), [ADR 0002](0002-fips-feature-target-conditional-shim.md), [ADR 0003](0003-windows-fips-via-rustls-cng-crypto.md), [ADR 0004](0004-macos-server-side-tls-via-corecrypto.md), [ADR 0006](0006-post-quantum-scope.md) (post-quantum scope; third-party post-quantum crates will join the ban list, ADR 0006 Consequence 2).
 - **Strategy doc**: [FIPS PRD](../PRD.md) — §7.2 calls out the non-TLS-crypto-in-binary gap; this ADR is its build-time enforcement.
 
 This decision directly addresses:
