@@ -98,7 +98,7 @@ impl Gear for KeycloakIdpPluginGear {
         // Phase 2: `config_expanded` runs toolkit's `${VAR}` substitution over
         // fields marked `#[expand_vars]` — the static admin secrets resolve here
         // (DESIGN "Security and Data Protection"), symmetric with the AM DB DSN's `${PGPASSWORD}`.
-        let cfg: KeycloakIdpPluginConfig = ctx
+        let mut cfg: KeycloakIdpPluginConfig = ctx
             .config_expanded()
             .map_err(|e| anyhow::anyhow!("keycloak-idp-plugin: failed to load config: {e}"))?;
 
@@ -122,6 +122,18 @@ impl Gear for KeycloakIdpPluginGear {
         cfg.service_account
             .validate()
             .map_err(|e| anyhow::anyhow!("keycloak-idp-plugin: {e}"))?;
+        let realm_create_timeout_set = cfg.keycloak.realm_create_timeout_ms.is_some();
+        let realm_create_timeout_ms = cfg
+            .resolve_realm_create_timeout()
+            .map_err(|e| anyhow::anyhow!("keycloak-idp-plugin: {e}"))?;
+        if !realm_create_timeout_set {
+            tracing::info!(
+                target: "keycloak_idp_plugin.init",
+                realm_create_timeout_ms,
+                "keycloak.realm_create_timeout_ms is not set: using max(15000, \
+                 http_request_timeout_ms), capped at half of tenant_facade.provision_timeout_ms"
+            );
+        }
 
         // An empty allowlist is legitimate ("no scope is requestable"), so
         // `validate` cannot reject it — but it is also what an operator who

@@ -18,6 +18,57 @@ fn translate_provision_kc_404_is_clean_failure() {
     ));
 }
 
+/// A realm-admin secret missing from the Credential Store fails the
+/// provision cleanly, and the WARN's cause names that without the secret
+/// reference or the store's detail.
+#[test]
+fn translate_provision_credstore_read_is_clean_failure_with_a_redacted_cause() {
+    let detail = "secret 'keycloak-idp-realm-admin-partner-acme-secret' not found".to_owned();
+    let e = PluginError::CredStoreRead {
+        detail: detail.clone(),
+    };
+    let cause = provision_failure_cause(&e);
+    assert!(
+        cause.contains("Credential Store") && !cause.contains("partner-acme"),
+        "cause must name the store but withhold the reference: {cause}"
+    );
+    assert!(matches!(
+        translate_provision_failure(e),
+        IdpProvisionFailure::CleanFailure { detail: d } if d == detail
+    ));
+}
+
+/// The clean-failure WARN's cause for a Keycloak 4xx names the request and
+/// the status, never the response body.
+#[test]
+fn provision_failure_cause_withholds_the_provider_body() {
+    let e = PluginError::KcRest {
+        method: "POST",
+        path_template: "/admin/realms/{realm}/clients".into(),
+        status: KcStatusKind::Http(400),
+        body_first_2kb: "provider-body-with-details".into(),
+    };
+    let cause = provision_failure_cause(&e);
+    assert!(
+        cause.contains("POST /admin/realms/{realm}/clients") && cause.contains("400"),
+        "cause must name the request and status: {cause}"
+    );
+    assert!(
+        !cause.contains("provider-body"),
+        "cause must not carry the body: {cause}"
+    );
+    for e in [
+        PluginError::Config {
+            detail: "health probe answered: provider-body".into(),
+        },
+        PluginError::DeprovisionTerminal {
+            detail: "provider-body".into(),
+        },
+    ] {
+        assert!(!provision_failure_cause(&e).contains("provider-body"));
+    }
+}
+
 #[test]
 fn translate_provision_kc_500_is_ambiguous() {
     let e = PluginError::KcRest {
@@ -479,13 +530,21 @@ mod deprovision_cascade {
         ))
     }
 
-    /// Missing metadata is a local deprovision fast-path. The SP purge hook
+    /// Missing metadata is a deprovision fast-path: its only Keycloak call
+    /// is the probe for a leaked created-mode realm. The SP purge hook
     /// must not force a live KC/SP realm before the saga classifies it as
     /// success-equivalent `NotFound`.
     #[tokio::test]
     async fn deprovision_tenant_missing_metadata_does_not_purge_service_accounts() {
         let server = MockServer::start().await;
         let tenant = Uuid::new_v4();
+        mount_tokens_and_probe(&server).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/admin/realms/realm-{tenant}")))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
 
         Mock::given(method("GET"))
             .and(path("/admin/realms/platform/clients"))

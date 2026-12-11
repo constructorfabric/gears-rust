@@ -15,6 +15,8 @@
 //! `DeprovisionRetryable` / `UserOpUnavailable` error path is uniform across
 //! both transport failures and non-2xx status.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -59,6 +61,24 @@ pub trait KcTransport: Send + Sync {
         bearer_token: &str,
         body: Option<&Value>,
         path_template: &str,
+    ) -> Result<(u16, String), PluginError>;
+
+    /// [`Self::raw_request`] with `timeout` in place of the transport's
+    /// client-wide request timeout, for this one request only. Retry policy
+    /// and every other part of the contract are unchanged.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::raw_request`]; `KcStatusKind::Timeout` once `timeout`
+    /// elapses.
+    async fn raw_request_with_timeout(
+        &self,
+        method: &str,
+        url: &str,
+        bearer_token: &str,
+        body: Option<&Value>,
+        path_template: &str,
+        timeout: Duration,
     ) -> Result<(u16, String), PluginError>;
 
     /// POST to an OIDC token endpoint using `application/x-www-form-urlencoded`

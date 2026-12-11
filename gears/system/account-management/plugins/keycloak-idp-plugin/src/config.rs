@@ -232,6 +232,69 @@ pub struct KeycloakIdpPluginConfig {
     pub priority: i16,
 }
 
+impl KeycloakIdpPluginConfig {
+    /// Init-time resolution of `keycloak.realm_create_timeout_ms`, a timeout
+    /// that spans two sections: the realm-create request must fit inside the
+    /// provision saga that sends it. A create allowed to run for the whole
+    /// saga budget would leave no time to re-probe for the realm or to finish
+    /// the saga after it, so every slow create would end as a saga timeout.
+    ///
+    /// An operator-set value is kept if it is non-zero and below
+    /// `tenant_facade.provision_timeout_ms`. An unset key never fails, so a
+    /// deployment that predates the key still starts after an upgrade: it
+    /// takes the value of [`derived_realm_create_timeout_ms`]. Afterwards the
+    /// field holds the value in use, so everything built from this config
+    /// reads one concrete timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::Config`] if an operator-set
+    /// `keycloak.realm_create_timeout_ms` is zero or not below
+    /// `tenant_facade.provision_timeout_ms`.
+    pub(crate) fn resolve_realm_create_timeout(&mut self) -> Result<u64, PluginError> {
+        let provision = self.tenant_facade.provision_timeout_ms;
+        let resolved = match self.keycloak.realm_create_timeout_ms {
+            Some(set) if set == 0 || set >= provision => {
+                return Err(PluginError::Config {
+                    detail: format!(
+                        "keycloak.realm_create_timeout_ms ({set}) must be non-zero and below \
+                         tenant_facade.provision_timeout_ms ({provision})"
+                    ),
+                });
+            }
+            Some(set) => set,
+            None => {
+                derived_realm_create_timeout_ms(self.keycloak.http_request_timeout_ms, provision)
+            }
+        };
+        self.keycloak.realm_create_timeout_ms = Some(resolved);
+        Ok(resolved)
+    }
+}
+
+/// Lower bound of the realm-create timeout derived for an unset
+/// `keycloak.realm_create_timeout_ms`; with the default 30 s provision budget
+/// it is also the derived value.
+pub(crate) const REALM_CREATE_TIMEOUT_FLOOR_MS: u64 = 15_000;
+
+/// The realm-create timeout for an unset `keycloak.realm_create_timeout_ms`:
+/// at least [`REALM_CREATE_TIMEOUT_FLOOR_MS`], and at least
+/// `http_request_timeout_ms`, so an operator who raised the client-wide
+/// timeout to get slow creates through keeps that much; but never more than
+/// half of `provision_timeout_ms`, which leaves the saga room to re-probe
+/// and finish, and never zero.
+pub(crate) fn derived_realm_create_timeout_ms(
+    http_request_timeout_ms: u64,
+    provision_timeout_ms: u64,
+) -> u64 {
+    #[allow(clippy::integer_division)] // halving a millisecond budget; rounding down is intended
+    let half_budget = provision_timeout_ms / 2;
+    REALM_CREATE_TIMEOUT_FLOOR_MS
+        .max(http_request_timeout_ms)
+        .min(half_budget)
+        .max(1)
+}
+
 fn default_vendor() -> String {
     "keycloak".to_owned()
 }
@@ -278,6 +341,16 @@ pub struct KeycloakConfig {
     pub admin_token_lifetime_safety_ms: u64,
     #[serde(default = "default_http_timeout_ms")]
     pub http_request_timeout_ms: u64,
+    /// Request timeout for `POST /admin/realms` alone; every other call keeps
+    /// `http_request_timeout_ms`. A realm create gets slower as Keycloak holds
+    /// more realms, and the POST is never retried, so the short client-wide
+    /// timeout would drop a create that Keycloak still completes moments
+    /// later. If set, it must be non-zero and below
+    /// `tenant_facade.provision_timeout_ms`; if unset, init derives it (see
+    /// [`KeycloakIdpPluginConfig::resolve_realm_create_timeout`]) and stores
+    /// the result here.
+    #[serde(default)]
+    pub realm_create_timeout_ms: Option<u64>,
     /// Humantime string (e.g. `"30m"`) or `null` to disable. Reactive-401 is always on.
     #[serde(default, with = "humantime_serde")]
     pub credential_refresh_interval: Option<Duration>,

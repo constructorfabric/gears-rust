@@ -308,3 +308,116 @@ fn service_account_realm_must_not_be_blank() {
     };
     assert!(detail.contains("service_account.realm"));
 }
+
+/// Minimal config whose `keycloak.realm_create_timeout_ms`,
+/// `tenant_facade.provision_timeout_ms` and `keycloak.http_request_timeout_ms`
+/// are as given, or absent.
+fn timeouts_config(
+    realm_create: Option<u64>,
+    provision: Option<u64>,
+    http_request: Option<u64>,
+) -> KeycloakIdpPluginConfig {
+    let realm_create =
+        realm_create.map_or_else(String::new, |v| format!("realm_create_timeout_ms: {v}"));
+    let provision = provision.map_or_else(String::new, |v| format!("provision_timeout_ms: {v}"));
+    let http_request =
+        http_request.map_or_else(String::new, |v| format!("http_request_timeout_ms: {v}"));
+    let yaml = format!(
+        "
+security_context: {{ platform_tenant_id: '00000000-0000-0000-0000-000000000000' }}
+keycloak:
+  base_url: https://k
+  bootstrap_admin: {{ client_secret: X }}
+  realm_admin: {{ default_shared_realm_secret: Y }}
+  {realm_create}
+  {http_request}
+tenant_facade: {{ {provision} }}
+user_facade: {{}}
+"
+    );
+    serde_saphyr::from_str(&yaml).expect("valid yaml")
+}
+
+#[test]
+fn realm_create_timeout_ms_unset_resolves_to_15000_with_default_timeouts() {
+    let mut cfg = timeouts_config(None, None, None);
+    assert_eq!(cfg.keycloak.realm_create_timeout_ms, None);
+    assert_eq!(cfg.resolve_realm_create_timeout().ok(), Some(15_000));
+    assert_eq!(
+        cfg.keycloak.realm_create_timeout_ms,
+        Some(15_000),
+        "init must store the value in use for the factory"
+    );
+    assert_eq!(
+        cfg.keycloak.http_request_timeout_ms, 5_000,
+        "the realm-create timeout must not change the client-wide one"
+    );
+}
+
+/// An operator who lowered `provision_timeout_ms` before the key existed
+/// must still start after an upgrade: the derived value shrinks to half the
+/// budget instead of failing init.
+#[test]
+fn realm_create_timeout_ms_unset_with_small_provision_budget_does_not_fail_init() {
+    let mut cfg = timeouts_config(None, Some(10_000), None);
+    assert_eq!(cfg.resolve_realm_create_timeout().ok(), Some(5_000));
+    assert_eq!(cfg.keycloak.realm_create_timeout_ms, Some(5_000));
+}
+
+/// An operator who raised `http_request_timeout_ms` to get slow realm
+/// creates through must not get a shorter realm create after an upgrade.
+#[test]
+fn realm_create_timeout_ms_unset_keeps_a_raised_http_request_timeout() {
+    let mut cfg = timeouts_config(None, Some(60_000), Some(20_000));
+    assert_eq!(cfg.resolve_realm_create_timeout().ok(), Some(20_000));
+}
+
+#[test]
+fn derived_realm_create_timeout_ms_stays_within_half_the_provision_budget() {
+    // (http_request_timeout_ms, provision_timeout_ms) -> derived
+    for (http_request, provision, derived) in [
+        (5_000, 30_000, 15_000),
+        (5_000, 10_000, 5_000),
+        (20_000, 60_000, 20_000),
+        (40_000, 60_000, 30_000),
+        (5_000, 1, 1),
+        (5_000, 0, 1),
+    ] {
+        assert_eq!(
+            derived_realm_create_timeout_ms(http_request, provision),
+            derived,
+            "http_request_timeout_ms={http_request} provision_timeout_ms={provision}"
+        );
+    }
+}
+
+#[test]
+fn realm_create_timeout_ms_explicit_value_kept() {
+    let mut cfg = timeouts_config(Some(25_000), None, Some(20_000));
+    assert_eq!(cfg.keycloak.realm_create_timeout_ms, Some(25_000));
+    assert_eq!(cfg.resolve_realm_create_timeout().ok(), Some(25_000));
+    assert_eq!(cfg.keycloak.realm_create_timeout_ms, Some(25_000));
+}
+
+#[test]
+fn realm_create_timeout_ms_explicit_value_must_be_non_zero_and_below_provision_timeout_ms() {
+    for (realm_create, provision) in [
+        (0, 30_000),
+        (30_000, 30_000),
+        (40_000, 30_000),
+        (15_000, 10_000),
+    ] {
+        let mut cfg = timeouts_config(Some(realm_create), Some(provision), None);
+        let err = cfg
+            .resolve_realm_create_timeout()
+            .expect_err("an out-of-range realm-create timeout must be rejected");
+        let PluginError::Config { detail } = err else {
+            unreachable!("an out-of-range timeout must be a typed config error");
+        };
+        assert!(
+            detail.contains("keycloak.realm_create_timeout_ms")
+                && detail.contains("tenant_facade.provision_timeout_ms"),
+            "the error must name both keys: {detail}"
+        );
+    }
+}
