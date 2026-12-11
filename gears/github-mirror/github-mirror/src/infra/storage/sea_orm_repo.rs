@@ -5881,6 +5881,7 @@ fn repo_sync_status_active_model(
         last_synced_at: ActiveValue::Set(r.last_synced_at.clone()),
         credential_key: ActiveValue::Set(r.credential_key.clone()),
         credential_key_pending: ActiveValue::Set(r.credential_key_pending.clone()),
+        scope_json: ActiveValue::Set(r.scope.and_then(|s| serde_json::to_string(&s).ok())),
     }
 }
 
@@ -5896,6 +5897,14 @@ impl TryFrom<repo_sync_status::Model> for RepoSyncStatusRecord {
             last_synced_at: m.last_synced_at,
             credential_key: m.credential_key,
             credential_key_pending: m.credential_key_pending,
+            scope: m
+                .scope_json
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|e| {
+                    DomainError::internal(format!("the stored sync scope is unreadable: {e}"))
+                })?,
         })
     }
 }
@@ -5920,6 +5929,7 @@ impl RepoSyncStatusRepository for SeaOrmRepoSyncStatusRepository {
             repo_sync_status::Column::LastSyncedAt,
             repo_sync_status::Column::CredentialKey,
             repo_sync_status::Column::CredentialKeyPending,
+            repo_sync_status::Column::ScopeJson,
         ])
         .map_err(map_scope_error)?;
 

@@ -868,6 +868,7 @@ pub mod repo_sync_status {
         /// is accepted and cleared once Discovery binds it, so a resume
         /// finds it before Discovery has bound it (gears-rust#6210).
         pub credential_key_pending: Option<String>,
+        pub scope_json: Option<String>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

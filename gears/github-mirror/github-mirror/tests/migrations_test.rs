@@ -246,6 +246,9 @@ async fn the_credential_binding_columns_come_and_go_with_their_migration() {
 
     Migrator::down(&conn, Some(1))
         .await
+        .expect("m0005 must roll back");
+    Migrator::down(&conn, Some(1))
+        .await
         .expect("m0004 must roll back");
     assert!(
         !manager
