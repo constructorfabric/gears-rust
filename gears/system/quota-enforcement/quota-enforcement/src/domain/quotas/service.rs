@@ -212,6 +212,13 @@ impl<'a> QuotaManagement<'a> {
         // @cpt-end:cpt-cf-quota-enforcement-algo-catalog-membership:p1:inst-mem-invalid
         // @cpt-end:cpt-cf-quota-enforcement-algo-catalog-membership:p1:inst-mem-invalid-if
         // @cpt-end:cpt-cf-quota-enforcement-flow-quota-create:p1:inst-qcr-membership
+        if let Some(ctx) = self.admission.caller_context() {
+            let mut named = vec![draft.metric.as_gts()];
+            if !draft.subject.is_tenant() {
+                named.push(&draft.subject.subject_type);
+            }
+            self.catalog.authorize_caller(ctx, &named).await?;
+        }
 
         validate_subject_scope(&draft.subject, draft.tenant_id)
             .map_err(|e| self.shape_rejected(e))?;
@@ -351,6 +358,11 @@ impl<'a> QuotaManagement<'a> {
             .catalog
             .served(&current.metric, ValidationSurface::QuotaWrite)
             .await?;
+        if let Some(ctx) = self.admission.caller_context() {
+            self.catalog
+                .authorize_caller(ctx, &[current.metric.as_gts()])
+                .await?;
+        }
         // @cpt-end:cpt-cf-quota-enforcement-flow-quota-update:p1:inst-qup-validate
 
         // @cpt-begin:cpt-cf-quota-enforcement-flow-quota-update:p1:inst-qup-meta-if

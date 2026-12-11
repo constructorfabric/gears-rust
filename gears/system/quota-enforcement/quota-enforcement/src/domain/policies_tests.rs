@@ -763,3 +763,51 @@ async fn an_oversized_config_a_zero_timeout_or_a_long_comment_is_refused_before_
         "a refused policy reaches neither storage nor the transition metric"
     );
 }
+
+/// A Policy write asks the registry for its metric type as its caller, on
+/// update too, and a refusal leaves the Policy as it was.
+#[tokio::test]
+async fn a_policy_write_asks_the_registry_as_its_caller() {
+    use types_registry_sdk::testing_platform::{Call, Fault};
+
+    let h = harness(permitted());
+    let policies = h.service.policies(caller()).expect("bound");
+    let created = policies
+        .create(mrw(PolicyScope::Metric { metric: tokens() }))
+        .await
+        .expect("create");
+    let contexts = h.registry.caller_contexts(Call::BatchGet);
+    assert!(!contexts.is_empty());
+    assert!(
+        contexts
+            .iter()
+            .all(|seen| seen.subject_id() == caller().subject_id())
+    );
+
+    // The catalogue holds the metric now: the next read is the caller check.
+    h.registry.inject(
+        Fault::on(Call::BatchGet).first(1).fail(
+            crate::infra::canonical_mapping::QuotaResource::permission_denied()
+                .with_reason("FORBIDDEN")
+                .create(),
+        ),
+    );
+    let err = policies
+        .update(created.policy_id.clone(), patch(1))
+        .await
+        .expect_err("refused");
+    let problem = serde_json::to_value(toolkit_canonical_errors::Problem::from(
+        CanonicalError::from(err),
+    ))
+    .expect("json");
+    assert_eq!(problem["status"], 403, "{problem}");
+    assert_eq!(problem["context"]["reason"], "FORBIDDEN", "{problem}");
+    assert_eq!(
+        policies
+            .read(&created.policy_id, None)
+            .await
+            .expect("active")
+            .version,
+        1
+    );
+}

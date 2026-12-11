@@ -16,11 +16,14 @@ use uuid::Uuid;
 
 use super::TrustedOperations;
 use crate::domain::error::DomainError;
+use crate::domain::quotas::request::{CreateQuotaRequest, Presence};
 use crate::domain::service::Service;
 use crate::test_support::{
     METRIC_TOKENS, PermitTenantsPdp, USER_SUBJECT_TYPE, UncallablePdp, actor, bound_service_over,
-    caller, mrw_storage, tenant,
+    bound_service_with_registry, caller, mrw_storage, platform_registry, tenant,
 };
+use toolkit_canonical_errors::CanonicalError;
+use types_registry_sdk::testing_platform::{Call, Fault};
 
 fn other_tenant() -> TenantId {
     TenantId::new(Uuid::from_u128(0x7e57_0000_0000_0000_0000_0000_0000_0002))
@@ -373,4 +376,87 @@ async fn the_api_admits_the_same_operations_through_the_pdp_and_records_the_call
         "{:?}",
         storage.operation_log_actors()
     );
+}
+
+fn create_quota() -> CreateQuotaRequest {
+    CreateQuotaRequest {
+        tenant_id: tenant(),
+        subject: SubjectRef {
+            subject_type: gts::GtsTypeId::try_new(USER_SUBJECT_TYPE).expect("type"),
+            subject_id: "u-1".to_owned(),
+        },
+        metric: METRIC_TOKENS.to_owned(),
+        quota_type: QuotaType::Consumption,
+        period: Presence::Value(quota_enforcement_sdk::PeriodType::Month),
+        enforcement_mode: EnforcementMode::Hard,
+        cap: Some(100),
+        notification_thresholds: Vec::new(),
+        validity_window: None,
+        fail_open_hint: false,
+        metadata: None,
+        source: QuotaSource::Operator,
+    }
+}
+
+/// A Quota write asks the registry for the types it names as its caller, so
+/// the registry can authorize that caller, even when the catalogue holds them,
+/// and answers a refusal as the registry gave it; a usage path reads only as
+/// the platform.
+#[tokio::test]
+async fn a_quota_write_asks_the_registry_as_its_caller_and_a_debit_does_not() {
+    let storage = mrw_storage().await;
+    let registry = platform_registry();
+    let pdp = Arc::new(PermitTenantsPdp::new(vec![tenant().as_uuid()]));
+    let service = bound_service_with_registry(pdp.clone(), Arc::clone(&storage), &registry).await;
+    let quotas = service.quotas(caller()).expect("bound");
+    let created = quotas.create(create_quota()).await.expect("create");
+    let contexts = registry.caller_contexts(Call::BatchGet);
+    assert!(!contexts.is_empty());
+    assert!(
+        contexts
+            .iter()
+            .all(|seen| seen.subject_id() == caller().subject_id())
+    );
+
+    // The catalogue holds the metric now: the next read is the caller check.
+    registry.inject(
+        Fault::on(Call::BatchGet).first(1).fail(
+            CanonicalError::unauthenticated()
+                .with_reason("TOKEN_EXPIRED")
+                .create(),
+        ),
+    );
+    let update = crate::domain::quotas::request::UpdateQuotaRequest {
+        cap: Presence::Value(50),
+        ..Default::default()
+    };
+    let err = quotas
+        .update(created.quota.id, update)
+        .await
+        .expect_err("refused");
+    let problem = serde_json::to_value(toolkit_canonical_errors::Problem::from(
+        CanonicalError::from(err),
+    ))
+    .expect("json");
+    assert_eq!(problem["status"], 401, "{problem}");
+    assert_eq!(problem["context"]["reason"], "TOKEN_EXPIRED", "{problem}");
+    let stored = quotas.get(created.quota.id).await.expect("read");
+    assert_eq!(
+        stored.quota.cap,
+        Some(100),
+        "a refused update changes nothing"
+    );
+
+    // A debit on a fresh catalogue reads the types it misses as the platform.
+    let registry = platform_registry();
+    let service = bound_service_with_registry(pdp, storage, &registry).await;
+    let before = registry.platform_calls(Call::BatchGet);
+    service
+        .operations(caller())
+        .expect("bound")
+        .debit(debit("d-1"))
+        .await
+        .expect("debit");
+    assert!(registry.platform_calls(Call::BatchGet) > before);
+    assert!(registry.caller_contexts(Call::BatchGet).is_empty());
 }

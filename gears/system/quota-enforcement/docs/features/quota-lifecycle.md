@@ -387,7 +387,8 @@ auto-deactivated.
 
 **Touches**:
 - API: `PlatformTypesRegistryApi` (platform `types-registry-sdk`, obtained from ClientHub; called by the catalogue read,
-  never inside the storage transaction)
+  never inside the storage transaction); `TypesRegistryApi` under the caller's context for the caller check of a Quota
+  write
 - Entities: `MetricCatalog` (the `kind` trait and the `QuotaGated`/`Direct` mode of the metric's catalogue entry)
 
 ### Quota Metadata Check

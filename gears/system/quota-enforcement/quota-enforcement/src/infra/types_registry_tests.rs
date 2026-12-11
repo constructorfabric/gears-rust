@@ -11,7 +11,7 @@ use super::PlatformTypeRegistry;
 use crate::domain::error::DomainError;
 use crate::domain::ports::type_registry::{RegisteredType, TypeEtag, TypeRead, TypeRegistry};
 use crate::test_support::{
-    METRIC_OTHER, METRIC_REQUESTS, METRIC_TOKENS, metric_type_document, platform_registry,
+    METRIC_OTHER, METRIC_REQUESTS, METRIC_TOKENS, caller, metric_type_document, platform_registry,
 };
 
 const DEADLINE: Duration = Duration::from_millis(200);
@@ -195,4 +195,62 @@ async fn every_read_asks_the_registry_itself() {
         read_one(&adapter, METRIC_TOKENS, None).await.expect("read");
     }
     assert_eq!(registry.platform_calls(Call::BatchGet), 2);
+}
+
+/// The caller check of a write reads under the caller's context through the
+/// tenant client; a refusal of the caller is the caller's, anything else an
+/// outage, and without a tenant client the check fails closed.
+#[tokio::test]
+async fn the_caller_check_reads_as_the_caller_and_keeps_its_refusal() {
+    let registry = platform_registry();
+    let adapter =
+        PlatformTypeRegistry::new(registry.clone(), DEADLINE).with_tenant(registry.clone());
+    let metric = GtsTypeId::new(METRIC_TOKENS);
+    adapter
+        .authorize_caller(caller(), &[&metric])
+        .await
+        .expect("a global type is readable by its caller");
+    assert_eq!(registry.platform_calls(Call::BatchGet), 0);
+    let contexts = registry.caller_contexts(Call::BatchGet);
+    assert_eq!(contexts.len(), 1);
+    assert_eq!(contexts[0].subject_id(), caller().subject_id());
+
+    let refused = CanonicalError::unauthenticated()
+        .with_reason("TOKEN_EXPIRED")
+        .create();
+    registry.inject(Fault::on(Call::BatchGet).first(1).fail(refused));
+    let err = adapter
+        .authorize_caller(caller(), &[&metric])
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(err, DomainError::RegistryRefusedCaller(_)),
+        "{err:?}"
+    );
+
+    registry.inject(
+        Fault::on(Call::BatchGet).first(1).fail(
+            CanonicalError::service_unavailable()
+                .with_detail("down")
+                .create(),
+        ),
+    );
+    let err = adapter
+        .authorize_caller(caller(), &[&metric])
+        .await
+        .expect_err("outage");
+    assert!(
+        matches!(err, DomainError::TypesRegistryUnavailable(_)),
+        "{err:?}"
+    );
+
+    let platform_only = PlatformTypeRegistry::new(registry, DEADLINE);
+    let err = platform_only
+        .authorize_caller(caller(), &[&metric])
+        .await
+        .expect_err("no tenant client");
+    assert!(
+        matches!(err, DomainError::TypesRegistryUnavailable(_)),
+        "{err:?}"
+    );
 }
