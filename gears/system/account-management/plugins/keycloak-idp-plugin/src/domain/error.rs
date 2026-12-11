@@ -154,6 +154,19 @@ pub enum PluginError {
         realm: String,
     },
 
+    /// Adopted mode refused the realm the caller named, before any change in
+    /// Keycloak: the realm holds a tenant boundary already, or the plugin
+    /// created it for another tenant. Phase 15 maps this to
+    /// [`IdpProvisionFailure::CleanFailure`], the answer a realm that does not
+    /// exist gets too.
+    #[error("adopted realm '{realm}' refused: {reason}")]
+    AdoptedRealmRefused {
+        /// Name of the refused realm.
+        realm: String,
+        /// Why the realm cannot be adopted; plugin-written, no provider body.
+        reason: String,
+    },
+
     /// A realm-create request returned an uncertain response, but the
     /// reconciliation probe then returned 404 and proved that no realm was
     /// retained. Phase 15 maps this to [`IdpProvisionFailure::CleanFailure`],
@@ -356,6 +369,7 @@ pub fn failure_variant_label(e: &PluginError) -> &'static str {
         PluginError::AmbiguousCreated { .. } => "ambiguous_created",
         PluginError::CreatedRealmExists { .. } => "created_realm_exists",
         PluginError::RealmCreateNotRetained { .. } => "realm_create_not_retained",
+        PluginError::AdoptedRealmRefused { .. } => "adopted_realm_refused",
         PluginError::BootstrapPermsMissing { .. } => "bootstrap_perms_missing",
         PluginError::DeprovisionNotFound { .. } => "deprovision_not_found",
         PluginError::DeprovisionRetryable { .. } => "deprovision_retryable",
@@ -450,7 +464,15 @@ impl std::fmt::Display for AmbiguousStage {
 pub enum KcStatusKind {
     /// Keycloak answered with this HTTP status code.
     Http(u16),
-    /// Transport-level failure (connect, TLS, reset) before any status.
+    /// No connection was made (DNS, TCP connect, TLS handshake, or the
+    /// connect timeout) to the host the request was last sent to, so that
+    /// host never got it. The client follows redirects, so an earlier hop may
+    /// have answered the request with one; Keycloak's Admin REST API does not
+    /// redirect, so such a hop is a proxy that did not pass the request on.
+    /// Either way the request never reached Keycloak.
+    Connect,
+    /// Transport-level failure (e.g. a reset) after the request may have been
+    /// sent, before any status.
     Transport,
     /// The request timed out.
     Timeout,
@@ -464,7 +486,7 @@ impl KcStatusKind {
     pub fn is_retryable(self) -> bool {
         match self {
             Self::Http(s) => is_retryable_status(s),
-            Self::Transport | Self::Timeout => true,
+            Self::Connect | Self::Transport | Self::Timeout => true,
         }
     }
 }
@@ -483,6 +505,7 @@ impl std::fmt::Display for KcStatusKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Http(s) => write!(f, "{s}"),
+            Self::Connect => write!(f, "connect"),
             Self::Transport => write!(f, "transport"),
             Self::Timeout => write!(f, "timeout"),
         }

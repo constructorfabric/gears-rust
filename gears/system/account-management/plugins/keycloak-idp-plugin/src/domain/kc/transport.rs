@@ -15,6 +15,8 @@
 //! `DeprovisionRetryable` / `UserOpUnavailable` error path is uniform across
 //! both transport failures and non-2xx status.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -30,9 +32,12 @@ use crate::domain::error::PluginError;
 ///
 /// * Returns `Ok((status, body_text))` whenever an HTTP exchange completed,
 ///   even for non-2xx responses. The body is always fully buffered as UTF-8.
-/// * Returns `Err(PluginError::KcRest)` with `KcStatusKind::Transport` or
-///   `KcStatusKind::Timeout` when no HTTP exchange occurred (DNS failure, TCP
-///   connection refused, TLS error, timeout before first byte).
+/// * Returns `Err(PluginError::KcRest)` with `KcStatusKind::Connect` when no
+///   connection was made, so nothing reached Keycloak (DNS failure, TCP
+///   connection refused, TLS error, connect timeout; for a redirected request
+///   see `KcStatusKind::Connect`), and with `KcStatusKind::Transport`
+///   or `KcStatusKind::Timeout` when the exchange broke or timed out after
+///   that, before a status arrived.
 /// * [`KcTransport::raw_request`] injects the W3C `traceparent` header from
 ///   the current tracing span into every outbound request per DESIGN "Component Model".
 #[async_trait]
@@ -50,8 +55,9 @@ pub trait KcTransport: Send + Sync {
     ///
     /// # Errors
     ///
-    /// `PluginError::KcRest` with `KcStatusKind::Transport` or
-    /// `KcStatusKind::Timeout` on transport / connectivity failure.
+    /// `PluginError::KcRest` with `KcStatusKind::Connect`,
+    /// `KcStatusKind::Transport` or `KcStatusKind::Timeout` on transport /
+    /// connectivity failure.
     async fn raw_request(
         &self,
         method: &str,
@@ -59,6 +65,24 @@ pub trait KcTransport: Send + Sync {
         bearer_token: &str,
         body: Option<&Value>,
         path_template: &str,
+    ) -> Result<(u16, String), PluginError>;
+
+    /// [`Self::raw_request`] with `timeout` in place of the transport's
+    /// client-wide request timeout, for this one request only. Retry policy
+    /// and every other part of the contract are unchanged.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::raw_request`]; `KcStatusKind::Timeout` once `timeout`
+    /// elapses.
+    async fn raw_request_with_timeout(
+        &self,
+        method: &str,
+        url: &str,
+        bearer_token: &str,
+        body: Option<&Value>,
+        path_template: &str,
+        timeout: Duration,
     ) -> Result<(u16, String), PluginError>;
 
     /// POST to an OIDC token endpoint using `application/x-www-form-urlencoded`
@@ -69,8 +93,9 @@ pub trait KcTransport: Send + Sync {
     ///
     /// # Errors
     ///
-    /// `PluginError::KcRest` with `KcStatusKind::Transport` or
-    /// `KcStatusKind::Timeout` on transport / connectivity failure.
+    /// `PluginError::KcRest` with `KcStatusKind::Connect`,
+    /// `KcStatusKind::Transport` or `KcStatusKind::Timeout` on transport /
+    /// connectivity failure.
     async fn form_post(
         &self,
         url: &str,
@@ -82,8 +107,9 @@ pub trait KcTransport: Send + Sync {
     ///
     /// # Errors
     ///
-    /// `PluginError::KcRest` with `KcStatusKind::Transport` or
-    /// `KcStatusKind::Timeout` on transport / connectivity failure.
+    /// `PluginError::KcRest` with `KcStatusKind::Connect`,
+    /// `KcStatusKind::Transport` or `KcStatusKind::Timeout` on transport /
+    /// connectivity failure.
     async fn get_unauthenticated(
         &self,
         url: &str,
