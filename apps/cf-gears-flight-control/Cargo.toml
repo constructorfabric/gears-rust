@@ -30,7 +30,9 @@ default = ["static-authn"]
 static-authn = ["dep:static-authn-plugin"]
 oidc-authn = ["dep:oidc-authn-plugin"]
 
-# FIPS-140-3: TLS and toolkit_security::crypto use the OS crypto module (Linux: AWS-LC FIPS, macOS: corecrypto, Windows: CNG). See docs/security/SECURITY.md.
+# FIPS-140-3: TLS and toolkit_security::crypto use the OS crypto module (Linux: AWS-LC FIPS, macOS: corecrypto, Windows: CNG).
+# On macOS and Windows toolkit_security::crypto has no AES-256-GCM route: Aes256Gcm::new returns UnsupportedAlgorithm.
+# See docs/security/SECURITY.md.
 fips = ["toolkit/fips"]
 # Kubernetes platform-plane auth (SA-token TokenReview validation). Enables the
 # toolkit k8s-auth path, the grpc-hub inbound TokenReview validator (the hub

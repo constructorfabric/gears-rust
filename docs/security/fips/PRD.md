@@ -294,14 +294,19 @@ CryptoProviders (`rustls-symcrypt`, `rustls-mbedcrypto-provider`, …).
 
 The system **MUST** verify the running macOS major version against the active Apple corecrypto CMVP cert OE table at
 `fips_provider()` construction time on macOS. Mismatch under `--features fips` MUST fail closed: the runtime witness
-`oe::fips_witness_ok()` reports `false`, so every `fips()` of the provider returns `false`, and the post-install
-`assert!(provider.fips())` in `init_crypto_provider` stops the process at startup. The env-var
+`oe::fips_witness_ok()` reports `false`, so every `fips()` of the provider returns `false`. When
+`init_crypto_provider` installs the provider, its post-install `assert!(provider.fips())` stops the process at startup;
+when another rustls provider is already installed, it returns `CryptoProviderError::FipsProviderConflict` before that
+assert, and the caller MUST propagate the error. The env-var
 `CF_GEARS_FIPS_OE_OVERRIDE=1` sets the witness to `true`; it is for CI on a macOS major whose certificate is pending,
 never for production.
 
 - **Rationale**: A binary built with `--features fips` that runs on a macOS version outside the cert's OE has no valid
-  FIPS claim. The startup assert cannot be silently caught and downgraded by an intermediate `Result`-handling caller;
-  `tls::apply_fips_hardening` also rejects a provider whose `fips()` is `false`.
+  FIPS claim. The startup assert cannot be silently caught and downgraded by an intermediate `Result`-handling caller.
+  It is not the only failure path: with another provider already installed, `init_crypto_provider` fails with
+  `FipsProviderConflict` instead, which the bootstrap (`run.rs`, `oop.rs`) propagates with `?`; a caller that discards
+  that `Result` keeps running on the other provider. `tls::apply_fips_hardening` also rejects a provider whose
+  `fips()` is `false`.
 - **Verification Method**: Inspection of `libs/rustls-corecrypto-provider/src/oe.rs` (`validate_oe`,
   `fips_witness_ok`) and `libs/toolkit/src/bootstrap/crypto.rs` (`init_crypto_provider`) + unit tests.
 - **Acceptance Evidence**: `libs/rustls-corecrypto-provider/src/oe.rs::tests::*`.
@@ -597,7 +602,8 @@ TLS state machine. Only the crypto-primitive backend behind a `cfg` branch MUST 
   crypto and binary-wide policy are tracked by [ADR 0005](adrs/0005-fips-dependency-policy.md),
   `deny-fips.toml` Phase B. Do not equate facade migration with a complete transitive purge.
 - [ ] **TODO-8**: Runtime OE-validation on Linux + Windows. The macOS branch reads `kern.osproductversion` and reports
-  `fips() == false` on a CMVP-cert OE mismatch; the startup assert in `init_crypto_provider` then stops the process. Linux (`/etc/os-release` against the AWS-LC FIPS Provider OE table) and
+  `fips() == false` on a CMVP-cert OE mismatch; `init_crypto_provider` then stops the process with its post-install
+  assert, or returns `FipsProviderConflict` if another provider was installed first. Linux (`/etc/os-release` against the AWS-LC FIPS Provider OE table) and
   Windows (`CurrentBuild` against the CNG CMVP cert table) need an equivalent gate.
 
 ## 14. Traceability
