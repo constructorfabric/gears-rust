@@ -180,7 +180,7 @@ jobs:
 
       - name: Install protoc
         if: runner.environment == 'github-hosted'
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: protoc@3.34.1
 
@@ -227,7 +227,7 @@ jobs:
 
       - name: Install cargo-hack
         if: runner.environment == 'github-hosted'
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-hack
 
@@ -367,7 +367,7 @@ jobs:
 
       - name: Install protoc
         if: runner.environment == 'github-hosted'
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: protoc@3.34.1
 
@@ -413,7 +413,7 @@ jobs:
 
       - name: Install nextest
         if: runner.environment == 'github-hosted'
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: nextest
 
@@ -647,6 +647,9 @@ jobs:
         os: [ ubuntu-latest, macos-latest, windows-latest ]
     env:
       RUSTFLAGS: "-C debuginfo=0"
+      # macos-latest is macOS 26, which has no corecrypto FIPS certificate yet
+      # and is not in SUPPORTED_OE_MACOS_MAJOR. Remove when it is (#5676).
+      CF_GEARS_FIPS_OE_OVERRIDE: ${{ matrix.os == 'macos-latest' && '1' || '' }}
     steps:
       - name: Free disk space
         if: runner.os == 'Linux' && runner.environment == 'github-hosted'
@@ -671,7 +674,7 @@ jobs:
 
       - name: Install protoc
         if: runner.environment == 'github-hosted'
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: protoc@3.34.1
 
@@ -719,7 +722,7 @@ jobs:
 
       - name: Install nextest
         if: runner.environment == 'github-hosted'
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: nextest
 
@@ -887,7 +890,7 @@ jobs:
       # then found no object files to report on.
       - name: Install cargo-llvm-cov and nextest
         if: runner.environment == 'github-hosted'
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-llvm-cov, nextest
 
@@ -1036,7 +1039,7 @@ jobs:
 
       - name: Install cargo-llvm-cov and nextest
         if: runner.environment == 'github-hosted'
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-llvm-cov, nextest
 
@@ -1337,7 +1340,7 @@ jobs:
       # Install tools via prebuilt binaries for speed.
       - name: Install cargo-deny
         if: runner.environment == 'github-hosted'
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-deny@0.20.2
 
@@ -1376,7 +1379,7 @@ jobs:
 
       - name: Install protoc
         if: runner.environment == 'github-hosted'
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: protoc@3.34.1
 
@@ -1410,7 +1413,7 @@ jobs:
 
       - name: Install cargo-llvm-cov
         if: runner.environment == 'github-hosted'
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-llvm-cov, nextest
 
@@ -1577,7 +1580,7 @@ jobs:
 
       - name: Install protoc
         if: runner.environment == 'github-hosted'
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: protoc@3.34.1
 

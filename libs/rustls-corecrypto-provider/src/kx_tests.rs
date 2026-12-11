@@ -122,7 +122,8 @@ fn p256_rejects_point_not_on_curve() {
 /// The two `fips()` assertions delegate to
 /// [`crate::oe::fips_witness_ok`] under the witness rework, so they
 /// pass **only on a host whose macOS major is inside**
-/// [`crate::oe::SUPPORTED_OE_MACOS_MAJOR`]. If a failure here
+/// [`crate::oe::SUPPORTED_OE_MACOS_MAJOR`], or with
+/// `CF_GEARS_FIPS_OE_OVERRIDE=1` (as on macOS 26 in CI). If a failure here
 /// surprises you, check `crate::oe::tests::fips_witness_ok_on_supported_host`
 /// first — it is the canonical attribution test for OE drift.
 #[test]

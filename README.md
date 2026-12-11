@@ -161,7 +161,9 @@ See **[Security Overview](docs/security/SECURITY.md)** for the full breakdown, i
 
 ## FIPS 140-3 support
 
-Built with `--features fips`, Gears route every TLS data-path cryptographic operation through a **CMVP-validated cryptographic module** — AWS-LC FIPS (Linux), Apple corecrypto (macOS), or Microsoft Windows CNG (Windows) — behind a single `rustls 0.23` state machine. Gears are *consumers* of those validated modules, not a CMVP-listed module themselves.
+> **Experimental. Release 1.0 makes no FIPS 140-3 claim.**
+
+Built with `--features fips`, Gears route TLS and the application crypto in `toolkit_security::crypto` through the operating system's FIPS cryptographic module — AWS-LC FIPS (Linux), Apple corecrypto (macOS), or Microsoft Windows CNG (Windows) — behind a single `rustls 0.23` state machine. On macOS and Windows `toolkit_security::crypto` has no AES-256-GCM route (`Aes256Gcm::new` returns `UnsupportedAlgorithm`). Certificate coverage depends on the OS version and the module version. Gears are *consumers* of those modules, not a CMVP-listed module themselves.
 
 See **[Security Overview §9 — Cryptographic Stack & FIPS-140-3](docs/security/SECURITY.md#9-cryptographic-stack--fips-140-3)** for algorithm scope, build prerequisites, runtime/verification gates, and the full "what this does and does not claim" breakdown.
 

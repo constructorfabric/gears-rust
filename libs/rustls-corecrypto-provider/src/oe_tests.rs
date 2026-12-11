@@ -65,28 +65,32 @@ fn unsupported_version_is_rejected_by_whitelist_check() {
     assert!(!SUPPORTED_OE_MACOS_MAJOR.contains(&99));
 }
 
-/// Override env-var detection: empty / "0" / unset must all read
-/// as not-overridden so that a stray export doesn't silently relax
-/// the gate.
+/// Override env-var parsing: empty / "0" / unset must all read as
+/// not-overridden so that a stray export doesn't silently relax the gate.
 ///
-/// Uses `temp_env` (workspace dev-dep) for hermetic per-case env
-/// mutation -- safer than direct `std::env::set_var` calls under
-/// parallel `cargo test`, and avoids the edition-2024 unsafe-set_var
-/// noise.
+/// Tests the pure parser rather than mutating the process environment:
+/// `cargo test` runs this binary as one process, and a test that unsets
+/// the override while another test first evaluates `fips_witness_ok` would
+/// cache a `false` witness for the whole process on an unsupported macOS
+/// major (CI sets the override to `1` as the baseline).
 #[test]
 fn override_treats_empty_and_zero_as_unset() {
-    temp_env::with_var_unset(OE_OVERRIDE_ENV, || {
-        assert!(!override_enabled(), "unset must read as not-overridden");
-    });
-    temp_env::with_var(OE_OVERRIDE_ENV, Some(""), || {
-        assert!(!override_enabled(), "empty must read as not-overridden");
-    });
-    temp_env::with_var(OE_OVERRIDE_ENV, Some("0"), || {
-        assert!(!override_enabled(), "\"0\" must read as not-overridden");
-    });
-    temp_env::with_var(OE_OVERRIDE_ENV, Some("1"), || {
-        assert!(override_enabled(), "\"1\" must read as overridden");
-    });
+    assert!(
+        !override_value_enabled(None),
+        "unset must read as not-overridden"
+    );
+    assert!(
+        !override_value_enabled(Some("")),
+        "empty must read as not-overridden"
+    );
+    assert!(
+        !override_value_enabled(Some("0")),
+        "\"0\" must read as not-overridden"
+    );
+    assert!(
+        override_value_enabled(Some("1")),
+        "\"1\" must read as overridden"
+    );
 }
 
 /// On any reasonable macOS dev/CI host the sysctl read succeeds
@@ -152,16 +156,18 @@ fn compute_fips_witness_returns_false_on_parse_failed() {
     assert!(compute_fips_witness(&err, true));
 }
 
-/// On a healthy macOS dev/CI host (major ∈ [`SUPPORTED_OE_MACOS_MAJOR`])
-/// the cached witness must report `true`. If this test
-/// flips, either the OE whitelist needs extending for a new macOS
-/// release, or the host running CI has rolled past Apple's currently
-/// published cert OE.
+/// On a healthy macOS dev/CI host (major ∈ [`SUPPORTED_OE_MACOS_MAJOR`],
+/// or `CF_GEARS_FIPS_OE_OVERRIDE=1`) the cached witness must report
+/// `true`. If this test flips, the host has rolled past Apple's currently
+/// published cert OE. Add the major to the whitelist only once its
+/// certificate is issued; until then run with the override (the macOS CI
+/// jobs do, because `macos-latest` is macOS 26, see #5676).
 #[test]
 fn fips_witness_ok_on_supported_host() {
     assert!(
         fips_witness_ok(),
         "fips_witness_ok() returned false on the host — check \
-         SUPPORTED_OE_MACOS_MAJOR vs. the running macOS major"
+         SUPPORTED_OE_MACOS_MAJOR vs. the running macOS major, or set \
+         CF_GEARS_FIPS_OE_OVERRIDE=1 on an uncertified macOS major"
     );
 }
