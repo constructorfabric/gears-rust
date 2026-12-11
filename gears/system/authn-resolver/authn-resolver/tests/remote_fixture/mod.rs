@@ -320,10 +320,10 @@ async fn serve(backend: Backend, directory: &Arc<Directory>, config: Value) -> R
     builder.register_rest_with_meta(GEAR, gear as Arc<dyn RestApiCapability>);
     let registry = builder.build_topo_sorted().expect("registry");
 
-    let addr = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
-        probe.local_addr().expect("a bound address")
-    };
+    // The host serves this listener: the port is held from here on, never
+    // released for another test to take before the host binds it.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let addr = listener.local_addr().expect("a bound address");
     let base_url = format!("http://{addr}");
     let internal = SharedSecretInternalAuthenticator::try_new(
         SecretString::from(INTERNAL_TOKEN.to_owned()),
@@ -337,6 +337,7 @@ async fn serve(backend: Backend, directory: &Arc<Directory>, config: Value) -> R
         addr,
         Arc::clone(directory) as Arc<dyn DirectoryClient>,
     )
+    .with_listener(listener)
     .with_internal_authenticator(Some(DynInternalAuthenticator::new(internal)))
     .with_drain_timeout(Duration::from_secs(1));
     let cancel = CancellationToken::new();
@@ -541,8 +542,18 @@ pub fn resolving_at(
     options: &AuthNClientOptions,
     time: &authn_resolver_sdk::cache::CacheTime,
 ) -> Arc<dyn AuthNResolverApi> {
+    resolving_tuned_at(directory, ClientTuning::default(), options, time)
+}
+
+/// [`resolving_at`] with transport `tuning` (the fixture's workload credential added).
+pub fn resolving_tuned_at(
+    directory: &Arc<Directory>,
+    tuning: ClientTuning,
+    options: &AuthNClientOptions,
+    time: &authn_resolver_sdk::cache::CacheTime,
+) -> Arc<dyn AuthNResolverApi> {
     let resolver = Arc::clone(directory) as Arc<dyn EndpointResolver>;
-    let tuning = ClientTuning::default().with_internal_token_provider(Some(internal_token()));
+    let tuning = tuning.with_internal_token_provider(Some(internal_token()));
     Arc::new(
         AuthNResolverApiRestResolvingClient::with_options_and_time(
             resolver, GEAR, tuning, options, time,

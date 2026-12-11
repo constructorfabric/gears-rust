@@ -30,7 +30,7 @@ use toolkit_security::PlatformSecurityContext;
 use toolkit_security::crypto::hash::Sha256;
 
 use super::{
-    Clock, Deadline, Now, expired, expiry_at, load_ended, lock_or_terminate, overloaded,
+    Clock, Deadline, Now, expired, expiry_at, load_ended, lock_or_reset, overloaded,
     spawn_in_caller_context,
 };
 use crate::contract::AuthNResolverApi;
@@ -96,9 +96,24 @@ impl Loads {
 struct State {
     entries: HashMap<Key, Entry>,
     loads: HashMap<Key, Loads>,
+    /// The last load id handed out; never reset, so ids stay unique.
     next_id: u64,
     /// Running load tasks.
     running: usize,
+    /// Loads up to this id started before the last poison recovery: they
+    /// still deliver to their callers but never touch this state.
+    recovered_through: u64,
+}
+
+impl State {
+    /// The state after a poison recovery, fencing every load started before.
+    fn recovered(&self) -> Self {
+        Self {
+            next_id: self.next_id,
+            recovered_through: self.next_id,
+            ..Self::default()
+        }
+    }
 }
 
 struct Shared {
@@ -110,7 +125,7 @@ struct Shared {
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
-        lock_or_terminate(&self.state, |state| *state = State::default())
+        lock_or_reset(&self.state, |state| *state = state.recovered())
     }
 
     /// One call to the resolver; an unusable identity is `Internal`.
@@ -327,6 +342,13 @@ fn settle(shared: &Shared, key: Key, id: u64, started: Option<Now>, outcome: Out
         }
         _ => None,
     };
+    if id <= state.recovered_through {
+        return Delivery {
+            outcome,
+            reuse,
+            expiry,
+        };
+    }
     let fenced = state.loads.get(&key).is_some_and(|loads| id < loads.fence);
     if let (Ok(outcome @ AuthenticationOutcome::Authenticated(_)), Some(reuse)) = (&outcome, reuse)
     {

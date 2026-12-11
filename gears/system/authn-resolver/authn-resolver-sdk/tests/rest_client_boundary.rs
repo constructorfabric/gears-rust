@@ -220,3 +220,31 @@ async fn a_usable_identity_is_a_success() {
         assert!(issued.is_ok(), "{name} exchange failed");
     }
 }
+
+/// A token that breaks the contract's bearer rule (too long, or a control
+/// byte) is rejected as invalid by both clients without an RPC, and the
+/// resolving client answers it before its cache.
+#[tokio::test]
+async fn a_token_breaking_the_bearer_rule_is_rejected_without_a_call() {
+    let (endpoint, calls) = peer(identity(SOME, SOME)).await;
+    let too_long = "a".repeat(authn_resolver_sdk::MAX_PRESENTED_TOKEN_BYTES + 1);
+    for (name, client) in clients(&endpoint) {
+        for token in [too_long.as_str(), "line\nbreak"] {
+            let outcome = client
+                .authenticate(marker(), AuthenticationRequest::new(token))
+                .await
+                .expect("a rejection, not an error");
+
+            assert!(
+                matches!(
+                    &outcome,
+                    authn_resolver_sdk::AuthenticationOutcome::Rejected(rejection)
+                        if rejection.reason == authn_resolver_sdk::RejectionReason::Invalid
+                ),
+                "{name}: {}",
+                token.len()
+            );
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no RPC was made");
+}

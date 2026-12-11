@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::{PlatformSecurityContext, SecurityContext};
 
+use crate::client_id::is_well_formed_client_id;
 use crate::contract::AuthNResolverApi;
 use crate::error::Rejection;
 use crate::models::{ClientCredentialsOutcome, ClientCredentialsRequest, WireSecret};
@@ -86,7 +87,8 @@ impl ClientCredentialsConfig {
     ///
     /// # Errors
     ///
-    /// When `client_id` or `client_secret` is blank, or `scopes` is not a valid
+    /// When `client_id` or `client_secret` is blank, `client_id` is not printable
+    /// ASCII (RFC 6749 `VSCHAR`), or `scopes` is not a valid
     /// scope set (empty, too many, too long, not a scope token). The error
     /// names the field, never a value.
     pub fn validate(&self) -> Result<(), ClientCredentialsConfigError> {
@@ -97,6 +99,9 @@ impl ClientCredentialsConfig {
     fn scope_set(&self) -> Result<Option<ScopeSet>, ClientCredentialsConfigError> {
         if self.client_id.trim().is_empty() {
             return Err(ClientCredentialsConfigError::BlankClientId);
+        }
+        if !is_well_formed_client_id(&self.client_id) {
+            return Err(ClientCredentialsConfigError::MalformedClientId);
         }
         if self.client_secret.expose_secret().trim().is_empty() {
             return Err(ClientCredentialsConfigError::BlankClientSecret);
@@ -125,6 +130,10 @@ pub enum ClientCredentialsConfigError {
     /// `client_id` is empty or whitespace.
     #[error("client_credentials client_id must not be empty")]
     BlankClientId,
+    /// `client_id` holds a byte outside printable ASCII (RFC 6749 `VSCHAR`),
+    /// e.g. a newline from a mis-expanded variable.
+    #[error("client_credentials client_id must be printable ASCII (RFC 6749 VSCHAR)")]
+    MalformedClientId,
     /// `client_secret` is empty or whitespace.
     #[error("client_credentials client_secret must not be empty")]
     BlankClientSecret,

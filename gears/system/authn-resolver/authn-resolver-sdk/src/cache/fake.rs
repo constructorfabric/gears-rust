@@ -187,6 +187,27 @@ pub(super) fn identity(n: u128) -> WireSecurityContext {
     WireSecurityContext::new(Uuid::from_u128(n), Uuid::from_u128(1000), Vec::new())
 }
 
+/// Poison `mutex` the way a panic inside the cache would: a thread panics
+/// while it holds the lock.
+pub(super) fn poison<T: Send>(mutex: &std::sync::Mutex<T>) {
+    std::thread::scope(|scope| {
+        let poisoner = scope.spawn(|| {
+            let _guard = mutex.lock();
+            panic!("poisoning the cache state");
+        });
+        assert!(poisoner.join().is_err(), "the poisoner panicked");
+    });
+    assert!(mutex.is_poisoned());
+}
+
+/// `call`, failing the test instead of hanging when it never finishes (the
+/// paused clock jumps to the limit once every task waits).
+pub(super) async fn within<F: std::future::Future>(call: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(3600), call)
+        .await
+        .expect("the call finished")
+}
+
 /// Let spawned loads and waiters run.
 pub(super) async fn settle() {
     for _ in 0..8 {

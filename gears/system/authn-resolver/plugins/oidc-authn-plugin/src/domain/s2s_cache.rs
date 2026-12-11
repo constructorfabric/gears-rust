@@ -268,13 +268,22 @@ impl S2sTokenCache {
                     async move {
                         // The work runs as its own task: if it panics, the
                         // completion below still runs and clears the flight.
-                        let result =
-                            tokio::spawn(work.in_current_span())
-                                .await
-                                .unwrap_or_else(|_| {
-                                    Err(CanonicalError::internal("the S2S token issuance failed")
-                                        .create())
-                                });
+                        let result = tokio::spawn(work.in_current_span()).await.unwrap_or_else(
+                            |join_error| {
+                                // A fixed category, never the panic payload.
+                                let category = if join_error.is_panic() {
+                                    "panicked"
+                                } else {
+                                    "cancelled"
+                                };
+                                tracing::error!(
+                                    category,
+                                    "the S2S token issuance task ended early"
+                                );
+                                Err(CanonicalError::internal("the S2S token issuance failed")
+                                    .create())
+                            },
+                        );
                         let outcome = inner.complete(&task_key, &task_flight, replaces, result);
                         if tx.send(Some(outcome)).is_err() {
                             // Nobody waits any more; the entry is stored anyway.

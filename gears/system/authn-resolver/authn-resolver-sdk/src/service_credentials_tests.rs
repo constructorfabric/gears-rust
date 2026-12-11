@@ -58,6 +58,12 @@ fn config_validation_names_the_field_never_the_value() {
         Err(ClientCredentialsConfigError::Scopes(_))
     ));
     assert_eq!(config().with_scopes(["read"]).validate(), Ok(()));
+    assert_eq!(
+        ClientCredentialsConfig::new("svc\nx", SecretString::from(SECRET.to_owned())).validate(),
+        Err(ClientCredentialsConfigError::MalformedClientId)
+    );
+    let malformed = ClientCredentialsConfigError::MalformedClientId.to_string();
+    assert!(!malformed.contains("svc"), "{malformed}");
 }
 
 #[test]
@@ -84,17 +90,39 @@ fn config_parses_the_existing_section_shape_and_never_serializes_the_secret() {
     );
 }
 
+/// A variable that expands to whitespace leaves a blank `client_id`, refused as
+/// such after expansion.
 #[test]
 fn blank_after_expansion_is_refused() {
     use toolkit::var_expand::ExpandVars as _;
-    // SAFETY-free: a name no environment defines expands to an error, an empty
-    // variable to an empty value; either way the section is not usable.
-    let mut cfg = ClientCredentialsConfig::new(
-        "${AUTHN_SDK_TEST_UNSET_CLIENT_ID_9F3A}",
-        SecretString::from(SECRET.to_owned()),
+    const VAR: &str = "AUTHN_SDK_TEST_BLANK_CLIENT_ID_9F3A";
+    let mut cfg =
+        ClientCredentialsConfig::new(format!("${{{VAR}}}"), SecretString::from(SECRET.to_owned()));
+
+    temp_env::with_var(VAR, Some("   "), || cfg.expand_vars()).expect("the variable expands");
+
+    assert_eq!(cfg.client_id, "   ");
+    assert_eq!(
+        cfg.validate(),
+        Err(ClientCredentialsConfigError::BlankClientId)
     );
-    let expanded = cfg.expand_vars();
-    assert!(expanded.is_err() || cfg.validate().is_err());
+}
+
+/// A variable holding a multi-line value is refused as malformed after expansion.
+#[test]
+fn a_multiline_value_after_expansion_is_refused() {
+    use toolkit::var_expand::ExpandVars as _;
+    const VAR: &str = "AUTHN_SDK_TEST_MULTILINE_CLIENT_ID_9F3A";
+    let mut cfg =
+        ClientCredentialsConfig::new(format!("${{{VAR}}}"), SecretString::from(SECRET.to_owned()));
+
+    temp_env::with_var(VAR, Some("svc\nother"), || cfg.expand_vars())
+        .expect("the variable expands");
+
+    assert_eq!(
+        cfg.validate(),
+        Err(ClientCredentialsConfigError::MalformedClientId)
+    );
 }
 
 // ---------------------------------------------------------------- calls

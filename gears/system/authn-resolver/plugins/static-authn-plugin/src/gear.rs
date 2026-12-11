@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use anyhow::Context as _;
 use async_trait::async_trait;
 use authn_resolver_sdk::{AuthNResolverPluginBackend, AuthNResolverPluginSpecV1};
 use toolkit::Gear;
@@ -50,8 +51,11 @@ impl StaticAuthNPlugin {
 #[async_trait]
 impl Gear for StaticAuthNPlugin {
     async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
-        // Load configuration
-        let cfg: StaticAuthNPluginConfig = ctx.config_expanded_or_default()?;
+        // `mode` is required: a missing section or mode fails here, never
+        // falling back to `accept_all`.
+        let cfg: StaticAuthNPluginConfig = ctx
+            .config_expanded()
+            .context("the static AuthN plugin needs a configuration with an explicit `mode`")?;
         if matches!(cfg.mode, crate::config::AuthNMode::AcceptAll) {
             tracing::warn!(
                 "Static AuthN plugin is running in `accept_all` mode - \

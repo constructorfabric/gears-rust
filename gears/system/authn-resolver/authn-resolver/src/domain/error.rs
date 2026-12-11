@@ -31,6 +31,14 @@ pub enum DomainError {
     #[error("{field} must not be empty")]
     EmptyField { field: &'static str },
 
+    /// A request field breaks its syntax. Names the field and the rule, never
+    /// its value.
+    #[error("{field} {rule}")]
+    MalformedField {
+        field: &'static str,
+        rule: &'static str,
+    },
+
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -48,6 +56,9 @@ impl DomainError {
                 .create(),
             Self::EmptyField { field } => AuthNRequest::invalid_argument()
                 .with_field_violation(field, "must not be empty", "EMPTY")
+                .create(),
+            Self::MalformedField { field, rule } => AuthNRequest::invalid_argument()
+                .with_field_violation(field, rule, "MALFORMED")
                 .create(),
             Self::InvalidPluginInstance { .. } | Self::Internal(_) => {
                 CanonicalError::internal("the AuthN resolver failed").create()

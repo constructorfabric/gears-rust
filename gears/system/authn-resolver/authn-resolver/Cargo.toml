@@ -19,14 +19,14 @@ workspace = true
 
 [features]
 default = []
-# OoP binary (authn-resolver-oop): the dedicated remote AuthN role, with the static
-# plugin and the catalogue it is selected through (the api-contracts OoP pattern).
+# OoP binary (authn-resolver-oop): the dedicated remote AuthN role with the static
+# plugin. The types registry is the platform's, reached through `consumes` and the
+# directory, never a catalogue embedded in this binary.
 oop_module = [
     "dep:clap",
     "dep:mimalloc",
     "toolkit/bootstrap",
     "dep:static-authn-plugin",
-    "dep:types-registry",
 ]
 
 [[bin]]
@@ -76,7 +76,6 @@ tracing = { workspace = true }
 clap = { workspace = true, optional = true }
 mimalloc = { workspace = true, optional = true }
 static-authn-plugin = { workspace = true, optional = true }
-types-registry = { workspace = true, optional = true }
 
 [dev-dependencies]
 # In-process integration: the static plugin gear beside the resolver gear on one Hub.

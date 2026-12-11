@@ -116,3 +116,49 @@ fn validation_names_the_invalid_option() {
         assert!(err.to_string().starts_with(field), "{err}");
     }
 }
+
+/// Every bound is inclusive: the bound itself is valid, one step past it is
+/// refused under its own name.
+#[test]
+fn every_bound_is_inclusive() {
+    let durations = [
+        ("inbound", "max_ttl"),
+        ("s2s", "max_ttl"),
+        ("s2s", "safety_margin"),
+        ("s2s", "min_backoff"),
+        ("s2s", "max_backoff"),
+        ("s2s", "acquisition_timeout"),
+    ];
+    let counts = [
+        ("inbound", "max_entries", 100_000),
+        ("s2s", "max_entries", 100_000),
+        ("inbound", "max_in_flight", 4096),
+    ];
+    let mut cases = Vec::new();
+    for (cache, key) in durations {
+        // `max_backoff` must stay at least `min_backoff`.
+        let section = |value: &str| {
+            if key == "min_backoff" {
+                json!({ key: value, "max_backoff": "24h" })
+            } else {
+                json!({ key: value })
+            }
+        };
+        cases.push((cache, key, section("24h"), section("86401s")));
+    }
+    for (cache, key, max) in counts {
+        cases.push((cache, key, json!({ key: max }), json!({ key: max + 1 })));
+    }
+    for (cache, key, at, past) in cases {
+        let field = format!("cache.{cache}.{key}");
+        parse(json!({ "cache": { cache: at } }))
+            .validate()
+            .unwrap_or_else(|err| panic!("{field} at the bound: {err}"));
+
+        let err = parse(json!({ "cache": { cache: past } }))
+            .validate()
+            .expect_err(&field);
+
+        assert_eq!(err.field, field);
+    }
+}

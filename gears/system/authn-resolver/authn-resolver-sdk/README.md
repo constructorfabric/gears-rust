@@ -62,6 +62,10 @@ Only a dedicated resolver is reachable: one with `rest.enabled: true` serves
 | `AuthNResolverApiRestResolvingClient::with_options(.., &options)` | directory | the given `AuthNClientOptions` (validated) |
 | `AuthNResolverApiRestClient::new(ClientConfig)` | fixed | none |
 
+Both enforce the bearer rule before any request: a token over 16 KiB (`MAX_PRESENTED_TOKEN_BYTES`) or
+with a C0 control byte (`0x00`-`0x1F`) is answered `Rejected(Invalid)` without an RPC, and the resolving
+client does so before its cache.
+
 Both normalise every call error by category: the error is rebuilt with fixed text, keeping
 only its category and `retry_after`, so nothing a peer wrote reaches the caller or its logs. A
 `200` success whose identity has a nil subject or tenant is `Internal`, never a success.

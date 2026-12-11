@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use authn_resolver_sdk::client_id::LoggedClientId;
 use authn_resolver_sdk::{
     AuthNResolverPluginBackend, AuthNResolverPluginSpecV1, AuthenticationOutcome,
     AuthenticationRequest, AuthenticationResult, CachePolicy, ClientCredentialsOutcome,
@@ -375,7 +376,7 @@ impl OidcAuthNPlugin {
     }
 
     /// Answer a client-credentials exchange through the S2S token cache.
-    #[instrument(skip_all, fields(client_id = %request.client_id))]
+    #[instrument(skip_all, fields(client_id = %LoggedClientId(&request.client_id)))]
     async fn exchange(
         &self,
         request: ClientCredentialsRequest,

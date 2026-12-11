@@ -5,7 +5,8 @@
 //! `TOOLKIT_DIRECTORY_ENDPOINT`), and with `rest.enabled: true` in its config serves
 //! `/authn-resolver/v1` at internal visibility and registers itself in the
 //! directory, so workers without a local resolver authenticate through it. The
-//! plugin is the static one, selected through the linked types registry.
+//! plugin is the static one. Plugin publication and selection go to the platform's
+//! types registry, resolved through the directory like the resolver itself.
 
 mod registered_gears;
 

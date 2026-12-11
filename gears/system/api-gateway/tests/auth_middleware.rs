@@ -1242,7 +1242,7 @@ async fn an_unusable_identity_is_500() {
 }
 
 #[tokio::test]
-async fn test_no_plugin_available_returns_503() {
+async fn test_service_unavailable_returns_503() {
     let mock = mock_returning_error(|| CanonicalError::service_unavailable().create());
     let router = create_auth_enabled_router(mock, false).await;
 
@@ -1260,7 +1260,7 @@ async fn test_no_plugin_available_returns_503() {
     assert_eq!(
         response.status(),
         StatusCode::SERVICE_UNAVAILABLE,
-        "NoPluginAvailable should yield 503"
+        "ServiceUnavailable should yield 503"
     );
     assert_eq!(content_type(&response), PROBLEM_JSON);
     // A 503 is an infrastructure failure, not a credential rejection, so it
@@ -1271,12 +1271,16 @@ async fn test_no_plugin_available_returns_503() {
     assert_eq!(problem.context["retry_after_seconds"], 5);
 }
 
+/// The resolver as a resource, so its builder yields a `DeadlineExceeded`.
+#[toolkit_canonical_errors::resource_error(toolkit_gts::gts_id!("cf.test.gateway.authn_resolver.v1~"))]
+struct ResolverResource;
+
+/// A resolver that gave up in time (`DeadlineExceeded`) is an outage like
+/// `ServiceUnavailable`: `503` with a retry hint, never a bearer challenge.
 #[tokio::test]
-async fn test_service_unavailable_returns_503() {
+async fn test_resolver_deadline_returns_503() {
     let mock = mock_returning_error(|| {
-        CanonicalError::service_unavailable()
-            .with_detail("plugin down")
-            .create()
+        ResolverResource::deadline_exceeded("the resolver gave up").create()
     });
     let router = create_auth_enabled_router(mock, false).await;
 
@@ -1294,7 +1298,7 @@ async fn test_service_unavailable_returns_503() {
     assert_eq!(
         response.status(),
         StatusCode::SERVICE_UNAVAILABLE,
-        "ServiceUnavailable should yield 503"
+        "DeadlineExceeded should yield 503"
     );
     assert_eq!(content_type(&response), PROBLEM_JSON);
     // A 503 is an infrastructure failure, not a credential rejection, so it

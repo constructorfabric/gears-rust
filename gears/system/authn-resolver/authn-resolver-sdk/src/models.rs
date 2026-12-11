@@ -202,7 +202,36 @@ impl AuthenticationRequest {
         self.fresh = fresh;
         self
     }
+
+    /// Whether the token breaks the contract's bearer rule: longer than
+    /// [`MAX_PRESENTED_TOKEN_BYTES`], or holding a C0 control byte
+    /// (`0x00`-`0x1F`). Such a token is `Rejected(Invalid)` by the resolver and by the
+    /// SDK's REST clients before any plugin call, cache admission or RPC. An
+    /// empty token does not break it: it is refused as `InvalidArgument`.
+    #[must_use]
+    pub fn breaks_bearer_rule(&self) -> bool {
+        let token = self.bearer_token.expose_secret().as_bytes();
+        token.len() > MAX_PRESENTED_TOKEN_BYTES || token.iter().any(|&byte| byte < 0x20)
+    }
 }
+
+/// The longest presented bearer token the contract accepts: 16 KiB, in bytes.
+pub const MAX_PRESENTED_TOKEN_BYTES: usize = 16 * 1024;
+
+/// Bytes of the largest compact JSON of an [`AuthenticationRequest`] around
+/// its token: `{"bearer_token":"","fresh":false}`.
+pub const AUTHENTICATION_REQUEST_ENVELOPE_BYTES: usize =
+    r#"{"bearer_token":"","fresh":false}"#.len();
+
+/// The largest compact JSON body of an [`AuthenticationRequest`] whose token
+/// passes [`AuthenticationRequest::breaks_bearer_rule`], 32 801 bytes: without
+/// C0 control bytes a token byte escapes to at most two (`"` and `\\`), so
+/// twice the token cap plus the envelope. The bound is for the SDK clients'
+/// encoding (`serde_json` escapes only `"`, `\\` and C0 bytes); a client that
+/// escapes non-ASCII as `\uXXXX` can exceed it. A resolver serving REST must
+/// accept a body this large.
+pub const MAX_AUTHENTICATION_REQUEST_BYTES: usize =
+    2 * MAX_PRESENTED_TOKEN_BYTES + AUTHENTICATION_REQUEST_ENVELOPE_BYTES;
 
 impl fmt::Debug for AuthenticationRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

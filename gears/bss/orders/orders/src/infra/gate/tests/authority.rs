@@ -95,6 +95,10 @@ fn configured_identities_without_a_resolver_refuse_startup() {
     assert!(commercial_authority(None, &[]).is_ok());
 }
 
+/// The `AuthN` resolver as a resource, so its builder yields the platform's errors.
+#[toolkit_canonical_errors::resource_error(toolkit_gts::gts_id!("cf.test.orders.authn_resolver.v1~"))]
+struct ResolverResource;
+
 #[tokio::test]
 async fn exchange_failures_are_typed() {
     let rejected = resolver_answering(Ok(MockAuthNResolver::credentials_rejected(
@@ -113,6 +117,16 @@ async fn exchange_failures_are_typed() {
     ));
     let down = resolver_answering(Err(CanonicalError::service_unavailable().create()));
     let authority = AuthnAuthority::new(down, &[identity(SELLER)]);
+    assert!(matches!(
+        authority.service_context(SELLER).await,
+        Err(AuthorityError::Unavailable)
+    ));
+    // The resolver's own deadline (not the gate's) is an outage too.
+    let late = resolver_answering(Err(ResolverResource::deadline_exceeded(
+        "the resolver gave up",
+    )
+    .create()));
+    let authority = AuthnAuthority::new(late, &[identity(SELLER)]);
     assert!(matches!(
         authority.service_context(SELLER).await,
         Err(AuthorityError::Unavailable)

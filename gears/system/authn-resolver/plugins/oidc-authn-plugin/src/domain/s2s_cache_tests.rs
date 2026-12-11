@@ -605,6 +605,7 @@ async fn concurrent_distinct_keys_never_leave_more_than_max_entries() {
     assert_eq!(stored, 1);
 }
 
+#[tracing_test::traced_test]
 #[tokio::test(start_paused = true)]
 async fn a_panicking_issuance_is_internal_and_the_next_call_issues_again() {
     let cache = cache(HOUR);
@@ -617,6 +618,9 @@ async fn a_panicking_issuance_is_internal_and_the_next_call_issues_again() {
         matches!(panicked, Err(CanonicalError::Internal { .. })),
         "{panicked:?}"
     );
+    assert!(logs_contain("the S2S token issuance task ended early"));
+    assert!(logs_contain("panicked"));
+    assert!(!logs_contain("loader failure"), "never the panic payload");
 
     let loader = Loader::new(vec![Ok(issued("t1", HOUR))]);
     let outcome = call(&cache, &request(), &loader).await.unwrap();

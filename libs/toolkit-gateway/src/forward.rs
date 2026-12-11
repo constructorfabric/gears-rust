@@ -19,7 +19,7 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use secrecy::ExposeSecret as _;
+use secrecy::{ExposeSecret as _, SecretString};
 use toolkit_canonical_errors::{ForeignPassthrough, Problem};
 use toolkit_http::{HttpClient, HttpError, HttpResponse, RequestBuilder};
 use toolkit_security::SecurityContext;
@@ -93,9 +93,8 @@ impl Forwarder {
             );
         };
         let builder = match effective_bearer {
-            Some(bearer) => {
-                apply_request_headers_except_authorization(builder, &headers).bearer_auth(&bearer)
-            }
+            Some(bearer) => apply_request_headers_except_authorization(builder, &headers)
+                .bearer_auth(bearer.expose_secret()),
             None => apply_request_headers(builder, &headers),
         }
         .body_bytes(body);
@@ -156,7 +155,7 @@ fn build_target_url(target: &RouteMatch, uri: &http::Uri) -> String {
 /// exactly these bytes, so an empty, whitespace-bearing or non-ASCII token is
 /// never sent and never trimmed into a different credential: the caller
 /// answers `500` and forwards nothing, never the presented credential.
-fn effective_bearer(req: &Request) -> Result<Option<String>, Unforwardable> {
+fn effective_bearer(req: &Request) -> Result<Option<SecretString>, Unforwardable> {
     let Some(bearer) = req
         .extensions()
         .get::<SecurityContext>()
@@ -173,7 +172,7 @@ fn effective_bearer(req: &Request) -> Result<Option<String>, Unforwardable> {
     if parsed.expose_secret() != bearer {
         return Err(Unforwardable);
     }
-    Ok(Some(bearer.to_owned()))
+    Ok(Some(parsed))
 }
 
 /// The authenticated bearer cannot be carried in an `Authorization` header.

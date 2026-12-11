@@ -18,6 +18,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use authn_resolver_sdk::cache::CacheTime;
 use authn_resolver_sdk::{
     AuthNClientOptions, AuthNResolverApi, AuthNResolverPluginBackend, ClientCredentialsOutcome,
     ClientCredentialsRequest,
@@ -155,9 +156,13 @@ async fn a_burst_of_rejections_across_caches_is_one_post_and_one_new_token() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_background_refresh_over_a_cold_plugin_entry_issues_a_new_token() {
-    let idp = MockIdp::spawn(Duration::from_secs(4));
+    // The SDK cache runs on controlled time: its refresh point is reached by advancing it, and
+    // real time only bounds the waits. A one-minute token with a one-second margin: the
+    // refresh point falls between about 41s and 48s, the entry serves until about 59s.
+    let time = CacheTime::new();
+    let idp = MockIdp::spawn(Duration::from_secs(60));
     let (_resolver, directory, _counting) = served(&idp, 1).await;
-    let cache = remote_fixture::resolving(&directory, Some(&short_margin()));
+    let cache = remote_fixture::resolving_at(&directory, &short_margin(), &time);
     let first = exchange(&cache, request()).await;
     assert!(first.is_some());
     // Another client takes the plugin's only slot: the first client's entry is cold.
@@ -172,79 +177,69 @@ async fn a_background_refresh_over_a_cold_plugin_entry_issues_a_new_token() {
     );
     assert_eq!(idp.posts(), 2);
 
-    // Until the refresh POSTs, every call is served the old token: a call that missed instead
-    // would have POSTed and returned a new one itself.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while idp.posts() < 3 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the background refresh POSTs"
-        );
-        let served_old = exchange(&cache, request()).await;
-        assert!(
-            served_old.is_some() && token(&served_old) == token(&first),
-            "the old entry serves meanwhile"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let mut refreshed = exchange(&cache, request()).await;
-    while refreshed.is_some() && token(&refreshed) == token(&first) {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the refresh is stored"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        refreshed = exchange(&cache, request()).await;
-    }
+    // The refresh POST is held: past the refresh point one call starts the background load
+    // and is served the old token; so is every call while the POST is held.
+    idp.hold();
+    time.advance(Duration::from_secs(50));
+    assert_eq!(
+        token(&bounded(exchange(&cache, request())).await),
+        token(&first),
+        "the call that starts the refresh"
+    );
+    idp.until_posts(3).await;
+    assert_eq!(
+        token(&bounded(exchange(&cache, request())).await),
+        token(&first),
+        "the old entry serves while the refresh is held"
+    );
+    let settled = barrier(&cache, &first);
+    idp.release();
+    let refreshed = bounded(settled).await.expect("the barrier completes");
 
     let (Some((new_token, new_expiry)), Some((old_token, old_expiry))) = (&refreshed, &first)
     else {
         panic!("both reads are issued tokens");
     };
     assert!(new_token != old_token, "a new token");
+    // JWT `exp` has one-second resolution and the cache clock, not real time, reached the
+    // refresh point: the new deadline is not earlier, and may fall in the same second.
     assert!(
-        matches!((new_expiry, old_expiry), (Some(new), Some(old)) if new > old),
-        "a later deadline"
+        matches!((new_expiry, old_expiry), (Some(new), Some(old)) if new >= old),
+        "not an earlier deadline"
+    );
+    assert_eq!(
+        token(&exchange(&cache, request()).await),
+        new_token.as_str(),
+        "the refresh is stored"
     );
     assert_eq!(idp.posts(), 3);
 }
 
-/// Call `cache` alone until `done` holds for the token it serves (real clock, bounded). A
-/// failure names the hop counts: resolver calls and token-endpoint POSTs.
-async fn drive(
-    cache: &Arc<dyn AuthNResolverApi>,
-    hops: &(&Counting, &MockIdp),
-    mut done: impl FnMut(&str) -> bool,
-    what: &str,
-) -> String {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-    loop {
-        let answer = exchange(cache, request()).await;
-        let token = token(&answer);
-        let (rpcs, posts) = (hops.0.exchanges(), hops.1.posts());
-        assert!(
-            !token.is_empty(),
-            "{what}: every call is issued ({rpcs} RPCs, {posts} POSTs)"
-        );
-        if done(token) {
-            return token.to_owned();
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "{what}: timed out ({rpcs} RPCs, {posts} POSTs)"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+/// `call`, bounded on the real clock so a lost signal fails the test instead of hanging it.
+async fn bounded<F: std::future::Future>(call: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .expect("the call completes")
 }
 
-/// Wiring coverage on the real clock (the deterministic acceptance is `remote_s2s.rs`): two
-/// independent SDK caches refreshing through one resolver replica share each replacement.
-/// Tokens live 300s; the SDK reuses them for 2s (`max_ttl`), so its background refresh runs
-/// about every 1.5s, away from the short-token degraded mode and second-level `exp`
-/// boundaries. Per cycle, cache A alone is called until it serves a new token (its refresh
-/// by digest: one POST), then cache B alone until it serves that token (taken from the
-/// plugin: no POST). Driving one cache at a time keeps the target from moving while the other
-/// catches up.
+/// A conditional call replacing `old` on `cache`, running: it joins the cache's background
+/// load and completes with it. Should it start only after the load settled, the SDK answers
+/// it from the stored replacement without a call. Either way its completion means the load
+/// settled.
+fn barrier(cache: &Arc<dyn AuthNResolverApi>, old: &Issued) -> tokio::task::JoinHandle<Issued> {
+    let cache = Arc::clone(cache);
+    let request = request().replacing(&secrecy::SecretString::from(token(old).to_owned()));
+    tokio::spawn(async move { exchange(&cache, request).await })
+}
+
+/// Wiring coverage (the deterministic acceptance is `remote_s2s.rs`): two independent SDK
+/// caches, as two pods, refreshing through one resolver replica share each replacement.
+/// Tokens live 300s; the SDK reuses them for 2s (`max_ttl`), so a cache's background refresh
+/// point falls between 1.4s and 1.6s of its own controlled clock. Per cycle, cache A's clock
+/// moves past that point and one call starts A's refresh (by digest: one POST, held until
+/// it arrives); then B's clock moves and one call starts B's refresh, which the plugin
+/// answers with A's replacement (no POST; awaited on its resolver call). A conditional call
+/// on each cache is the barrier that its refresh settled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn independent_caches_share_one_post_per_refresh_cycle() {
     let idp = MockIdp::spawn(Duration::from_secs(300));
@@ -252,35 +247,66 @@ async fn independent_caches_share_one_post_per_refresh_cycle() {
     let options: AuthNClientOptions =
         serde_json::from_value(json!({ "cache": { "s2s": { "max_ttl": "2s" } } }))
             .expect("options");
+    let (time_a, time_b) = (CacheTime::new(), CacheTime::new());
     let (a, b) = (
-        remote_fixture::resolving(&directory, Some(&options)),
-        remote_fixture::resolving(&directory, Some(&options)),
+        remote_fixture::resolving_at(&directory, &options, &time_a),
+        remote_fixture::resolving_at(&directory, &options, &time_b),
     );
-    let hops = (counting.as_ref(), &idp);
+    let past_the_refresh_point = Duration::from_millis(1_700);
 
-    let mut current = drive(&a, &hops, |_| true, "cache A loads").await;
-    drive(
-        &b,
-        &hops,
-        |token| token == current,
-        "cache B gets the plugin's token",
-    )
-    .await;
+    let mut current = exchange(&a, request()).await;
+    assert!(current.is_some(), "cache A loads");
+    assert_eq!(
+        token(&exchange(&b, request()).await),
+        token(&current),
+        "cache B gets the plugin's token"
+    );
     assert_eq!(idp.posts(), 1, "one POST for the first token");
 
     for cycle in 1..=2 {
-        let before = idp.posts();
+        let posts = idp.posts();
         let previous = current.clone();
-        current = drive(&a, &hops, |token| token != previous, "cache A refreshes").await;
+
+        idp.hold();
+        time_a.advance(past_the_refresh_point);
+        assert_eq!(
+            token(&bounded(exchange(&a, request())).await),
+            token(&previous),
+            "cycle {cycle}: the call that starts cache A's refresh"
+        );
+        idp.until_posts(posts + 1).await;
+        let settled = barrier(&a, &previous);
+        idp.release();
+        current = bounded(settled).await.expect("cache A's barrier completes");
+        assert!(
+            current.is_some() && token(&current) != token(&previous),
+            "cycle {cycle}: cache A refreshed"
+        );
         assert_eq!(
             idp.posts(),
-            before + 1,
+            posts + 1,
             "cycle {cycle}: one POST for cache A's refresh"
         );
-        drive(&b, &hops, |token| token == current, "cache B catches up").await;
+
+        let rpcs = counting.exchanges();
+        time_b.advance(past_the_refresh_point);
+        assert_eq!(
+            token(&bounded(exchange(&b, request())).await),
+            token(&previous),
+            "cycle {cycle}: the call that starts cache B's refresh"
+        );
+        counting.until_exchanges(rpcs + 1).await;
+        let caught_up = bounded(barrier(&b, &previous))
+            .await
+            .expect("cache B's barrier completes");
+        assert_eq!(
+            token(&caught_up),
+            token(&current),
+            "cycle {cycle}: cache B takes cache A's replacement"
+        );
         assert_eq!(
             idp.posts(),
-            before + 1,
+            posts + 1,
             "cycle {cycle}: cache B takes the replacement without a POST"
         );
     }

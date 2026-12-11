@@ -234,9 +234,21 @@ fn s2s_exchange_returns_identity_for_valid_credentials() {
 #[test]
 fn s2s_exchange_rejects_wrong_secret() {
     let service = Service::from_config(&s2s_config(None));
-    assert_invalid_client(
-        &service.exchange_client_credentials(&ClientCredentialsRequest::new("my-service", "wrong")),
-    );
+    // `my-secret` is configured: a different length, the same length, a
+    // prefix, an extension, and one differing only in its last byte.
+    for secret in [
+        "wrong",
+        "my-secreX",
+        "my-secre",
+        "my-secret!",
+        "my-secreT",
+        "",
+    ] {
+        assert_invalid_client(
+            &service
+                .exchange_client_credentials(&ClientCredentialsRequest::new("my-service", secret)),
+        );
+    }
 }
 
 #[test]

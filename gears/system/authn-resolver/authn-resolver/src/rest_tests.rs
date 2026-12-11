@@ -11,7 +11,8 @@ use std::sync::Arc;
 use authn_resolver_sdk::testing::MockAuthNResolver;
 use authn_resolver_sdk::{
     AuthNResolverPluginBackend, AuthNResolverPluginSpecV1, AuthenticationOutcome,
-    AuthenticationResult, CachePolicy, RejectionReason, TokenSha256, WireSecurityContext,
+    AuthenticationRequest, AuthenticationResult, CachePolicy, MAX_AUTHENTICATION_REQUEST_BYTES,
+    MAX_PRESENTED_TOKEN_BYTES, RejectionReason, TokenSha256, WireSecurityContext,
 };
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -439,6 +440,49 @@ async fn the_body_limit_is_64_kib_on_both_routes() {
         );
         assert_eq!(cache.as_deref(), Some("no-store"), "{path}");
     }
+}
+
+/// At the smallest body limit REST may run with, the worst accepted bearer
+/// (cap length, every byte escaped) still reaches the plugin; one byte of body
+/// more is `413` before dispatch.
+#[tokio::test]
+async fn the_smallest_supported_body_limit_admits_every_accepted_bearer() {
+    let plugin = Arc::new(MockAuthNResolver::new());
+    plugin.authenticate_returns(Ok(MockAuthNResolver::authenticated(identity())));
+    let (_, router, _) = serve(
+        &plugin,
+        json!({
+            "vendor": "cf",
+            "rest": { "enabled": true, "max_body_bytes": MAX_AUTHENTICATION_REQUEST_BYTES }
+        }),
+    )
+    .await;
+    let worst = serde_json::to_string(&AuthenticationRequest::new(
+        "\"".repeat(MAX_PRESENTED_TOKEN_BYTES),
+    ))
+    .unwrap();
+    assert_eq!(
+        worst.len(),
+        MAX_AUTHENTICATION_REQUEST_BYTES,
+        "exactly the limit"
+    );
+
+    let (status, _, _) = send(&router, post(AUTHENTICATE, "application/json", worst)).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(plugin.authenticate_call_count(), 1, "the plugin was called");
+
+    let (status, _, _) = send(
+        &router,
+        post(
+            AUTHENTICATE,
+            "application/json",
+            body_of_size(AUTHENTICATE, MAX_AUTHENTICATION_REQUEST_BYTES + 1),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(plugin.authenticate_call_count(), 1, "not dispatched");
 }
 
 #[toolkit_canonical_errors::resource_error(toolkit_gts::gts_id!("cf.test.authn.rest_backend.v1~"))]

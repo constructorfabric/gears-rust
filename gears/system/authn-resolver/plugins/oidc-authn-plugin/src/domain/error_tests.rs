@@ -11,6 +11,7 @@ fn token_faults() -> Vec<AuthNError> {
         AuthNError::UntrustedIssuer,
         AuthNError::MissingClaim("tenant_id".to_owned()),
         AuthNError::InvalidSubject,
+        AuthNError::InvalidTenant,
         AuthNError::KidNotFound,
         AuthNError::UnsupportedAlgorithm,
         AuthNError::InvalidAudience,
@@ -110,6 +111,20 @@ fn an_unusable_issued_token_or_endpoint_answer_is_internal() {
     }
 }
 
+/// Claims that passed validation but cannot form a security context are the
+/// plugin's failure on both operations, never a rejection of the token.
+#[test]
+fn an_unbuildable_security_context_is_internal_on_both_operations() {
+    assert!(matches!(
+        AuthNError::SecurityContextBuild.inbound(),
+        Err(CanonicalError::Internal { .. })
+    ));
+    assert!(matches!(
+        AuthNError::SecurityContextBuild.exchange(),
+        CanonicalError::Internal { .. }
+    ));
+}
+
 #[test]
 fn canonical_errors_carry_fixed_text() {
     let detail = "secret-SENTINEL";
@@ -125,13 +140,17 @@ fn canonical_errors_carry_fixed_text() {
 
 #[test]
 fn metric_labels_are_stable() {
-    assert_eq!(AuthNError::SignatureInvalid.metric_label(), "unauthorized");
-    assert_eq!(
-        AuthNError::IdpUnreachable.metric_label(),
-        "service_unavailable"
-    );
-    assert_eq!(
-        AuthNError::TokenEndpointRefused.metric_label(),
-        "token_acquisition_failed"
-    );
+    for error in token_faults()
+        .into_iter()
+        .chain(std::iter::once(AuthNError::TokenExpired))
+    {
+        assert_eq!(error.metric_label(), "unauthorized", "{error}");
+    }
+    for error in outages() {
+        assert_eq!(error.metric_label(), "service_unavailable", "{error}");
+    }
+    for error in endpoint_faults() {
+        assert_eq!(error.metric_label(), "token_acquisition_failed", "{error}");
+    }
+    assert_eq!(AuthNError::SecurityContextBuild.metric_label(), "internal");
 }

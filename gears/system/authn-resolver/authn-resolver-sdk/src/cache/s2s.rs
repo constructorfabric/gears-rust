@@ -57,8 +57,7 @@ use toolkit_security::PlatformSecurityContext;
 use toolkit_security::crypto::mac::HmacSha256;
 
 use super::{
-    Clock, Deadline, Now, expired, expiry_at, load_ended, lock_or_terminate,
-    spawn_in_caller_context,
+    Clock, Deadline, Now, expired, expiry_at, load_ended, lock_or_reset, spawn_in_caller_context,
 };
 use crate::contract::AuthNResolverApi;
 use crate::error::Rejection;
@@ -261,7 +260,22 @@ impl Slot {
 #[derive(Default)]
 struct State {
     slots: HashMap<Key, Slot>,
+    /// The last load id handed out; never reset, so ids stay unique.
     next_id: u64,
+    /// Loads up to this id started before the last poison recovery: they
+    /// still deliver to their callers but never touch this state.
+    recovered_through: u64,
+}
+
+impl State {
+    /// The state after a poison recovery, fencing every load started before.
+    fn recovered(&self) -> Self {
+        Self {
+            next_id: self.next_id,
+            recovered_through: self.next_id,
+            ..Self::default()
+        }
+    }
 }
 
 struct Shared {
@@ -273,14 +287,15 @@ struct Shared {
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
-        lock_or_terminate(&self.state, |state| *state = State::default())
+        lock_or_reset(&self.state, |state| *state = state.recovered())
     }
 }
 
 /// See the module docs.
 pub(super) struct S2sCache {
     shared: Arc<Shared>,
-    /// `None` when the platform cannot key HMAC: then no keyed call is made.
+    /// `None` when the cache is off (`max_ttl = 0`, nothing is keyed) or the
+    /// platform cannot key HMAC (then every cached call fails as `Internal`).
     mac: Option<HmacSha256>,
 }
 
@@ -340,13 +355,19 @@ impl S2sCache {
         settings: S2sCacheSettings,
         clock: Clock,
     ) -> Self {
-        let mut key = [0_u8; 32];
-        let mac = toolkit_security::crypto::rng::fill(&mut key)
-            .and_then(|()| HmacSha256::new(&key))
-            .inspect_err(|_| {
-                tracing::warn!("the AuthN client cannot key its S2S cache; S2S calls will fail");
-            })
-            .ok();
+        let mac = if settings.max_ttl.is_zero() {
+            None
+        } else {
+            let mut key = [0_u8; 32];
+            toolkit_security::crypto::rng::fill(&mut key)
+                .and_then(|()| HmacSha256::new(&key))
+                .inspect_err(|_| {
+                    tracing::error!(
+                        "the AuthN client cannot key its S2S cache; S2S calls will fail"
+                    );
+                })
+                .ok()
+        };
         Self {
             shared: Arc::new(Shared {
                 api,
@@ -374,10 +395,11 @@ impl S2sCache {
             .mac
             .as_ref()
             .and_then(|mac| mac.sign(req.client_secret.expose_secret().as_bytes()).ok());
+        // Not an outage: the key never appears, so a retry cannot succeed.
         let Some(secret) = secret else {
-            return Err(CanonicalError::service_unavailable()
-                .with_detail("the AuthN client cannot key the S2S request")
-                .create());
+            return Err(
+                CanonicalError::internal("the AuthN client cannot key the S2S request").create(),
+            );
         };
         let key = Key {
             client_id: req.client_id.clone(),
@@ -558,6 +580,9 @@ impl S2sCache {
         let shared = &self.shared;
         let mut state = shared.lock();
         let now = shared.clock.now();
+        if id <= state.recovered_through {
+            return;
+        }
         let Some(slot) = state.slots.get_mut(key) else {
             return;
         };
@@ -699,6 +724,9 @@ fn settle(shared: &Shared, key: &Key, id: u64, started: Option<Now>, outcome: Ou
         reuse,
         expiry,
     };
+    if id <= state.recovered_through {
+        return delivery(outcome);
+    }
     let Some(slot) = state.slots.get_mut(key) else {
         return delivery(outcome);
     };

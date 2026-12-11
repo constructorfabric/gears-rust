@@ -20,6 +20,7 @@ use toolkit_security::PlatformSecurityContext;
 
 use crate::cache::CachedAuthNResolver;
 use crate::contract::AuthNResolverApi;
+use crate::error::{Rejection, RejectionReason};
 use crate::models::{
     AuthenticationOutcome, AuthenticationRequest, ClientCredentialsOutcome,
     ClientCredentialsRequest,
@@ -100,6 +101,13 @@ pub fn normalize(err: &CanonicalError) -> CanonicalError {
     }
 }
 
+/// The answer to a token that breaks the contract's bearer rule
+/// ([`AuthenticationRequest::breaks_bearer_rule`]), given without an RPC:
+/// the resolver would reject it, and a large one would not fit its body limit.
+fn bearer_rule_rejection() -> AuthenticationOutcome {
+    AuthenticationOutcome::Rejected(Rejection::new(RejectionReason::Invalid))
+}
+
 /// The error a success with an unusable identity becomes.
 fn unusable_identity() -> CanonicalError {
     CanonicalError::internal("the AuthN resolver returned an unusable identity").create()
@@ -164,6 +172,9 @@ impl AuthNResolverApi for AuthNResolverApiRestClient {
         ctx: PlatformSecurityContext,
         req: AuthenticationRequest,
     ) -> Result<AuthenticationOutcome, CanonicalError> {
+        if req.breaks_bearer_rule() {
+            return Ok(bearer_rule_rejection());
+        }
         self.inner
             .authenticate(ctx, req)
             .await
@@ -298,6 +309,11 @@ impl AuthNResolverApi for AuthNResolverApiRestResolvingClient {
         ctx: PlatformSecurityContext,
         req: AuthenticationRequest,
     ) -> Result<AuthenticationOutcome, CanonicalError> {
+        // Before cache admission: a full cache must not answer an overload
+        // error for a token the contract rejects anyway.
+        if req.breaks_bearer_rule() {
+            return Ok(bearer_rule_rejection());
+        }
         self.inner.authenticate(ctx, req).await
     }
 

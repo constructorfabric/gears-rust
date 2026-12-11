@@ -77,7 +77,9 @@ gears:
       vendor: cf              # selects the plugin: this vendor, lowest priority
       rest:
         enabled: false        # true: the dedicated remote AuthN role (below)
-        max_body_bytes: 65536 # per request, both routes; at most 1 MiB
+        max_body_bytes: 65536 # per request, both routes; at most 1 MiB; with REST
+                              # enabled at least 32801 (the largest accepted bearer
+                              # as the SDK clients encode it)
 ```
 
 Plugin selection is automatic based on GTS registration. Use the `static-authn` feature flag to
@@ -93,7 +95,8 @@ a user bearer; both together are refused with `401 MIXED_CREDENTIALS`):
 | `POST /authn-resolver/v1/authenticate` | `200` with `authenticated` or `rejected` |
 | `POST /authn-resolver/v1/exchange-client-credentials` | `200` with `issued` or `rejected` |
 
-A rejected token or rejected credentials is a `200 rejected`, not an error. Failures are
+A rejected token or rejected credentials is a `200 rejected`, not an error; so is a token above
+16 KiB or with a C0 control byte (`0x00`-`0x1F`), refused before the plugin. Failures are
 canonical Problems carrying no backend text: `400`, `401`, `413` (body over `max_body_bytes`),
 `415`, `422`, `501` (the plugin does not support the exchange), `503` (plugin or IdP
 unavailable, retryable), `500` (anything else, including an unusable plugin success). Every

@@ -92,6 +92,57 @@ async fn empty_fields_are_invalid_arguments_and_never_reach_the_plugin() {
     plugin.assert_exchange_not_called();
 }
 
+/// A token that breaks the contract's bearer rule is rejected as invalid
+/// without a plugin call; one at the cap reaches the plugin.
+#[tokio::test]
+async fn a_token_breaking_the_bearer_rule_is_rejected_before_the_plugin() {
+    let plugin = Arc::new(MockAuthNResolver::new());
+    let service = service_over(&plugin);
+    let too_long = "a".repeat(authn_resolver_sdk::MAX_PRESENTED_TOKEN_BYTES + 1);
+    for token in [too_long.as_str(), "line\nbreak", "nul\u{0}"] {
+        let outcome = authenticate(&service, token).await.expect("a rejection");
+
+        assert!(
+            matches!(
+                &outcome,
+                AuthenticationOutcome::Rejected(rejection)
+                    if rejection.reason == RejectionReason::Invalid
+            ),
+            "{}",
+            token.len()
+        );
+    }
+    plugin.assert_authenticate_not_called();
+
+    plugin.authenticate_returns(Ok(MockAuthNResolver::authenticated(identity())));
+    let at_cap = "a".repeat(authn_resolver_sdk::MAX_PRESENTED_TOKEN_BYTES);
+    authenticate(&service, &at_cap).await.expect("at the cap");
+    assert_eq!(plugin.authenticate_call_count(), 1);
+}
+
+/// A `client_id` outside printable ASCII (RFC 6749 `VSCHAR`) is refused before
+/// the plugin, naming the field and the rule, never the value.
+#[tokio::test]
+async fn a_malformed_client_id_is_refused_before_the_plugin() {
+    let plugin = Arc::new(MockAuthNResolver::new());
+    let service = service_over(&plugin);
+    for client_id in ["svc\ninjected", "svc\t", "svc\u{441}"] {
+        let err = service
+            .exchange_client_credentials(marker(), ClientCredentialsRequest::new(client_id, "s"))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, CanonicalError::InvalidArgument { .. }),
+            "{client_id:?}: {err:?}"
+        );
+        let rendered = format!("{err:?}");
+        assert!(rendered.contains("MALFORMED"), "{rendered}");
+        assert!(!rendered.contains("injected"), "{rendered}");
+    }
+    plugin.assert_exchange_not_called();
+}
+
 #[tokio::test]
 async fn fresh_and_the_replaced_token_digest_reach_the_plugin() {
     let plugin = Arc::new(MockAuthNResolver::new());

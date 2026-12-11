@@ -7,7 +7,7 @@
 //! tokens, secrets and keys are never logged or printed.
 //!
 //! Primitives ported from the abandoned `issue-5566` branch: [`Deadline`]
-//! (monotonic + wall clock), [`lock_or_terminate`], [`spawn_in_caller_context`].
+//! (monotonic + wall clock), [`lock_or_reset`], [`spawn_in_caller_context`].
 //! Every load runs as its own task, so a cancelled caller never cancels the
 //! load others wait for.
 
@@ -256,16 +256,22 @@ fn expired(expiry: Option<Deadline>, now: Now) -> bool {
 
 /// Lock `mutex`; if a panic poisoned it, reset the state with `reset` first:
 /// partially updated state is discarded, never trusted.
-fn lock_or_terminate<T>(mutex: &Mutex<T>, mut reset: impl FnMut(&mut T)) -> MutexGuard<'_, T> {
-    loop {
-        match mutex.lock() {
-            Ok(guard) => return guard,
-            Err(poisoned) => {
-                let mut guard = poisoned.into_inner();
-                reset(&mut guard);
-                drop(guard);
-                mutex.clear_poison();
-            }
+///
+/// The poison is cleared while the guard is still held, so exactly one caller
+/// resets and reports the recovery; `reset` must fence the loads that started
+/// before it (they settle without touching the new state).
+fn lock_or_reset<T>(mutex: &Mutex<T>, reset: impl FnOnce(&mut T)) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            reset(&mut guard);
+            mutex.clear_poison();
+            tracing::error!(
+                "the AuthN client cache recovered from a panic: its entries were dropped and \
+                 running loads no longer count against its limits"
+            );
+            guard
         }
     }
 }
@@ -297,8 +303,9 @@ fn overloaded() -> CanonicalError {
         .create()
 }
 
-/// [`AuthNResolverApi`] with the SDK cache in front of `inner`.
-pub struct CachedAuthNResolver {
+/// [`AuthNResolverApi`] with the SDK cache in front of `inner`: only the
+/// resolving REST client uses it, so the cache is not a public type.
+pub(crate) struct CachedAuthNResolver {
     inbound: InboundCache,
     s2s: S2sCache,
 }
@@ -309,7 +316,7 @@ impl CachedAuthNResolver {
     /// # Errors
     ///
     /// When `options` do not pass [`AuthNClientOptions::validate`].
-    pub fn new(
+    pub(crate) fn new(
         inner: Arc<dyn AuthNResolverApi>,
         options: &AuthNClientOptions,
     ) -> Result<Self, AuthNClientOptionsError> {
@@ -367,3 +374,8 @@ impl AuthNResolverApi for CachedAuthNResolver {
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[path = "time_tests.rs"]
 mod time_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "tracing_tests.rs"]
+mod tracing_tests;

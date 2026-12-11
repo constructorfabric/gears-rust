@@ -38,6 +38,7 @@ toolkit_gts::declare_gts_inventory!();
 pub mod bearer;
 #[cfg(feature = "rest-client")]
 pub mod cache;
+pub mod client_id;
 pub mod contract;
 pub mod error;
 pub mod gts;
@@ -64,14 +65,13 @@ pub use contract::{
 pub use error::{Rejection, RejectionReason};
 pub use gts::AuthNResolverPluginSpecV1;
 pub use models::{
-    AuthenticationOutcome, AuthenticationRequest, AuthenticationResult, CachePolicy,
-    ClientCredentialsOutcome, ClientCredentialsRequest, ClientCredentialsResult, TokenSha256,
-    WireCachePolicy, WireSecret, WireSecurityContext,
+    AUTHENTICATION_REQUEST_ENVELOPE_BYTES, AuthenticationOutcome, AuthenticationRequest,
+    AuthenticationResult, CachePolicy, ClientCredentialsOutcome, ClientCredentialsRequest,
+    ClientCredentialsResult, MAX_AUTHENTICATION_REQUEST_BYTES, MAX_PRESENTED_TOKEN_BYTES,
+    TokenSha256, WireCachePolicy, WireSecret, WireSecurityContext,
 };
 // REST projection: the HTTP binding (always), route registration
 // (`rest-server`) and the sanitised clients (`rest-client`).
-#[cfg(feature = "rest-client")]
-pub use cache::CachedAuthNResolver;
 pub use options::{
     AuthNClientOptions, AuthNClientOptionsError, CacheSettings, InboundCacheSettings,
     S2sCacheSettings,

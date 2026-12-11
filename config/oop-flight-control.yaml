@@ -41,6 +41,14 @@ gears:
         directory_endpoint: "http://127.0.0.1:50051"
         # set low (1s) so the lifecycle e2e tests observe route sync promptly
         sync_interval_secs: 1
+      # Platform-plane credential of this host: validates the workload token
+      # OoP units present on co-hosted internal routes. Every OoP unit of the
+      # local topology shares it: they publish and read their GTS documents
+      # (e.g. AuthN plugin instances) in this host's types registry, the only
+      # registry in the directory.
+      internal_auth:
+        provider: shared_secret
+        secret: "oop-e2e-internal-token"
 
   service-discovery:
     config: {}

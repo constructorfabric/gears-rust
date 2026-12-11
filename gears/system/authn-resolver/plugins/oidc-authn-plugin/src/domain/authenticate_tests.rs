@@ -585,6 +585,37 @@ fn an_exchanged_token_lives_until_the_earlier_of_exp_and_expires_in() {
     ));
 }
 
+/// `expires_in` counts from the request: the time the answer took is
+/// already spent, and an answer slower than its lifetime is expired.
+#[test]
+fn an_exchanged_token_loses_the_time_its_answer_took() {
+    let wall = UtcDateTime::from_unix_timestamp(1_000_000).unwrap();
+    let requested_at = Instant::now();
+    let exp = wall + time::Duration::hours(1);
+    let expires_in = Some(Duration::from_secs(600));
+
+    let now = requested_at + Duration::from_secs(100);
+    let (at, left) = exchange_lifetime(exp, expires_in, requested_at, now, wall).unwrap();
+    assert_eq!(
+        (at, left),
+        (
+            wall + time::Duration::seconds(500),
+            Duration::from_secs(500)
+        )
+    );
+
+    for elapsed in [600, 601] {
+        let now = requested_at + Duration::from_secs(elapsed);
+        assert!(
+            matches!(
+                exchange_lifetime(exp, expires_in, requested_at, now, wall),
+                Err(AuthNError::TokenExpired)
+            ),
+            "{elapsed}s"
+        );
+    }
+}
+
 // --- S2S exchange ---------------------------------------------------------
 
 /// A token endpoint answering from a script, counting its calls.

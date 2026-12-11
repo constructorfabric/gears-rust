@@ -1,19 +1,22 @@
-#![cfg(feature = "rest-client")]
 #![allow(clippy::expect_used)]
 //! A cache load runs as its own task inside the caller's span and on the
 //! caller's subscriber (authn-resolver DESIGN §4.1), even when that subscriber is not the
 //! global one and the load runs on another worker thread.
 //!
-//! One test in its own binary: a scoped subscriber in a binary whose other
-//! tests run in parallel without one is subject to tracing's global caches.
+//! The scoped subscriber is registered before the test's own callsites are
+//! first hit, so their interest is computed with it in place, whatever other
+//! tests of this binary run in parallel.
 
 use std::sync::{Arc, Mutex};
 
-use authn_resolver_sdk::testing::MockAuthNResolver;
-use authn_resolver_sdk::{
-    AuthNClientOptions, AuthNResolverApi, AuthenticationOutcome, AuthenticationRequest,
-    AuthenticationResult, CachePolicy, CachedAuthNResolver, WireSecurityContext,
+use super::CachedAuthNResolver;
+use crate::contract::AuthNResolverApi;
+use crate::models::{
+    AuthenticationOutcome, AuthenticationRequest, AuthenticationResult, CachePolicy,
+    WireSecurityContext,
 };
+use crate::options::AuthNClientOptions;
+use crate::testing::MockAuthNResolver;
 use toolkit_security::PlatformSecurityContext;
 use tracing::Instrument;
 use uuid::Uuid;

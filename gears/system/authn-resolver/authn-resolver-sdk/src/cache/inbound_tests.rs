@@ -6,7 +6,10 @@ use std::time::Duration;
 use serde_json::json;
 use toolkit_canonical_errors::CanonicalError;
 
-use super::super::fake::{Fake, TestTime, cached, ctx, identity, settle};
+use tracing::Instrument as _;
+use tracing_test::traced_test;
+
+use super::super::fake::{Fake, TestTime, cached, ctx, identity, poison, settle, within};
 use crate::contract::AuthNResolverApi;
 use crate::error::{Rejection, RejectionReason};
 use crate::models::{
@@ -330,6 +333,89 @@ async fn a_panicking_load_fails_its_callers_and_frees_its_slot() {
     fake.mock
         .authenticate_returns(Ok(authenticated(1, CachePolicy::MaxAge(SECONDS(30)))));
     assert_eq!(success(cache.authenticate(ctx(), request("t")).await).0, 1);
+}
+
+/// A load started before a poison recovery still answers its own callers, but
+/// never touches the recovered state: no entry, no released capacity, and no
+/// newer flight of the same key settled in its place. The recovery is
+/// reported once.
+#[traced_test]
+#[tokio::test(start_paused = true)]
+async fn a_load_pending_across_a_poison_recovery_is_fenced() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    let calls = std::sync::atomic::AtomicU64::new(0);
+    fake.mock.on_authenticate(move |_| {
+        let subject = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        Ok(authenticated(
+            u128::from(subject),
+            CachePolicy::MaxAge(SECONDS(30)),
+        ))
+    });
+    fake.hold_plain();
+    let cache = Arc::new(cached(
+        &fake,
+        &options(&json!({ "max_in_flight": 1 })),
+        time,
+    ));
+    let call = |token: &'static str| {
+        let cache = Arc::clone(&cache);
+        tokio::spawn(
+            async move { cache.authenticate(ctx(), request(token)).await }.in_current_span(),
+        )
+    };
+
+    let before = call("t");
+    settle().await;
+    poison(&cache.inbound.shared.state);
+    let after = call("t");
+    settle().await;
+    assert_eq!(
+        fake.mock.authenticate_call_count(),
+        2,
+        "a new load after the reset"
+    );
+
+    fake.release(1);
+    assert_eq!(
+        success(within(before).await.unwrap()).0,
+        1,
+        "the old load answers its caller"
+    );
+    let joined = call("t");
+    settle().await;
+    assert_eq!(
+        fake.mock.authenticate_call_count(),
+        2,
+        "joined the newer load"
+    );
+    let other = within(cache.authenticate(ctx(), request("u"))).await;
+    assert!(
+        matches!(other, Err(CanonicalError::ServiceUnavailable { .. })),
+        "the old load released no capacity"
+    );
+
+    fake.release(1);
+    assert_eq!(success(within(after).await.unwrap()).0, 2);
+    assert_eq!(success(within(joined).await.unwrap()).0, 2);
+    assert_eq!(
+        success(within(cache.authenticate(ctx(), request("t"))).await).0,
+        2
+    );
+    assert_eq!(
+        fake.mock.authenticate_call_count(),
+        2,
+        "the newer result was stored"
+    );
+    logs_assert(|lines| {
+        match lines
+            .iter()
+            .filter(|line| line.contains("recovered from a panic"))
+            .count()
+        {
+            1 => Ok(()),
+            n => Err(format!("{n} recovery events")),
+        }
+    });
 }
 
 /// F3-6: a caller arriving after a forced load started never joins the older

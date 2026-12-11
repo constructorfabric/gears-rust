@@ -69,6 +69,7 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net"
 axum = { workspace = true }
 toolkit-canonical-errors = { workspace = true }
 proptest = { workspace = true }
+temp-env = { workspace = true }
 tracing = { workspace = true }
 tracing-test = { workspace = true }
 tracing-subscriber = { workspace = true }

@@ -980,6 +980,7 @@ async fn build_oop_serve_options(
         version,
         advertise_uri,
         listen_addr,
+        listener: None,
         probe_bind_addr,
         drain_timeout: Duration::from_secs(cfg.drain_timeout_secs),
         heartbeat_interval,

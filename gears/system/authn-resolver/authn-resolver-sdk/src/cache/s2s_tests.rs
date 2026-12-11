@@ -8,7 +8,9 @@ use serde_json::json;
 use toolkit_canonical_errors::CanonicalError;
 
 use super::super::CachedAuthNResolver;
-use super::super::fake::{Fake, TestTime, cached, cached_with_jitter, ctx, identity, settle};
+use super::super::fake::{
+    Fake, TestTime, cached, cached_with_jitter, ctx, identity, poison, settle, within,
+};
 use crate::contract::AuthNResolverApi;
 use crate::error::{Rejection, RejectionReason};
 use crate::models::{
@@ -1925,4 +1927,73 @@ async fn a_forced_load_on_a_full_cache_takes_the_unit_of_its_entry() {
 
     assert!(token(forced) == 2, "the credential is the expected one");
     assert_eq!(used_units(&cache), 1);
+}
+
+/// A load started before a poison recovery still answers its own callers, but
+/// never settles the newer load of the same key nor stores its token.
+#[tokio::test(start_paused = true)]
+async fn a_load_pending_across_a_poison_recovery_is_fenced() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    issuing(&fake, SECONDS(300));
+    fake.hold();
+    let cache = Arc::new(cached(&fake, &AuthNClientOptions::default(), time));
+
+    let before = spawn_exchange(&cache, request()).await;
+    poison(&cache.s2s.shared.state);
+    let after = spawn_exchange(&cache, request()).await;
+    assert_eq!(
+        fake.mock.exchange_call_count(),
+        2,
+        "a new load after the reset"
+    );
+
+    fake.release(1);
+    assert_eq!(
+        token(within(before).await.unwrap()),
+        1,
+        "the old load answers its caller"
+    );
+    let joined = spawn_exchange(&cache, request()).await;
+    assert_eq!(fake.mock.exchange_call_count(), 2, "joined the newer load");
+
+    fake.release(1);
+    assert_eq!(token(within(after).await.unwrap()), 2);
+    assert_eq!(token(within(joined).await.unwrap()), 2);
+    let cached_token = within(cache.exchange_client_credentials(ctx(), request())).await;
+    assert_eq!(token(cached_token), 2, "the newer token was stored");
+    assert_eq!(fake.mock.exchange_call_count(), 2);
+}
+
+/// A cache that could not key HMAC fails every cached call as `Internal`:
+/// a retry cannot succeed, so it is not reported as an outage. Nothing is
+/// sent to the resolver.
+#[tokio::test(start_paused = true)]
+async fn an_unkeyed_cache_fails_as_internal() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    issuing(&fake, SECONDS(300));
+    let mut cache = cached(&fake, &AuthNClientOptions::default(), time);
+    cache.s2s.mac = None;
+
+    let outcome = cache.exchange_client_credentials(ctx(), request()).await;
+
+    assert!(matches!(outcome, Err(CanonicalError::Internal { .. })));
+    assert_eq!(fake.mock.exchange_call_count(), 0);
+}
+
+/// With the cache off nothing is keyed, and calls pass through.
+#[tokio::test(start_paused = true)]
+async fn a_disabled_cache_keys_nothing() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    issuing(&fake, SECONDS(300));
+    let cache = cached(&fake, &options(&json!({ "max_ttl": "0s" })), time);
+
+    assert!(cache.s2s.mac.is_none());
+    assert_eq!(
+        token(cache.exchange_client_credentials(ctx(), request()).await),
+        1
+    );
+    assert_eq!(
+        token(cache.exchange_client_credentials(ctx(), request()).await),
+        2
+    );
 }

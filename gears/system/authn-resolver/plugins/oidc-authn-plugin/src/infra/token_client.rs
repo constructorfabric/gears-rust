@@ -11,6 +11,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use authn_resolver_sdk::client_id::LoggedClientId;
 use authn_resolver_sdk::{ClientCredentialsRequest, RejectionReason};
 use http::StatusCode;
 use secrecy::{ExposeSecret, SecretString};
@@ -98,7 +99,10 @@ impl TokenClient {
         request: &ClientCredentialsRequest,
         issuer_trust: &IssuerTrustConfig,
     ) -> Result<TokenEndpointAnswer, AuthNError> {
-        debug!(client_id = %request.client_id, "requesting an S2S token from the IdP");
+        debug!(
+            client_id = %LoggedClientId(&request.client_id),
+            "requesting an S2S token from the IdP"
+        );
         let endpoint = self.resolve_token_endpoint(issuer_trust).await?;
         let scopes = request
             .scopes

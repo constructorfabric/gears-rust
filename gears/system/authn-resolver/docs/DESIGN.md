@@ -379,7 +379,15 @@ Rules common to both routes:
   (`X-ToolKit-Internal-Token`). The token being checked is data in the body; a request that also carries
   `Authorization` is refused with `401 MIXED_CREDENTIALS`.
 - **Verb**: `POST` for both, so that no token or secret appears in a URL.
-- **Body limit**: `rest.max_body_bytes`, default 64 KiB; above it `413`.
+- **Body limit**: `rest.max_body_bytes`, default 64 KiB; above it `413`. With REST enabled it is at least
+  32 801 bytes (`MAX_AUTHENTICATION_REQUEST_BYTES`: a 16 KiB token whose every byte escapes, plus the
+  envelope), so every bearer the contract accepts fits as the SDK clients encode it. A client that escapes
+  non-ASCII as `\uXXXX` spends up to three bytes per token byte (six on a two-byte character), at most
+  49 185 bytes, which the default 64 KiB fits.
+- **Bearer rule**: a presented token is at most 16 KiB (`MAX_PRESENTED_TOKEN_BYTES`) with no C0 control byte
+  (`0x00`-`0x1F`). A token that breaks it is `rejected` (`invalid`) by the resolver before the plugin,
+  and by the SDK's REST clients without an RPC (the resolving client before its cache), so consumers see a
+  rejection, never a `413` turned into an infrastructure failure.
 - **Responses**: JSON on success, RFC 9457 Problems on failure, `Cache-Control: no-store` on every handler response.
 - **Retries**: none declared. The resolver never answers with a redirect.
 
@@ -758,7 +766,7 @@ has its own plugin cache, and a replica holding an older live token answers a co
   `exchange-client-credentials` to test client credentials against the IdP: the plugin answers `invalid_client`
   precisely, and neither the resolver nor the plugin slows down repeated attempts (the SDK backoff protects only
   callers that use the SDK). The remote role is off by default and its routes are internal; authorization and limits
-  per caller are deferred (section 4.6).
+  per caller are deferred (section 4.6; #6440, #6441).
 - **First-party scopes.** The OIDC plugin maps a first-party client to unrestricted scopes on every hop, whatever
   scopes the exchange requested. Its S2S claim mapping may also differ from the inbound one, so the identity returned
   by an exchange equals what the next hop derives from the same token only when the two mappings agree.
@@ -778,7 +786,7 @@ has its own plugin cache, and a replica holding an older live token answers a co
 | Two-phase migration of `x-secctx-bin` to v2 | Carries `expires_at` across the binary hop |
 | RFC 7662 introspection endpoint for external resource servers | A separate exposed adapter over the same contract. `authenticate` is not that endpoint: it returns a mapped platform identity, not token claims |
 | Cache metrics (#5523) | Names to be agreed with the observability catalogue |
-| Authorization and limits per calling workload | Which workloads may call each remote route and which client ids a workload may exchange, checked before the plugin is called and answered with a workload-level `403`; a limit on failed exchanges per caller; a bound on concurrent work per resolver replica. The caller's identity is recorded with each decision (#6430). The same caller identity is the actor of a future token exchange (#6433) |
+| Authorization and limits per calling workload (#6440, #6441) | Which workloads may call each remote route and which client ids a workload may exchange, checked before the plugin is called and answered with a workload-level `403` (#6440); a limit on failed exchanges per caller and a bound on concurrent work per resolver replica (#6441). The caller's identity is recorded with each decision (#6430). The same caller identity is the actor of a future token exchange (#6433) |
 
 ## 5. Traceability
 
