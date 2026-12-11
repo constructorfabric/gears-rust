@@ -1,16 +1,14 @@
 //! `OAuth2` client credentials token exchange client.
 //!
 //! Implements the `client_credentials` grant (RFC 6749 section 4.4) against an
-//! `IdP` token endpoint and classifies the answer (RFC 6749 §5.1–5.2). It
-//! caches nothing: the plugin's S2S token cache stores only tokens that passed
-//! JWT validation and claim mapping.
-//!
-//! Client authentication is `client_secret_post` (the credentials travel in
-//! the form body).
+//! `IdP` token endpoint using `client_secret_post` (form credentials).
+//! Classifies responses per RFC 6749 §5.1–5.2. Only the plugin caches
+//! tokens, after JWT validation and claim mapping.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use authn_resolver_sdk::client_id::LoggedClientId;
 use authn_resolver_sdk::{ClientCredentialsRequest, RejectionReason};
 use http::StatusCode;
 use secrecy::{ExposeSecret, SecretString};
@@ -98,7 +96,10 @@ impl TokenClient {
         request: &ClientCredentialsRequest,
         issuer_trust: &IssuerTrustConfig,
     ) -> Result<TokenEndpointAnswer, AuthNError> {
-        debug!(client_id = %request.client_id, "requesting an S2S token from the IdP");
+        debug!(
+            client_id = %LoggedClientId(&request.client_id),
+            "requesting an S2S token from the IdP"
+        );
         let endpoint = self.resolve_token_endpoint(issuer_trust).await?;
         let scopes = request
             .scopes

@@ -6,10 +6,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use authn_resolver_sdk::client_id::{LoggedClientId, is_well_formed_client_id};
 use authn_resolver_sdk::{
     AuthNResolverPluginBackend, AuthNResolverPluginSpecV1, AuthenticationOutcome,
     AuthenticationRequest, ClientCredentialsOutcome, ClientCredentialsRequest, Rejection,
-    WireSecurityContext,
+    RejectionReason, WireSecurityContext,
 };
 use toolkit::client_hub::{ClientHub, ClientScope};
 use toolkit::plugins::{GtsPluginSelector, choose_registered_plugin_instance, is_discovery_outage};
@@ -34,10 +35,9 @@ const DISCOVERY_BUDGET: Duration = Duration::from_secs(30);
 /// `AuthN` resolver service.
 ///
 /// Discovers plugins via types-registry and delegates authentication calls.
-/// Every answer is checked at this boundary, for both bindings: request
-/// fields are validated, backend errors are normalised
-/// ([`normalize_backend_error`]) and a success with a nil subject or tenant
-/// becomes `Internal`. Only categories and rejection reasons are logged.
+/// Both bindings validate requests, normalise backend errors
+/// ([`normalize_backend_error`]) and reject nil subjects or tenants as
+/// `Internal`. Log only categories and rejection reasons.
 ///
 /// The selection is process-wide, so it is read on the platform plane: no tenant
 /// credential is needed — or available — to find the plugin that validates one.
@@ -138,7 +138,8 @@ impl Service {
     ///
     /// `InvalidArgument` for an empty token; `ServiceUnavailable` when no
     /// plugin is available; a normalised backend error otherwise. A rejected
-    /// token is `Ok(Rejected)`.
+    /// token is `Ok(Rejected)`, also one that breaks the contract's bearer
+    /// rule (too long, or a C0 control byte), without a plugin call.
     #[tracing::instrument(skip_all, fields(fresh = req.fresh))]
     pub async fn authenticate(
         &self,
@@ -154,14 +155,17 @@ impl Service {
                 },
             ));
         }
+        if req.breaks_bearer_rule() {
+            let rejection = Rejection::new(RejectionReason::Invalid);
+            log_rejection(OP, &rejection);
+            return Ok(AuthenticationOutcome::Rejected(rejection));
+        }
         let plugin = self.get_plugin().await.map_err(|e| refuse(OP, e))?;
         let presented = req.bearer_token.clone();
         match plugin.authenticate(ctx, req).await {
             Ok(AuthenticationOutcome::Authenticated(mut result)) => {
                 checked_identity(OP, &result.security_context)?;
-                // The presented bearer is never echoed back: an access token
-                // equal to it is dropped (the caller falls back to the
-                // presented token, the same effective bearer).
+                // Omit an identical token. The caller already falls back to the presented bearer.
                 if result.access_token.as_ref().is_some_and(|token| {
                     toolkit_security::crypto::constant_time_eq(
                         token.expose_secret().as_bytes(),
@@ -185,11 +189,12 @@ impl Service {
     ///
     /// # Errors
     ///
-    /// `InvalidArgument` for an empty `client_id` or `client_secret`;
+    /// `InvalidArgument` for an empty `client_id` or `client_secret`, or a
+    /// `client_id` outside printable ASCII (RFC 6749 `VSCHAR`);
     /// `ServiceUnavailable` when no plugin is available; a normalised backend
     /// error otherwise (`Unimplemented` when the plugin has no exchange).
     /// Rejected credentials are `Ok(Rejected)`.
-    #[tracing::instrument(skip_all, fields(client_id = %req.client_id, fresh = req.fresh))]
+    #[tracing::instrument(skip_all, fields(client_id = tracing::field::Empty, fresh = req.fresh))]
     pub async fn exchange_client_credentials(
         &self,
         ctx: PlatformSecurityContext,
@@ -199,6 +204,20 @@ impl Service {
         if req.client_id.trim().is_empty() {
             return Err(refuse(OP, DomainError::EmptyField { field: "client_id" }));
         }
+        if !is_well_formed_client_id(&req.client_id) {
+            return Err(refuse(
+                OP,
+                DomainError::MalformedField {
+                    field: "client_id",
+                    rule: "must be printable ASCII (RFC 6749 VSCHAR)",
+                },
+            ));
+        }
+        // Recorded only once well formed, as a bounded prefix.
+        tracing::Span::current().record(
+            "client_id",
+            tracing::field::display(LoggedClientId(&req.client_id)),
+        );
         if req.client_secret.is_empty() {
             return Err(refuse(
                 OP,
@@ -211,6 +230,15 @@ impl Service {
         match plugin.exchange_client_credentials(ctx, req).await {
             Ok(ClientCredentialsOutcome::Issued(result)) => {
                 checked_identity(OP, &result.security_context)?;
+                // An empty bearer is no credential; an absent one is an
+                // issuance without a token (a supported outcome).
+                if result
+                    .access_token
+                    .as_ref()
+                    .is_some_and(authn_resolver_sdk::WireSecret::is_empty)
+                {
+                    return Err(unusable(OP));
+                }
                 Ok(ClientCredentialsOutcome::Issued(result))
             }
             Ok(ClientCredentialsOutcome::Rejected(rejection)) => {

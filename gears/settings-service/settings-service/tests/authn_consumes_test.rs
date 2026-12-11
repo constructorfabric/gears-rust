@@ -2,15 +2,11 @@
     clippy::expect_used,
     reason = "a failed expectation in the helpers is the test failing"
 )]
-//! The settings-service `#[toolkit::consumes]` declaration for the `AuthN`
-//! resolver (authn-resolver DESIGN §3.4).
+//! Settings-service `AuthN` readiness (authn-resolver DESIGN §3.4).
 //!
-//! The runtime replays each linked `ConsumerRegistration` after `init`: a
-//! `Local` outcome is marked readiness-resolved, a `Remote` one gates
-//! `/readyz` until the directory resolves an `authn-resolver` endpoint. The
-//! first tests replay the gear's own registration against a hub with and
-//! without a co-located resolver; the `the_host_*` tests run `HostRuntime`'s
-//! phases and read its `DependencyChecker`.
+//! Replay the gear's `ConsumerRegistration` after `init`. A local resolver
+//! satisfies readiness immediately. A remote one gates `/readyz` until directory
+//! resolution. The `the_host_*` tests also check `HostRuntime`'s `DependencyChecker`.
 
 use std::sync::Arc;
 

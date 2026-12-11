@@ -364,10 +364,8 @@ async fn authenticate_required(
     next: axum::middleware::Next,
     path: &str,
 ) -> axum::response::Response {
-    // The receiving hop's own rule: exactly one `Authorization` field, the
-    // `Bearer` scheme, a non-empty token without whitespace. The proxy forwards
-    // a single effective bearer, so an ambiguous input must be refused here,
-    // before the resolver is called.
+    // Apply the receiving hop's parser before resolving. Forwarding a single
+    // bearer would otherwise hide ambiguous `Authorization` headers.
     let presented = match toolkit_http_middleware::extract_bearer_http(req.headers()) {
         Ok(presented) => presented,
         Err(SecurityContextHttpError::MissingAuthHeader) => {

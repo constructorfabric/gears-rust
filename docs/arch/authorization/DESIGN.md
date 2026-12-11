@@ -589,21 +589,23 @@ This plugin design covers:
 
 ### AuthN Caching and Topologies
 
-The AuthN Resolver gear has its own [PRD](../../../gears/system/authn-resolver/docs/PRD.md), [DESIGN](../../../gears/system/authn-resolver/docs/DESIGN.md) and
-[ADRs](../../../gears/system/authn-resolver/docs/ADR/). This section lists only what the rest of the platform relies on.
+The [AuthN Resolver PRD](../../../gears/system/authn-resolver/docs/PRD.md) and
+[DESIGN](../../../gears/system/authn-resolver/docs/DESIGN.md) describe the gear in detail.
+This section lists what the rest of the platform relies on.
 
 - **Topologies.** A host that runs the resolver gear uses its local client. A host without one consumes
   `AuthNResolverApi` from the dedicated resolver, found through the directory. Every hop validates the bearer it
-  received ([ADR-0008](../toolkit-oop/ADR/0008-cpt-cf-adr-two-plane-auth.md#remote-authn-topology)). An unreachable
-  resolver is `503` to the caller, never `401` and never anonymous.
-- **Result reuse.** Only the out-of-process SDK client caches results; the resolver does not, and a plugin may keep
-  caches of its own. The plugin grants reuse per result through `CachePolicy`. A result is reused until the earliest of
-  the plugin's `MaxAge`, the SDK's ceiling and the credential's `expires_at`; no layer extends it
-  ([ADR: cache levels](../../../gears/system/authn-resolver/docs/ADR/0001-cpt-cf-authn-resolver-adr-cache-levels.md)).
-- **S2S tokens.** The SDK renews a token ahead of its expiry, and after a downstream `401` a gear asks for a
-  replacement, both by the digest of the token held. The consumers of one resolver replica share the replacement; there
-  is no fleet-wide bound
-  ([why a digest](../../../gears/system/authn-resolver/docs/DESIGN.md#42-rules-for-plugins)).
+  received ([ADR-0008](../toolkit-oop/ADR/0008-cpt-cf-adr-two-plane-auth.md#remote-authn-topology)). When a
+  required resolver call times out or cannot connect, the receiving gear returns `503`, never `401` or anonymous access.
+- **Result reuse.** The resolver service stores no results. The plugin grants reuse per result through `CachePolicy`. The
+  [directory-resolving SDK client](../../../gears/system/authn-resolver/docs/DESIGN.md#41-sdk-cache-behaviour)
+  can serve an eligible hit during an outage. No layer can extend reuse beyond the plugin's remaining `MaxAge`,
+  the consumer's ceiling or the credential's expiry.
+- **S2S tokens.** The directory-resolving client uses the [token digest](../../../gears/system/authn-resolver/docs/DESIGN.md#42-rules-for-plugins)
+  for early renewal and for replacement after a downstream `401`. A
+  [plugin that coordinates issuance](../../../gears/system/authn-resolver/docs/ADR/0001-cpt-cf-authn-resolver-adr-cache-levels.md)
+  can share the replacement across consumers of [one resolver replica](../../../gears/system/authn-resolver/docs/DESIGN.md#43-guarantees-and-their-limits).
+  There is no fleet-wide bound.
 - **Revocation.** Reuse changes how long a result is served again, not when a token stops working. `fresh` re-runs the
   validation and bypasses reuse; it is not an online revocation check.
 
@@ -1802,7 +1804,14 @@ For concrete examples demonstrating the authorization model in practice, see [AU
 
 Platform gears communicate with each other outside the context of an HTTP request — inter-gear calls, background processing, scheduled tasks. These interactions require a `SecurityContext` to pass through AuthZ. AuthN Resolver provides S2S authentication via the [OAuth 2.0 Client Credentials Grant (RFC 6749 §4.4)](https://datatracker.ietf.org/doc/html/rfc6749#section-4.4) pattern.
 
-A gear presents its OAuth2 credentials (`client_id`, `client_secret`, optional `scopes`) to AuthN Resolver. The AuthN plugin exchanges them with the vendor's IdP and answers `ClientCredentialsOutcome`: `Issued(ClientCredentialsResult)` — the validated identity, the issued `access_token` (a plugin may issue none) and its `CachePolicy` — or `Rejected(invalid_client | invalid_scope | unauthorized_client)`. The context comes from `result.security_context()`, whose bearer is the issued token. Gears acting as themselves use `ServiceCredentials` (SDK), which also handles a downstream `401`: `refreshed_security_context(&rejected)` returns a context with a different token, or `StillRejected` when the resolver has only the same token (or none) — the caller then fails instead of replaying the request.
+A gear presents its OAuth2 credentials (`client_id`, `client_secret`, optional `scopes`) to AuthN Resolver.
+The plugin exchanges them with the vendor's IdP. `Issued(ClientCredentialsResult)` carries the validated identity,
+the issued `access_token` and its `CachePolicy`. Production exchanges require a nonempty bearer. The v1 wire format
+allows omission for the static development plugin. Refused credentials yield `Rejected` with a reason.
+
+`ServiceCredentials` builds the service context. After a downstream `401` attributable to the bearer,
+`refreshed_security_context(&rejected)` checks for a different token. A missing or unchanged replacement
+gives `StillRejected`. The caller decides whether to [replay the failed call](../../../gears/system/authn-resolver/docs/PRD.md#recovery-after-a-downstream-rejection).
 
 ### How It Works
 
@@ -1841,7 +1850,8 @@ S2S `SecurityContext` flows through the standard AuthZ pipeline unchanged. The t
 ### Future Extensions
 
 - **Token lifetime propagation** — shipped: results carry `expires_at` and a `CachePolicy`.
-- **Cached SecurityContext provider** — shipped: `ServiceCredentials` in the AuthN SDK (see [AuthN Caching and Topologies](#authn-caching-and-topologies)).
+- **Service context provider** — `ServiceCredentials` requests a context on each call. The
+  [SDK client and plugin](#authn-caching-and-topologies) handle token reuse.
 
 ---
 

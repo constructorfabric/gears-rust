@@ -1,20 +1,13 @@
 //! REST projection of [`AuthNResolverApi`] (authn-resolver DESIGN §3.3).
 //!
-//! `#[toolkit::rest_contract]` emits, behind `rest-client`, the generated
-//! fixed-endpoint and directory-resolving clients, and behind `rest-server`
-//! the route registration. This module is private: the crate root exports the
-//! HTTP binding, the route registration and sanitised wrappers under the
-//! conventional client names ([`crate::AuthNResolverApiRestClient`]), which
-//! normalise every error before a caller sees it.
+//! `rest-server` exposes route registration. `rest-client` exposes sanitised
+//! wrappers such as [`crate::AuthNResolverApiRestClient`] so the generated
+//! fixed-endpoint and resolving clients stay private.
 //!
-//! Both routes are **internal** and on the platform plane: the generated
-//! client attaches the process's internal token (`X-ToolKit-Internal-Token`)
-//! and `internal_auth_middleware` validates it. The token or credentials being
-//! checked travel only in the body, never in the URL or the `Authorization`
-//! header. Neither route is retryable: the SDK makes one attempt per call. The
-//! generated client follows same-origin redirects (the `ToolKit` default), so a
-//! `307`/`308` from something in front of the resolver can repeat the POST;
-//! the resolver itself never answers `3xx`.
+//! Both routes are internal. `internal_auth_middleware` checks the process's
+//! `X-ToolKit-Internal-Token` on the platform plane. Credentials to validate
+//! travel only in the body. The SDK makes one attempt, but a proxy's same-origin
+//! `307` or `308` can repeat the POST. The resolver never redirects.
 
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::PlatformSecurityContext;

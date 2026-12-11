@@ -3,10 +3,9 @@
     clippy::unwrap_used,
     reason = "integration tests: a failed fixture or assertion step is a test failure"
 )]
-//! Failures of the remote hop through the fixture: an unreachable
-//! resolver, a resolver slower than the transport deadline (the direct result, the
-//! bearer adapter and the S2S fallback), an S2S load past `acquisition_timeout`, a
-//! plugin-side timeout, calls per hop, and `require_tls` against a plaintext endpoint.
+//! Remote failures across the resolver, transport, S2S acquisition and plugin.
+//! Check call counts, deadline handling, bearer mapping, S2S fallback and
+//! `require_tls` against plaintext.
 
 mod remote_fixture;
 
@@ -15,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use authn_resolver_sdk::cache::CacheTime;
 use authn_resolver_sdk::testing::MockAuthNResolver;
 use authn_resolver_sdk::{
     AuthNClientOptions, AuthNResolverApi, AuthNResolverBearerAuthenticator,
@@ -177,8 +177,10 @@ async fn an_unreachable_resolver_is_unavailable_on_both_operations_and_at_the_ad
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resolver_slower_than_the_transport_is_deadline_exceeded_and_s2s_falls_back() {
-    // A ten-second token without a safety margin: the background refresh point falls
-    // between 7s and 8s, the entry serves until 10s.
+    // The SDK cache runs on controlled time, started before the token is issued, so host
+    // startup and network waits age nothing. A ten-second token without a safety margin: the
+    // background refresh point falls between 7s and 8s, the entry serves until 10s.
+    let time = CacheTime::new();
     let lifetime = Duration::from_secs(10);
     let backend = Arc::new(Switchable {
         slow: AtomicBool::new(false),
@@ -200,8 +202,7 @@ async fn a_resolver_slower_than_the_transport_is_deadline_exceeded_and_s2s_falls
     };
     let options: AuthNClientOptions =
         serde_json::from_value(json!({ "cache": { "s2s": { "safety_margin": "0s" } } })).unwrap();
-    let api = remote_fixture::resolving_tuned(&directory, tuning, Some(&options));
-    let stored = Instant::now();
+    let api = remote_fixture::resolving_tuned_at(&directory, tuning, &options, &time);
     assert!(
         issued(&exchange(&api, request()).await),
         "the entry is stored"
@@ -216,14 +217,31 @@ async fn a_resolver_slower_than_the_transport_is_deadline_exceeded_and_s2s_falls
 
     // Past the refresh point an ordinary call is served the entry and starts the
     // background refresh, which meets the transport deadline.
-    tokio::time::sleep_until((stored + Duration::from_millis(8_100)).into()).await;
+    time.advance(Duration::from_millis(8_100));
     assert!(
         issued(&exchange(&api, request()).await),
         "the entry serves meanwhile"
     );
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    counting.until_exchanges(2).await;
+    // Barrier: a conditional call replacing the entry's token joins the background load and
+    // fails with it, or, started later, meets the backoff the failure began. Neither reaches
+    // the resolver.
+    let settled = tokio::time::timeout(
+        Duration::from_secs(10),
+        exchange(
+            &api,
+            request().replacing(&secrecy::SecretString::from(ISSUED.to_owned())),
+        ),
+    )
+    .await
+    .expect("the background refresh settles");
+    assert!(
+        unavailable(&settled) || deadline_exceeded(&settled),
+        "the conditional call gets the outage: {:?}",
+        settled.as_ref().err()
+    );
     let refreshes = counting.exchanges();
-    assert_eq!(refreshes, 2, "the background refresh reached the resolver");
+    assert_eq!(refreshes, 2, "one background refresh");
 
     // The outage starts a backoff: an ordinary call falls back to the live entry, a forced
     // call gets the outage; neither reaches the resolver.
@@ -239,10 +257,6 @@ async fn a_resolver_slower_than_the_transport_is_deadline_exceeded_and_s2s_falls
         counting.exchanges(),
         refreshes,
         "no call during the backoff"
-    );
-    assert!(
-        stored.elapsed() < lifetime,
-        "all within the entry's lifetime"
     );
 }
 

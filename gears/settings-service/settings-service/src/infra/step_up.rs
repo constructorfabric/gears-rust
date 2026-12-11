@@ -9,11 +9,9 @@
 //! `auth_time`, `acr` or `amr`, so those are read from the token's own payload
 //! once the resolver has vouched for its signature.
 //!
-//! Every verification asks with `fresh`: the resolver re-runs credential
-//! validation, bypassing result reuse in the SDK and the plugin (keys and
-//! discovery keep their own freshness). A result that carries an exchanged
-//! `access_token` is refused: the claims read here come from the presented
-//! token, which an exchanged credential does not vouch for.
+//! `fresh` bypasses SDK and plugin result caches. Keys and discovery keep
+//! their own policies. Reject exchanged `access_token` results because they
+//! cannot vouch for claims read from the presented token.
 //!
 //! The client is fetched from the hub on first use, never at init, and the
 //! resolver is not in this gear's `deps` (DESIGN.md §4.9): a gear that reads
@@ -153,9 +151,7 @@ fn authenticated(
             rejection.reason.as_str()
         ))),
         Ok(_) => Err(unavailable("unknown outcome")),
-        // The resolver could not look. That is an outage of the platform's
-        // AuthN, not a verdict on the token; a challenge here would send the
-        // person to re-authenticate against a dependency that is down.
+        // An outage gives no verdict on the token. A new challenge cannot fix it.
         Err(error) => Err(unavailable(error.title())),
     }
 }

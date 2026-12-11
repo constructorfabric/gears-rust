@@ -3,10 +3,9 @@
     clippy::unwrap_used,
     reason = "integration tests: a failed fixture or assertion step is a test failure"
 )]
-//! The remote `AuthN` role through the directory-resolved fixture, on the
-//! production `OoP` host. An embedded (`rest.enabled: false`) and a dedicated resolver boot
-//! against one recording directory: only the dedicated one registers itself, only it receives
-//! the consumer's calls, and the embedded one serves no `AuthN` route.
+//! Boot embedded and dedicated resolvers on production `OoP` hosts with one
+//! recording directory. Only the dedicated resolver advertises, serves
+//! `AuthN` routes and receives consumer calls.
 
 mod remote_fixture;
 

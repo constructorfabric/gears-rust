@@ -1,7 +1,5 @@
-//! In-process integration: the resolver gear and a plugin gear on one Hub, reached
-//! the way consumers reach them — `dyn AuthNResolverApi` and the published
-//! `DynBearerAuthenticator` — with the real static plugin, and with the SDK mock as the
-//! selected backend where a call has to be observed.
+//! Exercise `AuthNResolverApi` and the published `DynBearerAuthenticator` on
+//! one hub with the static plugin or, for call tracking, the SDK mock.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -235,9 +233,8 @@ fn identity() -> WireSecurityContext {
     WireSecurityContext::new(Uuid::from_u128(1), Uuid::from_u128(2), vec!["*".to_owned()])
 }
 
-/// No cache in process: every `authenticate` reaches the selected backend, and `fresh` (as
-/// step-up sends it) arrives there unchanged. The backend allows reuse (`MaxAge`, a future
-/// expiry), so a cache in the local binding would show up as missing calls.
+/// Every local call must reach the backend even if it allows reuse.
+/// Step-up's `fresh` flag must pass through unchanged.
 #[tokio::test]
 async fn every_authenticate_and_fresh_reach_the_selected_backend() {
     let plugin = Arc::new(MockAuthNResolver::new());
@@ -268,8 +265,8 @@ async fn every_authenticate_and_fresh_reach_the_selected_backend() {
     );
 }
 
-/// An `authenticate` result carrying an access token: both the API's context and the bearer
-/// adapter's context carry the access token, not the presented one.
+/// Both the API's and the bearer adapter's context carry the backend's access token, not the
+/// presented one.
 #[tokio::test]
 async fn an_access_token_is_the_effective_bearer_on_both_paths() {
     let plugin = Arc::new(MockAuthNResolver::new());

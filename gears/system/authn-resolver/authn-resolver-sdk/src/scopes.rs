@@ -1,18 +1,13 @@
-//! Validated `OAuth2` scope sets.
-//!
-//! A [`ScopeSet`] holds RFC 6749 section 3.3 scope-tokens: case-sensitive,
-//! each one or more bytes `0x21`, `0x23..=0x5B` or `0x5D..=0x7E`. Input is not
-//! trimmed; blank or whitespace-containing items are rejected. Order and
-//! duplicates are immaterial, so the canonical form is sorted and deduplicated.
+//! [`ScopeSet`] validates case-sensitive RFC 6749 §3.3 tokens without trimming.
+//! Each token must contain one or more bytes from `0x21`, `0x23..=0x5B` or
+//! `0x5D..=0x7E`. Whitespace is invalid.
 
 use std::fmt;
 use std::sync::Arc;
 
-/// A non-empty, validated set of `OAuth2` scopes in canonical form.
-///
-/// Equal sets compare and hash equal regardless of input order and
-/// duplicates; a subset or superset is a different set. [`fmt::Display`]
-/// yields the space-separated `scope` request parameter.
+/// Non-empty, sorted `OAuth2` scopes. Deduplication makes equality and hashing
+/// independent of input order and repeats. [`fmt::Display`] produces the
+/// space-separated `scope` parameter.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ScopeSet(Arc<[String]>);
 
@@ -23,18 +18,6 @@ pub enum ScopeSetError {
     /// No scopes.
     #[error("scope set is empty")]
     Empty,
-    /// More than [`ScopeSet::MAX_SCOPES`] items, counting duplicates.
-    #[error("more than {} scopes", ScopeSet::MAX_SCOPES)]
-    TooMany,
-    /// The item at `index` exceeds [`ScopeSet::MAX_SCOPE_LEN`] bytes.
-    #[error("scope at index {index} exceeds {} bytes", ScopeSet::MAX_SCOPE_LEN)]
-    TokenTooLong {
-        /// Position in the input.
-        index: usize,
-    },
-    /// Items exceed [`ScopeSet::MAX_TOTAL_LEN`] bytes in total.
-    #[error("scopes exceed {} bytes in total", ScopeSet::MAX_TOTAL_LEN)]
-    TooLarge,
     /// The item at `index` is not an RFC 6749 scope-token.
     #[error("scope at index {index} is not a valid scope token")]
     InvalidToken {
@@ -44,13 +27,6 @@ pub enum ScopeSetError {
 }
 
 impl ScopeSet {
-    /// Maximum number of input items, duplicates included.
-    pub const MAX_SCOPES: usize = 64;
-    /// Maximum length of one scope, in bytes.
-    pub const MAX_SCOPE_LEN: usize = 256;
-    /// Maximum total length of all input items, in bytes.
-    pub const MAX_TOTAL_LEN: usize = 4096;
-
     /// Validate and canonicalize `scopes`.
     ///
     /// # Errors
@@ -75,23 +51,10 @@ impl ScopeSet {
         I::Item: AsRef<str>,
     {
         let mut items = Vec::new();
-        let mut total = 0usize;
-        // Bounds are enforced per item, so oversized input is rejected
-        // before it is collected or sorted.
         for (index, scope) in scopes.into_iter().enumerate() {
-            if index >= Self::MAX_SCOPES {
-                return Err(ScopeSetError::TooMany);
-            }
             let scope = scope.as_ref();
-            if scope.len() > Self::MAX_SCOPE_LEN {
-                return Err(ScopeSetError::TokenTooLong { index });
-            }
             if scope.is_empty() || !scope.bytes().all(is_scope_token_byte) {
                 return Err(ScopeSetError::InvalidToken { index });
-            }
-            total += scope.len();
-            if total > Self::MAX_TOTAL_LEN {
-                return Err(ScopeSetError::TooLarge);
             }
             items.push(scope.to_owned());
         }
@@ -136,8 +99,8 @@ impl serde::Serialize for ScopeSet {
     }
 }
 
-/// Read through [`ScopeSet::new`]: limits and canonicalization apply, and an
-/// empty array is refused. The error names the violated rule, never a scope.
+/// Read through [`ScopeSet::new`]: validation and canonicalization apply, and
+/// an empty array is refused. The error names the violated rule, never a scope.
 impl<'de> serde::Deserialize<'de> for ScopeSet {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let scopes = Vec::<String>::deserialize(deserializer)?;

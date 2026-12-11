@@ -1,17 +1,12 @@
-//! The directory-resolved remote fixture.
+//! Remote resolver fixture with an in-memory directory. Only advertised
+//! resolvers appear under `authn-resolver`.
 //!
-//! - **Provider:** the resolver gear over a selected backend, its REST surface behind the
-//!   `OoP` route-auth stack (`layer_route_auth`, a shared-secret internal authenticator) on a
-//!   real TCP listener, every request counted. `PlatformTypesRegistryApi` is
-//!   `MockTypesRegistry` with the backend's plugin instance admitted for vendor `cf`.
-//! - **Backends:** the static plugin gear; the OIDC plugin against a mock `IdP` with a
-//!   token-endpoint POST counter ([`idp`]); any test double (`MockAuthNResolver`, or
-//!   [`Delayed`] for a slow handler).
-//! - **Directory:** in memory; a resolver is listed under `authn-resolver` only when it
-//!   advertises itself, as the runtime registers it.
-//! - **Consumer:** a host without a local resolver, stock `#[toolkit::consumes]` wiring
-//!   through the directory, its own Hub; or a resolving / fixed-endpoint client built
-//!   directly, each with its own SDK cache.
+//! - Serve REST over TCP with `OoP` shared-secret authentication and request
+//!   counting. `MockTypesRegistry` admits the selected plugin for vendor `cf`.
+//! - Choose the static plugin, OIDC with a counting mock `IdP` ([`idp`]),
+//!   `MockAuthNResolver` or a slow [`Delayed`] handler.
+//! - Use a separate consumer hub with `#[toolkit::consumes]` and no local
+//!   resolver, or build a resolving or fixed-endpoint client directly.
 #![allow(
     dead_code,
     clippy::expect_used,
@@ -320,10 +315,10 @@ async fn serve(backend: Backend, directory: &Arc<Directory>, config: Value) -> R
     builder.register_rest_with_meta(GEAR, gear as Arc<dyn RestApiCapability>);
     let registry = builder.build_topo_sorted().expect("registry");
 
-    let addr = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
-        probe.local_addr().expect("a bound address")
-    };
+    // The host serves this listener: the port is held from here on, never
+    // released for another test to take before the host binds it.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let addr = listener.local_addr().expect("a bound address");
     let base_url = format!("http://{addr}");
     let internal = SharedSecretInternalAuthenticator::try_new(
         SecretString::from(INTERNAL_TOKEN.to_owned()),
@@ -337,6 +332,7 @@ async fn serve(backend: Backend, directory: &Arc<Directory>, config: Value) -> R
         addr,
         Arc::clone(directory) as Arc<dyn DirectoryClient>,
     )
+    .with_listener(listener)
     .with_internal_authenticator(Some(DynInternalAuthenticator::new(internal)))
     .with_drain_timeout(Duration::from_secs(1));
     let cancel = CancellationToken::new();
@@ -386,7 +382,6 @@ async fn serve(backend: Backend, directory: &Arc<Directory>, config: Value) -> R
 pub struct Directory(Mutex<Vec<(String, String, String)>>);
 
 impl Directory {
-    /// The REST endpoints registered under `authn-resolver`.
     /// Lists `uri` under the resolver's gear without a resolver behind it: an endpoint
     /// nothing serves, or a listener the test controls.
     pub fn list(&self, uri: &str) {
@@ -396,6 +391,7 @@ impl Directory {
             .push((GEAR.to_owned(), format!("listed {uri}"), uri.to_owned()));
     }
 
+    /// The REST endpoints registered under `authn-resolver`.
     pub fn listed(&self) -> Vec<String> {
         self.0
             .lock()
@@ -541,8 +537,18 @@ pub fn resolving_at(
     options: &AuthNClientOptions,
     time: &authn_resolver_sdk::cache::CacheTime,
 ) -> Arc<dyn AuthNResolverApi> {
+    resolving_tuned_at(directory, ClientTuning::default(), options, time)
+}
+
+/// [`resolving_at`] with transport `tuning` (the fixture's workload credential added).
+pub fn resolving_tuned_at(
+    directory: &Arc<Directory>,
+    tuning: ClientTuning,
+    options: &AuthNClientOptions,
+    time: &authn_resolver_sdk::cache::CacheTime,
+) -> Arc<dyn AuthNResolverApi> {
     let resolver = Arc::clone(directory) as Arc<dyn EndpointResolver>;
-    let tuning = ClientTuning::default().with_internal_token_provider(Some(internal_token()));
+    let tuning = tuning.with_internal_token_provider(Some(internal_token()));
     Arc::new(
         AuthNResolverApiRestResolvingClient::with_options_and_time(
             resolver, GEAR, tuning, options, time,
@@ -671,8 +677,9 @@ pub struct Reply {
 }
 
 impl Reply {
-    /// Whether the body is the canonical Problem authn-resolver DESIGN §3.3 gives `status`: the media type, the
-    /// `status` and exactly the category's `type`. A status outside that table never matches.
+    /// Whether the body is the canonical Problem authn-resolver DESIGN §3.3 gives `status`: the
+    /// media type, the `status` and exactly the category's `type`. A status outside that table
+    /// never matches.
     pub fn is_problem(&self, status: u16) -> bool {
         let category = match status {
             400 | 413 | 415 | 422 => "invalid_argument",
@@ -766,18 +773,27 @@ pub async fn post_raw(
     read(response).await
 }
 
-/// A plaintext HTTP proxy in front of a resolver that counts the requests it forwards, per
-/// path: the consumer-to-resolver hop observed apart from the backend's own count.
 /// Requests per path, announced as each request arrives.
 type Counts = Arc<tokio::sync::watch::Sender<HashMap<String, usize>>>;
 
+/// A plaintext HTTP proxy in front of a resolver that counts the requests it forwards, per
+/// path: the consumer-to-resolver hop observed apart from the backend's own count.
 pub struct CountingProxy {
     pub base_url: String,
     requests: Counts,
+    /// A status to answer as a gateway would, without forwarding; `0` forwards.
+    failing: Arc<std::sync::atomic::AtomicU16>,
     cancel: CancellationToken,
 }
 
 impl CountingProxy {
+    /// From now on answer every request with a plaintext `status` (a gateway that cannot
+    /// reach the resolver or gave up on it), still counting it; `None` forwards again.
+    pub fn fail_with(&self, status: Option<u16>) {
+        self.failing
+            .store(status.unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Requests forwarded to `path`.
     pub fn requests(&self, path: &str) -> usize {
         self.requests.borrow().get(path).copied().unwrap_or(0)
@@ -809,7 +825,12 @@ pub async fn counting_proxy(target: &str) -> CountingProxy {
         .expect("a free port");
     let base_url = format!("http://{}", listener.local_addr().expect("an address"));
     let requests: Counts = Arc::new(tokio::sync::watch::channel(HashMap::new()).0);
-    let state = (target.to_owned(), Arc::clone(&requests));
+    let failing = Arc::new(std::sync::atomic::AtomicU16::new(0));
+    let state = (
+        target.to_owned(),
+        Arc::clone(&requests),
+        Arc::clone(&failing),
+    );
     let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
         let state = state.clone();
         async move { forward(state, request).await }
@@ -824,16 +845,25 @@ pub async fn counting_proxy(target: &str) -> CountingProxy {
     CountingProxy {
         base_url,
         requests,
+        failing,
         cancel,
     }
 }
 
 async fn forward(
-    (target, requests): (String, Counts),
+    (target, requests, failing): (String, Counts, Arc<std::sync::atomic::AtomicU16>),
     request: axum::extract::Request,
 ) -> axum::response::Response {
     let (parts, body) = request.into_parts();
     requests.send_modify(|counts| *counts.entry(parts.uri.path().to_owned()).or_default() += 1);
+    let failing = failing.load(std::sync::atomic::Ordering::SeqCst);
+    if failing != 0 {
+        return axum::response::Response::builder()
+            .status(failing)
+            .header("content-type", "text/html")
+            .body(axum::body::Body::from("<html>gateway error</html>"))
+            .expect("a response");
+    }
     let bytes = axum::body::to_bytes(body, usize::MAX)
         .await
         .expect("a request body");

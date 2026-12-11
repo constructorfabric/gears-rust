@@ -1,16 +1,12 @@
 #![cfg(feature = "rest-client")]
 #![allow(clippy::expect_used)]
-//! The diagnostics gate: a misbehaving peer puts a synthetic secret in a plaintext
-//! `401`, a canonical `401`, a plaintext `503` with `Retry-After`, and a `200` whose outcome
-//! tag is the secret (so the decoder's own diagnostic would carry it). Through the
-//! fixed-endpoint and the resolving client and the bearer adapter, no result, error text or
-//! log line carries it, and each result keeps its category. The exchange also asks to replace
-//! a token, so neither that token nor its digest may appear either.
+//! Both REST clients and the bearer adapter must preserve error categories
+//! without exposing secrets in results, diagnostics or logs. The peer echoes
+//! a synthetic secret in errors and even in a `200` outcome tag. Exchange
+//! also checks the rejected token and its digest.
 //!
-//! One test in its own binary: the logs are captured in memory only (never echoed to the
-//! output) by a private subscriber recording every target (the SDK's, the transport's), scoped to this test's current-thread runtime, so the
-//! client's tasks log into it. Control events prove those targets are captured. Assertions
-//! are booleans with fixed messages: nothing captured or returned is printed.
+//! Run alone on a current-thread runtime to capture SDK and transport events.
+//! Control events verify capture. Assert only booleans to keep failures safe.
 
 use std::sync::{Arc, Mutex};
 

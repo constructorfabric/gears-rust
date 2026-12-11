@@ -47,55 +47,54 @@ description: "Product requirements for the AuthN Resolver gear: token authentica
 
 ### 1.1 Purpose
 
-AuthN Resolver makes authentication on the platform vendor-agnostic. Identity providers are vendor-specific, so gears
-do not integrate with one directly: they call one contract, and a vendor plugin behind the resolver does the
-validation. This is the AuthN half of the gear-plus-plugin model of the
-[platform authorization design](../../../../docs/arch/authorization/DESIGN.md).
+AuthN Resolver gives gear authors one authentication contract across identity providers (IdPs).
+A gear can validate an incoming bearer token or exchange its own client credentials to act as a service.
+Both operations establish a `SecurityContext` with the subject, tenant and scopes that the
+[platform authorization model](../../../../docs/arch/authorization/DESIGN.md) uses to evaluate access.
 
-The gear turns a bearer token into a validated `SecurityContext` and exchanges a gear's client credentials for a service
-`SecurityContext`. It selects the plugin and gives every consumer the same contract, in process or through a dedicated
-resolver. A dedicated resolver lets an operator update a vendor integration without rebuilding its consumers, share
-identity-provider work between them, and have one place for shared controls later (see
-[Deployment Topology](./DESIGN.md#38-deployment-topology)).
+Plugin authors integrate an IdP once for all consuming gears. Operators can run the resolver in each host
+or deploy a [dedicated resolver](./DESIGN.md#38-deployment-topology) to share IdP work across consumers
+and update a compatible plugin without rebuilding them.
 
 ### 1.2 Background / Problem Statement
 
-Every gear that accepts a request must authenticate it, and every hop validates the bearer it received. Gears run in
-one process or in many, so the same contract has to work with a resolver in the consumer's process and with a
-dedicated resolver reached over the network.
+Identity providers differ in token formats, claim names and validation rules. If each gear interprets these
+independently, two gears can assign different tenants or scopes to the same caller. Changing providers would
+also require updating every integration. Gears need the same identity semantics across process boundaries.
 
-A dedicated resolver makes every authentication a network call and concentrates S2S token issuance. Without reuse, the
-resolver and the IdP are on the path of every request; with careless reuse, a credential outlives its expiry or its
-revocation window. The gear therefore has to state exactly who may reuse a result and for how long.
+Each receiving gear validates the bearer on its hop. A remote check adds a network call, and pods using the
+same service credentials can independently request new tokens from a rate-limited IdP. Reuse reduces both
+costs. Its limits must prevent use past expiry and bound the delay it adds to detecting revocation.
 
-Consumers must also tell "the credential was refused" from "authentication could not be performed". Treating the
-second as the first locks users out during an outage; treating it as success is a security hole.
+Gears must distinguish a refused credential from a check that could not run. Treating an outage as a refusal
+locks out legitimate users. Treating it as a success admits unauthenticated callers.
 
 ### 1.3 Goals (Business Outcomes)
 
-- Authentication is vendor-agnostic: a vendor integrates any identity provider by writing a plugin, and no gear
-  changes when the provider does.
-- Consumers authenticate through one contract without knowing where the resolver runs or which provider is behind it.
-- A remote resolver adds no network call to a repeated authentication within the permitted reuse window.
-- A plugin can share the tokens it issues: the pods served by one resolver replica can then be served from about one
-  IdP issuance per S2S credential and refresh cycle, instead of one per pod.
+- Changing IdP or resolver topology requires no changes to a consuming gear's authentication logic.
+- A caching client can repeat an ordinary authentication without a network call while its result is reusable.
+- Pods served by one resolver replica can share an S2S token, keeping IdP issuance at about one token per
+  credential and refresh cycle as the number of pods grows.
 - No failure path yields a success, an anonymous context or a wrong "invalid token" verdict.
 
 ### 1.4 Glossary
 
 | Term | Definition |
 |------|------------|
-| IdP | Identity provider: the vendor system that issues and signs tokens. |
+| IdP | Identity provider that issues and signs tokens. |
+| Production plugin | An integration intended to authenticate real workloads or users. The static plugin is for development and tests only. |
 | `SecurityContext` | The platform's validated identity of a caller: subject, tenant, token scopes, and the bearer for downstream calls. |
 | Outcome | The answer of an operation: accepted (`authenticated`, `issued`) or `rejected` with a reason. |
-| Rejection | A "no" from the plugin or the IdP. Not an error. |
-| Reuse window | The time a result may be served again without asking the resolver or the plugin again. |
-| Safety margin | The time before a token's expiry after which a consumer stops reusing it, so that it does not expire in use. |
-| Retry delay | The bounded time after a failed or rejected client-credentials exchange during which the exchange is not repeated. |
-| Resolver replica | One running instance of a dedicated resolver; each replica has its own plugin caches. |
+| Rejection | A negative verdict on a credential, including a locally detected expiry or violation of the bearer size limit. |
+| Reuse window | The time during which a previous result may satisfy another request. |
+| Safety margin | Time reserved before expiry for the caller to use an S2S token. It limits reuse, without guaranteeing that much time on every delivery. |
+| Retry delay | After an S2S failure or rejection, the caching client temporarily suppresses exchanges for the same credentials and scopes. |
+| Resolver replica | One running instance of a dedicated resolver. |
+| Shared S2S issuance | Consumers using the same client id, secret and scopes on one resolver replica can use the same issued token. |
 | Cache policy | The plugin's statement, per result, of whether and for how long it may be reused. |
 | S2S | Service-to-service: a gear acting as itself with a token obtained from client credentials. |
 | Remote AuthN role | A dedicated resolver instance that serves the contract to other processes. |
+| Caching client | A remote consumer using the directory-resolved SDK client with reuse enabled for the operation. |
 | Workload credential | The platform credential by which one process authenticates to another. |
 
 ## 2. Actors
@@ -129,13 +128,13 @@ second as the first locks users out during an outage; treating it as success is 
 
 **ID**: `cpt-cf-authn-resolver-actor-plugin`
 
-- **Role**: Validates tokens, exchanges client credentials and states the cache policy of each result.
+- **Role**: Validates bearers, exchanges client credentials when supported and sets a reuse policy for every success.
 
 #### Identity provider
 
 **ID**: `cpt-cf-authn-resolver-actor-idp`
 
-- **Role**: Issues and signs tokens; reached only by plugins.
+- **Role**: Issues and signs tokens. Only plugins contact the IdP.
 
 ## 3. Operational Concept & Environment
 
@@ -146,12 +145,9 @@ and the [authorization design](../../../../docs/arch/authorization/DESIGN.md).
 
 - The gear runs on the platform plane: its callers are gears and workloads, never end users.
 - A dedicated resolver needs the service directory for discovery and workload credentials for its callers.
-- The network path between a consumer and a dedicated resolver must be TLS with server certificate verification, or
-  inside an explicitly trusted mesh. Refusing a plaintext endpoint is a consumer setting; the platform default is not
-  changed by this gear. A production deployment therefore states which of the two protects each consumer's hop: either
-  the consumer sets `require_tls`, or a mesh authenticates both peers, encrypts the hop and blocks direct access to
-  the resolver's port.
-- The gear and its SDK keep no persistent state; every cache is in memory and per process.
+- Production deployments must identify the protection for every remote hop, either verified TLS or a trusted
+  mesh meeting the [transport security requirement](#transport-security-of-the-authn-hop).
+- The gear and SDK keep only per-process, in-memory state.
 
 ## 4. Scope
 
@@ -160,7 +156,7 @@ and the [authorization design](../../../../docs/arch/authorization/DESIGN.md).
 - Authentication of a bearer token and exchange of client credentials through one consumer contract.
 - Plugin selection and delegation.
 - In-process and remote operation, including the dedicated remote AuthN role.
-- Reuse of results by remote consumers and renewal of S2S tokens ahead of expiry.
+- Reuse of results by remote consumers, shared S2S issuance and renewal ahead of expiry.
 - Helpers for consumers: service credentials, the bearer authenticator, a shared test double.
 
 ### 4.2 Out of Scope
@@ -170,18 +166,10 @@ and the [authorization design](../../../../docs/arch/authorization/DESIGN.md).
 - A fleet-wide bound or rate limit on token issuance.
 - Online revocation checks; pushing revocation to consumers.
 - Composition of several plugins in one resolver (issue #6005).
-- Token exchange (RFC 8693): impersonation and delegation, so that a service can call another gear on behalf of its
-  client. Planned as a follow-up (issues #5643, #5972).
-- Audience zones: a token names the gears that may accept it, and a gear obtains a new token before it calls into
-  another zone. Today a token is validated against the plugin's issuer and audience settings, and the same bearer is
-  forwarded across every gear of a call chain. Planned in epic #6433, together with an audience in client-credentials
-  requests and token exchange across zones.
-- Multi-factor authentication. Deferred (issue #2600).
+- Impersonation and delegation through token exchange (RFC 8693, #5643, #5972).
+- Audience zones and target-specific service tokens (#6433). The plugin validates the configured audience.
+- Multi-factor authentication (#2600).
 - An RFC 7662 introspection endpoint for external resource servers.
-- A general result cache in the resolver itself, shared by all gears, so that plugin authors need not implement
-  caching. Its store may be in the resolver's memory or external (for example Redis), and an external store is then
-  shared by all resolver replicas as well. Deliberately deferred because of its implementation complexity: reuse is
-  limited to the plugin's own cache and the consumer-side SDK cache for now.
 
 ## 5. Functional Requirements
 
@@ -195,9 +183,8 @@ The system **MUST** validate a presented bearer token and return either the auth
 token scopes and, when known, the credential's expiry) together with the plugin's cache policy for that result, or a
 rejection.
 
-A plugin **MAY** return an access token in place of the presented credential, for example when the caller presents an
-API key that the plugin exchanges at the IdP. The returned `SecurityContext` then carries that access token as its
-bearer, and it is the token that travels further through the system; otherwise the context carries the presented token.
+If a plugin exchanges the presented credential for an access token, the system **MUST** use that token as the
+downstream bearer. Otherwise the `SecurityContext` carries the presented bearer.
 
 - **Rationale**: Every gear that accepts a request needs a validated identity.
 - **Actors**: `cpt-cf-authn-resolver-actor-consumer-gear`, `cpt-cf-authn-resolver-actor-plugin`
@@ -206,20 +193,21 @@ bearer, and it is the token that travels further through the system; otherwise t
 
 - [ ] `p1` - **ID**: `cpt-cf-authn-resolver-fr-client-credentials`
 
-The system **MUST** exchange a client id and secret, with optional scopes, for a service identity and the access token the plugin issued for it,
-or return a rejection. A consumer **MUST** be able to obtain a service context from a configuration section without
-storing or renewing the token itself.
+The system **MUST** exchange a client ID, secret and optional scopes for a service identity and reuse policy,
+or report a rejection or call failure. On success in production, the system **MUST** supply a valid, nonempty
+access token. A gear **MUST** be able to use configured credentials without managing token storage or renewal.
 
-- **Rationale**: Gears act as themselves in background work and S2S calls.
+- **Rationale**: Background jobs need a bearer to call other gears. Verify each production plugin directly
+  because the [v1 contract permits omission](./DESIGN.md#45-known-limitations) for development.
 - **Actors**: `cpt-cf-authn-resolver-actor-consumer-gear`, `cpt-cf-authn-resolver-actor-plugin`, `cpt-cf-authn-resolver-actor-idp`
 
 #### A rejection is an outcome
 
 - [ ] `p1` - **ID**: `cpt-cf-authn-resolver-fr-rejection-outcome`
 
-The system **MUST** report a rejected token or rejected credentials as a successful call with a `rejected` outcome and a
-reason from a fixed set, without diagnostic text. An error **MUST** mean only that the call failed. Over REST, `401` **MUST** mean only
-that the calling workload failed authentication: its workload credential is missing, invalid or mixed with a user bearer.
+The system **MUST** report refused credentials as a successful call with a `rejected` outcome and a reason
+from a fixed set, without diagnostic text. An error **MUST** mean only that the call failed. On the resolver's REST
+routes, `401` **MUST** mean only that workload authentication failed.
 
 - **Rationale**: Consumers and operators must tell bad credentials from an outage and from a misconfigured workload.
 - **Actors**: `cpt-cf-authn-resolver-actor-consumer-gear`
@@ -228,9 +216,8 @@ that the calling workload failed authentication: its workload credential is miss
 
 - [ ] `p1` - **ID**: `cpt-cf-authn-resolver-fr-plugin-delegation`
 
-The system **MUST** select one plugin by the configured vendor and the lowest priority value among the registered instances
-and delegate both operations to it. A plugin that does not support an operation **MUST** produce a "not implemented"
-error, not a rejection.
+The system **MUST** select the locally registered plugin with the lowest priority value for the configured vendor
+and delegate both operations to it. An invocation of an unsupported operation **MUST** return "not implemented".
 
 - **Rationale**: Authentication is vendor-specific; the gear stays vendor-neutral.
 - **Actors**: `cpt-cf-authn-resolver-actor-plugin-author`, `cpt-cf-authn-resolver-actor-operator`
@@ -242,8 +229,8 @@ error, not a rejection.
 - [ ] `p1` - **ID**: `cpt-cf-authn-resolver-fr-local-and-remote`
 
 The system **MUST** serve the same consumer contract to a consumer in the resolver's process and to a consumer in
-another process, with equivalent identities for the same input. In process, every call **MUST** reach the plugin, which
-may answer from a cache of its own.
+another process, with equivalent identities for the same input and provider state. Both paths **MUST** honour
+fresh validation. The plugin's policy sets an upper limit on reuse. Neither path is required to store a result.
 
 - **Rationale**: The deployment shape must not leak into consumer code.
 - **Actors**: `cpt-cf-authn-resolver-actor-consumer-gear`, `cpt-cf-authn-resolver-actor-operator`
@@ -252,9 +239,8 @@ may answer from a cache of its own.
 
 - [ ] `p1` - **ID**: `cpt-cf-authn-resolver-fr-remote-role`
 
-The system **MUST** serve the contract to other processes only from an instance explicitly configured for that role;
-the role **MUST** be off by default, so that a resolver whose configuration says nothing serves in-process callers only.
-Its routes **MUST** be internal and authenticated by the caller's workload credential; the token being checked is data.
+The remote role **MUST** be off by default. The system **MUST NOT** serve remote clients unless explicitly enabled.
+Its internal routes **MUST** authenticate the calling workload separately from the token being checked.
 A resolver embedded in another host **MUST NOT** be reachable or discoverable as a remote resolver.
 
 - **Rationale**: A resolver embedded in an edge host must not become an authentication oracle at that edge.
@@ -276,11 +262,14 @@ that has no local resolver. An explicitly configured authenticator **MUST** keep
 
 - [ ] `p1` - **ID**: `cpt-cf-authn-resolver-fr-result-reuse`
 
-The system **MUST** let a remote consumer reuse a result without a network call for as long as the plugin's cache policy,
-the consumer's own ceiling and the credential's expiry all allow. A layer **MUST NOT** extend that window, and a result
-past its expiry **MUST NOT** be delivered. Rejections and errors **MUST NOT** be stored as reusable results; the only
-repetition allowed is that of a failed client-credentials exchange during its retry delay: the same rejection, or
-"unavailable" for any error.
+The system **MUST** let a caching client serve an eligible stored success locally. Reuse ends at the earliest
+limit set by the plugin, consumer or credential expiry. Each layer **MUST NOT** extend that window or deliver
+an expired credential.
+
+The system **MUST NOT** store rejections or errors as reusable results. Callers waiting on an exchange
+**MUST** receive its original rejection or error category. Only during the S2S retry delay can a caching
+client repeat a failure for the same credentials and scopes. A suppressed call without an eligible result
+**MUST** receive the last rejection or, for any error, "unavailable".
 
 - **Rationale**: Removes the resolver from the hot path without lengthening a credential's life.
 - **Actors**: `cpt-cf-authn-resolver-actor-consumer-gear`, `cpt-cf-authn-resolver-actor-plugin`
@@ -289,29 +278,40 @@ repetition allowed is that of a failed client-credentials exchange during its re
 
 - [ ] `p1` - **ID**: `cpt-cf-authn-resolver-fr-fresh`
 
-The system **MUST** let a consumer require that validation is re-run, bypassing result reuse in the consumer and in the
-plugin's result cache. The only exception is the retry delay after a failed or rejected client-credentials exchange,
-during which the last rejection, or "unavailable" for any error, is returned. A request that asks to replace a specific token follows the
-replacement rule of the S2S renewal requirement instead. The documentation **MUST** state that a fresh validation is not an online revocation check.
+A consumer **MUST** be able to request fresh validation or issuance, bypassing stored results at every layer.
+A request to replace a specific token **MUST** take precedence over `fresh`. During the caching client's S2S
+retry delay, both requests **MUST** receive the last rejection or "unavailable", even if a reusable token exists.
+Documentation **MUST** explain that fresh validation can use cached keys and cannot guarantee detection of revocation.
 
-- **Rationale**: Sensitive operations need a verdict that reflects the plugin's current state (its signing keys, its own
-  caches) rather than a reused result. A fresh check of the same bearer does not prove a recent login or a stronger
-  authentication method: step-up authentication belongs to the IdP and the relying application.
+- **Rationale**: Sensitive operations need a new verdict. Rechecking a bearer proves neither a recent login nor a stronger authentication method.
 - **Actors**: `cpt-cf-authn-resolver-actor-consumer-gear`
 
 #### Renewal of S2S tokens ahead of expiry
 
 - [ ] `p1` - **ID**: `cpt-cf-authn-resolver-fr-s2s-refresh`
 
-The system **MUST** renew an S2S token that a remote consumer reuses before it expires, without holding callers back,
-and **MUST** let a consumer ask for a replacement of a specific token so that consumers of one resolver replica share
-one replacement. A failed issuance **MUST NOT** be answered with the stored token to a caller that asked to replace it
-or asked for a fresh one. While the IdP is unavailable, ordinary callers (those that asked for neither) **MUST** keep
-receiving a token that is still within its reuse window. Renewal ahead of expiry
-presumes a token that lives several times longer than the safety margin; shorter-lived tokens are served in a degraded
-mode (see Risks).
+Except at capacity (§6.1), the caching client **MUST** start background renewal on the first eligible ordinary
+call past the refresh point and keep serving the token to ordinary callers while it remains reusable, including
+during temporary outages. At capacity, renewal can be deferred and a forced or conditional exchange can
+consume the space needed to retain a fallback token.
 
-- **Rationale**: S2S calls must not fail on expiry, and many pods must not each issue a token.
+A consumer **MUST** be able to request replacement of a particular token. With shared issuance, callers on one
+replica replacing the same token for the same credentials and scopes **MUST** share the replacement while it remains
+current and reusable. A failed fresh or explicit replacement request **MUST NOT** return the old token.
+
+- **Rationale**: Active callers need uninterrupted service without duplicating IdP requests across pods.
+- **Actors**: `cpt-cf-authn-resolver-actor-consumer-gear`, `cpt-cf-authn-resolver-actor-plugin`, `cpt-cf-authn-resolver-actor-idp`
+
+#### Near-expiry S2S delivery (planned)
+
+- [ ] `p2` - **ID**: `cpt-cf-authn-resolver-fr-s2s-near-expiry-delivery`
+
+If an ordinary miss returns a live token with at most the safety margin left, the caching client **MUST**
+request one conditional replacement. It **MUST NOT** repeat the attempt. On failure it **MUST NOT** return
+the original token unless it can confirm a temporary IdP outage and verify the token is still valid at delivery.
+Without that signal, fallback is forbidden. Implementation is blocked on the decisions in §13.
+
+- **Rationale**: After a period of inactivity, the first token a gear receives can expire in transit.
 - **Actors**: `cpt-cf-authn-resolver-actor-consumer-gear`, `cpt-cf-authn-resolver-actor-plugin`, `cpt-cf-authn-resolver-actor-idp`
 
 #### Recovery after a downstream rejection
@@ -350,10 +350,11 @@ Project-wide baselines are in the [architecture manifest](../../../../docs/ARCHI
 
 - [ ] `p1` - **ID**: `cpt-cf-authn-resolver-nfr-fail-closed`
 
-The system **MUST NOT** turn a failure into a success, an anonymous identity or a rejection of the user's credential.
+The system **MUST NOT** accept a caller, grant anonymous access or reject a credential on the basis of a
+failed check. An ordinary request can still use an independently validated result under §5.3.
 
-- **Threshold**: With the resolver unreachable or not answering in time, a gear answers its own caller `503`, never
-  `401`; zero failure paths produce an accepted outcome.
+- **Threshold**: Zero failed checks produce an accepted outcome. If a required resolver call times out or
+  cannot connect, the receiving HTTP gear answers `503`, never `401`.
 - **Rationale**: An outage must neither admit callers nor lock users out as "invalid token".
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation for how this is realized
 
@@ -372,12 +373,12 @@ debug output, traces, error responses or test diagnostics.
 
 - [ ] `p1` - **ID**: `cpt-cf-authn-resolver-nfr-bounded-resources`
 
-The system **MUST** bound the memory and the concurrent load a remote consumer spends on reuse, and concurrent identical
-requests **MUST** share one call.
+When reuse is enabled, the system **MUST** bound memory and concurrent work per remote consumer. Concurrent
+identical requests eligible for reuse **MUST** share a call.
 
-- **Threshold**: Limits per consuming gear, with defaults of 10 000 stored authentication results, 256
-  concurrent validations and 1024 S2S cache units (stored tokens, running exchanges and retry records together). At a limit a result is served without being stored or the call is
-  answered "unavailable"; a limit is never exceeded.
+- **Threshold**: Default limits per consuming gear are 10 000 stored authentications, 256 concurrent validations
+  and 1024 S2S units across tokens, exchanges, pending deliveries and retry records. At capacity, serve eligible
+  hits, skip storage or defer renewal where possible. Refuse work that would exceed a limit as "unavailable".
 - **Rationale**: A flood of distinct or invalid tokens must not exhaust a consumer or stampede the resolver.
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation for how this is realized
 
@@ -385,11 +386,11 @@ requests **MUST** share one call.
 
 - [ ] `p2` - **ID**: `cpt-cf-authn-resolver-nfr-issuance-economy`
 
-The system **MUST** let the consumer pods served by one resolver replica share a renewed S2S token, so that IdP token
-issuance does not grow with the number of pods.
+The system **MUST** support shared S2S issuance so that the number of tokens issued per refresh cycle on one
+resolver replica does not grow with the number of consumer pods using the same credentials and scopes.
 
-- **Threshold**: About one issuance per S2S credential and refresh cycle per resolver replica with a caching plugin,
-  while the replacement stays current. Not a fleet-wide bound.
+- **Threshold**: With shared S2S issuance, about one IdP issuance per credential and scope set per refresh cycle
+  on each resolver replica, while the replacement stays current and reusable.
 - **Rationale**: IdP token endpoints are rate-limited and slow.
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation for how this is realized
 
@@ -400,24 +401,20 @@ issuance does not grow with the number of pods.
 The system **MUST** allow new optional data in requests and results without breaking consumers or plugins, and
 **MUST** treat unknown wire values safely (an unknown outcome is an error, an unknown cache mode means no reuse).
 
-- **Threshold**: A request or result without the optional fields, and one with an unknown value, is handled as stated
-  above; the wire form of every released type is pinned by a test.
-- **Rationale**: Consumers, the resolver and plugins are released separately; an additive change must not require a
-  coordinated upgrade. A new request field that changes how a request is handled is not additive: it counts as a
-  breaking change.
+- **Threshold**: Missing optional data and unknown values follow the documented defaults. Tests pin each released wire type.
+- **Rationale**: Independently released clients and plugins can accept optional metadata. Changes to request handling require coordination.
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation for how this is realized
 
 #### Transport security of the AuthN hop
 
 - [ ] `p1` - **ID**: `cpt-cf-authn-resolver-nfr-transport-security`
 
-The system **MUST** let a consumer refuse to send credentials to a resolver over a plaintext connection. A production
-deployment with a remote resolver **MUST** protect every consumer's hop: with `require_tls` on the consumer, or inside a
-mesh that authenticates both peers, encrypts the hop and blocks direct access to the resolver's port.
+The system **MUST** let consumers refuse plaintext endpoints. Production deployments **MUST** protect each hop
+with `require_tls` and server certificate verification or a mesh that authenticates both peers, encrypts traffic
+and blocks direct access to the resolver's port.
 
-- **Threshold**: With TLS required, a plaintext endpoint is refused before any request body is sent, by the
-  directory-resolving client and by the fixed-endpoint client alike.
-- **Rationale**: The request body carries bearer tokens and client secrets.
+- **Threshold**: With TLS required, both REST clients refuse plaintext endpoints before sending a request body.
+- **Rationale**: Requests carry bearer tokens or client secrets. Responses can carry issued tokens.
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation for how this is realized
 
 ### 6.2 NFR Exclusions
@@ -436,7 +433,7 @@ mesh that authenticates both peers, encrypts the hop and blocks direct access to
 - **Type**: Rust trait `AuthNResolverApi` (contract version `v1`)
 - **Stability**: unstable
 - **Description**: `authenticate` and `exchange_client_credentials`.
-- **Breaking Change Policy**: A new method or a changed signature is a major change; new optional fields are not.
+- **Breaking Change Policy**: New methods, signature changes and fields that change request handling are breaking. Optional metadata is additive.
 
 #### Plugin contract
 
@@ -487,7 +484,8 @@ mesh that authenticates both peers, encrypts the hop and blocks direct access to
 
 **Alternative Flows**:
 - **Rejected token**: the gear answers `401` to its caller.
-- **Resolver unavailable or too slow**: the gear answers `503`; it never proceeds anonymously.
+- **Resolver unavailable or too slow**: if validation requires a resolver call, the gear answers `503`.
+- **Workload refused**: the resolver returns `401` to the gear. Its HTTP bearer middleware reports `500` to the original caller.
 
 ### Call another service as the gear itself
 
@@ -496,19 +494,20 @@ mesh that authenticates both peers, encrypts the hop and blocks direct access to
 **Actor**: `cpt-cf-authn-resolver-actor-consumer-gear`
 
 **Preconditions**:
-- The gear has client credentials in its configuration.
+- The gear has configured credentials and uses a plugin that supports S2S issuance.
 
 **Main Flow**:
 1. The gear asks for a service context each time it needs one.
-2. The system returns a context with a valid token. For a remote consumer the token is not about to expire: it is
-   renewed in the background ahead of its expiry.
+2. The gear uses the returned service bearer for its downstream call. The caching client starts background
+   renewal on eligible cache hits. An idle client makes no renewal requests.
 
 **Postconditions**:
-- The gear holds no token of its own.
+- The gear manages no separate token cache.
 
 **Alternative Flows**:
-- **Credentials rejected**: the gear gets the rejection; this points to a misconfigured credential.
-- **IdP unavailable**: a still valid token keeps being served; without one the gear gets "unavailable" with a retry hint.
+- **Credentials rejected**: the gear gets the rejection and checks its configuration.
+- **IdP unavailable**: an ordinary call can use an eligible token. Otherwise the gear gets an error.
+- **Little time left on first delivery**: the token can expire in transit. See the planned safeguard in §5.3.
 
 ### Recover from a downstream rejection
 
@@ -523,7 +522,7 @@ mesh that authenticates both peers, encrypts the hop and blocks direct access to
 1. The gear asks for a replacement of the rejected token.
 2. The system returns a different token.
 3. If the token's subject or tenant differs from the rejected one, the gear decides whether the call still applies.
-4. The gear replays the failed call once, within its original deadline.
+4. If the call still applies, the gear may replay it once within its original deadline.
 
 **Postconditions**:
 - The call succeeded, or its error is returned; the gear never loops.
@@ -533,13 +532,23 @@ mesh that authenticates both peers, encrypts the hop and blocks direct access to
 
 ## 9. Acceptance Criteria
 
-- [ ] Both operations give equivalent identities through the in-process and the remote binding.
-- [ ] A rejected token and rejected credentials are `200 rejected` over REST; `401` appears only for a workload that failed authentication.
-- [ ] A repeated remote authentication within the reuse window makes no network call; a fresh `authenticate` always reaches the plugin.
-- [ ] Consumers of one resolver replica end an S2S refresh cycle with one shared replacement token.
-- [ ] With the resolver stopped, a consumer reports "unavailable" and never an invalid token or an anonymous identity.
+- [ ] Both bindings produce equivalent identities for the same input and provider state.
+- [ ] Successful production exchanges supply a nonempty bearer. Unsupported operations return "not implemented".
+- [ ] The resolver returns `200 rejected` for refused credentials. A workload `401` during inbound validation maps to `500` at the receiving HTTP gear.
+- [ ] A caching client with a reusable stored result repeats an ordinary authentication without a network call.
+- [ ] A fresh `authenticate` re-runs validation in both topologies even when a reusable result exists.
+- [ ] Only the dedicated role advertises and serves the internal REST routes. Workload failure stops a call before delegation.
+- [ ] A downstream bearer rejection allows at most one caller-initiated replay with a different token within the original deadline.
+- [ ] With shared S2S issuance, two pods on one replica renewing the same token for the same credentials and scopes
+  receive the same replacement from one IdP issuance in a successful refresh cycle.
+- [ ] With the resolver stopped, an inbound miss or fresh check reports "unavailable". An eligible cache hit still succeeds.
 - [ ] A synthetic secret is absent from every tested diagnostic channel.
 - [ ] With `require_tls` set, both REST clients refuse a plaintext resolver endpoint before sending a request body.
+
+**Planned acceptance for `cpt-cf-authn-resolver-fr-s2s-near-expiry-delivery` (outside v1)**
+
+- [ ] With one second left and a 30 s margin, an ordinary miss triggers one conditional replacement. Only a
+  confirmed temporary IdP outage permits fallback before expiry. Rejection, `fresh` and explicit recovery forbid it.
 
 ## 10. Dependencies
 
@@ -552,28 +561,27 @@ mesh that authenticates both peers, encrypts the hop and blocks direct access to
 
 ## 11. Assumptions
 
-- The main production topology is one dedicated resolver, possibly replicated, serving many consumer pods.
-- The network path between a consumer and a dedicated resolver is TLS-protected or inside a trusted mesh.
+- The main production topology is a dedicated resolver, possibly replicated, serving many consumer pods.
 - Plugins run in the resolver's process.
-- A breaking change of the wire contract is deployed to the resolver and its consumers together; mixed versions across
-  such a change are not supported. Additive changes need no coordination.
+- Breaking wire changes require coordinated deployment of the resolver and its consumers. Additive changes do not.
 
 ## 12. Risks
 
 | Risk | Impact | Mitigation |
 |------|--------|------------|
-| A revoked token keeps being accepted | Delayed effect of revocation | Reuse adds at most the plugin's window (30 s by default for OIDC); revocation before expiry depends on the IdP and the plugin (short-lived tokens, a plugin that checks online); both windows are documented |
-| The dedicated resolver becomes a single point of failure | Authentication unavailable platform-wide | Replicas; reuse in consumers; fail closed with a retry hint |
+| A revoked bearer remains usable | Delayed revocation | Limit reuse (OIDC default 30 s). A locally validated JWT can still pass until expiry. Use short lifetimes or a plugin with online checks. |
+| All dedicated replicas become unreachable | Calls requiring remote validation fail | Deploy multiple replicas and serve eligible cached results within their reuse window |
 | Replicas each issue their own S2S token | IdP rate limits under scale-out | Per-replica sharing now; a fleet-wide limit is deferred |
-| Tokens that live little longer than the safety margin | A resolver call on every S2S call | Documented degraded mode; configure longer-lived S2S tokens |
+| A token arrives close to expiry | The next hop can reject it in transit | Configure longer token lifetimes. One conditional replacement for ordinary remote calls is pending (§5.3). |
 | A consumer reaches a remote resolver over plaintext | Bearer tokens, client secrets and issued tokens exposed on the network | TLS or a mesh is a production requirement (`cpt-cf-authn-resolver-nfr-transport-security`); `require_tls` refuses a plaintext endpoint; the platform default stays permissive |
-| Callers of the remote routes are authenticated, not authorized | Any workload with a valid workload credential can check arbitrary tokens and test client credentials against the IdP; the plugin answers `invalid_client` precisely and does not slow down repeated attempts | The remote role is off by default and its routes are internal. Authorization per calling workload (which routes, which client ids) and limits per caller are deferred (DESIGN §4.6) |
+| Workload authentication grants access to both routes | A workload can submit tokens or test client credentials for any client ID | Keep routes internal and the remote role off by default. Per-caller authorization and limits are deferred (#6440, #6441). |
 
 ## 13. Open Questions
 
 - Whether a fleet-wide issuance limit at the resolver is needed before large scale-out.
-- Whether in-process consumers need an SDK cache once per-dependency client options exist (issue #6106). Until then
-  the limits of the consumer-side cache cannot be changed through gear configuration.
+- Whether in-process consumers need early S2S renewal or a minimum remaining lifetime on delivery.
+- For planned near-expiry delivery, how can the client distinguish a temporary IdP outage from other causes of
+  unavailability? If replacement succeeds with identical bytes or another near-expiry token, should it deliver that token or return an error?
 
 ## 14. Traceability
 

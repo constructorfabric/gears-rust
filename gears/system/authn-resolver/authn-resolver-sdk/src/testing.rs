@@ -1,15 +1,10 @@
-//! Test double for consumers of the `AuthN` resolver (feature `test-util`).
+//! [`MockAuthNResolver`] implements [`AuthNResolverApi`] and
+//! [`AuthNResolverPluginBackend`] (`test-util`). Configure each operation with
+//! a fixed response or closure. Unconfigured calls fail with `Internal`.
 //!
-//! [`MockAuthNResolver`] implements [`AuthNResolverApi`] (and
-//! [`AuthNResolverPluginBackend`], for resolver tests that need a backend).
-//! Each operation is configured on its own, with a fixed answer or a closure
-//! over the request; an operation that was not configured fails with an
-//! explicit `Internal` error. Calls are counted and recorded per operation.
-//! Instances are independent and safe to share across tasks.
-//!
-//! Diagnostics never carry a secret: `Debug` prints call counts only and the
-//! assertion helpers name counts, never request contents. Tests read a secret
-//! explicitly with [`WireSecret::expose_secret`](crate::WireSecret::expose_secret).
+//! Each instance records calls per operation across tasks. `Debug` and
+//! assertions show only counts. Read secrets explicitly with
+//! [`WireSecret::expose_secret`](crate::WireSecret::expose_secret).
 //!
 //! ```ignore
 //! use std::sync::Arc;
@@ -201,22 +196,20 @@ impl MockAuthNResolver {
         self.exchange.count()
     }
 
-    /// Panic unless `authenticate` was never called. The message names the
-    /// count only.
+    /// Assert that `authenticate` was never called.
     ///
     /// # Panics
     ///
-    /// When `authenticate` was called.
+    /// When it was called.
     pub fn assert_authenticate_not_called(&self) {
         self.authenticate.assert_not_called();
     }
 
-    /// Panic unless `exchange_client_credentials` was never called. The
-    /// message names the count only.
+    /// Assert that `exchange_client_credentials` was never called.
     ///
     /// # Panics
     ///
-    /// When `exchange_client_credentials` was called.
+    /// When it was called.
     pub fn assert_exchange_not_called(&self) {
         self.exchange.assert_not_called();
     }

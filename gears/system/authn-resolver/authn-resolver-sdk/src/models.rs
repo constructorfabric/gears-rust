@@ -1,12 +1,7 @@
-//! Requests, results and outcomes of the `AuthN` resolver contracts.
-//!
-//! Every type here is `#[non_exhaustive]` with public constructors, so fields
-//! can be added later without breaking callers. Secrets travel only in
-//! [`WireSecret`], whose `Debug` is redacted; types that hold one have a
-//! hand-written `Debug` that names the field without its value.
-//!
-//! The JSON forms are the wire format of the REST projection and are frozen by
-//! golden tests: a "no" is an outcome (`"outcome": "rejected"`), never an error.
+//! `AuthN` requests, results and outcomes. Public constructors let
+//! `#[non_exhaustive]` models gain fields without breaking callers.
+//! [`WireSecret`] and its containers redact secrets in `Debug`.
+//! Golden tests pin the REST JSON format.
 
 use std::fmt;
 use std::time::Duration;
@@ -177,10 +172,8 @@ pub struct AuthenticationRequest {
     /// The raw bearer token, without the `Bearer ` prefix.
     #[schema(value_type = String)]
     pub bearer_token: WireSecret,
-    /// Re-run credential validation, bypassing result reuse in the SDK and the
-    /// plugin. Discovery and JWKS keep their own freshness policies: this is
-    /// not an online revocation check — a stateless JWT revoked at the `IdP`
-    /// keeps passing until its `exp`.
+    /// Revalidate without SDK or plugin result reuse. Discovery and JWKS
+    /// retain their own caches, so a revoked stateless JWT can pass until `exp`.
     #[serde(default)]
     #[schema(default = false)]
     pub fresh: bool,
@@ -202,7 +195,32 @@ impl AuthenticationRequest {
         self.fresh = fresh;
         self
     }
+
+    /// True for tokens over [`MAX_PRESENTED_TOKEN_BYTES`] or containing C0
+    /// bytes (`0x00`–`0x1F`). The resolver and REST clients reject these as
+    /// `Rejected(Invalid)` before caching, RPC or plugin dispatch. Empty
+    /// tokens fail separately with `InvalidArgument`.
+    #[must_use]
+    pub fn breaks_bearer_rule(&self) -> bool {
+        let token = self.bearer_token.expose_secret().as_bytes();
+        token.len() > MAX_PRESENTED_TOKEN_BYTES || token.iter().any(|&byte| byte < 0x20)
+    }
 }
+
+/// The longest presented bearer token the contract accepts: 16 KiB, in bytes.
+pub const MAX_PRESENTED_TOKEN_BYTES: usize = 16 * 1024;
+
+/// Bytes of the largest compact JSON of an [`AuthenticationRequest`] around
+/// its token: `{"bearer_token":"","fresh":false}`.
+pub const AUTHENTICATION_REQUEST_ENVELOPE_BYTES: usize =
+    r#"{"bearer_token":"","fresh":false}"#.len();
+
+/// REST must accept the largest valid SDK-encoded [`AuthenticationRequest`]
+/// (32 801 bytes). [`AuthenticationRequest::breaks_bearer_rule`] excludes C0
+/// bytes, so `serde_json` at most doubles the token size by escaping `"` and
+/// `\\`. Other encoders may exceed this bound by escaping Unicode as `\uXXXX`.
+pub const MAX_AUTHENTICATION_REQUEST_BYTES: usize =
+    2 * MAX_PRESENTED_TOKEN_BYTES + AUTHENTICATION_REQUEST_ENVELOPE_BYTES;
 
 impl fmt::Debug for AuthenticationRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -233,13 +251,10 @@ pub struct ClientCredentialsRequest {
     #[serde(default)]
     #[schema(default = false)]
     pub fresh: bool,
-    /// SHA-256 of the bearer the caller wants to replace. For the same credentials
-    /// and scopes, reuse a live cached token if its digest differs. Otherwise
-    /// attempt issuance.
-    ///
-    /// The SDK's S2S backoff applies. This condition takes precedence over
-    /// [`Self::fresh`]. The `IdP` may issue identical token bytes. The digest is
-    /// excluded from the cache key and must never appear in diagnostics.
+    /// SHA-256 of the token to replace. For the same credentials and scopes,
+    /// reuse a live token with a different digest or request issuance, subject
+    /// to S2S backoff. This overrides [`Self::fresh`]. The `IdP` may reissue
+    /// identical bytes. Keep the digest out of cache keys and diagnostics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(
         value_type = Option<String>,
@@ -277,9 +292,8 @@ impl ClientCredentialsRequest {
         self
     }
 
-    /// Ask for a replacement of `token` (compare-and-refresh), e.g. one a
-    /// downstream service refused: a different live token comes back if one
-    /// is held, otherwise a new one is issued. Sends only the digest of the
+    /// Ask for a replacement of `token`, e.g. one a downstream service refused
+    /// (see [`Self::replace_if_token_sha256`]). Sends only the digest of the
     /// exact bytes of `token`, never the token.
     #[must_use]
     pub fn replacing(mut self, token: &SecretString) -> Self {
@@ -300,22 +314,15 @@ impl fmt::Debug for ClientCredentialsRequest {
     }
 }
 
-/// How long a successful result may be reused, decided by the plugin.
+/// The plugin sets the reuse limit because it knows how it checks revocation
+/// and how long credentials without `exp` live. Callers may shorten this
+/// limit and must respect `expires_at`.
 ///
-/// The plugin is the only layer that knows whether its check sees revocation
-/// (stateless JWT vs a stateful lookup) and how long a token without `exp`
-/// lives. Every layer above may shorten the reuse but never extend it, and
-/// `expires_at` bounds it in any case.
-///
-/// **Plugins and caching.** A `CachePolicy` is the plugin's permission for the
-/// SDK to reuse a result, independent of whether the plugin stores it. A plugin
-/// may cache and need not: without a cache it runs the operation on every call
-/// that reaches it, and in-process consumers have no SDK cache, so an expensive
-/// operation (introspection, a token endpoint) then runs on every in-process
-/// call. A plugin that caches returns the *remaining* lifetime on a hit,
-/// bypasses its cache for `fresh`, and applies compare-and-refresh for
-/// [`ClientCredentialsRequest::replace_if_token_sha256`]. Renewal ahead of expiry
-/// is the SDK's job; a plugin needs no background work.
+/// This policy permits SDK reuse even if the plugin stores nothing. In-process
+/// calls have no SDK cache, so only plugin caching avoids repeated introspection
+/// or token issuance. On a hit, return the remaining lifetime. Bypass reuse for
+/// `fresh` and honor [`ClientCredentialsRequest::replace_if_token_sha256`] for
+/// conditional refresh. The SDK handles early renewal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "ReadCachePolicy", into = "WireCachePolicy")]
 #[non_exhaustive]
@@ -327,12 +334,9 @@ pub enum CachePolicy {
     MaxAge(Duration),
 }
 
-/// Wire form of [`CachePolicy`]: `{"mode": "no-store"}` or
-/// `{"mode": "max-age", "max_age_ms": N}`.
-///
-/// Milliseconds are rounded down and saturate at `u64::MAX`. When a
-/// [`CachePolicy`] is read, a `mode` the client does not know is read as
-/// `no-store`.
+/// [`CachePolicy`] encodes as `{"mode": "no-store"}` or
+/// `{"mode": "max-age", "max_age_ms": N}`. Milliseconds round down and
+/// saturate at `u64::MAX`. Unknown modes decode as `no-store`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 #[serde(tag = "mode", rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -380,12 +384,9 @@ impl From<CachePolicy> for WireCachePolicy {
     }
 }
 
-/// The identity a successful result carries, without the bearer token.
-///
-/// The wire form of a [`SecurityContext`]: the bearer is never sent back over
-/// the network; the SDK inserts it when it builds the context
-/// ([`AuthenticationResult::security_context`],
-/// [`ClientCredentialsResult::security_context`]).
+/// Wire form of [`SecurityContext`] without the bearer. The SDK restores
+/// it in [`AuthenticationResult::security_context`] or
+/// [`ClientCredentialsResult::security_context`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[non_exhaustive]
 pub struct WireSecurityContext {
@@ -616,12 +617,8 @@ impl fmt::Debug for ClientCredentialsResult {
     }
 }
 
-/// Outcome of `authenticate`: accepted or rejected. A rejection is an answer,
-/// not an error.
-///
-/// Wire: tag field `outcome` = `authenticated` / `rejected`. An `outcome` the
-/// client does not know fails to deserialize (an `Internal` error, never a
-/// success).
+/// `authenticate` returns an `outcome` of `authenticated` or `rejected`.
+/// Unknown tags fail deserialization with `Internal`.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -647,10 +644,7 @@ impl AuthenticationOutcome {
     }
 }
 
-/// Outcome of `exchange_client_credentials`: issued or rejected. A rejection
-/// is an answer, not an error.
-///
-/// Wire: tag field `outcome` = `issued` / `rejected`.
+/// `exchange_client_credentials` returns an `outcome` of `issued` or `rejected`.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 #[non_exhaustive]

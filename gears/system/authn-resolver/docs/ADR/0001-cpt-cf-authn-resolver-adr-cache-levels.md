@@ -1,11 +1,12 @@
 ---
-description: "Records where AuthN results and S2S tokens are cached for the AuthN Resolver gear: in the SDK remote client and optionally in the plugin, with the plugin granting reuse."
+description: "AuthN Resolver plugins own shared S2S token caches and coordinate issuance for callers on one resolver replica."
 status: accepted
-date: 2026-12-09
+date: 2026-12-14
 ---
 
-# Cache AuthN results in the SDK remote client and in the plugin
+# Let plugins own shared S2S token caching
 
+**ID**: `cpt-cf-authn-resolver-adr-cache-levels`
 
 <!-- toc -->
 
@@ -16,135 +17,104 @@ date: 2026-12-09
   - [Consequences](#consequences)
   - [Confirmation](#confirmation)
 - [Pros and Cons of the Options](#pros-and-cons-of-the-options)
-  - [SDK remote client plus an optional plugin cache](#sdk-remote-client-plus-an-optional-plugin-cache)
-  - [SDK remote cache only, no plugin cache](#sdk-remote-cache-only-no-plugin-cache)
-  - [A cache inside ServiceCredentials](#a-cache-inside-servicecredentials)
-  - [A cache in the resolver](#a-cache-in-the-resolver)
-  - [Opt-in wrappers with cache tags and request cache control](#opt-in-wrappers-with-cache-tags-and-request-cache-control)
+  - [No shared cache](#no-shared-cache)
+  - [Resolver-owned cache](#resolver-owned-cache)
+  - [Plugin-owned cache](#plugin-owned-cache)
+  - [Both resolver and plugin caches](#both-resolver-and-plugin-caches)
 - [More Information](#more-information)
 - [Traceability](#traceability)
 
 <!-- /toc -->
 
-**ID**: `cpt-cf-authn-resolver-adr-cache-levels`
 ## Context and Problem Statement
 
-With a remote resolver every `authenticate` is a network hop, and every S2S call needs a token that costs an IdP
-request to issue. Results have to be reused somewhere. The candidates are the consumer's helper
-(`ServiceCredentials`), the SDK client, the resolver and the plugin. Where do the caches live, and who decides how long
-a result may be reused?
+Each consuming gear using directory resolution has its own SDK cache. Several pods renewing the same
+service-to-service (S2S) token can therefore trigger duplicate requests to the identity provider (IdP).
+Given that the plugin runs inside each resolver replica, who should hold the shared token and decide
+which `exchange_client_credentials` calls can share one issuance?
 
 ## Decision Drivers
 
-* The main production topology is one dedicated resolver serving many consumer pods.
-* Only a plugin knows whether its check can see revocation and what lifetime a token without an expiry has.
-* In-process behaviour must stay as it was: the consumer's call reaches the plugin.
-* The contract must not change when a cache level is added later.
-* Many pods refreshing the same S2S token must not each issue their own.
+* Avoid a separate IdP request per pod for the same client ID, secret and scopes on one replica.
+* Preserve the semantics of ordinary requests, forced issuance (`fresh`) and conditional replacement.
+* Limit the work required of plugin authors and bound the number of tokens held in memory.
 
 ## Considered Options
 
-* SDK remote client plus an optional plugin cache; the plugin grants reuse through `CachePolicy`
-* SDK remote cache only, no plugin cache
-* A cache inside `ServiceCredentials`
-* A cache in the resolver, shared by every binding
-* Opt-in caching wrappers with cache tags and request cache control
+Every option keeps the [remote SDK cache](../DESIGN.md#41-sdk-cache-behaviour) for the
+[remote AuthN topology](../../../../../docs/arch/toolkit-oop/ADR/0008-cpt-cf-adr-two-plane-auth.md#remote-authn-topology).
+Inbound authentication and coordination across replicas are outside this decision.
+
+* No shared cache
+* Resolver-owned cache
+* Plugin-owned cache
+* Both resolver and plugin caches
 
 ## Decision Outcome
 
-Chosen option: "SDK remote client plus an optional plugin cache", because it is the only option that both saves the
-network hop for remote consumers and lets the pods of one resolver replica share an issued token, while leaving the
-reuse decision with the component that can make it.
+Chosen option: "Plugin-owned cache", because the plugin knows when a call requires a new IdP request.
+The resolver delegates exchanges without storing results. A shared library or an optional module in
+`authn-resolver-sdk` could provide the cache code while each plugin owns its instance and rules for sharing work.
 
-* `CachedAuthNResolver` exists only in the directory-resolving REST client; each consuming gear has its own.
-* A plugin may cache expensive operations. That cache lives in the resolver process and is shared by every consumer of
-  the replica.
-* The resolver has no cache for now. This is a deliberate deferral, not a rejection: a general cache in the resolver
-  is complex to implement, so caching stays at two levels for now, the plugin, where the caching logic already lives,
-  and the SDK. The resolver cache may be added later as one more level (see More Information).
-* The in-process binding has no SDK cache.
-* `ServiceCredentials` stores nothing.
-* The plugin controls reuse per result through `CachePolicy` (`NoStore` or `MaxAge`). There are no tags and no push
-  invalidation.
+For example, OIDC can let a `fresh` caller join an ordinary miss once the plugin is requesting a new token.
+The plugin contract allows an ordinary call to return a cached token. A resolver that joined those calls
+would need a guarantee of new issuance on a miss, or it would have to keep the calls separate.
+`MaxAge` governs reuse of a completed result and cannot supply that guarantee. Plugin ownership keeps the
+contract open to providers that manage their own tokens, at the cost of making shared renewal optional.
 
 ### Consequences
 
-* A plugin with an expensive operation must cache it itself to serve in-process consumers well.
-* The guarantee on issuances is per resolver replica; there is no fleet-wide bound.
-* The SDK cache must enforce the intersection of the plugin's policy, its own ceiling and the credential's expiry, and
-  never extend any of them.
-* A resolver-level or shared cache can be added later without a contract change.
+* Among the included plugins, only OIDC with `s2s_oauth.token_cache.ttl` above zero shares stored replacements.
+  The development-only static plugin returns `NoStore`. Firebase does not implement the exchange.
+* Local and remote callers using the same credentials and scopes on one replica share a reusable OIDC replacement.
+  Eviction, restart or routing to another replica can cause another issuance.
+* Each caching plugin must bound its in-memory entries, isolate credentials and scopes, keep secrets out of
+  diagnostics and return the remaining lifetime on a hit. This adds no persistent store or user-facing interface.
 
 ### Confirmation
 
-Integration tests count calls per hop: a repeated in-process `authenticate` reaches the plugin; a repeated remote one
-within the policy does not reach the network; consumers of one resolver replica share the plugin's S2S replacement.
+Check that the [resolver service](../../authn-resolver/src/domain/service.rs) delegates each valid exchange.
+In the [remote S2S tests](../../authn-resolver/tests/remote_s2s.rs), two SDK clients renewing one token on
+one OIDC replica make two renewal calls and cause one IdP request.
+[OIDC exchange tests](../../plugins/oidc-authn-plugin/tests/s2s_compare_and_refresh_integration.rs) verify that
+`fresh` bypasses a stored token and can join an issuance already in progress.
 
 ## Pros and Cons of the Options
 
-### SDK remote client plus an optional plugin cache
+### No shared cache
 
-* Good, because remote consumers skip the hop without code changes.
-* Good, because the plugin cache is the one level shared across consumer pods.
-* Good, because in-process behaviour is unchanged.
-* Bad, because in-process consumers depend on the plugin having a cache.
-* Bad, because state is per replica.
+Only the SDK caches S2S results.
 
-### SDK remote cache only, no plugin cache
+* Good, because the resolver and plugins keep no S2S result state.
+* Bad, because independent SDK clients can each trigger an IdP request for the same renewal.
 
-* Good, because there is one cache and one set of lifetimes.
-* Bad, because no level is shared between consumer pods: N pods cause N issuances per cycle.
-* Bad, because in-process consumers have no cache at all.
+### Resolver-owned cache
 
-### A cache inside ServiceCredentials
+The resolver holds reusable tokens and calls the plugin for issuance on a miss.
 
-* Good, because it is one obvious place for S2S tokens.
-* Bad, because every gear issues its own token.
-* Bad, because it covers the exchange only, not `authenticate`.
-* Bad, because a gear that does not use the helper gets nothing.
+* Good, because one memory budget covers the replica and plugins that allow reuse get shared renewal automatically.
+* Bad, because combining ordinary misses with forced requests requires participating plugins to guarantee
+  a new issuance on those misses. Keeping the calls separate can cost an extra IdP request.
 
-### A cache in the resolver
+### Plugin-owned cache
 
-* Good, because it is shared by every gear and every binding, including in-process consumers.
-* Good, because plugin authors would not have to implement caching themselves.
-* Good, because its store can be external (for example Redis) and then shared by all resolver replicas, which a
-  plugin's in-memory cache cannot be.
-* Bad, because on its own it leaves remote consumers paying the hop on every call, so the SDK cache is needed anyway.
-* Bad, because it is complex to implement: one cache has to serve every plugin's lifetime and revocation rules, token
-  refresh and failure handling, and an external store adds its own security and availability concerns.
-* Bad, because today it would duplicate the token cache the OIDC plugin already has, with a second set of lifetimes to
-  reconcile.
-* Neutral, because it can be added later, next to the other two levels, without touching the contract.
+Each plugin decides whether to hold and share issued tokens.
 
-### Opt-in wrappers with cache tags and request cache control
+* Good, because the plugin can coordinate issuance at the point where it knows a new token is being requested.
+* Bad, because each participating plugin needs its own cache limit and integration tests, even with a common library.
 
-* Good, because a consumer can tune caching per call site.
-* Bad, because it moves the reuse decision to the consumer, which cannot know whether the plugin sees revocation.
-* Bad, because a cache tag cannot be recovered from a bearer, so it does not help after a downstream rejection.
-* Bad, because caching that must be opted into was not adopted by any gear.
+### Both resolver and plugin caches
+
+The resolver caches reusable results and a plugin may also retain issued tokens.
+
+* Good, because the resolver can share reusable tokens for plugins without a cache while other plugins manage their own token state.
+* Bad, because two server-side copies of a token must agree on replacement, expiry and rejection.
+  A resolver could otherwise serve a token that the plugin has already replaced.
 
 ## More Information
 
-**A general cache in the resolver is deferred on purpose.** It would be a third level, shared between gears, and would
-spare plugin authors from writing their own cache. Its store need not be in process: with an external store (for
-example Redis) the cache is also shared between resolver replicas, which lifts the per-replica limit of today's
-guarantees. Such a store holds tokens and identities, so it needs protection in transit and at rest.
-
-The two levels are complementary. A plugin has more control: a vendor can have its own logic for caching, throttling
-and budgets, and a plugin is free to use an external store too. A resolver cache is generic: it gives every plugin
-reuse without code of its own, at the price of knowing nothing vendor-specific.
-
-It is deferred because of its implementation complexity. For now caching has two levels: the plugin cache, where the
-caching logic already lives, and the SDK cache. The plugin keeps the reuse decision through `CachePolicy` either way,
-so the resolver cache can be added without a contract change.
-
-Reasons to revisit: a second plugin that needs a cache for an expensive operation; a requirement for a fleet-wide bound
-or an issuance rate limit; a local binding that can carry per-consumer options (issue #6106).
-
-Renewal and recovery of S2S tokens use one conditional request by token digest; the reasons are in
-[DESIGN section 4.2](../DESIGN.md#42-rules-for-plugins).
-
-The opt-in wrapper design was prototyped in pull request #5743 and abandoned.
+Revisit ownership if shared issuance must work independently of plugin support or plugins run in separate
+processes (#6198). A second caching plugin is a reason to consider [sharing code](../DESIGN.md#46-deferred).
 
 ## Traceability
 
@@ -153,8 +123,10 @@ The opt-in wrapper design was prototyped in pull request #5743 and abandoned.
 
 This decision directly addresses the following requirements or design elements:
 
-* `cpt-cf-authn-resolver-fr-result-reuse` — defines where results are reused and who permits it
-* `cpt-cf-authn-resolver-fr-local-and-remote` — keeps the in-process path free of an SDK cache
-* `cpt-cf-authn-resolver-nfr-issuance-economy` — the plugin cache is what consumer pods share
-* `cpt-cf-authn-resolver-principle-plugin-owns-reuse` — the principle this decision establishes
-* `cpt-cf-authn-resolver-component-sdk-cache` — the component it places
+* `cpt-cf-authn-resolver-fr-fresh` — forced issuance bypasses stored results. A replacement digest takes precedence over `fresh`.
+* `cpt-cf-authn-resolver-fr-s2s-refresh` — the directory-resolving client initiates early renewal and a caching plugin coordinates replacement.
+* `cpt-cf-authn-resolver-nfr-issuance-economy` — defines the scope of sharing per replica.
+* `cpt-cf-authn-resolver-principle-plugin-owns-reuse` — the plugin grants reuse per result.
+* `cpt-cf-authn-resolver-constraint-plugins-in-resolver-process` — sets the sharing boundary.
+* `cpt-cf-authn-resolver-component-resolver-service` — delegates exchanges without caching results.
+* `cpt-cf-authn-resolver-component-plugins` — assigns ownership of shared S2S state.

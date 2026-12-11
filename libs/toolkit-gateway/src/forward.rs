@@ -2,16 +2,12 @@
 //!
 //! [`Forwarder::forward`] matches the inbound request path against the registry,
 //! forwards the request to the owning gear's endpoint via a
-//! [`toolkit_http::HttpClient`], and returns the upstream response. On a
-//! tenant-authenticated request (a [`SecurityContext`] with a bearer in the
-//! request extensions) every incoming `Authorization` value is replaced by
-//! exactly one sensitive `Authorization: Bearer` carrying the context's
-//! effective bearer, which is the access token when the resolver returned
-//! one, for per-hop re-validation (ADR-0008). Other traffic keeps its
-//! `Authorization` as-is. Hop-by-hop headers are dropped, and platform-plane
-//! (`x-toolkit-internal-token`) and client-supplied `x-forwarded-*` / `x-real-ip` headers are
-//! stripped so an external caller cannot spoof the system plane or the
-//! forwarding chain.
+//! [`toolkit_http::HttpClient`], and returns the upstream response.
+//!
+//! For per-hop validation (ADR-0008), replace all `Authorization` values with
+//! one sensitive bearer from [`SecurityContext`], preferring the exchanged token.
+//! Without a context bearer, preserve `Authorization`. Strip hop-by-hop headers,
+//! `x-toolkit-internal-token`, `x-forwarded-*` and `x-real-ip` to prevent spoofing.
 
 use std::sync::Arc;
 
@@ -19,7 +15,7 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use secrecy::ExposeSecret as _;
+use secrecy::{ExposeSecret as _, SecretString};
 use toolkit_canonical_errors::{ForeignPassthrough, Problem};
 use toolkit_http::{HttpClient, HttpError, HttpResponse, RequestBuilder};
 use toolkit_security::SecurityContext;
@@ -93,9 +89,8 @@ impl Forwarder {
             );
         };
         let builder = match effective_bearer {
-            Some(bearer) => {
-                apply_request_headers_except_authorization(builder, &headers).bearer_auth(&bearer)
-            }
+            Some(bearer) => apply_request_headers_except_authorization(builder, &headers)
+                .bearer_auth(bearer.expose_secret()),
             None => apply_request_headers(builder, &headers),
         }
         .body_bytes(body);
@@ -147,16 +142,11 @@ fn build_target_url(target: &RouteMatch, uri: &http::Uri) -> String {
     url
 }
 
-/// The bearer to forward for a tenant-authenticated request: the bearer of the
-/// [`SecurityContext`] the authentication middleware attached. `None` for
-/// anonymous and auth-disabled traffic, whose headers are forwarded unchanged.
-///
-/// Fails closed unless the receiving hop's own parser
-/// ([`toolkit_http_middleware::extract_bearer_http`]) reads the header back as
-/// exactly these bytes, so an empty, whitespace-bearing or non-ASCII token is
-/// never sent and never trimmed into a different credential: the caller
-/// answers `500` and forwards nothing, never the presented credential.
-fn effective_bearer(req: &Request) -> Result<Option<String>, Unforwardable> {
+/// Return the authenticated context's bearer or `None` for anonymous or
+/// auth-disabled traffic. The next hop's [`toolkit_http_middleware::extract_bearer_http`]
+/// must recover the exact bytes. If parsing fails or changes the token,
+/// return `500` without forwarding any credential.
+fn effective_bearer(req: &Request) -> Result<Option<SecretString>, Unforwardable> {
     let Some(bearer) = req
         .extensions()
         .get::<SecurityContext>()
@@ -173,7 +163,7 @@ fn effective_bearer(req: &Request) -> Result<Option<String>, Unforwardable> {
     if parsed.expose_secret() != bearer {
         return Err(Unforwardable);
     }
-    Ok(Some(bearer.to_owned()))
+    Ok(Some(parsed))
 }
 
 /// The authenticated bearer cannot be carried in an `Authorization` header.
@@ -441,9 +431,8 @@ mod tests {
         );
     }
 
-    /// Every effective bearer the receiving hop would not parse back to the same bytes is
-    /// refused before anything is sent: not a header value, empty, surrounding or embedded
-    /// whitespace, non-ASCII.
+    /// A bearer the receiving hop would not parse back unchanged is refused before anything
+    /// is sent.
     #[tokio::test]
     async fn an_unforwardable_bearer_fails_closed() {
         let (url, seen) = recording_upstream().await;

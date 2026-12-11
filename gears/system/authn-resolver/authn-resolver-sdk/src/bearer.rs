@@ -36,12 +36,10 @@ const OTHER_FAILURE: &str = "authentication failed";
 
 /// Wraps an [`AuthNResolverApi`] so it satisfies [`BearerAuthenticator`].
 ///
-/// Every call asks the resolver (reuse is decided below it, by the plugin and
-/// the SDK cache) and maps the answer onto the coarse [`AuthNError`]:
-/// `Rejected` → `InvalidToken`; `ServiceUnavailable` / `DeadlineExceeded` →
-/// `Unavailable`; anything else — including a workload rejection (`401` of the
-/// internal-token middleware) and an unusable success — → `Other` with a fixed
-/// text. A workload rejection never becomes "invalid user token".
+/// The SDK and plugin handle reuse. Only `Rejected` maps to
+/// [`AuthNError::InvalidToken`]. Unavailability and deadlines map to
+/// `Unavailable`. Other failures, including workload `401` and unusable
+/// successes, map to `Other` with fixed text.
 #[derive(Clone)]
 pub struct AuthNResolverBearerAuthenticator {
     inner: Arc<dyn AuthNResolverApi>,
@@ -96,28 +94,23 @@ fn map_error(err: &CanonicalError) -> AuthNError {
     }
 }
 
-/// Publish an [`AuthNResolverBearerAuthenticator`] over the `AuthNResolverApi`
-/// found in `hub` as the [`DynBearerAuthenticator`] of `hub`, unless one is
-/// already registered there (an explicitly supplied authenticator wins).
-///
-/// Returns `true` when it registered one.
+/// Register [`AuthNResolverBearerAuthenticator`] over the hub's `AuthNResolverApi`.
+/// Returns `false` if a [`DynBearerAuthenticator`] already exists, `true` on registration.
 ///
 /// # Errors
 ///
-/// When `hub` holds no `AuthNResolverApi` and no `DynBearerAuthenticator`.
+/// When `hub` holds neither an authenticator nor a resolver.
 pub fn publish_bearer_authenticator(hub: &ClientHub) -> anyhow::Result<bool> {
     publish_bearer_authenticator_from(hub, hub)
 }
 
-/// Like [`publish_bearer_authenticator`], but takes the `AuthNResolverApi` from
-/// `source` (for example a gear's own Hub view, where a `consumes` proxy
-/// lives) and publishes into `target` (the process-wide Hub the `OoP` runtime
-/// reads after `start`).
+/// Like [`publish_bearer_authenticator`], using the `consumes` proxy in
+/// `source` (gear hub) and publishing to `target` (the process hub the
+/// `OoP` runtime reads after `start`).
 ///
 /// # Errors
 ///
-/// When `target` holds no `DynBearerAuthenticator` and `source` no
-/// `AuthNResolverApi`.
+/// When `target` lacks a `DynBearerAuthenticator` and `source` lacks an `AuthNResolverApi`.
 pub fn publish_bearer_authenticator_from(
     source: &ClientHub,
     target: &ClientHub,

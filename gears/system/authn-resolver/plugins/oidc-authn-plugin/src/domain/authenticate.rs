@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use authn_resolver_sdk::client_id::LoggedClientId;
 use authn_resolver_sdk::{
     AuthNResolverPluginBackend, AuthNResolverPluginSpecV1, AuthenticationOutcome,
     AuthenticationRequest, AuthenticationResult, CachePolicy, ClientCredentialsOutcome,
@@ -173,10 +174,9 @@ impl OidcAuthNPluginBuilder {
         self
     }
 
-    /// Let callers reuse a successful bearer validation for up to `ttl`,
-    /// counted from the start of validation and capped at the JWT `exp`.
-    /// Zero answers `NoStore`. Capped at [`MAX_AUTHENTICATE_RESULT_CACHE_TTL`]
-    /// (300s); file configuration rejects larger values.
+    /// Reuse validation until `ttl` from validation start or JWT `exp`, whichever
+    /// comes first. Zero disables reuse. Clamp to [`MAX_AUTHENTICATE_RESULT_CACHE_TTL`]
+    /// (300s). File configuration rejects larger values.
     #[must_use]
     pub fn authenticate_result_cache_ttl(mut self, ttl: Duration) -> Self {
         self.authenticate_result_cache_ttl = ttl.min(MAX_AUTHENTICATE_RESULT_CACHE_TTL);
@@ -332,8 +332,9 @@ impl OidcAuthNPlugin {
     }
 
     async fn inbound(&self, bearer_token: &str) -> Result<AuthenticationResult, AuthNError> {
-        // Reuse is counted from the start: slow validation must not extend it.
-        let validation_started = UtcDateTime::now();
+        // Reuse is counted from the start, on the monotonic clock: slow
+        // validation or a wall-clock correction must not extend it.
+        let validation_started = Instant::now();
         let jwt_claims = self.jwt.validate(bearer_token).await?;
         let expires_at = jwt_expiry(jwt_claims.exp)?;
         // The clock-skew leeway lets a token just past `exp` validate; it is
@@ -351,6 +352,15 @@ impl OidcAuthNPlugin {
             &self.metrics,
         )?;
 
+        // Decided after mapping: a token that expired meanwhile is not
+        // authenticated.
+        let cache = authenticate_cache_policy(
+            self.authenticate_result_cache_ttl,
+            validation_started.elapsed(),
+            expires_at,
+            UtcDateTime::now(),
+        )?;
+
         #[cfg(feature = "e2e-diagnostics")]
         tracing::info!(
             marker = "E2E_AUTHN_RESULT",
@@ -360,13 +370,6 @@ impl OidcAuthNPlugin {
             token_scopes = ?security_context.token_scopes(),
             "authentication completed"
         );
-
-        let cache = authenticate_cache_policy(
-            self.authenticate_result_cache_ttl,
-            validation_started,
-            expires_at,
-            UtcDateTime::now(),
-        );
         Ok(AuthenticationResult::new(
             WireSecurityContext::from_security_context(&security_context)
                 .with_expires_at(expires_at),
@@ -375,7 +378,7 @@ impl OidcAuthNPlugin {
     }
 
     /// Answer a client-credentials exchange through the S2S token cache.
-    #[instrument(skip_all, fields(client_id = %request.client_id))]
+    #[instrument(skip_all, fields(client_id = %LoggedClientId(&request.client_id)))]
     async fn exchange(
         &self,
         request: ClientCredentialsRequest,
@@ -451,11 +454,14 @@ impl S2sIssuer {
         )?;
 
         // Decided after mapping, so a token expiring meanwhile is caught.
+        // One monotonic reading for both the remaining validity and its
+        // absolute end.
+        let validated = tokio::time::Instant::now();
         let (expires_at, valid_for) = exchange_lifetime(
             jwt_expires_at,
             issued.expires_in,
             issued.requested_at,
-            Instant::now(),
+            validated.into_std(),
             UtcDateTime::now(),
         )?;
         let result = ClientCredentialsResult::new(
@@ -464,7 +470,10 @@ impl S2sIssuer {
             CachePolicy::NoStore,
         )
         .with_access_token(issued.access_token);
-        Ok(Loaded::Issued(Issued { result, valid_for }))
+        Ok(Loaded::Issued(Issued {
+            result,
+            valid_until: validated + valid_for,
+        }))
     }
 }
 
@@ -506,29 +515,29 @@ fn remaining(until: UtcDateTime, now: UtcDateTime) -> Option<Duration> {
         .filter(|remaining| !remaining.is_zero())
 }
 
-/// Reuse is allowed until the earlier of the JWT `exp` and validation start
-/// plus `ttl`; the answer is the time left of it. A zero `ttl` or an elapsed
-/// deadline is `NoStore`.
+/// Subtract monotonic validation time from `ttl` and cap reuse at JWT `exp`.
+/// An exhausted TTL yields `NoStore`.
+///
+/// # Errors
+///
+/// `TokenExpired` if the JWT has expired at `now`.
 fn authenticate_cache_policy(
     ttl: Duration,
-    validation_started: UtcDateTime,
+    elapsed: Duration,
     expires_at: UtcDateTime,
     now: UtcDateTime,
-) -> CachePolicy {
-    if ttl.is_zero() {
-        return CachePolicy::NoStore;
-    }
-    let until = time::Duration::try_from(ttl)
-        .ok()
-        .and_then(|ttl| validation_started.checked_add(ttl))
-        .map_or(expires_at, |until| until.min(expires_at));
-    remaining(until, now).map_or(CachePolicy::NoStore, CachePolicy::MaxAge)
+) -> Result<CachePolicy, AuthNError> {
+    let to_exp = remaining(expires_at, now).ok_or(AuthNError::TokenExpired)?;
+    let left = ttl.saturating_sub(elapsed);
+    Ok(if left.is_zero() {
+        CachePolicy::NoStore
+    } else {
+        CachePolicy::MaxAge(left.min(to_exp))
+    })
 }
 
-/// The expiry of an issued token and how long it stays valid from `now`:
-/// the earlier of the JWT `exp` and the OAuth `expires_in` counted from the
-/// request. A token already expired (inside the clock-skew leeway, a zero
-/// `expires_in`, or a short one spent on the exchange) is refused.
+/// Use the earlier of JWT `exp` and OAuth `expires_in` from request start.
+/// Reject tokens already expired, even within clock-skew leeway.
 fn exchange_lifetime(
     jwt_expires_at: UtcDateTime,
     expires_in: Option<Duration>,

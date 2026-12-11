@@ -679,10 +679,8 @@ mod tests {
         );
     }
 
-    /// A platform token the resolver rejects is refused: the CLI never runs a command
-    /// without the security context of an accepted token. The static plugin must be the
-    /// only one linked: with `oidc-authn` as well the runtime does not start (a separate,
-    /// pre-existing limitation of that combination).
+    /// A platform token the resolver rejects is refused. Needs the static plugin alone:
+    /// with `oidc-authn` linked too the runtime does not start (a pre-existing limitation).
     #[cfg(all(feature = "static-authn", not(feature = "oidc-authn")))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_platform_token_the_resolver_rejects_is_refused() {

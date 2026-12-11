@@ -1,20 +1,14 @@
-//! Service-to-service credentials: a gear acting as itself.
-//!
-//! [`ClientCredentialsConfig`] is the config section a gear declares for its
-//! `OAuth2` client; [`ServiceCredentials`] binds it to the `AuthN` resolver and
-//! returns a [`SecurityContext`] on every call. It keeps no token and no
-//! context: reuse is the job of the SDK cache (remote binding) and of the
-//! plugin's token cache (in process). Call [`ServiceCredentials::security_context`]
-//! every time a context is needed.
+//! [`ServiceCredentials`] binds a gear's [`ClientCredentialsConfig`] to the
+//! resolver. Request a [`SecurityContext`] for each call. Only the plugin and
+//! the remote SDK cache retain tokens.
 //!
 //! # Downstream `401`
 //!
-//! After a `401` attributable to the bearer sent on that hop (the callee's
-//! authentication rejected it, before execution), retry **only the failed
-//! call, once**, within its original deadline, with a context from
-//! [`ServiceCredentials::refreshed_security_context`]; check its subject and
-//! tenant before the replay (credential rotation can change them), then return
-//! the error — never loop. The SDK never replays a call itself.
+//! Retry **only the failed call, once**, within its original deadline, and
+//! only if the callee rejected that hop's bearer before execution. Use
+//! [`ServiceCredentials::refreshed_security_context`] and verify subject and
+//! tenant before replay because rotation can change both. The SDK never
+//! replays calls automatically.
 
 use std::fmt;
 use std::sync::Arc;
@@ -24,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::{PlatformSecurityContext, SecurityContext};
 
+use crate::client_id::is_well_formed_client_id;
 use crate::contract::AuthNResolverApi;
 use crate::error::Rejection;
 use crate::models::{ClientCredentialsOutcome, ClientCredentialsRequest, WireSecret};
@@ -86,9 +81,9 @@ impl ClientCredentialsConfig {
     ///
     /// # Errors
     ///
-    /// When `client_id` or `client_secret` is blank, or `scopes` is not a valid
-    /// scope set (empty, too many, too long, not a scope token). The error
-    /// names the field, never a value.
+    /// When `client_id` or `client_secret` is blank, `client_id` is not
+    /// printable ASCII (RFC 6749 `VSCHAR`), or `scopes` is not a valid
+    /// [`ScopeSet`]. The error names the field, never a value.
     pub fn validate(&self) -> Result<(), ClientCredentialsConfigError> {
         self.scope_set().map(|_| ())
     }
@@ -97,6 +92,9 @@ impl ClientCredentialsConfig {
     fn scope_set(&self) -> Result<Option<ScopeSet>, ClientCredentialsConfigError> {
         if self.client_id.trim().is_empty() {
             return Err(ClientCredentialsConfigError::BlankClientId);
+        }
+        if !is_well_formed_client_id(&self.client_id) {
+            return Err(ClientCredentialsConfigError::MalformedClientId);
         }
         if self.client_secret.expose_secret().trim().is_empty() {
             return Err(ClientCredentialsConfigError::BlankClientSecret);
@@ -125,6 +123,10 @@ pub enum ClientCredentialsConfigError {
     /// `client_id` is empty or whitespace.
     #[error("client_credentials client_id must not be empty")]
     BlankClientId,
+    /// `client_id` holds a byte outside printable ASCII (RFC 6749 `VSCHAR`),
+    /// e.g. a newline from a mis-expanded variable.
+    #[error("client_credentials client_id must be printable ASCII (RFC 6749 VSCHAR)")]
+    MalformedClientId,
     /// `client_secret` is empty or whitespace.
     #[error("client_credentials client_secret must not be empty")]
     BlankClientSecret,
@@ -194,16 +196,14 @@ impl ServiceCredentials {
         self.exchange(self.request()).await
     }
 
-    /// A replacement for `rejected`, a context whose bearer a downstream
-    /// service refused (compare-and-refresh): a different live token when the
-    /// resolver holds one, otherwise a newly issued one.
+    /// Replace a rejected bearer with a different live token, requesting
+    /// issuance if necessary.
     ///
     /// # Errors
     ///
-    /// [`ServiceCredentialsError::NoRejectedBearer`] when `rejected` carries no
-    /// bearer (no exchange is made); [`ServiceCredentialsError::StillRejected`]
-    /// when the replacement has no bearer or the same one; otherwise as
-    /// [`Self::security_context`].
+    /// [`ServiceCredentialsError::NoRejectedBearer`] skips exchange if `rejected`
+    /// has no bearer. [`ServiceCredentialsError::StillRejected`] means the new
+    /// bearer is missing, empty or unchanged. See also [`Self::security_context`].
     pub async fn refreshed_security_context(
         &self,
         rejected: &SecurityContext,
@@ -214,11 +214,13 @@ impl ServiceCredentials {
         let request = self.request().replacing(rejected_bearer);
         let replacement = self.exchange(request).await?;
         match replacement.bearer_token() {
+            // An empty bearer is no replacement, whatever the binding.
             Some(bearer)
-                if !toolkit_security::crypto::constant_time_eq(
-                    bearer.expose_secret().as_bytes(),
-                    rejected_bearer.expose_secret().as_bytes(),
-                ) =>
+                if !bearer.expose_secret().is_empty()
+                    && !toolkit_security::crypto::constant_time_eq(
+                        bearer.expose_secret().as_bytes(),
+                        rejected_bearer.expose_secret().as_bytes(),
+                    ) =>
             {
                 Ok(replacement)
             }

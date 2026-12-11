@@ -2,11 +2,9 @@
     clippy::expect_used,
     reason = "integration tests: a failed expectation is the test failing"
 )]
-//! The bootstrap helper as a host uses it (authn-resolver DESIGN §3.8): a bridge
-//! gear takes the `AuthNResolverApi` from its own Hub view (where the
-//! `#[consumes]` proxy lives) and publishes a `DynBearerAuthenticator` into the
-//! process Hub, unless an authenticator is already there. The published
-//! adapter maps outcomes per authn-resolver DESIGN §3.3 and never turns a failure into a success.
+//! The bridge publishes its gear-scoped `AuthNResolverApi` proxy as a process-wide
+//! `DynBearerAuthenticator` unless one already exists (authn-resolver DESIGN §3.8).
+//! Check the published adapter's failure mapping against §3.3.
 
 use std::sync::Arc;
 
@@ -96,9 +94,7 @@ async fn the_view_proxy_is_published_into_the_process_hub_once() {
     assert_eq!(mock.authenticate_call_count(), 1);
 }
 
-/// The bridge's own call: publishing from its view registers the
-/// authenticator for the whole process (a plain registration is shared by every
-/// view), where the `OoP` host reads it after `start`.
+/// The `OoP` host must see the authenticator after `start` from any hub view.
 #[tokio::test]
 async fn publishing_from_the_bridge_view_reaches_every_view() {
     let mock = Arc::new(MockAuthNResolver::new());
@@ -153,9 +149,8 @@ fn without_a_resolver_in_the_source_nothing_is_published() {
     assert!(process.try_get::<DynBearerAuthenticator>().is_none());
 }
 
-/// The authn-resolver DESIGN §3.3 mapping through the published adapter: a rejection is an
-/// invalid token, unavailability and deadlines are `Unavailable` (retryable),
-/// everything else is `Other` with fixed text; none is a success.
+/// Only credential rejection maps to an invalid token. Outages and deadlines
+/// are retryable, and other errors carry fixed text (authn-resolver DESIGN §3.3).
 #[tokio::test]
 async fn the_published_adapter_maps_outcomes() {
     const SENTINEL: &str = "publish-mapping-sentinel";

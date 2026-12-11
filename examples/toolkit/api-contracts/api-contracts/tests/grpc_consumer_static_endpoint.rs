@@ -134,10 +134,8 @@ async fn a_pinned_grpc_endpoint_needs_no_directory() {
     drop(tokio::time::timeout(Duration::from_secs(5), run).await);
 }
 
-/// With `grpc-server` the library links the `api-contracts-grpc` gear, whose
-/// `#[toolkit::consumes]` of `AuthNResolverApi` the runtime replays like every
-/// linked registration. Without a resolver in the hub it would wait for a remote
-/// `authn-resolver` and hold readiness; a local one satisfies it.
+/// With `grpc-server`, the linked `api-contracts-grpc` gear consumes
+/// `AuthNResolverApi`. A local resolver keeps readiness independent of the directory.
 #[cfg(feature = "grpc-server")]
 fn with_local_authn(hub: &ClientHub) {
     hub.register::<dyn authn_resolver_sdk::AuthNResolverApi>(Arc::new(

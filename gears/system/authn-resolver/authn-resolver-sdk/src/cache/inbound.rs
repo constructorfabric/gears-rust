@@ -1,25 +1,18 @@
-//! The inbound (`authenticate`) cache (authn-resolver DESIGN §4.1).
+//! Inbound `authenticate` cache keyed by token SHA-256 (authn-resolver DESIGN §4.1).
 //!
-//! - **Key:** SHA-256 of the token.
-//! - **Reuse:** until the earliest of the plugin's `MaxAge` and `max_ttl`, both
-//!   counted from the start of the RPC, and the credential's `expires_at`.
-//!   `NoStore` (or `max_ttl = 0`) is never stored. A hit answers
-//!   `MaxAge(remaining)`.
-//! - **Delivery check:** a success past its `expires_at` when handed out is
-//!   answered `Rejected(expired)`, from the cache or from a shared load. A live
-//!   result whose reuse budget ran out in transit is still delivered to the
-//!   callers of that load.
-//! - **Single flight** per key and kind. An ordinary call joins an ordinary
-//!   load, else a forced one; a forced call (`fresh`) closes the entry and joins
-//!   only a forced load. A load started before the latest forced one never
-//!   stores its (older) result, and no new caller joins it.
-//! - **Identity:** a success with a nil subject or tenant is `Internal`, never
-//!   stored or delivered as a success.
-//! - **Limits:** `max_entries` bounds stored entries only (when full, a result
-//!   is delivered without being stored); `max_in_flight` bounds running loads,
-//!   counted until their task ends. Only an exhausted load budget refuses a
-//!   call (`ServiceUnavailable`), without reaching the resolver.
-//! - Rejections and errors are shared with the joined callers and not cached.
+//! Ordinary calls share a load per key, joining a forced load if needed.
+//! `fresh` invalidates the entry and joins only a forced load. Older loads
+//! can still answer their callers but cannot store results or take new callers.
+//!
+//! Reuse ends at `expires_at` or after the shorter of `MaxAge` and `max_ttl`
+//! from RPC start. Hits return `MaxAge(remaining)`. A live credential can
+//! still reach waiters after reuse ends. Expiry at delivery yields
+//! `Rejected(expired)`. A nil subject or tenant yields `Internal`.
+//!
+//! Waiters share rejections and errors without caching them. `NoStore`
+//! prevents storage. Zero `max_ttl` also disables load sharing.
+//! At `max_entries` we deliver without storing. At `max_in_flight` we refuse
+//! new loads locally with `ServiceUnavailable` until a load task exits.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -30,7 +23,7 @@ use toolkit_security::PlatformSecurityContext;
 use toolkit_security::crypto::hash::Sha256;
 
 use super::{
-    Clock, Deadline, Now, expired, expiry_at, load_ended, lock_or_terminate, overloaded,
+    Clock, Deadline, Now, expired, expiry_at, expiry_since, load_ended, lock_or_reset, overloaded,
     spawn_in_caller_context,
 };
 use crate::contract::AuthNResolverApi;
@@ -78,8 +71,7 @@ struct Flight {
 #[derive(Default)]
 struct Loads {
     flights: Vec<Flight>,
-    /// The latest forced load: older loads never store and no new caller
-    /// joins them.
+    /// The latest forced load: older loads never store and are not joined.
     fence: u64,
 }
 
@@ -96,9 +88,24 @@ impl Loads {
 struct State {
     entries: HashMap<Key, Entry>,
     loads: HashMap<Key, Loads>,
+    /// The last load id handed out; never reset, so ids stay unique.
     next_id: u64,
     /// Running load tasks.
     running: usize,
+    /// Loads up to this id started before the last poison recovery: they
+    /// still deliver to their callers but never touch this state.
+    recovered_through: u64,
+}
+
+impl State {
+    /// The state after a poison recovery, fencing every load started before.
+    fn recovered(&self) -> Self {
+        Self {
+            next_id: self.next_id,
+            recovered_through: self.next_id,
+            ..Self::default()
+        }
+    }
 }
 
 struct Shared {
@@ -110,7 +117,7 @@ struct Shared {
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
-        lock_or_terminate(&self.state, |state| *state = State::default())
+        lock_or_reset(&self.state, |state| *state = state.recovered())
     }
 
     /// One call to the resolver; an unusable identity is `Internal`.
@@ -188,8 +195,16 @@ impl InboundCache {
     pub(super) async fn authenticate(&self, req: AuthenticationRequest) -> Outcome {
         let shared = &self.shared;
         if shared.settings.max_ttl.is_zero() {
+            let started = shared.clock.now();
             let outcome = shared.call(req).await;
-            return hand_out(outcome, None, None, shared.clock.now());
+            let now = shared.clock.now();
+            let expiry = match &outcome {
+                Ok(AuthenticationOutcome::Authenticated(result)) => {
+                    expiry_since(result.security_context.expires_at, Some(started), now)
+                }
+                _ => None,
+            };
+            return hand_out(outcome, None, expiry, now);
         }
         let key = Sha256::digest(req.bearer_token.expose_secret().as_bytes());
         let kind = if req.fresh {
@@ -323,10 +338,17 @@ fn settle(shared: &Shared, key: Key, id: u64, started: Option<Now>, outcome: Out
     let now = shared.clock.now();
     let expiry = match &outcome {
         Ok(AuthenticationOutcome::Authenticated(result)) => {
-            expiry_at(result.security_context.expires_at, now)
+            expiry_since(result.security_context.expires_at, started, now)
         }
         _ => None,
     };
+    if id <= state.recovered_through {
+        return Delivery {
+            outcome,
+            reuse,
+            expiry,
+        };
+    }
     let fenced = state.loads.get(&key).is_some_and(|loads| id < loads.fence);
     if let (Ok(outcome @ AuthenticationOutcome::Authenticated(_)), Some(reuse)) = (&outcome, reuse)
     {
@@ -388,9 +410,7 @@ fn hand_out(
                     RejectionReason::Expired,
                 )));
             }
-            // A stored or shared result answers its remaining reuse; a result
-            // the cache took no part in, or whose budget ran out in transit,
-            // is not reused downstream either.
+            // No live reuse budget (bypass, or ran out in transit): `NoStore`.
             result.cache = match reuse {
                 Some(reuse) if reuse.is_live(now) => CachePolicy::MaxAge(reuse.remaining(now)),
                 _ => CachePolicy::NoStore,

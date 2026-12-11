@@ -73,10 +73,7 @@ fn test_security_context_anonymous() {
 
 #[test]
 fn test_security_context_builder_keeps_the_last_value_set() {
-    // `test_security_context_builder_full` already covers a plain chain
-    // with more assertions than this did. What nothing covered is a setter
-    // called twice: a builder that accumulated instead of replacing would
-    // pass every other test here.
+    // A single assignment cannot distinguish replacement from accumulation.
     let first = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440001").unwrap();
     let second = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440003").unwrap();
     let subject_tenant_id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap();
@@ -149,10 +146,7 @@ fn test_security_context_serialize_deserialize() {
 
 #[test]
 fn test_security_context_bearer_token_not_serialized() {
-    // Built *with* a token: `anonymous()` has none, so asserting on it only
-    // checked that an absent value stays absent -- which keeps passing if
-    // `#[serde(skip)]` is replaced by anything that skips `None` but writes
-    // a real token, the exact case this guards.
+    // Use a real bearer. An anonymous context would also pass if only `None` were skipped.
     let ctx = SecurityContext::builder()
         .subject_id(Uuid::from_u128(1))
         .subject_tenant_id(Uuid::from_u128(2))

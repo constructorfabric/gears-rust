@@ -1,31 +1,22 @@
-//! The plugin's S2S token cache.
+//! OIDC S2S token cache (authn-resolver DESIGN §4.2). This is the only
+//! in-process S2S cache and all remote consumers of this plugin share it.
+//! Only the SDK renews tokens ahead of expiry.
 //!
-//! Stores tokens the plugin issued **and validated**, per credential key, and
-//! shares one issuance per key between concurrent callers. It is the only S2S
-//! cache in-process and is shared by every remote consumer (authn-resolver DESIGN §4.2).
+//! Under the lock, look up the full credential key before comparing digests.
 //!
-//! A call is one of three kinds, read from the request:
+//! - Plain calls reuse any live entry.
+//! - `replace_if_token_sha256` overrides `fresh` and reuses a live entry only
+//!   if its digest differs. The caller must detect identical bytes reissued
+//!   by the `IdP`.
+//! - Forced calls (`fresh`) bypass the entry.
 //!
-//! - **plain** (`fresh = false`, no `replace_if_token_sha256`): served from any
-//!   live entry; there is no refresh point (renewal ahead of expiry is the
-//!   SDK's job). Without one, the call joins or starts an issuance;
-//! - **conditional** (`replace_if_token_sha256` set, which takes precedence over
-//!   `fresh`): compared under the lock after the lookup by the full key — a
-//!   live entry whose token digest differs is served; an equal digest or no
-//!   live entry joins or starts an issuance. The `IdP` may return identical
-//!   bytes; the caller detects that;
-//! - **forced** (`fresh = true`): never served from the entry.
+//! On a miss, callers share one issuance task per key. Cancelling a waiter
+//! leaves the task running. Failed issuance never returns the old token.
+//! Errors (including unusable or expired tokens) preserve the entry.
+//! Rejection removes only the entry being replaced.
 //!
-//! One issuance per key runs at a time, in its own task, so a cancelled caller
-//! does not cancel it for the others, and every caller waiting on it shares
-//! its outcome. A failed issuance never hands out the old token: an error (an
-//! issued token that is unusable or already expired counts as one) is
-//! returned and keeps the entry; a rejection removes exactly the entry that
-//! issuance would replace, never a newer one.
-//!
-//! At most `max_entries` tokens are stored: storing a validated token evicts
-//! the least recently used other entry. An issuance in flight takes no space,
-//! so a miss for other credentials never displaces a stored token.
+//! Only validated tokens count toward `max_entries`. Evict the least recently
+//! used other entry on insertion so a pending miss never displaces a token.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -49,9 +40,10 @@ use tracing::Instrument as _;
 pub struct Issued {
     /// The result; its `cache` is set by the cache on every answer.
     pub result: ClientCredentialsResult,
-    /// How long the token stays valid from now: the earliest of the OAuth
-    /// `expires_in` and the JWT `exp`.
-    pub valid_for: Duration,
+    /// When the token stops being valid, on the monotonic clock: the earliest
+    /// of the OAuth `expires_in` and the JWT `exp`, fixed when it was
+    /// validated, so the time until it is stored never extends it.
+    pub valid_until: Instant,
 }
 
 /// What one issuance produced.
@@ -244,9 +236,11 @@ impl S2sTokenCache {
         F: Future<Output = Result<Loaded, CanonicalError>> + Send + 'static,
     {
         let flight = {
+            // The clocks are read once the lock is held: a wait for it must
+            // not hand out a token that expired meanwhile.
+            let mut state = self.inner.lock();
             let now = Instant::now();
             let wall = (self.inner.wall)();
-            let mut state = self.inner.lock();
             let slot = Inner::slot(&mut state, &key, now, wall);
             if let Some(entry) = slot.entry.as_ref() {
                 let served = match kind {
@@ -283,13 +277,22 @@ impl S2sTokenCache {
                     async move {
                         // The work runs as its own task: if it panics, the
                         // completion below still runs and clears the flight.
-                        let result =
-                            tokio::spawn(work.in_current_span())
-                                .await
-                                .unwrap_or_else(|_| {
-                                    Err(CanonicalError::internal("the S2S token issuance failed")
-                                        .create())
-                                });
+                        let result = tokio::spawn(work.in_current_span()).await.unwrap_or_else(
+                            |join_error| {
+                                // A fixed category, never the panic payload.
+                                let category = if join_error.is_panic() {
+                                    "panicked"
+                                } else {
+                                    "cancelled"
+                                };
+                                tracing::error!(
+                                    category,
+                                    "the S2S token issuance task ended early"
+                                );
+                                Err(CanonicalError::internal("the S2S token issuance failed")
+                                    .create())
+                            },
+                        );
                         let outcome = inner.complete(&task_key, &task_flight, replaces, result);
                         if tx.send(Some(outcome)).is_err() {
                             // Nobody waits any more; the entry is stored anyway.
@@ -360,9 +363,8 @@ impl Inner {
         slot
     }
 
-    /// Keep at most `max_entries` stored tokens: concurrent issuances for
-    /// distinct keys may each store one. Evicts the least recently used other
-    /// keys' entries.
+    /// Concurrent issuances can finish together. Enforce `max_entries` on
+    /// insertion by evicting the least recently used other entry.
     fn trim(&self, state: &mut State, keep: &CacheKey) {
         loop {
             let stored = state
@@ -403,16 +405,17 @@ impl Inner {
         replaces: Option<u64>,
         result: Result<Loaded, CanonicalError>,
     ) -> FlightOutcome {
+        let mut state = self.lock();
         let now = Instant::now();
         let wall = (self.wall)();
-        let mut state = self.lock();
         let seq = state.next_seq;
         state.next_seq += 1;
         let outcome = match result {
             Ok(Loaded::Issued(issued)) => {
-                let lifetime = issued.valid_for.min(self.ttl);
+                let valid_for = issued.valid_until.saturating_duration_since(now);
+                let lifetime = valid_for.min(self.ttl);
                 let stored = !lifetime.is_zero();
-                let lifetime = if stored { lifetime } else { issued.valid_for };
+                let lifetime = if stored { lifetime } else { valid_for };
                 let expires_at = issued.result.security_context.expires_at;
                 let token = Arc::new(StoredToken {
                     seq,

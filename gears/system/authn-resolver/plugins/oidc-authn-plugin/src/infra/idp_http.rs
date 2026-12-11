@@ -183,7 +183,7 @@ impl IdpHttpClient {
                 source,
             })
         };
-        Ok(Self::new(
+        Ok(Self::assemble(
             configured(false)?,
             configured(true)?,
             request_timeout,
@@ -191,10 +191,17 @@ impl IdpHttpClient {
     }
 
     /// Wrap clients built from [`builder`](Self::builder) with the same
-    /// timeout: `http` for discovery and JWKS, `token_http` (built with
-    /// `no_redirects`) for token POSTs.
+    /// timeout: `http` for discovery and JWKS, `token_http` for token POSTs.
+    /// Tests only: nothing here checks that `token_http` refuses redirects,
+    /// which every production constructor guarantees.
+    #[cfg(test)]
     #[must_use]
-    pub fn new(http: HttpClient, token_http: HttpClient, request_timeout: Duration) -> Self {
+    pub(crate) fn new(http: HttpClient, token_http: HttpClient, request_timeout: Duration) -> Self {
+        Self::assemble(http, token_http, request_timeout)
+    }
+
+    /// `token_http` must be built with `no_redirects`.
+    fn assemble(http: HttpClient, token_http: HttpClient, request_timeout: Duration) -> Self {
         Self {
             http,
             token_http,
@@ -226,7 +233,7 @@ impl IdpHttpClient {
             .no_redirects()
             .build()
             .expect("test HTTP client should build");
-        Self::new(http, token_http, request_timeout)
+        Self::assemble(http, token_http, request_timeout)
     }
 
     /// [`insecure_for_tests_with_timeout`](Self::insecure_for_tests_with_timeout)

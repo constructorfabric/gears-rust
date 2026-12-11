@@ -1,16 +1,9 @@
-//! RFC 3339 for [`UtcDateTime`], in JSON and in the `x-secctx-bin` codec.
+//! RFC 3339 [`time::UtcDateTime`] codec for [`SecurityContext`](crate::SecurityContext)
+//! and `AuthN` wire types in JSON and `x-secctx-bin`.
 //!
-//! One adapter for every type that carries a credential expiry on the wire:
-//! [`SecurityContext`](crate::SecurityContext) and the `AuthN` resolver's wire
-//! DTOs. Values are written in UTC (`…Z`); on read, any offset is accepted and
-//! normalized to UTC.
-//!
-//! RFC 3339 only has four-digit years, so an instant is representable only in
-//! years `0..=9999` *after* normalizing to UTC. [`is_representable`] is the
-//! check a builder applies so that whatever it builds also serializes; reading
-//! refuses an instant outside that range rather than truncating or wrapping it.
-//!
-//! Errors never quote the input text.
+//! Write UTC (`Z`) and accept any offset. Check [`is_representable`](crate::rfc3339::is_representable)
+//! after UTC conversion because the year can leave the range `0..=9999`.
+//! Builders and readers reject out-of-range instants. Errors never echo input.
 
 use time::UtcDateTime;
 
@@ -22,10 +15,7 @@ pub fn is_representable(instant: UtcDateTime) -> bool {
 
 /// `#[serde(with = "toolkit_security::rfc3339::option")]` for `Option<UtcDateTime>`.
 ///
-/// `None` is written as `null`; a missing field needs `#[serde(default)]` on the
-/// field as well. In a human-readable format (JSON) reading inspects the value's
-/// type, so that a wrong-typed value can be refused without quoting it; a binary
-/// format (postcard) is read as a string.
+/// `None` serializes as `null`. Add `#[serde(default)]` for missing fields.
 pub mod option {
     use serde::{Deserializer, Serialize, Serializer, de, ser};
     use time::format_description::well_known::Rfc3339;
@@ -51,13 +41,12 @@ pub mod option {
             .serialize(serializer)
     }
 
-    /// Deserialize an RFC 3339 string with any offset, normalized to UTC, or `null`.
+    /// Read `null` or an RFC 3339 string with any offset, normalized to UTC.
     ///
     /// # Errors
     ///
-    /// Fails on a value that is not a string, is not RFC 3339 text, or whose UTC
-    /// instant falls outside years `0..=9999`. The error is a fixed description:
-    /// the input is never quoted, whatever its type.
+    /// Reject other types, malformed text and UTC years outside `0..=9999`
+    /// without quoting the input.
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<UtcDateTime>, D::Error> {
@@ -91,11 +80,9 @@ pub mod option {
             self,
             deserializer: D,
         ) -> Result<Self::Value, D::Error> {
-            // `deserialize_any` in a self-describing format: given a non-string,
-            // serde_json's `deserialize_str` builds its own `invalid type`
-            // error quoting the value without consulting the visitor. A
-            // binary format such as postcard (`x-secctx-bin`) has no
-            // `deserialize_any`, and reads the string by position anyway.
+            // Use `deserialize_any` for JSON so the visitor can redact type
+            // errors. `deserialize_str` can quote the offending value first.
+            // Postcard requires a positional string.
             if deserializer.is_human_readable() {
                 deserializer.deserialize_any(InstantVisitor).map(Some)
             } else {
@@ -104,10 +91,9 @@ pub mod option {
         }
     }
 
-    /// Accepts a string only. Every other `visit_*` that serde's defaults would
-    /// report with the value itself (an "invalid type: integer" quoting it) is overridden
-    /// with the fixed description; sequences, maps and enums are reported by
-    /// kind only, so their defaults are kept.
+    /// Accepts a string only. Every other `visit_*` whose serde default quotes
+    /// the value is overridden with the fixed description; sequences, maps and
+    /// enums are reported by kind only, so their defaults are kept.
     struct InstantVisitor;
 
     impl de::Visitor<'_> for InstantVisitor {

@@ -2371,11 +2371,9 @@ where
         self.error_413(registry)
     }
 
-    /// Apply what `options` configure for `operation`: its body limit (see
-    /// [`Self::body_limit`]) and its extra Problem statuses (see
-    /// [`RestRouteOptions::problem_status`]), each documented as an
-    /// `application/problem+json` response referencing the shared `Problem`
-    /// schema. Called by the routes `#[toolkit::rest_contract]` generates.
+    /// Generated `#[toolkit::rest_contract]` routes apply [`Self::body_limit`]
+    /// and document [`RestRouteOptions::problem_status`] responses using
+    /// the shared `Problem` schema.
     pub fn route_options(
         self,
         operation: &str,
@@ -2425,11 +2423,9 @@ impl RestRouteOptions {
         self.body_limits.get(operation).copied()
     }
 
-    /// Document `status` as an extra `application/problem+json` response of
-    /// `operation`, beyond [`OperationBuilder::standard_errors`] (for example
-    /// `415`/`422` from the JSON body extractor, or `501`/`503` the handler
-    /// returns). Documentation only: it does not change what the route
-    /// answers. Meant for `4xx`/`5xx` statuses; repeated statuses are kept once.
+    /// Document an extra `4xx` or `5xx` `application/problem+json` response
+    /// beyond [`OperationBuilder::standard_errors`]. Repeated statuses appear
+    /// once. This affects documentation only.
     #[must_use]
     pub fn problem_status(mut self, operation: &str, status: http::StatusCode) -> Self {
         self.problem_statuses

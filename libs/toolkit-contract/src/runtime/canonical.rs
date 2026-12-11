@@ -152,6 +152,11 @@ fn http_status_to_canonical(status: u16, body: &str) -> CanonicalError {
         403 => synth_to_canonical(ProblemCategory::PermissionDenied, preview),
         404 => synth_to_canonical(ProblemCategory::NotFound, preview),
         409 => synth_to_canonical(ProblemCategory::AlreadyExists, preview),
+        // Gateway 502/504 means the provider is unavailable. Reserve
+        // `DeadlineExceeded` for the caller's own `TransportError::Timeout`.
+        502 | 504 => CanonicalError::service_unavailable()
+            .with_detail(format!("HTTP {status} from a gateway"))
+            .create(),
         503 => CanonicalError::service_unavailable().create(),
         s => CanonicalError::internal(format!("HTTP {s}: {preview}")).create(),
     }

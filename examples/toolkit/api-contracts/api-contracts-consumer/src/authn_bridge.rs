@@ -1,12 +1,9 @@
-//! The `authn-bridge` gear (feature `oop_remote_authn`): tenant-plane `AuthN` for a
-//! worker without a local resolver (authn-resolver DESIGN §3.8).
+//! Tenant-plane `AuthN` for workers without a local resolver
+//! (`oop_remote_authn`, authn-resolver DESIGN §3.8).
 //!
-//! `#[toolkit::consumes]` wires `AuthNResolverApi` for this gear: with no resolver in
-//! the process, a client resolving `authn-resolver` in the directory, which also
-//! gates readiness until a dedicated resolver registers. In `post_init`, after that
-//! wiring and before the `OoP` host reads the hub, the bridge publishes a
-//! `DynBearerAuthenticator` over it. An authenticator registered explicitly keeps
-//! precedence.
+//! `#[toolkit::consumes]` gates readiness on directory resolution. In `post_init`,
+//! publish a `DynBearerAuthenticator` over the wired `AuthNResolverApi` before
+//! the `OoP` host reads the hub. An explicit authenticator takes precedence.
 
 use anyhow::Result;
 use async_trait::async_trait;

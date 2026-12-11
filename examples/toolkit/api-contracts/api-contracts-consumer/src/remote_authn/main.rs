@@ -1,11 +1,8 @@
-//! Out-of-process entrypoint for an `api-contracts-consumer` worker WITHOUT a local
-//! `AuthN` resolver (feature `oop_remote_authn`).
+//! `api-contracts-consumer` worker with remote tenant authentication (`oop_remote_authn`).
 //!
-//! The same consumer gear as `api-contracts-consumer-oop`, but tenant-plane
-//! authentication goes to the dedicated remote resolver found in the directory,
-//! through the `authn-bridge` gear: no `authn-resolver`, no plugin and no catalogue
-//! are linked. `GET /api-contracts-consumer/v1/whoami` answers the subject and tenant
-//! this worker authenticated, without a downstream call.
+//! `authn-bridge` resolves the dedicated resolver through the directory.
+//! `GET /api-contracts-consumer/v1/whoami` returns the subject and tenant
+//! from the worker's security context without a downstream call.
 
 mod registered_gears;
 

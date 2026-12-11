@@ -1,10 +1,9 @@
 //! The commercial service authority (D-194, DESIGN `#contract-08-commercial-service-authorization`;
 //! Q13): the gate reads Pricing and Products as the Orders service principal configured for the
 //! seller, never as the buyer. The principal comes from the platform `AuthN` S2S path,
-//! `AuthNResolverApi::exchange_client_credentials`, the call mini-chat makes for its OAGW
-//! provisioning context (`gears/mini-chat/mini-chat/src/gear.rs`): the context comes from the
-//! issued `ClientCredentialsResult` (its identity, the issued token as its bearer), never a
-//! hand-built one.
+//! `AuthNResolverApi::exchange_client_credentials`: the context comes from the issued
+//! `ClientCredentialsResult` (its identity, the issued token as its bearer), never a hand-built
+//! one.
 //!
 //! The token inside the context is never logged or persisted: logs name the seller and the error
 //! kind only.
@@ -143,9 +142,8 @@ impl CommercialAuthority for NotProvisioned {
 }
 
 /// The `AuthN` client-credentials authority over `gate.commercial_identities`, keyed by seller.
-/// Every call asks the contract; reuse of an issued token is the `AuthN` side's (the plugin's
-/// S2S token cache, and the SDK cache when the resolver is remote), so this authority keeps no
-/// context of its own. Each submit phase resolves its own context (D-194).
+/// Resolve a context per submit phase (D-194). Only the plugin and remote
+/// SDK cache reuse tokens across calls.
 pub struct AuthnAuthority {
     resolver: Arc<dyn AuthNResolverApi>,
     identities: BTreeMap<Uuid, CommercialIdentityConfig>,

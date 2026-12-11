@@ -94,20 +94,12 @@ impl Service {
             return Ok(Self::deny(DenyReason::INVALID_REQUEST));
         }
 
-        // tr-authz is a trusted plugin by design and MUST NOT propagate caller
-        // scope into TR calls: the access-check rules (R1/R2/R5/R6) walk from
-        // `subject` toward `root_id`, which routinely lies outside the caller's
-        // visibility — a scope-limited view would hide legitimate ancestors and
-        // yield wrong allow/deny decisions. The plugin must keep its full-tree
-        // visibility either way.
+        // Never propagate caller scope to TR. R1/R2/R5/R6 must see the full
+        // path from `subject` to `root_id`, including ancestors hidden from the caller.
         //
         // TODO(https://github.com/constructorfabric/gears-rust/issues/1597):
-        // once the platform S2S authentication subsystem and the gRPC + mTLS
-        // transport land, replace `SecurityContext::anonymous()` here with the
-        // S2S-issued service context identifying this caller as
-        // `tr-authz-plugin`. Anonymous is safe today (in-process trust boundary
-        // between ToolKit gears) but unsafe over a network boundary — there
-        // is no cryptographic identity on the wire.
+        // Anonymous access relies on in-process trust. For gRPC with mTLS,
+        // use the `tr-authz-plugin` S2S identity and retain full-tree visibility.
         let ctx = SecurityContext::anonymous();
 
         let tc = request.context.tenant_context.as_ref();
@@ -130,9 +122,8 @@ impl Service {
             },
         };
 
-        // A subject whose tenant is deleted, or unknown to TR (hard-deleted
-        // after retention, or never there), acts nowhere, not even in its own
-        // tenant, which the rules below allow reflexively, without asking TR.
+        // Check for deleted or unknown tenants before the same-tenant shortcut,
+        // which would otherwise allow access without consulting TR.
         if let Some(why) = self.subject_tenant_refusal(&ctx, subject_tid).await? {
             warn!(%subject_tid, why, "tr-authz: subject tenant refused -- deny");
             return Ok(Self::deny(DenyReason::INSUFFICIENT_PERMISSIONS));

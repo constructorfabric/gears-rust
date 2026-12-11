@@ -1,11 +1,9 @@
-//! Standalone out-of-process entrypoint for the dedicated remote `AuthN` role.
+//! Dedicated `AuthN` resolver (`--features oop_module`) with the static plugin.
 //!
-//! Built only with `--features oop_module`. Runs the `authn-resolver` gear as its
-//! own `OoP` unit: connects to flight-control's `DirectoryService` (via
-//! `TOOLKIT_DIRECTORY_ENDPOINT`), and with `rest.enabled: true` in its config serves
-//! `/authn-resolver/v1` at internal visibility and registers itself in the
-//! directory, so workers without a local resolver authenticate through it. The
-//! plugin is the static one, selected through the linked types registry.
+//! Connect to flight-control via `TOOLKIT_DIRECTORY_ENDPOINT` to resolve the
+//! platform types registry for plugin publication and selection. With
+//! `rest.enabled: true`, serve `/authn-resolver/v1` internally and register
+//! in the directory for workers without a local resolver.
 
 mod registered_gears;
 

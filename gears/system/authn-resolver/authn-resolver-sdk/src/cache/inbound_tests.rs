@@ -6,7 +6,10 @@ use std::time::Duration;
 use serde_json::json;
 use toolkit_canonical_errors::CanonicalError;
 
-use super::super::fake::{Fake, TestTime, cached, ctx, identity, settle};
+use tracing::Instrument as _;
+use tracing_test::traced_test;
+
+use super::super::fake::{Fake, TestTime, cached, ctx, identity, poison, settle, within};
 use crate::contract::AuthNResolverApi;
 use crate::error::{Rejection, RejectionReason};
 use crate::models::{
@@ -332,6 +335,87 @@ async fn a_panicking_load_fails_its_callers_and_frees_its_slot() {
     assert_eq!(success(cache.authenticate(ctx(), request("t")).await).0, 1);
 }
 
+/// A pre-recovery load may answer its waiters but cannot store, release
+/// capacity or settle a newer load. Report recovery once.
+#[traced_test]
+#[tokio::test(start_paused = true)]
+async fn a_load_pending_across_a_poison_recovery_is_fenced() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    let calls = std::sync::atomic::AtomicU64::new(0);
+    fake.mock.on_authenticate(move |_| {
+        let subject = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        Ok(authenticated(
+            u128::from(subject),
+            CachePolicy::MaxAge(SECONDS(30)),
+        ))
+    });
+    fake.hold_plain();
+    let cache = Arc::new(cached(
+        &fake,
+        &options(&json!({ "max_in_flight": 1 })),
+        time,
+    ));
+    let call = |token: &'static str| {
+        let cache = Arc::clone(&cache);
+        tokio::spawn(
+            async move { cache.authenticate(ctx(), request(token)).await }.in_current_span(),
+        )
+    };
+
+    let before = call("t");
+    settle().await;
+    poison(&cache.inbound.shared.state);
+    let after = call("t");
+    settle().await;
+    assert_eq!(
+        fake.mock.authenticate_call_count(),
+        2,
+        "a new load after the reset"
+    );
+
+    fake.release(1);
+    assert_eq!(
+        success(within(before).await.unwrap()).0,
+        1,
+        "the old load answers its caller"
+    );
+    let joined = call("t");
+    settle().await;
+    assert_eq!(
+        fake.mock.authenticate_call_count(),
+        2,
+        "joined the newer load"
+    );
+    let other = within(cache.authenticate(ctx(), request("u"))).await;
+    assert!(
+        matches!(other, Err(CanonicalError::ServiceUnavailable { .. })),
+        "the old load released no capacity"
+    );
+
+    fake.release(1);
+    assert_eq!(success(within(after).await.unwrap()).0, 2);
+    assert_eq!(success(within(joined).await.unwrap()).0, 2);
+    assert_eq!(
+        success(within(cache.authenticate(ctx(), request("t"))).await).0,
+        2
+    );
+    assert_eq!(
+        fake.mock.authenticate_call_count(),
+        2,
+        "the newer result was stored"
+    );
+    logs_assert(|lines| {
+        match lines
+            .iter()
+            .filter(|line| line.contains("recovered from a panic"))
+            .count()
+        {
+            1 => Ok(()),
+            n => Err(format!("{n} recovery events")),
+        }
+    });
+}
+
 /// F3-6: a caller arriving after a forced load started never joins the older
 /// load, even once the forced one has finished and left no entry.
 #[tokio::test(start_paused = true)]
@@ -437,9 +521,7 @@ async fn the_decorator_refuses_an_unusable_identity() {
     assert_eq!(fake.mock.authenticate_call_count(), 4, "never stored");
 }
 
-/// Reuse is counted from the start of the RPC: a slow answer is reused only
-/// for what is left, and one whose budget ran out in transit is delivered to
-/// its callers but not stored.
+/// RPC time consumes the reuse budget. A late live result reaches only its waiters.
 #[tokio::test(start_paused = true)]
 async fn a_slow_rpc_counts_reuse_from_its_start() {
     let (fake, time) = (Fake::new(), TestTime::start());
@@ -569,4 +651,39 @@ async fn the_load_budget_recovers_when_a_load_ends() {
     fake.release(1);
     assert_eq!(success(cache.authenticate(ctx(), request("b")).await).0, 1);
     assert_eq!(fake.mock.authenticate_call_count(), 2);
+}
+
+/// C-3: a clock rollback during a 3s RPC cannot save a credential with
+/// 2s left at RPC start, even with caching disabled.
+#[tokio::test(start_paused = true)]
+async fn a_wall_rewind_during_the_call_does_not_revive_an_expired_result() {
+    for max_ttl in ["300s", "0s"] {
+        let (fake, time) = (Fake::new(), TestTime::start());
+        fake.mock
+            .authenticate_returns(Ok(AuthenticationOutcome::Authenticated(
+                AuthenticationResult::new(
+                    identity(1).with_expires_at(time.wall_in(SECONDS(2))),
+                    CachePolicy::MaxAge(SECONDS(60)),
+                ),
+            )));
+        fake.hold();
+        let cache = Arc::new(cached(
+            &fake,
+            &options(&json!({ "max_ttl": max_ttl })),
+            time,
+        ));
+        let call = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move { cache.authenticate(ctx(), request("t")).await })
+        };
+        settle().await;
+        tokio::time::advance(SECONDS(3)).await;
+        time.rewind(SECONDS(10));
+        fake.release(1);
+
+        assert!(
+            matches!(call.await.unwrap(), Ok(AuthenticationOutcome::Rejected(r)) if r.reason == RejectionReason::Expired),
+            "max_ttl {max_ttl}: expected rejected/expired"
+        );
+    }
 }

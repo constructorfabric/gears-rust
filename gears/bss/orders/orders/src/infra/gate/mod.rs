@@ -355,9 +355,9 @@ impl GatePorts {
             if identities.is_empty() {
                 None
             } else {
-                // Taken at init, not lazily (an exception to authn-resolver DESIGN §3.4): a configured seller must not
-                // silently stay unprovisioned, so a missing resolver refuses startup; `deps`
-                // wires the local resolver before this gear's `init`.
+                // Taken eagerly at init (an exception to authn-resolver DESIGN §3.4): a missing
+                // resolver refuses startup rather than leave a configured seller unprovisioned;
+                // `deps` wires the local resolver before this gear's `init`.
                 hub.get::<dyn AuthNResolverApi>().ok()
             },
             identities,

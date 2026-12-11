@@ -1,10 +1,7 @@
-//! A mock `IdP` for the OIDC backend: discovery, JWKS and a token endpoint that counts its
-//! POSTs and issues a distinct signed token per POST, valid for a configurable lifetime.
-//! The endpoint can hold POSTs ([`MockIdp::hold`]), repeat its last token byte for byte
-//! ([`MockIdp::repeat`]) and refuse the client ([`MockIdp::revoke`]).
-//!
-//! Reduced from `oidc-authn-plugin/tests/common` (key material, signing, mocks, plugin
-//! builder); the TLS `IdP` there is not needed here.
+//! Mock OIDC `IdP` with discovery, JWKS and a counting token endpoint.
+//! Each POST issues a distinct signed token with configurable lifetime unless
+//! the test uses [`MockIdp::hold`], [`MockIdp::repeat`] or [`MockIdp::revoke`].
+//! Adapted from `oidc-authn-plugin/tests/common` without TLS.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};

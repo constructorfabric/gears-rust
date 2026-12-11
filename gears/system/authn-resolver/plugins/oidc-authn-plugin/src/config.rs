@@ -17,8 +17,7 @@ use toolkit_gts::gts_id;
 /// Stable plugin instance suffix used by `AuthN` resolver plugin selection.
 pub const INSTANCE_SUFFIX: &str = "cf.builtin.oidc_authn_resolver.plugin.v1";
 
-/// Upper bound on `jwt.authenticate_result_cache_ttl`: bounds how long a
-/// revoked token or removed signing key can stay accepted by caching callers.
+/// Upper bound on `jwt.authenticate_result_cache_ttl` (see that field for why).
 pub const MAX_AUTHENTICATE_RESULT_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// The plugin gear configuration.
@@ -797,11 +796,9 @@ pub struct JwtConfigInput {
     /// Must be less than or equal to `300s`.
     #[serde(default = "default_clock_skew_leeway")]
     pub clock_skew_leeway: String,
-    /// How long a caller may reuse a successful bearer validation, as a
-    /// [`humantime`] duration, counted from the start of validation and capped
-    /// at the JWT `exp`. `0s` disables reuse (`NoStore`). Maximum `300s`: it
-    /// bounds how long a revoked token or a removed signing key keeps being
-    /// accepted by callers that cache the result. Default `30s`.
+    /// Bearer validation reuse from validation start, capped at JWT `exp`.
+    /// Defaults to `30s` (`humantime`). `0s` disables reuse. The `300s` maximum
+    /// limits exposure after token revocation or signing key removal.
     #[serde(default = "default_authenticate_result_cache_ttl")]
     pub authenticate_result_cache_ttl: String,
     /// Enables audience (`aud`) claim validation.

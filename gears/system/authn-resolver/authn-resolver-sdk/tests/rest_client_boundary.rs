@@ -1,8 +1,7 @@
 #![cfg(feature = "rest-client")]
 #![allow(clippy::expect_used)]
-//! The public REST clients against a misbehaving peer (authn-resolver DESIGN §3.1, §3.3): a `200`
-//! success whose identity has a nil subject or tenant is a failed call
-//! (`Internal`), never a success, for both operations and both clients.
+//! Both REST clients must turn a `200` with a nil subject or tenant into
+//! `Internal` for either operation (authn-resolver DESIGN §3.1, §3.3).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -219,4 +218,30 @@ async fn a_usable_identity_is_a_success() {
             .await;
         assert!(issued.is_ok(), "{name} exchange failed");
     }
+}
+
+/// Both clients reject oversized or control-bearing tokens before RPC or caching.
+#[tokio::test]
+async fn a_token_breaking_the_bearer_rule_is_rejected_without_a_call() {
+    let (endpoint, calls) = peer(identity(SOME, SOME)).await;
+    let too_long = "a".repeat(authn_resolver_sdk::MAX_PRESENTED_TOKEN_BYTES + 1);
+    for (name, client) in clients(&endpoint) {
+        for token in [too_long.as_str(), "line\nbreak"] {
+            let outcome = client
+                .authenticate(marker(), AuthenticationRequest::new(token))
+                .await
+                .expect("a rejection, not an error");
+
+            assert!(
+                matches!(
+                    &outcome,
+                    authn_resolver_sdk::AuthenticationOutcome::Rejected(rejection)
+                        if rejection.reason == authn_resolver_sdk::RejectionReason::Invalid
+                ),
+                "{name}: {}",
+                token.len()
+            );
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no RPC was made");
 }

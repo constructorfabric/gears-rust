@@ -18,8 +18,11 @@ Provides a simple, config-driven authentication mechanism so that the platform c
 
 | Mode | Description |
 |------|-------------|
-| `accept_all` (default) | Accepts any non-empty `Bearer` token and returns a configured default identity. |
+| `accept_all` | Accepts any non-empty `Bearer` token and returns a configured default identity. |
 | `static_tokens` | Maps specific tokens to specific identities. Useful for E2E tests with multiple distinct users. |
+
+`mode` is required and has no default: a missing plugin section or `mode` fails
+startup, so an unconfigured plugin never accepts every token.
 
 For S2S exchange, matching credentials return the configured `bearer_token`, if any,
 with `NoStore`. Requests with `replace_if_token_sha256` can therefore receive the same bearer.
@@ -32,7 +35,7 @@ gears:
     config:
       vendor: "constructorfabric"
       priority: 100
-      mode: accept_all               # or "static_tokens"
+      mode: accept_all               # required: or "static_tokens"
       default_identity:
         subject_id: "11111111-6a88-4768-9dfc-6bcd5187d9ed"
         subject_tenant_id: "00000000-df51-5b42-9538-d2b56b7ee953"

@@ -256,7 +256,7 @@ mod config_tests {
                 "static-authn-plugin",
                 "mode",
                 None,
-                "static-authn-plugin requires static_tokens",
+                "invalid static-authn-plugin configuration",
             ),
             (
                 "static-authn-plugin",

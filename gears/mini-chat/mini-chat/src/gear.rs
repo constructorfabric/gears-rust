@@ -78,8 +78,7 @@ pub struct MiniChatGear {
 /// State needed to register OAGW upstreams in `start()` (after GTS is ready).
 struct OagwDeferred {
     gateway: Arc<dyn ServiceGatewayClientV1>,
-    /// The hub the `AuthN` client is taken from at first use, in `start()`: after proxy
-    /// wiring, so a remote resolver is found too.
+    /// The hub the `AuthN` client is taken from at first use (see [`service_credentials`]).
     hub: Arc<toolkit::ClientHub>,
     client_credentials: crate::config::ClientCredentialsConfig,
     providers: std::collections::HashMap<String, ProviderEntry>,
@@ -973,7 +972,7 @@ fn build_backend_aliases<V>(
 }
 
 /// The gear's client credentials bound to the `AuthN` resolver, taken from `hub` at first use
-/// (in `start()`, after proxy wiring), never in `init`.
+/// (in `start()`, after proxy wiring, so a remote resolver is found too), never in `init`.
 fn service_credentials(
     hub: &toolkit::ClientHub,
     config: &crate::config::ClientCredentialsConfig,
@@ -985,11 +984,9 @@ fn service_credentials(
         .map_err(|e| anyhow::anyhow!("client_credentials config: {e}"))
 }
 
-/// An S2S `SecurityContext` for OAGW upstream provisioning, from the client credentials.
-///
-/// No refresh-and-retry on an `Unauthenticated` from OAGW: its facade gives no reliable signal
-/// that the bearer itself was refused, so a rejected provisioning call is retried by the
-/// reconcile loop with a new exchange (served from the `AuthN` side's cache while valid).
+/// Get the S2S context for OAGW provisioning. `Unauthenticated` alone cannot
+/// confirm bearer rejection, so leave retries to the reconcile loop. Its next
+/// exchange may reuse a valid cached token.
 async fn provisioning_context(
     credentials: &ServiceCredentials,
 ) -> anyhow::Result<toolkit_security::SecurityContext> {

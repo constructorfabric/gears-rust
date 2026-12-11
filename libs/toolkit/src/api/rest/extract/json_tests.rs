@@ -44,10 +44,7 @@ async fn body_json(response: axum::response::Response) -> Value {
 
 #[tokio::test]
 async fn valid_body_extracts_normally() {
-    // Echoes the extracted value back via the `IntoResponse` impl and
-    // asserts it, not just the status - a `Json<T>` that silently
-    // yielded a wrong, empty, or defaulted payload would still return
-    // 201 and pass a status-only assertion.
+    // A status-only check would miss a silently defaulted payload.
     let res = post_body(r#"{"name":"a"}"#, "application/json").await;
     assert_eq!(res.status(), StatusCode::CREATED);
     let json = body_json(res).await;
@@ -235,9 +232,7 @@ async fn oversized_body_returns_problem_with_axum_status() {
         .unwrap();
     let res = app.oneshot(req).await.unwrap();
 
-    // `DefaultBodyLimit::max` reports an over-limit body as a
-    // `BytesRejection(LengthLimitError)`, which axum resolves to exactly
-    // 413 - assert that precisely rather than any 4xx.
+    // Check that the nested `LengthLimitError` retains its exact status.
     assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(
         res.headers().get(header::CONTENT_TYPE).unwrap(),
@@ -265,10 +260,7 @@ async fn oversized_body_returns_problem_with_axum_status() {
 
 #[tokio::test]
 async fn usable_via_canonical_prelude_glob_import() {
-    // No explicit `use super::Json` here - only the prelude's glob
-    // import, mirroring how a handler module actually adopts it. The
-    // prelude re-exports the `extract` module (not a flattened
-    // name), so the type is reached as `extract::Json`.
+    // Use only the prelude glob to verify the handler path `extract::Json`.
     use crate::api::canonical_prelude::*;
 
     #[derive(Debug, Deserialize)]

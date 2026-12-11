@@ -52,14 +52,11 @@ pub struct SecurityContext {
     /// Wrapped in `SecretString` so `Debug` redacts the value automatically.
     #[serde(skip)]
     bearer_token: Option<SecretString>,
-    /// When the verified or exchanged credential behind this context expires.
+    /// Credential expiry (JWT `exp` or `OAuth2` token deadline). Revocation
+    /// can occur earlier. `None` means unknown expiry.
     ///
-    /// The JWT `exp` or the `OAuth2` token deadline, never the lifetime of a
-    /// long-lived `client_secret`. An upper bound: the credential can be revoked
-    /// earlier. `None` means the expiry is unknown, not that it never expires.
-    ///
-    /// RFC 3339 UTC in JSON; `#[serde(default)]` keeps JSON written before the
-    /// field existed readable. Adding it moved `x-secctx-bin` to version 2.
+    /// JSON uses RFC 3339 UTC and accepts older payloads via `#[serde(default)]`.
+    /// This field requires `x-secctx-bin` version 2.
     #[serde(default, with = "crate::rfc3339::option")]
     expires_at: Option<UtcDateTime>,
 }
@@ -145,10 +142,7 @@ impl SecurityContext {
         self.bearer_token.as_ref()
     }
 
-    /// When the verified or exchanged credential behind this context expires.
-    ///
-    /// An upper bound: the credential can be revoked earlier. `None` means the
-    /// expiry is unknown, not that the context never expires.
+    /// Credential expiry, if known. Revocation can invalidate it earlier.
     #[must_use]
     pub fn expires_at(&self) -> Option<UtcDateTime> {
         self.expires_at
@@ -219,13 +213,9 @@ impl SecurityContextBuilder {
         self
     }
 
-    /// Set when the verified or exchanged credential expires.
-    ///
-    /// Use the credential's own expiry (JWT `exp`, `OAuth2` token deadline),
-    /// never the lifetime of a long-lived `client_secret`. Callers convert where
-    /// the value arises (`OffsetDateTime::checked_to_utc`,
-    /// `UtcDateTime::from_unix_timestamp`); [`build`](Self::build) refuses a
-    /// year outside `0..=9999`.
+    /// Set the JWT or `OAuth2` token expiry, never the `client_secret` lifetime.
+    /// Convert with `OffsetDateTime::checked_to_utc` or `UtcDateTime::from_unix_timestamp`.
+    /// [`build`](Self::build) rejects UTC years outside `0..=9999`.
     #[must_use]
     pub fn expires_at(mut self, expires_at: UtcDateTime) -> Self {
         self.expires_at = Some(expires_at);

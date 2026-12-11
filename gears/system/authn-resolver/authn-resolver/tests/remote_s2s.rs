@@ -3,20 +3,13 @@
     clippy::unwrap_used,
     reason = "integration tests: a failed fixture or assertion step is a test failure"
 )]
-//! S2S cache by token digest through the remote fixture: independent
-//! SDK caches ("pods") refreshing against one resolver replica with a held issuance, two
-//! replicas, a downstream `401` after the SDK lost its entry, a definitive rejection during a
-//! refresh, and the SDK over a backend without a cache.
+//! Test digest-based S2S refresh across independent SDK caches and resolver
+//! replicas, including cache misses, rejection, outages and an uncached backend.
 //!
-//! Counts are exact: exchange requests reaching a replica (a counting proxy in front of it,
-//! cross-checked with its backend) and token-endpoint POSTs, both awaited through the
-//! arrival each announces. Each
-//! pod's cache runs on its own controlled time ([`CacheTime`]): moving it past the refresh
-//! point and making one call starts the background load; once its arrival is observed, a
-//! conditional call for the old token joins that load and completes with it, a barrier that
-//! adds no resolver call.
-//! Nothing waits for the real clock. Tokens are compared through booleans only, so a failure
-//! never prints one.
+//! Each pod advances its own [`CacheTime`]. Wait for request arrivals at the
+//! counting proxy, backend and token endpoint. A conditional call for the old
+//! token then joins the refresh without adding a resolver request. Compare
+//! tokens only as booleans to keep them out of failure messages.
 
 mod remote_fixture;
 
@@ -160,10 +153,8 @@ async fn ordinary(pod: &Arc<dyn AuthNResolverApi>) -> Answer {
         .expect("an ordinary call completes without waiting for the issuance")
 }
 
-/// A conditional call for `old` on `pod`, running: it joins the pod's background load and
-/// completes with it. Should it start only after the load settled, the SDK still answers
-/// without a call: a stored replacement differs from `old`, a rejection is in its backoff
-/// window. Either way its completion means the load settled.
+/// Wait for refresh without another request. A conditional call joins the
+/// load, reads the replacement or sees the rejection during backoff.
 fn barrier(pod: &Arc<dyn AuthNResolverApi>, old: &Answer) -> tokio::task::JoinHandle<Answer> {
     let (pod, request) = (Arc::clone(pod), replacing(old));
     tokio::spawn(async move { exchange(&pod, request).await })
@@ -310,10 +301,8 @@ async fn replicas_compare_the_digest_against_their_own_token() {
     );
 }
 
-/// A `401` after the SDK lost its entry (`NoStore`: nothing stored; or the entry ended at
-/// `max_ttl`): the conditional call reaches the resolver with the digest; the first one
-/// replaces the plugin's token, a second pod's `401` on the same token then gets that
-/// replacement without a POST.
+/// Even after `NoStore` or `max_ttl` expiry, the SDK sends the rejected digest.
+/// The first pod triggers issuance and the second reuses the replacement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_401_after_the_sdk_lost_its_entry_is_answered_by_the_plugin() {
     let idp = MockIdp::spawn(Duration::from_secs(300));
@@ -351,9 +340,8 @@ async fn a_401_after_the_sdk_lost_its_entry_is_answered_by_the_plugin() {
     );
 }
 
-/// A definitive rejection during a background refresh retires the SDK entry: the barrier,
-/// started once the held background POST arrived, gets the rejection, and the next call gets it from the backoff window, without a call to
-/// the resolver.
+/// A definitive rejection during a background refresh retires the SDK entry: the barrier gets
+/// the rejection, and the next call gets it from the backoff window without a resolver call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rejection_during_a_refresh_retires_the_entry() {
     let idp = MockIdp::spawn(Duration::from_secs(300));
@@ -396,6 +384,49 @@ async fn a_rejection_during_a_refresh_retires_the_entry() {
         2,
         "the rejection is repeated without a call"
     );
+}
+
+/// During backoff after a gateway 502 or 504, ordinary callers keep the live
+/// token without another RPC. Recovery callers see the outage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_failure_during_a_refresh_keeps_the_entry() {
+    for status in [502, 504] {
+        let idp = MockIdp::spawn(Duration::from_secs(300));
+        let replica = Replica::oidc(&idp).await;
+        let (pod, time) = pod(
+            &replica.directory,
+            &json!({ "min_backoff": "30s", "max_backoff": "60s" }),
+        );
+        let first = exchange(&pod, request()).await;
+        assert!(first.is_token());
+
+        replica.proxy.fail_with(Some(status));
+        time.advance(Duration::from_secs(230));
+        assert!(
+            ordinary(&pod).await == first,
+            "the call that starts the refresh"
+        );
+        replica.proxy.until_requests(EXCHANGE, 2).await;
+        let recovery = barrier(&pod, &first).await.unwrap();
+        assert!(
+            recovery == Answer::Failed,
+            "HTTP {status}: a recovery caller sees the outage, never the old token"
+        );
+
+        assert!(
+            ordinary(&pod).await == first,
+            "HTTP {status}: the live entry keeps serving"
+        );
+        assert_eq!(
+            (
+                replica.proxy.requests(EXCHANGE),
+                replica.backend.exchanges(),
+                idp.posts()
+            ),
+            (2, 1, 1),
+            "HTTP {status}: no call during the backoff window; the refresh never reached the backend"
+        );
+    }
 }
 
 fn identity() -> WireSecurityContext {

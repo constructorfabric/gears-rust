@@ -140,7 +140,16 @@ impl AuthNError {
             | Self::InvalidAudience
             | Self::InvalidTokenType
             | Self::UnrepresentableExpiry => Ok(RejectionReason::Invalid),
-            other => Err(other.exchange()),
+            // Listed, not a wildcard: a new variant must be classified.
+            other @ (Self::CryptoUnavailable(_)
+            | Self::HttpClientUnavailable(_)
+            | Self::IdpUnreachable
+            | Self::TokenEndpointUnsuccessfulStatus(_)
+            | Self::TokenResponseParseFailed
+            | Self::TokenResponseUnusable
+            | Self::TokenEndpointRefused
+            | Self::SecurityContextBuild
+            | Self::TokenEndpointNotConfigured) => Err(other.exchange()),
         }
     }
 
@@ -154,8 +163,27 @@ impl AuthNError {
                     .with_detail("the identity provider is unavailable")
                     .create()
             }
-            _ => CanonicalError::internal("the identity provider returned an unusable answer")
-                .create(),
+            Self::SignatureInvalid
+            | Self::UnsupportedTokenFormat
+            | Self::TokenExpired
+            | Self::UntrustedIssuer
+            | Self::MissingClaim(_)
+            | Self::InvalidSubject
+            | Self::KidNotFound
+            | Self::UnsupportedAlgorithm
+            | Self::InvalidAudience
+            | Self::InvalidTokenType
+            | Self::TokenEndpointUnsuccessfulStatus(_)
+            | Self::TokenResponseParseFailed
+            | Self::TokenResponseUnusable
+            | Self::TokenEndpointRefused
+            | Self::InvalidTenant
+            | Self::SecurityContextBuild
+            | Self::UnrepresentableExpiry
+            | Self::TokenEndpointNotConfigured => {
+                CanonicalError::internal("the identity provider returned an unusable answer")
+                    .create()
+            }
         }
     }
 
@@ -171,7 +199,20 @@ impl AuthNError {
             | Self::TokenResponseUnusable
             | Self::TokenEndpointRefused
             | Self::TokenEndpointNotConfigured => "token_acquisition_failed",
-            _ => "unauthorized",
+            // The claims were accepted; the plugin could not use them.
+            Self::SecurityContextBuild => "internal",
+            Self::SignatureInvalid
+            | Self::UnsupportedTokenFormat
+            | Self::TokenExpired
+            | Self::UntrustedIssuer
+            | Self::MissingClaim(_)
+            | Self::InvalidSubject
+            | Self::KidNotFound
+            | Self::UnsupportedAlgorithm
+            | Self::InvalidAudience
+            | Self::InvalidTokenType
+            | Self::InvalidTenant
+            | Self::UnrepresentableExpiry => "unauthorized",
         }
     }
 }

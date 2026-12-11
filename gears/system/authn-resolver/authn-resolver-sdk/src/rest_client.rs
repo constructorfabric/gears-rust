@@ -1,17 +1,14 @@
 //! Sanitised REST clients for [`AuthNResolverApi`] (authn-resolver DESIGN §3.2, §3.3).
 //!
-//! The generated clients turn every failure (a canonical Problem from the
-//! resolver, a plaintext HTTP failure, a transport error) into a
-//! `CanonicalError` whose text may come from the peer. Before a caller (or the
-//! SDK cache) sees one, [`normalize`] rebuilds it with a fixed text per
-//! category, keeping only the category and `retry_after`: a secret echoed by
-//! a proxy or a misbehaving peer never reaches a log or a response. A success
-//! whose identity has a nil subject or tenant is refused as `Internal` before
-//! a caller (or the cache) sees it.
+//! Peers may echo secrets in errors. Before delivery or caching, [`normalize`]
+//! replaces error text and preserves only the category and `retry_after`.
+//! A nil subject or tenant turns a success into `Internal`.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use time::UtcDateTime;
 use toolkit_canonical_errors::{CanonicalError, resource_error};
 use toolkit_contract::runtime::config::ClientConfig;
 use toolkit_contract::runtime::resolving::EndpointResolver;
@@ -20,9 +17,10 @@ use toolkit_security::PlatformSecurityContext;
 
 use crate::cache::CachedAuthNResolver;
 use crate::contract::AuthNResolverApi;
+use crate::error::{Rejection, RejectionReason};
 use crate::models::{
     AuthenticationOutcome, AuthenticationRequest, ClientCredentialsOutcome,
-    ClientCredentialsRequest,
+    ClientCredentialsRequest, WireSecret,
 };
 use crate::options::{AuthNClientOptions, AuthNClientOptionsError};
 use crate::rest;
@@ -100,17 +98,22 @@ pub fn normalize(err: &CanonicalError) -> CanonicalError {
     }
 }
 
+/// Reject [`AuthenticationRequest::breaks_bearer_rule`] violations locally
+/// so even oversized tokens get the resolver's rejection without an RPC.
+fn bearer_rule_rejection() -> AuthenticationOutcome {
+    AuthenticationOutcome::Rejected(Rejection::new(RejectionReason::Invalid))
+}
+
 /// The error a success with an unusable identity becomes.
 fn unusable_identity() -> CanonicalError {
     CanonicalError::internal("the AuthN resolver returned an unusable identity").create()
 }
 
-/// `outcome` unless it is a success whose identity has a nil subject or
-/// tenant (how an anonymous context is represented): never a success.
+/// Prevent a successful response from creating an anonymous context.
 ///
 /// # Errors
 ///
-/// `Internal` for such a success.
+/// `Internal` if the authenticated subject or tenant is nil.
 pub fn usable_authentication(
     outcome: AuthenticationOutcome,
 ) -> Result<AuthenticationOutcome, CanonicalError> {
@@ -122,17 +125,90 @@ pub fn usable_authentication(
     }
 }
 
-/// As [`usable_authentication`], for an exchange.
+/// Apply [`usable_authentication`] checks to an exchange.
 ///
 /// # Errors
 ///
-/// `Internal` for a success with an unusable identity.
+/// `Internal` for an unusable identity or an empty issued token.
 pub fn usable_issuance(
     outcome: ClientCredentialsOutcome,
 ) -> Result<ClientCredentialsOutcome, CanonicalError> {
     match &outcome {
         ClientCredentialsOutcome::Issued(result) if !result.security_context.is_usable() => {
             Err(unusable_identity())
+        }
+        ClientCredentialsOutcome::Issued(result)
+            if result
+                .access_token
+                .as_ref()
+                .is_some_and(WireSecret::is_empty) =>
+        {
+            Err(CanonicalError::internal("the AuthN resolver issued an empty token").create())
+        }
+        _ => Ok(outcome),
+    }
+}
+
+/// When a call started and how long it took, on the wall and the monotonic
+/// clock, for the delivery check of the uncached client.
+#[derive(Clone, Copy)]
+struct CallTime {
+    started: UtcDateTime,
+    elapsed: std::time::Duration,
+    now: UtcDateTime,
+}
+
+impl CallTime {
+    /// Run `call`, then read the clocks.
+    async fn of<T>(call: impl Future<Output = T>) -> (T, Self) {
+        let (started, monotonic) = (UtcDateTime::now(), std::time::Instant::now());
+        let output = call.await;
+        let time = Self {
+            started,
+            elapsed: monotonic.elapsed(),
+            now: UtcDateTime::now(),
+        };
+        (output, time)
+    }
+
+    /// Check both wall time and the lifetime remaining at RPC start
+    /// so a clock rollback cannot revive a credential.
+    fn expired(self, expires_at: Option<UtcDateTime>) -> bool {
+        expires_at.is_some_and(|expires_at| {
+            expires_at <= self.now
+                || std::time::Duration::try_from(expires_at - self.started)
+                    .map_or(true, |left| left <= self.elapsed)
+        })
+    }
+}
+
+/// Match the cache by returning `Rejected(expired)` for expiry in transit.
+fn delivered_authentication(
+    outcome: AuthenticationOutcome,
+    time: CallTime,
+) -> AuthenticationOutcome {
+    match &outcome {
+        AuthenticationOutcome::Authenticated(result)
+            if time.expired(result.security_context.expires_at) =>
+        {
+            AuthenticationOutcome::Rejected(Rejection::new(RejectionReason::Expired))
+        }
+        _ => outcome,
+    }
+}
+
+/// As in the cache, an issued token expiring in transit yields `ServiceUnavailable`.
+fn delivered_issuance(
+    outcome: ClientCredentialsOutcome,
+    time: CallTime,
+) -> Result<ClientCredentialsOutcome, CanonicalError> {
+    match &outcome {
+        ClientCredentialsOutcome::Issued(result)
+            if time.expired(result.security_context.expires_at) =>
+        {
+            Err(CanonicalError::service_unavailable()
+                .with_detail("the AuthN resolver issued an expired token")
+                .create())
         }
         _ => Ok(outcome),
     }
@@ -164,11 +240,14 @@ impl AuthNResolverApi for AuthNResolverApiRestClient {
         ctx: PlatformSecurityContext,
         req: AuthenticationRequest,
     ) -> Result<AuthenticationOutcome, CanonicalError> {
-        self.inner
-            .authenticate(ctx, req)
-            .await
+        if req.breaks_bearer_rule() {
+            return Ok(bearer_rule_rejection());
+        }
+        let (outcome, time) = CallTime::of(self.inner.authenticate(ctx, req)).await;
+        outcome
             .map_err(|e| normalize(&e))
             .and_then(usable_authentication)
+            .map(|outcome| delivered_authentication(outcome, time))
     }
 
     async fn exchange_client_credentials(
@@ -176,20 +255,17 @@ impl AuthNResolverApi for AuthNResolverApiRestClient {
         ctx: PlatformSecurityContext,
         req: ClientCredentialsRequest,
     ) -> Result<ClientCredentialsOutcome, CanonicalError> {
-        self.inner
-            .exchange_client_credentials(ctx, req)
-            .await
+        let (outcome, time) = CallTime::of(self.inner.exchange_client_credentials(ctx, req)).await;
+        outcome
             .map_err(|e| normalize(&e))
             .and_then(usable_issuance)
+            .and_then(|outcome| delivered_issuance(outcome, time))
     }
 }
 
-/// [`AuthNResolverApi`] over REST through the directory, with the SDK cache
-/// (authn-resolver DESIGN §4.1) in front. Built by `#[toolkit::consumes]` with the default
-/// options; each instance has its own cache.
-///
-/// Errors are normalised and a success with an unusable identity is refused
-/// (`Internal`) before the cache sees it, so neither is ever stored.
+/// Directory-resolved [`AuthNResolverApi`] with a per-client SDK cache
+/// (authn-resolver DESIGN §4.1). `#[toolkit::consumes]` uses default options.
+/// Errors are normalised and unusable identities rejected before caching.
 pub struct AuthNResolverApiRestResolvingClient {
     inner: CachedAuthNResolver,
 }
@@ -298,6 +374,11 @@ impl AuthNResolverApi for AuthNResolverApiRestResolvingClient {
         ctx: PlatformSecurityContext,
         req: AuthenticationRequest,
     ) -> Result<AuthenticationOutcome, CanonicalError> {
+        // Before cache admission: a full cache must not answer an overload
+        // error for a token the contract rejects anyway.
+        if req.breaks_bearer_rule() {
+            return Ok(bearer_rule_rejection());
+        }
         self.inner.authenticate(ctx, req).await
     }
 

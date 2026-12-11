@@ -341,11 +341,8 @@ async fn every_bent_token_is_refused_at_the_broker() {
     }
 }
 
-/// The OIDC plugin refuses a nil `tenant_id` or `sub`, so a token naming no
-/// caller never reaches the broker: publish, producer registration and JOIN
-/// all answer 401 `AUTHN_FAILED`. The broker's and the policy's own nil
-/// guards stay below that, covered by their unit tests. Worker-a's own token
-/// makes the same calls first and each succeeds.
+/// A nil `tenant_id` or `sub` fails OIDC authentication before the broker
+/// or policy sees it. First verify all three operations with worker-a's token.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_nil_tenant_or_subject_is_refused_at_authentication() {
     let binaries = Binaries::from_env();

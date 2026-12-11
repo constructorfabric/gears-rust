@@ -1,9 +1,13 @@
 //! Configuration for the `AuthN` resolver.
 
+use authn_resolver_sdk::MAX_AUTHENTICATION_REQUEST_BYTES;
 use serde::Deserialize;
 
 /// Default [`RestConfig::max_body_bytes`]: 64 KiB.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024;
+
+// The default serves every bearer the contract accepts.
+const _: () = assert!(DEFAULT_MAX_BODY_BYTES >= MAX_AUTHENTICATION_REQUEST_BYTES);
 
 /// Upper bound on [`RestConfig::max_body_bytes`]: 1 MiB. A token or a pair of
 /// client credentials is far smaller; a larger body is a misuse.
@@ -53,7 +57,9 @@ pub struct RestConfig {
     pub enabled: bool,
 
     /// Request body limit of both routes; above it the answer is `413`.
-    /// `1..=1 MiB`, default 64 KiB.
+    /// `1..=1 MiB`, default 64 KiB. With `enabled` at least
+    /// [`MAX_AUTHENTICATION_REQUEST_BYTES`] (32 801 bytes), so every bearer the
+    /// contract accepts fits.
     pub max_body_bytes: usize,
 }
 
@@ -71,6 +77,13 @@ impl RestConfig {
         if !(1..=MAX_BODY_BYTES_CEILING).contains(&self.max_body_bytes) {
             anyhow::bail!(
                 "gears.authn-resolver.config.rest.max_body_bytes must be between 1 and {MAX_BODY_BYTES_CEILING}"
+            );
+        }
+        if self.enabled && self.max_body_bytes < MAX_AUTHENTICATION_REQUEST_BYTES {
+            anyhow::bail!(
+                "gears.authn-resolver.config.rest.max_body_bytes must be at least \
+                 {MAX_AUTHENTICATION_REQUEST_BYTES} when rest.enabled: the largest \
+                 authentication request the contract accepts"
             );
         }
         Ok(())

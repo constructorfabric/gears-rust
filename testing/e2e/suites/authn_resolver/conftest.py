@@ -13,9 +13,9 @@ the directory, so every bearer reaching the worker is checked by the dedicated
 resolver (static tokens, so rejections are observable). The edge accepts any bearer
 and forwards it.
 
-Build, launch and wait helpers are copied from suites/oop/conftest.py (decided: the
-oop suite is not touched). Ports are fixed by the configs; a port in use fails the
-run instead of skipping it. The suite runs only with AUTHN_E2E=1, which
+Build, launch and wait helpers are copied from suites/oop/conftest.py, which stays
+untouched. Ports are fixed by the configs; a port in use fails the run instead of
+skipping it. The suite runs only with AUTHN_E2E=1, which
 `make e2e-local SUITE=authn-resolver` sets through e2e.yaml.
 """
 from __future__ import annotations
@@ -309,11 +309,9 @@ def cluster(tmp_path_factory):
         for name in (PROVIDER, RESOLVER, WORKER):
             c.wait(f"{name} /readyz", lambda n=name: _status(f"{c.url(n)}/readyz") == 200,
                    timeout=BOOT_TIMEOUT)
-        # A ready worker is not yet routable: the edge syncs routes from the directory on
-        # its own schedule, and until then answers 404 (no upstream route) or, from the
-        # gateway itself, 502. The edge accepts any bearer and checks one before routing,
-        # so the probe carries a bearer the worker's resolver does not know and waits for
-        # the worker's own 401.
+        # A ready worker is not yet routable: until the edge syncs routes from the directory
+        # it answers 404 or 502. The edge accepts any bearer, so the probe carries one the
+        # worker's resolver does not know and waits for the worker's own 401.
         c.wait("the worker's route at the edge",
                lambda: _status(f"{BASE_URL}{WHOAMI}", headers=bearer(UNKNOWN_TOKEN)) == 401,
                timeout=BOOT_TIMEOUT)

@@ -14,13 +14,9 @@ use thiserror::Error;
 /// rejecting them. The version byte is the only thing that turns that into a
 /// clean `UnsupportedVersion` error, and nothing derives it automatically.
 ///
-/// Version 2 added `expires_at` (an RFC 3339 string, or none).
-///
-/// `x-secctx-bin` is slated for removal: cross-process calls carry only
-/// credentials (ADR `cpt-cf-adr-two-plane-auth`), and nothing in the platform
-/// sends this blob any more. Until then, a field added to [`SecurityContext`]
-/// costs a version bump here. See
-/// <https://github.com/constructorfabric/gears-rust/issues/6531>.
+/// Version 2 adds optional RFC 3339 `expires_at`. Cross-process calls now
+/// carry only credentials (`cpt-cf-adr-two-plane-auth`). Removal of `x-secctx-bin`
+/// is tracked in <https://github.com/constructorfabric/gears-rust/issues/6531>.
 pub const SECCTX_BIN_VERSION: u8 = 2;
 
 /// Why a [`SecurityContext`] could not be encoded.

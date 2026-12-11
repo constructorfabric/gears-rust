@@ -1,15 +1,9 @@
-//! `CachedAuthNResolver`: the SDK cache of the out-of-process client (authn-resolver DESIGN §4.1).
+//! `CachedAuthNResolver` wraps `Arc<dyn AuthNResolverApi>` for the directory-resolving
+//! REST client (authn-resolver DESIGN §4.1). In process, only the plugin caches.
 //!
-//! A decorator over `Arc<dyn AuthNResolverApi>` used only by the resolving REST
-//! client: in process nothing caches in the SDK (the plugin decides what it
-//! reuses). Reuse never outlives what the plugin allowed (`CachePolicy`), the
-//! credential's `expires_at`, or the consumer's `max_ttl`. Keys are digests;
-//! tokens, secrets and keys are never logged or printed.
-//!
-//! Primitives ported from the abandoned `issue-5566` branch: [`Deadline`]
-//! (monotonic + wall clock), [`lock_or_terminate`], [`spawn_in_caller_context`].
-//! Every load runs as its own task, so a cancelled caller never cancels the
-//! load others wait for.
+//! `CachePolicy`, `expires_at` and `max_ttl` all bound reuse. Never log tokens,
+//! secrets or cache keys. Each load runs in its own task (`spawn_in_caller_context`)
+//! so cancelling one caller cannot cancel the load for others.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -44,13 +38,11 @@ use s2s::S2sCache;
 /// `Instant` arithmetic.
 const MAX_ENTRY_LIFETIME: Duration = Duration::from_hours(8760);
 
-/// Controlled time for the SDK cache of a resolving client, for tests that
-/// drive its refresh points and expiry without waiting (feature `test-util`).
+/// Test clock for the resolving client's cache (`test-util`).
 ///
-/// Both clocks start at the real time of [`Self::new`] and stand still until
-/// [`Self::advance`] moves them forward together, so a test waiting on the
-/// network does not age the cache. Time never goes back: advancing saturates
-/// at [`Self::LIMIT`] past the start. Network timers keep real time.
+/// Both clocks start at real time in [`Self::new`] and advance together only
+/// via [`Self::advance`], up to [`Self::LIMIT`] from the start. Network timers
+/// keep real time, so waiting for a response does not age the cache.
 #[cfg(any(test, feature = "test-util"))]
 #[derive(Clone)]
 pub struct CacheTime(Arc<CacheTimeInner>);
@@ -249,23 +241,40 @@ fn expiry_at(expires_at: Option<UtcDateTime>, now: Now) -> Option<Deadline> {
     expires_at.map(|expires_at| Deadline::at_wall(expires_at, now))
 }
 
+/// Project expiry from both RPC start and receipt. Take the earlier deadline
+/// on each clock so a wall-clock rollback cannot extend validity.
+fn expiry_since(
+    expires_at: Option<UtcDateTime>,
+    started: Option<Now>,
+    now: Now,
+) -> Option<Deadline> {
+    let at_now = expiry_at(expires_at, now)?;
+    Some(match started {
+        Some(started) => at_now.min(Deadline::at_wall(at_now.wall, started)),
+        None => at_now,
+    })
+}
+
 /// Whether a credential with `expiry` has expired at `now`, on either clock.
 fn expired(expiry: Option<Deadline>, now: Now) -> bool {
     expiry.is_some_and(|expiry| !expiry.is_live(now))
 }
 
-/// Lock `mutex`; if a panic poisoned it, reset the state with `reset` first:
-/// partially updated state is discarded, never trusted.
-fn lock_or_terminate<T>(mutex: &Mutex<T>, mut reset: impl FnMut(&mut T)) -> MutexGuard<'_, T> {
-    loop {
-        match mutex.lock() {
-            Ok(guard) => return guard,
-            Err(poisoned) => {
-                let mut guard = poisoned.into_inner();
-                reset(&mut guard);
-                drop(guard);
-                mutex.clear_poison();
-            }
+/// On poison, reset and clear the flag under the lock so only one caller
+/// reports recovery. `reset` must prevent earlier loads from updating the
+/// new state.
+fn lock_or_reset<T>(mutex: &Mutex<T>, reset: impl FnOnce(&mut T)) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            reset(&mut guard);
+            mutex.clear_poison();
+            tracing::error!(
+                "the AuthN client cache recovered from a panic: its entries were dropped and \
+                 running loads no longer count against its limits"
+            );
+            guard
         }
     }
 }
@@ -298,7 +307,7 @@ fn overloaded() -> CanonicalError {
 }
 
 /// [`AuthNResolverApi`] with the SDK cache in front of `inner`.
-pub struct CachedAuthNResolver {
+pub(crate) struct CachedAuthNResolver {
     inbound: InboundCache,
     s2s: S2sCache,
 }
@@ -309,7 +318,7 @@ impl CachedAuthNResolver {
     /// # Errors
     ///
     /// When `options` do not pass [`AuthNClientOptions::validate`].
-    pub fn new(
+    pub(crate) fn new(
         inner: Arc<dyn AuthNResolverApi>,
         options: &AuthNClientOptions,
     ) -> Result<Self, AuthNClientOptionsError> {
@@ -372,3 +381,8 @@ impl AuthNResolverApi for CachedAuthNResolver {
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[path = "time_tests.rs"]
 mod time_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "tracing_tests.rs"]
+mod tracing_tests;

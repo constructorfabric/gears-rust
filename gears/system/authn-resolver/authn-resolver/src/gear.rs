@@ -29,16 +29,12 @@ use crate::domain::{AuthNResolverLocalClient, Service};
 /// (`gts_publication(...)`), admitted before any application `init`. Plugin discovery is lazy:
 /// it happens on the first API call, after every plugin bound its client in `init`.
 ///
-/// `AuthNResolverApi` is provided through `#[toolkit::provides]`: the local
-/// factory wraps the [`Service`] built in `init` in a [`AuthNResolverLocalClient`]
-/// (no SDK cache in process; the plugin decides what it reuses).
-///
-/// With `rest.enabled` (off by default) the gear also serves the contract's
-/// internal REST projection (`/authn-resolver/v1`) and is advertised in the
-/// directory: it plays the remote `AuthN` role. The routes use a gear-owned
-/// local client, never whatever the Hub holds, and a REST provider wiring of
-/// its own contract is refused at boot, so the routes cannot proxy to
-/// themselves.
+/// `#[toolkit::provides]` exposes `AuthNResolverApi` through an
+/// [`AuthNResolverLocalClient`] backed by the [`Service`] built in `init`.
+/// With `rest.enabled` (off by default), the gear registers in the directory
+/// and serves internal routes under `/authn-resolver/v1`.
+/// To prevent proxy loops, routes use the gear's own local client and
+/// startup rejects REST provider wiring for this contract.
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "authn-resolver",
@@ -93,9 +89,7 @@ async fn no_store(mut response: axum::response::Response) -> axum::response::Res
 /// receives only a context) through the Hub for the duration of wiring.
 struct WiredService(Arc<Service>);
 
-/// Register `value` in `hub` for the duration of `wire` only, and return what
-/// `wire` returns: the entry is gone afterwards, whether wiring succeeded,
-/// failed, panicked or was dropped unfinished.
+/// Scope `value` to `wire`. Unregister it even on error, panic or cancellation.
 async fn held_while<T: Send + Sync + 'static>(
     hub: &ClientHub,
     value: Arc<T>,

@@ -3,11 +3,9 @@
     clippy::unwrap_used,
     reason = "integration tests: a failed fixture or assertion step is a test failure"
 )]
-//! The HTTP contract of authn-resolver DESIGN §3.3 on the final `OoP` listener (`HostRuntime::run_oop_serving`):
-//! every status for both operations as a canonical Problem (media type, status, `gts://`
-//! type), workload `401` reasons, the 64 KiB body boundary, `no-store` on handler answers, and
-//! the served `OpenAPI` document. Failure messages name the case only: no body, header or
-//! credential is ever printed.
+//! Verify both operations on the production `OoP` listener against authn-resolver
+//! DESIGN §3.3, including Problem types and statuses, workload `401` reasons,
+//! the 64 KiB limit, `no-store` and `OpenAPI`. Report only the case on failure.
 
 mod remote_fixture;
 

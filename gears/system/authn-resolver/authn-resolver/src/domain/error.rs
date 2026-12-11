@@ -1,8 +1,5 @@
-//! Domain errors for the `AuthN` resolver and their canonical form.
-//!
-//! What crosses the contract is a `CanonicalError` built here or by
-//! [`normalize_backend_error`]: a fixed message per category, never a plugin's
-//! or the registry's text (which may echo a credential or the `IdP`'s answer).
+//! Resolver errors and [`normalize_backend_error`] use fixed messages per
+//! category. Plugin and registry text may expose credentials or `IdP` responses.
 
 use toolkit_canonical_errors::{CanonicalError, resource_error};
 use toolkit_macros::domain_model;
@@ -32,6 +29,14 @@ pub enum DomainError {
     #[error("{field} must not be empty")]
     EmptyField { field: &'static str },
 
+    /// A request field breaks its syntax. Names the field and the rule, never
+    /// its value.
+    #[error("{field} {rule}")]
+    MalformedField {
+        field: &'static str,
+        rule: &'static str,
+    },
+
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -50,6 +55,9 @@ impl DomainError {
             Self::EmptyField { field } => AuthNRequest::invalid_argument()
                 .with_field_violation(field, "must not be empty", "EMPTY")
                 .create(),
+            Self::MalformedField { field, rule } => AuthNRequest::invalid_argument()
+                .with_field_violation(field, rule, "MALFORMED")
+                .create(),
             Self::InvalidPluginInstance { .. } | Self::Internal(_) => {
                 CanonicalError::internal("the AuthN resolver failed").create()
             }
@@ -57,12 +65,10 @@ impl DomainError {
     }
 }
 
-/// A backend (plugin) error in the form the resolver returns and logs.
-///
-/// The documented categories pass with a fixed message and their retry hint;
-/// a backend `DeadlineExceeded` becomes `ServiceUnavailable` (`504` is the
-/// consumer's own transport deadline); anything else — notably
-/// `Unauthenticated`, which would break the `401` invariant — becomes `Internal`.
+/// Keep documented categories and retry hints with fixed messages.
+/// Map backend `DeadlineExceeded` to `ServiceUnavailable` to reserve `504`
+/// for the consumer's deadline. Unexpected errors, including `Unauthenticated`,
+/// become `Internal` so only workload authentication can produce `401`.
 #[must_use]
 pub fn normalize_backend_error(err: &CanonicalError) -> CanonicalError {
     match err {
