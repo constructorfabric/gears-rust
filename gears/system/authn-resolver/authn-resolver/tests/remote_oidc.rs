@@ -3,10 +3,10 @@
     clippy::unwrap_used,
     reason = "integration tests: a failed fixture or assertion step is a test failure"
 )]
-//! S2S through the remote fixture with the OIDC backend against a counting token endpoint
-//! (Task 3 step 9): coalescing at the SDK cache and at the plugin's shared cache, compare and
-//! refresh across independent SDK caches, a background refresh over a cold plugin entry, and
-//! refresh cycles shared by independent caches.
+//! S2S through the remote fixture with the OIDC backend against a counting token endpoint:
+//! coalescing at the SDK cache and at the plugin's shared cache, compare and refresh across
+//! independent SDK caches, a background refresh over a cold plugin entry, and refresh cycles
+//! shared by independent caches.
 //!
 //! Tokens are compared through booleans and set sizes only, so a failure never prints one.
 //! Refresh tests run on the real clock (a real `IdP` and listener), with tokens valid for a

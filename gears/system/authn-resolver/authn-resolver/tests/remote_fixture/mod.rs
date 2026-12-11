@@ -1,4 +1,4 @@
-//! The directory-resolved remote fixture (Task 3 step 9, reused by Task 4).
+//! The directory-resolved remote fixture.
 //!
 //! - **Provider:** the resolver gear over a selected backend, its REST surface behind the
 //!   `OoP` route-auth stack (`layer_route_auth`, a shared-secret internal authenticator) on a
@@ -671,7 +671,7 @@ pub struct Reply {
 }
 
 impl Reply {
-    /// Whether the body is the canonical Problem SPEC §6.1 gives `status`: the media type, the
+    /// Whether the body is the canonical Problem authn-resolver DESIGN §3.3 gives `status`: the media type, the
     /// `status` and exactly the category's `type`. A status outside that table never matches.
     pub fn is_problem(&self, status: u16) -> bool {
         let category = match status {

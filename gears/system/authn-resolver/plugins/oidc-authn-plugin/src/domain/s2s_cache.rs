@@ -2,14 +2,14 @@
 //!
 //! Stores tokens the plugin issued **and validated**, per credential key, and
 //! shares one issuance per key between concurrent callers. It is the only S2S
-//! cache in-process and is shared by every remote consumer (SPEC §5).
+//! cache in-process and is shared by every remote consumer (authn-resolver DESIGN §4.2).
 //!
 //! A call is one of three kinds, read from the request:
 //!
-//! - **plain** (`fresh = false`, no `replace_token_sha256`): served from any
+//! - **plain** (`fresh = false`, no `replace_if_token_sha256`): served from any
 //!   live entry; there is no refresh point (renewal ahead of expiry is the
 //!   SDK's job). Without one, the call joins or starts an issuance;
-//! - **conditional** (`replace_token_sha256` set, which takes precedence over
+//! - **conditional** (`replace_if_token_sha256` set, which takes precedence over
 //!   `fresh`): compared under the lock after the lookup by the full key — a
 //!   live entry whose token digest differs is served; an equal digest or no
 //!   live entry joins or starts an issuance. The `IdP` may return identical
@@ -86,7 +86,7 @@ pub enum CallKind {
 
 impl CallKind {
     pub fn of(request: &ClientCredentialsRequest) -> Self {
-        match (request.replace_token_sha256, request.fresh) {
+        match (request.replace_if_token_sha256, request.fresh) {
             (Some(rejected), _) => Self::Conditional(rejected),
             (None, true) => Self::Forced,
             (None, false) => Self::Plain,

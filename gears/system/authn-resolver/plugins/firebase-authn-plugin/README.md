@@ -5,6 +5,9 @@ project audience/issuer, expiry and configured UID plus verified-email mappings.
 Tenant and scopes come from deployment configuration, never from browser input.
 Any number of mappings is supported; no project or account is built in.
 
+The plugin supports inbound verification only. S2S exchanges, including requests
+with `replace_if_token_sha256`, return `Unimplemented`.
+
 The runtime publishes the configured plugin instance through
 `PlatformTypesRegistryApi` before application initialization. The instance keeps
 the fixed `cf.builtin.firebase_authn.plugin.v1` suffix and its configured vendor

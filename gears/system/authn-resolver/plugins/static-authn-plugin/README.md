@@ -21,6 +21,9 @@ Provides a simple, config-driven authentication mechanism so that the platform c
 | `accept_all` (default) | Accepts any non-empty `Bearer` token and returns a configured default identity. |
 | `static_tokens` | Maps specific tokens to specific identities. Useful for E2E tests with multiple distinct users. |
 
+For S2S exchange, matching credentials return the configured `bearer_token`, if any,
+with `NoStore`. Requests with `replace_if_token_sha256` can therefore receive the same bearer.
+
 ## Configuration
 
 ```yaml

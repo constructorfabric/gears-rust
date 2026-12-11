@@ -1,6 +1,6 @@
 #![cfg(feature = "rest-client")]
 #![allow(clippy::expect_used)]
-//! The public REST clients against a misbehaving peer (SPEC §2, §6.1): a `200`
+//! The public REST clients against a misbehaving peer (authn-resolver DESIGN §3.1, §3.3): a `200`
 //! success whose identity has a nil subject or tenant is a failed call
 //! (`Internal`), never a success, for both operations and both clients.
 

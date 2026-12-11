@@ -85,7 +85,7 @@ genuinely non-tenant (platform-level) work is on the platform plane.
 
 ### Remote AuthN topology
 
-*Added 2026-12 with the AuthN resolver contract rework (`gears/system/authn-resolver/docs/SPEC.md`); the decision above
+*Added 2026-12 with the AuthN resolver contract rework ([design](../../../../gears/system/authn-resolver/docs/DESIGN.md)); the decision above
 is unchanged.*
 
 * **Per-hop validation.** A host without the resolver gear consumes `AuthNResolverApi` from `authn-resolver`
@@ -105,18 +105,9 @@ is unchanged.*
   `authn-resolver` client, which then refuses a plaintext endpoint before sending anything. The platform default is
   not changed.
 * **Caching window vs revocation window.** The remote client caches results, because every hop would otherwise pay a
-  network call. A result is reused until the earliest of the plugin's `MaxAge`, the SDK's `max_ttl` and the
-  identity's `expires_at`; no layer extends it. The plugin's own caches (JWKS, S2S tokens) live in the resolver and are
-  shared by every consumer. This is a caching window, not a revocation guarantee: `MaxAge` bounds reuse but does not
-  make a plugin see revocation it cannot see.
-  * Stateless JWT check: a token revoked at the IdP keeps passing until its `exp`, while its key and claims are
-    unchanged. A key removal becomes visible after the JWKS refresh (OIDC may serve a bounded stale key set during an
-    IdP outage) plus the result-reuse window: inbound up to the result `MaxAge` (30s by default, 300s at most); S2S up
-    to the plugin token-cache TTL and the SDK S2S ceiling, bounded by the token's expiry.
-  * Stateful check (a database or introspection lookup): staleness is the source's own freshness plus the remaining
-    `MaxAge`.
-  * `fresh = true` (or a TTL of `0`) re-runs the check and bypasses result reuse in the SDK and the plugin; it does not
-    turn a stateless check into an online revocation check. Step-up flows rely on exactly this guarantee.
+  network call. Reuse is bounded by the plugin's cache policy, the SDK's ceiling and the credential's expiry; no layer
+  extends it. This is a caching window, not a revocation guarantee, and `fresh` is not an online revocation check. The
+  rules are in the [AuthN Resolver design](../../../../gears/system/authn-resolver/docs/DESIGN.md#42-rules-for-plugins).
 
 ### Platform plane (infrastructure: Directory/GTS registration, heartbeats)
 

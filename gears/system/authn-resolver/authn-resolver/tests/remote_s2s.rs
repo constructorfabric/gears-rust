@@ -3,7 +3,7 @@
     clippy::unwrap_used,
     reason = "integration tests: a failed fixture or assertion step is a test failure"
 )]
-//! S2S cache by token digest through the remote fixture (Task 5 acceptance): independent
+//! S2S cache by token digest through the remote fixture: independent
 //! SDK caches ("pods") refreshing against one resolver replica with a held issuance, two
 //! replicas, a downstream `401` after the SDK lost its entry, a definitive rejection during a
 //! refresh, and the SDK over a backend without a cache.

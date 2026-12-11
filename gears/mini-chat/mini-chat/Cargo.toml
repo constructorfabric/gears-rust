@@ -27,7 +27,7 @@ k8s = ["dep:kube", "dep:k8s-openapi"]
 mini-chat-sdk = { workspace = true }
 
 # AuthN resolver for S2S client credentials exchange
-authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.47", path = "../../system/authn-resolver/authn-resolver-sdk", features = ["rest-client"] }
+authn-resolver-sdk = { workspace = true, features = ["rest-client"] }
 
 # AuthZ resolver for authorization (PEP flow)
 authz-resolver-sdk = { workspace = true }
@@ -110,7 +110,7 @@ k8s-openapi = { workspace = true, features = ["latest"], optional = true }
 
 [dev-dependencies]
 # The SDK mock stands in for the AuthN resolver in the provisioning-credential tests.
-authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", path = "../../system/authn-resolver/authn-resolver-sdk", features = ["test-util"] }
+authn-resolver-sdk = { workspace = true, features = ["test-util"] }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 chrono = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }

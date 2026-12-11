@@ -1,5 +1,5 @@
 #![allow(clippy::expect_used, clippy::panic)]
-//! The S2S token cache against a real token endpoint (SPEC §5): POSTs counted at the `IdP` for
+//! The S2S token cache against a real token endpoint (authn-resolver DESIGN §4.2): POSTs counted at the `IdP` for
 //! plain, conditional (`replacing`) and forced (`fresh`) exchanges, concurrent and
 //! staggered. Every POST issues a distinct signed token unless a test says otherwise.
 //!

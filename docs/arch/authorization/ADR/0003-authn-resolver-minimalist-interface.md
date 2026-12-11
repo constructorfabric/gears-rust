@@ -50,7 +50,7 @@ pub trait AuthNResolverPluginClient: Send + Sync {
 > `exchange_client_credentials`. A rejected token is an outcome (`AuthenticationOutcome::Rejected`), and a
 > `CanonicalError` reports only a call that failed; the result also carries the plugin's `CachePolicy`. The decision
 > recorded here — one method, protocol details inside the plugin — is unchanged. See the
-> [AuthN resolver SPEC](../../../../gears/system/authn-resolver/docs/SPEC.md).
+> [AuthN Resolver design](../../../../gears/system/authn-resolver/docs/DESIGN.md).
 
 **What the gear specifies:**
 

@@ -1,4 +1,4 @@
-//! The REST surface the resolver hosts (SPEC §6.1, §6.2, Task 3 steps 2–3): off by
+//! The REST surface the resolver hosts (authn-resolver DESIGN §3.2, §3.3): off by
 //! default, served by the gear's own local client when `rest.enabled`, with a 64 KiB body
 //! limit, `Cache-Control: no-store` and the documented Problem statuses. Requests go
 //! straight to the router; the internal-token middleware in front of it is the remote
@@ -366,7 +366,7 @@ async fn a_malformed_token_digest_is_a_neutral_422() {
     ];
     for digest in malformed {
         let body =
-            json!({ "client_id": "svc", "client_secret": "x", "replace_token_sha256": digest });
+            json!({ "client_id": "svc", "client_secret": "x", "replace_if_token_sha256": digest });
         let (status, cache, body) = send(&router, json_post(EXCHANGE, &body)).await;
         assert!(
             status == StatusCode::UNPROCESSABLE_ENTITY,
@@ -382,11 +382,11 @@ async fn a_malformed_token_digest_is_a_neutral_422() {
 
     plugin.exchange_returns(Ok(MockAuthNResolver::issued(identity(), "B")));
     let body =
-        json!({ "client_id": "svc", "client_secret": "x", "replace_token_sha256": ABC_SHA256 });
+        json!({ "client_id": "svc", "client_secret": "x", "replace_if_token_sha256": ABC_SHA256 });
     let (status, _, _) = send(&router, json_post(EXCHANGE, &body)).await;
     assert!(status == StatusCode::OK, "a canonical digest got {status}");
     assert!(
-        plugin.exchange_calls()[0].replace_token_sha256 == Some(TokenSha256::of("abc")),
+        plugin.exchange_calls()[0].replace_if_token_sha256 == Some(TokenSha256::of("abc")),
         "the plugin did not get the digest sent"
     );
 }

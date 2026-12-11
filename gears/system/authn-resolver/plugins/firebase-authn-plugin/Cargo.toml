@@ -24,7 +24,7 @@ toolkit-security = { workspace = true, features = ["jwt"] }
 toolkit-http = { workspace = true }
 toolkit-gts = { workspace = true }
 toolkit-canonical-errors = { workspace = true }
-authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.47", path = "../../authn-resolver-sdk" }
+authn-resolver-sdk = { workspace = true }
 types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.7.1", path = "../../../types-registry/types-registry-sdk", features = ["rest-client"] }
 anyhow = { workspace = true }
 async-trait = { workspace = true }

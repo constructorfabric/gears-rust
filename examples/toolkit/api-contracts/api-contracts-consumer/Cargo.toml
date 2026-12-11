@@ -75,7 +75,7 @@ mimalloc = { workspace = true, optional = true }
 authn-resolver = { package = "cf-gears-authn-resolver", path = "../../../../gears/system/authn-resolver/authn-resolver", optional = true }
 static-authn-plugin = { package = "cf-gears-static-authn-plugin", path = "../../../../gears/system/authn-resolver/plugins/static-authn-plugin", optional = true }
 # `oop_remote_authn`: the consumed contract and its resolving REST client.
-authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", path = "../../../../gears/system/authn-resolver/authn-resolver-sdk", optional = true, features = ["rest-client"] }
+authn-resolver-sdk = { workspace = true, optional = true, features = ["rest-client"] }
 types-registry = { package = "cf-gears-types-registry", path = "../../../../gears/system/types-registry/types-registry", optional = true }
 
 [dev-dependencies]

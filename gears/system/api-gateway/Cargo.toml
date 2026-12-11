@@ -31,7 +31,7 @@ toolkit-transport-grpc = { workspace = true }
 toolkit-contract = { workspace = true, features = ["platform-credential"] }
 toolkit-canonical-errors = { workspace = true, features = ["axum"] }
 cf-gears-system-sdks = { workspace = true, features = ["directory_grpc"] }
-authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.47", path = "../authn-resolver/authn-resolver-sdk", features = ["rest-client"] }
+authn-resolver-sdk = { workspace = true, features = ["rest-client"] }
 toolkit-gts = { workspace = true }
 grpc_hub = { workspace = true }
 authn-resolver = { workspace = true }
@@ -70,7 +70,7 @@ rust-embed = { workspace = true }
 
 [dev-dependencies]
 # The SDK mock replaces the hand-written resolver doubles in the tests.
-authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", path = "../authn-resolver/authn-resolver-sdk", features = ["test-util"] }
+authn-resolver-sdk = { workspace = true, features = ["test-util"] }
 futures-core = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tracing-opentelemetry = { workspace = true }

@@ -128,7 +128,7 @@ fn client_credentials_request_golden_json() {
                 "client_secret": "secret",
                 "scopes": ["read", "write"],
                 "fresh": true,
-                "replace_token_sha256": ABC_SHA256,
+                "replace_if_token_sha256": ABC_SHA256,
             }),
         "the credential is the expected one"
     );
@@ -137,14 +137,14 @@ fn client_credentials_request_golden_json() {
         serde_json::from_value(json!({"client_id": "c", "client_secret": "s"})).unwrap();
     assert!(!parsed.fresh);
     assert!(parsed.scopes.is_none());
-    assert!(parsed.replace_token_sha256.is_none());
+    assert!(parsed.replace_if_token_sha256.is_none());
 
     let parsed: ClientCredentialsRequest = serde_json::from_value(json!({
-        "client_id": "c", "client_secret": "s", "replace_token_sha256": ABC_SHA256
+        "client_id": "c", "client_secret": "s", "replace_if_token_sha256": ABC_SHA256
     }))
     .unwrap();
     assert!(
-        parsed.replace_token_sha256 == Some(TokenSha256::of("abc")),
+        parsed.replace_if_token_sha256 == Some(TokenSha256::of("abc")),
         "the digest read back is the one sent"
     );
 }
@@ -206,7 +206,7 @@ fn a_malformed_digest_is_refused_without_echoing_it() {
         );
     }
     let err = serde_json::from_value::<ClientCredentialsRequest>(json!({
-        "client_id": "c", "client_secret": "s", "replace_token_sha256": non_canonical
+        "client_id": "c", "client_secret": "s", "replace_if_token_sha256": non_canonical
     }));
     assert!(
         err.is_err(),
@@ -225,7 +225,7 @@ fn a_digest_is_redacted_in_debug() {
         ClientCredentialsRequest::new("c", "s").replacing(&SecretString::from("abc"))
     );
     assert!(!debug.contains(&ABC_SHA256[..20]), "the digest is printed");
-    assert!(debug.contains("replace_token_sha256"));
+    assert!(debug.contains("replace_if_token_sha256"));
 }
 
 #[test]
@@ -543,7 +543,7 @@ fn openapi_secrets_are_strings_and_fresh_defaults_to_false() {
     let cc = schema_of::<ClientCredentialsRequest>();
     assert_eq!(cc["properties"]["client_secret"]["type"], json!("string"));
     assert_eq!(cc["properties"]["fresh"]["default"], json!(false));
-    let digest = &cc["properties"]["replace_token_sha256"];
+    let digest = &cc["properties"]["replace_if_token_sha256"];
     assert!(
         digest["type"] == json!("string") || digest["type"] == json!(["string", "null"]),
         "{digest}"
@@ -555,7 +555,7 @@ fn openapi_secrets_are_strings_and_fresh_defaults_to_false() {
         !cc["required"]
             .as_array()
             .unwrap()
-            .contains(&json!("replace_token_sha256"))
+            .contains(&json!("replace_if_token_sha256"))
     );
 }
 

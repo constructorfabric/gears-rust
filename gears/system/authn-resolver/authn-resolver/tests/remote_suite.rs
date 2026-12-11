@@ -3,7 +3,7 @@
     clippy::unwrap_used,
     reason = "integration tests: a failed fixture or assertion step is a test failure"
 )]
-//! Failures of the remote hop through the fixture (Task 4 step 3): an unreachable
+//! Failures of the remote hop through the fixture: an unreachable
 //! resolver, a resolver slower than the transport deadline (the direct result, the
 //! bearer adapter and the S2S fallback), an S2S load past `acquisition_timeout`, a
 //! plugin-side timeout, calls per hop, and `require_tls` against a plaintext endpoint.
