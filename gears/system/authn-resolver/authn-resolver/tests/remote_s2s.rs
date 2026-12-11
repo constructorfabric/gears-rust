@@ -5,8 +5,8 @@
 )]
 //! S2S cache by token digest through the remote fixture: independent SDK caches ("pods")
 //! refreshing against one resolver replica with a held issuance, two replicas, a downstream
-//! `401` after the SDK lost its entry, a definitive rejection during a refresh, and the SDK
-//! over a backend without a cache.
+//! `401` after the SDK lost its entry, a definitive rejection during a refresh, a gateway
+//! failure during a refresh, and the SDK over a backend without a cache.
 //!
 //! Counts are exact: exchange requests reaching a replica (a counting proxy in front of it,
 //! cross-checked with its backend) and token-endpoint POSTs, both awaited through the arrival
@@ -393,6 +393,50 @@ async fn a_rejection_during_a_refresh_retires_the_entry() {
         2,
         "the rejection is repeated without a call"
     );
+}
+
+/// A plaintext 502 or 504 from a gateway in front of the resolver during a background refresh
+/// is an outage, not a fault: the live entry keeps serving ordinary callers without another
+/// resolver call during the backoff window, while a recovery caller sees the outage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_failure_during_a_refresh_keeps_the_entry() {
+    for status in [502, 504] {
+        let idp = MockIdp::spawn(Duration::from_secs(300));
+        let replica = Replica::oidc(&idp).await;
+        let (pod, time) = pod(
+            &replica.directory,
+            &json!({ "min_backoff": "30s", "max_backoff": "60s" }),
+        );
+        let first = exchange(&pod, request()).await;
+        assert!(first.is_token());
+
+        replica.proxy.fail_with(Some(status));
+        time.advance(Duration::from_secs(230));
+        assert!(
+            ordinary(&pod).await == first,
+            "the call that starts the refresh"
+        );
+        replica.proxy.until_requests(EXCHANGE, 2).await;
+        let recovery = barrier(&pod, &first).await.unwrap();
+        assert!(
+            recovery == Answer::Failed,
+            "HTTP {status}: a recovery caller sees the outage, never the old token"
+        );
+
+        assert!(
+            ordinary(&pod).await == first,
+            "HTTP {status}: the live entry keeps serving"
+        );
+        assert_eq!(
+            (
+                replica.proxy.requests(EXCHANGE),
+                replica.backend.exchanges(),
+                idp.posts()
+            ),
+            (2, 1, 1),
+            "HTTP {status}: no call during the backoff window; the refresh never reached the backend"
+        );
+    }
 }
 
 fn identity() -> WireSecurityContext {

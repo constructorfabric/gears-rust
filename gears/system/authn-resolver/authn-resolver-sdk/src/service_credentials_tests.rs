@@ -236,6 +236,18 @@ async fn refresh_returning_the_same_token_or_none_is_still_rejected() {
         .await
         .unwrap_err();
     assert!(matches!(err, ServiceCredentialsError::StillRejected));
+
+    // C-16: an empty bearer (an in-process plugin, unfiltered) is no
+    // replacement either.
+    mock.exchange_returns(Ok(MockAuthNResolver::issued(identity(), "")));
+    let err = credentials(&mock)
+        .refreshed_security_context(&context_with_bearer("token-A"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ServiceCredentialsError::StillRejected),
+        "an empty bearer is never replayed"
+    );
 }
 
 #[tokio::test]

@@ -333,8 +333,9 @@ impl OidcAuthNPlugin {
     }
 
     async fn inbound(&self, bearer_token: &str) -> Result<AuthenticationResult, AuthNError> {
-        // Reuse is counted from the start: slow validation must not extend it.
-        let validation_started = UtcDateTime::now();
+        // Reuse is counted from the start, on the monotonic clock: slow
+        // validation or a wall-clock correction must not extend it.
+        let validation_started = Instant::now();
         let jwt_claims = self.jwt.validate(bearer_token).await?;
         let expires_at = jwt_expiry(jwt_claims.exp)?;
         // The clock-skew leeway lets a token just past `exp` validate; it is
@@ -352,6 +353,15 @@ impl OidcAuthNPlugin {
             &self.metrics,
         )?;
 
+        // Decided after mapping: a token that expired meanwhile is not
+        // authenticated.
+        let cache = authenticate_cache_policy(
+            self.authenticate_result_cache_ttl,
+            validation_started.elapsed(),
+            expires_at,
+            UtcDateTime::now(),
+        )?;
+
         #[cfg(feature = "e2e-diagnostics")]
         tracing::info!(
             marker = "E2E_AUTHN_RESULT",
@@ -360,13 +370,6 @@ impl OidcAuthNPlugin {
             subject_type = ?security_context.subject_type(),
             token_scopes = ?security_context.token_scopes(),
             "authentication completed"
-        );
-
-        let cache = authenticate_cache_policy(
-            self.authenticate_result_cache_ttl,
-            validation_started,
-            expires_at,
-            UtcDateTime::now(),
         );
         Ok(AuthenticationResult::new(
             WireSecurityContext::from_security_context(&security_context)
@@ -452,11 +455,14 @@ impl S2sIssuer {
         )?;
 
         // Decided after mapping, so a token expiring meanwhile is caught.
+        // One monotonic reading for both the remaining validity and its
+        // absolute end.
+        let validated = tokio::time::Instant::now();
         let (expires_at, valid_for) = exchange_lifetime(
             jwt_expires_at,
             issued.expires_in,
             issued.requested_at,
-            Instant::now(),
+            validated.into_std(),
             UtcDateTime::now(),
         )?;
         let result = ClientCredentialsResult::new(
@@ -465,7 +471,10 @@ impl S2sIssuer {
             CachePolicy::NoStore,
         )
         .with_access_token(issued.access_token);
-        Ok(Loaded::Issued(Issued { result, valid_for }))
+        Ok(Loaded::Issued(Issued {
+            result,
+            valid_until: validated + valid_for,
+        }))
     }
 }
 
@@ -507,23 +516,27 @@ fn remaining(until: UtcDateTime, now: UtcDateTime) -> Option<Duration> {
         .filter(|remaining| !remaining.is_zero())
 }
 
-/// Reuse is allowed until the earlier of the JWT `exp` and validation start
-/// plus `ttl`; the answer is the time left of it. A zero `ttl` or an elapsed
-/// deadline is `NoStore`.
+/// The policy of an authenticated token: reuse for what is left of `ttl`
+/// after `elapsed` (the validation time, on the monotonic clock), never past
+/// the JWT `exp` (read at `now`). A zero `ttl` or nothing left is `NoStore`.
+///
+/// # Errors
+///
+/// `TokenExpired` once `exp` has passed at `now`: the token is no longer
+/// authenticated at all.
 fn authenticate_cache_policy(
     ttl: Duration,
-    validation_started: UtcDateTime,
+    elapsed: Duration,
     expires_at: UtcDateTime,
     now: UtcDateTime,
-) -> CachePolicy {
-    if ttl.is_zero() {
-        return CachePolicy::NoStore;
-    }
-    let until = time::Duration::try_from(ttl)
-        .ok()
-        .and_then(|ttl| validation_started.checked_add(ttl))
-        .map_or(expires_at, |until| until.min(expires_at));
-    remaining(until, now).map_or(CachePolicy::NoStore, CachePolicy::MaxAge)
+) -> Result<CachePolicy, AuthNError> {
+    let to_exp = remaining(expires_at, now).ok_or(AuthNError::TokenExpired)?;
+    let left = ttl.saturating_sub(elapsed);
+    Ok(if left.is_zero() {
+        CachePolicy::NoStore
+    } else {
+        CachePolicy::MaxAge(left.min(to_exp))
+    })
 }
 
 /// The expiry of an issued token and how long it stays valid from `now`:

@@ -5,7 +5,8 @@
 )]
 //! The resolving client's SDK cache and the REST boundary through the remote fixture,
 //! against a mock backend whose calls are observed: one network call per reusable
-//! token, `NoStore` every time, `fresh` reaching the plugin, defaults vs given ceilings,
+//! token, `NoStore` every time, `fresh` reaching the plugin (also past a warm verdict),
+//! defaults vs given ceilings on controlled time,
 //! neutral Problems for backend failures, and a transport deadline shorter than the resolver.
 
 mod remote_fixture;
@@ -13,6 +14,7 @@ mod remote_fixture;
 use std::sync::Arc;
 use std::time::Duration;
 
+use authn_resolver_sdk::cache::CacheTime;
 use authn_resolver_sdk::testing::MockAuthNResolver;
 use authn_resolver_sdk::{
     AuthNClientOptions, AuthNResolverPluginBackend, AuthenticationOutcome, AuthenticationRequest,
@@ -97,32 +99,90 @@ async fn fresh_reaches_the_plugin() {
     assert!(calls[0].fresh, "the plugin saw fresh = true");
 }
 
+/// The defaults reuse a 60s verdict; a 1s `max_ttl` ends reuse after 1s. Each client is
+/// observed on its own, on controlled time (no sleep).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn new_uses_the_defaults_and_with_options_its_ceilings() {
+async fn the_defaults_and_a_given_ceiling_bound_reuse() {
     let mock = Arc::new(MockAuthNResolver::new());
     mock.authenticate_returns(Ok(authenticated(CachePolicy::MaxAge(Duration::from_secs(
         60,
     )))));
     let (_resolver, directory) = served(&mock).await;
-    let defaults = remote_fixture::resolving(&directory, None);
+    let time = CacheTime::new();
+    let defaults = remote_fixture::resolving_at(&directory, &AuthNClientOptions::default(), &time);
     let options: AuthNClientOptions =
         serde_json::from_value(json!({ "cache": { "inbound": { "max_ttl": "1s" } } }))
             .expect("options");
-    let bounded = remote_fixture::resolving(&directory, Some(&options));
+    let bounded = remote_fixture::resolving_at(&directory, &options, &time);
 
-    for api in [&defaults, &bounded] {
-        assert!(authenticate(api, "bounded").await);
-    }
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    for api in [&defaults, &bounded] {
-        assert!(authenticate(api, "bounded").await);
-    }
+    assert!(authenticate(&defaults, "bounded").await);
+    assert_eq!(mock.authenticate_call_count(), 1, "the defaults load");
+    assert!(authenticate(&bounded, "bounded").await);
+    assert_eq!(
+        mock.authenticate_call_count(),
+        2,
+        "the bounded client loads"
+    );
 
+    time.advance(Duration::from_millis(1200));
+    assert!(authenticate(&defaults, "bounded").await);
+    assert_eq!(
+        mock.authenticate_call_count(),
+        2,
+        "the defaults still reuse"
+    );
+    assert!(authenticate(&bounded, "bounded").await);
     assert_eq!(
         mock.authenticate_call_count(),
         3,
-        "defaults reuse for 60s; the 1s ceiling ends reuse, so only that client calls again"
+        "the 1s ceiling ended reuse"
     );
+}
+
+/// `new` (the constructor `consumes` uses) builds a caching client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_builds_a_caching_client() {
+    let mock = Arc::new(MockAuthNResolver::new());
+    mock.authenticate_returns(Ok(authenticated(CachePolicy::MaxAge(Duration::from_secs(
+        60,
+    )))));
+    let (_resolver, directory) = served(&mock).await;
+    let client = remote_fixture::resolving(&directory, None);
+
+    assert!(authenticate(&client, "reused").await);
+    assert!(authenticate(&client, "reused").await);
+    assert_eq!(mock.authenticate_call_count(), 1);
+}
+
+/// `fresh` bypasses a warm inbound verdict and reaches the plugin, which answers anew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_bypasses_a_warm_inbound_verdict() {
+    let mock = Arc::new(MockAuthNResolver::new());
+    mock.authenticate_returns(Ok(authenticated(CachePolicy::MaxAge(Duration::from_secs(
+        60,
+    )))));
+    let (_resolver, directory) = served(&mock).await;
+    let client = remote_fixture::resolving(&directory, None);
+    assert!(authenticate(&client, "warm").await);
+
+    let changed = WireSecurityContext::new(Uuid::from_u128(41), Uuid::from_u128(32), Vec::new());
+    mock.authenticate_returns(Ok(AuthenticationOutcome::Authenticated(
+        AuthenticationResult::new(changed, CachePolicy::MaxAge(Duration::from_secs(60))),
+    )));
+    let fresh = client
+        .authenticate(
+            remote_fixture::marker(),
+            AuthenticationRequest::new("warm").with_fresh(true),
+        )
+        .await;
+    assert!(
+        matches!(&fresh, Ok(AuthenticationOutcome::Authenticated(result))
+            if result.security_context.subject_id == Uuid::from_u128(41)),
+        "the plugin's new verdict"
+    );
+    let calls = mock.authenticate_calls();
+    assert_eq!(calls.len(), 2, "fresh reached the resolver");
+    assert!(calls[1].fresh, "the plugin saw fresh = true");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -656,3 +656,39 @@ async fn the_load_budget_recovers_when_a_load_ends() {
     assert_eq!(success(cache.authenticate(ctx(), request("b")).await).0, 1);
     assert_eq!(fake.mock.authenticate_call_count(), 2);
 }
+
+/// C-3: a credential with 2s left when the call started, answered after 3s
+/// while the wall clock was set back meanwhile, is not delivered: its expiry
+/// is projected from the start of the call as well. Cached and bypass.
+#[tokio::test(start_paused = true)]
+async fn a_wall_rewind_during_the_call_does_not_revive_an_expired_result() {
+    for max_ttl in ["300s", "0s"] {
+        let (fake, time) = (Fake::new(), TestTime::start());
+        fake.mock
+            .authenticate_returns(Ok(AuthenticationOutcome::Authenticated(
+                AuthenticationResult::new(
+                    identity(1).with_expires_at(time.wall_in(SECONDS(2))),
+                    CachePolicy::MaxAge(SECONDS(60)),
+                ),
+            )));
+        fake.hold();
+        let cache = Arc::new(cached(
+            &fake,
+            &options(&json!({ "max_ttl": max_ttl })),
+            time,
+        ));
+        let call = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move { cache.authenticate(ctx(), request("t")).await })
+        };
+        settle().await;
+        tokio::time::advance(SECONDS(3)).await;
+        time.rewind(SECONDS(10));
+        fake.release(1);
+
+        assert!(
+            matches!(call.await.unwrap(), Ok(AuthenticationOutcome::Rejected(r)) if r.reason == RejectionReason::Expired),
+            "max_ttl {max_ttl}: expected rejected/expired"
+        );
+    }
+}

@@ -233,6 +233,15 @@ impl Service {
         match plugin.exchange_client_credentials(ctx, req).await {
             Ok(ClientCredentialsOutcome::Issued(result)) => {
                 checked_identity(OP, &result.security_context)?;
+                // An empty bearer is no credential; an absent one is an
+                // issuance without a token (a supported outcome).
+                if result
+                    .access_token
+                    .as_ref()
+                    .is_some_and(authn_resolver_sdk::WireSecret::is_empty)
+                {
+                    return Err(unusable(OP));
+                }
                 Ok(ClientCredentialsOutcome::Issued(result))
             }
             Ok(ClientCredentialsOutcome::Rejected(rejection)) => {

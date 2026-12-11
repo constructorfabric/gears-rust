@@ -152,6 +152,13 @@ fn http_status_to_canonical(status: u16, body: &str) -> CanonicalError {
         403 => synth_to_canonical(ProblemCategory::PermissionDenied, preview),
         404 => synth_to_canonical(ProblemCategory::NotFound, preview),
         409 => synth_to_canonical(ProblemCategory::AlreadyExists, preview),
+        // A gateway in front of the provider could not reach it (502) or
+        // gave up waiting for it (504): the provider is unavailable, which a
+        // caller may retry or ride out, not an internal fault. The caller's
+        // own deadline is `TransportError::Timeout` (`DeadlineExceeded`).
+        502 | 504 => CanonicalError::service_unavailable()
+            .with_detail(format!("HTTP {status} from a gateway"))
+            .create(),
         503 => CanonicalError::service_unavailable().create(),
         s => CanonicalError::internal(format!("HTTP {s}: {preview}")).create(),
     }

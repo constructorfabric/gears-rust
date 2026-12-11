@@ -33,7 +33,7 @@ fn issued(token: &str, valid_for: Duration) -> Loaded {
     Loaded::Issued(Issued {
         result: ClientCredentialsResult::new(identity, CachePolicy::NoStore)
             .with_access_token(token),
-        valid_for,
+        valid_until: Instant::now() + valid_for,
     })
 }
 
@@ -48,6 +48,9 @@ type Script = Arc<std::sync::Mutex<Vec<Result<Loaded, CanonicalError>>>>;
 /// A loader that counts its runs and answers with the next scripted result.
 #[derive(Clone)]
 struct Loader {
+    /// When the script was written: a scripted validity counts from the load
+    /// that answers it, as if the token were validated then.
+    written: Instant,
     runs: Arc<AtomicUsize>,
     /// Each run takes one permit before answering: lets a test hold a flight open.
     gate: Arc<Semaphore>,
@@ -57,6 +60,7 @@ struct Loader {
 impl Loader {
     fn new(script: Vec<Result<Loaded, CanonicalError>>) -> Self {
         Self {
+            written: Instant::now(),
             runs: Arc::default(),
             gate: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
             script: Arc::new(std::sync::Mutex::new(script.into_iter().rev().collect())),
@@ -83,11 +87,19 @@ impl Loader {
         async move {
             this.runs.fetch_add(1, Ordering::SeqCst);
             this.gate.acquire().await.expect("gate open").forget();
-            this.script
+            let answer = this
+                .script
                 .lock()
                 .expect("script")
                 .pop()
-                .expect("an unscripted load")
+                .expect("an unscripted load");
+            match answer {
+                Ok(Loaded::Issued(mut issued)) => {
+                    issued.valid_until += Instant::now() - this.written;
+                    Ok(Loaded::Issued(issued))
+                }
+                other => other,
+            }
         }
     }
 }
@@ -515,7 +527,7 @@ fn expiring(token: &str, valid_for: Duration, wall: &TestWall) -> Loaded {
     Loaded::Issued(Issued {
         result: ClientCredentialsResult::new(identity, CachePolicy::NoStore)
             .with_access_token(token),
-        valid_for,
+        valid_until: Instant::now() + valid_for,
     })
 }
 
@@ -758,5 +770,72 @@ async fn a_delayed_plain_waiter_never_falls_back_to_another_entry() {
     assert!(
         matches!(outcome, Err(CanonicalError::ServiceUnavailable { .. })),
         "the parked waiter gets its failed delivery, not another entry"
+    );
+}
+
+/// R-6: the validity is fixed when the token is validated. An issuance that
+/// reaches the cache after it ran out on the monotonic clock fails, even with
+/// a wall clock still behind the token's `exp`.
+#[tokio::test(start_paused = true)]
+async fn a_validity_that_ran_out_before_storing_is_never_restarted() {
+    let wall = TestWall::new();
+    let cache = cache_on(&wall, HOUR, 10);
+    let issued_at_wall = wall.now();
+    let outcome = cache
+        .get(
+            CacheKey::of(&request()),
+            CallKind::Plain,
+            move || async move {
+                let identity =
+                    WireSecurityContext::new(Uuid::from_u128(1), Uuid::from_u128(2), vec![])
+                        .with_expires_at(issued_at_wall + HOUR);
+                let issued = Issued {
+                    result: ClientCredentialsResult::new(identity, CachePolicy::NoStore)
+                        .with_access_token("late"),
+                    valid_until: Instant::now() + Duration::from_secs(2),
+                };
+                // Scheduling and the cache lock take longer than the validity.
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Ok(Loaded::Issued(issued))
+            },
+        )
+        .await;
+    assert!(
+        matches!(outcome, Err(CanonicalError::ServiceUnavailable { .. })),
+        "an issuance that ran out before it was stored is a failed load"
+    );
+}
+
+/// C-5: a lookup reads the clocks while it holds the cache lock, so a wait
+/// for the lock is not time the token is assumed to still have.
+#[tokio::test(start_paused = true)]
+async fn a_lookup_reads_the_clocks_under_the_lock() {
+    let held = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+    let inner = Arc::new(std::sync::OnceLock::<std::sync::Weak<Inner>>::new());
+    let wall: WallClock = {
+        let (held, inner) = (Arc::clone(&held), Arc::clone(&inner));
+        Arc::new(move || {
+            let locked = inner
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some_and(|inner| inner.state.try_lock().is_err());
+            held.lock().expect("records").push(locked);
+            time::UtcDateTime::from_unix_timestamp(1_000_000).expect("in range")
+        })
+    };
+    let cache = S2sTokenCache::with_clock(HOUR, 10, wall);
+    inner.set(Arc::downgrade(&cache.inner)).expect("set once");
+    let loader = Loader::new(vec![Ok(issued("tok", HOUR))]);
+    drop(call(&cache, &request(), &loader).await.expect("issued"));
+
+    held.lock().expect("records").clear();
+    assert_eq!(
+        token(&call(&cache, &request(), &loader).await.expect("a hit")),
+        "tok"
+    );
+    assert_eq!(
+        *held.lock().expect("records"),
+        vec![true],
+        "a hit reads the wall clock once, with the lock held"
     );
 }

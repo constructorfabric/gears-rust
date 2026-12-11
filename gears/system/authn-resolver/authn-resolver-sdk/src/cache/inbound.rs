@@ -29,7 +29,7 @@ use toolkit_security::PlatformSecurityContext;
 use toolkit_security::crypto::hash::Sha256;
 
 use super::{
-    Clock, Deadline, Now, expired, expiry_at, load_ended, lock_or_reset, overloaded,
+    Clock, Deadline, Now, expired, expiry_at, expiry_since, load_ended, lock_or_reset, overloaded,
     spawn_in_caller_context,
 };
 use crate::contract::AuthNResolverApi;
@@ -201,8 +201,16 @@ impl InboundCache {
     pub(super) async fn authenticate(&self, req: AuthenticationRequest) -> Outcome {
         let shared = &self.shared;
         if shared.settings.max_ttl.is_zero() {
+            let started = shared.clock.now();
             let outcome = shared.call(req).await;
-            return hand_out(outcome, None, None, shared.clock.now());
+            let now = shared.clock.now();
+            let expiry = match &outcome {
+                Ok(AuthenticationOutcome::Authenticated(result)) => {
+                    expiry_since(result.security_context.expires_at, Some(started), now)
+                }
+                _ => None,
+            };
+            return hand_out(outcome, None, expiry, now);
         }
         let key = Sha256::digest(req.bearer_token.expose_secret().as_bytes());
         let kind = if req.fresh {
@@ -336,7 +344,7 @@ fn settle(shared: &Shared, key: Key, id: u64, started: Option<Now>, outcome: Out
     let now = shared.clock.now();
     let expiry = match &outcome {
         Ok(AuthenticationOutcome::Authenticated(result)) => {
-            expiry_at(result.security_context.expires_at, now)
+            expiry_since(result.security_context.expires_at, started, now)
         }
         _ => None,
     };

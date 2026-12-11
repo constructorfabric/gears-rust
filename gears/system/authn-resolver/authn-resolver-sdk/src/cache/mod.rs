@@ -247,6 +247,21 @@ fn expiry_at(expires_at: Option<UtcDateTime>, now: Now) -> Option<Deadline> {
     expires_at.map(|expires_at| Deadline::at_wall(expires_at, now))
 }
 
+/// The credential expiry `expires_at` of a result received at `now` from a
+/// call started at `started`: projected from both readings, the earlier on
+/// each clock, so a wall clock set back during the call cannot extend it.
+fn expiry_since(
+    expires_at: Option<UtcDateTime>,
+    started: Option<Now>,
+    now: Now,
+) -> Option<Deadline> {
+    let at_now = expiry_at(expires_at, now)?;
+    Some(match started {
+        Some(started) => at_now.min(Deadline::at_wall(at_now.wall, started)),
+        None => at_now,
+    })
+}
+
 /// Whether a credential with `expiry` has expired at `now`, on either clock.
 fn expired(expiry: Option<Deadline>, now: Now) -> bool {
     expiry.is_some_and(|expiry| !expiry.is_live(now))

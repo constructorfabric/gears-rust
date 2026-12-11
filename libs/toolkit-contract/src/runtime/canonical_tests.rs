@@ -40,6 +40,32 @@ fn http_404_fallback_yields_not_found() {
 }
 
 #[test]
+fn a_plaintext_gateway_failure_is_service_unavailable() {
+    for status in [502, 503, 504] {
+        let err: CanonicalError = TransportError::HttpStatus {
+            status,
+            body: "<html>bad gateway</html>".into(),
+            retry_after: None,
+        }
+        .into();
+        assert!(
+            matches!(err, CanonicalError::ServiceUnavailable { .. }),
+            "HTTP {status} is an unavailable provider, not an internal fault"
+        );
+    }
+    let err: CanonicalError = TransportError::HttpStatus {
+        status: 500,
+        body: "boom".into(),
+        retry_after: None,
+    }
+    .into();
+    assert!(
+        matches!(err, CanonicalError::Internal { .. }),
+        "500 stays internal"
+    );
+}
+
+#[test]
 fn http_status_to_canonical_does_not_panic_on_multibyte_char_at_boundary() {
     // 199 ASCII bytes + a 3-byte UTF-8 char straddling byte 200 — a raw
     // `&body[..200]` slice would panic since byte 200 falls inside it.

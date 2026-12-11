@@ -786,10 +786,19 @@ type Counts = Arc<tokio::sync::watch::Sender<HashMap<String, usize>>>;
 pub struct CountingProxy {
     pub base_url: String,
     requests: Counts,
+    /// A status to answer as a gateway would, without forwarding; `0` forwards.
+    failing: Arc<std::sync::atomic::AtomicU16>,
     cancel: CancellationToken,
 }
 
 impl CountingProxy {
+    /// From now on answer every request with a plaintext `status` (a gateway that cannot
+    /// reach the resolver or gave up on it), still counting it; `None` forwards again.
+    pub fn fail_with(&self, status: Option<u16>) {
+        self.failing
+            .store(status.unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Requests forwarded to `path`.
     pub fn requests(&self, path: &str) -> usize {
         self.requests.borrow().get(path).copied().unwrap_or(0)
@@ -821,7 +830,12 @@ pub async fn counting_proxy(target: &str) -> CountingProxy {
         .expect("a free port");
     let base_url = format!("http://{}", listener.local_addr().expect("an address"));
     let requests: Counts = Arc::new(tokio::sync::watch::channel(HashMap::new()).0);
-    let state = (target.to_owned(), Arc::clone(&requests));
+    let failing = Arc::new(std::sync::atomic::AtomicU16::new(0));
+    let state = (
+        target.to_owned(),
+        Arc::clone(&requests),
+        Arc::clone(&failing),
+    );
     let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
         let state = state.clone();
         async move { forward(state, request).await }
@@ -836,16 +850,25 @@ pub async fn counting_proxy(target: &str) -> CountingProxy {
     CountingProxy {
         base_url,
         requests,
+        failing,
         cancel,
     }
 }
 
 async fn forward(
-    (target, requests): (String, Counts),
+    (target, requests, failing): (String, Counts, Arc<std::sync::atomic::AtomicU16>),
     request: axum::extract::Request,
 ) -> axum::response::Response {
     let (parts, body) = request.into_parts();
     requests.send_modify(|counts| *counts.entry(parts.uri.path().to_owned()).or_default() += 1);
+    let failing = failing.load(std::sync::atomic::Ordering::SeqCst);
+    if failing != 0 {
+        return axum::response::Response::builder()
+            .status(failing)
+            .header("content-type", "text/html")
+            .body(axum::body::Body::from("<html>gateway error</html>"))
+            .expect("a response");
+    }
     let bytes = axum::body::to_bytes(body, usize::MAX)
         .await
         .expect("a request body");

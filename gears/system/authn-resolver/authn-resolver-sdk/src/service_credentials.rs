@@ -209,7 +209,8 @@ impl ServiceCredentials {
     ///
     /// [`ServiceCredentialsError::NoRejectedBearer`] when `rejected` carries no
     /// bearer (no exchange is made); [`ServiceCredentialsError::StillRejected`]
-    /// when the replacement has no bearer or the same one; otherwise as
+    /// when the replacement has no bearer, an empty one or the same one;
+    /// otherwise as
     /// [`Self::security_context`].
     pub async fn refreshed_security_context(
         &self,
@@ -221,11 +222,13 @@ impl ServiceCredentials {
         let request = self.request().replacing(rejected_bearer);
         let replacement = self.exchange(request).await?;
         match replacement.bearer_token() {
+            // An empty bearer is no replacement, whatever the binding.
             Some(bearer)
-                if !toolkit_security::crypto::constant_time_eq(
-                    bearer.expose_secret().as_bytes(),
-                    rejected_bearer.expose_secret().as_bytes(),
-                ) =>
+                if !bearer.expose_secret().is_empty()
+                    && !toolkit_security::crypto::constant_time_eq(
+                        bearer.expose_secret().as_bytes(),
+                        rejected_bearer.expose_secret().as_bytes(),
+                    ) =>
             {
                 Ok(replacement)
             }

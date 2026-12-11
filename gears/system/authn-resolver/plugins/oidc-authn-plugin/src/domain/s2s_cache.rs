@@ -47,9 +47,10 @@ use tracing::Instrument as _;
 pub struct Issued {
     /// The result; its `cache` is set by the cache on every answer.
     pub result: ClientCredentialsResult,
-    /// How long the token stays valid from now: the earliest of the OAuth
-    /// `expires_in` and the JWT `exp`.
-    pub valid_for: Duration,
+    /// When the token stops being valid, on the monotonic clock: the earliest
+    /// of the OAuth `expires_in` and the JWT `exp`, fixed when it was
+    /// validated, so the time until it is stored never extends it.
+    pub valid_until: Instant,
 }
 
 /// What one issuance produced.
@@ -229,9 +230,11 @@ impl S2sTokenCache {
         F: Future<Output = Result<Loaded, CanonicalError>> + Send + 'static,
     {
         let flight = {
+            // The clocks are read once the lock is held: a wait for it must
+            // not hand out a token that expired meanwhile.
+            let mut state = self.inner.lock();
             let now = Instant::now();
             let wall = (self.inner.wall)();
-            let mut state = self.inner.lock();
             let slot = Inner::slot(&mut state, &key, now, wall);
             if let Some(entry) = slot.entry.as_ref() {
                 let served = match kind {
@@ -397,16 +400,17 @@ impl Inner {
         replaces: Option<u64>,
         result: Result<Loaded, CanonicalError>,
     ) -> FlightOutcome {
+        let mut state = self.lock();
         let now = Instant::now();
         let wall = (self.wall)();
-        let mut state = self.lock();
         let seq = state.next_seq;
         state.next_seq += 1;
         let outcome = match result {
             Ok(Loaded::Issued(issued)) => {
-                let lifetime = issued.valid_for.min(self.ttl);
+                let valid_for = issued.valid_until.saturating_duration_since(now);
+                let lifetime = valid_for.min(self.ttl);
                 let stored = !lifetime.is_zero();
-                let lifetime = if stored { lifetime } else { issued.valid_for };
+                let lifetime = if stored { lifetime } else { valid_for };
                 let expires_at = issued.result.security_context.expires_at;
                 let token = Arc::new(StoredToken {
                     seq,

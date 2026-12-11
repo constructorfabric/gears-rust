@@ -307,7 +307,8 @@ The system **MUST** renew an S2S token that a remote consumer reuses before it e
 and **MUST** let a consumer ask for a replacement of a specific token so that consumers of one resolver replica share
 one replacement. A failed issuance **MUST NOT** be answered with the stored token to a caller that asked to replace it
 or asked for a fresh one. While the IdP is unavailable, ordinary callers (those that asked for neither) **MUST** keep
-receiving a token that is still within its reuse window. Renewal ahead of expiry
+receiving a token that is still within its reuse window, unless the consumer's cache is at its capacity limit, where
+renewal and this fallback may be given up (see the DESIGN's cache limits). Renewal ahead of expiry
 presumes a token that lives several times longer than the safety margin; shorter-lived tokens are served in a degraded
 mode (see Risks).
 
@@ -377,7 +378,8 @@ requests **MUST** share one call.
 
 - **Threshold**: Limits per consuming gear, with defaults of 10 000 stored authentication results, 256
   concurrent validations and 1024 S2S cache units (stored tokens, running exchanges and retry records together). At a limit a result is served without being stored or the call is
-  answered "unavailable"; a limit is never exceeded.
+  answered "unavailable"; a limit is never exceeded. Turning the inbound cache off (`max_ttl = 0`) turns off its sharing
+  and its concurrency limit too: every call goes to the resolver.
 - **Rationale**: A flood of distinct or invalid tokens must not exhaust a consumer or stampede the resolver.
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation for how this is realized
 

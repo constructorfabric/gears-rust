@@ -16,6 +16,9 @@
 //!   the key's next settled load is an outage. A conditional caller may join a
 //!   forced or plain load but accepts only an eligible replacement (a present,
 //!   different token within every reuse bound); otherwise it starts its own.
+//!   An ordinary miss behind a running conditional load waits for it to
+//!   settle and looks again: a plain load started meanwhile could fetch the
+//!   token being replaced and, being newer, store it over the replacement.
 //! - **No progress:** a background result with the same bearer or no later
 //!   reuse deadline still applies (`NoStore` retires the entry), but the next
 //!   background attempt waits at least `min_backoff`. Not a failure backoff:
@@ -54,7 +57,8 @@ use toolkit_security::PlatformSecurityContext;
 use toolkit_security::crypto::mac::HmacSha256;
 
 use super::{
-    Clock, Deadline, Now, expired, expiry_at, load_ended, lock_or_reset, spawn_in_caller_context,
+    Clock, Deadline, Now, expired, expiry_at, expiry_since, load_ended, lock_or_reset,
+    spawn_in_caller_context,
 };
 use crate::contract::AuthNResolverApi;
 use crate::error::Rejection;
@@ -135,7 +139,9 @@ enum Last {
 }
 
 struct Backoff {
-    retry_at: Deadline,
+    /// The end of the window, on the monotonic clock only: a wall-clock jump
+    /// cannot end it early.
+    retry_at: tokio::time::Instant,
     last: Last,
 }
 
@@ -206,7 +212,7 @@ impl Slot {
     fn in_backoff(&self, now: Now) -> Option<&Backoff> {
         self.backoff
             .as_ref()
-            .filter(|backoff| backoff.retry_at.is_live(now))
+            .filter(|backoff| now.monotonic < backoff.retry_at)
     }
 
     /// The newest running load a new caller may join: never one older than
@@ -238,6 +244,22 @@ impl Slot {
             + self.flights.len()
             + pending
             + usize::from(self.in_backoff(now).is_some())
+    }
+
+    /// Drop what has ended at `now`: an entry or a set-aside entry past its
+    /// reuse or expiry, a backoff record past its window. Once observed, an
+    /// end is final: a wall clock set back later cannot revive it.
+    fn retire_ended(&mut self, now: Now) {
+        let ended = |entry: &Entry| !entry.reuse.is_live(now) || expired(entry.expiry, now);
+        if self.entry.as_ref().is_some_and(ended) {
+            self.entry = None;
+        }
+        if self.set_aside.as_ref().is_some_and(ended) {
+            self.set_aside = None;
+        }
+        if self.in_backoff(now).is_none() {
+            self.backoff = None;
+        }
     }
 
     /// Take the entry out of service for a forced or conditional load.
@@ -310,7 +332,8 @@ enum Recheck {
     No,
     /// A plain load: only an eligible replacement is an answer.
     Compare,
-    /// Another conditional load: step again.
+    /// A load whose outcome is not this call's answer (another conditional
+    /// load; for an ordinary call, a conditional one): step again.
     Step,
 }
 
@@ -380,9 +403,16 @@ impl S2sCache {
         if shared.settings.max_ttl.is_zero() {
             // A conditional acquisition is always a fresh one.
             req.fresh |= req.replace_if_token_sha256.is_some();
+            let started = shared.clock.now();
             let outcome = bounded(shared, req).await;
             let now = shared.clock.now();
-            if delivered_expired(&outcome, None, now) {
+            let expiry = match &outcome {
+                Ok(ClientCredentialsOutcome::Issued(result)) => {
+                    expiry_since(result.security_context.expires_at, Some(started), now)
+                }
+                _ => None,
+            };
+            if delivered_expired(&outcome, expiry, now) {
                 return Err(expired_token());
             }
             return hand_out(outcome, None, now);
@@ -430,6 +460,12 @@ impl S2sCache {
             let Ok(ready) = delivery.delivery.wait_for(Option::is_some).await else {
                 return Err(load_ended());
             };
+            if recheck == Recheck::Step {
+                // Only the signal that the load settled: its outcome is not
+                // this call's answer, so it is neither taken nor checked.
+                drop(ready);
+                continue;
+            }
             let Some(Delivery {
                 id,
                 outcome,
@@ -447,6 +483,7 @@ impl S2sCache {
             }
             match recheck {
                 Recheck::No => return hand_out(outcome, reuse, now),
+                // Stepped again above, before the delivery was taken.
                 Recheck::Step => {}
                 Recheck::Compare => {
                     let (Kind::Conditional(rejected), Ok(ClientCredentialsOutcome::Issued(result))) =
@@ -481,6 +518,8 @@ impl S2sCache {
         let max_entries = shared.settings.max_entries;
         forget_idle(&mut state, key, max_entries, now);
         let slot = state.slots.entry(key.clone()).or_default();
+        // An end observed now is final for every decision below.
+        slot.retire_ended(now);
 
         match kind {
             Kind::Ordinary | Kind::Background => {
@@ -494,7 +533,7 @@ impl S2sCache {
                         && entry.not_before.is_none_or(|at| now.monotonic >= at)
                         && slot.joinable(|_| true).is_none();
                     // A refresh that does not fit waits: the entry still serves.
-                    if !refresh || !has_room(&state, max_entries, now) {
+                    if !refresh || !has_room(&mut state, max_entries, now) {
                         return Step::Done(hit);
                     }
                     if let Some(entry) = state
@@ -512,6 +551,14 @@ impl S2sCache {
                 }
                 if let Some(flight) = slot.joinable(|kind| !kind.is_conditional()) {
                     return Step::Wait(flight.waiter(), Recheck::No);
+                }
+                // A replacement is being acquired: a plain load now could
+                // fetch the token being replaced and, being newer, store it
+                // over the replacement. Wait for it to settle, then step
+                // again: its outcome (a new entry, a backoff, or the entry
+                // put back after an outage) decides.
+                if let Some(flight) = slot.joinable(Kind::is_conditional) {
+                    return Step::Wait(flight.waiter(), Recheck::Step);
                 }
             }
             Kind::Forced => {
@@ -551,12 +598,12 @@ impl S2sCache {
             }
         }
         // Every new load is one more unit; joining a load is free.
-        if !has_room(&state, max_entries, now)
+        if !has_room(&mut state, max_entries, now)
             && let Some(slot) = state.slots.get_mut(key)
         {
             slot.set_aside = None;
         }
-        if !has_room(&state, max_entries, now) {
+        if !has_room(&mut state, max_entries, now) {
             return Step::Done(Err(CanonicalError::service_unavailable()
                 .with_detail("the AuthN client is at its S2S capacity")
                 .create()));
@@ -588,7 +635,7 @@ impl S2sCache {
             slot.entry = None;
         }
         // The pending unit just freed makes room; the check keeps the hard cap.
-        if !has_room(&state, shared.settings.max_entries, now) {
+        if !has_room(&mut state, shared.settings.max_entries, now) {
             return;
         }
         if let Some(slot) = state.slots.get_mut(key) {
@@ -649,10 +696,19 @@ fn launch(
     }
 }
 
-/// Whether one more unit (a new load) fits the budget.
-fn has_room(state: &State, max_entries: usize, now: Now) -> bool {
-    let used: usize = state.slots.values().map(|slot| slot.units(now)).sum();
-    used < max_entries
+/// Whether one more unit (a new load) fits the budget. Ended objects are
+/// retired first, so a unit is never spent on something that could later
+/// count again.
+fn has_room(state: &mut State, max_entries: usize, now: Now) -> bool {
+    state
+        .slots
+        .values_mut()
+        .map(|slot| {
+            slot.retire_ended(now);
+            slot.units(now)
+        })
+        .sum::<usize>()
+        < max_entries
 }
 
 /// Bound the map: once it holds more keys than the budget, forget keys with
@@ -696,7 +752,7 @@ fn settle(shared: &Shared, key: &Key, id: u64, started: Option<Now>, outcome: Ou
     let now = shared.clock.now();
     let expiry = match &outcome {
         Ok(ClientCredentialsOutcome::Issued(result)) => {
-            expiry_at(result.security_context.expires_at, now)
+            expiry_since(result.security_context.expires_at, started, now)
         }
         _ => None,
     };
@@ -803,17 +859,20 @@ fn back_off(slot: &mut Slot, last: Last, shared: &Shared, now: Now) {
     let factor = 1_u128
         .checked_shl(slot.failures.saturating_sub(1))
         .unwrap_or(u128::MAX);
-    let nanos = settings
-        .min_backoff
-        .as_nanos()
-        .saturating_mul(factor)
-        .min(settings.max_backoff.as_nanos());
-    let delay = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
-    let jittered = delay
-        .mul_f64(0.5 + 0.5 * shared.clock.jitter())
-        .max(settings.min_backoff);
+    let min = settings.min_backoff.as_nanos();
+    let max = settings.max_backoff.as_nanos();
+    let delay = min.saturating_mul(factor).min(max);
+    // Jittered within [upper / 2, upper], upper = min(2 * delay, max_backoff),
+    // never below `min_backoff`: [delay, 2 * delay] until the cap, then
+    // [max / 2, max]. Callers that failed together retry apart, the first
+    // time too.
+    let upper = delay.saturating_mul(2).min(max);
+    let lower = (upper >> 1).max(min).min(upper);
+    let lower = Duration::from_nanos(u64::try_from(lower).unwrap_or(u64::MAX));
+    let upper = Duration::from_nanos(u64::try_from(upper).unwrap_or(u64::MAX));
+    let jittered = lower + upper.saturating_sub(lower).mul_f64(shared.clock.jitter());
     slot.backoff = Some(Backoff {
-        retry_at: Deadline::after(now, jittered),
+        retry_at: now.monotonic + jittered,
         last,
     });
 }
@@ -883,7 +942,11 @@ fn last_outcome(backoff: &Backoff, now: Now) -> Outcome {
     match &backoff.last {
         Last::Rejected(rejection) => Ok(ClientCredentialsOutcome::Rejected(rejection.clone())),
         Last::Unavailable | Last::Failed => {
-            let seconds = backoff.retry_at.remaining(now).as_secs_f64().ceil();
+            let seconds = backoff
+                .retry_at
+                .saturating_duration_since(now.monotonic)
+                .as_secs_f64()
+                .ceil();
             #[allow(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,

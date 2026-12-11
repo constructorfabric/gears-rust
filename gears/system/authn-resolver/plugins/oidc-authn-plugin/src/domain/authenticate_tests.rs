@@ -538,21 +538,46 @@ async fn an_unrepresentable_exp_is_rejected_as_invalid() {
 
 #[test]
 fn the_cache_policy_counts_from_the_start_of_validation() {
-    let start = UtcDateTime::from_unix_timestamp(1_000_000).unwrap();
-    let exp = start + time::Duration::hours(1);
-    let ten_later = start + time::Duration::seconds(10);
+    let now = UtcDateTime::from_unix_timestamp(1_000_000).unwrap();
+    let exp = now + time::Duration::hours(1);
+    let ten = Duration::from_secs(10);
     assert!(matches!(
-        authenticate_cache_policy(Duration::from_secs(30), start, exp, ten_later),
-        CachePolicy::MaxAge(age) if age == Duration::from_secs(20)
+        authenticate_cache_policy(Duration::from_secs(30), ten, exp, now),
+        Ok(CachePolicy::MaxAge(age)) if age == Duration::from_secs(20)
     ));
     assert!(matches!(
-        authenticate_cache_policy(Duration::from_secs(5), start, exp, ten_later),
-        CachePolicy::NoStore
+        authenticate_cache_policy(Duration::from_secs(5), ten, exp, now),
+        Ok(CachePolicy::NoStore)
     ));
     assert!(matches!(
-        authenticate_cache_policy(Duration::ZERO, start, exp, start),
-        CachePolicy::NoStore
+        authenticate_cache_policy(Duration::ZERO, Duration::ZERO, exp, now),
+        Ok(CachePolicy::NoStore)
     ));
+}
+
+/// C-2: the elapsed validation time is monotonic, so a wall clock set back
+/// during validation cannot stretch the reuse past the configured TTL; the
+/// JWT `exp` still caps it.
+#[test]
+fn the_cache_policy_never_exceeds_the_ttl_and_stops_at_exp() {
+    let now = UtcDateTime::from_unix_timestamp(1_000_000).unwrap();
+    let ttl = Duration::from_secs(30);
+    let one = Duration::from_secs(1);
+    assert!(matches!(
+        authenticate_cache_policy(ttl, one, now + time::Duration::hours(1), now),
+        Ok(CachePolicy::MaxAge(age)) if age == Duration::from_secs(29)
+    ));
+    assert!(matches!(
+        authenticate_cache_policy(ttl, one, now + time::Duration::seconds(7), now),
+        Ok(CachePolicy::MaxAge(age)) if age == Duration::from_secs(7)
+    ));
+    assert!(
+        matches!(
+            authenticate_cache_policy(ttl, one, now, now),
+            Err(AuthNError::TokenExpired)
+        ),
+        "at exp the token is no longer authenticated"
+    );
 }
 
 #[test]

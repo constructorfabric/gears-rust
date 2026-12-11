@@ -85,11 +85,12 @@ are in [DESIGN §4.1](../docs/DESIGN.md#41-sdk-cache-behaviour); in short:
   `max_ttl` (both from the start of the call) and `expires_at − safety_margin`.
 - **Background refresh by digest.** The first call past a jittered 70–80% point of the reuse
   lifetime starts a background call carrying the SHA-256 digest of the held token
-  (`replace_if_token_sha256`): a caching plugin returns a newer token it holds, or issues one
+  (`replace_if_token_sha256`): a caching plugin returns a different live token it holds, or issues one
   replacement shared by every consumer of that resolver replica. Callers keep the current token
   meanwhile.
 - **Failures.** After an error or a rejection the key backs off (`min_backoff` doubling up to
-  `max_backoff`): inside the window the last `Rejected`, or `ServiceUnavailable` with
+  `max_backoff`; each window jittered over `[delay, 2 × delay]`, at the cap over
+  `[max_backoff / 2, max_backoff]`, never below `min_backoff`; measured on the monotonic clock): inside the window the last `Rejected`, or `ServiceUnavailable` with
   `retry_after`, is answered without a call. A live token keeps serving ordinary callers after
   `ServiceUnavailable` / `DeadlineExceeded` only. `acquisition_timeout` bounds each issuance.
 - **Short-lived tokens.** A token living not much longer than `safety_margin` (60s with the
@@ -105,7 +106,7 @@ shared call for the others.
 
 | Field | Default | Bound |
 |---|---|---|
-| `cache.inbound.max_ttl` | `5m` (`0` disables the cache) | ≤ 24h |
+| `cache.inbound.max_ttl` | `5m` (`0` disables the cache, including call sharing and `max_in_flight`) | ≤ 24h |
 | `cache.inbound.max_entries` | `10000` stored results | 1–100 000 |
 | `cache.inbound.max_in_flight` | `256` concurrent calls; beyond, `ServiceUnavailable` | 1–4096 |
 | `cache.s2s.max_ttl` | `1h` (`0` disables the cache) | ≤ 24h |
@@ -116,7 +117,9 @@ shared call for the others.
 
 `validate()` names the offending field. A full inbound store still authenticates (the result
 is delivered, not stored); only `max_in_flight` refuses. The S2S budget refuses a call
-that needs a new unit once every unit is taken; a live stored token is still served.
+that needs a new unit once every unit is taken; a live stored token is still served, but its
+background refresh waits for a free unit, and a `fresh` or replacement call gives up its unit,
+so an outage on that call leaves nothing to fall back to.
 
 ### Transport security
 

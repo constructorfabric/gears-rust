@@ -315,6 +315,95 @@ async fn a_conditional_caller_joins_a_plain_load_and_issues_when_it_returns_the_
     assert_eq!(sent(&fake), vec![(false, None), (true, Some(1))]);
 }
 
+/// C-1: a plain load started during a 401 recovery could fetch the token
+/// being replaced (the plugin still serves it) and, being newer, store it
+/// over the replacement. An ordinary miss waits for the conditional load and
+/// looks again; it never sends a request of its own meanwhile.
+async fn ordinary_behind_a_conditional(
+    conditional_answer: Outcome,
+) -> (Arc<Fake>, Outcome, Outcome, Outcome) {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    // The plugin still serves tok-1 to plain requests; a conditional one
+    // gets `conditional_answer`.
+    fake.mock.on_exchange(move |req| {
+        if req.replace_if_token_sha256.is_some() {
+            conditional_answer.clone()
+        } else {
+            Ok(issued(1, SECONDS(300)))
+        }
+    });
+    let cache = Arc::new(cached(&fake, &AuthNClientOptions::default(), time));
+    assert!(
+        token(cache.exchange_client_credentials(ctx(), request()).await) == 1,
+        "the entry holds tok-1"
+    );
+
+    fake.hold();
+    let conditional = spawn_exchange(&cache, replacing("tok-1")).await;
+    let ordinary = spawn_exchange(&cache, request()).await;
+    assert_eq!(
+        fake.mock.exchange_call_count(),
+        2,
+        "the ordinary caller waits without a request of its own"
+    );
+    fake.release(1);
+    let (conditional, ordinary) = (conditional.await.unwrap(), ordinary.await.unwrap());
+    let next = cache.exchange_client_credentials(ctx(), request()).await;
+    assert_eq!(
+        fake.mock.exchange_call_count(),
+        2,
+        "no request after the recovery"
+    );
+    (fake, conditional, ordinary, next)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ordinary_miss_during_a_recovery_gets_the_replacement() {
+    let (_fake, conditional, ordinary, next) =
+        ordinary_behind_a_conditional(Ok(issued(2, SECONDS(300)))).await;
+    assert!(
+        token(conditional) == 2,
+        "the recovering caller gets the replacement"
+    );
+    assert!(
+        token(ordinary) == 2,
+        "the waiting caller gets the replacement"
+    );
+    assert!(
+        token(next) == 2,
+        "the replacement is stored, not the rejected token"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ordinary_miss_during_a_recovery_gets_its_rejection() {
+    let (_fake, conditional, ordinary, next) = ordinary_behind_a_conditional(Ok(
+        ClientCredentialsOutcome::Rejected(Rejection::new(RejectionReason::InvalidClient)),
+    ))
+    .await;
+    for outcome in [conditional, ordinary, next] {
+        assert!(
+            matches!(outcome, Ok(ClientCredentialsOutcome::Rejected(r)) if r.reason == RejectionReason::InvalidClient),
+            "the rejection holds for the window; the rejected token is not served again"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ordinary_miss_during_a_recovery_outage_gets_the_entry_back() {
+    let (_fake, conditional, ordinary, next) =
+        ordinary_behind_a_conditional(Err(CanonicalError::service_unavailable().create())).await;
+    assert!(
+        unavailable(&conditional),
+        "the recovering caller never gets the old token"
+    );
+    assert!(
+        token(ordinary) == 1,
+        "an outage puts the entry back for ordinary callers"
+    );
+    assert!(token(next) == 1, "the entry keeps serving");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_plain_fresh_caller_never_joins_a_conditional_load() {
     let (fake, time) = (Fake::new(), TestTime::start());
@@ -359,18 +448,18 @@ async fn an_error_backs_off_even_fresh_calls_and_answers_retry_after() {
         "nothing reached the resolver"
     );
 
-    // First backoff: 1s * (0.5 + 0.5 * 0.5), never below min_backoff = 1s.
-    tokio::time::advance(Duration::from_millis(900)).await;
+    // First backoff: within [1s, 2s], 1.5s at jitter 0.5.
+    tokio::time::advance(Duration::from_millis(1400)).await;
     drop(cache.exchange_client_credentials(ctx(), request()).await);
     assert_eq!(fake.mock.exchange_call_count(), 1, "at least min_backoff");
     tokio::time::advance(Duration::from_millis(200)).await;
     drop(cache.exchange_client_credentials(ctx(), request()).await);
     assert_eq!(fake.mock.exchange_call_count(), 2);
-    // Second backoff: 2s * 0.75 = 1.5s.
-    tokio::time::advance(SECONDS(1)).await;
+    // Second backoff: within [2s, 4s], 3s.
+    tokio::time::advance(Duration::from_millis(2800)).await;
     drop(cache.exchange_client_credentials(ctx(), request()).await);
     assert_eq!(fake.mock.exchange_call_count(), 2, "the backoff grew");
-    tokio::time::advance(Duration::from_millis(600)).await;
+    tokio::time::advance(Duration::from_millis(300)).await;
     drop(cache.exchange_client_credentials(ctx(), request()).await);
     assert_eq!(fake.mock.exchange_call_count(), 3);
 }
@@ -835,7 +924,7 @@ async fn an_unrelated_admission_keeps_the_failure_history() {
     });
     let cache = cached(&fake, &AuthNClientOptions::default(), time);
     drop(cache.exchange_client_credentials(ctx(), request()).await);
-    tokio::time::advance(Duration::from_millis(1100)).await;
+    tokio::time::advance(Duration::from_millis(1600)).await;
     drop(
         cache
             .exchange_client_credentials(ctx(), ClientCredentialsRequest::new("other", "secret"))
@@ -844,8 +933,8 @@ async fn an_unrelated_admission_keeps_the_failure_history() {
     drop(cache.exchange_client_credentials(ctx(), request()).await);
 
     let retry = cache.exchange_client_credentials(ctx(), request()).await;
-    // Second failure: 2s * 0.75 = 1.5s, rounded up.
-    assert_eq!(retry.unwrap_err().retry_after_seconds(), Some(2));
+    // Second failure: within [2s, 4s], 3s at jitter 0.5.
+    assert_eq!(retry.unwrap_err().retry_after_seconds(), Some(3));
 }
 
 /// F3-11 (reopened): the growth reaches `max_backoff` even from a
@@ -987,7 +1076,7 @@ async fn a_success_resets_the_backoff() {
     fake.mock.exchange_returns(fail());
     let cache = cached(&fake, &AuthNClientOptions::default(), time);
     drop(cache.exchange_client_credentials(ctx(), request()).await);
-    tokio::time::advance(Duration::from_millis(1100)).await;
+    tokio::time::advance(Duration::from_millis(1600)).await;
     fake.mock.exchange_returns(Ok(no_store(1)));
     assert!(
         token(cache.exchange_client_credentials(ctx(), request()).await) == 1,
@@ -996,31 +1085,35 @@ async fn a_success_resets_the_backoff() {
 
     fake.mock.exchange_returns(fail());
     drop(cache.exchange_client_credentials(ctx(), request()).await);
-    tokio::time::advance(Duration::from_millis(1100)).await;
+    tokio::time::advance(Duration::from_millis(1600)).await;
     drop(cache.exchange_client_credentials(ctx(), request()).await);
 
     assert_eq!(
         fake.mock.exchange_call_count(),
         4,
-        "back to min_backoff, not 1.5s"
+        "back to the first window (1.5s), not the second (3s)"
     );
 }
 
-/// Jitter keeps the backoff within [delay / 2, delay] and the refresh point
-/// within 70-80% of the stored lifetime.
+/// Jitter keeps the backoff within [delay, 2 * delay] (C-10: the first
+/// window too, so callers that failed together retry apart) and the refresh
+/// point within 70-80% of the stored lifetime.
 #[tokio::test(start_paused = true)]
 async fn jitter_bounds_the_backoff_and_the_refresh_point() {
-    for (jitter, retry_after) in [(0.0, 1), (0.999, 2)] {
+    for (jitter, first, second) in [(0.0, 1, 2), (0.999, 2, 4)] {
         let (fake, time) = (Fake::new(), TestTime::start());
         fake.mock
             .exchange_returns(Err(CanonicalError::service_unavailable().create()));
         let cache = cached_with_jitter(&fake, &AuthNClientOptions::default(), time, jitter);
         drop(cache.exchange_client_credentials(ctx(), request()).await);
+        // First failure: within [1s, 2s].
+        let retry = cache.exchange_client_credentials(ctx(), request()).await;
+        assert_eq!(retry.unwrap_err().retry_after_seconds(), Some(first));
         tokio::time::advance(SECONDS(5)).await;
         drop(cache.exchange_client_credentials(ctx(), request()).await);
-        // Second failure: 2s * (0.5 + 0.5 * jitter).
+        // Second failure: within [2s, 4s].
         let retry = cache.exchange_client_credentials(ctx(), request()).await;
-        assert_eq!(retry.unwrap_err().retry_after_seconds(), Some(retry_after));
+        assert_eq!(retry.unwrap_err().retry_after_seconds(), Some(second));
     }
     // Lifetime 300s: the refresh point is at 210s (jitter 0) .. 240s (jitter 1).
     for (jitter, quiet, refreshes) in [(0.0, 209, 211), (0.999, 239, 241)] {
@@ -1278,6 +1371,194 @@ fn parked<F: std::future::Future>(call: F) -> std::pin::Pin<Box<F>> {
     call
 }
 
+/// R-1: an ordinary caller that waited for a conditional load only to look
+/// again never takes that load's delivery: when it resumes after the
+/// replacement expired and a newer token was stored, it gets the newer one.
+#[tokio::test(start_paused = true)]
+async fn a_stepping_waiter_ignores_the_expired_delivery_it_waited_on() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock.on_exchange(|req| {
+        Ok(if req.replace_if_token_sha256.is_some() {
+            issued(2, SECONDS(60))
+        } else if req.fresh {
+            issued(3, SECONDS(300))
+        } else {
+            issued(1, SECONDS(300))
+        })
+    });
+    let cache = Arc::new(cached(&fake, &AuthNClientOptions::default(), time));
+    assert!(
+        token(cache.exchange_client_credentials(ctx(), request()).await) == 1,
+        "the entry holds tok-1"
+    );
+
+    fake.hold();
+    let conditional = spawn_exchange(&cache, replacing("tok-1")).await;
+    let ordinary = parked(cache.exchange_client_credentials(ctx(), request()));
+    fake.release(1);
+    assert!(token(conditional.await.unwrap()) == 2, "the replacement");
+    fake.release(1);
+    let forced = cache
+        .exchange_client_credentials(ctx(), request().with_fresh(true))
+        .await;
+    assert!(token(forced) == 3, "a newer token is stored");
+    tokio::time::advance(SECONDS(61)).await;
+
+    assert!(
+        token(ordinary.await) == 3,
+        "the waiter looks again instead of failing on the expired replacement"
+    );
+    assert_eq!(fake.mock.exchange_call_count(), 3, "no request of its own");
+}
+
+/// C-16: an issued but empty token is a failed load, never stored and so
+/// never offered by the conditional shortcut.
+#[tokio::test(start_paused = true)]
+async fn an_empty_issued_token_is_a_failed_load() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock.on_exchange(|_| {
+        Ok(ClientCredentialsOutcome::Issued(
+            ClientCredentialsResult::new(identity(1), CachePolicy::MaxAge(SECONDS(300)))
+                .with_access_token(""),
+        ))
+    });
+    let cache = cached(&fake, &AuthNClientOptions::default(), time);
+    for req in [request(), replacing("tok-1")] {
+        assert!(
+            matches!(
+                cache.exchange_client_credentials(ctx(), req).await,
+                Err(CanonicalError::Internal { .. } | CanonicalError::ServiceUnavailable { .. })
+            ),
+            "never an issued empty token"
+        );
+    }
+    assert_eq!(
+        fake.mock.exchange_call_count(),
+        1,
+        "the second call is in backoff"
+    );
+}
+
+/// C-3: a token with 2s left when the call started, answered after 3s while
+/// the wall clock was set back meanwhile, is not delivered. Cached and bypass.
+#[tokio::test(start_paused = true)]
+async fn a_wall_rewind_during_the_call_does_not_revive_an_expired_token() {
+    for max_ttl in ["1h", "0s"] {
+        let (fake, time) = (Fake::new(), TestTime::start());
+        fake.mock.exchange_returns(Ok(issued(1, SECONDS(2))));
+        fake.hold();
+        let cache = Arc::new(cached(
+            &fake,
+            &options(&json!({ "max_ttl": max_ttl })),
+            time,
+        ));
+        let call = spawn_exchange(&cache, request()).await;
+        tokio::time::advance(SECONDS(3)).await;
+        time.rewind(SECONDS(10));
+        fake.release(1);
+
+        assert!(
+            unavailable(&call.await.unwrap()),
+            "max_ttl {max_ttl}: an expired token is never delivered"
+        );
+    }
+}
+
+/// C-9: an entry that ended (here by a wall jump) is retired before its unit
+/// goes to another key, so setting the wall clock back cannot revive it and
+/// put two live entries under a one-unit budget.
+#[tokio::test(start_paused = true)]
+async fn an_ended_entry_stays_ended_after_its_unit_was_reused() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    issuing(&fake, SECONDS(300));
+    let cache = cached(&fake, &options(&json!({ "max_entries": 1 })), time);
+    assert!(
+        token(cache.exchange_client_credentials(ctx(), request()).await) == 1,
+        "the entry holds tok-1"
+    );
+
+    time.jump(SECONDS(400));
+    let other = cache
+        .exchange_client_credentials(ctx(), ClientCredentialsRequest::new("other", "secret"))
+        .await;
+    assert!(
+        token(other) == 2,
+        "the ended entry's unit admits another key"
+    );
+    time.rewind(SECONDS(400));
+
+    let again = cache.exchange_client_credentials(ctx(), request()).await;
+    assert!(
+        unavailable(&again),
+        "tok-1 is not revived; the budget is taken by the other key"
+    );
+    assert_eq!(fake.mock.exchange_call_count(), 2);
+}
+
+/// C-10: the backoff window runs on the monotonic clock only; a wall-clock
+/// jump does not end it early.
+#[tokio::test(start_paused = true)]
+async fn a_wall_jump_does_not_end_the_backoff() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock
+        .exchange_returns(Err(CanonicalError::service_unavailable().create()));
+    let cache = cached(
+        &fake,
+        &options(&json!({ "min_backoff": "30s", "max_backoff": "60s" })),
+        time,
+    );
+    drop(cache.exchange_client_credentials(ctx(), request()).await);
+    time.jump(SECONDS(3600));
+    let held = cache.exchange_client_credentials(ctx(), request()).await;
+    assert!(
+        held.unwrap_err()
+            .retry_after_seconds()
+            .is_some_and(|s| s >= 30),
+        "still inside the window"
+    );
+    assert_eq!(
+        fake.mock.exchange_call_count(),
+        1,
+        "no call during the window"
+    );
+}
+
+/// R-7: an expiry observed by a miss that joins a running load is final too:
+/// a wall clock set back afterwards does not let the next caller be served
+/// the ended entry.
+#[tokio::test(start_paused = true)]
+async fn an_expiry_observed_by_a_joining_miss_is_final() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    issuing(&fake, SECONDS(330));
+    let cache = Arc::new(cached(&fake, &AuthNClientOptions::default(), time));
+    assert!(
+        token(cache.exchange_client_credentials(ctx(), request()).await) == 1,
+        "the entry holds tok-1"
+    );
+    fake.hold();
+    tokio::time::advance(SECONDS(230)).await;
+    assert!(
+        token(cache.exchange_client_credentials(ctx(), request()).await) == 1,
+        "the call that starts the (held) refresh"
+    );
+
+    time.jump(SECONDS(400));
+    let first = parked(cache.exchange_client_credentials(ctx(), request()));
+    time.rewind(SECONDS(400));
+    let second = parked(cache.exchange_client_credentials(ctx(), request()));
+    fake.release(1);
+
+    assert!(
+        token(first.await) == 2,
+        "the refresh answers the first miss"
+    );
+    assert!(
+        token(second.await) == 2,
+        "and the second: tok-1 stays ended"
+    );
+    assert_eq!(fake.mock.exchange_call_count(), 2);
+}
+
 /// A `NoStore` credential that expires `in_` from now.
 fn expiring_no_store(time: TestTime, in_: Duration) -> ClientCredentialsOutcome {
     ClientCredentialsOutcome::Issued(ClientCredentialsResult::new(
@@ -1409,7 +1690,7 @@ async fn an_issuance_expired_at_publication_keeps_no_pending_unit() {
     settle().await;
     assert_eq!(used_units(&cache), 1, "the backoff record only");
 
-    tokio::time::advance(Duration::from_millis(1100)).await;
+    tokio::time::advance(Duration::from_millis(1600)).await;
     let other = cache
         .exchange_client_credentials(ctx(), ClientCredentialsRequest::new("other", "secret"))
         .await;

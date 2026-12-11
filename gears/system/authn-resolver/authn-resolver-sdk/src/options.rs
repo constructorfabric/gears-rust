@@ -47,13 +47,14 @@ pub struct CacheSettings {
     reason = "the names are the documented config keys (SDK README, Options)"
 )]
 pub struct InboundCacheSettings {
-    /// Freshness ceiling; `0` = do not cache. Default 300s (the plugin
-    /// ceiling: in practice the plugin decides).
+    /// Freshness ceiling; `0` = do not cache, which also turns off the
+    /// sharing of concurrent calls and [`max_in_flight`](Self::max_in_flight).
+    /// Default 300s (the plugin ceiling: in practice the plugin decides).
     #[serde(with = "humantime_serde")]
     pub max_ttl: Duration,
     /// Stored entries, `1..=100_000`. Default 10 000.
     pub max_entries: usize,
-    /// Concurrent validations, `1..=4096`. Default 256.
+    /// Concurrent validations, `1..=4096`, while the cache is on. Default 256.
     pub max_in_flight: usize,
 }
 

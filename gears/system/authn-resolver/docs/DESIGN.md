@@ -639,7 +639,9 @@ load never resurrects an entry.
   from the one it sent is returned without a load. Otherwise it joins a running forced, ordinary or background load,
   or a conditional load with the same digest. If that load returns no bearer, the bearer it asked to replace, or a
   result that cannot be reused, it starts a conditional load of its own. A call that cannot settle in four such steps
-  ends with `ServiceUnavailable`. An unconditional caller never joins a conditional load. The result of a conditional
+  ends with `ServiceUnavailable`. An unconditional caller never takes the result of a conditional load: an ordinary
+  miss behind one waits for it to settle and looks again, because a plain load started meanwhile could fetch the token
+  being replaced and store it over the replacement; a `fresh` caller starts a forced load. The result of a conditional
   load is delivered as it is, even when the IdP returned the same bytes: the caller compares the bearer, which
   `ServiceCredentials` does, reporting `StillRejected`.
 - **No progress.** A background load may return the same bearer, or a token whose reuse deadline is not later than the
@@ -649,10 +651,14 @@ load never resurrects an entry.
 **Limits.** Inbound: `max_entries` bounds stored entries and `max_in_flight` bounds loads; with the store full a new key
 is still loaded and delivered without storing, and only an exhausted load limit answers `ServiceUnavailable`. S2S: one
 budget covers entries, loads and backoff records; when it is exhausted a call that needs a new unit gets
-`ServiceUnavailable`, while a live entry is still served.
+`ServiceUnavailable`, while a live entry is still served. Two consequences of a full budget are accepted: a background
+refresh waits (the entry serves until its reuse ends, then the key needs a unit like any miss), and a forced or
+conditional load takes the unit of the entry it set aside, so an outage on that load leaves no entry to fall back to.
 
-**Switches and timeouts.** `max_ttl = 0` turns that cache off: inbound stores nothing; S2S passes every call through, and
-a conditional call keeps its digest, so the plugin still applies compare-and-refresh. Every S2S load is bounded by
+**Switches and timeouts.** `max_ttl = 0` turns that cache off entirely: inbound stores nothing and also neither shares
+concurrent calls of one token nor applies `max_in_flight`; S2S passes every call through, and a conditional call keeps
+its digest (sent with `fresh = true`, which the digest takes precedence over), so the plugin still applies
+compare-and-refresh. Every S2S load is bounded by
 `acquisition_timeout`; past it the answer is `ServiceUnavailable`. A consumer's shorter transport deadline surfaces as
 `DeadlineExceeded`; the cache treats the two alike.
 
@@ -663,8 +669,12 @@ depends on the failure:
   the entry a forced or conditional load had set aside;
 - a rejection, on any kind of load, and any other error retire it.
 
-After either, the key enters a backoff window (the PRD's retry delay): a jittered exponential delay from `min_backoff`
-to `max_backoff`. Inside the window no call for that key reaches the resolver:
+After either, the key enters a backoff window (the PRD's retry delay): an exponential delay from `min_backoff` to
+`max_backoff`. Each window is drawn from `[upper / 2, upper]` with `upper = min(2 × delay, max_backoff)`, never below
+`min_backoff`: `[delay, 2 × delay]` until the cap, then `[max_backoff / 2, max_backoff]` (with the defaults, 30–60 s),
+and a fixed delay when the two settings are equal. Callers that failed together so retry apart from the first failure
+on. The window is measured on the monotonic clock. Inside the window no call for that key reaches the
+resolver:
 
 - an ordinary caller is served the live entry, when one was kept;
 - every other caller gets the last failure without a load: the same `Rejected`, or, for any error, `ServiceUnavailable`
@@ -730,6 +740,12 @@ With a caching plugin, the consumers of one resolver replica cause about one IdP
 This holds while the replica's replacement stays current and reusable. It is not a bound: an IdP that returns the same
 bytes, an ambiguous IdP response, eviction or a restart can add issuances. There is no fleet-wide bound: each replica
 has its own plugin cache, and a replica holding an older live token answers a conditional request with its own.
+
+The wire carries no reason for a replacement: the SDK sends a scheduled renewal with `fresh = false` and a recovery
+after a downstream `401` with `fresh = true`, and the plugin applies the same digest rule to both. While it issues the
+replacement, it still answers plain requests (from other consumers) with the token being replaced. Within one SDK
+cache, an ordinary miss waits for a running recovery (section 4.1); an ordinary hit during a background renewal is
+served the live entry at once.
 
 ### 4.4 Testing approach
 
