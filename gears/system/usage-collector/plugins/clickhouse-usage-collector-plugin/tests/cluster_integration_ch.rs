@@ -1036,21 +1036,15 @@ async fn ch_cluster_starts_with_a_node_down() {
 // ── `Gear::init` on a real cluster ───────────────────────────────────────────
 
 mod gear_init {
-    use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
 
-    use async_trait::async_trait;
     use serde_json::json;
     use tokio_util::sync::CancellationToken;
     use toolkit::client_hub::ClientScope;
     use toolkit::gts::PluginV1;
+    use toolkit::gts_publication::GtsPublicationCapability as _;
     use toolkit::{ClientHub, ConfigProvider, Gear, GearCtx};
-    use toolkit_canonical_errors::CanonicalError;
-    use types_registry_sdk::{
-        GtsInstance, GtsTypeSchema, InstanceQuery, RegisterResult, TypeSchemaQuery,
-        TypesRegistryClient,
-    };
     use usage_collector_sdk::{UsageCollectorPluginSpecV1, UsageCollectorPluginV1};
     use uuid::Uuid;
 
@@ -1067,92 +1061,10 @@ mod gear_init {
         }
     }
 
-    /// Accepts every registration; `init` calls nothing else.
-    struct RegistryStub;
-
-    #[async_trait]
-    impl TypesRegistryClient for RegistryStub {
-        async fn register(
-            &self,
-            entities: Vec<serde_json::Value>,
-        ) -> Result<Vec<RegisterResult>, CanonicalError> {
-            Ok(entities
-                .iter()
-                .map(|e| RegisterResult::Ok {
-                    gts_id: e["id"].as_str().unwrap_or_default().to_owned(),
-                })
-                .collect())
-        }
-        async fn register_type_schemas(
-            &self,
-            _type_schemas: Vec<serde_json::Value>,
-        ) -> Result<Vec<RegisterResult>, CanonicalError> {
-            unreachable!()
-        }
-        async fn get_type_schema(&self, _type_id: &str) -> Result<GtsTypeSchema, CanonicalError> {
-            unreachable!()
-        }
-        async fn get_type_schema_by_uuid(
-            &self,
-            _type_uuid: Uuid,
-        ) -> Result<GtsTypeSchema, CanonicalError> {
-            unreachable!()
-        }
-        async fn get_type_schemas(
-            &self,
-            _type_ids: Vec<String>,
-        ) -> HashMap<String, Result<GtsTypeSchema, CanonicalError>> {
-            unreachable!()
-        }
-        async fn get_type_schemas_by_uuid(
-            &self,
-            _type_uuids: Vec<Uuid>,
-        ) -> HashMap<Uuid, Result<GtsTypeSchema, CanonicalError>> {
-            unreachable!()
-        }
-        async fn list_type_schemas(
-            &self,
-            _query: TypeSchemaQuery,
-        ) -> Result<Vec<GtsTypeSchema>, CanonicalError> {
-            unreachable!()
-        }
-        async fn register_instances(
-            &self,
-            _instances: Vec<serde_json::Value>,
-        ) -> Result<Vec<RegisterResult>, CanonicalError> {
-            unreachable!()
-        }
-        async fn get_instance(&self, _id: &str) -> Result<GtsInstance, CanonicalError> {
-            unreachable!()
-        }
-        async fn get_instance_by_uuid(&self, _uuid: Uuid) -> Result<GtsInstance, CanonicalError> {
-            unreachable!()
-        }
-        async fn get_instances(
-            &self,
-            _ids: Vec<String>,
-        ) -> HashMap<String, Result<GtsInstance, CanonicalError>> {
-            unreachable!()
-        }
-        async fn get_instances_by_uuid(
-            &self,
-            _uuids: Vec<Uuid>,
-        ) -> HashMap<Uuid, Result<GtsInstance, CanonicalError>> {
-            unreachable!()
-        }
-        async fn list_instances(
-            &self,
-            _query: InstanceQuery,
-        ) -> Result<Vec<GtsInstance>, CanonicalError> {
-            unreachable!()
-        }
-    }
-
     /// Run `Gear::init` against `cluster` with the plugin managing the schema
     /// under `retention_secs`; returns the hub it registered into.
     async fn init(cluster: &Cluster, retention_secs: u64) -> anyhow::Result<Arc<ClientHub>> {
         let hub = Arc::new(ClientHub::default());
-        hub.register::<dyn TypesRegistryClient>(Arc::new(RegistryStub));
         let config = json!({ "config": {
             "database_url": format!(
                 "http://default:{PASSWORD}@127.0.0.1:{}/{DATABASE}", cluster.port
@@ -1166,13 +1078,19 @@ mod gear_init {
                 "migration_statement_timeout_secs": 120,
             },
         }});
+        let config = Arc::new(StaticConfig(config));
+        // The manifest the runtime admits before `init`, from the same config.
+        let manifest = ClickHouseUsageCollectorPlugin
+            .descriptor()
+            .build_gts_manifest(config.as_ref())?;
         let ctx = GearCtx::new(
             "clickhouse-usage-collector-plugin",
             Uuid::from_u128(30),
-            Arc::new(StaticConfig(config)),
+            config,
             Arc::clone(&hub),
             CancellationToken::new(),
-        );
+        )
+        .with_gts_publication_manifest_for_test(Arc::new(manifest));
         drop(toolkit_security::tls::configured_provider().install_default());
         ClickHouseUsageCollectorPlugin.init(&ctx).await?;
         Ok(hub)

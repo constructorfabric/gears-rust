@@ -15,17 +15,26 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use authz_resolver_sdk::PolicyEnforcer;
 use futures::StreamExt;
 use futures::stream;
+use serde::Deserialize as _;
 use toolkit::client_hub::{ClientHub, ClientScope};
-use toolkit::plugins::{GtsPluginSelector, choose_plugin_instance};
+use toolkit::gts::PluginV1;
+use toolkit::plugins::{
+    ChoosePluginError, GtsPluginSelector, choose_plugin_instance,
+    choose_registered_plugin_instance, is_discovery_outage,
+};
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_macros::domain_model;
 use toolkit_odata::{CursorV1, ODataQuery, Page as ODataPage};
-use toolkit_security::SecurityContext;
+use toolkit_security::{PlatformSecurityContext, SecurityContext};
 use tracing::info;
-use types_registry_sdk::{InstanceQuery, TypesRegistryClient, TypesRegistryError};
+use types_registry_sdk::{
+    GtsIdPattern, ListEntitiesRequest, PlatformTypesRegistryApi, PlatformTypesRegistryApiExt,
+};
 use usage_collector_sdk::{
     AggregationResult, AggregationSpec, ConflictReason, CreateUsageRecord, MAX_AGGREGATION_BUCKETS,
     MetadataFilter, USAGE_TYPE_RESOURCE, UsageCollectorError, UsageCollectorPluginError,
@@ -86,6 +95,11 @@ const CATALOG_FANOUT_CONCURRENCY: usize = 8;
 /// `cpt-cf-usage-collector-algo-usage-emission-semantics-enforcement-on-ingest-v2`.
 const L1_LOOKUP_FANOUT_CONCURRENCY: usize = 8;
 
+/// Bounds a cold storage-plugin selection, including the single-flight lock
+/// wait and every catalogue page. Expiry returns a retryable
+/// `TypesRegistryUnavailable` without caching the selection.
+const DISCOVERY_BUDGET: Duration = Duration::from_secs(30);
+
 /// Best-effort deadline for the whole paginated `list_usage_types` read
 /// performed by the periodic `serve` gauge-refresh loop (see `crate::module`).
 /// The refresh runs off the gear's lifecycle loop, never on a caller's
@@ -93,7 +107,7 @@ const L1_LOOKUP_FANOUT_CONCURRENCY: usize = 8;
 /// plugin cannot stall any request. On timeout (or any error, undecodable
 /// cursor, or page-cap breach) the gauge keeps its prior value and is re-read
 /// on the next interval — losing a single refresh sample is harmless.
-const USAGE_TYPES_GAUGE_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const USAGE_TYPES_GAUGE_REFRESH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Page size requested per `list_usage_types` dispatch during a gauge refresh.
 /// Sized so realistic catalogs resolve in a single read; the cursor loop only
@@ -2020,8 +2034,8 @@ impl Service {
     /// Invoked on a fixed interval by the gear's `serve` lifecycle loop (see
     /// `crate::module`), NOT on the create/delete caller path — so a slow, hung,
     /// or failing plugin never touches a committed mutation. Both the plugin
-    /// resolve (whose cold path round-trips `types-registry` with no inner
-    /// timeout) and the paginated read run inside
+    /// resolve (whose cold path round-trips `types-registry` under the much
+    /// longer [`DISCOVERY_BUDGET`]) and the paginated read run inside
     /// [`USAGE_TYPES_GAUGE_REFRESH_TIMEOUT`]; on timeout, SPI error, an
     /// undecodable `next_cursor`, a page-cap breach, or an unbound plugin the
     /// gauge is left at its prior value — a failed refresh is a no-op, never a
@@ -2035,9 +2049,9 @@ impl Service {
     pub(crate) async fn refresh_usage_types_gauge(&self) {
         let counted = tokio::time::timeout(USAGE_TYPES_GAUGE_REFRESH_TIMEOUT, async {
             // Resolve the plugin inside the bounded region: `get_plugin`'s cold
-            // path runs `resolve_plugin` → `registry.list_instances()` with no
-            // inner timeout, so a hung/slow types-registry resolve is covered
-            // here rather than stalling the refresh loop. An unbound plugin
+            // path runs `resolve_plugin` → `registry.list_instances()` under the
+            // much longer discovery budget, so a hung/slow types-registry
+            // resolve is cut here rather than stalling the refresh loop. An unbound plugin
             // (lazy binding not yet resolved) is a best-effort no-op.
             let Ok(plugin) = self.get_plugin().await else {
                 return None;
@@ -2103,12 +2117,17 @@ impl Service {
     ///
     /// # Errors
     ///
-    /// Returns [`DomainError::TypesRegistryUnavailable`] when the registry call
-    /// fails (the selector stays uncached so the next dispatch retries),
-    /// [`DomainError::PluginNotFound`] when no instance matches the configured
-    /// vendor, [`DomainError::InvalidPluginInstance`] on malformed instance
-    /// content, and [`DomainError::PluginUnavailable`] when the scoped client is
-    /// not registered under the resolved scope.
+    /// Returns [`DomainError::TypesRegistryUnavailable`] when the registry is
+    /// unavailable or discovery exceeds [`DISCOVERY_BUDGET`],
+    /// [`DomainError::Internal`] on any other registry failure (for example a
+    /// refused platform credential or a malformed page),
+    /// [`DomainError::PluginNotFound`] when no valid instance of the configured
+    /// vendor is listed, [`DomainError::PluginUnavailable`] when one is listed
+    /// but no instance of the vendor is bound in this process (or the resolved
+    /// instance's client is no longer registered), and
+    /// [`DomainError::InvalidPluginInstance`] when a bound instance is listed
+    /// without content or with content that does not decode. No failure is
+    /// cached: the next dispatch reads the registry again.
     // @cpt-flow:cpt-cf-usage-collector-flow-foundation-plugin-host-binding:p1
     // @cpt-algo:cpt-cf-usage-collector-algo-foundation-plugin-host-binding:p2
     // @cpt-dod:cpt-cf-usage-collector-dod-foundation-fr-pluggable-storage:p1
@@ -2131,7 +2150,15 @@ impl Service {
         // @cpt-begin:cpt-cf-usage-collector-algo-foundation-plugin-host-binding:p2:inst-algo-binding-cache-instance-id
         // @cpt-begin:cpt-cf-usage-collector-flow-foundation-plugin-host-binding:p1:inst-binding-warm-path
         // @cpt-begin:cpt-cf-usage-collector-algo-foundation-plugin-host-binding:p2:inst-algo-binding-warm-path
-        let instance_id = match self.selector.get_or_init(|| self.resolve_plugin()).await {
+        let instance_id = match self
+            .selector
+            .get_or_init_with_timeout(
+                DISCOVERY_BUDGET,
+                || self.resolve_plugin(),
+                DomainError::TypesRegistryUnavailable,
+            )
+            .await
+        {
             Ok(instance_id) => instance_id,
             // @cpt-end:cpt-cf-usage-collector-algo-foundation-plugin-host-binding:p2:inst-algo-binding-warm-path
             // @cpt-end:cpt-cf-usage-collector-flow-foundation-plugin-host-binding:p1:inst-binding-warm-path
@@ -2227,6 +2254,12 @@ impl Service {
     // @cpt-end:cpt-cf-usage-collector-algo-foundation-plugin-spi-dispatch-instrumentation:p1:inst-algo-plugin-dispatch-resolve
 
     /// Resolves the bound storage-plugin instance id from `types-registry`.
+    ///
+    /// The selection is process-wide and serves no particular caller, so it
+    /// reads on the platform plane. A shared registry also lists other hosts'
+    /// instances, so only the instances whose scoped client is bound in this
+    /// process are candidates. Every failure is returned without caching: the
+    /// next dispatch retries.
     // @cpt-begin:cpt-cf-usage-collector-flow-foundation-plugin-host-binding:p1:inst-binding-lazy-resolve
     // @cpt-begin:cpt-cf-usage-collector-algo-foundation-plugin-host-binding:p2:inst-algo-binding-resolve-plugin
     #[tracing::instrument(skip_all, fields(vendor = %self.vendor))]
@@ -2235,20 +2268,50 @@ impl Service {
 
         let registry = self
             .hub
-            .get::<dyn TypesRegistryClient>()
+            .get::<dyn PlatformTypesRegistryApi>()
             .map_err(|e| DomainError::TypesRegistryUnavailable(e.to_string()))?;
 
-        let plugin_type_id = UsageCollectorPluginSpecV1::gts_type_id().clone();
-
+        let plugin_type_id = UsageCollectorPluginSpecV1::gts_type_id();
+        let pattern = GtsIdPattern::try_new(plugin_type_id.as_ref())
+            .map_err(|e| DomainError::Internal(format!("plugin type pattern: {e}")))?;
         let instances = registry
-            .list_instances(InstanceQuery::new().with_pattern(format!("{plugin_type_id}*")))
+            .list_instances(
+                &PlatformSecurityContext::outbound_marker(),
+                ListEntitiesRequest::matching(pattern),
+            )
             .await
-            .map_err(TypesRegistryError::from)?;
+            .map_err(|e| registry_failure(&e))?;
+        let listed = || {
+            instances
+                .iter()
+                .map(|instance| (instance.id.as_ref(), instance.content.as_ref()))
+        };
 
-        let gts_id = choose_plugin_instance::<UsageCollectorPluginSpecV1>(
-            &self.vendor,
-            instances.iter().map(|e| (e.id.as_ref(), &e.object)),
-        )?;
+        let gts_id = match choose_registered_plugin_instance::<
+            UsageCollectorPluginSpecV1,
+            dyn UsageCollectorPluginV1,
+        >(&self.hub, &self.vendor, listed())
+        {
+            Ok(gts_id) => gts_id,
+            // A valid instance of the vendor exists but its client is not bound
+            // (yet): unavailable, not missing. Instances that do not decode may
+            // be another host's, so they are left out.
+            Err(ChoosePluginError::PluginNotFound { .. }) => {
+                let valid = listed().filter_map(|(id, content)| {
+                    let content = content?;
+                    PluginV1::<UsageCollectorPluginSpecV1>::deserialize(content)
+                        .is_ok_and(|plugin| plugin.id == id)
+                        .then_some((id, content))
+                });
+                let gts_id =
+                    choose_plugin_instance::<UsageCollectorPluginSpecV1>(&self.vendor, valid)?;
+                return Err(DomainError::PluginUnavailable {
+                    gts_id: Some(gts_id),
+                    reason: "client not registered yet".into(),
+                });
+            }
+            Err(e) => return Err(e.into()),
+        };
 
         info!(plugin_gts_id = %gts_id, "Selected usage-collector storage plugin instance");
 
@@ -2263,6 +2326,32 @@ impl Service {
         self.selector.reset().await
     }
 }
+
+/// Registry availability failures map to the retryable
+/// `TypesRegistryUnavailable` (503); malformed pages, credential refusals and
+/// contract faults are internal: a refusal of the platform credential is this
+/// gear's fault, not the caller's.
+#[allow(unknown_lints, de1302_error_from_to_string)]
+fn registry_failure(error: &CanonicalError) -> DomainError {
+    if is_discovery_outage(error) {
+        DomainError::TypesRegistryUnavailable(error.to_string())
+    } else {
+        // The diagnostic is what an operator needs, so it is logged here. The
+        // domain error carries a fixed detail: it reaches in-process SDK
+        // callers verbatim, and `UsageCollectorError::Internal` takes only
+        // pre-redacted text.
+        tracing::warn!(
+            error = %error,
+            diagnostic = error.diagnostic().unwrap_or_default(),
+            "usage-collector plugin discovery failed on a non-retryable registry error"
+        );
+        DomainError::Internal(DISCOVERY_FAILED_DETAIL.to_owned())
+    }
+}
+
+/// The fixed detail of a non-outage discovery failure: the registry's own text
+/// stays in the operator log.
+const DISCOVERY_FAILED_DETAIL: &str = "plugin discovery failed";
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

@@ -1,31 +1,36 @@
 //! Unit tests for the Plugin Host binding (`Service::get_plugin` /
-//! `resolve_plugin`), mirroring the credstore reference
-//! (`modules/credstore/credstore/src/domain/service_tests.rs`).
+//! `resolve_plugin`) over the platform catalogue (`MockTypesRegistry`).
 //!
 //! Coverage:
 //! - resolve + cache (warm call reuses the cached id; same scoped Arc) —
 //!   flow `inst-binding-lazy-resolve` / `inst-binding-return-handle`,
 //!   algo `inst-algo-binding-get-or-init` / `inst-algo-binding-return`.
-//! - registry-unavailable retries on the next call (no error caching) —
+//! - registry-unavailable retries on the next call (no error caching), the
+//!   discovery budget, and non-outage registry failures staying internal —
 //!   algo `inst-algo-binding-catch` / `inst-algo-binding-registry-unavailable`.
 //! - `PluginNotFound` on no-match / vendor mismatch —
 //!   algo `inst-algo-binding-plugin-not-found`.
-//! - `PluginUnavailable` when the scoped slot is empty —
+//! - only instances bound in this process are candidates; a valid instance of
+//!   the vendor with no bound client is `PluginUnavailable`, not cached, and
+//!   resolves once bound —
 //!   flow `inst-binding-try-get-scoped`, algo `inst-algo-binding-try-get-scoped`.
 //! - monotonic binding for the Service lifetime (`reset` exercised in tests only).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use authz_resolver_sdk::PolicyEnforcer;
 use toolkit::client_hub::{ClientHub, ClientScope};
-use types_registry_sdk::TypesRegistryClient;
-use types_registry_sdk::testing::{
-    MockTypesRegistryClient, internal as canonical_internal, make_test_instance,
-};
+use toolkit_canonical_errors::CanonicalError;
+use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
 use usage_collector_sdk::{UsageCollectorPluginSpecV1, UsageCollectorPluginV1};
 
 use super::*;
 use crate::domain::test_support::{MockPlugin, UnreachableResolver, enforcer_for};
+
+/// An error scope for the failures the fake registry answers with.
+#[toolkit_canonical_errors::resource_error(toolkit_gts::gts_id!("cf.core.types_registry.entity.v1~"))]
+struct Catalogue;
 
 /// Dummy enforcer for tests that never reach the PDP path
 /// (binding / plugin-host tests). An unreachable PDP transport never matters
@@ -42,49 +47,59 @@ fn empty_hub() -> Arc<ClientHub> {
 
 /// Build the GTS instance ID string for a usage-collector storage-plugin test
 /// instance: schema prefix + a 5-token instance suffix.
-fn test_instance_id() -> String {
+fn instance_id(name: &str) -> String {
     format!(
-        "{}test.usage_collector.mock.instance.v1",
+        "{}test.usage_collector.{name}.instance.v1",
         UsageCollectorPluginSpecV1::gts_type_id()
     )
 }
 
+fn test_instance_id() -> String {
+    instance_id("mock")
+}
+
 /// JSON content for a `PluginV1<UsageCollectorPluginSpecV1>` instance that
 /// `choose_plugin_instance` can successfully parse.
-fn plugin_content(gts_id: &str, vendor: &str) -> serde_json::Value {
+fn plugin_content(gts_id: &str, vendor: &str, priority: i16) -> serde_json::Value {
     serde_json::json!({
         "id": gts_id,
         "vendor": vendor,
-        "priority": 0,
+        "priority": priority,
         "properties": {}
     })
 }
 
-/// Wires a counting `MockTypesRegistryClient` and a scoped plugin into a
-/// `ClientHub`. Returns `(hub, registry_arc)` so tests can inspect
-/// `list_instance_calls()`.
-fn hub_with_counting_registry_and_plugin(
-    instance_id: &str,
-    vendor: &str,
-    plugin: Arc<dyn UsageCollectorPluginV1>,
-) -> (Arc<ClientHub>, Arc<MockTypesRegistryClient>) {
+/// A hub with `registry` installed as its platform and tenant clients.
+fn hub_with(registry: &Arc<MockTypesRegistry>) -> Arc<ClientHub> {
     let hub = Arc::new(ClientHub::default());
+    registry.install(&hub);
+    hub
+}
 
-    let instance = make_test_instance(instance_id, plugin_content(instance_id, vendor));
-    let registry = Arc::new(MockTypesRegistryClient::new().with_instances([instance]));
-    hub.register::<dyn TypesRegistryClient>(registry.clone() as Arc<dyn TypesRegistryClient>);
+/// Publishes a valid instance `id` of `vendor` at `priority` in `registry`.
+fn publish(registry: &MockTypesRegistry, id: &str, vendor: &str, priority: i16) {
+    registry.seed(id, plugin_content(id, vendor, priority));
+}
 
-    hub.register_scoped::<dyn UsageCollectorPluginV1>(ClientScope::gts_id(instance_id), plugin);
+/// Binds `plugin` as the scoped client of instance `id`.
+fn bind(hub: &ClientHub, id: &str, plugin: Arc<dyn UsageCollectorPluginV1>) {
+    hub.register_scoped::<dyn UsageCollectorPluginV1>(ClientScope::gts_id(id), plugin);
+}
 
+/// A registry advertising one bound `constructorfabric` instance.
+fn registry_with_bound_plugin(
+    plugin: Arc<dyn UsageCollectorPluginV1>,
+) -> (Arc<ClientHub>, Arc<MockTypesRegistry>) {
+    let registry = Arc::new(MockTypesRegistry::new());
+    let hub = hub_with(&registry);
+    let id = test_instance_id();
+    publish(&registry, &id, "constructorfabric", 0);
+    bind(&hub, &id, plugin);
     (hub, registry)
 }
 
-fn hub_with_registry_and_plugin(
-    instance_id: &str,
-    vendor: &str,
-    plugin: Arc<dyn UsageCollectorPluginV1>,
-) -> Arc<ClientHub> {
-    hub_with_counting_registry_and_plugin(instance_id, vendor, plugin).0
+fn service(hub: Arc<ClientHub>) -> Service {
+    Service::new(hub, "constructorfabric".into(), dummy_enforcer())
 }
 
 // ── resolve + cache ───────────────────────────────────────────────────────
@@ -96,18 +111,21 @@ fn hub_with_registry_and_plugin(
 // scoped Arc.
 #[tokio::test]
 async fn get_plugin_resolves_then_caches_resolved_instance() {
-    let instance_id = test_instance_id();
-    let (hub, registry) =
-        hub_with_counting_registry_and_plugin(&instance_id, "constructorfabric", MockPlugin::arc());
+    let (hub, registry) = registry_with_bound_plugin(MockPlugin::arc());
 
-    let svc = Service::new(hub, "constructorfabric".into(), dummy_enforcer());
+    let svc = service(hub);
     let p1 = svc.get_plugin().await.unwrap();
     let p2 = svc.get_plugin().await.unwrap();
 
     assert_eq!(
-        registry.list_instance_calls(),
+        registry.calls(Call::List),
         1,
         "resolve_plugin must run exactly once; the warm call must use the cached id"
+    );
+    assert_eq!(
+        registry.platform_calls(Call::List),
+        1,
+        "the process-wide selection serves no caller: it reads on the platform plane"
     );
     assert!(
         Arc::ptr_eq(&p1, &p2),
@@ -118,16 +136,18 @@ async fn get_plugin_resolves_then_caches_resolved_instance() {
 // ── registry-unavailable retry (no error caching) ──────────────────────────
 
 // Covers algo `inst-algo-binding-catch` / `inst-algo-binding-registry-unavailable`:
-// a failing registry surfaces `TypesRegistryUnavailable`, the selector cache
-// stays empty, and the NEXT dispatch retries (proven by list_instance_calls == 2).
+// an unavailable registry surfaces `TypesRegistryUnavailable`, the selector
+// cache stays empty, and the NEXT dispatch retries.
 #[tokio::test]
 async fn get_plugin_retries_resolution_on_each_call_when_registry_fails() {
-    let hub = Arc::new(ClientHub::default());
-    let registry =
-        Arc::new(MockTypesRegistryClient::new().with_list_error(canonical_internal("unavailable")));
-    hub.register::<dyn TypesRegistryClient>(registry.clone() as Arc<dyn TypesRegistryClient>);
+    let (hub, registry) = registry_with_bound_plugin(MockPlugin::arc());
+    registry.inject(
+        Fault::on(Call::List)
+            .first(2)
+            .fail(CanonicalError::service_unavailable().create()),
+    );
 
-    let svc = Service::new(hub, "constructorfabric".into(), dummy_enforcer());
+    let svc = service(hub);
 
     let err = svc.get_plugin().await.err().expect("expected Err");
     assert!(
@@ -135,21 +155,75 @@ async fn get_plugin_retries_resolution_on_each_call_when_registry_fails() {
         "expected TypesRegistryUnavailable, got: {err:?}"
     );
     assert!(svc.get_plugin().await.is_err());
-
     assert_eq!(
-        registry.list_instance_calls(),
+        registry.calls(Call::List),
         2,
         "the selector must not cache errors; each dispatch must re-attempt resolution"
     );
+
+    svc.get_plugin()
+        .await
+        .expect("the registry recovered: the next dispatch resolves");
+}
+
+// Only an availability failure of the registry is a retryable outage;
+// anything else it answers — a refusal of the platform credential, a corrupt
+// page — is this gear's fault and stays internal.
+#[tokio::test]
+async fn registry_failures_are_outages_only_when_retryable() {
+    let refused = Catalogue::permission_denied()
+        .with_reason("PLATFORM_CREDENTIAL_REFUSED")
+        .create();
+    for (error, outage) in [
+        (CanonicalError::service_unavailable().create(), true),
+        (refused, false),
+        (CanonicalError::internal("corrupt page").create(), false),
+    ] {
+        let (hub, registry) = registry_with_bound_plugin(MockPlugin::arc());
+        registry.inject(Fault::on(Call::List).fail(error.clone()));
+
+        let result = service(hub).get_plugin().await.err();
+        if outage {
+            assert!(
+                matches!(result, Some(DomainError::TypesRegistryUnavailable(_))),
+                "{error:?} -> {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(&result, Some(DomainError::Internal(d)) if d == DISCOVERY_FAILED_DETAIL),
+                "{error:?} -> {result:?}"
+            );
+        }
+    }
+}
+
+/// The service applies its discovery budget and maps expiry to a retryable
+/// registry outage.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_registry_fails_the_selection_at_the_discovery_budget() {
+    let (hub, registry) = registry_with_bound_plugin(MockPlugin::arc());
+    registry.inject(Fault::on(Call::List).delay(Duration::from_secs(3600)));
+    let started = tokio::time::Instant::now();
+
+    let result = service(hub).get_plugin().await;
+
+    assert_eq!(started.elapsed(), DISCOVERY_BUDGET);
+    assert!(matches!(
+        result,
+        Err(DomainError::TypesRegistryUnavailable(_))
+    ));
 }
 
 // Covers algo `inst-algo-binding-registry-unavailable` for the missing-registry
-// case: an empty hub (no registered TypesRegistryClient) surfaces
+// case: an empty hub (no registered `PlatformTypesRegistryApi`) surfaces
 // `TypesRegistryUnavailable` from the explicit hub.get map_err.
 #[tokio::test]
 async fn get_plugin_returns_registry_unavailable_when_hub_empty() {
-    let svc = Service::new(empty_hub(), "constructorfabric".into(), dummy_enforcer());
-    let err = svc.get_plugin().await.err().expect("expected Err");
+    let err = service(empty_hub())
+        .get_plugin()
+        .await
+        .err()
+        .expect("expected Err");
     assert!(
         matches!(err, DomainError::TypesRegistryUnavailable(_)),
         "expected TypesRegistryUnavailable, got: {err:?}"
@@ -159,85 +233,127 @@ async fn get_plugin_returns_registry_unavailable_when_hub_empty() {
 // ── PluginNotFound ─────────────────────────────────────────────────────────
 
 // Covers algo `inst-algo-binding-plugin-not-found`: no registered instances ->
-// `choose_plugin_instance` finds no match -> `PluginNotFound`.
+// no match -> `PluginNotFound`.
 #[tokio::test]
 async fn get_plugin_returns_plugin_not_found_when_no_instances() {
-    let hub = Arc::new(ClientHub::default());
-    let registry: Arc<dyn TypesRegistryClient> = Arc::new(MockTypesRegistryClient::new());
-    hub.register::<dyn TypesRegistryClient>(registry);
-
-    let svc = Service::new(hub, "constructorfabric".into(), dummy_enforcer());
-    let err = svc.get_plugin().await.err().expect("expected Err");
+    let registry = Arc::new(MockTypesRegistry::new());
+    let err = service(hub_with(&registry))
+        .get_plugin()
+        .await
+        .err()
+        .expect("expected Err");
     assert!(
         matches!(err, DomainError::PluginNotFound { .. }),
         "expected PluginNotFound, got: {err:?}"
     );
 }
 
-// Covers algo `inst-algo-binding-plugin-not-found`: an instance exists but the
-// vendor does not match the configured vendor -> `PluginNotFound`.
+// Covers algo `inst-algo-binding-plugin-not-found`: an instance exists and is
+// bound, but the vendor does not match the configured vendor ->
+// `PluginNotFound`.
 #[tokio::test]
 async fn get_plugin_returns_plugin_not_found_when_vendor_mismatch() {
-    let instance_id = test_instance_id();
-    let hub = Arc::new(ClientHub::default());
-    let instance = make_test_instance(&instance_id, plugin_content(&instance_id, "other-vendor"));
-    let registry: Arc<dyn TypesRegistryClient> =
-        Arc::new(MockTypesRegistryClient::new().with_instances([instance]));
-    hub.register::<dyn TypesRegistryClient>(registry);
+    let registry = Arc::new(MockTypesRegistry::new());
+    let hub = hub_with(&registry);
+    let id = test_instance_id();
+    publish(&registry, &id, "other-vendor", 0);
+    bind(&hub, &id, MockPlugin::arc());
 
-    let svc = Service::new(hub, "constructorfabric".into(), dummy_enforcer());
-    let err = svc.get_plugin().await.err().expect("expected Err");
+    let err = service(hub).get_plugin().await.err().expect("expected Err");
     assert!(
         matches!(err, DomainError::PluginNotFound { .. }),
         "expected PluginNotFound, got: {err:?}"
     );
 }
 
-// Covers algo `inst-algo-binding-resolve-plugin` malformed-content path:
-// `choose_plugin_instance` fails to deserialize -> `InvalidPluginInstance`.
+// Covers algo `inst-algo-binding-resolve-plugin` malformed-content path: a
+// bound instance whose content does not decode -> `InvalidPluginInstance`.
 #[tokio::test]
-async fn get_plugin_returns_invalid_when_content_malformed() {
-    let instance_id = test_instance_id();
-    let hub = Arc::new(ClientHub::default());
-    let instance = make_test_instance(
-        &instance_id,
-        serde_json::json!({ "not": "valid-plugin-content" }),
-    );
-    let registry: Arc<dyn TypesRegistryClient> =
-        Arc::new(MockTypesRegistryClient::new().with_instances([instance]));
-    hub.register::<dyn TypesRegistryClient>(registry);
+async fn get_plugin_returns_invalid_when_bound_content_malformed() {
+    let registry = Arc::new(MockTypesRegistry::new());
+    let hub = hub_with(&registry);
+    let id = test_instance_id();
+    registry.seed(&id, serde_json::json!({ "not": "valid-plugin-content" }));
+    bind(&hub, &id, MockPlugin::arc());
 
-    let svc = Service::new(hub, "constructorfabric".into(), dummy_enforcer());
-    let err = svc.get_plugin().await.err().expect("expected Err");
+    let err = service(hub).get_plugin().await.err().expect("expected Err");
     assert!(
         matches!(err, DomainError::InvalidPluginInstance { .. }),
         "expected InvalidPluginInstance, got: {err:?}"
     );
 }
 
-// ── PluginUnavailable (empty scoped slot) ──────────────────────────────────
+// A malformed instance nobody bound here may be another host's: it is left
+// out, not reported as invalid.
+#[tokio::test]
+async fn an_unbound_malformed_instance_is_ignored() {
+    let registry = Arc::new(MockTypesRegistry::new());
+    registry.seed(
+        &instance_id("foreign"),
+        serde_json::json!({ "not": "valid-plugin-content" }),
+    );
+
+    let err = service(hub_with(&registry))
+        .get_plugin()
+        .await
+        .err()
+        .expect("expected Err");
+    assert!(
+        matches!(err, DomainError::PluginNotFound { .. }),
+        "expected PluginNotFound, got: {err:?}"
+    );
+}
+
+// ── bound candidates only ──────────────────────────────────────────────────
+
+// A shared registry also lists stale or other hosts' instances: a better
+// priority one without a client bound here loses to the bound one.
+#[tokio::test]
+async fn only_an_instance_bound_in_this_process_is_selected() {
+    let registry = Arc::new(MockTypesRegistry::new());
+    let hub = hub_with(&registry);
+    publish(&registry, &instance_id("stale"), "constructorfabric", 0);
+    let bound = instance_id("bound");
+    publish(&registry, &bound, "constructorfabric", 10);
+    let plugin = MockPlugin::arc();
+    bind(&hub, &bound, Arc::clone(&plugin));
+
+    let selected = service(hub).get_plugin().await.expect("the bound instance");
+    assert!(Arc::ptr_eq(&selected, &plugin));
+}
 
 // Covers flow `inst-binding-try-get-scoped` and algo
-// `inst-algo-binding-try-get-scoped`: the registry resolves successfully but the
-// scoped client is absent -> `try_get_scoped` returns None -> `PluginUnavailable`.
+// `inst-algo-binding-try-get-scoped`: a valid instance of the vendor is listed
+// but its client is not bound (yet) -> `PluginUnavailable` naming it, not
+// cached: once bound, the next dispatch reads the registry again and
+// resolves, and the dispatch after that is a warm hit.
 #[tokio::test]
-async fn get_plugin_returns_unavailable_when_scoped_slot_empty() {
-    let instance_id = test_instance_id();
-    let hub = Arc::new(ClientHub::default());
-    let instance = make_test_instance(
-        &instance_id,
-        plugin_content(&instance_id, "constructorfabric"),
-    );
-    let registry: Arc<dyn TypesRegistryClient> =
-        Arc::new(MockTypesRegistryClient::new().with_instances([instance]));
-    hub.register::<dyn TypesRegistryClient>(registry);
+async fn an_unbound_instance_is_unavailable_until_its_client_binds() {
+    let registry = Arc::new(MockTypesRegistry::new());
+    let hub = hub_with(&registry);
+    let id = test_instance_id();
+    publish(&registry, &id, "constructorfabric", 0);
+    let svc = service(Arc::clone(&hub));
 
-    let svc = Service::new(hub, "constructorfabric".into(), dummy_enforcer());
     let err = svc.get_plugin().await.err().expect("expected Err");
     assert!(
-        matches!(err, DomainError::PluginUnavailable { .. }),
-        "expected PluginUnavailable, got: {err:?}"
+        matches!(
+            &err,
+            DomainError::PluginUnavailable { gts_id: Some(gts_id), .. } if *gts_id == id
+        ),
+        "expected PluginUnavailable for {id}, got: {err:?}"
     );
+    assert_eq!(registry.calls(Call::List), 1);
+
+    bind(&hub, &id, MockPlugin::arc());
+    svc.get_plugin().await.expect("bound now");
+    assert_eq!(
+        registry.calls(Call::List),
+        2,
+        "an unavailable selection is not cached"
+    );
+    svc.get_plugin().await.expect("warm");
+    assert_eq!(registry.calls(Call::List), 2, "a selection is cached");
 }
 
 // ── monotonic binding for the Service lifetime ─────────────────────────────
@@ -248,17 +364,15 @@ async fn get_plugin_returns_unavailable_when_scoped_slot_empty() {
 // next dispatch re-resolves, proving the cache is the only re-resolution trigger.
 #[tokio::test]
 async fn binding_is_monotonic_until_selector_reset() {
-    let instance_id = test_instance_id();
-    let (hub, registry) =
-        hub_with_counting_registry_and_plugin(&instance_id, "constructorfabric", MockPlugin::arc());
+    let (hub, registry) = registry_with_bound_plugin(MockPlugin::arc());
 
-    let svc = Service::new(hub, "constructorfabric".into(), dummy_enforcer());
+    let svc = service(hub);
 
     // Two warm dispatches reuse the cached binding (monotonic).
     let _ = svc.get_plugin().await.unwrap();
     let _ = svc.get_plugin().await.unwrap();
     assert_eq!(
-        registry.list_instance_calls(),
+        registry.calls(Call::List),
         1,
         "binding must be monotonic: no re-resolution without an explicit reset"
     );
@@ -270,26 +384,9 @@ async fn binding_is_monotonic_until_selector_reset() {
     );
     let _ = svc.get_plugin().await.unwrap();
     assert_eq!(
-        registry.list_instance_calls(),
+        registry.calls(Call::List),
         2,
         "after a test-only reset the next dispatch must re-resolve"
-    );
-}
-
-// Resolved handle identity is stable across a vendor that selects the lowest
-// priority. Verifies the scoped Arc returned by the warm path matches the wired
-// mock instance (`hub_with_registry_and_plugin` returns the hub only).
-#[tokio::test]
-async fn get_plugin_returns_registered_scoped_handle() {
-    let instance_id = test_instance_id();
-    let hub = hub_with_registry_and_plugin(&instance_id, "constructorfabric", MockPlugin::arc());
-
-    let svc = Service::new(hub, "constructorfabric".into(), dummy_enforcer());
-    let resolved = svc.get_plugin().await;
-    assert!(
-        resolved.is_ok(),
-        "expected a resolved scoped handle, got: {:?}",
-        resolved.err()
     );
 }
 
@@ -320,15 +417,13 @@ mod create_usage_type_tests {
     use std::collections::BTreeSet;
 
     use async_trait::async_trait;
-    use toolkit::client_hub::{ClientHub, ClientScope};
+    use toolkit::client_hub::ClientHub;
     use toolkit_odata::{ODataQuery, Page as ODataPage};
     use toolkit_security::SecurityContext;
-    use types_registry_sdk::TypesRegistryClient;
-    use types_registry_sdk::testing::{MockTypesRegistryClient, make_test_instance};
     use usage_collector_sdk::{
         AggregationResult, AggregationSpec, MetadataFilter, MetadataKey, UsageCollectorClientV1,
-        UsageCollectorError, UsageCollectorPluginError, UsageCollectorPluginSpecV1,
-        UsageCollectorPluginV1, UsageKind, UsageRecord, UsageType, UsageTypeGtsId,
+        UsageCollectorError, UsageCollectorPluginError, UsageCollectorPluginV1, UsageKind,
+        UsageRecord, UsageType, UsageTypeGtsId,
     };
     use uuid::Uuid;
 
@@ -501,36 +596,10 @@ mod create_usage_type_tests {
         }
     }
 
-    fn test_instance_id_for(suffix: &str) -> String {
-        format!("{}{suffix}", UsageCollectorPluginSpecV1::gts_type_id())
-    }
-
-    fn plugin_content(gts_id: &str, vendor: &str) -> serde_json::Value {
-        serde_json::json!({
-            "id": gts_id,
-            "vendor": vendor,
-            "priority": 0,
-            "properties": {}
-        })
-    }
-
-    /// Build a `ClientHub` carrying a registry that resolves to the supplied
-    /// scoped plugin under the configured vendor.
+    /// A `ClientHub` whose registry resolves to the supplied scoped plugin
+    /// under the configured vendor.
     fn hub_with(plugin: Arc<dyn UsageCollectorPluginV1>, suffix: &str) -> Arc<ClientHub> {
-        let hub = Arc::new(ClientHub::default());
-        let instance_id = test_instance_id_for(suffix);
-        let instance = make_test_instance(
-            &instance_id,
-            plugin_content(&instance_id, "constructorfabric"),
-        );
-        let registry: Arc<dyn TypesRegistryClient> =
-            Arc::new(MockTypesRegistryClient::new().with_instances([instance]));
-        hub.register::<dyn TypesRegistryClient>(registry);
-        hub.register_scoped::<dyn UsageCollectorPluginV1>(
-            ClientScope::gts_id(&instance_id),
-            plugin,
-        );
-        hub
+        crate::domain::test_support::hub_with_plugin(plugin, suffix, "constructorfabric")
     }
 
     fn authenticated_ctx() -> SecurityContext {
@@ -835,16 +904,13 @@ mod catalog_dispatch_tests {
     use toolkit_gts::gts_id;
 
     use async_trait::async_trait;
-    use toolkit::client_hub::{ClientHub, ClientScope};
+    use toolkit::client_hub::ClientHub;
     use toolkit_odata::{ODataQuery, Page as ODataPage};
     use toolkit_security::SecurityContext;
-    use types_registry_sdk::TypesRegistryClient;
-    use types_registry_sdk::testing::{MockTypesRegistryClient, make_test_instance};
     use usage_collector_sdk::{
         AggregationResult, AggregationSpec, ConflictReason, MetadataFilter, MetadataKey,
         USAGE_TYPE_RESOURCE, UsageCollectorError, UsageCollectorPluginError,
-        UsageCollectorPluginSpecV1, UsageCollectorPluginV1, UsageKind, UsageRecord, UsageType,
-        UsageTypeGtsId,
+        UsageCollectorPluginV1, UsageKind, UsageRecord, UsageType, UsageTypeGtsId,
     };
     use uuid::Uuid;
 
@@ -1068,34 +1134,10 @@ mod catalog_dispatch_tests {
         }
     }
 
-    fn test_instance_id_for(suffix: &str) -> String {
-        format!("{}{suffix}", UsageCollectorPluginSpecV1::gts_type_id())
-    }
-
-    fn plugin_content(gts_id: &str, vendor: &str) -> serde_json::Value {
-        serde_json::json!({
-            "id": gts_id,
-            "vendor": vendor,
-            "priority": 0,
-            "properties": {}
-        })
-    }
-
+    /// A `ClientHub` whose registry resolves to the supplied scoped plugin
+    /// under the configured vendor.
     fn hub_with(plugin: Arc<dyn UsageCollectorPluginV1>, suffix: &str) -> Arc<ClientHub> {
-        let hub = Arc::new(ClientHub::default());
-        let instance_id = test_instance_id_for(suffix);
-        let instance = make_test_instance(
-            &instance_id,
-            plugin_content(&instance_id, "constructorfabric"),
-        );
-        let registry: Arc<dyn TypesRegistryClient> =
-            Arc::new(MockTypesRegistryClient::new().with_instances([instance]));
-        hub.register::<dyn TypesRegistryClient>(registry);
-        hub.register_scoped::<dyn UsageCollectorPluginV1>(
-            ClientScope::gts_id(&instance_id),
-            plugin,
-        );
-        hub
+        crate::domain::test_support::hub_with_plugin(plugin, suffix, "constructorfabric")
     }
 
     fn authenticated_ctx() -> SecurityContext {
@@ -1446,15 +1488,13 @@ mod deactivate_usage_record_tests {
     use toolkit_gts::gts_id;
 
     use async_trait::async_trait;
-    use toolkit::client_hub::{ClientHub, ClientScope};
+    use toolkit::client_hub::ClientHub;
     use toolkit_odata::{ODataQuery, Page as ODataPage};
     use toolkit_security::SecurityContext;
-    use types_registry_sdk::TypesRegistryClient;
-    use types_registry_sdk::testing::{MockTypesRegistryClient, make_test_instance};
     use usage_collector_sdk::{
         AggregationResult, AggregationSpec, ConflictReason, MetadataFilter, USAGE_RECORD_RESOURCE,
-        UsageCollectorError, UsageCollectorPluginError, UsageCollectorPluginSpecV1,
-        UsageCollectorPluginV1, UsageRecord, UsageType, UsageTypeGtsId,
+        UsageCollectorError, UsageCollectorPluginError, UsageCollectorPluginV1, UsageRecord,
+        UsageType, UsageTypeGtsId,
     };
     use uuid::Uuid;
 
@@ -1660,34 +1700,10 @@ mod deactivate_usage_record_tests {
         }
     }
 
-    fn test_instance_id_for(suffix: &str) -> String {
-        format!("{}{suffix}", UsageCollectorPluginSpecV1::gts_type_id())
-    }
-
-    fn plugin_content(gts_id: &str, vendor: &str) -> serde_json::Value {
-        serde_json::json!({
-            "id": gts_id,
-            "vendor": vendor,
-            "priority": 0,
-            "properties": {}
-        })
-    }
-
+    /// A `ClientHub` whose registry resolves to the supplied scoped plugin
+    /// under the configured vendor.
     fn hub_with(plugin: Arc<dyn UsageCollectorPluginV1>, suffix: &str) -> Arc<ClientHub> {
-        let hub = Arc::new(ClientHub::default());
-        let instance_id = test_instance_id_for(suffix);
-        let instance = make_test_instance(
-            &instance_id,
-            plugin_content(&instance_id, "constructorfabric"),
-        );
-        let registry: Arc<dyn TypesRegistryClient> =
-            Arc::new(MockTypesRegistryClient::new().with_instances([instance]));
-        hub.register::<dyn TypesRegistryClient>(registry);
-        hub.register_scoped::<dyn UsageCollectorPluginV1>(
-            ClientScope::gts_id(&instance_id),
-            plugin,
-        );
-        hub
+        crate::domain::test_support::hub_with_plugin(plugin, suffix, "constructorfabric")
     }
 
     fn authenticated_ctx() -> SecurityContext {

@@ -2,7 +2,7 @@
 
 use toolkit::gts::PluginV1;
 use toolkit_gts::gts_id;
-use toolkit_gts::gts_type_schema;
+use toolkit_gts::local::gts_type_schema;
 
 /// Canonical GTS resource type for the **ingestion** surface — the wire
 /// `resource_type` carried by [`crate::v2::UsageCollectorError`] envelopes about
