@@ -66,9 +66,6 @@ sec1 = { workspace = true }
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 hex = "0.4"
 tempfile = { workspace = true }
-# Hermetic env-var manipulation for the `oe::tests::override_*` tests --
-# safer than direct `std::env::set_var` calls under parallel cargo-test.
-temp-env = { workspace = true }
 serial_test = { workspace = true, features = ["file_locks"] }
 # Test-cert + test-key generation for server-side handshake_smoke.
 rcgen = { workspace = true }

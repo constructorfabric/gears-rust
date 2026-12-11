@@ -65,28 +65,32 @@ fn unsupported_version_is_rejected_by_whitelist_check() {
     assert!(!SUPPORTED_OE_MACOS_MAJOR.contains(&99));
 }
 
-/// Override env-var detection: empty / "0" / unset must all read
-/// as not-overridden so that a stray export doesn't silently relax
-/// the gate.
+/// Override env-var parsing: empty / "0" / unset must all read as
+/// not-overridden so that a stray export doesn't silently relax the gate.
 ///
-/// Uses `temp_env` (workspace dev-dep) for hermetic per-case env
-/// mutation -- safer than direct `std::env::set_var` calls under
-/// parallel `cargo test`, and avoids the edition-2024 unsafe-set_var
-/// noise.
+/// Tests the pure parser rather than mutating the process environment:
+/// `cargo test` runs this binary as one process, and a test that unsets
+/// the override while another test first evaluates `fips_witness_ok` would
+/// cache a `false` witness for the whole process on an unsupported macOS
+/// major (CI sets the override to `1` as the baseline).
 #[test]
 fn override_treats_empty_and_zero_as_unset() {
-    temp_env::with_var_unset(OE_OVERRIDE_ENV, || {
-        assert!(!override_enabled(), "unset must read as not-overridden");
-    });
-    temp_env::with_var(OE_OVERRIDE_ENV, Some(""), || {
-        assert!(!override_enabled(), "empty must read as not-overridden");
-    });
-    temp_env::with_var(OE_OVERRIDE_ENV, Some("0"), || {
-        assert!(!override_enabled(), "\"0\" must read as not-overridden");
-    });
-    temp_env::with_var(OE_OVERRIDE_ENV, Some("1"), || {
-        assert!(override_enabled(), "\"1\" must read as overridden");
-    });
+    assert!(
+        !override_value_enabled(None),
+        "unset must read as not-overridden"
+    );
+    assert!(
+        !override_value_enabled(Some("")),
+        "empty must read as not-overridden"
+    );
+    assert!(
+        !override_value_enabled(Some("0")),
+        "\"0\" must read as not-overridden"
+    );
+    assert!(
+        override_value_enabled(Some("1")),
+        "\"1\" must read as overridden"
+    );
 }
 
 /// On any reasonable macOS dev/CI host the sysctl read succeeds

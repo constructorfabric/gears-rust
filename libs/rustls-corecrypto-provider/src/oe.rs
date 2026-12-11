@@ -119,10 +119,14 @@ impl std::error::Error for OeError {}
 /// Returns `true` if the user has explicitly opted out of the fail-closed
 /// gate via [`OE_OVERRIDE_ENV`]. Treats `""` and `"0"` as not-set.
 pub fn override_enabled() -> bool {
-    match std::env::var(OE_OVERRIDE_ENV) {
-        Ok(v) => !v.is_empty() && v != "0",
-        Err(_) => false,
-    }
+    override_value_enabled(std::env::var(OE_OVERRIDE_ENV).ok().as_deref())
+}
+
+/// Pure parse of the [`OE_OVERRIDE_ENV`] value: `None` (unset or not UTF-8),
+/// `""` and `"0"` read as not-set. Tested directly, so no test has to change
+/// the process environment while other tests evaluate the FIPS witness.
+fn override_value_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 /// Read the running macOS product version (e.g. "14.5.1") via
@@ -258,9 +262,11 @@ pub fn validate_oe() -> Result<(), OeError> {
 /// tests in this crate transitively prime this slot — any call into
 /// `default_provider()` / `fips_provider()` reaches `fips_witness_ok` and
 /// populates `FIPS_WITNESS` for the rest of the process. Once set, the
-/// `OnceLock` does not re-evaluate; subsequent env-var manipulations
-/// (e.g. via `temp_env` in `override_treats_empty_and_zero_as_unset`)
-/// affect `override_enabled()` directly but **not** `fips_witness_ok`.
+/// `OnceLock` does not re-evaluate. The first evaluation reads the real
+/// environment, so no test may change [`OE_OVERRIDE_ENV`]: on a macOS major
+/// outside [`SUPPORTED_OE_MACOS_MAJOR`] a witness evaluated in that window
+/// would cache `false` for every later test. Override parsing is tested
+/// through the pure `override_value_enabled` instead.
 ///
 /// Tests that need to verify witness behaviour in non-default states
 /// must exercise the pure-function policy
