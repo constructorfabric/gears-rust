@@ -1175,7 +1175,7 @@ remaining typed arguments and output. Only the two commands take `meta: CommandM
 | `PricingReadV1::current_revision` | `PlanQuery` | `RevisionRef` | SafeRead; server-time due promotion |
 | `PricingReadV1::published_plans` | `PublishedPlansQuery` | `PublishedPlanPage` | SafeRead; one page of the plans a catalog sells today, with the revision in effect (D-540) |
 | `PricingReadV1::plan_labels` | `PlanLabelsQuery` | `PlanLabels` | SafeRead; code, name and `selling` of named plans in any state, at most `PLAN_LABELS_MAX` distinct ids (D-541) |
-| `PricingAcceptanceV1::acceptance` | `AcceptanceQuery` | `AcceptanceReceipt` | SafeRead; retained receipt |
+| `PricingAcceptanceV1::acceptance` | `AcceptanceQuery` | `AcceptanceReceipt` | SafeRead; retained receipt, with its frozen plan label |
 | `PricingAcceptanceV1::hold` | `FulfilmentQuery`, `CommandMeta` | `HeldBindings` | IdempotentWrite; frozen first hold |
 | `SellabilityV1::check` | `NewSaleQuery`, `CommandMeta` | `AcceptanceReceipt` | IdempotentWrite; durable acceptance |
 | `SellabilityV1::check_fulfilment` | `FulfilmentQuery` | `FulfilmentEligibility` | SafeRead; fresh eligibility |

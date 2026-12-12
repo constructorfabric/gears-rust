@@ -1284,6 +1284,8 @@ pub fn deterministic_receipt(
         hold_until: accepted_at + time::Duration::seconds(i64::from(hold_seconds)),
         bindings,
         query,
+        // The development double has no plan name to freeze.
+        plan_label: None,
     })
 }
 

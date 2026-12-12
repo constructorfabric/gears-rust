@@ -1,5 +1,7 @@
 //! Explicit Orders schema-2 projection of public Pricing SDK values only.
-// Reviewed with S1-04; every field is required, including nullable fields.
+// Reviewed with S1-04; every field is required, including nullable fields, except
+// `plan_label`: absent on a pin written before D-564 and omitted when absent, so an old pin
+// keeps its bytes.
 #![expect(
     dead_code,
     reason = "serde remote definition types only describe the Pricing types' shape; they are \
@@ -7,7 +9,7 @@
 )]
 use bss_pricing_sdk::{
     Digest,
-    acceptance::{Market, NewSaleQuery, TenantAxes, Term},
+    acceptance::{AcceptedPlanLabel, Market, NewSaleQuery, TenantAxes, Term},
     read::{
         AcceptedBinding, BindingSelection, ChargeKind, ImmutablePrice, PriceModel, PriceState, Tier,
     },
@@ -75,6 +77,17 @@ pub(super) struct NewSaleQueryDef {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(
+    remote = "bss_pricing_sdk::acceptance::AcceptedPlanLabel",
+    deny_unknown_fields
+)]
+pub(super) struct AcceptedPlanLabelDef {
+    code: String,
+    name: String,
+    #[serde(with = "plan_revision_no")]
+    revision_no: i32,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(
     remote = "bss_pricing_sdk::acceptance::AcceptanceReceipt",
     deny_unknown_fields
 )]
@@ -92,6 +105,12 @@ pub(super) struct AcceptanceReceiptDef {
     hold_until: OffsetDateTime,
     #[serde(with = "vec_accepted_binding")]
     bindings: Vec<AcceptedBinding>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "option_plan_label"
+    )]
+    plan_label: Option<AcceptedPlanLabel>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "bss_pricing_sdk::read::Tier", deny_unknown_fields)]
@@ -507,6 +526,46 @@ mod option_date {
         deserializer: D,
     ) -> Result<Option<Date>, D::Error> {
         Ok(Option::<Value>::deserialize(deserializer)?.map(|v| v.0))
+    }
+}
+mod plan_revision_no {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde with-adapters take a reference to the field type"
+    )]
+    pub fn serialize<S: Serializer>(v: &i32, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&v.to_string())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<i32, D::Error> {
+        let text = String::deserialize(d)?;
+        let value: i32 = text.parse().map_err(D::Error::custom)?;
+        if value.to_string() != text {
+            return Err(D::Error::custom("noncanonical integer"));
+        }
+        Ok(value)
+    }
+}
+mod option_plan_label {
+    use super::{AcceptedPlanLabel, AcceptedPlanLabelDef};
+    #[expect(
+        clippy::ref_option,
+        reason = "serde `serialize_with` hooks must take `&Option<T>`"
+    )]
+    pub fn serialize<S: serde::Serializer>(
+        value: &Option<AcceptedPlanLabel>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(v) => AcceptedPlanLabelDef::serialize(v, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<AcceptedPlanLabel>, D::Error> {
+        // Present, `null` included: a null is not a label.
+        AcceptedPlanLabelDef::deserialize(deserializer).map(Some)
     }
 }
 mod option_meter_ref {

@@ -1344,13 +1344,16 @@ async fn a_service_principal_of_another_tenant_checks_and_reads_in_the_catalog_t
         "Products saw the caller in the catalog tenant: {seen:?}"
     );
 
-    assert_eq!(
-        receipts
-            .acceptance(&principal, receipt_query(&a))
-            .await
-            .unwrap(),
-        a
+    let read = receipts
+        .acceptance(&principal, receipt_query(&a))
+        .await
+        .unwrap();
+    assert!(
+        read.plan_label.is_some(),
+        "the service read returns the frozen plan label"
     );
+    assert_eq!(read.plan_label, a.plan_label);
+    assert_eq!(read, a);
     assert_eq!(
         grant.seen()[1],
         decision("acceptance", "service_read", Some(seller))
@@ -1471,4 +1474,119 @@ async fn an_own_tenant_caller_keeps_the_read_gate_of_a_fresh_check() {
         grant.seen().last().cloned(),
         Some(decision("acceptance", "read", None))
     );
+}
+
+/// `check` freezes the plan's code, name and `rev_no`. A later rename changes `plan_labels` and
+/// leaves the receipt, including a replay of the same key, on the name it was sold under.
+#[tokio::test]
+async fn check_freezes_the_plan_label_and_a_rename_does_not_change_it() {
+    use bss_pricing_sdk::read::{PlanLabelsQuery, PlanQuery};
+    let f = fixture().await;
+    let catalog = CatalogRef {
+        tenant_id: f.ctx.subject_tenant_id(),
+    };
+    let path = format!("/plans/{}", f.query.plan_id);
+    let (status, plan, tag) = f
+        .fixture
+        .call("GET", &path, serde_json::json!({}), None, None)
+        .await;
+    assert_eq!(status, 200, "{plan}");
+    let code = plan["code"].as_str().unwrap().to_owned();
+    let name = plan["name"].as_str().unwrap().to_owned();
+    let revision = f
+        .read
+        .current_revision(
+            &f.ctx,
+            PlanQuery {
+                catalog: catalog.clone(),
+                plan_id: f.query.plan_id,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(revision.revision_id, f.query.plan_revision_id);
+
+    let issued = accept(&f).await;
+    let label = issued.plan_label.clone().unwrap();
+    assert_eq!(
+        (label.code.as_str(), label.name.as_str(), label.revision_no),
+        (code.as_str(), name.as_str(), revision.revision_no)
+    );
+    assert_eq!(
+        f.acceptance
+            .acceptance(&f.ctx, receipt_query(&issued))
+            .await
+            .unwrap()
+            .plan_label,
+        Some(label.clone())
+    );
+    assert_eq!(accept(&f).await.plan_label, Some(label.clone()));
+
+    let renamed = "Sold under another name";
+    let (status, body, _) = f
+        .fixture
+        .call(
+            "PATCH",
+            &path,
+            serde_json::json!({"name": renamed}),
+            Some(&tag),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["name"], renamed);
+    let labels = f
+        .read
+        .plan_labels(
+            &f.ctx,
+            PlanLabelsQuery {
+                catalog,
+                plan_ids: vec![f.query.plan_id],
+            },
+        )
+        .await
+        .unwrap();
+    let live = labels
+        .items
+        .iter()
+        .find(|item| item.plan_id == f.query.plan_id)
+        .unwrap();
+    assert_eq!(live.name, renamed);
+    assert_eq!(live.code, code);
+    assert_eq!(
+        f.acceptance
+            .acceptance(&f.ctx, receipt_query(&issued))
+            .await
+            .unwrap()
+            .plan_label,
+        Some(label.clone())
+    );
+    assert_eq!(accept(&f).await.plan_label, Some(label));
+}
+
+/// A row whose document is the pre-label golden replays and reads with no label.
+#[tokio::test]
+async fn a_pre_label_golden_replays_and_reads_without_a_label() {
+    use bss_pricing::infra::commercial_terms::wire;
+    let f = fixture().await;
+    let issued = accept(&f).await;
+    assert!(issued.plan_label.is_some());
+    let golden = include_str!("commercial_receipts/acceptance-v1.json");
+    assert!(
+        wire::decode_acceptance(golden)
+            .unwrap()
+            .plan_label
+            .is_none()
+    );
+    store_receipt(&f, golden).await;
+    let replayed = accept(&f).await;
+    assert!(replayed.plan_label.is_none());
+    assert_eq!(replayed, wire::decode_acceptance(golden).unwrap());
+    let read = f
+        .acceptance
+        .acceptance(&f.ctx, receipt_query(&issued))
+        .await
+        .unwrap();
+    assert!(read.plan_label.is_none());
+    assert_eq!(read, replayed);
 }

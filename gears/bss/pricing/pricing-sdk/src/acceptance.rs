@@ -310,6 +310,20 @@ pub struct CommandMeta {
     pub idempotency_key: String,
 }
 
+/// The plan's code, name and revision number, frozen when the acceptance was issued (D-564).
+///
+/// Display only. It sits outside every commercial digest. `None` only on a receipt issued
+/// before this decision; a receipt issued from then on carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedPlanLabel {
+    /// Plan code, as stored on the plan row at commit.
+    pub code: String,
+    /// Plan name, as stored on the plan row at commit.
+    pub name: String,
+    /// The accepted revision's `rev_no`.
+    pub revision_no: i32,
+}
+
 /// Immutable issued acceptance; expiry limits eligibility, not retention or replay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptanceReceipt {
@@ -327,6 +341,9 @@ pub struct AcceptanceReceipt {
     pub hold_until: OffsetDateTime,
     /// Bindings.
     pub bindings: Vec<crate::read::AcceptedBinding>,
+    /// Frozen plan code, name and revision number (D-564). `None` on a receipt issued before
+    /// that decision.
+    pub plan_label: Option<AcceptedPlanLabel>,
 }
 
 /// Exact accepted terms reference.

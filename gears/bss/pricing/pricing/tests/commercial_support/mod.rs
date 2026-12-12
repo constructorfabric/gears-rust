@@ -17,6 +17,16 @@ pub fn row() -> acceptance::Model {
     )
     .unwrap()
 }
+pub fn labelled_row() -> acceptance::Model {
+    acceptance_repo::from_receipt(
+        &wire::decode_acceptance(include_str!(
+            "../commercial_receipts/acceptance-v1-labelled.json"
+        ))
+        .unwrap(),
+        Uuid::from_u128(99),
+    )
+    .unwrap()
+}
 pub fn command(a: &acceptance::Model) -> commercial_command::Model {
     commercial_command::Model {
         id: Uuid::new_v4(),
