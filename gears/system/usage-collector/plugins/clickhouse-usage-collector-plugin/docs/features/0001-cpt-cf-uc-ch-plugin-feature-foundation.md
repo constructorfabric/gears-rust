@@ -94,7 +94,7 @@ Foundation owns the cross-cutting plumbing every other feature builds on: the Pl
 **Steps**:
 
 1. [ ] - `p1` - Host process starts with the ClickHouse plugin enabled; ToolKit invokes the gear `init` - `inst-ch-boot-1`
-2. [ ] - `p1` - Load and validate `ClickHousePluginConfig` (database URL, `allow_insecure_http`, `request_timeout_secs`, `async_insert`, `retention_period_secs`, vendor, priority) - `inst-ch-boot-2`
+2. [ ] - `p1` - Load and validate `ClickHousePluginConfig` (database URL, `allow_insecure_http`, `request_timeout_secs`, `async_insert`, `dedup_lookup`, `retention_period_secs`, vendor, priority) - `inst-ch-boot-2`
    1. [ ] - `p1` - **IF** the parsed `database_url` scheme is neither `http` nor `https` — **RETURN** gear initialization failure naming the unsupported scheme (the client speaks ClickHouse's HTTP interface only); independent of `allow_insecure_http` - `inst-ch-boot-2a`
    2. [ ] - `p1` - **IF** `async_insert == true` AND `request_timeout_secs < 2` — **RETURN** gear initialization failure naming both values: `wait_for_async_insert = 1` blocks each `INSERT` until the server flushes its async-insert buffer (triggered by `async_insert_busy_timeout_ms`, adaptive 50-200ms) and commits the flushed block — on a cluster, on every shard it touches — so the request budget must leave room for all of that; the remedy is to raise `request_timeout_secs` or set `async_insert = false` - `inst-ch-boot-2c`
 3. [ ] - `p1` - **IF** the parsed (lowercase-normalized) `database_url` scheme is plaintext `http` AND `allow_insecure_http == false` - `inst-ch-boot-3`
