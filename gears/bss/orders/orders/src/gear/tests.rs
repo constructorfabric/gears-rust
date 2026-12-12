@@ -975,7 +975,37 @@ async fn store_loss_stops_readiness_without_a_restart_loop() -> anyhow::Result<(
     })
     .await?;
     let check = gear.healthcheck(&ctx).unwrap();
-    assert_eq!(check.check().await.status, HealthcheckStatus::Healthy);
+    let started = std::time::Instant::now();
+    let first = check.check().await;
+    if first.status != HealthcheckStatus::Healthy {
+        // CI-only flake (not reproduced locally): record which readiness condition failed and
+        // what the store probe itself reports, so the next failure names its cause.
+        let elapsed = started.elapsed();
+        let store = gear.store.load_full();
+        let probe_started = std::time::Instant::now();
+        let probe = match &store {
+            Some(store) => format!(
+                "{:?}",
+                crate::infra::dates::verify_platform_default(store)
+                    .await
+                    .map(|_| ())
+            ),
+            None => "store not bound".to_owned(),
+        };
+        panic!(
+            "first readiness check after the producer bound was {:?} after {elapsed:?}: \
+             message {:?}, code {:?}; running {}, producer {:?}, engine bound {}, reads bound {}; \
+             direct store probe {probe} after {:?}",
+            first.status,
+            first.message,
+            first.code,
+            gear.running.load(Ordering::Acquire),
+            **gear.producer.load(),
+            gear.engine.load().is_some(),
+            gear.read_parts.load().is_some(),
+            probe_started.elapsed(),
+        );
+    }
     // The store goes away (the container is paused, so its port mapping survives and every
     // connection attempt times out): not ready, still running, nothing restarted.
     container.pause().await?;
