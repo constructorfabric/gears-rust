@@ -5,6 +5,7 @@
 
 pub mod error;
 pub mod group_service;
+pub mod membership_guard;
 pub mod membership_service;
 pub mod metrics;
 pub mod read_service;

@@ -739,6 +739,42 @@ async fn a_group_row_changed_after_the_rule_read_refuses_the_membership() {
     assert!(stored.items.is_empty(), "nothing written");
 }
 
+/// The guards are consulted for the tenant read before the transaction: a
+/// group row in another tenant by the time the transaction reads it is a
+/// conflict, and nothing is written.
+#[tokio::test]
+async fn a_group_row_moved_to_another_tenant_after_the_rule_read_refuses_the_membership() {
+    let tenant = Uuid::now_v7();
+    let ctx = common::make_ctx(tenant);
+    let (member, root, _) = publish_family();
+    let (db, raw, _dir) = file_db().await;
+    let groups = common::make_group_service(db.clone());
+    let g = common::create_root_group(&groups, &ctx, &root, "g", tenant).await;
+    // The caller's scope covers both tenants, so the transaction's scoped read
+    // still finds the row after it moved: only the tenant comparison refuses it.
+    let other_tenant = Uuid::now_v7();
+    let catalog: Arc<dyn RgTypeCatalog> = Arc::new(ChangeRowDuringRuleRead {
+        inner: common::make_types_catalog(),
+        raw,
+        sql: format!(
+            "UPDATE resource_group SET tenant_id = X'{}' WHERE id = X'{}'",
+            other_tenant.as_simple(),
+            g.id.as_simple()
+        ),
+    });
+    let members = common::make_membership_service_for_tenants(db, catalog, &[tenant, other_tenant]);
+    let err = members
+        .add_membership(&ctx, g.id, &member, "r1")
+        .await
+        .expect_err("the row moved under the rule");
+    assert!(matches!(err, DomainError::Conflict { .. }), "{err:?}");
+    let stored = members
+        .list_memberships(&ctx, &ODataQuery::default())
+        .await
+        .unwrap();
+    assert!(stored.items.is_empty(), "nothing written");
+}
+
 /// A membership insert keys its member type in the same transaction, so an
 /// insert that fails leaves no dictionary row behind.
 #[tokio::test]

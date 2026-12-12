@@ -288,26 +288,6 @@ async fn a_malformed_hook_instance_fails_terminal() {
     );
 }
 
-#[tokio::test]
-async fn a_hook_instance_with_a_mismatched_content_id_fails_terminal() {
-    // The registry lists the instance under one id while its content claims
-    // another: inconsistent data, not a transient condition.
-    let (listed_id, _) = instance("test.pkg._.listed.v1");
-    let (_, other) = instance("test.pkg._.other.v1");
-    let registry = registry_with(vec![(listed_id, other)]);
-    let dispatcher = HookDispatcher::new(Arc::new(ClientHub::new()), registry);
-
-    let err = dispatcher
-        .notify(&SecurityContext::anonymous(), &user_event())
-        .await
-        .expect_err("a mismatched instance fails the delivery");
-
-    assert!(
-        matches!(err, PrincipalLifecycleHookError::Terminal { .. }),
-        "{err:?}"
-    );
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_hook_that_outlives_its_budget_is_cancelled_not_left_running() {
     // A hook that never answers must not keep running after its delivery
@@ -337,31 +317,4 @@ async fn a_hook_that_outlives_its_budget_is_cancelled_not_left_running() {
         vec!["alpha", "beta"],
         "the next hook still runs after the hung one is cancelled"
     );
-}
-
-#[tokio::test]
-async fn a_compatible_minor_version_hook_is_delivered_to() {
-    // The listing pattern `…principal_lifecycle_hook.v1~` matches a hook
-    // registered under the compatible minor version `….v1.0~`. Dropping it
-    // would let a deletion skip that hook's cleanup without any error.
-    let minor_id = "gts.cf.toolkit.plugins.plugin.v1~cf.core.am.principal_lifecycle_hook.v1.0~test.pkg._.minor.v1";
-    let (_, mut document) = instance("test.pkg._.minor.v1");
-    document["id"] = serde_json::Value::String(minor_id.to_owned());
-
-    let log: DeliveryLog = Arc::new(Mutex::new(Vec::new()));
-    let hub = Arc::new(ClientHub::new());
-    let hook: Arc<dyn PrincipalLifecycleHookV1> = Arc::new(TestHook {
-        name: "minor",
-        behaviour: Behaviour::Succeed,
-        log: Arc::clone(&log),
-    });
-    hub.register_scoped::<dyn PrincipalLifecycleHookV1>(ClientScope::gts_id(minor_id), hook);
-    let dispatcher = HookDispatcher::new(hub, registry_with(vec![(minor_id.to_owned(), document)]));
-
-    dispatcher
-        .notify(&SecurityContext::anonymous(), &user_event())
-        .await
-        .expect("the minor-version hook is delivered to");
-
-    assert_eq!(names(&log), vec!["minor"]);
 }

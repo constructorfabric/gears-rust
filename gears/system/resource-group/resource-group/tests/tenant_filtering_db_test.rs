@@ -641,6 +641,7 @@ async fn group_based_membership_data_correctly_stored() {
         Arc::new(GroupRepository),
         common::make_types_catalog(),
         Arc::new(MembershipRepository),
+        Arc::new(resource_group::domain::membership_guard::AdmitAllMembershipGuards),
     );
 
     // task-001, task-002 → ProjectA

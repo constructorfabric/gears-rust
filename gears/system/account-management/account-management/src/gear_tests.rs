@@ -615,7 +615,11 @@ mod no_seed_startup_tests {
             Arc::new(types_registry_sdk::testing_platform::MockTypesRegistry::new());
         hub.register::<dyn types_registry_sdk::TypesRegistryApi>(tenant);
         // AM's own init needs Resource Group, which reads RG types through the
-        // tenant API registered above.
+        // tenant API registered above and discovers its membership guards
+        // through the platform API, which is withdrawn again once RG is up.
+        let platform: Arc<dyn PlatformTypesRegistryApi> =
+            Arc::new(types_registry_sdk::testing_platform::MockTypesRegistry::new());
+        hub.register::<dyn PlatformTypesRegistryApi>(platform);
         resource_group::gear::ResourceGroup::default()
             .init(&context(
                 "resource-group",
@@ -626,6 +630,7 @@ mod no_seed_startup_tests {
             ))
             .await
             .expect("Resource Group init");
+        hub.remove::<dyn PlatformTypesRegistryApi>();
         let gear = AccountManagementGear::default();
 
         let err = toolkit::gts_publication::PreparedGtsPublication::prepare(

@@ -16,10 +16,12 @@ use tracing::info;
 use crate::api::rest::routes;
 use crate::config::ResourceGroupConfig;
 use crate::domain::group_service::{GroupService, QueryProfile, TenantTypes};
+use crate::domain::membership_guard::MembershipGuardDispatcher;
 use crate::domain::membership_service::MembershipService;
 use crate::domain::read_service::RgReadService;
 use crate::domain::rg_service::RgService;
 use crate::domain::type_catalog::RgTypeCatalog;
+use crate::infra::membership_guard::RegistryMembershipGuardDispatcher;
 use crate::infra::storage::group_repo::GroupRepository;
 use crate::infra::storage::membership_repo::MembershipRepository;
 use crate::infra::types_registry::RegistryTypeCatalog;
@@ -119,6 +121,26 @@ impl Gear for ResourceGroup {
             .set(group_service)
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
 
+        // Membership guards from other gears are discovered per call through
+        // the platform types registry, so init order does not matter.
+        let platform_registry: Arc<dyn types_registry_sdk::PlatformTypesRegistryApi> = ctx
+            .client_hub()
+            .get::<dyn types_registry_sdk::PlatformTypesRegistryApi>()
+            .map_err(|e| anyhow::anyhow!("failed to get PlatformTypesRegistryApi: {e}"))?;
+        // Every guard a gear of this process published is expected from the
+        // first membership change on: the runtime admitted all application
+        // publications before this `init`, and the set comes from the binary and
+        // its configuration, so no later registry write can shrink it.
+        let expected_guards =
+            ctx.admitted_plugin_instance_ids::<resource_group_sdk::MembershipGuardSpecV1>();
+        info!(
+            guards = ?expected_guards,
+            "resource-group: membership guards expected from admitted publications"
+        );
+        let guards: Arc<dyn MembershipGuardDispatcher> = Arc::new(
+            RegistryMembershipGuardDispatcher::new(ctx.client_hub(), platform_registry)
+                .expecting(expected_guards),
+        );
         // Create MembershipService with PolicyEnforcer for AuthZ enforcement
         let membership_service = Arc::new(MembershipService::new(
             db,
@@ -126,6 +148,7 @@ impl Gear for ResourceGroup {
             group_repo,
             types,
             membership_repo,
+            guards,
         ));
         self.membership_service
             .set(membership_service.clone())
