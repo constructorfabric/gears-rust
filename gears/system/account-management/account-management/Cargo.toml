@@ -111,6 +111,10 @@ tower = { workspace = true }
 http-body-util = { workspace = true }
 proptest = "1.5"
 tempfile = { workspace = true }
+# The production types-registry gear under HostRuntime for the
+# principal-lifecycle registration test (`tests/principal_lifecycle_registration_test.rs`).
+types-registry = { workspace = true }
+figment = { workspace = true }
 # The users route driven against the real static IdP plugin
 # (`tests/api_users_test.rs`): what the route admits is what the plugin
 # must be able to evaluate.
