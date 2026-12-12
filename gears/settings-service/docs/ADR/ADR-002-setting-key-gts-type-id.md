@@ -22,6 +22,9 @@ decision-makers: Constructor Fabric Steering Committee
   - [Admin settings are not GTS-registered; key is a category path](#admin-settings-are-not-gts-registered-key-is-a-category-path)
 - [More Information](#more-information)
 - [Amendment 2026-09-25: module-owned value types](#amendment-2026-09-25-module-owned-value-types)
+- [Amendment 2026-12-02: a setting declared by its own published type](#amendment-2026-12-02-a-setting-declared-by-its-own-published-type)
+- [Amendment 2026-12-07: the key is the name, the registry's UUID the identity](#amendment-2026-12-07-the-key-is-the-name-the-registrys-uuid-the-identity)
+- [Amendment 2026-12-07: every setting becomes a record type](#amendment-2026-12-07-every-setting-becomes-a-record-type)
 - [Traceability](#traceability)
 
 <!-- /toc -->
@@ -124,6 +127,131 @@ vocabulary, and name it as a setting's `value_type_id` (DESIGN §4.7 *Module-own
 that mattered — the service must not become a second type system — holds unchanged: every value type is a GTS type in
 the Registry, and the Type Validator resolves them all the same way. The implementation already resolved any
 registered type; what changed is that this is now the design, not an unenforced gap.
+
+## Amendment 2026-12-02: a setting declared by its own published type
+
+A gear had two things to say about one setting — a declaration, handed over by a call from its own start, and, when
+no catalogue type fitted, a value type registered beforehand — and had to say them in Rust and in two phases of its
+start. The decision is extended, not reversed: a setting is still its own registered GTS type and its key is still
+that type's id. What is added is a second way for that type to come to exist.
+
+1. A **second abstract base**, `gts.cf.core.settings.setting_type.v2~`, is published by the Settings gear beside the
+   first. It is the **record of one value**: `type` (the setting's own id), `tenant_id`, the optional
+   `subject_type`/`subject_id` pair, and `value`. The record is closed and `value` is an object. The subject pair is
+   stated in the schema itself (`dependencies`: either field requires the other), the rule the `setting_values` table
+   enforces with a `CHECK`: a subject is named by both of its columns or by neither. In a stored value `tenant_id` is
+   a real tenant id at every scope, platform scope being the root tenant's id; only the shape check, which is handed
+   a value and no tenant, completes the record with the nil UUID. The base carries an
+   `x-gts-traits-schema` with the declaration's own properties: `scope_class`, `data_classification`, `mode`,
+   `requires_step_up`, `anonymous_exposable`, `domain_affinity`, `licence_feature`. It is a new major rather than a
+   revision of `v1`, because the Registry compares a revision with the one before it: a base published without a
+   vocabulary allowed any trait, and a vocabulary narrows that.
+2. The **owning gear authors the setting's type** as a JSON document derived from that base and publishes it with its
+   GTS manifest: `value` narrowed to the fields of the setting, each field carrying its default as `default`; `title`
+   and `description` as the label and the description; and the rest in `x-gts-traits`. The Registry checks the traits
+   against the vocabulary at admission, fills the defaults in, and refuses a type whose `value` is not an object.
+3. The **Settings gear reads the declaration off that type**. It lists the types under the second base at its own
+   init — every gear's manifest is admitted before any `init` — and on a timer, and reconciles each as a contributed
+   declaration. No call is made by the owning gear, and nothing is composed or registered by this one.
+4. The **key says which way a setting is declared**: under `setting_type.v2~` by its published type, under
+   `setting_type.v1~` by a call. The same derived half under the two bases is two settings.
+5. For such a setting the declaration's `value_type_id` is **its own key**: the type of its value is the `value` of
+   its own type, and no separate value type is named. A value is checked inside the record the type describes,
+   against the type's resolved schema.
+6. **A value is always an object.** A setting of one flag or one text is an object of one field. An object can gain
+   an optional field in a later revision of the same type; a bare scalar could not change at all.
+
+The Schema Default of such a setting lives in the type, as the `default` of each field of `value`; the declaration's
+default is those put together, and a `default` on `value` itself replaces them. The first base's rule — the default
+lives on the declaration alone, never in the type — stays the rule for a type this gear composes: there the
+declaration is the authored statement and the type is derived from it. Here the type is the authored statement and
+the declaration is derived from it, so in both cases the default has one home.
+
+A secret setting says so in `data_classification`. The vocabulary has no `secret` trait and none of the traits a
+catalogue value type carries for the text of a value (`multiline`, `regex`, `cron_dialect`, `dynamic_enum_source`,
+`entity_reference`): those describe a value that is one text, and a value here is an object whose fields state their
+own rules in their schemas.
+
+The decision rests on four rules of the Registry, each pinned by `tests/gts_admission_test.rs` against the Registry
+itself:
+
+* a type whose `value` is not an object is refused under the second base;
+* a trait outside the vocabulary is refused, because the vocabulary is closed;
+* a revision of the base that adds an optional trait is admitted, and one that adds a required trait is refused;
+* a revision of a setting's type that adds an optional field is admitted, and one that adds a required field is
+  refused.
+
+Consequences:
+
+* Good, because a gear states a setting once, in one JSON document, and needs neither a call nor an ordering claim on
+  this gear to declare it.
+* Good, because the value's shape has one authority, the Registry, and the Registry — not this gear — checks the
+  declaration's properties.
+* Good, because both the vocabulary and a setting's value grow under the identifier they have: an optional trait, an
+  optional field and a wider enumeration are revisions, not new majors.
+* Bad, because a revision of the base is one-way across builds. The Registry orders no publishers, so an older build
+  of this gear publishes the earlier base, is refused for narrowing the vocabulary, and does not start: a trait is
+  added in a release that is not rolled back past.
+* Bad, because a change that narrows the vocabulary or the record (a new required trait, a removed one) is a third
+  base.
+* Bad, because a grant on `setting_type.v1~` does not reach a setting under `setting_type.v2~`: a policy that means
+  every setting names both bases.
+* Bad, because a setting does not move from one way of declaring it to the other under the same key; its values are
+  not carried between the two bases.
+* Bad, because a type that constrains `tenant_id`, `subject_type` or `subject_id` is not declared: which tenant and
+  which subject a value is for is decided where it is written, and a setting bound to one kind of subject cannot be
+  declared this way yet.
+* Bad, because the Schema Default of a published major does not change in place: a field added to it states no
+  default, and a field with a default is a new major of the setting.
+
+## Amendment 2026-12-07: the key is the name, the registry's UUID the identity
+
+The decision stands: a setting is addressed by a GTS type identifier. What this amendment separates is the
+identifier from the identity. A GTS identifier is how a type is presented; the registry assigns each type a UUID,
+and it is the registry that may later rename a type or accept an alias for it.
+
+* The declaration stores the registry's UUID of the setting's type and treats it as the identity of that type in
+  storage. The key is stored beside it as the canonical name: what a reader, a REST path and a policy use, and
+  the local index a read finds its row through.
+* The audit store indexes on the UUID. A record keeps the key as text, as it read when the record was written,
+  because a record outlives a purged declaration and may outlive the registration of its type.
+* The schema of a type is read from the registry by the UUID, and the declaration records the registry's
+  `resource_version` of the revision it was reconciled against.
+
+Consequences:
+
+* Good, because a renamed or aliased type costs one column of one table: values, restrictions and audit records
+  do not hold the name as a reference.
+* Good, because the registry stays the one authority for a schema, addressed by an identity it controls.
+* Neutral, because the registry derives the UUID from the identifier today: on the day the column is added it
+  changes no behaviour, and the schema does not depend on the derivation.
+* Bad, because a declaration row carries the same type twice, as a name and as an identity, and the reconcile
+  has to keep the name current.
+
+The design is in DESIGN §4.7 *Type identity is the registry's UUID* and §4.2 *Type Validator*; it is ahead of the
+code and is listed as such in DESIGN §2.3.
+
+## Amendment 2026-12-07: every setting becomes a record type
+
+The amendment of 2026-12-02 introduced a second base, `setting_type.v2~`, for a setting a gear declares by
+publishing its type: a record whose `value` is an object and whose declaration sits in the type's traits. It left
+the settings an administrator creates, and the ones a gear declares by a call, under `setting_type.v1~` with a
+separate value type named by `value_type_id`.
+
+The target is one model. Every setting's type derives from `setting_type.v2~`; a value is always an object; the
+shape of a value is the `value` of the setting's own type, and `value_type_id` is gone. The catalogue stays as the
+types of fields, referred to by `$ref`. An administrator sends the fields of a setting and the gear composes and
+registers the record type; the declaring call `register_declarations` is retired in favour of publishing.
+
+* Good, because a setting has one description, in the registry, and the gear holds no second statement of its
+  shape.
+* Good, because one base remains: a policy that means every setting names one type, and a setting has one way to
+  grow, by adding a field.
+* Bad, because it breaks the REST contract and the SDK: the create body, the shape of every value, and the
+  declaring call change together, and the administrative front end moves with them.
+
+Until that change ships, administrative settings stay under `setting_type.v1~` and the current contract holds.
+The design and the transition are in DESIGN §4.1 *Target model: every setting is a record type*.
 
 ## Traceability
 
