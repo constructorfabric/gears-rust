@@ -367,10 +367,10 @@ verbose_file_reads = "deny"
 cel-core = "=0.5.1"
 quota-enforcement-engine-cel = { package = "cf-gears-quota-enforcement-engine-cel", version = "0.1.9", path = "gears/system/quota-enforcement/plugins/quota-enforcement-engine-cel" }
 apalis = { version = "=1.0.0", default-features = false, features = ["tracing", "limit"] }
-apalis-core = "=1.0.0"
+apalis-core = "=1.3.0"
 # Keep SQLx runtime/TLS settings in the workspace. The adapter's default
 # tokio-comp feature enables rustls/ring alongside our aws-lc-rs provider.
-apalis-postgres = { version = "=1.0.0", default-features = false, features = ["migrate"] }
+apalis-postgres = { version = "=1.2.0", default-features = false, features = ["migrate"] }
 # libs
 toolkit = { package = "cf-gears-toolkit", version = "0.16.1", path = "libs/toolkit" }
 toolkit-http = { package = "cf-gears-toolkit-http", version = "0.9.4", path = "libs/toolkit-http" }
