@@ -183,6 +183,158 @@ fn every_resource_type_stub_constrains_nothing() {
     }
 }
 
+#[test]
+fn the_second_base_is_identified_by_its_wire_constant_and_carries_the_trait_vocabulary() {
+    use super::{SETTING_TYPE_BASE_V2, setting_traits_schema, setting_type_base_v2_schema};
+    let schema = setting_type_base_v2_schema();
+    assert_eq!(
+        schema["$id"],
+        serde_json::json!(format!("gts://{SETTING_TYPE_BASE_V2}"))
+    );
+    assert_eq!(schema["x-gts-abstract"], serde_json::json!(true));
+    assert_eq!(schema["x-gts-traits-schema"], setting_traits_schema());
+    // A subject is an object of any GTS type; `type` is the setting's own.
+    assert_eq!(
+        schema["properties"]["subject_type"]["x-gts-type-ref"],
+        serde_json::json!(format!("{}*", toolkit_gts::GTS_ID_PREFIX))
+    );
+    assert_eq!(
+        schema["properties"]["type"]["x-gts-type-ref"],
+        serde_json::json!("/$id")
+    );
+}
+
+/// One value of a setting as the second base records it.
+fn record(value: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "type": format!("{}cf.bss.pricing.default_timing.v1~", super::SETTING_TYPE_BASE_V2),
+        "tenant_id": "6f1c2a0e-6c0b-4c53-9a54-3d1f0a2b7c11",
+        "value": value
+    })
+}
+
+#[test]
+fn the_second_base_records_a_value_as_an_object_in_a_closed_record() {
+    let base = jsonschema::options()
+        .should_validate_formats(true)
+        .build(&super::setting_type_base_v2_schema())
+        .expect("the base is a JSON Schema");
+    assert!(base.is_valid(&record(&serde_json::json!({ "timing": "advance" }))));
+    assert!(base.is_valid(&record(&serde_json::json!({}))));
+    for bare in [
+        serde_json::json!("advance"),
+        serde_json::json!(true),
+        serde_json::json!(["USD"]),
+    ] {
+        assert!(!base.is_valid(&record(&bare)), "{bare} is no object");
+    }
+
+    let mut stray = record(&serde_json::json!({}));
+    stray["note"] = serde_json::json!("x");
+    assert!(!base.is_valid(&stray), "the record is closed");
+
+    let mut no_tenant = record(&serde_json::json!({}));
+    no_tenant
+        .as_object_mut()
+        .expect("a record")
+        .remove("tenant_id");
+    assert!(!base.is_valid(&no_tenant));
+}
+
+#[test]
+fn the_second_base_names_a_subject_by_both_of_its_fields_or_by_neither() {
+    let base = jsonschema::options()
+        .should_validate_formats(true)
+        .build(&super::setting_type_base_v2_schema())
+        .expect("the base is a JSON Schema");
+    let subject_type = serde_json::json!("gts.cf.core.idp.user.v1~");
+    let subject_id = serde_json::json!("0b0f6d0a-2f0c-4d55-8f0e-0a5d3c1e9b22");
+
+    let mut both = record(&serde_json::json!({}));
+    both["subject_type"] = subject_type.clone();
+    both["subject_id"] = subject_id.clone();
+    assert!(base.is_valid(&both));
+
+    let mut type_only = record(&serde_json::json!({}));
+    type_only["subject_type"] = subject_type;
+    assert!(!base.is_valid(&type_only));
+
+    let mut id_only = record(&serde_json::json!({}));
+    id_only["subject_id"] = subject_id;
+    assert!(!base.is_valid(&id_only));
+}
+
+#[test]
+fn the_trait_vocabulary_requires_what_is_never_guessed_and_defaults_the_protective_choices() {
+    // A type that says nothing more is protected and never served
+    // anonymously; where its values may exist and how they are shown are the
+    // two things it must say.
+    let vocabulary = super::setting_traits_schema();
+    assert_eq!(
+        vocabulary["required"],
+        serde_json::json!(["scope_class", "data_classification"])
+    );
+    for required in ["scope_class", "data_classification"] {
+        assert!(
+            vocabulary["properties"][required].get("default").is_none(),
+            "{required}"
+        );
+    }
+    assert_eq!(
+        vocabulary["properties"]["requires_step_up"]["default"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        vocabulary["properties"]["anonymous_exposable"]["default"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        vocabulary["properties"]["data_classification"]["enum"],
+        serde_json::json!(["public", "pii", "secret"])
+    );
+    assert!(
+        vocabulary["properties"].get("secret").is_none(),
+        "a secret setting says so in its classification alone"
+    );
+    // Closed: the registry refuses a trait outside it, and admits a revision
+    // of the base that adds an optional one.
+    assert_eq!(vocabulary["additionalProperties"], serde_json::json!(false));
+}
+
+#[test]
+fn a_trait_set_is_checked_by_the_vocabulary() {
+    let vocabulary = jsonschema::validator_for(&super::setting_traits_schema())
+        .expect("the vocabulary is a JSON Schema");
+    let stated = |extra: serde_json::Value| {
+        let mut traits =
+            serde_json::json!({ "scope_class": "local", "data_classification": "public" });
+        for (name, value) in extra.as_object().expect("an object") {
+            traits[name] = value.clone();
+        }
+        traits
+    };
+    assert!(vocabulary.is_valid(&stated(serde_json::json!({}))));
+    assert!(
+        !vocabulary.is_valid(&serde_json::json!({ "data_classification": "public" })),
+        "no scope class"
+    );
+    assert!(
+        !vocabulary.is_valid(&serde_json::json!({ "scope_class": "local" })),
+        "no classification"
+    );
+    assert!(
+        !vocabulary.is_valid(&stated(serde_json::json!({ "colour": "red" }))),
+        "a trait outside the vocabulary"
+    );
+    assert!(vocabulary.is_valid(&stated(
+        serde_json::json!({ "data_classification": "secret" })
+    )));
+    assert!(
+        !vocabulary.is_valid(&stated(serde_json::json!({ "multiline": true }))),
+        "a trait of a catalogue value type"
+    );
+}
+
 /// What the types registry is handed for this crate: the crate's own collector,
 /// which the gear's publication merges into its manifest.
 fn collector_ids() -> Vec<String> {
@@ -199,6 +351,7 @@ fn the_crate_collector_holds_every_declaration() {
     let ids = collector_ids();
     for wanted in [
         super::SETTING_TYPE_BASE,
+        super::SETTING_TYPE_BASE_V2,
         DECLARATION_SCHEMA,
         VALUE_SCHEMA,
         CATEGORY_SCHEMA,
@@ -216,11 +369,11 @@ fn the_crate_collector_holds_every_declaration() {
 
 #[test]
 fn the_crate_collector_holds_nothing_else() {
-    // The setting base, the resource types and the value-type catalogue:
-    // a stray entry would be published under this gear's name.
+    // The two setting bases, the resource types and the value-type
+    // catalogue: a stray entry would be published under this gear's name.
     assert_eq!(
         collector_ids().len(),
-        4 + crate::catalogue::CATALOGUE.len(),
+        5 + crate::catalogue::CATALOGUE.len(),
         "{:?}",
         collector_ids()
     );

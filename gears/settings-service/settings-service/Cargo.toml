@@ -1,7 +1,7 @@
 # Created: 2026-08-12 by Virtuozzo International GmbH
 [package]
 name = "cf-gears-settings-service"
-version = "0.4.6"
+version = "0.4.7"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -68,7 +68,7 @@ http = { workspace = true }
 toolkit = { workspace = true }
 toolkit-db = { workspace = true }
 # The pending-secret sweep runs on the gear's managed lifecycle tick.
-tokio = { workspace = true, features = ["time", "macros", "rt"] }
+tokio = { workspace = true, features = ["time", "macros", "rt", "sync"] }
 tokio-util = { workspace = true }
 # Step-up: the presented token is validated by the platform's AuthN resolver,
 # fetched from the hub at first use; the freshness claims are read from it.

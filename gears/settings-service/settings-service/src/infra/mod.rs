@@ -11,6 +11,8 @@ pub mod sdk_error_mapping;
 pub mod secret_manager;
 pub mod security_metrics;
 pub mod setting_type_registrar;
+pub mod setting_type_registration;
+pub mod setting_types;
 pub mod step_up;
 pub mod storage;
 pub mod tenant_hierarchy;

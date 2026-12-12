@@ -148,6 +148,10 @@ pub struct RecordingAudit {
     pub records: Mutex<Vec<AuditRecord>>,
     /// The declaration key whose record is refused; every other is kept.
     pub fail_on_key: Mutex<Option<String>>,
+    /// For each record of `records`, whether it was appended by a task that
+    /// held a transaction: such a record goes with that transaction, and one
+    /// appended outside stays whatever becomes of it.
+    pub in_transaction: Mutex<Vec<bool>>,
 }
 
 impl RecordingAudit {
@@ -187,6 +191,10 @@ impl AuditSink for Arc<RecordingAudit> {
             });
         }
         self.records.lock().expect("audit lock").push(record);
+        self.in_transaction
+            .lock()
+            .expect("audit lock")
+            .push(toolkit_db::secure::in_transaction_for_testing());
         Ok(())
     }
 }
@@ -1382,6 +1390,13 @@ pub struct RecordingSecrets {
     pub row_probe: Mutex<Option<RowProbe>>,
     /// What the probe saw at each release, in order.
     pub row_present_at_release: Mutex<Vec<bool>>,
+    /// A database the store answers a read through, as the Credential Store
+    /// of this process does through its own: every read asks it for a
+    /// connection first, which a task that holds a transaction is refused.
+    pub beside: Mutex<Option<Arc<DBProvider<DbError>>>>,
+    /// A value row written while the next read is answered: the credential an
+    /// administrator sets in the middle of somebody else's reads.
+    pub written_during_next_read: Mutex<Option<crate::domain::value::ValueDraft>>,
 }
 
 impl RecordingSecrets {
@@ -1410,6 +1425,18 @@ impl RecordingSecrets {
     pub fn lose_next_answer(&self) {
         self.lose_next_answer
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Answer every read through a connection of `db`, the way the Credential
+    /// Store of this process answers through its own database.
+    pub fn answer_through(&self, db: Arc<DBProvider<DbError>>) {
+        *self.beside.lock().expect("secrets lock") = Some(db);
+    }
+
+    /// Write `row` while the next read is answered. Needs
+    /// [`Self::answer_through`].
+    pub fn write_during_next_read(&self, row: crate::domain::value::ValueDraft) {
+        *self.written_during_next_read.lock().expect("secrets lock") = Some(row);
     }
 
     /// Make every operation fail as unavailable from now on.
@@ -1468,6 +1495,28 @@ impl crate::domain::ports::SecretManager for RecordingSecrets {
         secret_ref: &str,
     ) -> Result<SecretString, DomainError> {
         self.check()?;
+        let beside = self.beside.lock().expect("secrets lock").clone();
+        if let Some(db) = beside {
+            // The store's own connection. Asked for inside a transaction it
+            // is refused, and the store then cannot answer.
+            let conn = db.conn().map_err(|err| DomainError::Unavailable {
+                detail: format!("the fake store has no connection: {err}"),
+            })?;
+            let written = self
+                .written_during_next_read
+                .lock()
+                .expect("secrets lock")
+                .take();
+            if let Some(row) = written {
+                crate::domain::value::ValueRepository::insert(
+                    &crate::infra::storage::value_repo::ValueRepo,
+                    &conn,
+                    &AccessScope::allow_all(),
+                    row,
+                )
+                .await?;
+            }
+        }
         self.entries
             .lock()
             .expect("secrets lock")
@@ -2943,4 +2992,20 @@ fn labels<'a>(
         .collect();
     labels.sort();
     labels
+}
+
+/// The Types Registry as a gear's init finds it: holding what this service's
+/// manifest publishes that a setting type may name, the setting-type base and
+/// the value-type catalogue. Every manifest is admitted before any init runs.
+pub fn registry_after_the_manifest()
+-> std::sync::Arc<types_registry_sdk::testing_platform::MockTypesRegistry> {
+    let registry = types_registry_sdk::testing_platform::MockTypesRegistry::new();
+    registry.seed(
+        settings_service_sdk::gts::SETTING_TYPE_BASE_V2,
+        settings_service_sdk::gts::setting_type_base_v2_schema(),
+    );
+    for value_type in settings_service_sdk::catalogue::CATALOGUE {
+        registry.seed(value_type.id, (value_type.schema)());
+    }
+    std::sync::Arc::new(registry)
 }

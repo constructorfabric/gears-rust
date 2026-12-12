@@ -676,6 +676,57 @@ impl SettingsService {
 
 impl SettingsService {
     /// Refuse a configuration the gear cannot run under.
+    /// The door both ways of declaring a setting go through.
+    ///
+    /// A gear registers its declarations, or hands in the types of its
+    /// settings, through `SettingsContributionClient` from its own init, so
+    /// the client is bound into the hub here and nothing is declared before a
+    /// gear calls.
+    fn bind_contributions(
+        &self,
+        ctx: &GearCtx,
+        audit: crate::infra::storage::audit_store::AuditStore,
+        cache: Arc<crate::domain::resolution::EffectiveCache>,
+        setting_types: Arc<crate::infra::setting_types::SettingTypes>,
+        secrets: Arc<dyn crate::domain::ports::SecretManager>,
+    ) -> anyhow::Result<()> {
+        let contributions = Arc::new(
+            crate::domain::contribution::ContributionService::new(
+                crate::infra::storage::declaration_repo::DeclarationRepo,
+                crate::infra::storage::category_repo::CategoryRepo,
+                crate::infra::storage::value_repo::ValueRepo,
+                self.validator()?,
+                Arc::new(
+                    crate::infra::setting_type_registrar::TypesRegistryRegistrar::new(
+                        self.types()?,
+                    ),
+                ),
+                audit,
+            )
+            .with_secrets(secrets),
+        );
+        let contribution_client: Arc<dyn SettingsContributionClient> = Arc::new(
+            crate::infra::contribution_client::ContributionClient::new(
+                self.db()?,
+                contributions,
+                cache,
+                Arc::new(crate::infra::write_metrics::LoggingPublisher),
+            )
+            // A type handed in is registered in the Types Registry from
+            // here: the owning gear states it in one place, this call.
+            .with_setting_types(
+                crate::infra::setting_type_registration::SettingTypeRegistration::new(
+                    ctx.client_hub(),
+                    ctx.cancellation_token().clone(),
+                ),
+                setting_types,
+            ),
+        );
+        ctx.client_hub()
+            .register::<dyn SettingsContributionClient>(contribution_client);
+        Ok(())
+    }
+
     fn check_config(ctx: &GearCtx, config: &SettingsServiceConfig) -> anyhow::Result<()> {
         // The two SDK traits are bound in process and have no remote contract
         // to reach, so a deployment that wires one remotely is refused here
@@ -733,12 +784,18 @@ impl Gear for SettingsService {
         self.types
             .set(types)
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
+        // The types of the settings declared by their own types: empty here,
+        // and filled as each owning gear hands its types in from its own init.
+        let setting_types = Arc::new(crate::infra::setting_types::SettingTypes::new());
         // Built over the registry client above: validation of a value against
         // its type is the one path that consults the registry per call, and it
-        // fails closed on a type the registry does not know.
+        // fails closed on a type the registry does not know. The type of a
+        // setting declared by its own type is the exception: it is read from
+        // what its gear handed in, never from the registry.
         self.validator
             .set(Arc::new(
-                crate::infra::type_validator::GtsTypeValidator::new(self.types()?),
+                crate::infra::type_validator::GtsTypeValidator::new(self.types()?)
+                    .with_published_types(Arc::clone(&setting_types) as _),
             ))
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
 
@@ -875,6 +932,7 @@ impl Gear for SettingsService {
         let write_metrics: Arc<dyn crate::domain::ports::WriteMetrics> =
             Arc::new(crate::infra::write_metrics::OtelWriteMetrics::new());
         let secrets_for_admin = Arc::clone(&secrets);
+        let secrets_for_contributions = Arc::clone(&secrets);
         let writer = Arc::new(crate::domain::writes::ValueWriter::new(
             crate::infra::storage::value_repo::ValueRepo,
             Arc::clone(&resolver),
@@ -917,25 +975,13 @@ impl Gear for SettingsService {
         ctx.client_hub()
             .register::<dyn SettingsReaderClient>(reader);
 
-        let contributions = Arc::new(crate::domain::contribution::ContributionService::new(
-            crate::infra::storage::declaration_repo::DeclarationRepo,
-            crate::infra::storage::category_repo::CategoryRepo,
-            crate::infra::storage::value_repo::ValueRepo,
-            self.validator()?,
-            Arc::new(
-                crate::infra::setting_type_registrar::TypesRegistryRegistrar::new(self.types()?),
-            ),
+        self.bind_contributions(
+            ctx,
             audit.clone(),
-        ));
-        let contribution_client: Arc<dyn SettingsContributionClient> =
-            Arc::new(crate::infra::contribution_client::ContributionClient::new(
-                self.db()?,
-                contributions,
-                Arc::clone(&cache),
-                Arc::new(crate::infra::write_metrics::LoggingPublisher),
-            ));
-        ctx.client_hub()
-            .register::<dyn SettingsContributionClient>(contribution_client);
+            Arc::clone(&cache),
+            setting_types,
+            secrets_for_contributions,
+        )?;
         // @cpt-end:cpt-cf-settings-service-algo-gear-foundation-gear-init:p1:inst-gf-init-7
 
         self.declarations
@@ -943,7 +989,8 @@ impl Gear for SettingsService {
                 crate::domain::declaration::DeclarationService::new(
                     crate::infra::storage::declaration_repo::DeclarationRepo,
                     self.types()?,
-                ),
+                )
+                .with_validator(self.validator()?),
             ))
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
 

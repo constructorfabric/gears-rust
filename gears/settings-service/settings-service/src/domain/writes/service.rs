@@ -460,6 +460,45 @@ where
         Ok(declaration)
     }
 
+    /// Refuse a set when the declaration and the setting's own type disagree
+    /// on whether its value is a secret.
+    ///
+    /// A setting declared by its own type takes `has_secret_trait` from the
+    /// type once, when it is first declared. A later document of the same type
+    /// that says otherwise is refused as a declaration and leaves the row as
+    /// it was, so the two can disagree for as long as that build runs. The row
+    /// alone would then send a credential inline, in plaintext. A set is
+    /// refused instead; reads, reverts and removals go on.
+    ///
+    /// A setting declared by a call names a separate value type, which cannot
+    /// change under the declaration, and is not looked up again here.
+    async fn secret_boundary_holds(&self, declaration: &Declaration) -> Result<(), DomainError> {
+        let declared_by_type =
+            SettingKey::parse(&declaration.key).is_ok_and(|key| key.is_declared_by_type());
+        if !declared_by_type {
+            return Ok(());
+        }
+        let traits = self
+            .validator
+            .resolve_traits(&declaration.value_type_id)
+            .await?;
+        if traits.secret == declaration.has_secret_trait {
+            return Ok(());
+        }
+        Err(DomainError::Conflict {
+            detail: format!(
+                "secretness_changed: `{}` is declared {} and its type says otherwise; no value \
+                 is taken until the owning gear publishes a type that agrees with the declaration",
+                declaration.key,
+                if declaration.has_secret_trait {
+                    "a secret"
+                } else {
+                    "not a secret"
+                }
+            ),
+        })
+    }
+
     /// The write gate order, after authorization — which the caller decided
     /// first, without consulting step-up: the declaration, the target, the
     /// caller's own access, and step-up last.
@@ -697,6 +736,11 @@ where
                 pending_id,
             } => {
                 // @cpt-begin:cpt-cf-settings-service-flow-secret-values-stage:p1:inst-sv-stage-8
+                // Staged under the declaration as it was then. The type may
+                // have left the secret side since — a restart falls inside a
+                // token's life — and a reference is filed under no setting
+                // whose type no longer agrees with its row.
+                self.secret_boundary_holds(declaration).await?;
                 // Validated and stored when it was staged; the store leg is
                 // skipped and the reference goes on to the commit as any
                 // secret's would, the token's row consumed there.
@@ -714,6 +758,11 @@ where
         // @cpt-begin:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-1
         // @cpt-begin:cpt-cf-settings-service-flow-secret-values-set:p1:inst-sv-set-1
         // @cpt-begin:cpt-cf-settings-service-flow-secret-values-set:p1:inst-sv-set-2
+        // Where the value is held is decided by the row. For a setting
+        // declared by its own type the row is checked against that type
+        // first: a declaration the type no longer agrees with is not a rule
+        // to store a credential by.
+        self.secret_boundary_holds(declaration).await?;
         // A secret is still a typed value: validated like any other, before
         // anything is stored anywhere.
         self.validator

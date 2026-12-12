@@ -54,6 +54,176 @@ pub fn setting_type_base_schema() -> serde_json::Value {
 submit_type_schema!(SETTING_TYPE_BASE, || setting_type_base_schema().to_string());
 // @cpt-end:cpt-cf-settings-service-algo-gear-foundation-gear-init:p1:inst-gf-init-9
 
+/// The abstract base of a setting declared by its own type, as a wire string.
+///
+/// A gear that owns a setting writes one type derived from this base, hands
+/// it to [`crate::api::SettingsContributionClient::register_settings`]
+/// and states it nowhere else: the service registers it in the types
+/// registry. The service reads the declaration off the type handed in: the value's shape from the narrowed `value`, the
+/// Schema Default from the `default` of each field of `value`, the label and
+/// the description from `title` and `description`, and everything else from
+/// the type's `x-gts-traits`. A key under [`SETTING_TYPE_BASE`] is declared
+/// by spelling the declaration out instead, and the service composes its
+/// type.
+///
+/// A second major rather than a revision of the first: a base published
+/// without a trait vocabulary cannot gain one, because the registry compares a
+/// revision with the one before it and a vocabulary narrows what the first
+/// base allowed.
+pub const SETTING_TYPE_BASE_V2: &str = toolkit_gts::gts_id!("cf.core.settings.setting_type.v2~");
+
+/// Every base whose derived types are the types of settings declared by
+/// their own types.
+///
+/// A key under one of these is declared by its type; a key under
+/// [`SETTING_TYPE_BASE`] is declared by spelling the declaration out. A
+/// further major of the base, which only a change that narrows the trait
+/// vocabulary or the record needs, is published beside these and named here:
+/// the key parser, the reading of the types handed in and the value check
+/// all read this list.
+pub const PUBLISHED_SETTING_BASES: [&str; 1] = [SETTING_TYPE_BASE_V2];
+
+/// The property of a published-setting base a setting holds its value under.
+pub const VALUE_PROPERTY: &str = "value";
+
+/// The most characters of a trait that is free text (`domain_affinity`,
+/// `licence_feature`). Both are stored with the declaration, the first under
+/// an index, and a store refuses an indexed text past a few kilobytes as a
+/// failure of the write; a type that states a longer one is refused at
+/// admission instead and declares nothing.
+pub const SETTING_TRAIT_TEXT_MAX_CHARS: usize = 256;
+
+/// The trait vocabulary of a setting declared by its own type: the
+/// `x-gts-traits-schema` of [`SETTING_TYPE_BASE_V2`].
+///
+/// A derived type's `x-gts-traits` are checked against it twice, and the
+/// defaults filled in each time. The Settings Service does it when the gear
+/// hands the type in, against the base of its own build, and declares the
+/// setting from that reading. The registry does it when the service
+/// registers the type there, against the base it holds: where the two bases
+/// differ, the defaults of the running Settings build apply.
+/// `scope_class` and `data_classification` have no default and
+/// are required: where a setting's values may exist and how they are kept and
+/// shown is never guessed. A secret setting says so in `data_classification`;
+/// there is no separate `secret` trait.
+///
+/// The vocabulary holds the declaration's own properties and nothing about
+/// the text of a value. The traits a catalogue value type carries for that
+/// (`multiline`, `regex`, `cron_dialect`, `dynamic_enum_source`,
+/// `entity_reference`) describe a value that is one text, and a value here is
+/// an object of fields; a field states its own rules in its schema.
+///
+/// The vocabulary is closed, and that is what lets it grow: the registry
+/// admits a revision of the base that adds an optional trait or widens an
+/// enumeration, because every set of traits the earlier revision allowed is
+/// still allowed. A trait outside the vocabulary is refused at admission, so
+/// a misspelt name never passes for a default. Only a change that narrows the
+/// vocabulary (a new required trait, a removed one, a narrowed enumeration)
+/// needs a further major of the base.
+#[must_use]
+pub fn setting_traits_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "scope_class": {
+                "type": "string",
+                "enum": ["global", "cascading", "local"],
+                "description": "Where values may exist and how they are inherited."
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["standard", "advanced"],
+                "default": "standard",
+                "description": "Shown to every administrator, or in advanced mode only."
+            },
+            "data_classification": {
+                "type": "string",
+                "enum": ["public", "pii", "secret"],
+                "description": "How the value is kept and shown. `public`: no special handling. `pii`: unmasked only for a caller authorized for personal data. `secret`: a credential, stored by reference, masked on every administrative path, plaintext machine-only."
+            },
+            "requires_step_up": {
+                "type": "boolean",
+                "default": true,
+                "description": "Whether changing the value needs a fresh re-authentication."
+            },
+            "anonymous_exposable": {
+                "type": "boolean",
+                "default": false,
+                "description": "Whether the effective value may be served on the unauthenticated read surface."
+            },
+            "domain_affinity": {
+                "type": "string",
+                "maxLength": SETTING_TRAIT_TEXT_MAX_CHARS,
+                "description": "Administrative domain the setting belongs to."
+            },
+            "licence_feature": {
+                "type": "string",
+                "maxLength": SETTING_TRAIT_TEXT_MAX_CHARS,
+                "description": "The licence feature that gates the setting."
+            }
+        },
+        "required": ["scope_class", "data_classification"]
+    })
+}
+
+/// The schema of [`SETTING_TYPE_BASE_V2`]: the record of one value of a
+/// setting, and the trait vocabulary a derived type states its declaration in.
+///
+/// The record is closed. It names the setting (`type`, the derived type's own
+/// id), the tenant the value belongs to, optionally the subject it is for, and
+/// the `value` itself. `value` is always an object: a derived type narrows it
+/// to the fields of its setting, and a setting of one flag or one text is an
+/// object of one field. An object can gain an optional field in a later
+/// revision of the same type; a bare scalar could not change at all.
+#[must_use]
+pub fn setting_type_base_v2_schema() -> serde_json::Value {
+    serde_json::json!({
+        "$id": format!("gts://{SETTING_TYPE_BASE_V2}"),
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "Setting (base)",
+        "description": "Abstract base of a setting declared by its own published type. A concrete setting is a type derived from this base: `value` narrowed to the fields of the setting, each field carrying its Schema Default as `default`; `title` and `description` as its label and description; and the rest of the declaration in `x-gts-traits`.",
+        "type": "object",
+        "required": ["type", "tenant_id", VALUE_PROPERTY],
+        "properties": {
+            "type": {
+                "description": "GTS type identifier of the setting.",
+                "type": "string",
+                "x-gts-type-ref": "/$id"
+            },
+            "tenant_id": {
+                "description": "The tenant the value belongs to.",
+                "type": "string",
+                "format": "uuid"
+            },
+            "subject_type": {
+                "description": "GTS type of the object the value is for. Absent when the value is the tenant's own.",
+                "type": "string",
+                "x-gts-type-ref": format!("{}*", toolkit_gts::GTS_ID_PREFIX)
+            },
+            "subject_id": {
+                "description": "The object the value is for.",
+                "type": "string",
+                "format": "uuid"
+            },
+            VALUE_PROPERTY: {
+                "description": "The value of the setting. A derived type states its fields.",
+                "type": "object"
+            }
+        },
+        "dependencies": {
+            "subject_type": ["subject_id"],
+            "subject_id": ["subject_type"]
+        },
+        "additionalProperties": false,
+        "x-gts-abstract": true,
+        "x-gts-traits-schema": setting_traits_schema()
+    })
+}
+
+submit_type_schema!(SETTING_TYPE_BASE_V2, || setting_type_base_v2_schema()
+    .to_string());
+
 /// A setting declaration — the record of what a setting *is*.
 pub const DECLARATION_SCHEMA: &str = toolkit_gts::gts_id!("cf.core.settings.declaration.v1~");
 

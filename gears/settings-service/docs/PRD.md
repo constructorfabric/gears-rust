@@ -227,8 +227,8 @@ The platform has no configuration service yet: each gear owns its own configurat
 
 **ID**: `cpt-cf-settings-service-actor-types-registry`
 
-- **Role**: The platform `types-registry` gear. Owns the GTS type/trait definitions that Setting Declarations reference for validation and rendering.
-- **Integration Direction**: Outbound — Settings Service resolves GTS type schemas from `types-registry` at declaration-authoring and value-validation time; `types-registry` does not call into Settings Service.
+- **Role**: The platform `types-registry` gear. Owns the GTS type/trait definitions that Setting Declarations reference for validation and rendering, and holds each setting's own registered GTS type, which is what makes a setting referenceable and policy-addressable platform-wide.
+- **Integration Direction**: Outbound — for a setting declared by an administrator or by a spelled-out contribution, Settings Service resolves the GTS schema of its value type from `types-registry` at declaration-authoring and value-validation time and registers the setting's own type there when the declaration is created. For a setting declared by its own type, the owning gear hands the type to Settings Service by a call and states it nowhere else: Settings Service registers the document in `types-registry` as it was handed in, reads the declaration and the schema its values are validated against off that document, and does not read the registry's copy back. `types-registry` does not call into Settings Service.
 - **Availability Expectation**: Required at declaration-authoring and value-write time for type resolution/validation. If briefly unavailable, already-validated effective values continue to be servable from cache per [§6.1 Performance: Read-Path Caching](#61-gear-specific-nfrs).
 
 #### Account Management

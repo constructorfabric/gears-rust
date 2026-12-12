@@ -153,6 +153,52 @@ pub trait SettingsContributionClient: Send + Sync {
         declarations: Vec<crate::models::ContributedDeclaration>,
     ) -> Result<crate::models::ReconcileResult, CanonicalError>;
 
+    /// Declare this module's settings by their own types.
+    ///
+    /// Each element of `types` is the JSON Schema document of one setting
+    /// type, derived from [`crate::gts::SETTING_TYPE_BASE_V2`] and named by
+    /// its `$id`. The declaration is read off the document — the key from
+    /// `$id`, the value's shape from `value`, the Schema Default from the
+    /// defaults of the fields of `value`, the label and the description from
+    /// `title` and `description`, the rest from `x-gts-traits` — and
+    /// reconciled as [`Self::register_declarations`] reconciles a spelled-out
+    /// one.
+    ///
+    /// This call is the one place the module states the type. The service
+    /// registers the document in the types registry itself, for whoever
+    /// reads types, so the module lists no setting type in its own GTS
+    /// manifest. The registry's copy is not read back: what the module hands
+    /// in here is what it declares. A document the registry does not admit —
+    /// a change it does not take as a revision of the type it holds — makes
+    /// no declaration.
+    ///
+    /// Called from the module's own init at every start, like
+    /// [`Self::register_declarations`]: the service checks the values of
+    /// such a setting against the type handed in to the running process.
+    /// Nothing is queued: when the call returns, every setting it did not
+    /// refuse is declared, and the module reads it through
+    /// [`SettingsReaderClient`] at once, in the same init.
+    /// Where a call carries several majors of one setting, the highest is
+    /// the declaration and the others only say what the values of their own
+    /// major are checked against.
+    ///
+    /// A document that makes no declaration is reported in
+    /// [`crate::models::ReconcileResult::errors`] and costs no other document
+    /// its declaration. An error is named by the document's `$id`, or by its
+    /// position in `types` (`#0`) when it states none. A setting declared
+    /// this way is retired with [`Self::retire_declarations`]; leaving its
+    /// type out of a later call retires nothing.
+    ///
+    /// # Errors
+    /// The service could not carry the call out — the database failed, say.
+    /// Nothing is then known of the documents that were not yet reconciled.
+    async fn register_settings(
+        &self,
+        ctx: &SecurityContext,
+        owner_module: String,
+        types: Vec<serde_json::Value>,
+    ) -> Result<crate::models::ReconcileResult, CanonicalError>;
+
     /// Retire declarations this module previously registered.
     async fn retire_declarations(
         &self,
