@@ -1658,6 +1658,7 @@ pub struct RepoSyncStatusRecord {
     /// accepted and cleared once Discovery binds it; a resume tests it before
     /// `credential_key` (gears-rust#6210).
     pub credential_key_pending: Option<String>,
+    pub scope: Option<ScopeConfig>,
 }
 
 #[async_trait]

@@ -3976,7 +3976,7 @@ impl Service {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "the row's own fields, one per argument, plus the requested credential"
+        reason = "the row's own fields, one per argument, plus the requested credential and scope"
     )]
     async fn mark_repo_status_in(
         &self,
@@ -3987,6 +3987,7 @@ impl Service {
         status: RepoRunStatus,
         synced_at: Option<String>,
         credential: &SyncCredential,
+        sync_scope: ScopeConfig,
     ) -> Result<(), DomainError> {
         let tenant_id = ctx.subject_tenant_id();
 
@@ -4009,6 +4010,7 @@ impl Service {
                 .or_else(|| previous.as_ref().and_then(|p| p.last_synced_at.clone())),
             credential_key: previous.and_then(|p| p.credential_key),
             credential_key_pending,
+            scope: Some(sync_scope),
         };
         self.repo_sync_status
             .upsert(scope, tenant_id, record)
@@ -4189,7 +4191,9 @@ impl Service {
                 continue;
             };
             match self
-                .enqueue_sync_scoped(ctx, &scopes, owner, name, None, force, None, None, true)
+                .enqueue_sync_scoped(
+                    ctx, &scopes, owner, name, repo.scope, force, None, None, true,
+                )
                 .await
             {
                 Ok(queued) => outcome.session_ids.push(queued.session_id),
@@ -4527,6 +4531,7 @@ impl Service {
                 RepoRunStatus::InProgress,
                 None,
                 &credential,
+                sync_scope,
             )
             .await?;
             self.sync_sessions
