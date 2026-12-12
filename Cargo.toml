@@ -939,7 +939,7 @@ encoding_rs = "0.8"
 # PDF text through libpdfium, which file-parser's build.rs downloads (pinned build,
 # SHA-256 verified) and embeds. The `pdfium_NNNN` feature must be the highest one not
 # above that build: default features select a newer API and fail to bind.
-pdfium-render = { version = "=0.9.5", default-features = false, features = ["pdfium_7881", "thread_safe"] }
+pdfium-render = { version = "=0.9.7", default-features = false, features = ["pdfium_7881", "thread_safe"] }
 # Build-time only: unpacking the pdfium archive in file-parser's build.rs.
 tar = { version = "0.4", default-features = false }
 # Content-based file type detection (ONNX model, embedded weights). Used
