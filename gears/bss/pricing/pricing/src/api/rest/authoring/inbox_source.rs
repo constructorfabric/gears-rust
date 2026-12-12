@@ -7,6 +7,13 @@
 //!   column compare (D-470), never a second one.
 //! - **The counts** are the counts door's own grouped statement, on the plain connection, never in
 //!   the list's serializable transaction (the phase 9 review's R32).
+//! - **The search** (`q`, approvals AP-D-12) is a condition of those same two statements,
+//!   [`UnitListFilter::text`], so the page and the counts keep the same units.
+//! - **The sort.** Pricing has no escalation: every unit's `escalates_at` is null (the door's
+//!   unit carries none, so [`InboxUnit::from_door`] reads it as null). Under
+//!   `SortField::EscalatesAt` every key is therefore null, and the inbox's order of null keys is
+//!   `(submitted_at, id)` in the asked direction, which is this source's one keyset. Both sorts
+//!   are served by the same page.
 //! - **The card** is the card door's handler; a miss inside the tenant is `None`.
 //! - **A vote** is the vote door, sent through the authoring router this gear serves, under the
 //!   gear's enforcer and its error layer: the door's grant (`approval_unit` approve, or submit for
@@ -38,7 +45,7 @@ use super::{AuthoringState, approvals};
 use crate::authz::{self, actions, resource_types};
 use crate::infra::approval_kinds::Kind;
 use crate::infra::storage::repo::approval_repo::{
-    UnitListField, UnitListMapping, submission_order,
+    UnitListField, UnitListFilter, UnitListMapping, submission_order,
 };
 
 /// The name this source is registered under in `ClientHub` (`ClientScope`).
@@ -94,6 +101,22 @@ fn foreign_kind(narrowing: &SourceNarrowing) -> bool {
         .kind
         .as_deref()
         .is_some_and(|kind| Kind::parse(kind).is_none())
+}
+
+/// The door's narrowing with the inbox's `q` added: the one filter the page and the counts read.
+///
+/// # Errors
+/// The door's own refusal of the narrowing ([`super::unit_narrowing`]).
+fn searched(narrowing: &SourceNarrowing) -> Result<UnitListFilter, CanonicalError> {
+    Ok(UnitListFilter {
+        text: narrowing.q.clone(),
+        ..super::unit_narrowing(
+            narrowing.state.as_deref(),
+            narrowing.kind.as_deref(),
+            narrowing.ref_id,
+            narrowing.book_id,
+        )?
+    })
 }
 
 /// The pager's own cursor for the key after which a page starts, in the list's one order
@@ -183,12 +206,9 @@ impl ApprovalSourceV1 for PricingApprovalSource {
             self.read_scope(&ctx),
             super::approval_flag_scopes(&self.enforcer, &ctx),
         )?;
-        let filter = super::unit_narrowing(
-            q.narrowing.state.as_deref(),
-            q.narrowing.kind.as_deref(),
-            q.narrowing.ref_id,
-            q.narrowing.book_id,
-        )?;
+        let filter = searched(&q.narrowing)?;
+        // `q.sort` is not read: every pricing unit's `escalates_at` is null, so the
+        // `escalates_at` order of its units is their `(submitted_at, id)` order (module docs).
         let direction = match q.order {
             Order::Asc => SortDir::Asc,
             Order::Desc => SortDir::Desc,
@@ -206,6 +226,7 @@ impl ApprovalSourceV1 for PricingApprovalSource {
             impact: q.impact,
             approve_scope,
             submit_scope,
+            backend: self.state.db.db().backend(),
         };
         let listed = transaction_read(&self.state.db.db(), move |tx| {
             let (scope, ctx, request) = (scope.clone(), ctx.clone(), request.clone());
@@ -235,13 +256,18 @@ impl ApprovalSourceV1 for PricingApprovalSource {
             return Ok(SourceCounts::default());
         }
         let (ctx, scope) = self.read_scope(ctx).await?;
-        let filter =
-            super::unit_narrowing(n.state.as_deref(), n.kind.as_deref(), n.ref_id, n.book_id)?;
+        let filter = searched(n)?;
         // The counts door's connection: one grouped statement is its own snapshot, never read in
         // the list's serializable transaction.
         let conn = self.state.db.conn().map_err(support::DoorError::from)?;
-        let response =
-            approvals::count_units(&conn, &scope, ctx.subject_tenant_id(), &filter).await?;
+        let response = approvals::count_units(
+            &conn,
+            self.state.db.db().backend(),
+            &scope,
+            ctx.subject_tenant_id(),
+            &filter,
+        )
+        .await?;
         serde_json::from_value(door_json(response).await?).map_err(|e| not_inbox(&e))
     }
 

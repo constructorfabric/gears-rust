@@ -1,4 +1,4 @@
-//! K-way merge of source pages by `(submitted_at, id)`. No I/O.
+//! K-way merge of source pages in the asked sort ([`SortKey::cmp_in`]). No I/O.
 //!
 //! Every source is asked on every page, after its own key. A key becomes the last unit taken
 //! from that source, or stays when none of its units were taken. There is no exhausted state.
@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use bss_approvals_sdk::{InboxUnit, Order, SortKey};
+use bss_approvals_sdk::{InboxUnit, Order, SortField, SortKey};
 
 /// One source's answer for the page being merged. The merge takes the units it selects.
 #[toolkit_macros::domain_model]
@@ -30,12 +30,14 @@ pub struct MergedPage {
     pub has_more: bool,
 }
 
-/// Merges one round of source answers.
+/// Merges one round of source answers, in `sort` and `order`.
 ///
 /// `incoming` holds the key each source was asked after. A source with no entry starts from
-/// `None`. Sources that are not in `pages` are ignored.
+/// `None`. Sources that are not in `pages` are ignored. Each source's units already come in
+/// `sort` and `order`; the merge only interleaves them.
 #[must_use]
 pub fn merge(
+    sort: SortField,
     order: Order,
     limit: u32,
     incoming: &BTreeMap<String, Option<SortKey>>,
@@ -46,7 +48,7 @@ pub fn merge(
     let mut units = Vec::new();
 
     while units.len() < limit {
-        let Some((pick, unit)) = take_next(order, &mut pages) else {
+        let Some((pick, unit)) = take_next(sort, order, &mut pages) else {
             break;
         };
         taken[pick] = Some(SortKey::of(&unit));
@@ -73,14 +75,18 @@ pub fn merge(
 
 /// Moves out the unit that sorts first. The check and the take are the same `drain`, so a later
 /// edit cannot index a unit this function did not just see.
-fn take_next(order: Order, pages: &mut [SourceAnswer]) -> Option<(usize, InboxUnit)> {
-    let pick = next_slot(order, pages)?;
+fn take_next(
+    sort: SortField,
+    order: Order,
+    pages: &mut [SourceAnswer],
+) -> Option<(usize, InboxUnit)> {
+    let pick = next_slot(sort, order, pages)?;
     let unit = pages[pick].units.drain(..1).next()?;
     Some((pick, unit))
 }
 
 /// The source whose next unit sorts first, if any source still has one.
-fn next_slot(order: Order, pages: &[SourceAnswer]) -> Option<usize> {
+fn next_slot(sort: SortField, order: Order, pages: &[SourceAnswer]) -> Option<usize> {
     let mut best: Option<usize> = None;
     for (slot, page) in pages.iter().enumerate() {
         let Some(unit) = page.units.first() else {
@@ -92,7 +98,7 @@ fn next_slot(order: Order, pages: &[SourceAnswer]) -> Option<usize> {
                 let Some(current_unit) = pages[current].units.first() else {
                     continue;
                 };
-                comes_first(unit, current_unit, order)
+                comes_first(unit, current_unit, sort, order)
             }
         };
         if replace {
@@ -102,12 +108,7 @@ fn next_slot(order: Order, pages: &[SourceAnswer]) -> Option<usize> {
     best
 }
 
-/// Whether `left` sorts before `right` in `order`. Equal keys keep the earlier source.
-fn comes_first(left: &InboxUnit, right: &InboxUnit, order: Order) -> bool {
-    let left_key = (left.submitted_at, left.id);
-    let right_key = (right.submitted_at, right.id);
-    match order {
-        Order::Asc => left_key < right_key,
-        Order::Desc => left_key > right_key,
-    }
+/// Whether `left` sorts before `right` in `sort` and `order`. Equal keys keep the earlier source.
+fn comes_first(left: &InboxUnit, right: &InboxUnit, sort: SortField, order: Order) -> bool {
+    SortKey::of(left).cmp_in(&SortKey::of(right), sort, order) == std::cmp::Ordering::Less
 }

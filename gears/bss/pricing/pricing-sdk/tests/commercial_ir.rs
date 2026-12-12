@@ -4,6 +4,7 @@
 fn commercial_classifications_and_read_only_capability_are_exact() {
     use bss_pricing_sdk::{
         acceptance::{pricing_acceptance_v1_ir, sellability_v1_ir},
+        assessment::pricing_assessment_v1_ir,
         read::pricing_read_v1_ir,
     };
     use toolkit_contract::ir::contract::{FieldRole, Idempotency};
@@ -21,11 +22,16 @@ fn commercial_classifications_and_read_only_capability_are_exact() {
             "plan_labels"
         ]
     );
-    let methods: Vec<_> = [read, pricing_acceptance_v1_ir(), sellability_v1_ir()]
-        .into_iter()
-        .flat_map(|i| i.methods)
-        .collect();
-    assert_eq!(methods.len(), 9);
+    let methods: Vec<_> = [
+        read,
+        pricing_acceptance_v1_ir(),
+        sellability_v1_ir(),
+        pricing_assessment_v1_ir(),
+    ]
+    .into_iter()
+    .flat_map(|i| i.methods)
+    .collect();
+    assert_eq!(methods.len(), 11);
     assert_eq!(
         methods.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
         [
@@ -37,7 +43,9 @@ fn commercial_classifications_and_read_only_capability_are_exact() {
             "acceptance",
             "hold",
             "check",
-            "check_fulfilment"
+            "check_fulfilment",
+            "assess",
+            "hold_policy"
         ]
     );
     for method in methods {

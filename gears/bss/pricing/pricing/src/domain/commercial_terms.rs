@@ -2,7 +2,7 @@
 use super::{RuleError, book, money, usage_policy};
 use bss_pricing_sdk::{
     Digest,
-    acceptance::{CommercialReason as R, NewSaleQuery, Term},
+    acceptance::{CommercialReason as R, Market, NewSaleQuery, Term},
     digest::{billing_terms_digest, money_digest, policy_digest, template_digest, terms_digest},
     numeric,
     read::{AcceptedBinding, ChargeKind, PriceModel},
@@ -31,18 +31,29 @@ pub struct SaleObservation {
 /// # Errors
 /// `NotSellable` for ineligible revision, book or SKU facts, `ResolutionChanged` for coverage loss.
 pub fn validate_new_sale_observation(o: &SaleObservation) -> Result<(), RuleError> {
-    if !o.revision_is_current
-        || !o.revision_available
-        || !o.book_valid
-        || !o.sku_active
-        || !o.sku_sellable
-    {
+    validate_revision_on_sale(o.revision_is_current, o.revision_available)?;
+    if !o.book_valid || !o.sku_active || !o.sku_sellable {
         return Err(R::NotSellable.into());
     }
     if !o.covered {
         return Err(R::ResolutionChanged.into());
     }
     Ok(())
+}
+/// The revision half of [`validate_new_sale_observation`]: the revision is the plan's current
+/// one and available on the sale's start day. A purchase assessment judges it on its own, before
+/// any SKU is observed (D-558).
+/// # Errors
+/// `NotSellable` when either fact does not hold.
+pub fn validate_revision_on_sale(
+    revision_is_current: bool,
+    revision_available: bool,
+) -> Result<(), RuleError> {
+    if revision_is_current && revision_available {
+        Ok(())
+    } else {
+        Err(R::NotSellable.into())
+    }
 }
 /// Validate shape, integrity and per-entry compatibility without choosing or rewriting terms.
 /// `bindings` must contain one selected cell for every revision item; Task 5's live resolver
@@ -77,20 +88,7 @@ pub fn validate_commercial_terms(
     }
     validate_billing_terms(q)?;
     validate_selections(q, bindings)?;
-    // The shape only, never the current currency table: every binding's price currency must
-    // equal the market's (`validate_binding`), and each price took its currency from a book the
-    // table knew when the price was written. An issued quote then replays whatever the table
-    // says later.
-    if !book::currency_code(&q.market.currency) {
-        return Err(R::CurrencyMismatch.into());
-    }
-    if q.market
-        .region
-        .as_ref()
-        .is_some_and(|r| r.trim().is_empty())
-    {
-        return Err(R::MarketMismatch.into());
-    }
+    validate_market(&q.market)?;
     for b in bindings {
         validate_binding(q, b)?;
     }
@@ -164,11 +162,29 @@ fn validate_selections(q: &NewSaleQuery, bindings: &[AcceptedBinding]) -> Result
     }
     Ok(())
 }
-fn validate_binding(q: &NewSaleQuery, b: &AcceptedBinding) -> Result<(), RuleError> {
-    if b.price_book_entry_id.is_nil() || b.price_book_entry_id != b.price.price_book_entry_id {
-        return Err(R::BindingEntryMismatch.into());
+/// The market's own shape: a currency code and, when given, a non-blank region.
+///
+/// The shape only, never the current currency table: every binding's price currency must equal
+/// the market's ([`validate_binding_market`]), and each price took its currency from a book the
+/// table knew when the price was written. An issued quote then replays whatever the table says
+/// later.
+/// # Errors
+/// `CurrencyMismatch` for a currency that is no code, `MarketMismatch` for a blank region.
+pub fn validate_market(market: &Market) -> Result<(), RuleError> {
+    if !book::currency_code(&market.currency) {
+        return Err(R::CurrencyMismatch.into());
     }
-    if b.price.currency.code() != q.market.currency {
+    if market.region.as_ref().is_some_and(|r| r.trim().is_empty()) {
+        return Err(R::MarketMismatch.into());
+    }
+    Ok(())
+}
+/// One selected binding against the market: its price's currency, its own dimension cell, and
+/// the market's region when the binding is a `region` cell.
+/// # Errors
+/// `CurrencyMismatch`, `DimensionMismatch` or `MarketMismatch`, the first that applies.
+pub fn validate_binding_market(market: &Market, b: &AcceptedBinding) -> Result<(), RuleError> {
+    if b.price.currency.code() != market.currency {
         return Err(R::CurrencyMismatch.into());
     }
     if b.dimension_key
@@ -182,9 +198,16 @@ fn validate_binding(q: &NewSaleQuery, b: &AcceptedBinding) -> Result<(), RuleErr
     {
         return Err(R::DimensionMismatch.into());
     }
-    if b.dimension_key.as_deref() == Some("region") && b.dimension_value != q.market.region {
+    if b.dimension_key.as_deref() == Some("region") && b.dimension_value != market.region {
         return Err(R::MarketMismatch.into());
     }
+    Ok(())
+}
+fn validate_binding(q: &NewSaleQuery, b: &AcceptedBinding) -> Result<(), RuleError> {
+    if b.price_book_entry_id.is_nil() || b.price_book_entry_id != b.price.price_book_entry_id {
+        return Err(R::BindingEntryMismatch.into());
+    }
+    validate_binding_market(&q.market, b)?;
     validate_model_and_policy(q, b)?;
     validate_money(b)?;
     validate_invoice(b)?;
