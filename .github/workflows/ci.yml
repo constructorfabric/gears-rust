@@ -193,7 +193,7 @@ jobs:
           github.actor != 'dependabot[bot]' &&
           !github.event.pull_request.head.repo.fork
         continue-on-error: true  # a bad key or missing install must never fail the job
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.GEARS_CI_APP_CLIENT_ID }}
           private-key: ${{ secrets.GEARS_CI_APP_PRIVATE_KEY }}
@@ -214,7 +214,7 @@ jobs:
           echo "RATE-APP ts=$(date -u +%Y-%m-%dT%H:%M:%SZ) token=$src workflow=$GITHUB_WORKFLOW job=$GITHUB_JOB ${core:-unavailable}"
 
       - name: Install Go (required for aws-lc-fips-sys FIPS build)
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           token: ${{ steps.app.outputs.token || github.token }}
           go-version: '1.21.x'  # pinned - see docs/security/fips/TOOLCHAIN.md
@@ -379,7 +379,7 @@ jobs:
           github.actor != 'dependabot[bot]' &&
           !github.event.pull_request.head.repo.fork
         continue-on-error: true  # a bad key or missing install must never fail the job
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.GEARS_CI_APP_CLIENT_ID }}
           private-key: ${{ secrets.GEARS_CI_APP_PRIVATE_KEY }}
@@ -400,7 +400,7 @@ jobs:
           echo "RATE-APP ts=$(date -u +%Y-%m-%dT%H:%M:%SZ) token=$src workflow=$GITHUB_WORKFLOW job=$GITHUB_JOB ${core:-unavailable}"
 
       - name: Install Go (required for aws-lc-fips-sys FIPS build)
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           token: ${{ steps.app.outputs.token || github.token }}
           go-version: '1.21.x'  # pinned - see docs/security/fips/TOOLCHAIN.md
@@ -693,7 +693,7 @@ jobs:
           github.actor != 'dependabot[bot]' &&
           !github.event.pull_request.head.repo.fork
         continue-on-error: true  # a bad key or missing install must never fail the job
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.GEARS_CI_APP_CLIENT_ID }}
           private-key: ${{ secrets.GEARS_CI_APP_PRIVATE_KEY }}
@@ -715,7 +715,7 @@ jobs:
 
       - name: Install Go (required for aws-lc-fips-sys FIPS build)
         if: runner.os == 'Linux'
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           token: ${{ steps.app.outputs.token || github.token }}
           go-version: '1.21.x'  # pinned - see docs/security/fips/TOOLCHAIN.md
@@ -839,7 +839,7 @@ jobs:
           github.actor != 'dependabot[bot]' &&
           !github.event.pull_request.head.repo.fork
         continue-on-error: true  # a bad key or missing install must never fail the job
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.GEARS_CI_APP_CLIENT_ID }}
           private-key: ${{ secrets.GEARS_CI_APP_PRIVATE_KEY }}
@@ -991,7 +991,7 @@ jobs:
           github.actor != 'dependabot[bot]' &&
           !github.event.pull_request.head.repo.fork
         continue-on-error: true  # a bad key or missing install must never fail the job
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.GEARS_CI_APP_CLIENT_ID }}
           private-key: ${{ secrets.GEARS_CI_APP_PRIVATE_KEY }}
@@ -1110,7 +1110,7 @@ jobs:
           github.actor != 'dependabot[bot]' &&
           !github.event.pull_request.head.repo.fork
         continue-on-error: true  # a bad key or missing install must never fail the job
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.GEARS_CI_APP_CLIENT_ID }}
           private-key: ${{ secrets.GEARS_CI_APP_PRIVATE_KEY }}
@@ -1251,7 +1251,7 @@ jobs:
           github.actor != 'dependabot[bot]' &&
           !github.event.pull_request.head.repo.fork
         continue-on-error: true  # a bad key or missing install must never fail the job
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.GEARS_CI_APP_CLIENT_ID }}
           private-key: ${{ secrets.GEARS_CI_APP_PRIVATE_KEY }}

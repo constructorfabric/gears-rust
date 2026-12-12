@@ -43,7 +43,7 @@ jobs:
           github.actor != 'dependabot[bot]' &&
           !github.event.pull_request.head.repo.fork
         continue-on-error: true  # a bad key or missing install must never fail the job
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.GEARS_CI_APP_CLIENT_ID }}
           private-key: ${{ secrets.GEARS_CI_APP_PRIVATE_KEY }}
@@ -156,7 +156,7 @@ jobs:
       - name: Publish JUnit results
         id: publish
         if: steps.plan.outputs.paths != ''
-        uses: mikepenz/action-junit-report@4a26df3e2ae132254ba12a53f65a388d0961e786 # v6.7.0
+        uses: mikepenz/action-junit-report@a16be3a69023e9bd7e748ede768b3282ea7b30ce # v6.7.1
         with:
           token: ${{ steps.app.outputs.token || github.token }}
           report_paths: ${{ steps.plan.outputs.paths }}
