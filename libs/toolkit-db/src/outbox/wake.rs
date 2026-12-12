@@ -3,6 +3,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use super::metrics::Tally;
 use super::prioritizer::SharedPrioritizer;
 use super::types::OutboxMessageId;
 
@@ -60,6 +61,11 @@ pub struct Wake {
     /// handle carries whose wake a toolkit transaction fires at its commit.
     /// `discard` sets them so the commit collector skips those wakes.
     deferred: Vec<Arc<AtomicBool>>,
+    /// Which queue each run of the live part's `ids` was enqueued to, for the
+    /// metrics: `fire` counts them as committed, whether or not the pipeline
+    /// has started. A deferred part's tally is its commit collector's, so no
+    /// message is counted by both. Zero-sized without the `otel` feature.
+    tally: Tally,
 }
 
 impl std::fmt::Debug for Wake {
@@ -70,6 +76,7 @@ impl std::fmt::Debug for Wake {
             .field("live", &self.live_partitions)
             .field("started", &self.prioritizer.is_some())
             .field("deferred", &self.deferred.len())
+            .field("counted_runs", &self.tally.runs())
             .finish()
     }
 }
@@ -89,6 +96,7 @@ impl Wake {
             prioritizer: None,
             live_partitions: Vec::new(),
             deferred: Vec::new(),
+            tally: Tally::none(),
         }
     }
 
@@ -104,7 +112,16 @@ impl Wake {
             partitions,
             prioritizer,
             deferred: Vec::new(),
+            tally: Tally::none(),
         }
+    }
+
+    /// Attribute the carried messages to the queues `tally` names, whose
+    /// metrics count them when the wake fires or, for a deferred wake, when its
+    /// transaction commits.
+    pub(crate) fn counted(mut self, tally: Tally) -> Self {
+        self.tally = tally;
+        self
     }
 
     /// Split a live wake for deferral: the live part becomes a [`DeferredEntry`]
@@ -114,7 +131,16 @@ impl Wake {
     pub(crate) fn into_deferred(mut self, cancelled: Arc<AtomicBool>) -> (DeferredEntry, Self) {
         // Drain in place rather than move fields out: Wake implements Drop, so
         // a partial move is disallowed.
+        let tally = std::mem::take(&mut self.tally);
         let entry = DeferredEntry {
+            // The handle keeps the ids for reporting; the collector needs its
+            // own only when there is something to count (never without `otel`).
+            counted_ids: if tally.runs() == 0 {
+                Vec::new()
+            } else {
+                self.ids.clone()
+            },
+            tally,
             prioritizer: self.prioritizer.take(),
             partitions: self.partitions.clone(),
             cancelled: Arc::clone(&cancelled),
@@ -125,6 +151,7 @@ impl Wake {
             prioritizer: None,
             live_partitions: Vec::new(),
             deferred: vec![cancelled],
+            tally: Tally::none(),
         };
         (entry, handle)
     }
@@ -147,9 +174,19 @@ impl Wake {
     /// work that produced it is durable - for a connection enqueue, right away;
     /// for a legacy `SecureTx`, after that transaction commits. The deferred
     /// parts of a toolkit transaction's enqueues are not fired here; the
-    /// transaction fires them after its own commit. A no-op when the pipeline
-    /// has not started or nothing live was carried.
+    /// transaction fires them after its own commit. Wakes nothing when the
+    /// pipeline has not started or nothing live was carried.
+    ///
+    /// Firing is also what the metrics (feature `otel`) take as the live part's
+    /// commit: its messages are counted as enqueued, and their lags are
+    /// measured from this instant. Fire right after the commit: a sequencer
+    /// that takes the rows first (woken by another wake, or by the reconciler)
+    /// finds no stamp, so the message gets no sequencing lag, and its delivery
+    /// lag starts at the row's timestamp. On rollback,
+    /// [`discard`](Self::discard) instead: firing would count messages that do
+    /// not exist and keep commit stamps for them.
     pub fn fire(mut self) {
+        std::mem::take(&mut self.tally).fire(&self.ids);
         let Some(prioritizer) = self.prioritizer.take() else {
             return;
         };
@@ -163,6 +200,11 @@ impl Wake {
     /// were never committed and must not wake a sequencer. Marks the wake
     /// handled so [`Drop`] stays silent, and cancels this handle's deferred
     /// parts so the transaction that collected them skips their fire at commit.
+    ///
+    /// The metrics (feature `otel`) do not count a discarded live part. A
+    /// discarded deferred part wakes nothing, but if its transaction commits
+    /// all the same its messages are durable, so they are counted and stamped
+    /// then; if the transaction rolls back they are not.
     pub fn discard(mut self) {
         for flag in self.deferred.drain(..) {
             flag.store(true, Ordering::Release);
@@ -170,6 +212,7 @@ impl Wake {
         self.prioritizer = None;
         self.live_partitions.clear();
         self.partitions.clear();
+        self.tally = Tally::none();
     }
 }
 
@@ -196,6 +239,8 @@ impl std::ops::AddAssign for Wake {
         // Drain rhs in place rather than move its fields out: Wake now
         // implements Drop, so a partial move is disallowed. Emptied, rhs drops
         // as a no-op.
+        self.tally
+            .append(std::mem::take(&mut rhs.tally), self.ids.len());
         self.ids.append(&mut rhs.ids);
         self.partitions.append(&mut rhs.partitions);
         self.live_partitions.append(&mut rhs.live_partitions);
@@ -246,7 +291,13 @@ pub struct DeferredEntry {
     /// The distinct partitions to mark dirty.
     partitions: Vec<i64>,
     /// Set by the handle's `discard()` to cancel this entry's fire at commit.
+    /// It cancels the wake alone: the commit makes the rows durable either way,
+    /// so the metrics count them either way.
     cancelled: Arc<AtomicBool>,
+    /// Which queue each run of `counted_ids` was enqueued to, for the metrics.
+    tally: Tally,
+    /// The enqueued ids, for `tally`; empty when it counts nothing.
+    counted_ids: Vec<OutboxMessageId>,
 }
 
 /// The wakes one transaction attempt collected from its enqueues. The
@@ -295,9 +346,18 @@ impl OnCommit {
         self.entries.push(entry);
     }
 
-    /// Fire every entry that was not discarded: mark its partitions dirty
-    /// against the now-committed rows and wake its sequencers.
-    pub(crate) fn fire(self) {
+    /// The transaction committed: count every entry's messages as enqueued and
+    /// stamp their commit time, then fire every entry that was not discarded:
+    /// mark its partitions dirty against the now-committed rows and wake its
+    /// sequencers.
+    ///
+    /// All the stamps come before the first wake: a sequencer woken for one
+    /// entry takes every committed row of the partition, the later entries'
+    /// too, and would find those without a stamp.
+    pub(crate) fn fire(mut self) {
+        for entry in &mut self.entries {
+            std::mem::take(&mut entry.tally).fire(&entry.counted_ids);
+        }
         for entry in self.entries {
             if entry.cancelled.load(Ordering::Acquire) {
                 continue;
@@ -313,7 +373,8 @@ impl OnCommit {
 
     /// Cancel every entry: the commit did not succeed, so the rows' fate is
     /// the engine's and none may wake a sequencer - the cold reconciler
-    /// delivers whatever the engine kept.
+    /// delivers whatever the engine kept. Their messages are neither counted
+    /// nor stamped.
     pub(crate) fn discard(mut self) {
         for entry in self.entries.drain(..) {
             entry.cancelled.store(true, Ordering::Release);
