@@ -13,7 +13,8 @@ use super::start_latch::StartLatch;
 use super::stats::{StatsListener, StatsRegistry, StatsReporter};
 use super::tables::OutboxTables;
 use super::types::{
-    OutboxConfig, OutboxError, OutboxProfile, Partitions, SequencerConfig, WorkerTuning,
+    ContentionRetry, OutboxConfig, OutboxError, OutboxProfile, Partitions, SequencerConfig,
+    WorkerTuning,
 };
 use super::workers::sequencer::{Sequencer, SequencerReport};
 use super::workers::vacuum::{CollectableTraces, VacuumReport, VacuumTask};
@@ -121,6 +122,7 @@ pub struct OutboxBuilder {
     stats_interval: Option<Duration>,
     profile: Option<OutboxProfile>,
     processor_tuning: Option<WorkerTuning>,
+    contention_retry: Option<ContentionRetry>,
     sequencer_tuning: Option<WorkerTuning>,
     vacuum_tuning: Option<WorkerTuning>,
     reconciler_tuning: Option<WorkerTuning>,
@@ -142,6 +144,7 @@ impl OutboxBuilder {
             stats_interval: Some(Duration::from_mins(1)),
             profile: None,
             processor_tuning: None,
+            contention_retry: None,
             sequencer_tuning: None,
             vacuum_tuning: None,
             reconciler_tuning: None,
@@ -251,6 +254,14 @@ impl OutboxBuilder {
     #[must_use]
     pub fn profile(mut self, profile: OutboxProfile) -> Self {
         self.profile = Some(profile);
+        self
+    }
+
+    /// Enable bounded retries for a processor that encounters a foreign lease
+    /// or row lock. By default it awaits a notification or its idle poll.
+    #[must_use]
+    pub fn contention_retry(mut self, policy: ContentionRetry) -> Self {
+        self.contention_retry = Some(policy);
         self
     }
 
@@ -641,6 +652,7 @@ impl OutboxBuilder {
                     outbox: Arc::clone(&outbox),
                     stats_registry: stats_registry_shared.clone(),
                     tuning: tuning.processor.clone(),
+                    contention_retry: self.contention_retry,
                 };
                 let (name, future) = decl.factory.spawn(spawn_ctx);
                 task_set.spawn(name, future);

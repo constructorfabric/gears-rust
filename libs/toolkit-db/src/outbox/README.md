@@ -258,6 +258,41 @@ process holds no subscription for a completion to be delivered to, so a stable
 name would buy nothing. Mail addressed to a process that is gone is collected
 by the sweep, and a restarted process asks `trace_status` instead.
 
+### A partition held by another instance
+
+When a second instance holds the partition lease or transactional row lock, the
+processor waits for its next local notification or configured idle poll. A
+message enqueued just after the holder read its batch can therefore wait up to
+the idle interval for another check (10 minutes with the balanced profile).
+
+For queues that need prompt delivery after these brief conflicts, enable timed
+rechecks on the outbox builder:
+
+```rust
+use toolkit_db::outbox::{ContentionRetry, Outbox};
+
+let builder = Outbox::builder(db).contention_retry(ContentionRetry::default());
+```
+
+The preset schedules the first check after 50–100 ms, giving a short-lived
+lease time to clear even on a low-latency profile. The delay ceiling doubles
+after each miss up to 5 s; each timer draws from the upper half of its range to
+spread database probes across replicas. After 16 consecutive rechecks the
+processor waits for its next notification or idle poll. That wake starts a fresh
+series if the partition is still contended. Notifications during a timed wait
+bring the next probe forward and can exhaust the budget sooner. If the holder
+then releases the partition without another notification, delivery can still
+wait until the idle poll. Processing a batch, finding the partition empty, or
+returning a database error also resets the budget. Handler retries have their
+own backoff and batch-size state.
+
+Use `ContentionRetry::new(initial_delay, max_delay, max_rechecks)` to choose
+the latency and database-probe budget. The preset's 16 timer delays add up to
+about 28–56 s per waiting replica and partition when every timer runs to
+completion. The policy is independent of `LeaseConfig::duration`. For longer
+leases, increasing `max_rechecks` allows more probes, while increasing
+`max_delay` spaces later probes farther apart.
+
 ### Being told when a batch is stuck
 
 A subscription is one channel of state: `InFlight`, `Retrying` while a handler
