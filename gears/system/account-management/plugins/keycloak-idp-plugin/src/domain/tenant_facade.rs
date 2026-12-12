@@ -97,6 +97,39 @@ fn realm_owner_tenant_id(body: &str) -> Option<Uuid> {
     Uuid::parse_str(raw).ok()
 }
 
+/// Realm fields Keycloak resets or removes when a realm update leaves them
+/// out (`DefaultExportImportManager::updateRealm`, Keycloak 26): it always
+/// sets the OAuth 2.0 device-flow lifespan and polling interval from the
+/// body; without `attributes` it resets the CIBA and PAR settings kept
+/// there, and with them it removes every attribute the map omits, the
+/// ownership marker included; and the stored browser security headers are
+/// such attributes unless `browserSecurityHeaders` is sent too.
+const ERASURE_CARRIED_REALM_FIELDS: [&str; 4] = [
+    "oauth2DeviceCodeLifespan",
+    "oauth2DevicePollingInterval",
+    "attributes",
+    "browserSecurityHeaders",
+];
+
+/// The body of the erasure's realm update: `displayName` set to the tenant
+/// id, plus [`ERASURE_CARRIED_REALM_FIELDS`] as `read`. Nothing else, so the
+/// update cannot undo a change an operator made to another setting after
+/// the read.
+fn erasure_update_body(
+    read: &serde_json::Map<String, serde_json::Value>,
+    tenant_id: Uuid,
+) -> serde_json::Value {
+    let mut body: serde_json::Map<String, serde_json::Value> = ERASURE_CARRIED_REALM_FIELDS
+        .iter()
+        .filter_map(|field| read.get(*field).map(|v| ((*field).to_owned(), v.clone())))
+        .collect();
+    body.insert(
+        "displayName".into(),
+        serde_json::Value::String(tenant_id.to_string()),
+    );
+    serde_json::Value::Object(body)
+}
+
 /// Decoded `provisioning_metadata` input (PRD "Explicit Realm Binding" wire shape).
 #[domain_model]
 #[derive(Debug)]
@@ -1674,6 +1707,158 @@ impl TenantFacade {
         } else {
             Err(PluginError::KcRest {
                 method: "GET",
+                path_template: "/admin/realms/{realm}".into(),
+                status: KcStatusKind::Http(status),
+                body_first_2kb: truncate_2kb(&body),
+            })
+        }
+    }
+
+    /// Replace the `displayName` of the realm this plugin created for
+    /// `tenant_id` with the tenant id, after AM erased the tenant's name.
+    ///
+    /// A `mode = created` realm (`realm-<tenant id>`) gets the tenant's
+    /// name as its display name at provisioning (see
+    /// [`Self::create_realm`]), and stock Keycloak sign-in pages show it
+    /// without authentication. A realm that is absent, or that does not
+    /// carry this tenant's ownership marker, is left alone: the `shared`
+    /// and `adopted` bindings write no display name from the tenant name.
+    ///
+    /// The update body is the new `displayName` plus the few fields
+    /// Keycloak resets or removes when a body leaves them out, taken from
+    /// the read just before it (see [`erasure_update_body`]). Every other
+    /// setting, `enabled`, `notBefore` and the brute-force and password
+    /// policies among them, stays out of the body and keeps the value it
+    /// has when the update lands, so an operator change made since the read
+    /// is not undone.
+    ///
+    /// Returns whether a display name was replaced: `false` when no realm
+    /// of the tenant held the name, including a realm that went between
+    /// the read and the update. Emits `realm.name_erased` with that
+    /// outcome. Idempotent, and bounded by `provision_timeout_ms` like the
+    /// sagas.
+    ///
+    /// # Errors
+    ///
+    /// * [`PluginError::BootstrapPermsMissing`] when Keycloak answers 403.
+    /// * [`PluginError::KcRest`] on any other failed read or update,
+    ///   including a timeout ([`KcStatusKind::Timeout`]).
+    pub async fn erase_realm_display_name(
+        &self,
+        actor: &SecurityContext,
+        tenant_id: Uuid,
+    ) -> Result<bool, PluginError> {
+        let realm_name = format!("realm-{tenant_id}");
+        let realm = realm_name.as_str();
+        let erase = async {
+            let owned = self
+                .kc_factory
+                .with_reactive_401_bootstrap(|bootstrap| async move {
+                    self.read_owned_realm(&bootstrap, realm, tenant_id).await
+                })
+                .await?;
+            let Some(representation) = owned else {
+                return Ok(false);
+            };
+            let payload = erasure_update_body(&representation, tenant_id);
+            let payload = &payload;
+            self.kc_factory
+                .with_reactive_401_bootstrap(|bootstrap| async move {
+                    self.put_realm(&bootstrap, realm, payload).await
+                })
+                .await
+        };
+        let timeout = std::time::Duration::from_millis(self.cfg.provision_timeout_ms);
+        let updated = tokio::time::timeout(timeout, erase)
+            .await
+            .unwrap_or_else(|_elapsed| {
+                Err(PluginError::KcRest {
+                    method: "PUT",
+                    path_template: "/admin/realms/{realm}".into(),
+                    status: KcStatusKind::Timeout,
+                    body_first_2kb: format!(
+                        "realm display-name erasure timed out after {}ms (provision_timeout_ms)",
+                        self.cfg.provision_timeout_ms
+                    ),
+                })
+            })?;
+        audit::emit_realm_name_erased(actor, tenant_id, realm, updated);
+        Ok(updated)
+    }
+
+    /// `GET /admin/realms/{realm}`: the realm representation when the
+    /// realm carries `tenant_id`'s ownership marker, `None` when it is
+    /// absent (404) or not ours. 403 →
+    /// [`PluginError::BootstrapPermsMissing`]; any other non-2xx →
+    /// [`PluginError::KcRest`].
+    async fn read_owned_realm(
+        &self,
+        bootstrap: &KcAdminClient,
+        realm_name: &str,
+        tenant_id: Uuid,
+    ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, PluginError> {
+        let url = format!(
+            "{}admin/realms/{}",
+            self.kc_factory.base_url_str(),
+            encode_component(realm_name),
+        );
+        let (status, body) = bootstrap
+            .raw_request("GET", &url, None, "/admin/realms/{realm}")
+            .await?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if status == 403 {
+            return Err(PluginError::BootstrapPermsMissing {
+                realm: realm_name.into(),
+            });
+        }
+        if !(200..=299).contains(&status) {
+            return Err(PluginError::KcRest {
+                method: "GET",
+                path_template: "/admin/realms/{realm}".into(),
+                status: KcStatusKind::Http(status),
+                body_first_2kb: truncate_2kb(&body),
+            });
+        }
+        if realm_owner_tenant_id(&body) != Some(tenant_id) {
+            return Ok(None);
+        }
+        // The marker was read from this body, so it parses as an object.
+        match serde_json::from_str(&body) {
+            Ok(serde_json::Value::Object(map)) => Ok(Some(map)),
+            _ => Ok(None),
+        }
+    }
+
+    /// `PUT /admin/realms/{realm}` with `payload`: `true` once Keycloak
+    /// applied it, `false` on a 404, which means the realm went after it
+    /// was read and leaves nothing holding the name.
+    async fn put_realm(
+        &self,
+        bootstrap: &KcAdminClient,
+        realm_name: &str,
+        payload: &serde_json::Value,
+    ) -> Result<bool, PluginError> {
+        let url = format!(
+            "{}admin/realms/{}",
+            self.kc_factory.base_url_str(),
+            encode_component(realm_name),
+        );
+        let (status, body) = bootstrap
+            .raw_request("PUT", &url, Some(payload), "/admin/realms/{realm}")
+            .await?;
+        if (200..=299).contains(&status) {
+            Ok(true)
+        } else if status == 404 {
+            Ok(false)
+        } else if status == 403 {
+            Err(PluginError::BootstrapPermsMissing {
+                realm: realm_name.into(),
+            })
+        } else {
+            Err(PluginError::KcRest {
+                method: "PUT",
                 path_template: "/admin/realms/{realm}".into(),
                 status: KcStatusKind::Http(status),
                 body_first_2kb: truncate_2kb(&body),
