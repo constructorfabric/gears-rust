@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-construct"
-version = "0.2.3"
+version = "0.2.4"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -25,10 +25,10 @@ workspace = true
 integration = ["toolkit-db/pg"]
 
 [dependencies]
-construct-sdk = { package = "cf-gears-construct-sdk", version = "0.2.6", path = "../construct-sdk" }
+construct-sdk = { package = "cf-gears-construct-sdk", version = "0.2.7", path = "../construct-sdk" }
 
 # AuthZ resolver for authorization (PEP flow)
-authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.8.1", path = "../../../gears/system/authz-resolver/authz-resolver-sdk" }
+authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.8.2", path = "../../../gears/system/authz-resolver/authz-resolver-sdk" }
 authz-resolver = { workspace = true }
 
 # Tenant settings (the personalization default for new subjects)
@@ -94,7 +94,7 @@ toolkit-odata = { workspace = true, features = ["with-utoipa"] }
 toolkit-odata-macros = { workspace = true }
 
 [dev-dependencies]
-authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.8.1", path = "../../../gears/system/authz-resolver/authz-resolver-sdk", features = ["test-util"] }
+authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.8.2", path = "../../../gears/system/authz-resolver/authz-resolver-sdk", features = ["test-util"] }
 # Path-only: this adds only the test-support feature, so publishing this crate
 # needs no release of graph storage that has it.
 graph-storage = { package = "cf-gears-graph-storage", path = "../../graph-storage/graph-storage", features = ["test-support"] }

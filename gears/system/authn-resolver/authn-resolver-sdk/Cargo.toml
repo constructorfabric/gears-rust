@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-authn-resolver-sdk"
-version = "0.3.47"
+version = "0.3.48"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
