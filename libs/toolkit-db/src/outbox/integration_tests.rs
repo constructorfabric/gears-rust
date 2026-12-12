@@ -85,6 +85,12 @@ struct DeadLetterSnapshot {
 // Layer A — Infrastructure (create resources)
 // ======================================================================
 
+/// Metrics for a strategy driven without an outbox: no-op instruments from the
+/// global meter provider, which these tests never install.
+fn detached_metrics(partition_id: i64) -> super::metrics::QueueMetrics {
+    super::metrics::OutboxMetrics::new("toolkit_outbox").partition_or_unregistered(partition_id)
+}
+
 async fn setup_db(name: &str) -> Db {
     setup_db_with_migrations(name, super::outbox_migrations()).await
 }
@@ -887,6 +893,28 @@ async fn enqueue_batch_flush_marks_each_partition_once() {
         dirtied, expected,
         "each distinct partition marked dirty exactly once"
     );
+}
+
+/// An untraced batch with no entities asks for nothing, so it gets nothing:
+/// no lookup, no statement and an empty wake, even for a queue this outbox
+/// never registered.
+#[tokio::test]
+async fn an_empty_untraced_batch_is_a_no_op_even_for_an_unknown_queue() {
+    let db = setup_db("ch2_batch_empty_unknown").await;
+    let t = make_default_test_outbox().await;
+
+    let batch = Records::to("never-registered")
+        .payload_type("text/plain")
+        .build()
+        .unwrap();
+    let conn = db.conn().unwrap();
+    let wake = t.outbox.enqueue_batch(&conn, batch).await.unwrap();
+
+    assert!(wake.ids().is_empty());
+    assert!(wake.partitions().is_empty());
+    wake.fire();
+    assert_eq!(count_rows(&db, "toolkit_outbox_body").await, 0);
+    assert_eq!(count_rows(&db, "toolkit_outbox_incoming").await, 0);
 }
 
 #[tokio::test]
@@ -2752,6 +2780,7 @@ async fn run_transactional(
         trace_mailbox: &trace_mailbox,
         cancel: &CancellationToken::new(),
         stop_grace: Duration::from_secs(1),
+        metrics: &detached_metrics(partition_id),
     };
     strategy.process(&ctx, msg_batch_size).await.unwrap()
 }
@@ -2886,6 +2915,7 @@ async fn run_leased(
         trace_mailbox: &trace_mailbox,
         cancel: &CancellationToken::new(),
         stop_grace: Duration::from_secs(1),
+        metrics: &detached_metrics(partition_id),
     };
     strategy.process(&ctx, msg_batch_size).await.unwrap()
 }
@@ -2922,6 +2952,7 @@ async fn run_leased_sharing_trace_mailbox(
         trace_mailbox,
         cancel: &CancellationToken::new(),
         stop_grace: Duration::from_secs(1),
+        metrics: &detached_metrics(partition_id),
     };
     strategy.process(&ctx, msg_batch_size).await.unwrap()
 }
@@ -2960,6 +2991,7 @@ async fn run_leased_under(
         trace_mailbox: &trace_mailbox,
         cancel,
         stop_grace: Duration::from_secs(1),
+        metrics: &detached_metrics(partition_id),
     };
     strategy.process(&ctx, msg_batch_size).await.unwrap()
 }
@@ -3071,6 +3103,91 @@ async fn a_lost_lease_before_ack_delivers_no_completion() {
             .await
             .is_err(),
         "a rolled-back ack must leave the subscriber waiting"
+    );
+}
+
+/// Answers `Success` without acking a message, after taking the partition's
+/// lease away when `steal` is set: an ack with no progress, which releases the
+/// lease instead of moving the cursor.
+struct NoProgressHandler {
+    db: Db,
+    partition_id: i64,
+    steal: bool,
+}
+
+#[async_trait::async_trait]
+impl LeasedHandler for NoProgressHandler {
+    async fn handle(&self, _batch: &mut Batch<'_>) -> HandlerResult {
+        if self.steal {
+            self.db
+                .sea_internal()
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    format!(
+                        "UPDATE {} SET locked_by = 'thief' WHERE partition_id = $1",
+                        OutboxTables::default().processor()
+                    ),
+                    [self.partition_id.into()],
+                ))
+                .await
+                .expect("steal lease");
+        }
+        HandlerResult::Success
+    }
+}
+
+/// An ack with no progress releases the lease only if this processor still
+/// holds it. The owner's release succeeds; after a takeover the release
+/// matches no row, so the ack is a lost lease (it rolls back and is counted
+/// as one) and the new owner's lease stays.
+#[tokio::test]
+async fn a_release_with_no_progress_after_a_takeover_is_a_lost_lease() {
+    let db = setup_db("ch5_release_after_takeover").await;
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 1).await.unwrap();
+    let pid = t.outbox.all_partition_ids()[0];
+    enqueue_and_sequence(&t, &db, "q", 0, &["a"]).await;
+
+    let owned = run_leased(
+        &db,
+        pid,
+        NoProgressHandler {
+            db: db.clone(),
+            partition_id: pid,
+            steal: false,
+        },
+        Duration::from_secs(30),
+        10,
+    )
+    .await
+    .expect("the owner's release commits");
+    assert!(matches!(owned.handler_result, HandlerResult::Success));
+    let state = read_processor_state(&db, pid).await;
+    assert_eq!(state.processed_seq, 0, "no progress, no cursor move");
+    assert_eq!(state.locked_by, None, "the owner released its lease");
+
+    let stolen = run_leased(
+        &db,
+        pid,
+        NoProgressHandler {
+            db: db.clone(),
+            partition_id: pid,
+            steal: true,
+        },
+        Duration::from_secs(30),
+        10,
+    )
+    .await;
+    assert!(
+        stolen.is_none(),
+        "a release that finds another holder is a lost lease"
+    );
+    let state = read_processor_state(&db, pid).await;
+    assert_eq!(state.processed_seq, 0);
+    assert_eq!(
+        state.locked_by.as_deref(),
+        Some("thief"),
+        "the new owner keeps its lease"
     );
 }
 
@@ -6937,7 +7054,7 @@ async fn rows_sequenced_before_a_restart_are_delivered_without_the_idle_poke() {
 /// same enqueue, commit and rollback through each so no exit keeps a private
 /// fire or discard path.
 #[derive(Debug, Clone, Copy)]
-enum TxExit {
+pub(super) enum TxExit {
     TransactionRef,
     TransactionRefMapped,
     TransactionRefMappedWithConfig,
@@ -6946,7 +7063,7 @@ enum TxExit {
     TransactionWithConfig,
 }
 
-const TX_EXITS: [TxExit; 6] = [
+pub(super) const TX_EXITS: [TxExit; 6] = [
     TxExit::TransactionRef,
     TxExit::TransactionRefMapped,
     TxExit::TransactionRefMappedWithConfig,
@@ -7012,7 +7129,7 @@ async fn tx_exit_commit_fail_body(
 }
 
 /// Drive one transaction through `exit` with [`tx_exit_body`].
-async fn run_tx_exit(
+pub(super) async fn run_tx_exit(
     db: &Db,
     exit: TxExit,
     outbox: &Arc<Outbox>,
@@ -7084,7 +7201,7 @@ async fn run_tx_exit(
 }
 
 /// Drive one transaction through `exit` with [`tx_exit_commit_fail_body`].
-async fn run_tx_exit_commit_fail(
+pub(super) async fn run_tx_exit_commit_fail(
     db: &Db,
     exit: TxExit,
     outbox: &Arc<Outbox>,
@@ -7156,7 +7273,7 @@ async fn run_tx_exit_commit_fail(
 /// Tables whose deferred foreign key only fails at COMMIT, so a commit-fail
 /// branch can be reached deterministically on `SQLite` (every connection runs
 /// with `PRAGMA foreign_keys = ON`).
-fn fk_probe_migrations() -> Vec<Box<dyn MigrationTrait>> {
+pub(super) fn fk_probe_migrations() -> Vec<Box<dyn MigrationTrait>> {
     struct CreateFkProbe;
     impl sea_orm_migration::prelude::MigrationName for CreateFkProbe {
         fn name(&self) -> &'static str {

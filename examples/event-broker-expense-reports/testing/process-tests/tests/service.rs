@@ -1874,8 +1874,8 @@ async fn a_service_publish_with_a_wrong_platform_secret_fails() {
 
 /// Each role migrates the reports database at start, before it goes ready. On
 /// a fresh file, which the harness gives each process in its own home
-/// directory, it applies the gear's five migrations, skips none and logs that
-/// once: the gear's three, the outbox's and the broker SDK's producer
+/// directory, it applies the gear's six migrations, skips none and logs that
+/// once: the gear's three, the outbox's two and the broker SDK's producer
 /// registrations.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_service_on_a_fresh_database_applies_every_migration_at_start_in_both_roles() {
@@ -1895,7 +1895,7 @@ async fn a_service_on_a_fresh_database_applies_every_migration_at_start_in_both_
             [json!({
                 "message": MIGRATIONS_COMPLETED,
                 "gear": "reports",
-                "applied": 5,
+                "applied": 6,
                 "skipped": 0,
             })]
         );
@@ -1964,7 +1964,7 @@ async fn migrating_twice_before_run_leaves_nothing_to_apply_at_start() {
             "message": MIGRATIONS_COMPLETED,
             "gear": "reports",
             "applied": 0,
-            "skipped": 5,
+            "skipped": 6,
         })]
     );
     assert_never_logged(PLATFORM_SECRET, &api.output().lines_for_leak_check());
