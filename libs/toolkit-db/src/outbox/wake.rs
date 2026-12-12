@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use super::metrics::Tally;
 use super::prioritizer::SharedPrioritizer;
 use super::types::OutboxMessageId;
 
@@ -30,8 +31,12 @@ pub struct Wake {
     ids: Vec<OutboxMessageId>,
     partitions: Vec<i64>,
     /// `None` before the pipeline has started (no prioritizer installed) or for
-    /// an empty wake; `fire` is then a no-op.
+    /// an empty wake; `fire` then wakes nothing.
     prioritizer: Option<Arc<SharedPrioritizer>>,
+    /// Which queue each run of `ids` was enqueued to, for the metrics. `fire`
+    /// counts them as committed, whether or not the pipeline has started.
+    /// Zero-sized without the `otel` feature.
+    tally: Tally,
 }
 
 impl std::fmt::Debug for Wake {
@@ -40,6 +45,7 @@ impl std::fmt::Debug for Wake {
             .field("ids", &self.ids)
             .field("partitions", &self.partitions)
             .field("started", &self.prioritizer.is_some())
+            .field("counted_runs", &self.tally.runs())
             .finish()
     }
 }
@@ -57,6 +63,7 @@ impl Wake {
             ids: Vec::new(),
             partitions: Vec::new(),
             prioritizer: None,
+            tally: Tally::none(),
         }
     }
 
@@ -70,7 +77,15 @@ impl Wake {
             ids,
             partitions,
             prioritizer,
+            tally: Tally::none(),
         }
+    }
+
+    /// Attribute the carried messages to the queues `tally` names, whose
+    /// metrics count them when the wake fires.
+    pub(crate) fn counted(mut self, tally: Tally) -> Self {
+        self.tally = tally;
+        self
     }
 
     /// The ids of the enqueued messages, in enqueue order.
@@ -89,10 +104,19 @@ impl Wake {
     ///
     /// Call this only after the transaction that produced this wake has
     /// **committed** - check the transaction's outcome first and fire on the
-    /// success path. On rollback, drop the wake instead: firing would wake
-    /// the sequencer for rows that no longer exist (harmless, but pointless).
-    /// A no-op when the pipeline has not started or nothing was enqueued.
+    /// success path. On rollback, [`discard`](Self::discard) the wake instead:
+    /// firing would wake the sequencer for rows that no longer exist, and,
+    /// with the `otel` feature, count them as enqueued and keep commit stamps
+    /// for messages that never come.
+    /// Wakes nothing when the pipeline has not started or nothing was enqueued.
+    ///
+    /// Firing is also what the metrics take as the commit: the messages are
+    /// counted as enqueued, and their lags are measured from this instant. Fire
+    /// right after the commit: a sequencer that takes the rows first (woken by
+    /// another wake, or by the reconciler) finds no stamp, so the message gets
+    /// no sequencing lag, and its delivery lag starts at the row's timestamp.
     pub fn fire(mut self) {
+        std::mem::take(&mut self.tally).fire(&self.ids);
         let Some(prioritizer) = self.prioritizer.take() else {
             return;
         };
@@ -108,6 +132,7 @@ impl Wake {
     pub fn discard(mut self) {
         self.prioritizer = None;
         self.partitions.clear();
+        self.tally = Tally::none();
     }
 }
 
@@ -133,6 +158,8 @@ impl std::ops::AddAssign for Wake {
         // Drain rhs in place rather than move its fields out: Wake now
         // implements Drop, so a partial move is disallowed. Emptied, rhs drops
         // as a no-op.
+        self.tally
+            .append(std::mem::take(&mut rhs.tally), self.ids.len());
         self.ids.append(&mut rhs.ids);
         self.partitions.append(&mut rhs.partitions);
         // Keep partitions distinct, exactly as enqueue_batch does: several

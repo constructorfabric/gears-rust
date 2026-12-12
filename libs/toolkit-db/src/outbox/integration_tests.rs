@@ -85,6 +85,12 @@ struct DeadLetterSnapshot {
 // Layer A — Infrastructure (create resources)
 // ======================================================================
 
+/// Metrics for a strategy driven without an outbox: no-op instruments from the
+/// global meter provider, which these tests never install.
+fn detached_metrics(partition_id: i64) -> super::metrics::QueueMetrics {
+    super::metrics::OutboxMetrics::new("toolkit_outbox").processor_partition(partition_id)
+}
+
 async fn setup_db(name: &str) -> Db {
     setup_db_with_migrations(name, super::outbox_migrations()).await
 }
@@ -2752,6 +2758,7 @@ async fn run_transactional(
         trace_mailbox: &trace_mailbox,
         cancel: &CancellationToken::new(),
         stop_grace: Duration::from_secs(1),
+        metrics: &detached_metrics(partition_id),
     };
     strategy.process(&ctx, msg_batch_size).await.unwrap()
 }
@@ -2886,6 +2893,7 @@ async fn run_leased(
         trace_mailbox: &trace_mailbox,
         cancel: &CancellationToken::new(),
         stop_grace: Duration::from_secs(1),
+        metrics: &detached_metrics(partition_id),
     };
     strategy.process(&ctx, msg_batch_size).await.unwrap()
 }
@@ -2922,6 +2930,7 @@ async fn run_leased_sharing_trace_mailbox(
         trace_mailbox,
         cancel: &CancellationToken::new(),
         stop_grace: Duration::from_secs(1),
+        metrics: &detached_metrics(partition_id),
     };
     strategy.process(&ctx, msg_batch_size).await.unwrap()
 }
@@ -2960,6 +2969,7 @@ async fn run_leased_under(
         trace_mailbox: &trace_mailbox,
         cancel,
         stop_grace: Duration::from_secs(1),
+        metrics: &detached_metrics(partition_id),
     };
     strategy.process(&ctx, msg_batch_size).await.unwrap()
 }

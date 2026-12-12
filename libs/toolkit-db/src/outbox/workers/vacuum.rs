@@ -52,6 +52,9 @@ pub struct VacuumReport {
     pub partitions_swept: usize,
     /// Total outgoing + body rows deleted across all partitions.
     pub rows_deleted: u64,
+    /// Partitions the sweep failed to drain. Logged and skipped, so they never
+    /// fail the pass; counted here for the worker-error metric.
+    pub drain_errors: u32,
 }
 
 /// Standalone vacuum background task that garbage-collects processed
@@ -157,6 +160,7 @@ impl WorkerAction for VacuumTask {
         let report = VacuumReport {
             partitions_swept: dirty.len(),
             rows_deleted: total_deleted,
+            drain_errors: errors,
         };
         Ok(Directive::Idle(report))
     }

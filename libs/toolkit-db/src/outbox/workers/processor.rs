@@ -6,6 +6,7 @@ use tracing::debug;
 
 use super::super::core::Outbox;
 use super::super::handler::HandlerResult;
+use super::super::metrics::QueueMetrics;
 use super::super::statements::OutboxStatements;
 use super::super::store::OutboxStore;
 use super::super::strategy::{ProcessContext, ProcessingStrategy};
@@ -162,6 +163,7 @@ pub struct PartitionProcessor<S: ProcessingStrategy> {
     db: Db,
     statements: Arc<OutboxStatements>,
     trace_mailbox: Arc<TraceMailbox>,
+    metrics: QueueMetrics,
     partition_mode: PartitionMode,
 }
 
@@ -177,6 +179,7 @@ impl<S: ProcessingStrategy> PartitionProcessor<S> {
     ) -> Self {
         let statements = outbox.statements_arc();
         let trace_mailbox = outbox.trace_mailbox();
+        let metrics = outbox.metrics().processor_partition(partition_id);
         Self {
             strategy,
             partition_id,
@@ -184,6 +187,7 @@ impl<S: ProcessingStrategy> PartitionProcessor<S> {
             db,
             statements,
             trace_mailbox,
+            metrics,
             partition_mode: PartitionMode::new(),
         }
     }
@@ -215,6 +219,7 @@ impl<S: ProcessingStrategy> WorkerAction for PartitionProcessor<S> {
             trace_mailbox: &self.trace_mailbox,
             cancel,
             stop_grace: self.tuning.stop_grace,
+            metrics: &self.metrics,
         };
 
         let result = self.strategy.process(&ctx, effective_size).await?;

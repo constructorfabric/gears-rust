@@ -44,8 +44,9 @@ use uuid::Uuid;
 use support::matrix::{Engine, Matrix};
 
 /// In the order the runner applies them.
-const EVERY_MIGRATION: [&str; 4] = [
+const EVERY_MIGRATION: [&str; 5] = [
     "m001_create_toolkit_outbox_schema__event_broker__ob_default",
+    "m002_toolkit_outbox_metrics_indexes__event_broker__ob_default",
     "m20260819_000001_spec_cache",
     "m20260819_000002_storage_facade",
     "m20260819_000003_backend_binding",

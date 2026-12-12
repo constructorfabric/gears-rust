@@ -11,6 +11,7 @@ use super::handler::{
     LeasedHandler, PerMessageAdapter, TransactionalHandler, TransactionalMessageHandler,
 };
 use super::manager::{OutboxBuilder, QueueDeclaration};
+use super::metrics::Worker;
 use super::stats::StatsRegistry;
 use super::strategy::{LeasedStrategy, TransactionalStrategy, generate_worker_id};
 use super::types::LeaseConfig;
@@ -79,6 +80,7 @@ fn build_processor_worker<S: super::strategy::ProcessingStrategy + 'static>(
         ))
         .listener(TracingListener)
         .on_panic(PanicPolicy::CatchAndRetry);
+    builder = ctx.outbox.metrics().listen(builder, Worker::Processor);
 
     builder = super::manager::register_stats(
         builder,
