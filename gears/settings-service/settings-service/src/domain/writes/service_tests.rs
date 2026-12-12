@@ -102,12 +102,28 @@ impl WriteHarness {
         secrets: Arc<dyn SecretManager>,
         impact_budget: Option<Duration>,
     ) -> Self {
+        Self::validating(
+            base,
+            Arc::new(GtsTypeValidator::new(resolution_catalogue())),
+            step_up,
+            secrets,
+            impact_budget,
+        )
+    }
+
+    fn validating(
+        base: ResolutionHarness,
+        validator: Arc<dyn crate::domain::validation::TypeValidator>,
+        step_up: Arc<dyn StepUpVerifier>,
+        secrets: Arc<dyn SecretManager>,
+        impact_budget: Option<Duration>,
+    ) -> Self {
         let audit = Arc::new(RecordingAudit::default());
         let published = Arc::new(RecordingPublisher::default());
         let mut writer = ValueWriter::new(
             ValueRepo,
             Arc::clone(&base.resolver),
-            Arc::new(GtsTypeValidator::new(resolution_catalogue())),
+            validator,
             Arc::clone(&audit),
             step_up,
             secrets,
@@ -1998,4 +2014,227 @@ async fn validate_skips_the_impact_walk_when_the_caller_says_so() {
         .expect("answers");
     assert!(carried.impact.is_some());
     assert_eq!(h.base.hierarchy.subtree_calls(), walks + 1);
+}
+
+/// A setting declared by its own type and stored as `stored`, in a process
+/// whose gear publishes that type as `published` now: the declaration and
+/// the type agree when the two are the same classification.
+async fn type_declared(
+    stored: &str,
+    published: &str,
+) -> (
+    WriteHarness,
+    Arc<RecordingSecrets>,
+    settings_service_sdk::SettingKey,
+    Uuid,
+) {
+    use settings_service_sdk::gts::SETTING_TYPE_BASE_V2;
+
+    use crate::domain::declaration::{DeclarationDraft, DeclarationRepository};
+    use crate::infra::setting_types::{SettingTypes, resolve};
+
+    let type_id = format!("{SETTING_TYPE_BASE_V2}cf.bss.pricing.gateway.v1~");
+    let key = settings_service_sdk::SettingKey::parse(&type_id).expect("a setting key");
+    let document = json!({
+        "$id": format!("gts://{type_id}"),
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "Gateway",
+        "allOf": [{ "$ref": format!("gts://{SETTING_TYPE_BASE_V2}") }],
+        "properties": {
+            "value": { "type": "object", "properties": { "token": { "type": "string" } } }
+        },
+        "x-gts-traits": { "scope_class": "global", "data_classification": published }
+    });
+    // The type as this process holds it once its gear has handed it in.
+    let [read] = <[_; 1]>::try_from(resolve(&[document])).expect("one document, one reading");
+    let resolved = read.expect("a setting type");
+    let process = Arc::new(SettingTypes::new());
+    process.hold(&resolved.key, resolved.published);
+
+    let base = ResolutionHarness::new().await;
+    let category_id = base.add_category("pricing").await;
+    let declaration_id = {
+        let conn = base.db.conn().expect("connection");
+        DeclarationRepo
+            .insert(
+                &conn,
+                &AccessScope::allow_all(),
+                DeclarationDraft {
+                    key: key.to_string(),
+                    leaf_slug: "gateway".to_owned(),
+                    value_type_id: key.to_string(),
+                    category_id,
+                    default_value: json!({}),
+                    scope_class: scope_class::GLOBAL.to_owned(),
+                    mode: "standard".to_owned(),
+                    requires_step_up: false,
+                    anonymous_exposable: false,
+                    domain_affinity: None,
+                    has_secret_trait: stored == "secret",
+                    data_classification: stored.to_owned(),
+                    source: "module_contributed".to_owned(),
+                    owner_module: Some("bss-pricing".to_owned()),
+                    licence_feature: None,
+                    display_name: None,
+                    description: None,
+                    created_by: "test".to_owned(),
+                },
+            )
+            .await
+            .expect("declaration")
+            .id
+    };
+    let secrets = Arc::new(RecordingSecrets::default());
+    let harness = WriteHarness::validating(
+        base,
+        Arc::new(GtsTypeValidator::new(resolution_catalogue()).with_published_types(process as _)),
+        Arc::new(FixedStepUp::refusing(StepUpRefusal::NotConfigured)),
+        Arc::clone(&secrets) as Arc<dyn SecretManager>,
+        None,
+    );
+    (harness, secrets, key, declaration_id)
+}
+
+impl WriteHarness {
+    /// A set of `value` at the root, gated and committed, for a setting named
+    /// by its whole key.
+    async fn set_at_key(
+        &self,
+        key: &settings_service_sdk::SettingKey,
+        value: Value,
+    ) -> Result<Committed, DomainError> {
+        self.change_at_key(key, Change::Set(value)).await
+    }
+
+    /// `change` at the root, gated and committed, for a setting named by its
+    /// whole key.
+    async fn change_at_key(
+        &self,
+        key: &settings_service_sdk::SettingKey,
+        change: Change,
+    ) -> Result<Committed, DomainError> {
+        let actor = actor(self.base.tree.root);
+        let gated = {
+            let conn = self.base.db.conn().expect("connection");
+            self.writer
+                .gate(
+                    &conn,
+                    &actor,
+                    key,
+                    None,
+                    StepUpPolicy::Verify,
+                    StepUpOperation::Set,
+                )
+                .await?
+        };
+        self.commit_gated(&actor, gated, change, Some("absent"))
+            .await
+    }
+}
+
+#[tokio::test]
+async fn a_staged_secret_is_not_adopted_once_the_type_has_left_the_secret_side() {
+    // A token lives ten minutes, and a restart falls inside that: the secret
+    // was staged under a secret declaration, and the build that came up
+    // publishes the type as public. The reference is not filed under a
+    // setting whose type no longer agrees with its row.
+    let (h, secrets, key, declaration_id) = type_declared("secret", "public").await;
+
+    let refused = h
+        .change_at_key(
+            &key,
+            Change::AdoptSecret {
+                secret_ref: "staged-entry".to_owned(),
+                pending_id: Uuid::new_v4(),
+            },
+        )
+        .await;
+
+    match refused {
+        Err(DomainError::Conflict { detail }) => {
+            assert!(detail.starts_with("secretness_changed: "), "{detail}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let conn = h.base.db.conn().expect("connection");
+    assert!(
+        ValueRepo
+            .find_one(
+                &conn,
+                &AccessScope::allow_all(),
+                declaration_id,
+                h.base.tree.root
+            )
+            .await
+            .expect("lookup")
+            .is_none(),
+        "no reference is stored"
+    );
+    assert_eq!(secrets.stores.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_set_is_refused_while_the_declaration_and_its_own_type_disagree_on_secrecy() {
+    // The gear's type turned secret under a declaration stored as public: the
+    // declaration pass refused the change and left the row. The row alone
+    // would send the credential inline, in plaintext.
+    for (stored, published) in [("public", "secret"), ("secret", "public")] {
+        let (h, secrets, key, declaration_id) = type_declared(stored, published).await;
+
+        let refused = h.set_at_key(&key, json!({ "token": "hunter2" })).await;
+
+        match refused {
+            Err(DomainError::Conflict { detail }) => {
+                assert!(detail.starts_with("secretness_changed: "), "{detail}");
+                assert!(!detail.contains("hunter2"), "{detail}");
+            }
+            other => panic!("stored {stored}, published {published}: {other:?}"),
+        }
+        let conn = h.base.db.conn().expect("connection");
+        assert!(
+            ValueRepo
+                .find_one(
+                    &conn,
+                    &AccessScope::allow_all(),
+                    declaration_id,
+                    h.base.tree.root
+                )
+                .await
+                .expect("lookup")
+                .is_none(),
+            "nothing is stored inline"
+        );
+        assert_eq!(
+            secrets.stores.load(Ordering::SeqCst),
+            0,
+            "and nothing reaches the Secret Manager"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_set_goes_through_while_the_declaration_and_its_own_type_agree() {
+    let (h, secrets, key, declaration_id) = type_declared("public", "public").await;
+    h.set_at_key(&key, json!({ "token": "plain" }))
+        .await
+        .expect("the value is taken");
+    let conn = h.base.db.conn().expect("connection");
+    let row = ValueRepo
+        .find_one(
+            &conn,
+            &AccessScope::allow_all(),
+            declaration_id,
+            h.base.tree.root,
+        )
+        .await
+        .expect("lookup")
+        .expect("the row");
+    assert_eq!(row.value, Some(json!({ "token": "plain" })));
+    assert_eq!(secrets.stores.load(Ordering::SeqCst), 0);
+
+    let (h, secrets, key, _) = type_declared("secret", "secret").await;
+    h.set_at_key(&key, json!({ "token": "hunter2" }))
+        .await
+        .expect("the secret is taken");
+    assert_eq!(secrets.stores.load(Ordering::SeqCst), 1);
 }

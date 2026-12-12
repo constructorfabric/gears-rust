@@ -251,7 +251,9 @@ impl ContributedDeclaration {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContributionError {
-    /// The key of the refused declaration, as the module supplied it.
+    /// The key of the refused declaration, as the module supplied it. For a
+    /// document handed in as a setting type it is the document's `$id`, or
+    /// its position in the call (`#0`) when it states none.
     pub key: String,
     /// A stable machine-readable reason.
     pub code: String,

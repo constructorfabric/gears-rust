@@ -1,5 +1,5 @@
 <!-- Created: 2026-08-10 by Virtuozzo International GmbH -->
-<!-- Updated: 2026-09-24 by Virtuozzo International GmbH -->
+<!-- Updated: 2026-12-02 by Virtuozzo International GmbH -->
 
 # Feature: Typed Value Validation
 
@@ -51,6 +51,8 @@ Two guards exist for reasons that are easy to miss and expensive to discover lat
 
 The `setting_values` schema carries two invariants worth reading carefully before writing migrations. Exactly one of `value` and `secret_ref` is set, so a row can be neither doubly-valued nor valueless. And SQL `NULL` in the `value` column means *no inline value here*, which is not the JSON value `null` — a setting whose type admits `null` stores a non-`NULL` column holding JSON `null`, so the exactly-one check reads it as a value like any other.
 
+One kind of declaration names no separate value type. A setting declared by its own type ([module-contributions.md](module-contributions.md), *Declare Settings by Their Types*) carries its own key as `value_type_id`: the shape of its value is the `value` of the setting's own type, which its gear hands in. That type describes the record of one value, so for such a key the validator reads the type from the document the owning gear handed in to this process, resolved here against this build's base and never taken from the registry, and checks the value inside a record — `type` the key, `tenant_id` the nil UUID, since a Schema Default belongs to no tenant and the field is this service's own column wherever a value is stored — against the type's resolved schema. A value that is no object is refused at `value`; a fault inside it is reported at `value/<path>`; a fault of the record itself, which no value could pass, is reported on `value_type_id` as a malformed type. The trait rules of a catalogue value type do not apply: such a type states `secret` in its `data_classification`, and a field states its own rules in its schema. Everything else on this page applies to it unchanged, the fail-closed answer for a key no gear of this process has handed a type in under included.
+
 **Requirements**: `cpt-cf-settings-service-fr-typed-value-validation`, `cpt-cf-settings-service-fr-subject-scoped-values`
 
 **Principles**: `cpt-cf-settings-service-principle-consume-gts`, `cpt-cf-settings-service-principle-fail-closed`
@@ -91,7 +93,7 @@ Not applicable. Validation is an internal service invoked by other features rath
 3. [x] - `p1` - Resolve the type's JSON Schema and its trait annotations through the types registry client - `inst-tvv-val-1`
 4. [x] - `p1` - **IF** the type cannot be resolved → **RETURN** a validation failure rather than accepting the value, so an unresolvable type fails closed - `inst-tvv-val-2`
 5. [x] - `p1` - Validate the value structurally against the JSON Schema dialect the registry publishes; a violation names the rule, with the position in its field, and never repeats the submitted value, which may be a credential or personal data - `inst-tvv-val-5`
-6. [x] - `p1` - Assert every `format` keyword the schema declares, such as URI and IP address forms, as a hard check rather than an annotation - `inst-tvv-val-6`
+6. [x] - `p1` - Assert every `format` keyword the schema declares, such as URI and IP address forms, as a hard check rather than an annotation; and every GTS reference keyword (`x-gts-type-ref`, `x-gts-instance-ref`, `x-gts-pattern-ref`), by the rules the types registry reads them by and as part of the schema check itself, so that a reference takes part in what the schema decides with it: the branch of an `if` a value takes, the alternatives of an `anyOf` or a `oneOf` it matches. Whether the entity an identifier names exists is not asked - `inst-tvv-val-6`
 7. [x] - `p1` - **FOR EACH** trait-driven rule on the resolved trait set, over the value's string leaves collected once; **IF** a leaf-bound trait is declared and the value holds more than the leaf cap of strings → **RETURN** a too-many-leaves error before any rule runs, since each leaf costs a parse, a compile or a lookup - `inst-tvv-val-7`
    1. [x] - `p1` - Assert a cron-dialect value parses under its declared dialect - `inst-tvv-val-8`
    2. [x] - `p1` - Assert a regex-bearing value compiles - `inst-tvv-val-9`
@@ -294,6 +296,7 @@ The system **MUST** copy the owning declaration's `data_classification` onto eac
 - [x] A value conforming to its type's schema validates successfully
 - [x] A value violating its type's schema returns every field-level error, not only the first
 - [x] A declared `format` keyword such as a URI or IP address form is enforced, and a malformed instance is rejected
+- [x] A field that states a GTS reference keyword takes an identifier the keyword names and nothing else, the refused text not repeated; a reference decides the branch of an `if` a value takes, a value takes one of two kinds of reference in a `oneOf`, and a text that is no reference takes no alternative of an `anyOf` that asks for one; a type whose reference keyword names no pattern builds into no validator
 - [x] A cron-dialect value that does not parse under its declared dialect is rejected
 - [x] A regex-bearing value that does not compile is rejected
 - [x] A dynamic-enum value outside its declared source is rejected, by a lookup of its own id rather than a listing of the members

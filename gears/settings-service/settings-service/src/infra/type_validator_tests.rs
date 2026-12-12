@@ -11,7 +11,7 @@ use types_registry_sdk::{
 };
 use uuid::Uuid;
 
-use super::GtsTypeValidator;
+use super::{GtsTypeValidator, SchemaSource};
 use crate::domain::error::DomainError;
 use crate::domain::validation::{TypeValidator, ValueTypeRefusal};
 use crate::field;
@@ -447,6 +447,192 @@ async fn a_dynamic_enum_value_must_be_a_member_of_its_source() {
         .await
         .expect("validates");
     assert_eq!(codes(&elsewhere), vec![field::VALUE_NOT_IN_ENUM]);
+}
+
+#[tokio::test]
+async fn a_registered_type_that_asks_for_a_gts_identifier_takes_only_one() {
+    const NAMES_A_TYPE: &str = "gts.cf.core.settings.type_names_a_type.v1~";
+    let v = GtsTypeValidator::new(catalogue().with_type(
+        NAMES_A_TYPE,
+        json!({
+            "$id": format!("gts://{NAMES_A_TYPE}"),
+            "type": "object",
+            "properties": {
+                "target": { "type": "string", "x-gts-type-ref": "gts.cf.core.*" }
+            }
+        }),
+    ));
+
+    let refused = v
+        .validate_value(NAMES_A_TYPE, &json!({ "target": "not-a-gts-id" }))
+        .await
+        .expect("validates");
+    assert_eq!(codes(&refused), vec![field::VALUE_SCHEMA]);
+    assert_eq!(refused.violations[0].field, "value/target");
+
+    let accepted = v
+        .validate_value(NAMES_A_TYPE, &json!({ "target": TENANT_TYPE }))
+        .await
+        .expect("validates");
+    assert!(accepted.is_accepted(), "{accepted:?}");
+}
+
+/// The verdicts of `type_id` on each value of `target`, in order.
+async fn verdicts<S: SchemaSource>(
+    v: &GtsTypeValidator<S>,
+    type_id: &str,
+    values: &[Value],
+) -> Vec<bool> {
+    let mut verdicts = Vec::new();
+    for value in values {
+        verdicts.push(
+            v.validate_value(type_id, value)
+                .await
+                .expect("validates")
+                .is_accepted(),
+        );
+    }
+    verdicts
+}
+
+const AN_INSTANCE: &str = "gts.cf.core.am.tenant.v1~acme.core.tenants.root.v1";
+
+#[tokio::test]
+async fn a_reference_rule_decides_which_branch_of_a_condition_a_value_takes() {
+    // `if` asks whether `target` is the id of a type; a value that is not
+    // one takes `else`, which asks for `fallback`. Read apart from the
+    // schema check, the reference would pick `then` and lose that.
+    const CONDITION: &str = "gts.cf.core.settings.type_ref_condition.v1~";
+    let v = GtsTypeValidator::new(catalogue().with_type(
+        CONDITION,
+        json!({
+            "$id": format!("gts://{CONDITION}"),
+            "type": "object",
+            "properties": { "target": { "type": "string" }, "fallback": { "type": "string" } },
+            "if": { "properties": { "target": { "x-gts-type-ref": "gts.cf.core.*" } } },
+            "else": { "required": ["fallback"] }
+        }),
+    ));
+
+    assert_eq!(
+        verdicts(
+            &v,
+            CONDITION,
+            &[
+                json!({ "target": TENANT_TYPE }),
+                json!({ "target": "not-a-gts-id" }),
+                json!({ "target": "not-a-gts-id", "fallback": "x" }),
+            ]
+        )
+        .await,
+        [true, false, true]
+    );
+}
+
+#[tokio::test]
+async fn a_value_takes_one_of_two_kinds_of_reference() {
+    // Without the reference keywords both alternatives of the `oneOf` hold
+    // for any text, and a valid id is refused for matching two of them.
+    const EITHER: &str = "gts.cf.core.settings.type_ref_either.v1~";
+    let v = GtsTypeValidator::new(catalogue().with_type(
+        EITHER,
+        json!({
+            "$id": format!("gts://{EITHER}"),
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "oneOf": [
+                        { "x-gts-type-ref": "gts.cf.core.*" },
+                        { "x-gts-instance-ref": "gts.cf.core.*" }
+                    ]
+                }
+            }
+        }),
+    ));
+
+    assert_eq!(
+        verdicts(
+            &v,
+            EITHER,
+            &[
+                json!({ "target": TENANT_TYPE }),
+                json!({ "target": AN_INSTANCE }),
+                json!({ "target": "not-a-gts-id" }),
+                json!({}),
+            ]
+        )
+        .await,
+        [true, true, false, true]
+    );
+}
+
+#[tokio::test]
+async fn a_text_that_is_no_reference_takes_no_alternative_that_asks_for_one() {
+    // `target` is a number or the id of a type. A text that is no id fails
+    // the reference in one alternative and the kind in the other.
+    const NUMBER_OR_TYPE: &str = "gts.cf.core.settings.type_ref_or_number.v1~";
+    let v = GtsTypeValidator::new(catalogue().with_type(
+        NUMBER_OR_TYPE,
+        json!({
+            "$id": format!("gts://{NUMBER_OR_TYPE}"),
+            "type": "object",
+            "properties": {
+                "target": {
+                    "anyOf": [
+                        { "type": "integer" },
+                        { "type": "string", "x-gts-type-ref": "gts.cf.core.*" }
+                    ]
+                }
+            }
+        }),
+    ));
+
+    assert_eq!(
+        verdicts(
+            &v,
+            NUMBER_OR_TYPE,
+            &[
+                json!({ "target": 7 }),
+                json!({ "target": TENANT_TYPE }),
+                json!({ "target": "not-a-gts-id" }),
+            ]
+        )
+        .await,
+        [true, true, false]
+    );
+    let refused = v
+        .validate_value(NUMBER_OR_TYPE, &json!({ "target": "not-a-gts-id" }))
+        .await
+        .expect("validates");
+    assert_eq!(codes(&refused), vec![field::VALUE_SCHEMA]);
+    assert!(
+        !refused.violations[0].message.contains("not-a-gts-id"),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_reference_that_names_no_pattern_makes_a_type_no_value_is_checked_against() {
+    const NO_PATTERN: &str = "gts.cf.core.settings.type_ref_no_pattern.v1~";
+    let v = GtsTypeValidator::new(catalogue().with_type(
+        NO_PATTERN,
+        json!({
+            "$id": format!("gts://{NO_PATTERN}"),
+            "type": "object",
+            "properties": { "target": { "type": "string", "x-gts-type-ref": 7 } }
+        }),
+    ));
+
+    let refusal = v
+        .ensure_value_type(NO_PATTERN)
+        .await
+        .expect("the registry answers")
+        .expect_err("the type builds into no validator");
+    assert!(
+        matches!(refusal, ValueTypeRefusal::Unsupported(_)),
+        "{refusal:?}"
+    );
 }
 
 #[tokio::test]

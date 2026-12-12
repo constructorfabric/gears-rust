@@ -345,6 +345,16 @@ impl ConfigProvider for FixedConfig {
     }
 }
 
+/// The Types Registry a gear's init finds in `hub`, after this service's
+/// manifest was admitted.
+fn registry_holding_the_base(
+    hub: &ClientHub,
+) -> Arc<types_registry_sdk::testing_platform::MockTypesRegistry> {
+    let registry = crate::test_support::registry_after_the_manifest();
+    registry.install(hub);
+    registry
+}
+
 /// A hub holding the two clients init resolves.
 fn wired_hub() -> Arc<ClientHub> {
     let hub = Arc::new(ClientHub::new());
@@ -1370,5 +1380,311 @@ fn the_publication_manifest_carries_the_catalogue_and_the_sdk_schemas() {
             "`{}` is in the manifest",
             value_type.id
         );
+    }
+}
+
+/// A setting type as its owning gear writes it under the second base, `value`
+/// being the schema of its value.
+fn setting_type(derived: &str, value: &Value) -> (String, Value) {
+    let base = settings_service_sdk::gts::SETTING_TYPE_BASE_V2;
+    let id = format!("{base}{derived}");
+    let document = json!({
+        "$id": format!("gts://{id}"),
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "Default billing timing",
+        "allOf": [{ "$ref": format!("gts://{base}") }],
+        "properties": { "value": value },
+        "x-gts-traits": { "scope_class": "local", "data_classification": "public" }
+    });
+    (id, document)
+}
+
+async fn declared_at(
+    gear: &SettingsService,
+    key: &str,
+) -> Option<crate::domain::declaration::Declaration> {
+    let db = gear.db().expect("database");
+    let conn = db.conn().expect("connection");
+    crate::domain::declaration::DeclarationRepository::find_by_key(
+        &crate::infra::storage::declaration_repo::DeclarationRepo,
+        &conn,
+        &toolkit_security::AccessScope::allow_all(),
+        key,
+    )
+    .await
+    .expect("lookup")
+}
+
+#[tokio::test]
+async fn a_gear_declares_a_setting_by_handing_its_type_to_the_door_init_bound() {
+    // What an owning gear does from its own init, which runs after this one:
+    // it resolves the contribution door from the hub and hands its types in.
+    // The answer says what became of each, and from then on this process
+    // checks the values of the setting against the type handed in.
+    let (key, document) = setting_type(
+        "cf.bss.pricing.default_timing.v1~",
+        &json!({
+            "type": "object",
+            "required": ["timing"],
+            "properties": {
+                "timing": { "type": "string", "enum": ["advance", "arrears"], "default": "advance" }
+            },
+            "additionalProperties": false
+        }),
+    );
+    let hub = wired_hub();
+    let registry = registry_holding_the_base(&hub);
+    let ctx = context_with(json!({}), Arc::clone(&hub)).await;
+    let gear = SettingsService::default();
+    gear.init(&ctx).await.expect("init");
+    assert!(
+        declared_at(&gear, &key).await.is_none(),
+        "nothing is declared before its gear calls"
+    );
+    assert!(registry.content(&key).is_none());
+    let handed_in = document.clone();
+
+    let door = hub
+        .get::<dyn settings_service_sdk::api::SettingsContributionClient>()
+        .expect("the door init bound");
+    let result = door
+        .register_settings(
+            &toolkit_security::SecurityContext::anonymous(),
+            "bss-pricing".to_owned(),
+            vec![document],
+        )
+        .await
+        .expect("the call answers");
+
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.registered, 1);
+    // The call is the one place the gear states its type: the door put it in
+    // the Types Registry too, as it was handed in.
+    assert_eq!(registry.content(&key), Some(handed_in));
+    let declared = declared_at(&gear, &key).await.expect("declared");
+    assert_eq!(declared.default_value, json!({ "timing": "advance" }));
+    assert_eq!(declared.source, "module_contributed");
+    assert_eq!(declared.owner_module.as_deref(), Some("bss-pricing"));
+    let validator = gear.validator().expect("validator");
+    let refused = validator
+        .validate_value(&key, &json!({ "timing": "never" }))
+        .await
+        .expect("validates");
+    assert_eq!(refused.violations.len(), 1, "{:?}", refused.violations);
+    assert_eq!(refused.violations[0].field, "value/timing");
+}
+
+/// A tenant resolver for a platform of the root tenant and one tenant under
+/// it: what a read walks.
+struct RootAndOne {
+    root: Uuid,
+    tenant: Uuid,
+}
+
+impl RootAndOne {
+    fn reference(
+        &self,
+        id: Uuid,
+    ) -> Result<tenant_resolver_sdk::TenantRef, tenant_resolver_sdk::TenantResolverError> {
+        let parent_id = if id == self.root {
+            None
+        } else if id == self.tenant {
+            Some(tenant_resolver_sdk::TenantId(self.root))
+        } else {
+            return Err(tenant_resolver_sdk::TenantResolverError::TenantNotFound {
+                tenant_id: tenant_resolver_sdk::TenantId(id),
+            });
+        };
+        Ok(tenant_resolver_sdk::TenantRef {
+            id: tenant_resolver_sdk::TenantId(id),
+            status: tenant_resolver_sdk::TenantStatus::Active,
+            tenant_type: None,
+            parent_id,
+            self_managed: false,
+        })
+    }
+
+    fn info(
+        &self,
+        id: Uuid,
+    ) -> Result<tenant_resolver_sdk::TenantInfo, tenant_resolver_sdk::TenantResolverError> {
+        let reference = self.reference(id)?;
+        Ok(tenant_resolver_sdk::TenantInfo {
+            id: reference.id,
+            name: id.to_string(),
+            status: reference.status,
+            tenant_type: None,
+            parent_id: reference.parent_id,
+            self_managed: false,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl tenant_resolver_sdk::TenantResolverClient for RootAndOne {
+    async fn get_tenant(
+        &self,
+        _ctx: &toolkit_security::SecurityContext,
+        id: tenant_resolver_sdk::TenantId,
+    ) -> Result<tenant_resolver_sdk::TenantInfo, tenant_resolver_sdk::TenantResolverError> {
+        self.info(id.0)
+    }
+
+    async fn get_root_tenant(
+        &self,
+        _ctx: &toolkit_security::SecurityContext,
+    ) -> Result<tenant_resolver_sdk::TenantInfo, tenant_resolver_sdk::TenantResolverError> {
+        self.info(self.root)
+    }
+
+    async fn get_tenants(
+        &self,
+        _ctx: &toolkit_security::SecurityContext,
+        ids: &[tenant_resolver_sdk::TenantId],
+        _options: &tenant_resolver_sdk::GetTenantsOptions,
+    ) -> Result<Vec<tenant_resolver_sdk::TenantInfo>, tenant_resolver_sdk::TenantResolverError>
+    {
+        Ok(ids.iter().filter_map(|id| self.info(id.0).ok()).collect())
+    }
+
+    async fn get_ancestors(
+        &self,
+        _ctx: &toolkit_security::SecurityContext,
+        id: tenant_resolver_sdk::TenantId,
+        _options: &tenant_resolver_sdk::GetAncestorsOptions,
+    ) -> Result<tenant_resolver_sdk::GetAncestorsResponse, tenant_resolver_sdk::TenantResolverError>
+    {
+        let tenant = self.reference(id.0)?;
+        let ancestors = match tenant.parent_id {
+            Some(parent) => vec![self.reference(parent.0)?],
+            None => Vec::new(),
+        };
+        Ok(tenant_resolver_sdk::GetAncestorsResponse { tenant, ancestors })
+    }
+
+    async fn get_descendants(
+        &self,
+        _ctx: &toolkit_security::SecurityContext,
+        id: tenant_resolver_sdk::TenantId,
+        _options: &tenant_resolver_sdk::GetDescendantsOptions,
+    ) -> Result<tenant_resolver_sdk::GetDescendantsResponse, tenant_resolver_sdk::TenantResolverError>
+    {
+        let tenant = self.reference(id.0)?;
+        let descendants = if id.0 == self.root {
+            vec![self.reference(self.tenant)?]
+        } else {
+            Vec::new()
+        };
+        Ok(tenant_resolver_sdk::GetDescendantsResponse {
+            tenant,
+            descendants,
+        })
+    }
+
+    async fn is_ancestor(
+        &self,
+        _ctx: &toolkit_security::SecurityContext,
+        ancestor_id: tenant_resolver_sdk::TenantId,
+        descendant_id: tenant_resolver_sdk::TenantId,
+        _options: &tenant_resolver_sdk::IsAncestorOptions,
+    ) -> Result<bool, tenant_resolver_sdk::TenantResolverError> {
+        Ok(ancestor_id.0 == self.root && descendant_id.0 == self.tenant)
+    }
+}
+
+#[tokio::test]
+async fn a_setting_is_read_as_soon_as_the_call_that_declares_it_returns() {
+    // An owning gear reads its own settings in the same init it declares them
+    // in. The call does not queue the declaration: when it returns, the
+    // setting is declared, and the next line of the caller reads it through
+    // the reader this init bound. A read made before the call, which found
+    // nothing, does not stand in the way of the read made after it.
+    let (key, document) = setting_type(
+        "cf.bss.pricing.default_timing.v1~",
+        &json!({
+            "type": "object",
+            "required": ["timing"],
+            "properties": {
+                "timing": { "type": "string", "enum": ["advance", "arrears"], "default": "advance" }
+            },
+            "additionalProperties": false
+        }),
+    );
+    let tenant = Uuid::new_v4();
+    let hub = wired_hub();
+    let _registry = registry_holding_the_base(&hub);
+    hub.register::<dyn tenant_resolver_sdk::TenantResolverClient>(Arc::new(RootAndOne {
+        root: Uuid::new_v4(),
+        tenant,
+    }));
+    let ctx = context_with(json!({}), Arc::clone(&hub)).await;
+    let gear = SettingsService::default();
+    gear.init(&ctx).await.expect("init");
+
+    // What the owning gear's init has in hand: the two clients, from the hub.
+    let door = hub
+        .get::<dyn settings_service_sdk::api::SettingsContributionClient>()
+        .expect("the door init bound");
+    let reader = hub
+        .get::<dyn settings_service_sdk::api::SettingsReaderClient>()
+        .expect("the reader init bound");
+    let caller = toolkit_security::SecurityContext::anonymous();
+    let read = || settings_service_sdk::models::GetEffectiveRequest {
+        key: settings_service_sdk::SettingKey::parse(&key).expect("a setting key"),
+        scope: format!("/tenants/{tenant}"),
+    };
+
+    let before = reader.get_effective(&caller, read()).await;
+    assert!(
+        before.is_err(),
+        "not declared until its gear calls: {before:?}"
+    );
+
+    let result = door
+        .register_settings(&caller, "bss-pricing".to_owned(), vec![document])
+        .await
+        .expect("the call answers");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+
+    let after = reader
+        .get_effective(&caller, read())
+        .await
+        .expect("declared, so read");
+    assert_eq!(after.value, json!({ "timing": "advance" }));
+    assert_eq!(
+        after.source,
+        settings_service_sdk::EffectiveSource::SchemaDefault
+    );
+}
+
+#[tokio::test]
+async fn init_declares_nothing_from_a_setting_type_the_registry_holds() {
+    // The registry takes a type under any name from any platform caller and
+    // does not say who published it, so a setting type it holds declares
+    // nothing: a setting is declared by the gear that hands its type in.
+    let (key, document) = setting_type(
+        "cf.bss.pricing.default_timing.v1~",
+        &json!({
+            "type": "object",
+            "properties": { "timing": { "type": "string", "default": "advance" } }
+        }),
+    );
+    let platform = Arc::new(types_registry_sdk::testing_platform::MockTypesRegistry::new());
+    platform.seed_inventory();
+    platform.seed(&key, document);
+    let hub = wired_hub();
+    platform.install(&hub);
+    let ctx = context_with(json!({}), hub).await;
+    let gear = SettingsService::default();
+
+    gear.init(&ctx).await.expect("init");
+
+    assert!(declared_at(&gear, &key).await.is_none());
+    for call in [
+        types_registry_sdk::testing_platform::Call::List,
+        types_registry_sdk::testing_platform::Call::BatchGet,
+        types_registry_sdk::testing_platform::Call::BatchResolve,
+    ] {
+        assert_eq!(platform.calls(call), 0, "the registry is not asked");
     }
 }
