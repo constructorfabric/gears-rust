@@ -289,8 +289,11 @@ pub enum DomainError {
     #[error("tenant has child tenants")]
     TenantHasChildren,
 
-    #[error("tenant still owns resources")]
-    TenantHasResources,
+    /// The tenant still owns something that blocks its soft-delete;
+    /// `blocker` describes one such thing (there may be more), as reported
+    /// by the ownership checker.
+    #[error("tenant still owns resources: {blocker}")]
+    TenantHasResources { blocker: String },
 
     #[error("a pending conversion request already exists: {request_id}")]
     PendingExists { request_id: String },

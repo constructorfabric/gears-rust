@@ -1991,8 +1991,9 @@ impl<R: TenantRepo> TenantService<R> {
     ) -> Result<Tenant, DomainError> {
         // PEP gate (DESIGN §4.2) + DB-level subtree clamp (gears-rust#1813).
         // scope flows into the row read + schedule_deletion write;
-        // structural counts (count_children, count_ownership_links)
-        // stay allow_all — they are saga guards, not data disclosure.
+        // structural guards (count_children, the ownership checker's
+        // find_blocker) stay allow_all — they are saga guards, and the
+        // blocker shown back names only a kind, not data.
         let scope = self
             .authorize(ctx, pep::actions::DELETE, tenant_id, Some(tenant_id))
             .await?;
@@ -2062,17 +2063,13 @@ impl<R: TenantRepo> TenantService<R> {
         if child_count > 0 {
             return Err(DomainError::TenantHasChildren);
         }
-        // 2. Resource-ownership rejection. Caller's `ctx` is propagated
-        // so RG-side AuthZ + SecureORM resolve the parent's
-        // `AccessScope`; the checker narrows further to `tenant_id` via
-        // an OData filter so the answer reflects this child specifically
-        // rather than the whole reachable subtree.
-        let rg_links = self
-            .resource_checker
-            .count_ownership_links(ctx, tenant_id)
-            .await?;
-        if rg_links > 0 {
-            return Err(DomainError::TenantHasResources);
+        // 2. Resource-ownership rejection. Like the child count above it
+        // is a structural guard, so it runs without the caller's `ctx`:
+        // the answer must be the same whoever deletes the tenant, or a
+        // caller who cannot see the tenant's resources could delete it
+        // from under them (see `ResourceOwnershipChecker`).
+        if let Some(blocker) = self.resource_checker.find_blocker(tenant_id).await? {
+            return Err(DomainError::TenantHasResources { blocker });
         }
         // Read before the write, as in `update_tenant`.
         let tenant_type = self

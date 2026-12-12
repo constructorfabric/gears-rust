@@ -111,6 +111,9 @@ tower = { workspace = true }
 http-body-util = { workspace = true }
 proptest = "1.5"
 tempfile = { workspace = true }
+# Parses `docs/config-example.yaml` in `config_tests.rs`, so the example an
+# operator copies is known to load.
+serde-saphyr = { workspace = true }
 # The users route driven against the real static IdP plugin
 # (`tests/api_users_test.rs`): what the route admits is what the plugin
 # must be able to evaluate.

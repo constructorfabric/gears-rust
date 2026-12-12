@@ -874,20 +874,24 @@ carries a tenant `SecurityContext` — from a user JWT or an **S2S client-creden
 normal `PolicyEnforcer`. The **root tenant uses the identical AuthZ flow** as any tenant (treat all tenants the same), so
 consumers like the Event Broker do not care whether a tenant-scoped event arrived under a root S2S token or a regular
 tenant token. Only genuinely **non-tenant** operations (e.g. registering a *global* GTS type in the Types Registry) use
-`PlatformSecurityContext` and bypass AuthZ.
+`PlatformSecurityContext` and bypass AuthZ. Cleanup of a tenant that is already soft-deleted counts as non-tenant work:
+it does not act *within* a live tenant, and a deleted tenant has no tenant-plane caller to act for.
 
 **Existing AuthZ-exempt platform surfaces** are the concrete consumers and must migrate off
 the nil-tenant `SecurityContext` shim:
 
 | Surface | Location | Today | Target |
 |---------|----------|-------|--------|
-| account-management — *global* RG type registration | `domain/system_actor.rs` `for_gear_init` (nil tenant, workspace-wide) | Tenant `SecurityContext` with `subject_tenant_id = Uuid::nil()` | `PlatformSecurityContext` (non-tenant) |
-| account-management — *tenant-bound* system flows | `domain/system_actor.rs` `for_bootstrap` / `for_provisioning_reaper` / `for_retention_sweep` / `for_user_groups_cascade` (carry a real tenant id, incl. root) | `am.system` tenant `SecurityContext` | **Tenant plane** — real tenant `SecurityContext` via S2S client-credentials + normal AuthZ (NOT `PlatformSecurityContext`) |
-| resource-group hierarchy reads (PDP self-reference) | `ResourceGroupReadHierarchy` (`read_service.rs`) | `AccessScope::allow_all()`, "do NOT expose via REST" | `PlatformSecurityContext` (non-tenant infra read) |
+| account-management — *tenant-bound* system flows | `domain/system_actor.rs` `for_bootstrap` / `for_provisioning_reaper` (create, or compensate the creation of, a tenant that is not soft-deleted, incl. root; carry its real tenant id) | `am.system` tenant `SecurityContext` | **Tenant plane** — real tenant `SecurityContext` via S2S client-credentials + normal AuthZ (NOT `PlatformSecurityContext`); [#6417](https://github.com/constructorfabric/gears-rust/issues/6417) |
+| account-management — hard-delete pipeline (tenant already soft-deleted) | `domain/system_actor.rs` factories of the retention sweep's `IdP` deprovision and of the hard-delete hooks (e.g. `for_retention_sweep`) | `am.system` `SecurityContext`, nil tenant or the deleted tenant's id; audit correlation only, no AuthZ | `PlatformSecurityContext` (non-tenant: cleanup of a soft-deleted tenant); [#6417](https://github.com/constructorfabric/gears-rust/issues/6417) |
+| account-management — built-in soft-delete ownership check | `infra/rg/checker.rs` (reads through `ResourceGroupTenantOwnership`, `tenant_ownership_service.rs`) | Passes `PlatformSecurityContext` (the outbound marker); RG ignores it, `AccessScope::allow_all()`, never on the tenant plane | Done: `PlatformSecurityContext` (non-tenant: the answer must not depend on the caller) |
+| resource-group hierarchy reads (PDP self-reference) | `ResourceGroupReadHierarchy` (`read_service.rs`) | `AccessScope::allow_all()`, "do NOT expose via REST" | `PlatformSecurityContext` (non-tenant infra read); [#6416](https://github.com/constructorfabric/gears-rust/issues/6416) |
+| resource-group tenant cleanup (hard delete) | `ResourceGroupTenantCleanup` (`tenant_cleanup_service.rs`) | Takes `PlatformSecurityContext` (callers pass the outbound marker); `AccessScope::allow_all()`, never on the tenant plane | Done: `PlatformSecurityContext` (cleanup of a soft-deleted tenant) |
 
-Note the split: per the tenant-scoped-vs-non-tenant criterion above, only `for_gear_init` is a genuine platform-plane
-operation. The tenant-bound `am.system` factories are tenant-scoped (a specific tenant, including the platform root) and
-belong on the tenant plane — they are *not* candidates for `PlatformSecurityContext`.
+Note the split: per the tenant-scoped-vs-non-tenant criterion above, the ownership probe (an answer that must not
+depend on the caller) and the hard-delete pipeline factories (cleanup of a tenant that is already soft-deleted) are
+platform-plane operations. The tenant-bound `am.system` factories act on a tenant that is not soft-deleted (including
+the platform root) and belong on the tenant plane — they are *not* candidates for `PlatformSecurityContext`.
 
 ##### Responsibility scope
 

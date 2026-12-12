@@ -52,11 +52,17 @@ read under the caller's context.
 | RG's PolicyEnforcer / SecureORM | Enforcement of those constraints on RG operations and database access |
 | Tenant resolver | Interpretation of tenant hierarchy and barrier metadata |
 
-RG exposes two Rust SDK traits through ClientHub:
+RG exposes these Rust SDK traits through ClientHub:
 
 - `ResourceGroupClient`: authorized group, hierarchy and membership operations.
 - `ResourceGroupReadHierarchy`: in-process reads for trusted AuthZ and tenant
   resolver consumers. The consumer owns scoping on this interface.
+- `ResourceGroupTenantOwnership`: in-process, un-gated answer to whether a
+  tenant still owns a group whose type blocks its deletion, for
+  account-management's tenant soft-delete check, whose answer must not depend
+  on the deleting caller.
+- `ResourceGroupTenantCleanup`: in-process, un-gated removal of a hard-deleted
+  tenant's groups of one type, for tenant-lifecycle cleanup paths.
 
 HTTP routes expose group and membership operations under `/resource-group/v1`.
 The host supplies any outer route prefix, such as `/cf`. Type publication and
@@ -199,8 +205,11 @@ An RG type is a GTS Type Schema derived from the abstract
 `gts.cf.core.rg.group.v1~`. RG reads its `content`, `resolved_schema` and `effective_traits` from
 Types Registry. The group schema validates `parent_type` and `metadata`.
 A concrete type fixes the required `membership_type` trait with `const` in
-`x-gts-traits-schema` and supplies its value in `x-gts-traits`. A root supplies
-`parent_type: null`. The active membership schema selected by that binding
+`x-gts-traits-schema` and supplies its value in `x-gts-traits`. The optional
+`blocks_tenant_deletion` trait (default `true`) says whether a group of the type
+keeps its tenant from being deleted; a type's publisher sets it to `false` only
+when it removes every group of the type itself at the tenant's hard deletion.
+A root supplies `parent_type: null`. The active membership schema selected by that binding
 validates the candidate's `resource_type`.
 
 Parent types belong to the RG type family. Member resource types may be any
@@ -354,6 +363,38 @@ has no `tenant_id` column.
 Its reads bypass PolicyEnforcer to avoid recursing into a PDP that is itself
 requesting RG data. Consumers must supply the appropriate filters and validate
 tenant ownership. This interface has no separate unscoped HTTP route.
+
+#### Tenant cleanup
+
+`RgTenantCleanupService` implements `ResourceGroupTenantCleanup`. It deletes
+every group of one type owned by a tenant, each root of that set with the same
+force cascade as `delete_group(force = true)` (so descendants of any type go
+with it), without PolicyEnforcer: its
+callers clean up after a tenant that is already soft-deleted, and that cleanup
+must not depend on how a deployment's PDP treats a deleted tenant (a PDP may
+leave non-active tenants out of a subtree grant, or bound how many tenants it
+expands). The type is matched through the
+local `gts_type` dictionary, so cleanup works without the registry and a type no
+group ever used matches nothing. It has no HTTP route today, and never a
+tenant-plane one; see the trait's docs for its platform-plane form out of
+process. It takes a
+`PlatformSecurityContext`, the platform plane of the two-plane model
+([ADR-0008](../../../../docs/arch/toolkit-oop/ADR/0008-cpt-cf-adr-two-plane-auth.md)),
+and never consults it.
+
+#### Tenant ownership
+
+`RgTenantOwnershipService` implements `ResourceGroupTenantOwnership`. It reads
+the distinct types of a tenant's groups through the local `gts_type`
+dictionary, then their effective traits through the Types Registry's platform
+API, resolved from ClientHub on each call. A group blocks unless its type is an
+active global type whose `blocks_tenant_deletion` trait is `false`; a type the
+platform read does not return (unknown, deleted, tenant-owned) blocks, and an
+unavailable registry fails the call rather than answering. The answer is a
+yes or no that names no group. It bypasses PolicyEnforcer because the answer
+must not depend on the deleting caller, has no HTTP route today (never a
+tenant-plane one, as for tenant cleanup), and takes a
+`PlatformSecurityContext` it never consults.
 
 #### Type catalog adapter and repositories
 

@@ -1462,6 +1462,7 @@ dependencies = [
  "sea-orm-migration",
  "secrecy",
  "serde",
+ "serde-saphyr 1.3.0",
  "serde_json",
  "tempfile",
  "testcontainers",

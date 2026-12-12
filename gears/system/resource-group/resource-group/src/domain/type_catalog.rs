@@ -260,6 +260,51 @@ pub trait RgTypeCatalog: Send + Sync {
     ) -> Result<MembershipSchema, DomainError>;
 }
 
+/// Whether groups of the type `schema` describes may stay when their tenant
+/// is deleted: only an active global type whose effective
+/// [`blocks_tenant_deletion`](resource_group_sdk::gts::ResourceGroupTypeTraitsV1::blocks_tenant_deletion)
+/// trait is `false`.
+///
+/// Anything else blocks, a deleted type included, including a type whose traits were not read or carry
+/// no such value: the trait defaults to blocking, and only a type's publisher
+/// may relax it. A global type is published by a platform gear; a
+/// tenant-owned type would let a tenant exempt its own groups, so its value
+/// is not honoured.
+#[must_use]
+pub fn exempts_tenant_deletion(schema: &TypeSchema) -> bool {
+    schema.ownership == types_registry_sdk::Ownership::Global
+        && schema.lifecycle_status == types_registry_sdk::LifecycleStatus::Active
+        && schema
+            .effective_traits
+            .as_ref()
+            .and_then(|traits| traits.get(BLOCKS_TENANT_DELETION_TRAIT))
+            .and_then(Value::as_bool)
+            == Some(false)
+}
+
+/// Name of the group-type trait read by [`exempts_tenant_deletion`]; the field
+/// of `ResourceGroupTypeTraitsV1` it mirrors.
+const BLOCKS_TENANT_DELETION_TRAIT: &str = "blocks_tenant_deletion";
+
+/// Reads, platform-wide, which RG group types keep their tenant from being
+/// deleted. Never called inside a database transaction.
+#[async_trait]
+pub trait TenantDeletionTypes: Send + Sync {
+    /// The subset of `type_ids` (GTS type identifiers) whose groups do not
+    /// block tenant deletion (see [`exempts_tenant_deletion`]). A type
+    /// identifier missing from the answer blocks,
+    /// whether the registry does not know it, deleted it, holds it as a
+    /// tenant-owned type, or the identifier no longer parses.
+    ///
+    /// # Errors
+    /// [`DomainError::ServiceUnavailable`] for an unavailable registry; other
+    /// registry failures are internal.
+    async fn exempt_from_tenant_deletion(
+        &self,
+        type_ids: &[String],
+    ) -> Result<std::collections::HashSet<String>, DomainError>;
+}
+
 #[cfg(test)]
 #[path = "type_catalog_tests.rs"]
 mod type_catalog_tests;
