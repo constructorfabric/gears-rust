@@ -17,6 +17,7 @@
 #![allow(unknown_lints, de0101_no_serde_in_contract)]
 
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use account_management_sdk::idp::{
     IdpDeprovisionTenantRequest, IdpProvisionTarget, IdpProvisionTenantRequest,
@@ -24,6 +25,7 @@ use account_management_sdk::idp::{
 use credstore_sdk::{SecretRef, SecretValue, SharingMode};
 use regex::Regex;
 use serde::Deserialize;
+use tokio::time::Instant;
 use toolkit_macros::domain_model;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -31,7 +33,7 @@ use uuid::Uuid;
 use crate::config::{RealmAdminConfig, TenantFacadeConfig};
 use crate::domain::audit;
 use crate::domain::credstore::CredStoreWriter;
-use crate::domain::error::{AmbiguousStage, KcStatusKind, PluginError};
+use crate::domain::error::{AmbiguousStage, KcStatusKind, PluginError, failure_variant_label};
 use crate::domain::kc::KcAdminClient;
 use crate::domain::kc::factory::{KeycloakAdminClientFactory, SecretSource, TOKEN_PATH_TEMPLATE};
 use crate::domain::kc::transport::truncate_2kb;
@@ -79,6 +81,106 @@ enum RealmProbe {
     OwnedByUs,
     /// Realm present but the marker is missing or names a different tenant.
     Foreign,
+}
+
+/// Why `POST /admin/realms` did not create the realm. Tells
+/// [`TenantFacade::ensure_realm`] how far a later 404 can be trusted.
+#[domain_model]
+#[derive(Debug)]
+enum RealmCreateFailure {
+    /// Refused before the POST was sent (the `realm_defaults` allowlist);
+    /// nothing to reconcile.
+    NotSent(PluginError),
+    /// Keycloak answered the POST with an error status, so it is done with
+    /// the request and one re-probe settles whether it kept a realm. Carries
+    /// the staged `AmbiguousCreated { stage: KcRealmCreate }`.
+    Rejected(PluginError),
+    /// No answer from Keycloak: a transport error, the request timeout, or a
+    /// gateway 502 / 503 / 504. Keycloak may still be storing the realm, so a
+    /// 404 right away proves nothing and the realm is re-probed with backoff.
+    /// Carries the staged `AmbiguousCreated { stage: KcRealmCreate }`.
+    Unanswered(PluginError),
+}
+
+impl RealmCreateFailure {
+    /// File the staged ambiguity of a POST that was sent, by whether
+    /// Keycloak itself produced `status`.
+    fn sent(status: KcStatusKind, staged: PluginError) -> Self {
+        if keycloak_answered(status) {
+            Self::Rejected(staged)
+        } else {
+            Self::Unanswered(staged)
+        }
+    }
+}
+
+/// Whether an outcome of `POST /admin/realms` is an answer from Keycloak
+/// itself. A transport error or timeout is not, and neither is a 502, 503 or
+/// 504: a gateway in front of Keycloak sends those when its upstream is slow
+/// or gone, while Keycloak may still finish the create.
+fn keycloak_answered(status: KcStatusKind) -> bool {
+    matches!(status, KcStatusKind::Http(s) if !(502..=504).contains(&s))
+}
+
+/// First pause between re-probes for a realm whose create got no answer. It
+/// doubles after every probe that still finds no realm, up to
+/// [`REALM_REPROBE_MAX_BACKOFF`].
+const REALM_REPROBE_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+
+/// Longest pause between two re-probes for a realm whose create got no answer.
+const REALM_REPROBE_MAX_BACKOFF: Duration = Duration::from_secs(2);
+
+/// Least time a single re-probe gets, even when the re-probe window has
+/// closed: the probe after the last pause runs at the window's close, and
+/// must still see a realm that appeared during that pause.
+const REALM_REPROBE_MIN_PROBE_TIME: Duration = Duration::from_secs(2);
+
+/// Log that a realm whose create got no answer appeared on re-probe
+/// `probes` and is being adopted.
+fn log_unanswered_create_adopted(realm_name: &str, probes: u32) {
+    tracing::info!(
+        target: "keycloak_idp_plugin.provision",
+        realm = %realm_name,
+        probes,
+        "realm create got no answer from Keycloak, but the realm appeared on a re-probe; adopting it",
+    );
+}
+
+/// Log that re-probe `probes` after an unanswered realm create failed, so
+/// the create stays `Ambiguous`. Only the failure class is logged, never a
+/// provider body: for a [`PluginError::KcRest`] its method, path template
+/// and status.
+fn log_unanswered_create_reprobe_failed(realm_name: &str, probes: u32, error: &PluginError) {
+    let failure_variant = failure_variant_label(error);
+    let request = match error {
+        PluginError::KcRest {
+            method,
+            path_template,
+            status,
+            ..
+        } => format!("{method} {path_template} -> {status}"),
+        _ => String::new(),
+    };
+    tracing::warn!(
+        target: "keycloak_idp_plugin.provision",
+        realm = %realm_name,
+        probes,
+        failure_variant,
+        request = %request,
+        "realm create got no answer from Keycloak and the re-probe failed; keeping the Ambiguous outcome",
+    );
+}
+
+/// Log that the re-probe window after an unanswered realm create closed
+/// with the realm still absent, so the create stays `Ambiguous`.
+fn log_unanswered_create_window_closed(realm_name: &str, probes: u32, window: Duration) {
+    tracing::warn!(
+        target: "keycloak_idp_plugin.provision",
+        realm = %realm_name,
+        probes,
+        window_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
+        "realm create got no answer from Keycloak and the realm did not appear before the re-probe window closed; keeping the Ambiguous outcome",
+    );
 }
 
 /// Parse the owning tenant id out of a `RealmRepresentation` body by reading
@@ -393,9 +495,9 @@ impl TenantFacade {
         ctx: &SecurityContext,
         req: &IdpProvisionTenantRequest,
     ) -> Result<TenantIdpMetadataV1, PluginError> {
-        let started = std::time::Instant::now();
-        let timeout = std::time::Duration::from_millis(self.cfg.provision_timeout_ms);
-        match tokio::time::timeout(timeout, self.provision_tenant_saga(ctx, req)).await {
+        let started = Instant::now();
+        let timeout = Duration::from_millis(self.cfg.provision_timeout_ms);
+        match tokio::time::timeout(timeout, self.provision_tenant_saga(ctx, req, started)).await {
             Ok(result) => result,
             Err(_elapsed) => {
                 // Saga was cancelled — its in-body `failure_metrics` /
@@ -433,6 +535,8 @@ impl TenantFacade {
 
     /// Saga body for [`Self::provision_tenant_inner`]. Separated so the outer
     /// wrapper can apply `provision_timeout_ms` (DESIGN "Interactions & Sequences").
+    /// `budget_started` is when that timeout started running; steps that
+    /// wait on Keycloak size their wait from what is left of it.
     // NOT cancel-safe: the timeout wrapper may drop this future after a KC or
     // Credential Store mutation has landed but before its response is observed;
     // the wrapper must therefore classify cancellation as AmbiguousCreated.
@@ -440,6 +544,7 @@ impl TenantFacade {
         &self,
         ctx: &SecurityContext,
         req: &IdpProvisionTenantRequest,
+        budget_started: Instant,
     ) -> Result<TenantIdpMetadataV1, PluginError> {
         let started = std::time::Instant::now();
         // Decode the parsed metadata first so we can label the latency
@@ -480,7 +585,7 @@ impl TenantFacade {
         let result = match parsed.realm_binding {
             RealmBinding::Shared => self.provision_shared(ctx, req, &parsed).await,
             RealmBinding::Adopted => self.provision_adopted(req, &parsed).await,
-            RealmBinding::Created => self.provision_created(req, &parsed).await,
+            RealmBinding::Created => self.provision_created(req, &parsed, budget_started).await,
         };
         let elapsed = started.elapsed().as_secs_f64();
         self.tenant_metrics
@@ -536,18 +641,24 @@ impl TenantFacade {
     /// parent tenant group becomes empty (DESIGN "Interactions & Sequences", "API Contracts", "Audit and Metrics Boundary").
     ///
     /// **Missing-metadata branch** (DESIGN "Interactions & Sequences" / "Audit and Metrics Boundary" / "Observability"): when
-    /// `req.tenant_context.metadata == None`, we cannot self-classify
-    /// «orphan from prior Ambiguous» vs «normal already-cleaned cascade»
-    /// — return [`PluginError::DeprovisionNotFound`] (success-equivalent
-    /// at the AM boundary), and on `am.system` ctx increments the
+    /// `req.tenant_context.metadata == None` the tenant's provision never
+    /// returned metadata to AM — it failed (possibly `Ambiguous`, with a
+    /// realm left behind) or an earlier cascade already cleaned up. The
+    /// branch probes the tenant's would-be created-mode realm
+    /// `realm-{tenant_id}` and deletes it, with its realm-admin secret, only
+    /// when the realm carries this tenant's ownership marker (`Ok`);
+    /// otherwise it returns [`PluginError::DeprovisionNotFound`]
+    /// (success-equivalent at the AM boundary), or
+    /// [`PluginError::DeprovisionRetryable`] when Keycloak cannot answer the
+    /// probe. On `am.system` ctx it increments the
     /// `keycloak_idp_plugin_deprovision_missing_metadata_total` counter
     /// (DESIGN "Observability" trigger metric; wired to `OTel`).
     ///
     /// # Errors
     ///
     /// * [`PluginError::DeprovisionNotFound`] — vendor 404/410, a realm the
-    ///   bootstrap admin confirms is gone, or `metadata = None`
-    ///   (success-equivalent in AM's pipeline).
+    ///   bootstrap admin confirms is gone, or `metadata = None` with no realm
+    ///   of this tenant's to remove (success-equivalent in AM's pipeline).
     /// * [`PluginError::DeprovisionRetryable`] — transient 5xx / transport /
     ///   timeout failures on any saga step.
     /// * [`PluginError::DeprovisionTerminal`] — malformed persisted metadata
@@ -597,13 +708,14 @@ impl TenantFacade {
         req: &IdpDeprovisionTenantRequest,
     ) -> Result<(), PluginError> {
         // Order rationale: missing-metadata + decode branches BEFORE
-        // `health_probe`. Both pre-decode paths return without touching
-        // KC at all (success-equivalent `DeprovisionNotFound` or
-        // operator-intervention `DeprovisionTerminal`), so probing KC
+        // `health_probe`. The decode path returns without touching KC at
+        // all (operator-intervention `DeprovisionTerminal`), so probing KC
         // first would (a) waste a round-trip on inputs the plugin can
         // resolve locally and (b) mask a malformed-metadata `Terminal`
         // behind a `Retryable` when KC also happens to be down. The
-        // probe runs once we know the saga will actually need KC.
+        // missing-metadata path makes a single realm probe of its own,
+        // which reports an unreachable KC as `Retryable` by itself. The
+        // health probe runs once we know the saga will actually need KC.
         // ---- Missing-metadata branch (DESIGN "Interactions & Sequences" / "Audit and Metrics Boundary"). ----
         let Some(blob) = req.tenant_context.metadata.as_ref() else {
             if ctx.subject_type() == Some("am.system") {
@@ -612,26 +724,9 @@ impl TenantFacade {
                 // caller's subject_type so operators see the actor + tenant id.
                 self.tenant_metrics.deprovision_missing_metadata();
             }
-            // Symmetric with the `Ok(None)` decode branch + the
-            // `DeprovisionNotFound` post-decode arm: every path that
-            // returns DeprovisionNotFound increments the generic failure
-            // counter so dashboards don't under-count the missing-metadata
-            // case.
-            self.failure_metrics.failure(
-                PluginOp::DeprovisionTenant,
-                FailureVariant::DEPROVISION_NOT_FOUND,
-            );
-            audit::emit_tenant_unbound(
-                ctx,
-                req.tenant_context.tenant_id,
-                "",
-                None,
-                /* already_absent = */ true,
-                /* removed_realm = */ false,
-            );
-            return Err(PluginError::DeprovisionNotFound {
-                realm_name: "unknown".into(),
-            });
+            return self
+                .deprovision_without_metadata(ctx, req.tenant_context.tenant_id)
+                .await;
         };
 
         // ---- Decode persisted metadata. ----
@@ -755,6 +850,208 @@ impl TenantFacade {
                 Err(e)
             }
         }
+    }
+
+    /// Missing-metadata branch of [`Self::deprovision_tenant_saga`]. AM
+    /// stores the plugin's metadata only after a successful provision, so
+    /// the tenant's provision failed, never ran, or an earlier cascade
+    /// already cleaned up. A Created-mode child realm is always named
+    /// `realm-{tenant_id}` and carries the [`PROVISIONING_TENANT_ID_ATTR`]
+    /// marker, so the one thing this branch can still own is that realm,
+    /// left behind by a create that ended `Ambiguous` after Keycloak stored
+    /// it. Probe for it:
+    ///
+    /// * marked for this tenant → delete its realm-admin secret, then the
+    ///   realm, and return `Ok` with `realm.removed` and a `tenant.unbound`
+    ///   that reports the removal;
+    /// * absent, foreign or unmarked, or not visible to the bootstrap admin
+    ///   → [`PluginError::DeprovisionNotFound`] as before: never touch a realm
+    ///   we cannot prove is ours;
+    /// * the probe cannot answer (Keycloak unreachable) →
+    ///   [`PluginError::DeprovisionRetryable`], so AM keeps the row until the
+    ///   question can be settled.
+    ///
+    /// Deleting the realm needs no emptiness check: tenants inherit a realm
+    /// only through their parent's metadata, so nothing else can live in a
+    /// realm whose owner has none.
+    async fn deprovision_without_metadata(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+    ) -> Result<(), PluginError> {
+        let realm_name = format!("realm-{tenant_id}");
+        let probe = self.probe_realm_as_bootstrap(&realm_name, tenant_id).await;
+        match probe {
+            Ok(RealmProbe::OwnedByUs) => {
+                let removed = match self
+                    .remove_unrecorded_realm(ctx, tenant_id, &realm_name)
+                    .await
+                {
+                    Ok(removed) => removed,
+                    Err(e) => {
+                        self.failure_metrics
+                            .failure(PluginOp::DeprovisionTenant, FailureVariant::from(&e));
+                        return Err(e);
+                    }
+                };
+                if removed {
+                    // No `realm_unbound` decrement: `realm_bound` counts only
+                    // provisions that returned metadata, and this one did not.
+                    audit::emit_tenant_unbound(
+                        ctx,
+                        tenant_id,
+                        &realm_name,
+                        Some(RealmBinding::Created),
+                        /* already_absent = */ false,
+                        /* removed_realm = */ true,
+                    );
+                    return Ok(());
+                }
+            }
+            Ok(RealmProbe::Absent) => {}
+            Ok(RealmProbe::Foreign) => tracing::warn!(
+                target: "keycloak_idp_plugin.deprovision",
+                %tenant_id,
+                realm = %realm_name,
+                "tenant has no IdP metadata and its created-mode realm name exists without this tenant's ownership marker; leaving the realm in place",
+            ),
+            // Unreadable even under a fresh token: ownership is unknown, so
+            // the realm is neither deleted nor reported absent. Deprovision
+            // maps this to `Terminal`, which keeps AM's row for an operator.
+            Err(e @ PluginError::BootstrapPermsMissing { .. }) => {
+                tracing::warn!(
+                    target: "keycloak_idp_plugin.deprovision",
+                    %tenant_id,
+                    realm = %realm_name,
+                    "tenant has no IdP metadata and the bootstrap admin may not read its created-mode realm; cannot prove ownership, leaving it for an operator",
+                );
+                self.failure_metrics
+                    .failure(PluginOp::DeprovisionTenant, FailureVariant::from(&e));
+                return Err(e);
+            }
+            Err(e) => {
+                let err = match deprovision_translate_kc(e) {
+                    retryable @ PluginError::DeprovisionRetryable { .. } => retryable,
+                    other => PluginError::DeprovisionRetryable {
+                        detail: format!(
+                            "probe for an unrecorded created-mode realm failed: {other}"
+                        ),
+                    },
+                };
+                self.failure_metrics
+                    .failure(PluginOp::DeprovisionTenant, FailureVariant::from(&err));
+                return Err(err);
+            }
+        }
+        // Symmetric with the `Ok(None)` decode branch + the
+        // `DeprovisionNotFound` post-decode arm: every path that
+        // returns DeprovisionNotFound increments the generic failure
+        // counter so dashboards don't under-count the missing-metadata
+        // case.
+        self.failure_metrics.failure(
+            PluginOp::DeprovisionTenant,
+            FailureVariant::DEPROVISION_NOT_FOUND,
+        );
+        audit::emit_tenant_unbound(
+            ctx, tenant_id, "", None, /* already_absent = */ true,
+            /* removed_realm = */ false,
+        );
+        Err(PluginError::DeprovisionNotFound {
+            realm_name: "unknown".into(),
+        })
+    }
+
+    /// Tear down a created-mode realm AM holds no metadata for: its
+    /// realm-admin secret under the templated reference, then the realm,
+    /// which takes its realm-admin client and any tenant group with it.
+    /// Returns `Ok(false)`, touching nothing, when a tenant group other than
+    /// `tenant_id`'s is in the realm.
+    ///
+    /// The ownership marker says which tenant created the realm, not that no
+    /// other tenant uses it: adopted mode admits any empty realm, so another
+    /// tenant may have bound to this one after its create failed. Such a
+    /// realm stays.
+    ///
+    /// The secret is deleted only when `secret_ref_template` names the
+    /// realm: a template without `{realm_name}` gives every realm the same
+    /// reference, which may hold another realm's credential.
+    ///
+    /// The secret goes first, unlike the last-tenant teardown: with no
+    /// metadata, a retry finds this realm only by probing it, so the realm
+    /// DELETE must be the last step. A failed realm DELETE then leaves the
+    /// realm in place for the retry, and the secret delete is
+    /// absent-as-success.
+    async fn remove_unrecorded_realm(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        realm_name: &str,
+    ) -> Result<bool, PluginError> {
+        if self.realm_has_other_tenant(realm_name, tenant_id).await? {
+            tracing::warn!(
+                target: "keycloak_idp_plugin.deprovision",
+                %tenant_id,
+                realm = %realm_name,
+                "tenant has no IdP metadata; its created-mode realm carries its ownership marker but another tenant is bound to it, so the realm stays",
+            );
+            return Ok(false);
+        }
+        let template = &self.realm_admin_cfg.secret_ref_template;
+        if template.contains("{realm_name}") {
+            self.delete_admin_secret(&template.replace("{realm_name}", realm_name))
+                .await?;
+        } else {
+            tracing::warn!(
+                target: "keycloak_idp_plugin.deprovision",
+                %tenant_id,
+                realm = %realm_name,
+                "secret_ref_template does not name the realm, so the realm-admin secret is shared and is left in place",
+            );
+        }
+        self.delete_created_realm(realm_name).await?;
+        audit::emit_realm_removed(ctx, tenant_id, realm_name);
+        Ok(true)
+    }
+
+    /// Whether `realm_name` holds a tenant group, under
+    /// `tenant_group_root`, of a tenant other than `tenant_id`. Read as the
+    /// bootstrap admin (re-minting its token once on a 401); a read failure
+    /// is `DeprovisionRetryable` and a 403 is
+    /// [`PluginError::BootstrapPermsMissing`], so nothing is deleted while the
+    /// answer is unknown.
+    async fn realm_has_other_tenant(
+        &self,
+        realm_name: &str,
+        tenant_id: Uuid,
+    ) -> Result<bool, PluginError> {
+        let parent_name = self
+            .cfg
+            .tenant_group_root
+            .trim_start_matches('/')
+            .to_owned();
+        self.kc_factory
+            .with_reactive_401_bootstrap(|bootstrap| {
+                let parent_name = parent_name.clone();
+                async move {
+                    match self
+                        .find_top_group(&bootstrap, realm_name, &parent_name)
+                        .await?
+                    {
+                        Some(parent) => {
+                            self.has_subgroup_other_than(
+                                &bootstrap, realm_name, parent.id, tenant_id,
+                            )
+                            .await
+                        }
+                        None => Ok(false),
+                    }
+                }
+            })
+            .await
+            .map_err(|e| match e {
+                perms @ PluginError::BootstrapPermsMissing { .. } => perms,
+                other => deprovision_translate_kc(other),
+            })
     }
 
     /// Post-decode portion of [`Self::deprovision_tenant_inner`]: resolves
@@ -932,39 +1229,7 @@ impl TenantFacade {
         }
 
         // ---- Last tenant under a Created realm — tear down. ----
-        // Wrap the realm DELETE in reactive-401 too: bootstrap-admin
-        // secret rotation could fire 401 here. The DELETE is a
-        // one-shot non-idempotent op, but per the reactive-401
-        // contract a 401 means "auth rejected, no side effect" → one
-        // retry is safe.
-        let realm_url = format!(
-            "{}admin/realms/{}",
-            self.kc_factory.base_url_str(),
-            encode_component(&metadata.realm_name),
-        );
-        self.kc_factory
-            .with_reactive_401_bootstrap(|bootstrap| {
-                let realm_url = realm_url.clone();
-                async move {
-                    let (status, body) =
-                        Self::kc_delete_status(&bootstrap, &realm_url, "/admin/realms/{realm}")
-                            .await?;
-                    match status {
-                        200..=299 | 404 | 410 => Ok(()),
-                        401 => Err(PluginError::KcRest {
-                            method: "DELETE",
-                            path_template: "/admin/realms/{realm}".into(),
-                            status: KcStatusKind::Http(401),
-                            body_first_2kb: body,
-                        }),
-                        other => Err(PluginError::DeprovisionRetryable {
-                            detail: format!("kc:DELETE /admin/realms/{{realm}} -> {other}: {body}"),
-                        }),
-                    }
-                }
-            })
-            .await
-            .map_err(deprovision_translate_kc)?;
+        self.delete_created_realm(&metadata.realm_name).await?;
         // Emit now rather than at the end of the saga: if the secret delete
         // below fails or the saga times out, the retry ends on the
         // absent-realm path and would never report this removal.
@@ -981,15 +1246,9 @@ impl TenantFacade {
     /// logged and yields `false`, so the caller keeps its original
     /// classification.
     async fn realm_is_absent(&self, realm_name: &str) -> bool {
-        let probe = self
-            .kc_factory
-            .with_reactive_401_bootstrap(|bootstrap| async move {
-                // The owner only splits a present realm into
-                // `OwnedByUs`/`Foreign`; absence is all this asks.
-                self.probe_realm(&bootstrap, realm_name, Uuid::nil()).await
-            })
-            .await;
-        match probe {
+        // The owner only splits a present realm into `OwnedByUs`/`Foreign`;
+        // absence is all this asks.
+        match self.probe_realm_as_bootstrap(realm_name, Uuid::nil()).await {
             Ok(RealmProbe::Absent) => true,
             Ok(RealmProbe::OwnedByUs | RealmProbe::Foreign) => {
                 tracing::warn!(
@@ -1029,6 +1288,43 @@ impl TenantFacade {
         }
     }
 
+    /// Bootstrap-admin `DELETE /admin/realms/{realm}` for a Created realm's
+    /// teardown; 404/410 count as done. Wrapped in reactive-401 because a
+    /// bootstrap-admin secret rotation could fire 401 here: the DELETE is a
+    /// one-shot non-idempotent op, but per the reactive-401 contract a 401
+    /// means "auth rejected, no side effect" → one retry is safe. Other
+    /// failures surface as [`PluginError::DeprovisionRetryable`].
+    async fn delete_created_realm(&self, realm_name: &str) -> Result<(), PluginError> {
+        let realm_url = format!(
+            "{}admin/realms/{}",
+            self.kc_factory.base_url_str(),
+            encode_component(realm_name),
+        );
+        self.kc_factory
+            .with_reactive_401_bootstrap(|bootstrap| {
+                let realm_url = realm_url.clone();
+                async move {
+                    let (status, body) =
+                        Self::kc_delete_status(&bootstrap, &realm_url, "/admin/realms/{realm}")
+                            .await?;
+                    match status {
+                        200..=299 | 404 | 410 => Ok(()),
+                        401 => Err(PluginError::KcRest {
+                            method: "DELETE",
+                            path_template: "/admin/realms/{realm}".into(),
+                            status: KcStatusKind::Http(401),
+                            body_first_2kb: body,
+                        }),
+                        other => Err(PluginError::DeprovisionRetryable {
+                            detail: format!("kc:DELETE /admin/realms/{{realm}} -> {other}: {body}"),
+                        }),
+                    }
+                }
+            })
+            .await
+            .map_err(deprovision_translate_kc)
+    }
+
     /// Delete a Created realm's `OpenBao`-backed realm-admin secret
     /// (absent-as-success via [`CredStoreWriter::delete`]).
     async fn delete_realm_admin_secret(
@@ -1045,6 +1341,13 @@ impl TenantFacade {
                 .ok_or_else(|| PluginError::DeprovisionTerminal {
                     detail: "metadata.admin_secret_ref is None on Created binding".into(),
                 })?;
+        self.delete_admin_secret(secret_ref_str).await
+    }
+
+    /// Delete the realm-admin secret stored under `secret_ref_str`
+    /// (absent-as-success via [`CredStoreWriter::delete`]), counting the
+    /// outcome on `credstore_write{op=delete}`.
+    async fn delete_admin_secret(&self, secret_ref_str: &str) -> Result<(), PluginError> {
         let secret_ref =
             SecretRef::new(secret_ref_str).map_err(|e| PluginError::DeprovisionTerminal {
                 detail: format!("admin_secret_ref invalid: {e}"),
@@ -1414,6 +1717,7 @@ impl TenantFacade {
         &self,
         req: &IdpProvisionTenantRequest,
         parsed: &ParsedInput,
+        budget_started: Instant,
     ) -> Result<TenantIdpMetadataV1, PluginError> {
         // Steps 3-5 are wrapped INDIVIDUALLY in `with_reactive_401_bootstrap`
         // (NOT as a single block) because they form a non-idempotent
@@ -1430,7 +1734,7 @@ impl TenantFacade {
         // reconciles to success instead of a false `AmbiguousCreated`. The
         // probe / create / re-probe calls are each `with_reactive_401_bootstrap`
         // wrapped inside `ensure_realm`.
-        self.ensure_realm(req, parsed).await?;
+        self.ensure_realm(req, parsed, budget_started).await?;
 
         // Force-refresh the bootstrap token before any per-new-realm work.
         // Keycloak auto-grants the creator `realm-admin` on the freshly-created
@@ -1552,14 +1856,25 @@ impl TenantFacade {
     ///   created the realm) → `Ok`;
     /// * probe `Foreign` (or unmarked) → [`PluginError::CreatedRealmExists`]
     ///   (clean failure — never touch a realm we don't own);
-    /// * probe `Absent` → `POST /admin/realms`. On success → `Ok`. A staged
-    ///   create ambiguity (409 unique-name from a duplicate POST, 5xx,
-    ///   transport / timeout) is re-probed: if the realm now exists and is ours the create
-    ///   landed despite the error → idempotent `Ok`; if foreign →
-    ///   `CreatedRealmExists`; if still absent → `RealmCreateNotRetained`
-    ///   (the 404 proves retry is safe); if the re-probe itself cannot answer →
-    ///   preserve the original `AmbiguousCreated { stage: KcRealmCreate }` so
-    ///   the operator reconciliation runbook still fires.
+    /// * probe `Absent` → `POST /admin/realms` under its own request timeout
+    ///   (`keycloak.realm_create_timeout_ms`). On success → `Ok`. A failed
+    ///   create is re-probed, and how far a 404 is trusted depends on whether
+    ///   Keycloak answered the POST (see [`RealmCreateFailure`]):
+    ///   * Keycloak answered with an error status (a 409 unique-name from a
+    ///     duplicate POST, a 4xx, a 500) → one immediate re-probe:
+    ///     ours → `Ok`, foreign → `CreatedRealmExists`, absent →
+    ///     `RealmCreateNotRetained` (Keycloak finished with the request, so
+    ///     the 404 proves retry is safe);
+    ///   * no answer (transport error, timeout, gateway 502 / 503 / 504) →
+    ///     re-probe with backoff while Keycloak may still be storing the
+    ///     realm: ours → adopt and continue the saga, foreign →
+    ///     `CreatedRealmExists`, still absent when the window closes → the
+    ///     original `AmbiguousCreated { stage: KcRealmCreate }`, never
+    ///     `RealmCreateNotRetained`.
+    ///
+    ///   If a re-probe itself cannot answer, the original
+    ///   `AmbiguousCreated { stage: KcRealmCreate }` is kept so the operator
+    ///   reconciliation runbook still fires.
     ///
     /// Each KC call is wrapped in `with_reactive_401_bootstrap` so an
     /// operator-rotated bootstrap secret is picked up on a single 401.
@@ -1567,18 +1882,13 @@ impl TenantFacade {
         &self,
         req: &IdpProvisionTenantRequest,
         parsed: &ParsedInput,
+        budget_started: Instant,
     ) -> Result<(), PluginError> {
         let owner = req.tenant_id;
         let realm_name = parsed.realm_name.as_str();
 
         // Step 1: existence + ownership probe.
-        let probe = self
-            .kc_factory
-            .with_reactive_401_bootstrap(|bootstrap| async move {
-                self.probe_realm(&bootstrap, realm_name, owner).await
-            })
-            .await?;
-        match probe {
+        match self.probe_realm_as_bootstrap(realm_name, owner).await? {
             RealmProbe::OwnedByUs => return Ok(()),
             RealmProbe::Foreign => {
                 return Err(PluginError::CreatedRealmExists {
@@ -1588,39 +1898,49 @@ impl TenantFacade {
             RealmProbe::Absent => {}
         }
 
-        // Step 2: create. On success we're done.
+        // Step 2: create. The failure rides inside `Ok` so the reactive-401
+        // wrapper only ever retries acquiring the bootstrap client, never the
+        // POST: a 401 answer to the POST is reconciled like any other status.
         let create = self
             .kc_factory
             .with_reactive_401_bootstrap(|bootstrap| async move {
-                self.create_realm(&bootstrap, realm_name, req).await
+                Ok(self.create_realm(&bootstrap, realm_name, req).await)
             })
-            .await;
-        let Err(create_err) = create else {
-            return Ok(());
-        };
-        // `create_realm` also performs local allowlist validation before it
-        // sends the POST. Such a pre-mutation error needs no reconciliation
-        // and must not be relabelled merely because the realm remains absent.
-        if !matches!(
-            &create_err,
-            PluginError::AmbiguousCreated {
-                stage: AmbiguousStage::KcRealmCreate,
-                ..
+            .await?;
+        match create {
+            Ok(()) => Ok(()),
+            // Refused before the POST (e.g. the `realm_defaults` allowlist):
+            // no mutation was attempted, so there is nothing to reconcile and
+            // no reason to relabel it because the realm stays absent.
+            Err(RealmCreateFailure::NotSent(e)) => Err(e),
+            Err(RealmCreateFailure::Rejected(staged)) => {
+                self.reconcile_rejected_create(realm_name, owner, staged)
+                    .await
             }
-        ) {
-            return Err(create_err);
+            Err(RealmCreateFailure::Unanswered(staged)) => {
+                // The saga runs under `provision_timeout_ms` and is not
+                // cancel-safe. Spend at most half of what is left of it
+                // waiting for the realm, so an adopted realm still has time
+                // for the client, role, secret and group steps after it.
+                let budget_left = Duration::from_millis(self.cfg.provision_timeout_ms)
+                    .saturating_sub(budget_started.elapsed());
+                self.reconcile_unanswered_create(realm_name, owner, budget_left / 2, staged)
+                    .await
+            }
         }
+    }
 
-        // Reconcile: a duplicate POST (409) or a lost create response may
-        // have landed the realm anyway. Re-probe to decide rather than
-        // surfacing a false Ambiguous.
-        match self
-            .kc_factory
-            .with_reactive_401_bootstrap(|bootstrap| async move {
-                self.probe_realm(&bootstrap, realm_name, owner).await
-            })
-            .await
-        {
+    /// One re-probe after Keycloak answered `POST /admin/realms` with an
+    /// error status. Keycloak has finished with that request, so the probe's
+    /// answer is final: a realm marked as ours means the create landed anyway
+    /// (e.g. a 409 from a duplicate POST), and a 404 proves no realm was kept.
+    async fn reconcile_rejected_create(
+        &self,
+        realm_name: &str,
+        owner: Uuid,
+        staged: PluginError,
+    ) -> Result<(), PluginError> {
+        match self.probe_realm_as_bootstrap(realm_name, owner).await {
             Ok(RealmProbe::OwnedByUs) => Ok(()),
             Ok(RealmProbe::Foreign) => Err(PluginError::CreatedRealmExists {
                 realm: realm_name.to_owned(),
@@ -1630,12 +1950,100 @@ impl TenantFacade {
             // operator through ambiguity reconciliation for known-absent state.
             Ok(RealmProbe::Absent) => Err(PluginError::RealmCreateNotRetained {
                 realm: realm_name.to_owned(),
-                detail: create_err.to_string(),
+                detail: staged.to_string(),
             }),
             // The probe itself could not answer, so retained state still
             // cannot be ruled out. Preserve the original staged ambiguity and
             // its POST status/body for the reconciliation runbook.
-            Err(_) => Err(create_err),
+            Err(_) => Err(staged),
+        }
+    }
+
+    /// Re-probe with backoff, for at most `window`, after `POST /admin/realms`
+    /// got no answer from Keycloak. A slow Keycloak keeps creating the realm
+    /// after the client gives up on the request, so a 404 right after the
+    /// failure proves nothing: the realm may be stored moments later.
+    ///
+    /// A realm marked as ours is adopted and the saga continues, so the tenant
+    /// create succeeds. A foreign realm is [`PluginError::CreatedRealmExists`].
+    /// A realm still absent when the window closes, a probe that cannot answer,
+    /// or a probe cut short by the window all keep `staged`, the original
+    /// `AmbiguousCreated { stage: KcRealmCreate }`: AM then keeps its row,
+    /// and the realm is removed with it if it appears later.
+    async fn reconcile_unanswered_create(
+        &self,
+        realm_name: &str,
+        owner: Uuid,
+        window: Duration,
+        staged: PluginError,
+    ) -> Result<(), PluginError> {
+        let started = Instant::now();
+        let mut backoff = REALM_REPROBE_INITIAL_BACKOFF;
+        let mut probes: u32 = 0;
+        loop {
+            probes += 1;
+            // A probe always runs after a pause, even one that ended at the
+            // window's close, so a realm that appeared during the last pause
+            // is still seen; the window can overrun by one probe.
+            let probe_time = window
+                .saturating_sub(started.elapsed())
+                .max(REALM_REPROBE_MIN_PROBE_TIME);
+            match tokio::time::timeout(probe_time, self.probe_realm_as_bootstrap(realm_name, owner))
+                .await
+            {
+                Ok(Ok(RealmProbe::Absent)) => {}
+                Ok(Ok(RealmProbe::OwnedByUs)) => {
+                    log_unanswered_create_adopted(realm_name, probes);
+                    return Ok(());
+                }
+                Ok(Ok(RealmProbe::Foreign)) => {
+                    return Err(PluginError::CreatedRealmExists {
+                        realm: realm_name.to_owned(),
+                    });
+                }
+                Ok(Err(e)) => {
+                    log_unanswered_create_reprobe_failed(realm_name, probes, &e);
+                    return Err(staged);
+                }
+                // The probe outlived its time.
+                Err(_elapsed) => break,
+            }
+            let remaining = window.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(backoff.min(remaining)).await;
+            backoff = backoff.saturating_mul(2).min(REALM_REPROBE_MAX_BACKOFF);
+        }
+        log_unanswered_create_window_closed(realm_name, probes, window);
+        Err(staged)
+    }
+
+    /// [`Self::probe_realm`] as the bootstrap admin, re-minting its token
+    /// once on a 401, and once on a 403. Keycloak grants the bootstrap admin
+    /// its rights on a realm when the realm is created, and a token minted
+    /// before that carries none of them, so the first read of a realm
+    /// created after the token (a create that got no answer, or one from an
+    /// earlier attempt) answers 403. Only a 403 under a fresh token is
+    /// [`PluginError::BootstrapPermsMissing`].
+    async fn probe_realm_as_bootstrap(
+        &self,
+        realm_name: &str,
+        owner_tenant_id: Uuid,
+    ) -> Result<RealmProbe, PluginError> {
+        let probe = || {
+            self.kc_factory
+                .with_reactive_401_bootstrap(|bootstrap| async move {
+                    self.probe_realm(&bootstrap, realm_name, owner_tenant_id)
+                        .await
+                })
+        };
+        match probe().await {
+            Err(PluginError::BootstrapPermsMissing { .. }) => {
+                self.kc_factory.invalidate_bootstrap();
+                probe().await
+            }
+            other => other,
         }
     }
 
@@ -1707,14 +2115,17 @@ impl TenantFacade {
     /// description and apply security review per
     /// `guidelines/SECURITY.md`.
     ///
-    /// Any non-2xx → ambiguous failure tagged
-    /// [`AmbiguousStage::KcRealmCreate`].
+    /// The POST runs under `keycloak.realm_create_timeout_ms` instead of the
+    /// client-wide `http_request_timeout_ms`, and is never retried. Any
+    /// non-2xx or transport failure → ambiguous failure tagged
+    /// [`AmbiguousStage::KcRealmCreate`], filed by whether Keycloak itself
+    /// answered (see [`RealmCreateFailure`]).
     async fn create_realm(
         &self,
         bootstrap: &KcAdminClient,
         realm_name: &str,
         req: &IdpProvisionTenantRequest,
-    ) -> Result<(), PluginError> {
+    ) -> Result<(), RealmCreateFailure> {
         const ALLOWLIST: &[&str] = &[
             "displayNameHtml",
             "defaultLocale",
@@ -1737,11 +2148,11 @@ impl TenantFacade {
             // clean Config error at provision time rather than
             // silently widening the realm's security surface.
             if let Some(bad_key) = map.keys().find(|k| !ALLOWLIST.contains(&k.as_str())) {
-                return Err(PluginError::Config {
+                return Err(RealmCreateFailure::NotSent(PluginError::Config {
                     detail: format!(
                         "tenant_facade.realm_defaults contains non-allowlisted key `{bad_key}` (allowed: {ALLOWLIST:?}); operator-controlled realm-creation state is rejected fail-closed - extend the allowlist via security-reviewed PR if you need a new key"
                     ),
-                });
+                }));
             }
             map.insert("realm".into(), serde_json::Value::String(realm_name.into()));
             map.insert("enabled".into(), serde_json::Value::Bool(true));
@@ -1760,22 +2171,42 @@ impl TenantFacade {
             );
             map.insert("attributes".into(), serde_json::Value::Object(attributes));
         }
-        let (status, body_text) = bootstrap
-            .raw_request("POST", &url, Some(&body), "/admin/realms")
-            .await
-            .map_err(|e| {
-                // raw_request only fails on transport — re-tag as Ambiguous so
-                // operators see WHICH stage was in flight when the call broke.
-                ambiguous_from_kc_error(AmbiguousStage::KcRealmCreate, e)
-            })?;
+        let reply = bootstrap
+            .raw_request_with_timeout(
+                "POST",
+                &url,
+                Some(&body),
+                "/admin/realms",
+                self.kc_factory.realm_create_timeout(),
+            )
+            .await;
+        let (status, body_text) = match reply {
+            Ok(reply) => reply,
+            // A transport / timeout failure, or a reply whose body could not
+            // be read: re-tag as Ambiguous so operators see WHICH stage was in
+            // flight when the call broke.
+            Err(e) => {
+                return Err(match e {
+                    PluginError::KcRest { status, .. } => RealmCreateFailure::sent(
+                        status,
+                        ambiguous_from_kc_error(AmbiguousStage::KcRealmCreate, e),
+                    ),
+                    // Refused locally before anything was sent.
+                    other => RealmCreateFailure::NotSent(other),
+                });
+            }
+        };
         if !(200..=299).contains(&status) {
-            return Err(PluginError::AmbiguousCreated {
-                stage: AmbiguousStage::KcRealmCreate,
-                detail: format!(
-                    "kc:POST /admin/realms -> {status}: {}",
-                    truncate_2kb(&body_text),
-                ),
-            });
+            return Err(RealmCreateFailure::sent(
+                KcStatusKind::Http(status),
+                PluginError::AmbiguousCreated {
+                    stage: AmbiguousStage::KcRealmCreate,
+                    detail: format!(
+                        "kc:POST /admin/realms -> {status}: {}",
+                        truncate_2kb(&body_text),
+                    ),
+                },
+            ));
         }
         Ok(())
     }
@@ -2659,8 +3090,43 @@ impl TenantFacade {
         realm_name: &str,
         parent_id: Uuid,
     ) -> Result<bool, PluginError> {
+        Ok(!self
+            .first_subgroups(admin, realm_name, parent_id, 1)
+            .await?
+            .is_empty())
+    }
+
+    /// Whether the group `parent_id` has a child other than the tenant
+    /// group of `tenant_id`. Sibling group names are unique, so the first
+    /// two children settle it. Errors as [`Self::has_subgroup`].
+    async fn has_subgroup_other_than(
+        &self,
+        admin: &KcAdminClient,
+        realm_name: &str,
+        parent_id: Uuid,
+        tenant_id: Uuid,
+    ) -> Result<bool, PluginError> {
+        let own = tenant_id.to_string();
+        Ok(self
+            .first_subgroups(admin, realm_name, parent_id, 2)
+            .await?
+            .iter()
+            .any(|child| child.name != own))
+    }
+
+    /// The first `max` children of the group `parent_id`, via
+    /// `GET /admin/realms/{realm}/groups/{parent_id}/children?first=0&max={max}`.
+    /// 403 → [`PluginError::BootstrapPermsMissing`]; any other non-2xx or an
+    /// unparsable list → [`PluginError::KcRest`].
+    async fn first_subgroups(
+        &self,
+        admin: &KcAdminClient,
+        realm_name: &str,
+        parent_id: Uuid,
+        max: u32,
+    ) -> Result<Vec<GroupRep>, PluginError> {
         let url = format!(
-            "{}admin/realms/{}/groups/{}/children?first=0&max=1",
+            "{}admin/realms/{}/groups/{}/children?first=0&max={max}",
             self.kc_factory.base_url_str(),
             encode_component(realm_name),
             parent_id,
@@ -2686,14 +3152,12 @@ impl TenantFacade {
                 body_first_2kb: truncate_2kb(&body_text),
             });
         }
-        let children: Vec<GroupRep> =
-            serde_json::from_str(&body_text).map_err(|e| PluginError::KcRest {
-                method: "GET",
-                path_template: "/admin/realms/{realm}/groups/{parent_uuid}/children".into(),
-                status: KcStatusKind::Http(status),
-                body_first_2kb: format!("children list parse: {e}"),
-            })?;
-        Ok(!children.is_empty())
+        serde_json::from_str(&body_text).map_err(|e| PluginError::KcRest {
+            method: "GET",
+            path_template: "/admin/realms/{realm}/groups/{parent_uuid}/children".into(),
+            status: KcStatusKind::Http(status),
+            body_first_2kb: format!("children list parse: {e}"),
+        })
     }
 }
 

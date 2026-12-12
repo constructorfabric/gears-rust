@@ -490,6 +490,73 @@ async fn raw_request_does_not_retry_post_on_timeout() {
     );
 }
 
+/// `raw_request_with_timeout` replaces the client-wide timeout for one
+/// request, in both directions: a longer one lets a slow create finish that
+/// the client-wide timeout cuts off, and a shorter one cuts off a request the
+/// client-wide timeout would allow. This is the reqwest behaviour
+/// `keycloak.realm_create_timeout_ms` relies on.
+#[tokio::test]
+async fn raw_request_with_timeout_overrides_client_wide_timeout() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(201).set_delay(std::time::Duration::from_millis(600)),
+        )
+        .mount(&server)
+        .await;
+    let url = format!("{}/admin/realms", server.uri());
+    let is_timeout = |e: &PluginError| {
+        matches!(
+            e,
+            PluginError::KcRest {
+                status: crate::domain::error::KcStatusKind::Timeout,
+                ..
+            }
+        )
+    };
+
+    // Client-wide 150 ms: the 600 ms create is cut off, and a longer
+    // per-request timeout lets the same create finish.
+    let short_client = transport_short_timeout(0);
+    let err = short_client
+        .raw_request("POST", &url, "tok", None, "/admin/realms")
+        .await
+        .expect_err("the client-wide timeout must cut off the slow create");
+    assert!(is_timeout(&err), "expected a Timeout KcRest, got {err:?}");
+    let (status, _) = short_client
+        .raw_request_with_timeout(
+            "POST",
+            &url,
+            "tok",
+            None,
+            "/admin/realms",
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("a longer per-request timeout must let the slow create finish");
+    assert_eq!(status, 201);
+
+    // Client-wide 5 s: a shorter per-request timeout still applies.
+    let long_client = ReqwestKcTransport::new(
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .expect("client builds"),
+    );
+    let err = long_client
+        .raw_request_with_timeout(
+            "POST",
+            &url,
+            "tok",
+            None,
+            "/admin/realms",
+            std::time::Duration::from_millis(150),
+        )
+        .await
+        .expect_err("a shorter per-request timeout must cut off the slow create");
+    assert!(is_timeout(&err), "expected a Timeout KcRest, got {err:?}");
+}
+
 /// An idempotent `GET` that times out IS retried on transport failure
 /// (re-reading is harmless) — guards that the method-aware gate doesn't
 /// over-restrict.

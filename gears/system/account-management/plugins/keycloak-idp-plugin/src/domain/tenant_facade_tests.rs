@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::KeycloakConfig;
 use crate::domain::credstore::{CredStoreReader, CredStoreWriter};
 use crate::domain::kc::transport::KcTransport;
 use crate::domain::system_actor::build_system_ctx;
@@ -17,6 +18,7 @@ use credstore_sdk::{
 use gts::GtsTypeId;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use toolkit_security::SecurityContext;
 use wiremock::matchers::{method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -247,14 +249,56 @@ fn build_facade_with_tenant_metrics(
     hook: Arc<dyn TenantAccountPurgeHook>,
     tenant_metrics: Arc<dyn TenantLifecycleMetricsPort>,
 ) -> TenantFacade {
-    let kc_cfg = keycloak_cfg(&server.uri());
+    let transport: Arc<dyn KcTransport> = Arc::new(ReqwestKcTransport::new(reqwest::Client::new()));
+    build_facade_from_parts(
+        keycloak_cfg(&server.uri()),
+        tenant_facade_cfg(),
+        transport,
+        client,
+        hook,
+        tenant_metrics,
+    )
+}
+
+/// Builder for the realm-create timeout tests: the request timeout of
+/// `POST /admin/realms`, the provision budget and the transport are the
+/// test's to choose; everything else is the default fixture.
+fn build_facade_with_timeouts(
+    server: &MockServer,
+    realm_create_timeout_ms: u64,
+    provision_timeout_ms: u64,
+    transport: Arc<dyn KcTransport>,
+    client: Arc<dyn CredStoreClientV1>,
+) -> TenantFacade {
+    let mut kc_cfg = keycloak_cfg(&server.uri());
+    kc_cfg.realm_create_timeout_ms = Some(realm_create_timeout_ms);
+    let tenant_cfg = TenantFacadeConfig {
+        provision_timeout_ms,
+        ..tenant_facade_cfg()
+    };
+    build_facade_from_parts(
+        kc_cfg,
+        tenant_cfg,
+        transport,
+        client,
+        noop_purge_hook(),
+        noop_tenant_metrics(),
+    )
+}
+
+fn build_facade_from_parts(
+    kc_cfg: KeycloakConfig,
+    tenant_cfg: TenantFacadeConfig,
+    transport: Arc<dyn KcTransport>,
+    client: Arc<dyn CredStoreClientV1>,
+    hook: Arc<dyn TenantAccountPurgeHook>,
+    tenant_metrics: Arc<dyn TenantLifecycleMetricsPort>,
+) -> TenantFacade {
     let realm_admin_cfg = kc_cfg.realm_admin.clone();
-    let tenant_cfg = tenant_facade_cfg();
 
     let cs_reader = CredStoreReader::new(Arc::clone(&client), build_system_ctx(Uuid::nil()));
     let cs_writer = CredStoreWriter::new(client, build_system_ctx(Uuid::nil()));
 
-    let transport: Arc<dyn KcTransport> = Arc::new(ReqwestKcTransport::new(reqwest::Client::new()));
     let factory = Arc::new(KeycloakAdminClientFactory::new(
         kc_cfg,
         transport,
@@ -1553,11 +1597,12 @@ async fn created_against_existing_realm_returns_clean_failure_equivalent() {
     .await;
 }
 
-/// Bootstrap probe 404; realm-create POST returns 503; reconciliation probe
-/// returns 404 again. The second probe proves the mutation retained no realm,
-/// so this is clean and retryable rather than ambiguous.
+/// Bootstrap probe 404; Keycloak answers the realm-create POST with 500;
+/// the reconciliation probe returns 404 again. Keycloak answered, so it is
+/// done with the request: ONE re-probe proves the mutation retained no
+/// realm, and the outcome is clean and retryable rather than ambiguous.
 #[tokio::test]
-async fn created_kc_realm_create_503_then_absent_is_clean_retryable() {
+async fn created_kc_realm_create_500_then_absent_is_clean_retryable() {
     let server = MockServer::start().await;
     temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
         let tenant_uuid = Uuid::new_v4();
@@ -1566,11 +1611,14 @@ async fn created_kc_realm_create_503_then_absent_is_clean_retryable() {
         Mock::given(method("GET"))
             .and(path(format!("/admin/realms/{realm}")))
             .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+            // The initial probe and a single reconciliation probe.
+            .expect(2)
             .mount(&server)
             .await;
         Mock::given(method("POST"))
             .and(path("/admin/realms"))
-            .respond_with(ResponseTemplate::new(503).set_body_string("boom"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -1585,14 +1633,14 @@ async fn created_kc_realm_create_503_then_absent_is_clean_retryable() {
         let err = facade
             .provision_tenant_inner(&ctx, &req)
             .await
-            .expect_err("503 on realm-create must error");
+            .expect_err("500 on realm-create must error");
         assert!(
             matches!(
                 err,
                 PluginError::RealmCreateNotRetained {
                     realm: ref got,
                     ref detail,
-                } if got == &realm && detail.contains("503") && detail.contains("boom")
+                } if got == &realm && detail.contains("500") && detail.contains("boom")
             ),
             "expected RealmCreateNotRetained with the create diagnostic, got {err:?}",
         );
@@ -1852,6 +1900,454 @@ async fn created_realm_create_409_with_foreign_marker_returns_clean_failure() {
         assert!(
             matches!(err, PluginError::CreatedRealmExists { .. }),
             "expected CreatedRealmExists, got {err:?}",
+        );
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------
+// Realm create that gets no answer from Keycloak: a slow
+// Keycloak keeps creating the realm after the plugin gives up on the
+// POST, so a 404 right after the failure proves nothing. The plugin
+// re-probes with backoff, adopts the realm if it appears, and never
+// reports `RealmCreateNotRetained` (AM: clean 503 + row deleted) for it.
+// ---------------------------------------------------------------------
+
+/// `realm_create_timeout_ms` for the tests below: short enough that a
+/// [`SLOW_REALM_CREATE`] POST times out quickly.
+const SHORT_REALM_CREATE_TIMEOUT_MS: u64 = 200;
+
+/// How long the mocked Keycloak takes to answer `POST /admin/realms` in the
+/// no-answer tests: well past [`SHORT_REALM_CREATE_TIMEOUT_MS`].
+const SLOW_REALM_CREATE: Duration = Duration::from_secs(3);
+
+/// Mount `POST /admin/realms` answering 201 only after
+/// [`SLOW_REALM_CREATE`], so the plugin's request times out first. Expects
+/// exactly one POST: a create that got no answer is never replayed.
+async fn mount_slow_realm_create(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/admin/realms"))
+        .respond_with(ResponseTemplate::new(201).set_delay(SLOW_REALM_CREATE))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+/// Mount the realm probe so the first `absent_probes` calls answer 404
+/// and every later one finds the realm marked as `tenant_uuid`'s.
+async fn mount_realm_appearing_after(
+    server: &MockServer,
+    realm: &str,
+    tenant_uuid: Uuid,
+    absent_probes: u64,
+) {
+    Mock::given(method("GET"))
+        .and(path(format!("/admin/realms/{realm}")))
+        .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+        .with_priority(1)
+        .up_to_n_times(absent_probes)
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/admin/realms/{realm}")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(realm_body_with_owner(realm, tenant_uuid)),
+        )
+        .mount(server)
+        .await;
+}
+
+/// Count the requests the mock server received for `verb` on exactly `url_path`.
+async fn count_requests(server: &MockServer, verb: &str, url_path: &str) -> usize {
+    server
+        .received_requests()
+        .await
+        .expect("mock server records requests")
+        .iter()
+        .filter(|r| r.method.as_str() == verb && r.url.path() == url_path)
+        .count()
+}
+
+/// The realm-create POST times out; Keycloak stores the realm anyway and it
+/// shows up on the second re-probe. The realm is ours, so it is adopted and
+/// the saga runs to completion: the tenant create succeeds instead of
+/// failing clean while leaking the realm.
+#[tokio::test]
+async fn created_realm_create_timeout_then_realm_appears_is_adopted() {
+    let server = MockServer::start().await;
+    temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+        let tenant_uuid = Uuid::new_v4();
+        let realm = format!("realm-{tenant_uuid}");
+        let secret_key = format!("keycloak-idp-realm-admin-{realm}-secret");
+        mount_token_endpoints(&server, &realm).await;
+        // The initial probe and the first re-probe find nothing yet.
+        mount_realm_appearing_after(&server, &realm, tenant_uuid, 2).await;
+        mount_slow_realm_create(&server).await;
+        let (group_uuid, _parent_uuid) =
+            mount_created_downstream(&server, &realm, tenant_uuid, "the-generated-client-secret")
+                .await;
+
+        let mutator = Arc::new(ConfigurableStubOpenBao::default());
+        mutator.seed_get(&secret_key, "the-generated-client-secret");
+        let facade = build_facade_with_timeouts(
+            &server,
+            SHORT_REALM_CREATE_TIMEOUT_MS,
+            30_000,
+            Arc::new(ReqwestKcTransport::new(reqwest::Client::new())),
+            Arc::clone(&mutator) as Arc<dyn CredStoreClientV1>,
+        );
+        let ctx = build_system_ctx(Uuid::nil());
+        let req = created_request(tenant_uuid);
+
+        let meta = facade
+            .provision_tenant_inner(&ctx, &req)
+            .await
+            .expect("a realm that appears after an unanswered create must be adopted");
+        assert_eq!(meta.realm_name, realm);
+        assert_eq!(meta.realm_binding, RealmBinding::Created);
+        assert_eq!(meta.tenant_group_id, group_uuid);
+        assert_eq!(meta.admin_secret_ref.as_deref(), Some(secret_key.as_str()));
+        assert_eq!(
+            count_requests(&server, "GET", &format!("/admin/realms/{realm}")).await,
+            3,
+            "initial probe, a re-probe that still finds nothing, and the re-probe that finds the realm",
+        );
+        assert_eq!(mutator.put_calls.lock().len(), 1, "the saga ran to completion");
+    })
+    .await;
+}
+
+/// The realm-create POST times out and Keycloak stores the realm, but the
+/// bootstrap token in hand was minted before the realm existed and carries
+/// none of the rights Keycloak grants on it at creation, so the re-probe
+/// answers 403. The token is re-minted, the probe repeated, and the realm
+/// adopted.
+#[tokio::test]
+async fn created_realm_create_timeout_then_403_under_a_stale_token_is_adopted() {
+    let server = MockServer::start().await;
+    temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+        let tenant_uuid = Uuid::new_v4();
+        let realm = format!("realm-{tenant_uuid}");
+        let secret_key = format!("keycloak-idp-realm-admin-{realm}-secret");
+        mount_token_endpoints(&server, &realm).await;
+        // The initial probe finds nothing; the first re-probe, under the
+        // token minted before the realm existed, is refused.
+        Mock::given(method("GET"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+            .with_priority(1)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(ResponseTemplate::new(403).set_body_string("forbidden"))
+            .with_priority(2)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(realm_body_with_owner(&realm, tenant_uuid)),
+            )
+            .mount(&server)
+            .await;
+        mount_slow_realm_create(&server).await;
+        mount_created_downstream(&server, &realm, tenant_uuid, "the-generated-client-secret").await;
+
+        let mutator = Arc::new(ConfigurableStubOpenBao::default());
+        mutator.seed_get(&secret_key, "the-generated-client-secret");
+        let facade = build_facade_with_timeouts(
+            &server,
+            SHORT_REALM_CREATE_TIMEOUT_MS,
+            30_000,
+            Arc::new(ReqwestKcTransport::new(reqwest::Client::new())),
+            Arc::clone(&mutator) as Arc<dyn CredStoreClientV1>,
+        );
+
+        let meta = facade
+            .provision_tenant_inner(
+                &build_system_ctx(Uuid::nil()),
+                &created_request(tenant_uuid),
+            )
+            .await
+            .expect("a 403 under a stale token must lead to a re-minted probe, not Ambiguous");
+        assert_eq!(meta.realm_name, realm);
+        assert_eq!(
+            count_requests(&server, "GET", &format!("/admin/realms/{realm}")).await,
+            3,
+            "initial probe, the refused re-probe, and its repeat under a fresh token",
+        );
+        assert_eq!(
+            mutator.put_calls.lock().len(),
+            1,
+            "the saga ran to completion"
+        );
+    })
+    .await;
+}
+
+/// The re-probe window closes during a pause, and the realm appears during
+/// that pause. A last probe still runs when the window closes and adopts the
+/// realm, instead of giving up without looking.
+///
+/// With a 2.6 s provision budget the window is about 1.2 s: re-probes at
+/// about 0, 250 and 750 ms find nothing, the next pause runs to the window's
+/// close, and the probe there finds the realm.
+#[tokio::test]
+async fn created_realm_appearing_in_the_last_pause_is_still_adopted() {
+    let server = MockServer::start().await;
+    temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+        let tenant_uuid = Uuid::new_v4();
+        let realm = format!("realm-{tenant_uuid}");
+        let secret_key = format!("keycloak-idp-realm-admin-{realm}-secret");
+        mount_token_endpoints(&server, &realm).await;
+        // The initial probe and three re-probes find nothing.
+        mount_realm_appearing_after(&server, &realm, tenant_uuid, 4).await;
+        mount_slow_realm_create(&server).await;
+        mount_created_downstream(&server, &realm, tenant_uuid, "the-generated-client-secret").await;
+
+        let mutator = Arc::new(ConfigurableStubOpenBao::default());
+        mutator.seed_get(&secret_key, "the-generated-client-secret");
+        let facade = build_facade_with_timeouts(
+            &server,
+            SHORT_REALM_CREATE_TIMEOUT_MS,
+            2_600,
+            Arc::new(ReqwestKcTransport::new(reqwest::Client::new())),
+            Arc::clone(&mutator) as Arc<dyn CredStoreClientV1>,
+        );
+
+        let meta = facade
+            .provision_tenant_inner(
+                &build_system_ctx(Uuid::nil()),
+                &created_request(tenant_uuid),
+            )
+            .await
+            .expect("a realm that appears in the last pause must be adopted");
+        assert_eq!(meta.realm_name, realm);
+        assert_eq!(
+            count_requests(&server, "GET", &format!("/admin/realms/{realm}")).await,
+            5,
+            "initial probe, three re-probes that find nothing, and the one at the window's close",
+        );
+    })
+    .await;
+}
+
+/// The realm-create POST times out and the realm never appears. The re-probe
+/// gives up when its share of the provision budget runs out and reports the
+/// original `AmbiguousCreated { KcRealmCreate }`: AM keeps its row, so the
+/// realm is cleaned up with it if Keycloak stores it later. Never
+/// `RealmCreateNotRetained`, which would make AM drop the row.
+#[tokio::test]
+async fn created_realm_create_timeout_and_realm_never_appears_stays_ambiguous() {
+    let server = MockServer::start().await;
+    temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+        let tenant_uuid = Uuid::new_v4();
+        let realm = format!("realm-{tenant_uuid}");
+        mount_token_endpoints(&server, &realm).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+            .mount(&server)
+            .await;
+        mount_slow_realm_create(&server).await;
+
+        let mutator = Arc::new(ConfigurableStubOpenBao::default());
+        // A small provision budget keeps the re-probe window (half of what
+        // is left of it) around a second.
+        let facade = build_facade_with_timeouts(
+            &server,
+            SHORT_REALM_CREATE_TIMEOUT_MS,
+            3_000,
+            Arc::new(ReqwestKcTransport::new(reqwest::Client::new())),
+            Arc::clone(&mutator) as Arc<dyn CredStoreClientV1>,
+        );
+        let ctx = build_system_ctx(Uuid::nil());
+        let req = created_request(tenant_uuid);
+
+        let err = facade
+            .provision_tenant_inner(&ctx, &req)
+            .await
+            .expect_err("a realm that never appears must not be adopted");
+        assert!(
+            matches!(
+                err,
+                PluginError::AmbiguousCreated {
+                    stage: AmbiguousStage::KcRealmCreate,
+                    ref detail,
+                } if detail.contains("timeout")
+            ),
+            "expected the create's own KcRealmCreate ambiguity (not RealmCreateNotRetained, \
+             not the saga timeout), got {err:?}",
+        );
+        assert!(
+            count_requests(&server, "GET", &format!("/admin/realms/{realm}")).await >= 3,
+            "the realm must be re-probed more than once before giving up",
+        );
+        assert!(mutator.put_calls.lock().is_empty());
+    })
+    .await;
+}
+
+/// A gateway in front of Keycloak answers the realm-create POST with 504
+/// while Keycloak goes on to store the realm. A 504 is not Keycloak's
+/// answer, so the realm is re-probed with backoff and adopted when it
+/// appears.
+#[tokio::test]
+async fn created_realm_create_gateway_504_then_realm_appears_is_adopted() {
+    let server = MockServer::start().await;
+    temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+        let tenant_uuid = Uuid::new_v4();
+        let realm = format!("realm-{tenant_uuid}");
+        let secret_key = format!("keycloak-idp-realm-admin-{realm}-secret");
+        mount_token_endpoints(&server, &realm).await;
+        mount_realm_appearing_after(&server, &realm, tenant_uuid, 2).await;
+        Mock::given(method("POST"))
+            .and(path("/admin/realms"))
+            .respond_with(ResponseTemplate::new(504).set_body_string("gateway timeout"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_created_downstream(&server, &realm, tenant_uuid, "the-generated-client-secret").await;
+
+        let mutator = Arc::new(ConfigurableStubOpenBao::default());
+        mutator.seed_get(&secret_key, "the-generated-client-secret");
+        let facade = build_facade_with_cs_and_mutator(
+            &server,
+            Arc::clone(&mutator) as Arc<dyn CredStoreClientV1>,
+        );
+        let ctx = build_system_ctx(Uuid::nil());
+        let req = created_request(tenant_uuid);
+
+        let meta = facade
+            .provision_tenant_inner(&ctx, &req)
+            .await
+            .expect("a gateway 504 must not end the saga before the realm can appear");
+        assert_eq!(meta.realm_binding, RealmBinding::Created);
+        assert_eq!(
+            count_requests(&server, "GET", &format!("/admin/realms/{realm}")).await,
+            3,
+        );
+    })
+    .await;
+}
+
+/// One bearer-authenticated call seen by [`TimeoutRecordingTransport`]:
+/// `(method, path_template, timeout override)`.
+type RecordedCall = (String, String, Option<Duration>);
+
+/// [`KcTransport`] spy for [`created_realm_create_timeout_applies_to_post_admin_realms_only`]:
+/// forwards to the real reqwest transport and records every
+/// bearer-authenticated call as a [`RecordedCall`].
+struct TimeoutRecordingTransport {
+    inner: ReqwestKcTransport,
+    calls: Mutex<Vec<RecordedCall>>,
+}
+
+#[async_trait]
+impl KcTransport for TimeoutRecordingTransport {
+    async fn raw_request(
+        &self,
+        method: &str,
+        url: &str,
+        bearer_token: &str,
+        body: Option<&serde_json::Value>,
+        path_template: &str,
+    ) -> Result<(u16, String), PluginError> {
+        self.calls
+            .lock()
+            .push((method.to_owned(), path_template.to_owned(), None));
+        self.inner
+            .raw_request(method, url, bearer_token, body, path_template)
+            .await
+    }
+
+    async fn raw_request_with_timeout(
+        &self,
+        method: &str,
+        url: &str,
+        bearer_token: &str,
+        body: Option<&serde_json::Value>,
+        path_template: &str,
+        timeout: Duration,
+    ) -> Result<(u16, String), PluginError> {
+        self.calls
+            .lock()
+            .push((method.to_owned(), path_template.to_owned(), Some(timeout)));
+        self.inner
+            .raw_request_with_timeout(method, url, bearer_token, body, path_template, timeout)
+            .await
+    }
+
+    async fn form_post(
+        &self,
+        url: &str,
+        fields: &[(&str, &str)],
+        path_template: &str,
+    ) -> Result<(u16, String), PluginError> {
+        self.inner.form_post(url, fields, path_template).await
+    }
+
+    async fn get_unauthenticated(
+        &self,
+        url: &str,
+        path_template: &str,
+    ) -> Result<(u16, String), PluginError> {
+        self.inner.get_unauthenticated(url, path_template).await
+    }
+}
+
+/// `keycloak.realm_create_timeout_ms` reaches `POST /admin/realms` and no
+/// other call: every other Admin REST request of the Created saga, the other
+/// POSTs included, keeps the client-wide `http_request_timeout_ms`.
+#[tokio::test]
+async fn created_realm_create_timeout_applies_to_post_admin_realms_only() {
+    let server = MockServer::start().await;
+    temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+        let tenant_uuid = Uuid::new_v4();
+        let realm = format!("realm-{tenant_uuid}");
+        let secret_key = format!("keycloak-idp-realm-admin-{realm}-secret");
+        mount_created_happy_path(&server, tenant_uuid, &realm, "the-generated-client-secret").await;
+        let mutator = Arc::new(ConfigurableStubOpenBao::default());
+        mutator.seed_get(&secret_key, "the-generated-client-secret");
+        let transport = Arc::new(TimeoutRecordingTransport {
+            inner: ReqwestKcTransport::new(reqwest::Client::new()),
+            calls: Mutex::new(Vec::new()),
+        });
+        let facade = build_facade_with_timeouts(
+            &server,
+            12_345,
+            30_000,
+            Arc::clone(&transport) as Arc<dyn KcTransport>,
+            Arc::clone(&mutator) as Arc<dyn CredStoreClientV1>,
+        );
+        let ctx = build_system_ctx(Uuid::nil());
+        let req = created_request(tenant_uuid);
+
+        facade
+            .provision_tenant_inner(&ctx, &req)
+            .await
+            .expect("created provision ok");
+
+        let calls = transport.calls.lock().clone();
+        let overridden: Vec<_> = calls.iter().filter(|(_, _, t)| t.is_some()).collect();
+        assert_eq!(
+            overridden,
+            vec![&(
+                "POST".to_owned(),
+                "/admin/realms".to_owned(),
+                Some(Duration::from_millis(12_345)),
+            )],
+            "only the realm create may carry the realm-create timeout",
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(m, pt, t)| m == "POST" && pt != "/admin/realms" && t.is_none()),
+            "the saga's other POSTs must keep the client-wide timeout: {calls:?}",
         );
     })
     .await;
@@ -2728,9 +3224,12 @@ async fn mount_realm_probe(server: &MockServer, realm: &str, status: u16) {
                 "realm": realm
             })),
         )
-        // The transport retries 5xx, so those are answered more than once.
+        // The transport retries 5xx, so those are answered more than once; a
+        // 403 is asked once more under a re-minted bootstrap token.
         .expect(if status >= 500 {
             wiremock::Times::from(1..)
+        } else if status == 403 {
+            wiremock::Times::from(2)
         } else {
             wiremock::Times::from(1)
         })
@@ -3442,7 +3941,64 @@ async fn deprovision_not_found_decrements_realms_bound() {
     );
 }
 
-/// Missing metadata + `am.system` ctx → `DeprovisionNotFound { realm_name = "unknown" }`.
+/// Mount what the missing-metadata branch asks Keycloak: the bootstrap
+/// token and `GET /admin/realms/realm-{tenant_id}`, answered with `status`
+/// and `body` exactly once.
+async fn mount_unrecorded_realm_probe(
+    server: &MockServer,
+    tenant_id: Uuid,
+    status: u16,
+    body: serde_json::Value,
+) {
+    mount_token_endpoints(server, &format!("realm-{tenant_id}")).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/admin/realms/realm-{tenant_id}")))
+        .respond_with(ResponseTemplate::new(status).set_body_json(body))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+/// Serve the tenant-group reads the no-metadata cleanup makes before it
+/// deletes `realm`: no `/tenants` group when `children` is `None`, else a
+/// `/tenants` group whose child groups carry the given names.
+async fn mount_unrecorded_realm_groups(
+    server: &MockServer,
+    realm: &str,
+    children: Option<&[String]>,
+) {
+    let parent_uuid = Uuid::new_v4();
+    let top = if children.is_some() {
+        serde_json::json!([{ "id": parent_uuid.to_string(), "name": "tenants" }])
+    } else {
+        serde_json::json!([])
+    };
+    Mock::given(method("GET"))
+        .and(path(format!("/admin/realms/{realm}/groups")))
+        .and(query_param("search", "tenants"))
+        .and(query_param("exact", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(top))
+        .expect(1)
+        .mount(server)
+        .await;
+    if let Some(children) = children {
+        let list: Vec<serde_json::Value> = children
+            .iter()
+            .map(|name| serde_json::json!({ "id": Uuid::new_v4().to_string(), "name": name }))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/admin/realms/{realm}/groups/{parent_uuid}/children"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(list))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+}
+
+/// Missing metadata + `am.system` ctx, no realm of the tenant's →
+/// `DeprovisionNotFound { realm_name = "unknown" }`.
 /// Also exercises the `tracing::warn!` placeholder for the
 /// `keycloak_idp_plugin_deprovision_missing_metadata_total` counter that Phase
 /// 14 will wire to `OTel` (we can't easily assert the warn emission
@@ -3451,11 +4007,14 @@ async fn deprovision_not_found_decrements_realms_bound() {
 #[tokio::test]
 async fn deprovision_missing_metadata_am_system_returns_not_found() {
     let server = MockServer::start().await;
-    // No HTTP / OpenBao mocks needed — the failure short-circuits
-    // before any KC call (DESIGN "Interactions & Sequences" / "Audit and Metrics Boundary" missing-metadata branch).
+    // The only KC call is the probe for a leaked created-mode realm
+    // (DESIGN "Interactions & Sequences" / "Audit and Metrics Boundary" missing-metadata branch).
+    let tenant_id = Uuid::new_v4();
+    mount_unrecorded_realm_probe(&server, tenant_id, 404, serde_json::json!({})).await;
+    mount_no_deletes(&server).await;
     let facade = build_facade(&server);
     let ctx = build_am_system_ctx();
-    let req = deprovision_req(Uuid::new_v4(), None);
+    let req = deprovision_req(tenant_id, None);
     let err = facade
         .deprovision_tenant_inner(&ctx, &req)
         .await
@@ -3473,9 +4032,12 @@ async fn deprovision_missing_metadata_am_system_returns_not_found() {
 #[tokio::test]
 async fn deprovision_missing_metadata_non_system_returns_not_found() {
     let server = MockServer::start().await;
+    let tenant_id = Uuid::new_v4();
+    mount_unrecorded_realm_probe(&server, tenant_id, 404, serde_json::json!({})).await;
+    mount_no_deletes(&server).await;
     let facade = build_facade(&server);
     let ctx = build_non_system_ctx();
-    let req = deprovision_req(Uuid::new_v4(), None);
+    let req = deprovision_req(tenant_id, None);
     let err = facade
         .deprovision_tenant_inner(&ctx, &req)
         .await
@@ -3483,6 +4045,287 @@ async fn deprovision_missing_metadata_non_system_returns_not_found() {
     assert!(
         matches!(err, PluginError::DeprovisionNotFound { ref realm_name } if realm_name == "unknown"),
         "expected DeprovisionNotFound{{ realm_name: unknown }}, got {err:?}",
+    );
+}
+
+/// Missing metadata and a realm `realm-{tenant_id}` marked for this tenant:
+/// the leak of a created-mode provision that ended `Ambiguous` after
+/// Keycloak stored the realm (AM stores metadata only on success, so its
+/// reaper calls with none). The realm-admin secret and the realm are both
+/// deleted and the call succeeds — also when the tenant's own group made it
+/// into the realm before the saga failed.
+#[tokio::test]
+async fn deprovision_without_metadata_deletes_realm_marked_for_the_tenant() {
+    let tenant_id = Uuid::new_v4();
+    let realm = format!("realm-{tenant_id}");
+    let own_group = [tenant_id.to_string()];
+    for children in [None, Some(&own_group[..])] {
+        let server = MockServer::start().await;
+        mount_unrecorded_realm_probe(
+            &server,
+            tenant_id,
+            200,
+            realm_body_with_owner(&realm, tenant_id),
+        )
+        .await;
+        mount_unrecorded_realm_groups(&server, &realm, children).await;
+        Mock::given(wm_method("DELETE"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mutator = Arc::new(ConfigurableStubOpenBao::default());
+        let facade = build_facade_with_cs_and_mutator(
+            &server,
+            Arc::clone(&mutator) as Arc<dyn CredStoreClientV1>,
+        );
+
+        facade
+            .deprovision_tenant_inner(&build_am_system_ctx(), &deprovision_req(tenant_id, None))
+            .await
+            .expect("a realm marked for the tenant must be removed");
+        assert_eq!(
+            *mutator.delete_calls.lock(),
+            vec![format!("keycloak-idp-realm-admin-{realm}-secret")],
+            "the realm-admin secret must be deleted with the realm (tenant groups: {children:?})",
+        );
+    }
+}
+
+/// Missing metadata and a realm marked for this tenant that another tenant
+/// is bound to: adopted mode admits any empty realm, so another tenant may
+/// have taken this one over after its create failed. The marker proves only
+/// who created the realm, so neither the realm nor the secret is touched and
+/// the call keeps its `NotFound`.
+#[tokio::test]
+async fn deprovision_without_metadata_leaves_realm_another_tenant_is_bound_to() {
+    let tenant_id = Uuid::new_v4();
+    let realm = format!("realm-{tenant_id}");
+    let other = Uuid::new_v4().to_string();
+    let only_other = [other.clone()];
+    let own_and_other = [tenant_id.to_string(), other];
+    for children in [&only_other[..], &own_and_other[..]] {
+        let server = MockServer::start().await;
+        mount_unrecorded_realm_probe(
+            &server,
+            tenant_id,
+            200,
+            realm_body_with_owner(&realm, tenant_id),
+        )
+        .await;
+        mount_unrecorded_realm_groups(&server, &realm, Some(children)).await;
+        mount_no_deletes(&server).await;
+        let mutator = Arc::new(ConfigurableStubOpenBao::default());
+        let facade = build_facade_with_cs_and_mutator(
+            &server,
+            Arc::clone(&mutator) as Arc<dyn CredStoreClientV1>,
+        );
+
+        let err = facade
+            .deprovision_tenant_inner(&build_am_system_ctx(), &deprovision_req(tenant_id, None))
+            .await
+            .expect_err("a realm another tenant is bound to must stay");
+        assert!(
+            matches!(err, PluginError::DeprovisionNotFound { .. }),
+            "expected DeprovisionNotFound with tenant groups {children:?}, got {err:?}",
+        );
+        assert!(
+            mutator.delete_calls.lock().is_empty(),
+            "no secret may be deleted"
+        );
+    }
+}
+
+/// Missing metadata, a realm marked for this tenant, and a
+/// `secret_ref_template` without `{realm_name}`: every realm shares that
+/// reference, which may hold another realm's credential, so the realm is
+/// removed but the secret is left in place.
+#[tokio::test]
+async fn deprovision_without_metadata_keeps_a_secret_the_template_does_not_tie_to_the_realm() {
+    let server = MockServer::start().await;
+    let tenant_id = Uuid::new_v4();
+    let realm = format!("realm-{tenant_id}");
+    mount_unrecorded_realm_probe(
+        &server,
+        tenant_id,
+        200,
+        realm_body_with_owner(&realm, tenant_id),
+    )
+    .await;
+    mount_unrecorded_realm_groups(&server, &realm, None).await;
+    Mock::given(wm_method("DELETE"))
+        .and(path(format!("/admin/realms/{realm}")))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut kc_cfg = keycloak_cfg(&server.uri());
+    kc_cfg.realm_admin.secret_ref_template = "keycloak-idp-realm-admin-shared".into();
+    let mutator = Arc::new(ConfigurableStubOpenBao::default());
+    let facade = build_facade_from_parts(
+        kc_cfg,
+        tenant_facade_cfg(),
+        Arc::new(ReqwestKcTransport::new(reqwest::Client::new())),
+        Arc::clone(&mutator) as Arc<dyn CredStoreClientV1>,
+        noop_purge_hook(),
+        noop_tenant_metrics(),
+    );
+
+    facade
+        .deprovision_tenant_inner(&build_am_system_ctx(), &deprovision_req(tenant_id, None))
+        .await
+        .expect("the marked realm must still be removed");
+    assert!(
+        mutator.delete_calls.lock().is_empty(),
+        "a secret reference shared by every realm must not be deleted"
+    );
+}
+
+/// Missing metadata and a realm the bootstrap admin may not read, even with
+/// a token minted after the first 403 (a stale token is re-minted first):
+/// ownership is unknown, so nothing is deleted and the realm is not
+/// reported absent either. `BootstrapPermsMissing` maps to `Terminal`, which
+/// keeps AM's row for an operator.
+#[tokio::test]
+async fn deprovision_without_metadata_unreadable_realm_is_left_for_an_operator() {
+    let server = MockServer::start().await;
+    let tenant_id = Uuid::new_v4();
+    let realm = format!("realm-{tenant_id}");
+    mount_token_endpoints(&server, &realm).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/admin/realms/{realm}")))
+        .respond_with(ResponseTemplate::new(403).set_body_string("forbidden"))
+        .expect(2)
+        .mount(&server)
+        .await;
+    mount_no_deletes(&server).await;
+    let mutator = Arc::new(ConfigurableStubOpenBao::default());
+    let facade = build_facade_with_cs_and_mutator(
+        &server,
+        Arc::clone(&mutator) as Arc<dyn CredStoreClientV1>,
+    );
+
+    let err = facade
+        .deprovision_tenant_inner(&build_am_system_ctx(), &deprovision_req(tenant_id, None))
+        .await
+        .expect_err("an unreadable realm must not read as absent");
+    assert!(
+        matches!(err, PluginError::BootstrapPermsMissing { ref realm } if *realm == format!("realm-{tenant_id}")),
+        "expected BootstrapPermsMissing, got {err:?}",
+    );
+    assert!(mutator.delete_calls.lock().is_empty());
+}
+
+/// Missing metadata and a realm `realm-{tenant_id}` that is NOT marked for
+/// this tenant — another tenant's marker, or none at all (e.g. a realm made
+/// by hand, or by a plugin version that predates the marker). Nothing may
+/// be deleted; the call keeps its old `NotFound`.
+#[tokio::test]
+async fn deprovision_without_metadata_leaves_foreign_or_unmarked_realm() {
+    let tenant_id = Uuid::new_v4();
+    let realm = format!("realm-{tenant_id}");
+    for body in [
+        realm_body_with_owner(&realm, Uuid::new_v4()),
+        serde_json::json!({ "realm": realm }),
+    ] {
+        let server = MockServer::start().await;
+        mount_unrecorded_realm_probe(&server, tenant_id, 200, body.clone()).await;
+        mount_no_deletes(&server).await;
+        let mutator = Arc::new(ConfigurableStubOpenBao::default());
+        let facade = build_facade_with_cs_and_mutator(
+            &server,
+            Arc::clone(&mutator) as Arc<dyn CredStoreClientV1>,
+        );
+
+        let err = facade
+            .deprovision_tenant_inner(&build_am_system_ctx(), &deprovision_req(tenant_id, None))
+            .await
+            .expect_err("a realm not marked for the tenant must be left alone");
+        assert!(
+            matches!(err, PluginError::DeprovisionNotFound { ref realm_name } if realm_name == "unknown"),
+            "expected DeprovisionNotFound for realm body {body}, got {err:?}",
+        );
+        assert!(
+            mutator.delete_calls.lock().is_empty(),
+            "no secret may be deleted"
+        );
+    }
+}
+
+/// Missing metadata and Keycloak unreachable: whether a realm leaked cannot
+/// be settled, so the call is `Retryable` and AM keeps its row instead of
+/// hard-deleting it.
+#[tokio::test]
+async fn deprovision_without_metadata_is_retryable_when_keycloak_is_unreachable() {
+    // A port that was just free: connections to it are refused.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind an ephemeral port")
+        .local_addr()
+        .expect("local addr")
+        .port();
+    let mutator = Arc::new(ConfigurableStubOpenBao::default());
+    let facade = build_facade_from_parts(
+        keycloak_cfg(&format!("http://127.0.0.1:{port}")),
+        tenant_facade_cfg(),
+        Arc::new(ReqwestKcTransport::new(reqwest::Client::new())),
+        Arc::clone(&mutator) as Arc<dyn CredStoreClientV1>,
+        noop_purge_hook(),
+        noop_tenant_metrics(),
+    );
+
+    let err = facade
+        .deprovision_tenant_inner(
+            &build_am_system_ctx(),
+            &deprovision_req(Uuid::new_v4(), None),
+        )
+        .await
+        .expect_err("an unreachable Keycloak must not read as already absent");
+    assert!(
+        matches!(err, PluginError::DeprovisionRetryable { .. }),
+        "expected DeprovisionRetryable, got {err:?}",
+    );
+    assert!(mutator.delete_calls.lock().is_empty());
+}
+
+/// Missing metadata, a marked realm, and a realm DELETE that fails: the call
+/// is `Retryable`, and the secret is already gone, so the retry — which can
+/// find the realm only by probing for it — has just the realm left to delete.
+#[tokio::test]
+async fn deprovision_without_metadata_retries_when_realm_delete_fails() {
+    let server = MockServer::start().await;
+    let tenant_id = Uuid::new_v4();
+    let realm = format!("realm-{tenant_id}");
+    mount_unrecorded_realm_probe(
+        &server,
+        tenant_id,
+        200,
+        realm_body_with_owner(&realm, tenant_id),
+    )
+    .await;
+    mount_unrecorded_realm_groups(&server, &realm, None).await;
+    Mock::given(wm_method("DELETE"))
+        .and(path(format!("/admin/realms/{realm}")))
+        .respond_with(ResponseTemplate::new(500).set_body_string("delete failed"))
+        .mount(&server)
+        .await;
+    let mutator = Arc::new(ConfigurableStubOpenBao::default());
+    let facade = build_facade_with_cs_and_mutator(
+        &server,
+        Arc::clone(&mutator) as Arc<dyn CredStoreClientV1>,
+    );
+
+    let err = facade
+        .deprovision_tenant_inner(&build_am_system_ctx(), &deprovision_req(tenant_id, None))
+        .await
+        .expect_err("a failed realm DELETE must surface");
+    assert!(
+        matches!(err, PluginError::DeprovisionRetryable { ref detail } if detail.contains("500")),
+        "expected DeprovisionRetryable naming the 500, got {err:?}",
+    );
+    assert_eq!(
+        *mutator.delete_calls.lock(),
+        vec![format!("keycloak-idp-realm-admin-{realm}-secret")],
     );
 }
 

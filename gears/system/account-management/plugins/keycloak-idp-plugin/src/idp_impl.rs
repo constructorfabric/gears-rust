@@ -31,7 +31,7 @@ use async_trait::async_trait;
 use toolkit_odata::Page;
 use toolkit_security::SecurityContext;
 
-use crate::domain::error::{KcStatusKind, PluginError};
+use crate::domain::error::{KcStatusKind, PluginError, failure_variant_label};
 use crate::domain::metadata_codec::MetadataCodec;
 use crate::domain::service_account_facade::ServiceAccountFacade;
 use crate::domain::tenant_facade::TenantFacade;
@@ -158,6 +158,72 @@ impl IdpPluginClient for KeycloakIdpPlugin {
     }
 }
 
+/// Plugin-side observability for a failed `provision_tenant`: emit a WARN
+/// naming the failure at the translation boundary, BEFORE the AM
+/// canonical-error layer redacts vendor detail to a FNV-1a digest. The fields
+/// are plugin-internal (the `failure_variant` label, the `AmbiguousStage`
+/// token, the realm name the plugin resolved, a method + path template +
+/// status), never a provider body, so this leaks no upstream payload — it
+/// gives operators a direct "what failed" signal in the long-retention plugin
+/// log without bumping `RUST_LOG` to debug. Keeps the AM-side `am.idp`
+/// redacted line as the canonical correlation anchor (digest + len); this is
+/// a *complementary* breadcrumb upstream of it.
+///
+/// Clean failures get one too, driven by the final classification so no
+/// variant that maps to [`IdpProvisionFailure::CleanFailure`] goes unlogged:
+/// AM deletes its tenant row on `CleanFailure` and trusts that the provider
+/// kept nothing, so the reason must be findable when that trust turns out to
+/// be wrong.
+fn translate_provision_failure(e: PluginError) -> IdpProvisionFailure {
+    if let PluginError::AmbiguousCreated { stage, .. } = &e {
+        tracing::warn!(
+            target: "keycloak_idp_plugin.provision",
+            failure_variant = "ambiguous_created",
+            stage = %stage,
+            "Created-mode saga failed with Ambiguous outcome - operator must reconcile via reaper"
+        );
+    }
+    let failure_variant = failure_variant_label(&e);
+    let cause = provision_failure_cause(&e);
+    let failure = classify_provision_failure(e);
+    if matches!(failure, IdpProvisionFailure::CleanFailure { .. }) {
+        tracing::warn!(
+            target: "keycloak_idp_plugin.provision",
+            failure_variant,
+            cause = %cause,
+            "provision failed with a clean failure - AM drops its tenant row and treats a retry as safe"
+        );
+    }
+    failure
+}
+
+/// What failed, in words that carry no provider payload or secret
+/// reference, for the clean-failure WARN of [`translate_provision_failure`].
+fn provision_failure_cause(e: &PluginError) -> String {
+    match e {
+        PluginError::RealmCreateNotRetained { realm, .. } => {
+            format!("Keycloak rejected the create of realm '{realm}' and a re-probe found no realm")
+        }
+        PluginError::CreatedRealmExists { realm } => {
+            format!("realm '{realm}' exists without this tenant's ownership marker")
+        }
+        PluginError::KcRest {
+            method,
+            path_template,
+            status,
+            ..
+        } => format!("Keycloak answered {method} {path_template} with {status}"),
+        PluginError::CredStoreRead { .. } => {
+            "reading a credential from the Credential Store failed, e.g. a realm-admin secret \
+             not provisioned for the realm (detail withheld)"
+                .to_owned()
+        }
+        // Every other detail may embed a provider body (e.g. the pre-saga
+        // health probe's failure for `Config`), so it is withheld.
+        _ => "detail withheld: it may carry a provider body".to_owned(),
+    }
+}
+
 /// Translate a [`PluginError`] surfaced by
 /// `TenantFacade::provision_tenant_inner` into the typed SDK failure variant
 /// per DESIGN "API Contracts".
@@ -192,23 +258,7 @@ impl IdpPluginClient for KeycloakIdpPlugin {
 /// * 5xx KC + transport / timeout + `AmbiguousCreated` + `CredStoreWrite`
 ///   (post-KC) → [`IdpProvisionFailure::Ambiguous`] (provisioning reaper
 ///   compensates asynchronously).
-fn translate_provision_failure(e: PluginError) -> IdpProvisionFailure {
-    // Plugin-side observability: emit a stage-labelled WARN at the translation
-    // boundary BEFORE the AM canonical-error layer redacts vendor detail to a
-    // FNV-1a digest. The stage label is plugin-internal (an `AmbiguousStage`
-    // variant string, not vendor text), so this leaks no upstream payload —
-    // it just gives operators a direct "which saga step failed" signal in the
-    // long-retention plugin log without having to bump RUST_LOG to debug.
-    // Keeps the AM-side `am.idp` redacted line as the canonical correlation
-    // anchor (digest + len); this is a *complementary* breadcrumb upstream of it.
-    if let PluginError::AmbiguousCreated { stage, .. } = &e {
-        tracing::warn!(
-            target: "keycloak_idp_plugin.provision",
-            failure_variant = "ambiguous_created",
-            stage = %stage,
-            "Created-mode saga failed with Ambiguous outcome - operator must reconcile via reaper"
-        );
-    }
+fn classify_provision_failure(e: PluginError) -> IdpProvisionFailure {
     match e {
         // ---- InvalidInput — caller-supplied `provisioning_metadata`
         //      failed deserialization BEFORE any KC call. Only emitted

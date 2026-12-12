@@ -8,6 +8,7 @@ use opentelemetry_sdk::propagation::TraceContextPropagator;
 use reqwest::{Client, Method, RequestBuilder};
 use serde_json::Value;
 use std::sync::OnceLock;
+use std::time::Duration;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::domain::error::{KcStatusKind, PluginError, redact_secrets};
@@ -166,7 +167,6 @@ impl ReqwestKcTransport {
         cs_reader: &crate::domain::credstore::CredStoreReader,
     ) -> Result<Self, crate::domain::error::PluginError> {
         use secrecy::ExposeSecret as _;
-        use std::time::Duration;
 
         let mut builder =
             Client::builder().timeout(Duration::from_millis(cfg.http_request_timeout_ms));
@@ -339,15 +339,20 @@ impl ReqwestKcTransport {
     }
 }
 
-#[async_trait::async_trait]
-impl KcTransport for ReqwestKcTransport {
-    async fn raw_request(
+impl ReqwestKcTransport {
+    /// Bearer-authenticated JSON request behind both
+    /// [`KcTransport::raw_request`] and
+    /// [`KcTransport::raw_request_with_timeout`]. `timeout`, when given,
+    /// replaces the client-wide timeout for this request only: reqwest's
+    /// per-request timeout overrides `ClientBuilder::timeout`.
+    async fn send_bearer_request(
         &self,
         method: &str,
         url: &str,
         bearer_token: &str,
         body: Option<&Value>,
         path_template: &str,
+        timeout: Option<Duration>,
     ) -> Result<(u16, String), PluginError> {
         // Restrict to the verb set the plugin actually issues against
         // Keycloak Admin REST: GET / POST / PUT / DELETE. The previous
@@ -391,6 +396,9 @@ impl KcTransport for ReqwestKcTransport {
             if let Some(ref b) = body {
                 req = req.json(b);
             }
+            if let Some(t) = timeout {
+                req = req.timeout(t);
+            }
             let mut built = req
                 .build()
                 .map_err(|e| crate::domain::error::PluginError::KcRest {
@@ -408,6 +416,41 @@ impl KcTransport for ReqwestKcTransport {
         let retry = idempotent_method(&m);
         self.execute_with_retry(build, &m, path_template, retry, retry)
             .await
+    }
+}
+
+#[async_trait::async_trait]
+impl KcTransport for ReqwestKcTransport {
+    async fn raw_request(
+        &self,
+        method: &str,
+        url: &str,
+        bearer_token: &str,
+        body: Option<&Value>,
+        path_template: &str,
+    ) -> Result<(u16, String), PluginError> {
+        self.send_bearer_request(method, url, bearer_token, body, path_template, None)
+            .await
+    }
+
+    async fn raw_request_with_timeout(
+        &self,
+        method: &str,
+        url: &str,
+        bearer_token: &str,
+        body: Option<&Value>,
+        path_template: &str,
+        timeout: Duration,
+    ) -> Result<(u16, String), PluginError> {
+        self.send_bearer_request(
+            method,
+            url,
+            bearer_token,
+            body,
+            path_template,
+            Some(timeout),
+        )
+        .await
     }
 
     async fn form_post(
