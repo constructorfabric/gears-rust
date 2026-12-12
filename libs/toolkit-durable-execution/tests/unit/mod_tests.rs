@@ -47,6 +47,7 @@ fn journal_and_outbox_migrations_are_recorded_separately() {
         [
             "m0001_durable_execution__init",
             "m001_create_toolkit_outbox_schema__durable_execution__delivery_outbox",
+            "m002_toolkit_outbox_metrics_indexes__durable_execution__delivery_outbox",
         ]
     );
 }

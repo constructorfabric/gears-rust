@@ -5,6 +5,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::batch::Batch;
 use super::handler::{HandlerResult, LeasedHandler, OutboxMessage, TransactionalHandler};
+use super::metrics::QueueMetrics;
 use super::store::OutboxStore;
 use super::subscription::TraceMailbox;
 use super::trace::TraceAdvance;
@@ -25,6 +26,8 @@ pub struct ProcessContext<'a> {
     /// How long a handler may keep running after `cancel` fires before its
     /// future is dropped (`WorkerTuning::stop_grace`).
     pub stop_grace: Duration,
+    /// The series of the partition's queue.
+    pub metrics: &'a QueueMetrics,
 }
 
 /// Outcome recorded for a batch whose handler was stopped by shutdown.
@@ -480,11 +483,14 @@ impl ProcessingStrategy for TransactionalStrategy {
         // dropped once the grace is spent, and the rollback undoes whatever it
         // wrote, so the batch is simply redelivered.
         let exec = DatabaseExecutor::Transaction(&txn);
+        let started = ctx.metrics.call_started();
         let outcome = tokio::select! {
             biased;
             r = self.handler.handle(&exec, &msgs) => Some(r),
             () = stop_deadline(ctx.cancel, ctx.stop_grace) => None,
         };
+        ctx.metrics
+            .handler_call(started, msgs.len(), outcome.as_ref());
         let Some(result) = outcome else {
             txn.rollback().await?;
             return Ok(None);
@@ -511,6 +517,7 @@ impl ProcessingStrategy for TransactionalStrategy {
         .await?;
 
         txn.commit().await?;
+        ctx.metrics.acked_batch(&msgs, &result);
 
         // Committed, so the completion is now true and may be handed over.
         deliver_claimed(ctx.trace_mailbox, claimed);
@@ -760,6 +767,7 @@ async fn lease_guarded_ack(
             partition_id = ctx.partition_id,
             "lease expired before ack, another processor may have taken over"
         );
+        ctx.metrics.lease_lost();
         ack_txn.rollback().await?;
         // The claims are rolled back with everything else, and are
         // deliberately not delivered: a caller told its batch finished must
@@ -768,6 +776,8 @@ async fn lease_guarded_ack(
     }
 
     ack_txn.commit().await?;
+    ctx.metrics
+        .acked_leased(msgs, &result, processed, rejections);
     deliver_claimed(ctx.trace_mailbox, claimed);
 
     Ok(Some(ProcessResult {
@@ -871,6 +881,7 @@ impl ProcessingStrategy for LeasedStrategy {
         let deadline = lease_start + self.lease_config.handler_budget();
         let mut batch = Batch::new(&msgs, deadline, ctx.cancel.clone());
 
+        let started = ctx.metrics.call_started();
         let result = tokio::select! {
             biased;
             r = tokio::time::timeout_at(deadline, self.handler.handle(&mut batch)) => {
@@ -882,6 +893,7 @@ impl ProcessingStrategy for LeasedStrategy {
                 reason: SHUTTING_DOWN.into(),
             },
         };
+        ctx.metrics.handler_call(started, msgs.len(), Some(&result));
 
         // Phase 3: lease-guarded ack
         lease_guarded_ack(

@@ -851,10 +851,143 @@ fn mysql_seed_id_sequence_sql(table: &str) -> String {
     format!("INSERT IGNORE INTO {table} (slot, next_id) VALUES (1, 1)")
 }
 
+/// Second migration: the index the dead-letter gauges of the outbox metrics
+/// read.
+///
+/// A forward migration of its own rather than an edit of the first, so a
+/// database the first one created gets it on its next start. Idempotent like
+/// the first, and run by the role that owns the dead-letter table, as the
+/// first one is.
+///
+/// The index is built in the migration's transaction: on `PostgreSQL` a plain
+/// `CREATE INDEX` holds a `SHARE` lock on the dead-letter table while it
+/// builds, so writes to it (new dead letters, replays) wait for the build. The
+/// index holds only the open dead letters there, so the build reads the table
+/// once and writes few entries; a table with millions of rows is worth
+/// migrating outside the busy hours. `MySQL` builds it in place, without
+/// blocking writes.
+struct CreateMetricsIndexes {
+    tables: OutboxTables,
+}
+
+impl MigrationName for CreateMetricsIndexes {
+    fn name(&self) -> &str {
+        self.tables.metrics_migration_name()
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for CreateMetricsIndexes {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
+        let backend = conn.get_database_backend();
+        create_index_if_absent(
+            conn,
+            backend,
+            &open_dead_letters_index(backend, &self.tables)?,
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
+        let backend = conn.get_database_backend();
+        match backend {
+            DatabaseBackend::Postgres | DatabaseBackend::Sqlite => {
+                conn.execute_raw(Statement::from_string(
+                    backend,
+                    format!("DROP INDEX IF EXISTS {}", self.tables.idx_dl_open()),
+                ))
+                .await?;
+            }
+            DatabaseBackend::MySql => {
+                let table = self.tables.dead_letters();
+                let index = self.tables.idx_dl_open();
+                if mysql_probe(conn, MYSQL_INDEX_PROBE_SQL, table, index)
+                    .await?
+                    .is_none()
+                {
+                    return Ok(());
+                }
+                // Creating this index made MySQL drop the one it had made for
+                // the foreign key on `partition_id`, and it refuses to drop
+                // the only index the key can use. One statement puts that
+                // index back and drops this one.
+                let restore = if mysql_probe(conn, MYSQL_OTHER_PARTITION_INDEX_SQL, table, index)
+                    .await?
+                    .is_some()
+                {
+                    ""
+                } else {
+                    "ADD INDEX partition_id (partition_id), "
+                };
+                conn.execute_raw(Statement::from_string(
+                    backend,
+                    format!("ALTER TABLE {table} {restore}DROP INDEX {index}"),
+                ))
+                .await?;
+            }
+            _ => return Err(unsupported_backend(backend)),
+        }
+        Ok(())
+    }
+}
+
+/// An index of the table other than the named one that starts with
+/// `partition_id`, so the foreign key on it can use it. Binds the table and
+/// the index to leave out.
+const MYSQL_OTHER_PARTITION_INDEX_SQL: &str = "SELECT 1 FROM information_schema.STATISTICS \
+     WHERE table_schema = DATABASE() AND table_name = ? AND index_name <> ? \
+     AND column_name = 'partition_id' AND seq_in_index = 1 \
+     LIMIT 1";
+
+/// Run a `MySQL` `information_schema` probe that binds a table and an index.
+async fn mysql_probe(
+    conn: &DatabaseExecutor<'_>,
+    sql: &str,
+    table: &str,
+    index: &str,
+) -> Result<Option<sea_orm::QueryResult>, DbErr> {
+    conn.query_one_raw(Statement::from_sql_and_values(
+        DatabaseBackend::MySql,
+        sql,
+        [sea_orm::Value::from(table), sea_orm::Value::from(index)],
+    ))
+    .await
+}
+
+/// Open dead letters by partition and status, oldest first: one entry per
+/// partition and status answers the gauges' count and age.
+///
+/// Partial on Postgres, so the index holds only the open rows and stays small
+/// however many resolved dead letters are kept. `SQLite` and `MySQL` get the
+/// same columns without the filter, as the other dead-letter indexes do.
+fn open_dead_letters_index(
+    backend: DatabaseBackend,
+    tables: &OutboxTables,
+) -> Result<IndexSpec<'_>, DbErr> {
+    let filter = match backend {
+        DatabaseBackend::Postgres => Some("status IN ('pending', 'reprocessing')"),
+        DatabaseBackend::Sqlite | DatabaseBackend::MySql => None,
+        _ => return Err(unsupported_backend(backend)),
+    };
+    Ok(IndexSpec {
+        unique: false,
+        name: tables.idx_dl_open(),
+        table: tables.dead_letters(),
+        columns: "partition_id, status, failed_at",
+        filter,
+    })
+}
+
 /// Returns all outbox migrations in dependency order.
 #[must_use]
 pub fn outbox_migrations() -> Vec<Box<dyn MigrationTrait>> {
-    vec![Box::new(CreateOutboxSchema::default())]
+    let tables = OutboxTables::default();
+    vec![
+        Box::new(CreateOutboxSchema::new(tables.clone())),
+        Box::new(CreateMetricsIndexes { tables }),
+    ]
 }
 
 /// Returns all outbox migrations for a custom table prefix in dependency order.
@@ -867,7 +1000,10 @@ pub fn outbox_migrations_with_prefix(
     prefix: impl Into<String>,
 ) -> Result<Vec<Box<dyn MigrationTrait>>, OutboxError> {
     let tables = OutboxTables::new(prefix)?;
-    Ok(vec![Box::new(CreateOutboxSchema::new(tables))])
+    Ok(vec![
+        Box::new(CreateOutboxSchema::new(tables.clone())),
+        Box::new(CreateMetricsIndexes { tables }),
+    ])
 }
 
 #[cfg(test)]
@@ -881,6 +1017,52 @@ mod tests {
         let migrations = outbox_migrations();
 
         assert_eq!(migrations[0].name(), DEFAULT_OUTBOX_MIGRATION_NAME);
+    }
+
+    #[test]
+    fn the_metrics_index_is_a_second_forward_migration() {
+        let names = |migrations: Vec<Box<dyn MigrationTrait>>| {
+            migrations
+                .iter()
+                .map(|m| m.name().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(outbox_migrations()),
+            [
+                "m001_create_toolkit_outbox_schema",
+                "m002_toolkit_outbox_metrics_indexes"
+            ]
+        );
+        assert_eq!(
+            names(outbox_migrations_with_prefix("mini_chat_outbox").unwrap()),
+            [
+                "m001_create_toolkit_outbox_schema__mini_chat_outbox",
+                "m002_toolkit_outbox_metrics_indexes__mini_chat_outbox"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_open_dead_letter_index_is_partial_only_where_the_backend_allows() {
+        let tables = OutboxTables::new("mini_chat_outbox").unwrap();
+        for backend in BACKENDS {
+            let spec = open_dead_letters_index(backend, &tables).unwrap();
+            let create = create_sql(&plan(backend, &spec)).to_owned();
+            assert!(
+                create.contains(
+                    "idx_mini_chat_outbox_dl_open ON mini_chat_outbox_dead_letters \
+                     (partition_id, status, failed_at)"
+                ),
+                "{backend:?}: {create}"
+            );
+            let partial = create.ends_with(" WHERE status IN ('pending', 'reprocessing')");
+            assert_eq!(
+                partial,
+                backend == DatabaseBackend::Postgres,
+                "{backend:?}: {create}"
+            );
+        }
     }
 
     #[test]
@@ -1280,6 +1462,140 @@ mod tests {
                 complete,
                 "retry did not restore the dropped index"
             );
+        }
+    }
+
+    /// The metrics migration's `down` and `up` on a live database of each
+    /// backend: down removes the index (and, on `MySQL`, leaves the foreign key
+    /// an index to use), a second down does nothing, and up brings it back.
+    #[cfg(any(
+        feature = "sqlite",
+        all(feature = "integration", any(feature = "pg", feature = "mysql"))
+    ))]
+    mod metrics_index_round_trip {
+        use super::*;
+        use crate::Db;
+        use sea_orm::DbBackend;
+
+        async fn has_index(db: &Db, table: &str, index: &str) -> bool {
+            let conn = db.sea_internal();
+            let backend = conn.get_database_backend();
+            let (sql, values): (&str, Vec<sea_orm::Value>) = match backend {
+                DbBackend::Postgres => (
+                    "SELECT 1 FROM pg_indexes WHERE tablename = $1 AND indexname = $2",
+                    vec![table.into(), index.into()],
+                ),
+                DbBackend::MySql => (MYSQL_INDEX_PROBE_SQL, vec![table.into(), index.into()]),
+                _ => (
+                    "SELECT 1 FROM sqlite_master WHERE type = 'index' AND tbl_name = $1 AND name = $2",
+                    vec![table.into(), index.into()],
+                ),
+            };
+            conn.query_one_raw(Statement::from_sql_and_values(backend, sql, values))
+                .await
+                .expect("probe")
+                .is_some()
+        }
+
+        async fn round_trip(db: Db) {
+            crate::migration_runner::run_migrations_for_testing(&db, outbox_migrations())
+                .await
+                .expect("migrate");
+            let tables = OutboxTables::default();
+            let (table, index) = (tables.dead_letters(), tables.idx_dl_open());
+            assert!(has_index(&db, table, index).await, "up created the index");
+
+            let conn = db.sea_internal();
+            let manager = SchemaManager::new(&conn);
+            let migration = CreateMetricsIndexes {
+                tables: tables.clone(),
+            };
+            migration.down(&manager).await.expect("down");
+            assert!(
+                !has_index(&db, table, index).await,
+                "down dropped the index"
+            );
+            if conn.get_database_backend() == DbBackend::MySql {
+                let other = conn
+                    .query_one_raw(Statement::from_sql_and_values(
+                        DbBackend::MySql,
+                        MYSQL_OTHER_PARTITION_INDEX_SQL,
+                        [table.into(), index.into()],
+                    ))
+                    .await
+                    .expect("probe");
+                assert!(
+                    other.is_some(),
+                    "the foreign key on partition_id keeps an index"
+                );
+            }
+            migration
+                .down(&manager)
+                .await
+                .expect("a second down does nothing");
+
+            migration.up(&manager).await.expect("up again");
+            assert!(has_index(&db, table, index).await, "up restored the index");
+            migration
+                .up(&manager)
+                .await
+                .expect("a second up does nothing");
+            migration
+                .down(&manager)
+                .await
+                .expect("down after a restore");
+            assert!(!has_index(&db, table, index).await);
+        }
+
+        #[cfg(feature = "sqlite")]
+        #[tokio::test]
+        async fn on_sqlite() {
+            let opts = crate::ConnectOpts {
+                max_conns: Some(1),
+                ..Default::default()
+            };
+            let db = crate::connect_db(
+                "sqlite:file:metrics_index_round_trip?mode=memory&cache=shared",
+                opts,
+            )
+            .await
+            .expect("connect");
+            round_trip(db).await;
+        }
+
+        #[cfg(all(feature = "integration", feature = "pg"))]
+        #[tokio::test]
+        async fn on_postgres() {
+            let server = crate::outbox::test_common::bring_up_postgres()
+                .await
+                .expect("postgres");
+            let db = crate::connect_db(&server.url, crate::ConnectOpts::default())
+                .await
+                .expect("connect");
+            round_trip(db).await;
+        }
+
+        #[cfg(all(feature = "integration", feature = "mysql"))]
+        #[tokio::test]
+        async fn on_mysql() {
+            let server = crate::outbox::test_common::bring_up_mysql()
+                .await
+                .expect("mysql");
+            // The port opens before the server takes logins.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_mins(2);
+            let db = loop {
+                match crate::connect_db(&server.url, crate::ConnectOpts::default()).await {
+                    Ok(db) => break db,
+                    Err(error) => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "MySQL did not take logins: {error}"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
+                }
+            };
+            round_trip(db).await;
         }
     }
 }

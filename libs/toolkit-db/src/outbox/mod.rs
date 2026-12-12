@@ -213,6 +213,17 @@ mod dead_letter;
 mod dialect;
 mod handler;
 mod manager;
+pub mod metrics;
+#[cfg(all(
+    test,
+    feature = "otel",
+    any(
+        feature = "sqlite",
+        all(feature = "integration", any(feature = "pg", feature = "mysql"))
+    )
+))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod metrics_tests;
 mod migrations;
 /// Priority ordering of work items across partitions.
 pub(crate) mod prioritizer;
@@ -225,6 +236,10 @@ mod store;
 mod strategy;
 mod subscription;
 mod tables;
+/// The test containers of the crate's integration tests.
+#[cfg(all(test, feature = "integration", any(feature = "pg", feature = "mysql")))]
+#[path = "../../tests/common.rs"]
+mod test_common;
 mod trace;
 mod transaction;
 mod types;

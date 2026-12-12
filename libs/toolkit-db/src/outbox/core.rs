@@ -8,6 +8,7 @@ use sea_orm::{
 use tokio::sync::{Notify, RwLock};
 
 use super::manager::OutboxBuilder;
+use super::metrics::{OutboxMetrics, QueueMetrics, Tally};
 use super::prioritizer::SharedPrioritizer;
 use super::record::{Record, RecordItem, Records};
 use super::statements::OutboxStatements;
@@ -30,8 +31,9 @@ const BATCH_CHUNK_SIZE: usize = 100;
 pub struct Outbox {
     config: OutboxConfig,
     statements: Arc<OutboxStatements>,
-    /// Cached partition lookup: `partitions[queue_name][partition_number] = partitions.id` (PK).
-    partitions: DashMap<String, Vec<i64>>,
+    /// Cached queue lookup: `partitions[queue_name].ids[partition_number] =
+    /// partitions.id` (PK), with the queue's metrics series.
+    partitions: DashMap<String, QueueSlot>,
     /// Reverse map: `partition_id → queue_name`. Populated during `register_queue`.
     partition_to_queue: DashMap<i64, String>,
     /// Flattened, sorted, deduplicated snapshot of all partition IDs.
@@ -47,6 +49,29 @@ pub struct Outbox {
     /// the ack path so a completion this instance both finishes and owns is
     /// delivered without a query.
     trace_mailbox: Arc<TraceMailbox>,
+    /// Counters, histograms and the commit clock; one series set per queue.
+    metrics: OutboxMetrics,
+}
+
+/// One registered queue, as the enqueue path looks it up.
+struct QueueSlot {
+    /// `partitions.id` by partition number.
+    ids: Vec<i64>,
+    metrics: QueueMetrics,
+}
+
+impl QueueSlot {
+    fn partition(&self, queue: &str, partition: u32) -> Result<i64, OutboxError> {
+        self.ids
+            .get(partition as usize)
+            .copied()
+            .ok_or_else(|| OutboxError::PartitionOutOfRange {
+                queue: queue.to_owned(),
+                partition,
+                #[allow(clippy::cast_possible_truncation)]
+                max: self.ids.len() as u32,
+            })
+    }
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -85,8 +110,27 @@ impl Outbox {
     }
 
     /// Creates an outbox core for the given config and database backend, precomputing its SQL statements.
+    ///
+    /// Its metrics (feature `otel`) go to the global meter provider.
     #[must_use]
     pub(crate) fn new_with_backend(config: OutboxConfig, backend: DbBackend) -> Self {
+        let metrics = OutboxMetrics::new(config.tables.prefix());
+        Self::new_with_metrics(config, backend, metrics)
+    }
+
+    /// Like [`Self::new_with_backend`], with the metrics' instruments from `meter`.
+    #[cfg(feature = "otel")]
+    #[must_use]
+    pub(crate) fn new_with_meter(
+        config: OutboxConfig,
+        backend: DbBackend,
+        meter: &opentelemetry::metrics::Meter,
+    ) -> Self {
+        let metrics = OutboxMetrics::with_meter(meter, config.tables.prefix());
+        Self::new_with_metrics(config, backend, metrics)
+    }
+
+    fn new_with_metrics(config: OutboxConfig, backend: DbBackend, metrics: OutboxMetrics) -> Self {
         let statements = Arc::new(OutboxStatements::new(backend, &config.tables));
         let trace_mailbox = Arc::new(TraceMailbox::new(
             config.instance_id.clone(),
@@ -101,7 +145,13 @@ impl Outbox {
             all_partition_ids: RwLock::new(Vec::new()),
             prioritizer: OnceLock::new(),
             partition_notify: RwLock::new(None),
+            metrics,
         }
+    }
+
+    /// The outbox's metrics.
+    pub(crate) fn metrics(&self) -> &OutboxMetrics {
+        &self.metrics
     }
 
     /// Register interest in a traced batch's completion.
@@ -427,25 +477,37 @@ impl Outbox {
         for &id in ids {
             self.partition_to_queue.insert(id, queue.to_owned());
         }
-        self.partitions.insert(queue.to_owned(), ids.to_vec());
+        let metrics = self.metrics.register(queue, ids);
+        self.partitions.insert(
+            queue.to_owned(),
+            QueueSlot {
+                ids: ids.to_vec(),
+                metrics,
+            },
+        );
         self.rebuild_partition_id_cache().await;
     }
 
-    /// Resolve the `partition_id` (PK) for a `(queue, partition)` pair from cache.
-    fn resolve_partition(&self, queue: &str, partition: u32) -> Result<i64, OutboxError> {
-        let entry = self
-            .partitions
+    /// Resolve the `partition_id` (PK) for a `(queue, partition)` pair from
+    /// cache, with the queue's metrics series.
+    fn resolve_partition(
+        &self,
+        queue: &str,
+        partition: u32,
+    ) -> Result<(i64, QueueMetrics), OutboxError> {
+        let slot = self.queue_slot(queue)?;
+        Ok((slot.partition(queue, partition)?, slot.metrics.clone()))
+    }
+
+    /// The cached entry of a registered queue. Never hold it across an
+    /// `.await`: it locks a shard of the map.
+    fn queue_slot(
+        &self,
+        queue: &str,
+    ) -> Result<dashmap::mapref::one::Ref<'_, String, QueueSlot>, OutboxError> {
+        self.partitions
             .get(queue)
-            .ok_or_else(|| OutboxError::QueueNotRegistered(queue.to_owned()))?;
-        let ids = entry.value();
-        ids.get(partition as usize)
-            .copied()
-            .ok_or_else(|| OutboxError::PartitionOutOfRange {
-                queue: queue.to_owned(),
-                partition,
-                #[allow(clippy::cast_possible_truncation)]
-                max: ids.len() as u32,
-            })
+            .ok_or_else(|| OutboxError::QueueNotRegistered(queue.to_owned()))
     }
 
     /// Record one entity. Accepts `&impl DBRunner` - use within a transaction
@@ -469,7 +531,7 @@ impl Outbox {
         msg: Record<'_>,
     ) -> Result<Wake, OutboxError> {
         let (queue, item, trace) = msg.into_parts();
-        let partition_id = self.resolve_partition(queue, item.partition)?;
+        let (partition_id, series) = self.resolve_partition(queue, item.partition)?;
 
         let runner = db.as_seaorm();
         if let Some(trace) = trace {
@@ -489,7 +551,8 @@ impl Outbox {
             vec![OutboxMessageId(incoming_id)],
             vec![partition_id],
             self.prioritizer.get().cloned(),
-        ))
+        )
+        .counted(Tally::of(&series, 1)))
     }
 
     /// Enqueue a batch of entities for a single queue.
@@ -514,10 +577,15 @@ impl Outbox {
     ) -> Result<Wake, OutboxError> {
         let (queue, items, trace) = batch.into_parts();
 
-        let mut resolved = Vec::with_capacity(items.len());
-        for item in &items {
-            resolved.push(self.resolve_partition(queue, item.partition)?);
-        }
+        // One lookup for the whole batch, released before the first write.
+        let (resolved, series) = {
+            let slot = self.queue_slot(queue)?;
+            let resolved = items
+                .iter()
+                .map(|item| slot.partition(queue, item.partition))
+                .collect::<Result<Vec<_>, _>>()?;
+            (resolved, slot.metrics.clone())
+        };
 
         let runner = db.as_seaorm();
         if let Some(trace) = trace {
@@ -539,7 +607,8 @@ impl Outbox {
         partitions.sort_unstable();
         partitions.dedup();
 
-        Ok(Wake::new(ids, partitions, self.prioritizer.get().cloned()))
+        let tally = Tally::of(&series, ids.len());
+        Ok(Wake::new(ids, partitions, self.prioritizer.get().cloned()).counted(tally))
     }
 
     /// Insert a batch of body + incoming rows using multi-row INSERTs.
@@ -806,7 +875,7 @@ impl Outbox {
         let mut ids: Vec<i64> = self
             .partitions
             .iter()
-            .flat_map(|entry| entry.value().clone())
+            .flat_map(|entry| entry.value().ids.clone())
             .collect();
         ids.sort_unstable();
         ids.dedup();
@@ -834,7 +903,7 @@ impl Outbox {
     pub(crate) fn partition_ids_for_queue(&self, queue: &str) -> Vec<i64> {
         self.partitions
             .get(queue)
-            .map(|v| v.value().clone())
+            .map(|slot| slot.ids.clone())
             .unwrap_or_default()
     }
 
@@ -901,16 +970,25 @@ mod tests {
 
     // -- resolve_partition tests --
 
+    /// Cache `ids` as the partitions of `queue`, as registration does.
+    fn cache_queue(outbox: &Outbox, queue: &str, ids: &[i64]) {
+        outbox.partitions.insert(
+            queue.to_owned(),
+            QueueSlot {
+                ids: ids.to_vec(),
+                metrics: outbox.metrics.register(queue, ids),
+            },
+        );
+    }
+
     #[test]
     fn resolve_partition_cache_hit() {
         let outbox = make_default_outbox();
-        outbox
-            .partitions
-            .insert("orders".to_owned(), vec![10, 20, 30]);
+        cache_queue(&outbox, "orders", &[10, 20, 30]);
 
-        assert_eq!(outbox.resolve_partition("orders", 0).unwrap(), 10);
-        assert_eq!(outbox.resolve_partition("orders", 1).unwrap(), 20);
-        assert_eq!(outbox.resolve_partition("orders", 2).unwrap(), 30);
+        assert_eq!(outbox.resolve_partition("orders", 0).unwrap().0, 10);
+        assert_eq!(outbox.resolve_partition("orders", 1).unwrap().0, 20);
+        assert_eq!(outbox.resolve_partition("orders", 2).unwrap().0, 30);
     }
 
     #[test]
@@ -924,9 +1002,7 @@ mod tests {
     #[test]
     fn resolve_partition_out_of_range() {
         let outbox = make_default_outbox();
-        outbox
-            .partitions
-            .insert("orders".to_owned(), vec![10, 20, 30]);
+        cache_queue(&outbox, "orders", &[10, 20, 30]);
 
         let err = outbox.resolve_partition("orders", 3).unwrap_err();
         assert!(matches!(
@@ -1010,7 +1086,7 @@ mod tests {
     #[tokio::test]
     async fn enqueue_batch_rejects_out_of_range_partition() {
         let outbox = make_default_outbox();
-        outbox.partitions.insert("q".to_owned(), vec![10, 20]);
+        cache_queue(&outbox, "q", &[10, 20]);
 
         let err = outbox.resolve_partition("q", 5).unwrap_err();
         assert!(matches!(err, OutboxError::PartitionOutOfRange { .. }));

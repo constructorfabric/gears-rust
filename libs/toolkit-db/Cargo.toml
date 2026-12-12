@@ -66,6 +66,12 @@ pgq = ["pg", "dep:toolkit-sea-orm-pgq"]
 
 integration = []
 
+# The outbox's OpenTelemetry metrics (see the outbox README). Off, the outbox
+# records nothing, runs no gauge sampler and keeps no commit clock: its metrics
+# are a zero-sized stub. The toolkit's own `otel` feature turns this on, so a
+# gear built on the toolkit gets the metrics with no code.
+otel = ["dep:opentelemetry", "dep:foldhash"]
+
 # Test-only surface for external integration-test suites that need to observe
 # transaction boundaries or attach a SeaORM query-metric callback (e.g. the
 # resource-group DB-behavior audit's `QueryRecorder`). Not used by production
@@ -112,6 +118,14 @@ sqlx = { workspace = true, optional = true }
 # Unconditional: the transactional outbox pipeline is always compiled in.
 tokio-util = { workspace = true }
 toolkit-taskward = { workspace = true }
+# The outbox's metrics (`otel` feature). The API crate only: the application's
+# meter provider (OTLP in a gear) decides where they go, and with none
+# installed every instrument is a no-op.
+opentelemetry = { workspace = true, optional = true }
+# The metrics' commit clock (`otel` feature): maps keyed by row ids, hashed on
+# every enqueue, sequencing and ack, where SipHash would cost more than the
+# lookup itself. The ids are the database's, never caller input.
+foldhash = { workspace = true, optional = true }
 
 [[example]]
 name = "outbox_transactional"
@@ -156,3 +170,4 @@ temp-env = { workspace = true }
 trybuild = { workspace = true }
 tracing-subscriber = { workspace = true }
 tracing-appender = { workspace = true }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }

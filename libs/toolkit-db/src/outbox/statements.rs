@@ -17,6 +17,7 @@ pub(super) struct OutboxStatements {
     vacuum: VacuumStatements,
     sweep: SweepStatements,
     dead_letters: DeadLetterStatements,
+    gauges: GaugeStatements,
 }
 
 pub(super) struct RegistrationStatements {
@@ -87,6 +88,32 @@ pub(super) struct DeadLetterStatements {
     id_select_base: String,
 }
 
+/// The most rows a gauge's count reads. A larger backlog of incoming messages
+/// or dead letters is reported as this value, so one sample costs the same
+/// however far behind a queue is.
+pub(super) const GAUGE_COUNT_CAP: i64 = 10_000;
+
+/// The gauge sampler's queries, one per gauge, each over one queue.
+///
+/// Every query binds the queue name (the dead-letter age binds it twice, once
+/// per open status), and costs a bounded number of index probes per partition
+/// of the queue, whatever the backlog: the incoming and dead-letter counts stop
+/// at [`GAUGE_COUNT_CAP`] rows; the outgoing count is exact, from two counters
+/// per partition (sequences are contiguous, so the backlog is the partition's
+/// last sequence less its processor's cursor); an age is the oldest row of each
+/// partition, the first entry of an index on that partition, found by one
+/// scalar subquery per partition.
+pub(super) struct GaugeStatements {
+    incoming_count: String,
+    incoming_oldest: String,
+    outgoing_count: String,
+    outgoing_oldest: String,
+    dead_letter_count: String,
+    dead_letter_oldest: String,
+    retrying_count: String,
+    retrying_oldest: String,
+}
+
 impl OutboxStatements {
     pub(super) fn new(backend: DbBackend, tables: &OutboxTables) -> Self {
         let dialect = Dialect::from(backend);
@@ -102,6 +129,7 @@ impl OutboxStatements {
             vacuum: VacuumStatements::new(dialect, tables),
             sweep: SweepStatements::new(dialect, tables),
             dead_letters: DeadLetterStatements::new(tables),
+            gauges: GaugeStatements::new(dialect, tables),
         }
     }
 
@@ -147,6 +175,10 @@ impl OutboxStatements {
 
     pub(super) fn dead_letters(&self) -> &DeadLetterStatements {
         &self.dead_letters
+    }
+
+    pub(super) fn gauges(&self) -> &GaugeStatements {
+        &self.gauges
     }
 }
 
@@ -449,6 +481,215 @@ impl DeadLetterStatements {
 
     pub(super) fn id_select_base(&self) -> &str {
         &self.id_select_base
+    }
+}
+
+impl GaugeStatements {
+    fn new(dialect: Dialect, tables: &OutboxTables) -> Self {
+        let partitions = tables.partitions();
+        let incoming = tables.incoming();
+        let body = tables.body();
+        let outgoing = tables.outgoing();
+        let processor = tables.processor();
+        let dead_letters = tables.dead_letters();
+        let (queue, queue_again) = match dialect {
+            Dialect::Postgres | Dialect::Sqlite => ("$1", "$2"),
+            Dialect::MySql => ("?", "?"),
+        };
+        let capped = |rows: String| {
+            format!(
+                "SELECT COUNT(*) AS n FROM (SELECT 1 AS one FROM {rows} \
+                 LIMIT {GAUGE_COUNT_CAP}) capped"
+            )
+        };
+        // The next message a partition's processor reads: sequences are
+        // contiguous, so it is the row right after the cursor.
+        let head = format!(
+            "{partitions} p \
+             JOIN {processor} r ON r.partition_id = p.id \
+             JOIN {outgoing} o ON o.partition_id = p.id AND o.seq = r.processed_seq + 1"
+        );
+        // Every read of a message table goes through the partition's own
+        // entries of a (partition_id, ...) index, whatever the planner's
+        // statistics say: one probe for an age, at most the cap for a count.
+        // With skewed statistics (one partition holds the backlog) a planner
+        // otherwise prefers a scan, or an index that does not start with the
+        // partition, and walks the backlog for the other partitions.
+        //
+        // An age, and on PostgreSQL also a count, orders by all the index's
+        // columns, the partition first, so an ordered walk of that index from
+        // the partition's first entry serves it and stops at the limit. MySQL
+        // and SQLite are told the index and match the partition with an
+        // equality (MySQL sorts the partition's rows unless the order names
+        // the partition column); their counts need no order, as the walk of
+        // the partition's entries stops at the cap.
+        // PostgreSQL takes no hint, so its reads take a range of the
+        // partition (`BETWEEN p.id AND p.id`, `>= p.id`): with an equality the
+        // partition drops out of the order, so the primary key serves `ORDER
+        // BY id` (with a filter that walks the table), a hash join can read
+        // the whole table for a count, and a bitmap scan reads the whole
+        // partition before the limit applies.
+        let hinted = |table: &str, alias: &str, index: &str| match dialect {
+            Dialect::MySql => format!("{table} {alias} FORCE INDEX ({index})"),
+            Dialect::Sqlite => format!("{table} {alias} INDEXED BY {index}"),
+            Dialect::Postgres => format!("{table} {alias}"),
+        };
+        let incoming_i = hinted(incoming, "i", tables.idx_incoming_partition());
+        let dead_letters_d = hinted(dead_letters, "d", tables.idx_dl_open());
+        // The rows of the queue's partitions, at most the cap of each.
+        let rows_of = |table: &str, alias: &str, filter: &str, order: &str| match dialect {
+            Dialect::Postgres => format!(
+                "{partitions} p CROSS JOIN LATERAL (SELECT 1 AS one FROM {table} \
+                 WHERE {alias}.partition_id BETWEEN p.id AND p.id{filter} \
+                 ORDER BY {order} LIMIT {GAUGE_COUNT_CAP}) z \
+                 WHERE p.queue = {queue}"
+            ),
+            // Partition by partition through the index, which stops at
+            // the cap: no order needed.
+            Dialect::MySql | Dialect::Sqlite => format!(
+                "{partitions} p JOIN {table} ON {alias}.partition_id = p.id \
+                 WHERE p.queue = {queue}{filter}"
+            ),
+        };
+        let open = " AND d.status IN ('pending', 'reprocessing')";
+        // The body of a partition's first incoming row, the oldest.
+        let first_incoming = match dialect {
+            // The first row from the partition on: when it belongs to a later
+            // partition, this one has none.
+            Dialect::Postgres => format!(
+                "SELECT CASE WHEN i.partition_id = p.id THEN i.body_id END \
+                 FROM {incoming_i} WHERE i.partition_id >= p.id \
+                 ORDER BY i.partition_id, i.id LIMIT 1"
+            ),
+            Dialect::MySql | Dialect::Sqlite => format!(
+                "SELECT i.body_id FROM {incoming_i} \
+                 WHERE i.partition_id = p.id ORDER BY i.partition_id, i.id LIMIT 1"
+            ),
+        };
+        // The oldest open dead letter of one partition in one status: the
+        // first entry of the (partition_id, status, failed_at) index, the only
+        // index ordered by `failed_at` within a partition.
+        let oldest_in = |status: &str, bind: &str| {
+            let partition = match dialect {
+                Dialect::Postgres => "d.partition_id BETWEEN p.id AND p.id",
+                Dialect::MySql | Dialect::Sqlite => "d.partition_id = p.id",
+            };
+            format!(
+                "SELECT (SELECT d.failed_at FROM {dead_letters_d} \
+                 WHERE {partition} AND d.status = '{status}' \
+                 ORDER BY d.partition_id, d.status, d.failed_at LIMIT 1) AS failed_at \
+                 FROM {partitions} p WHERE p.queue = {bind}"
+            )
+        };
+        Self {
+            incoming_count: capped(rows_of(&incoming_i, "i", "", "i.partition_id, i.id")),
+            incoming_oldest: format!(
+                "SELECT {} AS age FROM (SELECT ({first_incoming}) AS body_id \
+                 FROM {partitions} p WHERE p.queue = {queue}) x \
+                 JOIN {body} b ON b.id = x.body_id",
+                age_seconds(dialect, "MIN(b.created_at)")
+            ),
+            outgoing_count: format!(
+                "SELECT {} AS n FROM {partitions} p \
+                 JOIN {processor} r ON r.partition_id = p.id \
+                 WHERE p.queue = {queue}",
+                as_bigint(dialect, "COALESCE(SUM(p.sequence - r.processed_seq), 0)")
+            ),
+            outgoing_oldest: format!(
+                "SELECT {} AS age FROM {head} WHERE p.queue = {queue}",
+                age_seconds(dialect, "MIN(o.sequenced_at)")
+            ),
+            dead_letter_count: capped(rows_of(
+                &dead_letters_d,
+                "d",
+                open,
+                "d.partition_id, d.status, d.failed_at",
+            )),
+            dead_letter_oldest: format!(
+                "SELECT {} AS age FROM ({} UNION ALL {}) f",
+                age_seconds(dialect, "MIN(f.failed_at)"),
+                oldest_in("pending", queue),
+                oldest_in("reprocessing", queue_again),
+            ),
+            retrying_count: format!(
+                "SELECT COUNT(*) AS n FROM {head} \
+                 WHERE p.queue = {queue} AND r.last_error IS NOT NULL"
+            ),
+            retrying_oldest: format!(
+                "SELECT {} AS age FROM {head} \
+                 WHERE p.queue = {queue} AND r.last_error IS NOT NULL",
+                age_seconds(dialect, "MIN(o.sequenced_at)")
+            ),
+        }
+    }
+
+    /// Messages not yet sequenced, capped. Binds the queue.
+    pub(super) fn incoming_count(&self) -> &str {
+        &self.incoming_count
+    }
+
+    /// Seconds since the oldest unsequenced message was written. Binds the queue.
+    pub(super) fn incoming_oldest(&self) -> &str {
+        &self.incoming_oldest
+    }
+
+    /// Sequenced messages the processor has not passed yet, exact. Binds the
+    /// queue.
+    pub(super) fn outgoing_count(&self) -> &str {
+        &self.outgoing_count
+    }
+
+    /// Seconds since the oldest unprocessed message was sequenced. Binds the queue.
+    pub(super) fn outgoing_oldest(&self) -> &str {
+        &self.outgoing_oldest
+    }
+
+    /// Open (pending or reprocessing) dead letters, capped. Binds the queue.
+    pub(super) fn dead_letter_count(&self) -> &str {
+        &self.dead_letter_count
+    }
+
+    /// Seconds since the oldest open dead letter failed. Binds the queue twice.
+    pub(super) fn dead_letter_oldest(&self) -> &str {
+        &self.dead_letter_oldest
+    }
+
+    /// Partitions whose next message failed and waits for a retry. Binds the queue.
+    pub(super) fn retrying_count(&self) -> &str {
+        &self.retrying_count
+    }
+
+    /// Seconds since the oldest message that waits for a retry was sequenced.
+    /// Binds the queue.
+    pub(super) fn retrying_oldest(&self) -> &str {
+        &self.retrying_oldest
+    }
+}
+
+/// Seconds from `min_expr` (a timestamp, possibly NULL) to the database's now,
+/// as a double. NULL when there is no row.
+///
+/// MySQL compares Unix times, which do not depend on the session's time zone
+/// (and its daylight-saving steps). SQLite's timestamps have whole seconds.
+fn age_seconds(dialect: Dialect, min_expr: &str) -> String {
+    match dialect {
+        Dialect::Postgres => {
+            format!("CAST(EXTRACT(EPOCH FROM now() - {min_expr}) AS DOUBLE PRECISION)")
+        }
+        Dialect::Sqlite => format!("(julianday('now') - julianday({min_expr})) * 86400.0"),
+        Dialect::MySql => {
+            format!("(UNIX_TIMESTAMP(NOW(6)) - UNIX_TIMESTAMP({min_expr})) * 1e0")
+        }
+    }
+}
+
+/// `expr` (an integer aggregate) as a 64-bit integer: PostgreSQL's `SUM` of a
+/// `BIGINT` is a `NUMERIC` and MySQL's a `DECIMAL`.
+fn as_bigint(dialect: Dialect, expr: &str) -> String {
+    match dialect {
+        Dialect::Postgres => format!("CAST({expr} AS BIGINT)"),
+        Dialect::Sqlite => expr.to_owned(),
+        Dialect::MySql => format!("CAST({expr} AS SIGNED)"),
     }
 }
 
@@ -1112,6 +1353,135 @@ mod tests {
         OutboxStatements::new(backend, &OutboxTables::default())
     }
 
+    /// Every gauge query, by name.
+    fn gauge_statements(statements: &OutboxStatements) -> impl Iterator<Item = (&str, &str)> {
+        let g = statements.gauges();
+        [
+            ("gauge_incoming_count", g.incoming_count()),
+            ("gauge_incoming_oldest", g.incoming_oldest()),
+            ("gauge_outgoing_count", g.outgoing_count()),
+            ("gauge_outgoing_oldest", g.outgoing_oldest()),
+            ("gauge_dead_letter_count", g.dead_letter_count()),
+            ("gauge_dead_letter_oldest", g.dead_letter_oldest()),
+            ("gauge_retrying_count", g.retrying_count()),
+            ("gauge_retrying_oldest", g.retrying_oldest()),
+        ]
+        .into_iter()
+    }
+
+    #[test]
+    fn gauge_queries_are_bounded_and_use_each_backends_syntax() {
+        for backend in [DbBackend::Postgres, DbBackend::Sqlite, DbBackend::MySql] {
+            let s = statements(backend);
+            let g = s.gauges();
+            // A count of rows never reads past the cap, however long the
+            // queue is.
+            for count in [g.incoming_count(), g.dead_letter_count()] {
+                assert!(
+                    count.contains(&format!("LIMIT {GAUGE_COUNT_CAP}) capped")),
+                    "{backend:?} count must be capped: {count}"
+                );
+                // Each partition probes its own entries of the index.
+                let own = if backend == DbBackend::Postgres {
+                    "CROSS JOIN LATERAL"
+                } else {
+                    "partition_id = p.id"
+                };
+                if backend == DbBackend::Postgres {
+                    assert!(
+                        count.contains("partition_id BETWEEN p.id AND p.id"),
+                        "{count}"
+                    );
+                }
+                assert!(
+                    count.contains(own),
+                    "{backend:?} count must join on the partition: {count}"
+                );
+            }
+            // MySQL and SQLite are told the partition indexes; PostgreSQL
+            // takes no hint.
+            for (sql, index) in [
+                (g.incoming_count(), "idx_toolkit_outbox_incoming_partition"),
+                (g.incoming_oldest(), "idx_toolkit_outbox_incoming_partition"),
+                (g.dead_letter_count(), "idx_toolkit_outbox_dl_open"),
+                (g.dead_letter_oldest(), "idx_toolkit_outbox_dl_open"),
+            ] {
+                let hint = match backend {
+                    DbBackend::MySql => format!("FORCE INDEX ({index})"),
+                    DbBackend::Sqlite => format!("INDEXED BY {index}"),
+                    _ => {
+                        assert!(!sql.contains("FORCE INDEX") && !sql.contains("INDEXED BY"));
+                        continue;
+                    }
+                };
+                assert!(sql.contains(&hint), "{backend:?}: {sql}");
+            }
+            // The outgoing count reads no message: two counters per partition.
+            assert!(
+                g.outgoing_count()
+                    .contains("SUM(p.sequence - r.processed_seq)"),
+                "{}",
+                g.outgoing_count()
+            );
+            assert!(!g.outgoing_count().contains("toolkit_outbox_outgoing"));
+            assert!(!g.outgoing_count().contains("LIMIT"));
+            // An age probes each partition's first row, one scalar subquery per
+            // partition, never a join over the stage's rows.
+            let probe = if backend == DbBackend::Postgres {
+                "WHERE i.partition_id >= p.id ORDER BY i.partition_id, i.id LIMIT 1) AS body_id"
+            } else {
+                "WHERE i.partition_id = p.id ORDER BY i.partition_id, i.id LIMIT 1) AS body_id"
+            };
+            assert!(
+                g.incoming_oldest().contains(probe),
+                "{}",
+                g.incoming_oldest()
+            );
+            assert!(g.incoming_oldest().contains("MIN(b.created_at)"));
+            // The retrying count is bounded by the queue's partitions instead.
+            assert!(g.retrying_count().contains("r.last_error IS NOT NULL"));
+            assert!(g.retrying_oldest().contains("r.last_error IS NOT NULL"));
+            // Each stage reads its own table.
+            assert!(g.incoming_count().contains("toolkit_outbox_incoming i"));
+            assert!(!g.incoming_count().contains("toolkit_outbox_outgoing"));
+            assert!(!g.outgoing_count().contains("toolkit_outbox_incoming"));
+            assert!(g.outgoing_oldest().contains("o.seq = r.processed_seq + 1"));
+            // Only open dead letters are counted and aged.
+            assert!(
+                g.dead_letter_count()
+                    .contains("d.status IN ('pending', 'reprocessing')")
+            );
+            assert!(g.dead_letter_oldest().contains("d.status = 'pending'"));
+            assert!(g.dead_letter_oldest().contains("d.status = 'reprocessing'"));
+
+            for (name, sql) in gauge_statements(&s) {
+                match backend {
+                    DbBackend::MySql => {
+                        assert!(!sql.contains('$'), "{name}: {sql}");
+                        assert!(sql.contains('?'), "{name}: {sql}");
+                    }
+                    _ => assert!(!sql.contains('?'), "{name}: {sql}"),
+                }
+            }
+            let age = g.incoming_oldest();
+            match backend {
+                DbBackend::Postgres => assert!(age.contains("EXTRACT(EPOCH FROM now() -")),
+                DbBackend::Sqlite => assert!(age.contains("julianday('now')")),
+                _ => assert!(age.contains("(UNIX_TIMESTAMP(NOW(6)) - UNIX_TIMESTAMP(")),
+            }
+        }
+    }
+
+    #[test]
+    fn gauge_queries_use_the_custom_prefix() {
+        let tables = OutboxTables::new("mini_chat_outbox").expect("valid prefix");
+        let s = OutboxStatements::new(DbBackend::Postgres, &tables);
+        for (name, sql) in gauge_statements(&s) {
+            assert!(sql.contains("mini_chat_outbox_partitions"), "{name}: {sql}");
+            assert!(!sql.contains("toolkit_outbox"), "{name}: {sql}");
+        }
+    }
+
     #[test]
     fn postgres_uses_dollar_placeholders() {
         let statements = statements(DbBackend::Postgres);
@@ -1328,6 +1698,14 @@ mod tests {
                 my.vacuum().fetch_dirty_partitions(),
             ),
         ];
+        let pairs: Vec<(&str, &str, &str)> = pairs
+            .into_iter()
+            .chain(
+                gauge_statements(&pg)
+                    .zip(gauge_statements(&my))
+                    .map(|((name, pg_sql), (_, my_sql))| (name, pg_sql, my_sql)),
+            )
+            .collect();
 
         // One statement deliberately differs, and a deliberate difference has
         // to be declared rather than quietly skipped. MySQL binds fewer values,
@@ -1381,7 +1759,7 @@ mod tests {
             );
             checked += 1;
         }
-        assert!(checked >= 16, "only {checked} statements checked");
+        assert!(checked >= 24, "only {checked} statements checked");
     }
 
     #[test]
@@ -1426,6 +1804,7 @@ mod tests {
             pg.vacuum().cleanup().select_outgoing_chunk.clone(),
             pg.sweep().select_collectable_traces().to_owned(),
         ];
+        statements_to_check.extend(gauge_statements(&pg).map(|(_, sql)| sql.to_owned()));
         if let AllocSql::UpdateReturning(sql) = pg.sequencer().allocate_sequences() {
             statements_to_check.push(sql.clone());
         }
@@ -1436,7 +1815,7 @@ mod tests {
             assert_eq!(order, ascending, "placeholders out of textual order: {sql}");
             checked += 1;
         }
-        assert!(checked >= 21, "only {checked} statements checked");
+        assert!(checked >= 29, "only {checked} statements checked");
     }
 
     #[test]

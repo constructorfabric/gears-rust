@@ -6,6 +6,7 @@ use tracing::warn;
 
 use super::super::Outbox;
 use super::super::dialect::AllocSql;
+use super::super::metrics::Worker;
 use super::super::prioritizer::SharedPrioritizer;
 use super::super::store::OutboxStore;
 use super::super::types::{OutboxError, SequencerConfig};
@@ -140,6 +141,10 @@ impl Sequencer {
 
             txn.commit().await?;
 
+            if let Some(metrics) = self.outbox.metrics().partition(partition_id) {
+                metrics.sequenced(partition_id, start_seq, claimed.iter().map(|c| c.id));
+            }
+
             #[allow(clippy::cast_possible_truncation)]
             {
                 total_claimed += claimed.len() as u32;
@@ -250,6 +255,7 @@ impl WorkerAction for Sequencer {
                     }));
                 }
                 warn!(partition_id = pid, error = %e, "sequencer partition error");
+                self.outbox.metrics().worker_error(Worker::Sequencer);
                 guard.error();
                 Ok(Directive::Proceed(SequencerReport {
                     partition_id: pid,

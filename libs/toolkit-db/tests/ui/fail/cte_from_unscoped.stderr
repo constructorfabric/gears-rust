@@ -4,8 +4,8 @@ error[E0599]: no method named `with_ctes` found for struct `SecureSelect<test_en
 36 |     let _cte_query = Entity::find().secure().with_ctes();
    |                                              ^^^^^^^^^
    |
-help: there is a method `white` with a similar name
+help: there is a method `with_context` with a similar name, but with different arguments
+  --> $CARGO/opentelemetry-$VERSION/src/context/future_ext.rs
    |
-36 -     let _cte_query = Entity::find().secure().with_ctes();
-36 +     let _cte_query = Entity::find().secure().white();
-   |
+   |     fn with_context(self, otel_cx: Context) -> WithContext<Self> {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

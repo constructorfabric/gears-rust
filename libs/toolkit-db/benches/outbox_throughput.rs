@@ -40,12 +40,24 @@
 //! Profiles with `table_prefixes` run independent outbox instances in the same
 //! database. Those measure isolated table families, not lease competition.
 //!
+//! **Metrics**: without the `otel` feature the outbox records no metrics. With
+//! it, the global meter provider is the no-op one unless `BENCH_METRICS=sdk`
+//! installs an OpenTelemetry SDK provider that collects every 10 s into memory.
+//! Each iteration then collects once before it produces, so the outbox's commit
+//! clock is running, as in a gear that exports metrics.
+//!
+//! **Wake cost**: `BENCH_FIRE=1` also times `Wake::fire()` alone, after an
+//! untimed enqueue of 1 and of 10,000 messages, and prints the median, mean and
+//! 95th percentile to stderr.
+//!
 //! **Run examples:**
 //!   ```sh
 //!   cargo bench --bench outbox_throughput --features pg
 //!   cargo bench --bench outbox_throughput --features pg -- "16p16c"
 //!   BENCH_LONGHAUL=1 cargo bench --bench outbox_throughput --features pg
 //!   BENCH_STRESS=1 cargo bench --bench outbox_throughput --features pg -- "2i"
+//!   BENCH_FIRE=1 cargo bench --bench outbox_throughput --features pg,otel -- postgres
+//!   BENCH_METRICS=sdk BENCH_FIRE=1 cargo bench --bench outbox_throughput --features pg,otel -- postgres
 //!   ```
 
 use std::collections::HashSet;
@@ -1547,6 +1559,7 @@ fn run_profile(
 
                     let (db, handles, state) =
                         setup_pipeline(&db_url, &profile, &queue_prefix).await;
+                    metrics_setup::collect();
 
                     // Collect outbox refs from all instances for producer distribution.
                     let outboxes: Vec<Arc<Outbox>> =
@@ -1574,6 +1587,169 @@ fn run_profile(
         });
     });
     group.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Metrics
+// ---------------------------------------------------------------------------
+
+/// The meter provider the outbox's metrics go to: the no-op global one, or
+/// with `BENCH_METRICS=sdk` an SDK provider whose exports are kept in memory
+/// for a few seconds and then dropped.
+mod metrics_setup {
+    #[cfg(feature = "otel")]
+    static PROVIDER: std::sync::OnceLock<opentelemetry_sdk::metrics::SdkMeterProvider> =
+        std::sync::OnceLock::new();
+
+    /// What `BENCH_METRICS` and the features give, for the report.
+    pub fn label() -> &'static str {
+        if cfg!(not(feature = "otel")) {
+            "metrics feature off"
+        } else if wants_sdk() {
+            "otel, SDK provider"
+        } else {
+            "otel, no-op provider"
+        }
+    }
+
+    fn wants_sdk() -> bool {
+        std::env::var("BENCH_METRICS").is_ok_and(|v| v == "sdk")
+    }
+
+    /// Install the SDK provider when `BENCH_METRICS=sdk`.
+    pub fn install() {
+        if !wants_sdk() {
+            return;
+        }
+        #[cfg(not(feature = "otel"))]
+        panic!("BENCH_METRICS=sdk needs the otel feature");
+        #[cfg(feature = "otel")]
+        {
+            use opentelemetry_sdk::metrics::{
+                InMemoryMetricExporterBuilder, PeriodicReader, SdkMeterProvider, Temporality,
+            };
+            let exporter = InMemoryMetricExporterBuilder::new()
+                .with_temporality(Temporality::Delta)
+                .build();
+            let reader = PeriodicReader::builder(exporter.clone())
+                .with_interval(std::time::Duration::from_secs(10))
+                .build();
+            let provider = SdkMeterProvider::builder().with_reader(reader).build();
+            opentelemetry::global::set_meter_provider(provider.clone());
+            PROVIDER.set(provider).expect("installed once");
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    exporter.reset();
+                }
+            });
+        }
+    }
+
+    /// One collection now, if the SDK provider is installed.
+    pub fn collect() {
+        #[cfg(feature = "otel")]
+        if let Some(provider) = PROVIDER.get() {
+            provider.force_flush().expect("collect");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The cost of firing a wake
+// ---------------------------------------------------------------------------
+
+/// Acks every message.
+struct Drain;
+
+#[async_trait::async_trait]
+impl LeasedHandler for Drain {
+    async fn handle(&self, batch: &mut Batch<'_>) -> HandlerResult {
+        while batch.next_msg().is_some() {
+            batch.ack();
+        }
+        HandlerResult::Success
+    }
+}
+
+/// Time `Wake::fire()` alone, after an untimed enqueue of `batch` messages, on
+/// a running outbox, `rounds` times.
+async fn time_fire(
+    outbox: &Outbox,
+    db: &Db,
+    queue: &str,
+    batch: usize,
+    rounds: usize,
+) -> Vec<Duration> {
+    let mut times = Vec::with_capacity(rounds);
+    for round in 0..rounds {
+        let records = (0..batch).fold(Records::to(queue).payload_type("bench/fire"), |b, i| {
+            b.push(u32::try_from((round + i) % 8).unwrap(), b"x".to_vec())
+        });
+        let conn = db.conn().unwrap();
+        let wake = outbox
+            .enqueue_batch(&conn, records.build().unwrap())
+            .await
+            .unwrap();
+        let started = Instant::now();
+        wake.fire();
+        times.push(started.elapsed());
+        if batch > 1 {
+            // Let the pipeline drain the batch, so rounds do not pile up.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    times
+}
+
+fn report_fire(engine: &str, batch: usize, mut times: Vec<Duration>) {
+    times.sort_unstable();
+    let n = times.len();
+    let mean = times.iter().sum::<Duration>() / u32::try_from(n).unwrap();
+    let us = |d: Duration| d.as_secs_f64() * 1e6;
+    eprintln!(
+        "{engine} fire batch={batch} [{}]: n={n} median={:.1}us mean={:.1}us p95={:.1}us",
+        metrics_setup::label(),
+        us(times[n / 2]),
+        us(mean),
+        us(times[n * 95 / 100]),
+    );
+}
+
+fn bench_fire(rt: &Runtime, db_url: &str, engine: &str) {
+    if std::env::var("BENCH_FIRE").map_or(true, |v| v != "1") {
+        return;
+    }
+    rt.block_on(async {
+        let db = connect_db(
+            db_url,
+            ConnectOpts {
+                max_conns: Some(8),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let queue = "fire_bench";
+        let handle = Outbox::builder(db.clone())
+            .profile(OutboxProfile::high_throughput())
+            .queue(queue, Partitions::of(8))
+            .leased(Drain)
+            .start()
+            .await
+            .unwrap();
+        metrics_setup::collect();
+        let outbox = Arc::clone(handle.outbox());
+        // Warm up the connection pool and the caches.
+        time_fire(&outbox, &db, queue, 1, 100).await;
+        report_fire(engine, 1, time_fire(&outbox, &db, queue, 1, 2000).await);
+        report_fire(
+            engine,
+            10_000,
+            time_fire(&outbox, &db, queue, 10_000, 30).await,
+        );
+        handle.stop().await;
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1867,6 +2043,8 @@ compile_error!(
 
 fn main() {
     let guard = setup_tracing();
+    metrics_setup::install();
+    eprintln!("Outbox metrics: {}", metrics_setup::label());
     let profiles = load_profiles();
 
     let mut criterion = Criterion::default().configure_from_args();
@@ -1883,6 +2061,7 @@ fn main() {
         for profile in &profiles {
             run_profile(&mut criterion, profile, &pg.url, "postgres", &rt);
         }
+        bench_fire(&rt, &pg.url, "postgres");
     }
 
     #[cfg(feature = "mysql")]

@@ -510,25 +510,27 @@ test-eb-kafka: install-tools
 # The lane name is also the JUnit report name: $(JUNIT_DIR)/<lane>.xml.
 # The tables use `=` so a `$$` in a filter reaches the shell as `$`.
 
+# The toolkit-db lanes test with `otel` on, as a gear builds it: the outbox
+# metrics tests need it, and the UI tests' expected compiler output assumes it.
 TOOLKIT_DB_LANES := toolkit-db-sqlite toolkit-db-pg toolkit-db-pgq toolkit-db-mysql
 INTEGRATION_LANES := $(TOOLKIT_DB_LANES) users-info-pg usage-collector-pg usage-collector-ch \
 	types-registry-db oagw-db oagw-cluster cluster-pg cluster-redis rg-pg settings-service-pg credstore-pg credstore-vault construct-pg \
 	pricing-pg coord-pg products-pg ledger-pg orders-pg eb-gear-db quota-enforcement-pg license-enforcement-pg model-registry-pg
 
 ## toolkit-db on SQLite; the examples must still build after the tests.
-lane_args_toolkit-db-sqlite = -p cf-gears-toolkit-db --features sqlite,integration
+lane_args_toolkit-db-sqlite = -p cf-gears-toolkit-db --features sqlite,integration,otel
 lane_post_toolkit-db-sqlite = cargo build -p cf-gears-toolkit-db --examples --features sqlite
 
 ## toolkit-db on PostgreSQL.
-lane_args_toolkit-db-pg = -p cf-gears-toolkit-db --features pg,integration
+lane_args_toolkit-db-pg = -p cf-gears-toolkit-db --features pg,integration,otel
 
 ## The SQL/PGQ lane: toolkit-db's unit, integration (tests/pg) and trybuild
 ## suites under the `pgq` feature. `pgq` implies `pg`, so the filter keeps only
 ## what this lane adds to the toolkit-db-pg lane.
-lane_args_toolkit-db-pgq = -p cf-gears-toolkit-db --features pgq,integration -E 'kind(lib) | binary(mod) | binary(ui)'
+lane_args_toolkit-db-pgq = -p cf-gears-toolkit-db --features pgq,integration,otel -E 'kind(lib) | binary(mod) | binary(ui)'
 
 ## toolkit-db on MySQL.
-lane_args_toolkit-db-mysql = -p cf-gears-toolkit-db --features mysql,integration
+lane_args_toolkit-db-mysql = -p cf-gears-toolkit-db --features mysql,integration,otel
 
 ## users-info gear integration tests.
 lane_args_users-info-pg = -p users-info --features integration
