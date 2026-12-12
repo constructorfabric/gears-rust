@@ -350,6 +350,23 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-event-broker-cutover
 
+      # Builds flight-control, the broker and the expense-reports example's two
+      # binaries, then runs the example's processes together on loopback (no
+      # Docker).
+      - name: Run event-broker expense-reports process tests
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: tools/scripts/with_rust_annotations.sh make test-event-broker-expense-reports
+
+      - name: Set up Node for the expense-reports page
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - name: Test the expense-reports page
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        working-directory: examples/event-broker-expense-reports/ui
+        run: npm ci && npm test
+
       - name: Run current-source event-broker cutover tests
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         env:

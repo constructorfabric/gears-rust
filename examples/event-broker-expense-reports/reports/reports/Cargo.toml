@@ -1,0 +1,122 @@
+[package]
+name = "reports"
+version = "0.1.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Expense-reports example: the reports service, one gear run in the api or the worker role"
+
+[lib]
+name = "reports"
+
+[[bin]]
+name = "reports-oop"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+# The out-of-process bootstrap: `toolkit::bootstrap::oop::run_oop_with_options`
+# runs the binary and `toolkit::bootstrap::AppConfig` loads the file for
+# `check` and `publish-gts`; the gear macro, `GearCtx` and the capability traits.
+toolkit = { workspace = true, features = ["bootstrap"] }
+clap = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+# The reports gear: `register_rest` takes and returns an `axum::Router`, and
+# `serve` waits on the runtime's cancellation token.
+async-trait = { workspace = true }
+axum = { workspace = true }
+tokio-util = { workspace = true }
+anyhow = { workspace = true }
+
+# The gear's configuration: deserialized, `${VAR}` expanded in the client
+# secrets, then validated into typed values with typed refusals.
+serde = { workspace = true }
+toolkit-macros = { workspace = true }
+secrecy = { workspace = true }
+# `v7`: the api role mints each report's id from the current time.
+uuid = { workspace = true, features = ["v7"] }
+url = { workspace = true }
+thiserror = { workspace = true }
+
+# The PDP is remote: the gear consumes `AuthZResolverApi` (`#[toolkit::consumes]`
+# in `gear.rs`) through the SDK's REST client, and links no authz-resolver.
+authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
+
+# The example's contract, the topic and the three event types: the gear
+# publishes this crate's declarations to the platform registry before `init`
+# (`gts_publication(crates = [..])` in `gear.rs`).
+reports-sdk = { path = "../reports-sdk" }
+# The publisher `gts_publication` uses by default
+# (`types_registry_sdk::publication`): `rest-client` gives it the registry's
+# REST client, reached through `clients.consumes.types-registry`.
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
+
+# The gears this process runs besides `reports`, each linked only so its
+# `inventory` registration is present in the binary. Users' bearer tokens are
+# authenticated in this process: authn-resolver, the gear `reports` depends on,
+# and the shipped OIDC plugin it selects, which checks tokens against the
+# realm's HTTPS issuer.
+authn-resolver = { workspace = true }
+oidc-authn-plugin = { package = "cf-gears-oidc-authn-plugin", path = "../../../../gears/system/authn-resolver/plugins/oidc-authn-plugin" }
+
+# The gear's database (`DatabaseCapability` in `gear.rs`): its own tables are
+# written with the schema builder, so one definition serves `SQLite` and
+# `PostgreSQL`; toolkit-db adds the unprefixed outbox tables, and the broker
+# SDK the consumer offsets table and the producer registrations. The worker
+# consumes requests with the SDK's transactional consumer and publishes its
+# results through the SDK's outbox producer (`outbox`).
+sea-orm-migration = { workspace = true }
+toolkit-db = { workspace = true, features = ["pg", "sqlite"] }
+event-broker-sdk = { workspace = true, features = ["db", "outbox", "rest-client"] }
+# The worker's rows in the reports database: `reports` and
+# `worker_consumer_group` as secure-ORM entities.
+sea-orm = { workspace = true }
+# The fallback handler takes an event whose data did not decode as raw JSON.
+serde_json = { workspace = true }
+# A worker without `REPLICA_ID` names itself by its host name.
+hostname = { workspace = true }
+# `gts_id!`, which the SDK re-exports, names `toolkit_gts`: the worker's
+# subject types and topic are typed GTS ids written with it.
+toolkit-gts = { workspace = true }
+
+# The api role's report route (`api/`): `utoipa` gives its JSON bodies their
+# OpenAPI schemas, and the canonical errors, rendered as problems, are its
+# refusals; `resource_error` names this crate by its package.
+utoipa = { workspace = true }
+toolkit-canonical-errors = { workspace = true, features = ["axum"] }
+# The browser feed's response body (`api/rest/feed.rs`): the frames the feed's
+# consumers push into its mailbox, as a stream (`stream::unfold`).
+futures-util = { workspace = true }
+
+# The worker role signs each tenant's client in (`worker/identity.rs`).
+# The platform token provider that gets and refreshes the client's tokens.
+toolkit-auth = { workspace = true }
+# The token provider's HTTP client settings: its timeout and the issuer's CA.
+toolkit-http = { workspace = true }
+# Reads the issuer's CA certificates from their PEM files.
+rustls = { workspace = true }
+# The AuthN resolver's client trait, which validates the first token.
+authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", path = "../../../../gears/system/authn-resolver/authn-resolver-sdk" }
+# The context the AuthN resolver returns for that token.
+toolkit-security = { workspace = true }
+# The gear's log lines: the worker's sign-in, start and request lines.
+tracing = { workspace = true }
+# The worker's start-up and each tenant consumer's supervisor run as taskward
+# workers (`worker/attempts.rs`, `worker/supervisor.rs`).
+toolkit-taskward = { workspace = true }
+
+[dev-dependencies]
+# The migration tests run on a `SQLite` file in a directory removed with the
+# test.
+tempfile = { workspace = true }
+# The worker sign-in tests run the example's test identity provider over TLS.
+event-broker-expense-reports-test-idp = { path = "../../testing/test-idp" }
+# The shipped OIDC plugin's metrics handle needs a meter.
+opentelemetry = { workspace = true }
+# The consumer supervisor's tests run on the paused clock.
+tokio = { workspace = true, features = ["test-util"] }

@@ -1,0 +1,33 @@
+[package]
+name = "reports-sdk"
+version = "0.1.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Expense-reports example: the topic and event types the services share"
+
+[lib]
+name = "reports_sdk"
+
+[lints]
+workspace = true
+
+[dependencies]
+# The broker's topic and generic event base types.
+event-broker-sdk = { workspace = true }
+
+# The GTS declaration macros. Their expansions name `gts`, `schemars`, `serde`
+# and `serde_json` directly, so each one is a dependency here.
+toolkit-gts = { workspace = true }
+gts = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+uuid = { workspace = true }
+
+[dev-dependencies]
+# Validates `data` payloads against the contract the broker compiles at publish.
+jsonschema = { workspace = true }

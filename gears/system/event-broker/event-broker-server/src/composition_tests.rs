@@ -1,5 +1,6 @@
 use toolkit::GearRegistry;
 
+#[cfg(not(feature = "oidc-authn"))]
 #[test]
 fn the_executable_registers_only_the_event_broker_gear() {
     let registry = GearRegistry::discover_and_build().expect("discover binary inventory");
@@ -9,6 +10,24 @@ fn the_executable_registers_only_the_event_broker_gear() {
         .map(toolkit::registry::GearEntry::name)
         .collect();
     assert_eq!(names, ["event-broker"]);
+}
+
+/// The registry orders gears with no dependency between them by hash-map iteration, so the
+/// names are sorted before the compare.
+#[cfg(feature = "oidc-authn")]
+#[test]
+fn with_oidc_authn_the_executable_registers_the_broker_and_the_embedded_authn_gears() {
+    let registry = GearRegistry::discover_and_build().expect("discover binary inventory");
+    let mut names: Vec<_> = registry
+        .gears()
+        .iter()
+        .map(toolkit::registry::GearEntry::name)
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        ["authn-resolver", "event-broker", "oidc-authn-plugin"]
+    );
 }
 
 use serde_json::{Value, json};
@@ -246,6 +265,78 @@ fn the_executable_rejects_incompatible_process_configuration_before_startup() {
     }
 }
 
+#[cfg(feature = "oidc-authn")]
+#[test]
+fn with_oidc_authn_the_composition_admits_the_authn_gear_sections() {
+    use super::{Cluster, Plan};
+    use crate::cluster_memory::EbMemoryOptions;
+    use std::time::Duration;
+
+    let mut embedded = config("standalone", &json!({"mode":"memory"}));
+    let broker = &mut embedded
+        .gears
+        .get_mut("event-broker")
+        .expect("broker config")["config"];
+    broker["backends"] =
+        json!({"main":{"type":"gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~"}});
+    broker["backend_routing"] = json!({"gts.cf.core.events.topic.v1~":"main"});
+    embedded.gears.insert(
+        "authn-resolver".into(),
+        json!({"config":{"vendor":"expense-reports"}}),
+    );
+    embedded
+        .gears
+        .insert("oidc-authn-plugin".into(), json!({"config":{}}));
+
+    let plan = crate::composition::validate(&embedded).expect("admit the embedded authn sections");
+    let Plan { name, cluster } = plan;
+    assert_eq!(name, "event-broker");
+    let Cluster::Memory(EbMemoryOptions {
+        profiles,
+        sweep_interval,
+        metrics: _, // a trait object: no PartialEq or Debug to assert with
+    }) = cluster
+    else {
+        panic!("expected the Memory cluster plan for mode memory");
+    };
+    // The default profile list when `profiles` is omitted (config/model.rs:245).
+    assert_eq!(profiles, ["event-broker"]);
+    // The default sweep interval when `sweep_interval` is omitted (config/model.rs:253).
+    assert_eq!(sweep_interval, Duration::from_secs(1));
+    crate::composition::check(&embedded).expect("check the embedded authn sections");
+
+    let mut foreign = embedded.clone();
+    foreign.gears.insert("qa-secret-gear".into(), json!({}));
+    assert_eq!(
+        crate::composition::validate(&foreign).err(),
+        Some(OopCompositionError::InvalidConfig {
+            field: "gears (move foreign gear sections to the host)"
+        })
+    );
+}
+
+#[cfg(not(feature = "oidc-authn"))]
+#[test]
+fn without_oidc_authn_the_authn_gear_sections_are_foreign() {
+    for (gear, section) in [
+        (
+            "authn-resolver",
+            json!({"config":{"vendor":"expense-reports"}}),
+        ),
+        ("oidc-authn-plugin", json!({"config":{}})),
+    ] {
+        let mut embedded = config("standalone", &json!({"mode":"memory"}));
+        embedded.gears.insert(gear.into(), section);
+        assert_eq!(
+            crate::composition::validate(&embedded).err(),
+            Some(OopCompositionError::InvalidConfig {
+                field: "gears (move foreign gear sections to the host)"
+            }),
+            "{gear}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn an_unusable_remote_uri_fails_before_the_factory_returns_a_proxy() {
     let mut remote = config("standalone", &json!({"mode":"remote"}));
@@ -285,7 +376,10 @@ async fn an_invalid_fixture_endpoint_fails_before_either_memory_worker_starts() 
 async fn the_composed_local_marker_suppresses_embedded_directory_registration_at_gear_init() {
     use std::sync::Arc;
 
+    #[cfg(not(feature = "oidc-authn"))]
     use event_broker::test_support::type_registry::empty_platform_registry_registration;
+    #[cfg(feature = "oidc-authn")]
+    use event_broker::test_support::type_registry::plugin_base_platform_registry_registration;
     use toolkit::runtime::{DbOptions, RunOptions, ShutdownOptions};
 
     for with_composition in [false, true] {
@@ -294,8 +388,35 @@ async fn the_composed_local_marker_suppresses_embedded_directory_registration_at
             json!({"main":{"type":"gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~"}});
         broker.gears.get_mut("event-broker").expect("broker config")["config"]["backend_routing"] =
             json!({"gts.cf.core.events.topic.v1~":"main"});
+        // The embedded OIDC plugin builds its published instance from its section before any init.
+        #[cfg(feature = "oidc-authn")]
+        {
+            broker
+                .gears
+                .insert("authn-resolver".into(), json!({"config":{"vendor":"cf"}}));
+            broker.gears.insert(
+                "oidc-authn-plugin".into(),
+                json!({"config":{
+                    "vendor": "cf",
+                    "priority": 5,
+                    "jwt": {
+                        "trusted_issuers": [{"issuer": "https://oidc/realms/platform"}],
+                        "claim_mapping": {"subject_tenant_id": "tenant_id"},
+                    },
+                    "s2s_oauth": {
+                        "discovery_url": "https://oidc/realms/platform",
+                        "default_subject_type": "gts.cf.core.security.subject_user.v1~",
+                    },
+                }}),
+            );
+        }
         let composed = super::compose_production(&broker, &context()).expect("compose ingest");
+        #[cfg(not(feature = "oidc-authn"))]
         let mut clients = vec![empty_platform_registry_registration()];
+        // authn-resolver's plugin schema derives from the toolkit plugin base,
+        // which the real types-registry seeds itself.
+        #[cfg(feature = "oidc-authn")]
+        let mut clients = vec![plugin_base_platform_registry_registration()];
         if with_composition {
             clients.extend(composed.clients);
         }

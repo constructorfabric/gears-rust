@@ -352,7 +352,7 @@ async fn the_offsets_table_keys_topics_by_gts_id() {
             (
                 4,
                 "updated_at".to_owned(),
-                "TIMESTAMP".to_owned(),
+                "TIMESTAMP WITH TIME ZONE".to_owned(),
                 1,
                 None,
                 0

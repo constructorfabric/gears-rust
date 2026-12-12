@@ -1,0 +1,20 @@
+# The expense-reports example's E2E suite - self-managed, Docker.
+#
+# The suite starts the example's whole Compose stack (Keycloak included) from a
+# per-run copy of examples/event-broker-expense-reports: it builds the example's
+# image through the example's own deploy/compose/compose.yaml, waits for every healthcheck,
+# tears everything down on the way out, a failed start included. It then drives
+# the page's own REST and SSE paths with full-body asserts, runs the auto demo
+# against the running stack, and checks the identity rows of the example's
+# realm. Expectations come from the example's contract and realm files, never
+# from the services' own sources.
+#
+# The suite owns its own lifecycle (a Docker stack, not a shared server), so it
+# is NOT run by the shared make targets. Run it directly:
+#
+#   make e2e-event-broker-expense-reports
+#
+# Without EBXR_E2E=1 the Compose tests skip; test_manual_demo_text.py (the
+# printed guide's text) needs no Docker and always runs.
+suite: event-broker-expense-reports
+launcher: pytest

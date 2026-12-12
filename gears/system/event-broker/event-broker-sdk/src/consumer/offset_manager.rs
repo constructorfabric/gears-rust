@@ -64,18 +64,17 @@ impl From<Fallback> for Position {
 }
 
 /// DDL of the [`LocalDbOffsetManager`] table, keyed by the consumer group, the
-/// topic's GTS id and the partition. It is tested on SQLite; Postgres is not yet
-/// tested (tracked in #5985). On MySQL, which has no `UUID` type, the DDL
-/// does not run as written; the `topic` key column would also need
-/// `CHARACTER SET ascii` to fit the 3,072-byte index limit.
+/// topic's GTS id and the partition. It runs on SQLite and PostgreSQL. On MySQL,
+/// which has no `UUID` type, the DDL does not run as written; the `topic` key
+/// column would also need `CHARACTER SET ascii` to fit the 3,072-byte index limit.
 #[cfg(feature = "db")]
 pub const LOCAL_DB_OFFSET_STORE_MIGRATION_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS evbk_consumer_offsets (
     consumer_group_id UUID NOT NULL,
     topic VARCHAR(1024) NOT NULL,
     partition INTEGER NOT NULL,
-    offset BIGINT NOT NULL,
-    updated_at TIMESTAMP NOT NULL,
+    "offset" BIGINT NOT NULL,
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
     PRIMARY KEY (consumer_group_id, topic, partition)
 );
 "#;
