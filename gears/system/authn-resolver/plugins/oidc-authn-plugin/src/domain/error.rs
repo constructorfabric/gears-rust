@@ -1,18 +1,22 @@
 //! Error types for the Oidc `AuthN` plugin.
 //!
 //! Internal errors are typed as [`AuthNError`] for rich diagnostics and metrics.
-//! They are mapped to the gateway's `AuthNResolverError` at the plugin boundary.
+//! At the plugin boundary each is either a rejection (an answer about the
+//! credential) or a `CanonicalError` with a fixed message, by operation:
+//! [`AuthNError::inbound`] for `authenticate`, [`AuthNError::exchange`] for the
+//! client-credentials exchange.
 
-use authn_resolver_sdk::AuthNResolverError;
+use authn_resolver_sdk::RejectionReason;
 use thiserror::Error;
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_macros::domain_model;
 use tracing::debug;
 
 /// Internal, richly-typed error enum for the Oidc `AuthN` plugin.
 ///
-/// All variants are mapped to an appropriate `AuthNResolverError` at the plugin
-/// boundary: validation errors become `Unauthorized`; connectivity errors become
-/// `ServiceUnavailable`.
+/// Validation errors of a presented token become a rejection; connectivity
+/// errors become `ServiceUnavailable`; anything about an issued token or the
+/// token endpoint's answer becomes `Internal`.
 #[domain_model]
 #[derive(Debug, PartialEq, Eq, Error)]
 pub enum AuthNError {
@@ -78,6 +82,27 @@ pub enum AuthNError {
     #[error("token response parse failed")]
     TokenResponseParseFailed,
 
+    /// S2S token endpoint returned an empty or non-Bearer token.
+    #[error("token response unusable")]
+    TokenResponseUnusable,
+
+    /// S2S token endpoint refused the request for a reason that is not about
+    /// the credentials (`invalid_request`, `unsupported_grant_type`, unknown).
+    #[error("token endpoint refused the request")]
+    TokenEndpointRefused,
+
+    /// The tenant claim is not a UUID.
+    #[error("invalid tenant_id")]
+    InvalidTenant,
+
+    /// Mapped claims could not form a security context.
+    #[error("security context could not be built")]
+    SecurityContextBuild,
+
+    /// The JWT `exp` has no RFC 3339 form (year above 9999).
+    #[error("token expiry out of range")]
+    UnrepresentableExpiry,
+
     /// S2S token endpoint is not configured.
     #[error("token endpoint not configured")]
     TokenEndpointNotConfigured,
@@ -91,32 +116,103 @@ impl AuthNError {
     }
 }
 
-impl From<AuthNError> for AuthNResolverError {
-    fn from(value: AuthNError) -> Self {
-        match value {
-            AuthNError::MissingClaim(claim) => {
+impl AuthNError {
+    /// The answer to `authenticate`: a rejection reason for a token that is
+    /// not acceptable, an error when the check could not be made.
+    ///
+    /// # Errors
+    ///
+    /// `ServiceUnavailable` for connectivity failures, `Internal` otherwise.
+    pub fn inbound(self) -> Result<RejectionReason, CanonicalError> {
+        match self {
+            Self::TokenExpired => Ok(RejectionReason::Expired),
+            Self::MissingClaim(claim) => {
                 log_missing_claim(&claim);
-                AuthNResolverError::Unauthorized("missing claim".to_owned())
+                Ok(RejectionReason::Invalid)
             }
-            AuthNError::SignatureInvalid
-            | AuthNError::UnsupportedTokenFormat
-            | AuthNError::TokenExpired
-            | AuthNError::UntrustedIssuer
-            | AuthNError::InvalidSubject
-            | AuthNError::KidNotFound
-            | AuthNError::UnsupportedAlgorithm
-            | AuthNError::InvalidAudience
-            | AuthNError::InvalidTokenType => AuthNResolverError::Unauthorized(format!("{value}")),
-            AuthNError::IdpUnreachable
-            | AuthNError::CryptoUnavailable(_)
-            | AuthNError::HttpClientUnavailable(_) => {
-                AuthNResolverError::ServiceUnavailable(format!("{value}"))
+            Self::SignatureInvalid
+            | Self::UnsupportedTokenFormat
+            | Self::UntrustedIssuer
+            | Self::InvalidSubject
+            | Self::InvalidTenant
+            | Self::KidNotFound
+            | Self::UnsupportedAlgorithm
+            | Self::InvalidAudience
+            | Self::InvalidTokenType
+            | Self::UnrepresentableExpiry => Ok(RejectionReason::Invalid),
+            // Listed, not a wildcard: a new variant must be classified.
+            other @ (Self::CryptoUnavailable(_)
+            | Self::HttpClientUnavailable(_)
+            | Self::IdpUnreachable
+            | Self::TokenEndpointUnsuccessfulStatus(_)
+            | Self::TokenResponseParseFailed
+            | Self::TokenResponseUnusable
+            | Self::TokenEndpointRefused
+            | Self::SecurityContextBuild
+            | Self::TokenEndpointNotConfigured) => Err(other.exchange()),
+        }
+    }
+
+    /// The error of a client-credentials exchange. A token the `IdP` issued
+    /// that fails validation is the `IdP`'s fault, not the caller's: `Internal`.
+    #[must_use]
+    pub fn exchange(self) -> CanonicalError {
+        match self {
+            Self::IdpUnreachable | Self::CryptoUnavailable(_) | Self::HttpClientUnavailable(_) => {
+                CanonicalError::service_unavailable()
+                    .with_detail("the identity provider is unavailable")
+                    .create()
             }
-            AuthNError::TokenEndpointUnsuccessfulStatus(_)
-            | AuthNError::TokenResponseParseFailed
-            | AuthNError::TokenEndpointNotConfigured => {
-                AuthNResolverError::TokenAcquisitionFailed(format!("{value}"))
+            Self::SignatureInvalid
+            | Self::UnsupportedTokenFormat
+            | Self::TokenExpired
+            | Self::UntrustedIssuer
+            | Self::MissingClaim(_)
+            | Self::InvalidSubject
+            | Self::KidNotFound
+            | Self::UnsupportedAlgorithm
+            | Self::InvalidAudience
+            | Self::InvalidTokenType
+            | Self::TokenEndpointUnsuccessfulStatus(_)
+            | Self::TokenResponseParseFailed
+            | Self::TokenResponseUnusable
+            | Self::TokenEndpointRefused
+            | Self::InvalidTenant
+            | Self::SecurityContextBuild
+            | Self::UnrepresentableExpiry
+            | Self::TokenEndpointNotConfigured => {
+                CanonicalError::internal("the identity provider returned an unusable answer")
+                    .create()
             }
+        }
+    }
+
+    /// The stable metric label of this error.
+    #[must_use]
+    pub fn metric_label(&self) -> &'static str {
+        match self {
+            Self::IdpUnreachable | Self::CryptoUnavailable(_) | Self::HttpClientUnavailable(_) => {
+                "service_unavailable"
+            }
+            Self::TokenEndpointUnsuccessfulStatus(_)
+            | Self::TokenResponseParseFailed
+            | Self::TokenResponseUnusable
+            | Self::TokenEndpointRefused
+            | Self::TokenEndpointNotConfigured => "token_acquisition_failed",
+            // The claims were accepted; the plugin could not use them.
+            Self::SecurityContextBuild => "internal",
+            Self::SignatureInvalid
+            | Self::UnsupportedTokenFormat
+            | Self::TokenExpired
+            | Self::UntrustedIssuer
+            | Self::MissingClaim(_)
+            | Self::InvalidSubject
+            | Self::KidNotFound
+            | Self::UnsupportedAlgorithm
+            | Self::InvalidAudience
+            | Self::InvalidTokenType
+            | Self::InvalidTenant
+            | Self::UnrepresentableExpiry => "unauthorized",
         }
     }
 }

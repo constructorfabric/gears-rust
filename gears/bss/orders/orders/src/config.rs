@@ -222,6 +222,19 @@ pub struct CommercialIdentityConfig {
     pub scopes: Vec<String>,
 }
 
+impl CommercialIdentityConfig {
+    /// The requested scopes as the `AuthN` contract carries them; `None` when none are
+    /// configured.
+    ///
+    /// # Errors
+    /// A scope is blank, not an RFC 6749 scope token, or the list is over a bound.
+    pub fn scope_set(
+        &self,
+    ) -> Result<Option<authn_resolver_sdk::ScopeSet>, authn_resolver_sdk::ScopeSetError> {
+        authn_resolver_sdk::ScopeSet::optional(&self.scopes)
+    }
+}
+
 impl GateConfig {
     /// Reject a deadline (port, authority exchange or acceptance) outside `1..=60000` ms, a
     /// duplicated seller identity, an empty or unresolved (`${`) `client_secret`, a blank
@@ -269,11 +282,13 @@ impl GateConfig {
                 "bss-orders: gate.commercial_identities[{}]: client_id must not be blank",
                 identity.seller_tenant_id
             );
-            anyhow::ensure!(
-                identity.scopes.iter().all(|s| !s.trim().is_empty()),
-                "bss-orders: gate.commercial_identities[{}]: a scope is blank",
-                identity.seller_tenant_id
-            );
+            // The error names a position and a rule, never a scope value.
+            if let Err(err) = identity.scope_set() {
+                anyhow::bail!(
+                    "bss-orders: gate.commercial_identities[{}].scopes: {err}",
+                    identity.seller_tenant_id
+                );
+            }
         }
         for (key, value) in [
             (
@@ -904,5 +919,38 @@ impl OrdersConfig {
             actor,
             config.tasks.iter().copied(),
         ))
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod commercial_identity_tests {
+    use secrecy::SecretString;
+
+    use super::{CommercialIdentityConfig, GateConfig};
+
+    /// A bad scope names the seller, the key, the position and the rule,
+    /// never the scope value.
+    #[test]
+    fn a_bad_scope_names_its_seller_and_position() {
+        let seller = uuid::Uuid::from_u128(7);
+        let gate = GateConfig {
+            commercial_identities: vec![CommercialIdentityConfig {
+                seller_tenant_id: seller,
+                client_id: "svc".to_owned(),
+                client_secret: SecretString::from("resolved"),
+                scopes: vec!["read".to_owned(), "bad\"VALUE".to_owned()],
+            }],
+            ..GateConfig::default()
+        };
+
+        let err = gate.validate().expect_err("an invalid scope").to_string();
+
+        assert!(
+            err.contains(&format!("gate.commercial_identities[{seller}].scopes")),
+            "{err}"
+        );
+        assert!(err.contains("index 1"), "{err}");
+        assert!(!err.contains("VALUE"), "{err}");
     }
 }

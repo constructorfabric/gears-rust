@@ -46,11 +46,17 @@ serde_json = { workspace = true }
 toolkit-canonical-errors = { workspace = true, features = ["axum"] }
 # Outbound HTTP client used to forward proxied requests.
 toolkit-http = { workspace = true }
+# The effective bearer of an authenticated request, forwarded upstream.
+secrecy = { workspace = true }
+# The receiving hop's bearer parser: the forwarder sends only a bearer it reads back unchanged.
+toolkit-http-middleware = { workspace = true }
 toolkit-security = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
+# Subject and tenant ids of the security contexts the forwarding tests attach.
+uuid = { workspace = true }
 # Captures the provider's warnings to count them.
 tracing-test = { workspace = true }
 # Build an errored request body to test the client-read-error path.

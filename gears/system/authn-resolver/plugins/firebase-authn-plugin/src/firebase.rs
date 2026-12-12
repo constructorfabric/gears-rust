@@ -73,6 +73,8 @@ struct Claims {
     /// The Firebase user id. Stable across email changes and sign-in methods,
     /// which is why the allowlist is keyed on it rather than on an address.
     sub: String,
+    /// Required and checked by the library; kept so the result carries it.
+    exp: u64,
     iat: u64,
     /// When the user signed in. Firebase always sets it and documents it as
     /// required, so a token without it is not one Firebase issued.
@@ -97,6 +99,22 @@ impl CachedKeys {
     }
 }
 
+const NO_MATCHING_KEY: &str = "no published key matches the key id";
+
+/// The category of a validator refusal, without the error's text: a
+/// claim-parsing error can quote the token.
+fn invalid_token_category(kind: &jsonwebtoken::errors::ErrorKind) -> &'static str {
+    use jsonwebtoken::errors::ErrorKind;
+    match kind {
+        ErrorKind::InvalidSignature => "bad signature",
+        ErrorKind::InvalidAudience => "wrong audience",
+        ErrorKind::InvalidIssuer => "wrong issuer",
+        ErrorKind::ImmatureSignature => "not yet valid",
+        ErrorKind::MissingRequiredClaim(_) => "missing required claim",
+        _ => "malformed or unverifiable token",
+    }
+}
+
 /// Why a token was not accepted.
 ///
 /// Separate variants for the log. What the caller turns them into is one
@@ -104,8 +122,12 @@ impl CachedKeys {
 /// learning *why* only tells them how close they got.
 #[derive(Debug)]
 pub enum Refusal {
-    /// Malformed, wrong algorithm, wrong issuer, expired, or badly signed.
-    NotAValidToken(String),
+    /// Malformed, wrong algorithm, wrong issuer, or badly signed. A fixed
+    /// category: nothing from the (unverified) token reaches the refusal or
+    /// the log.
+    NotAValidToken(&'static str),
+    /// Well formed and correctly signed, but past its `exp`.
+    Expired,
     /// Genuine, and for somebody who is not an admin here.
     IdentityNotAllowed {
         /// The Firebase uid the token carries.
@@ -118,6 +140,15 @@ pub enum Refusal {
     KeysUnavailable(String),
     /// The local crypto backend cannot verify tokens.
     CryptoUnavailable(String),
+}
+
+/// An admin's verified token: who it is and until when the token holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedIdentity {
+    /// The Firebase uid.
+    pub uid: String,
+    /// The token's verified `exp`.
+    pub expires_at: time::UtcDateTime,
 }
 
 /// One allowlisted account. A token is admitted only when its uid and its
@@ -234,36 +265,29 @@ impl FirebaseVerifier {
         Self::assemble(project_id, identities, None, JWK_URL, FETCH_DEADLINE, None)
     }
 
-    /// The uid behind an admin's ID token.
+    /// The uid behind an admin's ID token, and the token's verified expiry.
     ///
     /// # Errors
     ///
     /// [`Refusal`] for every reason the token is not an admin's, including the
     /// one that is not the caller's fault.
-    pub async fn verify_identity(&self, token: &str) -> Result<String, Refusal> {
+    pub async fn verify_identity(&self, token: &str) -> Result<VerifiedIdentity, Refusal> {
         if token.len() > MAX_TOKEN_BYTES {
-            return Err(Refusal::NotAValidToken(
-                "token exceeds size limit".to_owned(),
-            ));
+            return Err(Refusal::NotAValidToken("token exceeds size limit"));
         }
         let header =
-            decode_header(token).map_err(|e| Refusal::NotAValidToken(format!("header: {e}")))?;
+            decode_header(token).map_err(|_| Refusal::NotAValidToken("malformed header"))?;
 
         // Pinned rather than taken from the token. `alg` is attacker-supplied,
         // and honouring it is how a token signed with `none`, or with the
         // public key as an HMAC secret, gets accepted.
         if header.alg != Algorithm::RS256 {
-            return Err(Refusal::NotAValidToken(format!(
-                "algorithm {:?}, expected RS256",
-                header.alg
-            )));
+            return Err(Refusal::NotAValidToken("algorithm is not RS256"));
         }
-        let kid = header
-            .kid
-            .ok_or_else(|| Refusal::NotAValidToken("no key id".to_owned()))?;
+        let kid = header.kid.ok_or(Refusal::NotAValidToken("no key id"))?;
 
         if kid.is_empty() || kid.len() > 256 {
-            return Err(Refusal::NotAValidToken("invalid key id".to_owned()));
+            return Err(Refusal::NotAValidToken("invalid key id"));
         }
         let key = self.key_for(&kid).await?;
         self.check(token, &key)
@@ -275,7 +299,7 @@ impl FirebaseVerifier {
     /// Google's would make every one of those tests a network call, and the
     /// rules that matter here -- audience, issuer, expiry, and above all the
     /// allowlist -- have nothing to do with where the key came from.
-    fn check(&self, token: &str, key: &DecodingKey) -> Result<String, Refusal> {
+    fn check(&self, token: &str, key: &DecodingKey) -> Result<VerifiedIdentity, Refusal> {
         let mut validation = Validation::new(Algorithm::RS256);
         validation.leeway = 0;
         validation.validate_nbf = true;
@@ -296,7 +320,9 @@ impl FirebaseVerifier {
                 jsonwebtoken::errors::ErrorKind::Provider(cause) => {
                     Refusal::CryptoUnavailable(cause.clone())
                 }
-                _ => Refusal::NotAValidToken(e.to_string()),
+                // Kept typed: an expired token is told apart from a forged one.
+                jsonwebtoken::errors::ErrorKind::ExpiredSignature => Refusal::Expired,
+                other => Refusal::NotAValidToken(invalid_token_category(other)),
             },
         )?;
 
@@ -304,16 +330,25 @@ impl FirebaseVerifier {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|e| Refusal::KeysUnavailable(e.to_string()))?
             .as_secs();
+        // The validator compares whole seconds strictly and with no leeway:
+        // a token whose `exp` is this very second would pass it.
+        if data.claims.exp <= now {
+            return Err(Refusal::Expired);
+        }
         let latest = now.saturating_add(CLOCK_SKEW_SECS);
         if data.claims.iat > latest || data.claims.auth_time > latest {
-            return Err(Refusal::NotAValidToken(
-                "token was issued in the future".to_owned(),
-            ));
+            return Err(Refusal::NotAValidToken("token was issued in the future"));
         }
         let uid = data.claims.sub;
         if uid.is_empty() {
-            return Err(Refusal::NotAValidToken("empty subject".to_owned()));
+            return Err(Refusal::NotAValidToken("empty subject"));
         }
+        // An expiry with no RFC 3339 form cannot travel in a result.
+        let expires_at = i64::try_from(data.claims.exp)
+            .ok()
+            .and_then(|exp| time::UtcDateTime::from_unix_timestamp(exp).ok())
+            .filter(|exp| toolkit_security::rfc3339::is_representable(*exp))
+            .ok_or(Refusal::NotAValidToken("expiry out of range"))?;
 
         let email = data.claims.email.filter(|value| !value.trim().is_empty());
 
@@ -328,7 +363,7 @@ impl FirebaseVerifier {
             return Err(Refusal::IdentityNotAllowed { uid, email });
         }
 
-        Ok(uid)
+        Ok(VerifiedIdentity { uid, expires_at })
     }
 
     /// One signing key, from cache when the cache is still good.
@@ -344,7 +379,7 @@ impl FirebaseVerifier {
                 return Ok(key);
             }
             if last_fetch.is_some_and(|at| at.elapsed() < MIN_FETCH_INTERVAL) {
-                return Err(self.source.refusal_between_fetches(kid).await);
+                return Err(self.source.refusal_between_fetches().await);
             }
             *last_fetch = Some(Instant::now());
             // cancel-safe: the fetch runs in a task of its own, so a request
@@ -359,9 +394,10 @@ impl FirebaseVerifier {
 
         // A `kid` that is still missing after a fresh fetch is a property of the
         // token, not of the cache -- so this is a refusal rather than a retry.
-        self.source.cached_key(kid).await?.ok_or_else(|| {
-            Refusal::NotAValidToken(format!("no published key matches key id {kid}"))
-        })
+        self.source
+            .cached_key(kid)
+            .await?
+            .ok_or(Refusal::NotAValidToken(NO_MATCHING_KEY))
     }
 }
 
@@ -371,9 +407,9 @@ impl KeySource {
     /// A missing `kid` is the token's fault only when a fetch has just
     /// succeeded. After a failed fetch, or while one is still running, it may
     /// be a key Google rotated in that we could not get: 503, not 401.
-    async fn refusal_between_fetches(&self, kid: &str) -> Refusal {
+    async fn refusal_between_fetches(&self) -> Refusal {
         if !self.last_failed.load(Ordering::Acquire) && self.has_fresh_keys().await {
-            Refusal::NotAValidToken(format!("no published key matches key id {kid}"))
+            Refusal::NotAValidToken(NO_MATCHING_KEY)
         } else {
             Refusal::KeysUnavailable("the last key fetch failed or has not finished".to_owned())
         }
@@ -539,7 +575,7 @@ pub(crate) mod tests {
         KEYS.get_or_init(generate_keys)
     }
 
-    fn admins() -> Vec<AllowedIdentity> {
+    pub fn admins() -> Vec<AllowedIdentity> {
         vec![AllowedIdentity {
             uid: ADMIN_UID.to_owned(),
             email: ADMIN_EMAIL.to_owned(),
@@ -614,10 +650,28 @@ pub(crate) mod tests {
 
     #[test]
     fn the_configured_admin_is_admitted() {
-        let uid = verifier()
+        let verified = verifier()
             .check(&token_for(ADMIN_UID), &key())
             .expect("the admin must get in");
-        assert_eq!(uid, ADMIN_UID);
+        assert_eq!(verified.uid, ADMIN_UID);
+    }
+
+    #[test]
+    fn the_verified_expiry_is_the_tokens_exp() {
+        let exp = chrono::Utc::now().timestamp() + 1234;
+        let verified = verifier()
+            .check(&signed_claims(serde_json::json!({"exp": exp})), &key())
+            .expect("the admin must get in");
+        assert_eq!(verified.expires_at.unix_timestamp(), exp);
+    }
+
+    #[test]
+    fn an_unrepresentable_expiry_is_not_a_valid_token() {
+        let far = 253_402_300_800_i64; // 10000-01-01T00:00:00Z
+        assert!(matches!(
+            verifier().check(&signed_claims(serde_json::json!({"exp": far})), &key()),
+            Err(Refusal::NotAValidToken(_))
+        ));
     }
 
     /// The test this whole module exists for.
@@ -761,7 +815,7 @@ pub(crate) mod tests {
         );
         assert!(matches!(
             verifier().check(&stale, &key()),
-            Err(Refusal::NotAValidToken(_))
+            Err(Refusal::Expired)
         ));
     }
 
@@ -883,7 +937,8 @@ pub(crate) mod tests {
             verifier
                 .verify_identity(&token_for(ADMIN_UID))
                 .await
-                .unwrap(),
+                .unwrap()
+                .uid,
             ADMIN_UID
         );
     }
@@ -941,7 +996,7 @@ pub(crate) mod tests {
         let token = signed_claims(serde_json::json!({"iat": now - 100, "exp": now - 1}));
         assert!(matches!(
             verifier().check(&token, &key()),
-            Err(Refusal::NotAValidToken(_))
+            Err(Refusal::Expired)
         ));
     }
 
@@ -965,6 +1020,45 @@ pub(crate) mod tests {
                 .await,
             Err(Refusal::NotAValidToken(_))
         ));
+    }
+
+    #[test]
+    fn a_token_expiring_this_second_is_expired() {
+        // `exp` is the current second or, if the clock ticks meanwhile, the
+        // previous one: expired either way.
+        let now = chrono::Utc::now().timestamp();
+        let token = signed_claims(serde_json::json!({"iat": now - 100, "exp": now}));
+        assert!(matches!(
+            verifier().check(&token, &key()),
+            Err(Refusal::Expired)
+        ));
+    }
+
+    #[tokio::test]
+    async fn refusals_carry_nothing_from_the_token() {
+        use base64::Engine as _;
+        const SENTINEL: &str = "SENTINEL-c2f1";
+        let b64 = |v: serde_json::Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
+        };
+        let bad_header = format!(
+            "{}.{}.sig",
+            b64(serde_json::json!({"alg": SENTINEL, "kid": SENTINEL})),
+            b64(serde_json::json!({}))
+        );
+        let bad_claims = signed_claims(serde_json::json!({"aud": SENTINEL, "exp": SENTINEL}));
+        let (url, _) = key_server(Stub::Keys).await;
+        let fetching = fetching(&url, FETCH_DEADLINE);
+
+        for refusal in [
+            verifier().verify_identity(&bad_header).await,
+            verifier().check(&bad_claims, &key()),
+            fetching.verify_identity(&token_with_kid(SENTINEL)).await,
+        ] {
+            let refusal = refusal.expect_err("refused");
+            assert!(matches!(refusal, Refusal::NotAValidToken(_)), "{refusal:?}");
+            assert!(!format!("{refusal:?}").contains(SENTINEL), "{refusal:?}");
+        }
     }
 
     /// What the stub key server answers.
@@ -1071,7 +1165,8 @@ pub(crate) mod tests {
             verifier
                 .verify_identity(&token_for(ADMIN_UID))
                 .await
-                .unwrap(),
+                .unwrap()
+                .uid,
             ADMIN_UID
         );
         assert_eq!(
@@ -1112,7 +1207,8 @@ pub(crate) mod tests {
             verifier
                 .verify_identity(&token_for(ADMIN_UID))
                 .await
-                .unwrap(),
+                .unwrap()
+                .uid,
             ADMIN_UID,
             "the cached key still serves"
         );
@@ -1131,7 +1227,8 @@ pub(crate) mod tests {
             verifier
                 .verify_identity(&token_for(ADMIN_UID))
                 .await
-                .unwrap(),
+                .unwrap()
+                .uid,
             ADMIN_UID
         );
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
@@ -1189,7 +1286,8 @@ pub(crate) mod tests {
             verifier
                 .verify_identity(&token_for(ADMIN_UID))
                 .await
-                .unwrap(),
+                .unwrap()
+                .uid,
             ADMIN_UID
         );
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
@@ -1221,7 +1319,7 @@ pub(crate) mod tests {
         assert!(
             verifier
                 .check(&padded, &key())
-                .is_ok_and(|uid| uid == ADMIN_UID),
+                .is_ok_and(|identity| identity.uid == ADMIN_UID),
             "without the guard this token verifies"
         );
         assert!(matches!(

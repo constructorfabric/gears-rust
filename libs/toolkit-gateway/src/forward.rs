@@ -2,21 +2,26 @@
 //!
 //! [`Forwarder::forward`] matches the inbound request path against the registry,
 //! forwards the request to the owning gear's endpoint via a
-//! [`toolkit_http::HttpClient`], and returns the upstream response. The
-//! `Authorization: Bearer <jwt>` header is propagated as-is for per-hop
-//! re-validation (ADR-0008); hop-by-hop headers are dropped, and platform-plane
-//! (`x-toolkit-internal-token`) and client-supplied `x-forwarded-*` / `x-real-ip` headers are
-//! stripped so an external caller cannot spoof the system plane or the
-//! forwarding chain.
+//! [`toolkit_http::HttpClient`], and returns the upstream response. On a
+//! tenant-authenticated request (a [`SecurityContext`] with a bearer in the
+//! request extensions) every incoming `Authorization` value is replaced by one
+//! sensitive `Authorization: Bearer` with the context's effective bearer (the
+//! access token when the resolver returned one), for per-hop re-validation
+//! (ADR-0008); other traffic keeps its `Authorization` as-is. Hop-by-hop
+//! headers are dropped, and platform-plane (`x-toolkit-internal-token`) and
+//! client-supplied `x-forwarded-*` / `x-real-ip` headers are stripped so an
+//! external caller cannot spoof the system plane or the forwarding chain.
 
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
-use http::{HeaderMap, HeaderName, Method, StatusCode};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use secrecy::{ExposeSecret as _, SecretString};
 use toolkit_canonical_errors::{ForeignPassthrough, Problem};
 use toolkit_http::{HttpClient, HttpError, HttpResponse, RequestBuilder};
+use toolkit_security::SecurityContext;
 use toolkit_security::constants::INTERNAL_TOKEN_HEADER;
 
 use crate::registry::{ProxyRegistry, RouteMatch};
@@ -67,6 +72,13 @@ impl Forwarder {
         let method = req.method().clone();
         let url = build_target_url(&target, req.uri());
         let headers = req.headers().clone();
+        let Ok(effective_bearer) = effective_bearer(&req) else {
+            tracing::error!("authenticated bearer cannot form an Authorization header");
+            return problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the authenticated credential cannot be forwarded".to_owned(),
+            );
+        };
 
         let body = match axum::body::to_bytes(req.into_body(), MAX_PROXY_BODY_BYTES).await {
             Ok(body) => body,
@@ -79,7 +91,12 @@ impl Forwarder {
                 format!("method '{method}' is not supported by the gateway proxy"),
             );
         };
-        let builder = apply_request_headers(builder, &headers).body_bytes(body);
+        let builder = match effective_bearer {
+            Some(bearer) => apply_request_headers_except_authorization(builder, &headers)
+                .bearer_auth(bearer.expose_secret()),
+            None => apply_request_headers(builder, &headers),
+        }
+        .body_bytes(body);
 
         match builder.send().await {
             Ok(resp) => upstream_to_response(resp),
@@ -128,11 +145,60 @@ fn build_target_url(target: &RouteMatch, uri: &http::Uri) -> String {
     url
 }
 
+/// The bearer to forward for a tenant-authenticated request: the bearer of the
+/// [`SecurityContext`] the authentication middleware attached. `None` for
+/// anonymous and auth-disabled traffic, whose headers are forwarded unchanged.
+///
+/// Fails closed unless the receiving hop's own parser
+/// ([`toolkit_http_middleware::extract_bearer_http`]) reads the header back as
+/// exactly these bytes: an empty, whitespace-bearing or non-ASCII token is never
+/// sent or trimmed into a different credential. The caller then answers `500`
+/// and forwards nothing, not even the presented credential.
+fn effective_bearer(req: &Request) -> Result<Option<SecretString>, Unforwardable> {
+    let Some(bearer) = req
+        .extensions()
+        .get::<SecurityContext>()
+        .and_then(SecurityContext::bearer_token)
+    else {
+        return Ok(None);
+    };
+    let bearer = bearer.expose_secret();
+    let header = HeaderValue::try_from(format!("Bearer {bearer}")).map_err(|_| Unforwardable)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(http::header::AUTHORIZATION, header);
+    let parsed =
+        toolkit_http_middleware::extract_bearer_http(&headers).map_err(|_| Unforwardable)?;
+    if parsed.expose_secret() != bearer {
+        return Err(Unforwardable);
+    }
+    Ok(Some(parsed))
+}
+
+/// The authenticated bearer cannot be carried in an `Authorization` header.
+struct Unforwardable;
+
 /// Copy inbound headers onto the outbound request, dropping hop-by-hop headers.
 /// `Authorization` is preserved for per-hop re-validation.
-fn apply_request_headers(mut builder: RequestBuilder, headers: &HeaderMap) -> RequestBuilder {
+fn apply_request_headers(builder: RequestBuilder, headers: &HeaderMap) -> RequestBuilder {
+    copy_request_headers(builder, headers, false)
+}
+
+/// Like [`apply_request_headers`], but drops every `Authorization` value: the
+/// caller attaches the effective bearer itself.
+fn apply_request_headers_except_authorization(
+    builder: RequestBuilder,
+    headers: &HeaderMap,
+) -> RequestBuilder {
+    copy_request_headers(builder, headers, true)
+}
+
+fn copy_request_headers(
+    mut builder: RequestBuilder,
+    headers: &HeaderMap,
+    drop_authorization: bool,
+) -> RequestBuilder {
     for (name, value) in headers {
-        if strip_from_request(name) {
+        if strip_from_request(name) || (drop_authorization && name == http::header::AUTHORIZATION) {
             continue;
         }
         if let Ok(value) = value.to_str() {
@@ -292,6 +358,117 @@ mod tests {
         let client = HttpClient::new().expect("client builds");
         let forwarder = Forwarder::new(Arc::clone(&registry), client);
         (registry, forwarder)
+    }
+
+    /// An upstream that records the `Authorization` values of every request.
+    async fn recording_upstream() -> (String, Arc<std::sync::Mutex<Vec<Vec<String>>>>) {
+        let seen: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Arc::default();
+        let record = Arc::clone(&seen);
+        let app = axum::Router::new().fallback(move |headers: HeaderMap| {
+            let record = Arc::clone(&record);
+            async move {
+                let values = headers
+                    .get_all(http::header::AUTHORIZATION)
+                    .iter()
+                    .map(|v| v.to_str().expect("ascii").to_owned())
+                    .collect();
+                record.lock().expect("record").push(values);
+                StatusCode::OK
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn presenting(values: &[&str]) -> Request {
+        let mut builder = Request::builder().method(Method::GET).uri("/p/v1/x");
+        for value in values {
+            builder = builder.header(http::header::AUTHORIZATION, *value);
+        }
+        builder.body(Body::empty()).expect("request builds")
+    }
+
+    fn authenticated_with(bearer: &str) -> toolkit_security::SecurityContext {
+        toolkit_security::SecurityContext::builder()
+            .subject_id(uuid::Uuid::from_u128(1))
+            .subject_tenant_id(uuid::Uuid::from_u128(2))
+            .bearer_token(bearer.to_owned())
+            .build()
+            .expect("context builds")
+    }
+
+    #[tokio::test]
+    async fn an_authenticated_request_forwards_exactly_the_effective_bearer() {
+        let (url, seen) = recording_upstream().await;
+        let (_registry, forwarder) = forwarder_with_route(&url);
+        let mut req = presenting(&["Bearer presented-api-key", "Bearer second-value"]);
+        req.extensions_mut()
+            .insert(authenticated_with("exchanged-access-token"));
+
+        let response = forwarder.forward(req).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![vec!["Bearer exchanged-access-token".to_owned()]]
+        );
+    }
+
+    #[tokio::test]
+    async fn anonymous_traffic_keeps_its_authorization() {
+        let (url, seen) = recording_upstream().await;
+        let (_registry, forwarder) = forwarder_with_route(&url);
+        let mut anonymous = presenting(&["Bearer presented"]);
+        anonymous
+            .extensions_mut()
+            .insert(toolkit_security::SecurityContext::anonymous());
+
+        forwarder.forward(presenting(&["Bearer presented"])).await;
+        forwarder.forward(anonymous).await;
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                vec!["Bearer presented".to_owned()],
+                vec!["Bearer presented".to_owned()]
+            ]
+        );
+    }
+
+    /// A bearer the receiving hop would not parse back unchanged is refused before anything
+    /// is sent.
+    #[tokio::test]
+    async fn an_unforwardable_bearer_fails_closed() {
+        let (url, seen) = recording_upstream().await;
+        let (_registry, forwarder) = forwarder_with_route(&url);
+        for bearer in [
+            "bad\nbearer",
+            "",
+            " ",
+            " leading",
+            "trailing ",
+            "  both  ",
+            "embedded space",
+            "embedded\ttab",
+            "n\u{f6}n-ascii",
+        ] {
+            let mut req = presenting(&["Bearer presented"]);
+            req.extensions_mut().insert(authenticated_with(bearer));
+
+            let response = forwarder.forward(req).await;
+
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "case {:?}",
+                bearer.len()
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty(), "nothing is forwarded");
     }
 
     #[tokio::test]

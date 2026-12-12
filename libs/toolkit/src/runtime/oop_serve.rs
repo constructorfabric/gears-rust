@@ -176,6 +176,11 @@ pub struct OopServeOptions {
     pub advertise_uri: String,
     /// Address the main HTTP server binds to (gear routes + probes).
     pub listen_addr: std::net::SocketAddr,
+    /// A listener the caller already bound, served instead of binding
+    /// `listen_addr`, so no other process can take the port in between.
+    /// `listen_addr` keeps the requested address for the `advertise_uri` port
+    /// rewrite and becomes the listener's address once serving.
+    pub listener: Option<std::net::TcpListener>,
     /// Optional separate address for probe endpoints (sidecar port). When set,
     /// probes are served here *and* on the main listener.
     pub probe_bind_addr: Option<std::net::SocketAddr>,
@@ -228,6 +233,7 @@ impl OopServeOptions {
             version: None,
             advertise_uri,
             listen_addr,
+            listener: None,
             probe_bind_addr: None,
             drain_timeout: Duration::from_secs(30),
             heartbeat_interval: Duration::from_secs(5),
@@ -239,6 +245,16 @@ impl OopServeOptions {
             auth_disabled: false,
             labels: BTreeMap::new(),
         }
+    }
+
+    /// Serve on `listener`, already bound by the caller, instead of binding
+    /// `listen_addr`. The port rewrite of `advertise_uri` applies as for a
+    /// host-bound socket: an advertised port equal to the requested one (`0`,
+    /// say) becomes the listener's port.
+    #[must_use]
+    pub fn with_listener(mut self, listener: std::net::TcpListener) -> Self {
+        self.listener = Some(listener);
+        self
     }
 
     /// Development only: see [`Self::auth_disabled`].
@@ -331,6 +347,7 @@ impl std::fmt::Debug for OopServeOptions {
             .field("version", &self.version)
             .field("advertise_uri", &self.advertise_uri)
             .field("listen_addr", &self.listen_addr)
+            .field("listener", &self.listener.is_some())
             .field("probe_bind_addr", &self.probe_bind_addr)
             .field("drain_timeout", &self.drain_timeout)
             .field("heartbeat_interval", &self.heartbeat_interval)
@@ -935,7 +952,13 @@ impl OopHttpServer {
         let drain_guard = DrainGuard::new(Arc::clone(&readiness));
         let mut options = options;
 
-        let listener = tokio::net::TcpListener::bind(options.listen_addr).await?;
+        let listener = match options.listener.take() {
+            Some(listener) => {
+                listener.set_nonblocking(true)?;
+                tokio::net::TcpListener::from_std(listener)?
+            }
+            None => tokio::net::TcpListener::bind(options.listen_addr).await?,
+        };
         let bound = listener.local_addr()?;
         let configured_port = options.listen_addr.port();
         if bound.port() != configured_port {

@@ -2,8 +2,9 @@
 
 use std::sync::{Arc, OnceLock};
 
+use anyhow::Context as _;
 use async_trait::async_trait;
-use authn_resolver_sdk::{AuthNResolverPluginClient, AuthNResolverPluginSpecV1};
+use authn_resolver_sdk::{AuthNResolverPluginBackend, AuthNResolverPluginSpecV1};
 use toolkit::Gear;
 use toolkit::context::GearCtx;
 use toolkit::gts::PluginV1;
@@ -29,7 +30,7 @@ const INSTANCE_SEGMENT: &str = "cf.builtin.static_authn_resolver.plugin.v1";
 )]
 #[derive(Default)]
 pub struct StaticAuthNPlugin {
-    service: OnceLock<Arc<dyn AuthNResolverPluginClient>>,
+    service: OnceLock<Arc<dyn AuthNResolverPluginBackend>>,
 }
 
 impl StaticAuthNPlugin {
@@ -50,8 +51,10 @@ impl StaticAuthNPlugin {
 #[async_trait]
 impl Gear for StaticAuthNPlugin {
     async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
-        // Load configuration
-        let cfg: StaticAuthNPluginConfig = ctx.config_expanded_or_default()?;
+        // No fallback to `accept_all`: a missing section or `mode` fails here.
+        let cfg: StaticAuthNPluginConfig = ctx
+            .config_expanded()
+            .context("the static AuthN plugin needs a configuration with an explicit `mode`")?;
         if matches!(cfg.mode, crate::config::AuthNMode::AcceptAll) {
             tracing::warn!(
                 "Static AuthN plugin is running in `accept_all` mode - \
@@ -68,7 +71,7 @@ impl Gear for StaticAuthNPlugin {
             "Loaded plugin configuration"
         );
 
-        let service: Arc<dyn AuthNResolverPluginClient> = Arc::new(Service::from_config(&cfg));
+        let service: Arc<dyn AuthNResolverPluginBackend> = Arc::new(Service::from_config(&cfg));
         self.service
             .set(Arc::clone(&service))
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;

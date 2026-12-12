@@ -19,7 +19,7 @@ workspace = true
 
 [dependencies]
 # Local dependencies
-authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.47", path = "../../authn-resolver-sdk" }
+authn-resolver-sdk = { workspace = true }
 # Publishes through the consumed platform API (local or resolving REST client).
 types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.7.1", path = "../../../types-registry/types-registry-sdk", features = ["rest-client"] }
 
@@ -27,6 +27,7 @@ types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.7.1
 toolkit = { workspace = true }
 toolkit-macros = { workspace = true }
 toolkit-security = { workspace = true }
+toolkit-canonical-errors = { workspace = true }
 
 # Async runtime
 async-trait = { workspace = true }

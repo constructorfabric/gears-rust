@@ -24,7 +24,7 @@ use crate::config::GateConfig;
 use crate::domain::gate::ports::{GatePort, Unavailable};
 use crate::domain::gate::pricing_map::{CatalogAnswer, LineCatalogRequest};
 use arc_swap::ArcSwap;
-use authn_resolver_sdk::AuthNResolverClient;
+use authn_resolver_sdk::AuthNResolverApi;
 use authority::commercial_authority;
 use authority::{CommercialAuthority, DeadlineAuthority};
 use bss_pricing_sdk::read::PricingReadV1;
@@ -343,7 +343,7 @@ impl GatePorts {
     /// here.
     ///
     /// # Errors
-    /// `gate.commercial_identities` is configured but no `AuthNResolverClient` is published;
+    /// `gate.commercial_identities` is configured but no `AuthNResolverApi` is published;
     /// with the feature, a missing, unreadable or invalid fixture.
     pub fn from_hub(
         hub: &toolkit::ClientHub,
@@ -355,7 +355,10 @@ impl GatePorts {
             if identities.is_empty() {
                 None
             } else {
-                hub.get::<dyn AuthNResolverClient>().ok()
+                // Taken eagerly at init (an exception to authn-resolver DESIGN §3.4): a missing
+                // resolver refuses startup rather than leave a configured seller unprovisioned;
+                // `deps` wires the local resolver before this gear's `init`.
+                hub.get::<dyn AuthNResolverApi>().ok()
             },
             identities,
         )?;

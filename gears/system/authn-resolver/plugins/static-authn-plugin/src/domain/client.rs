@@ -1,32 +1,37 @@
 // Updated: 2026-04-07 by Constructor Tech
 //! Client implementation for the static `AuthN` resolver plugin.
 //!
-//! Implements `AuthNResolverPluginClient` using the domain service.
+//! Implements `AuthNResolverPluginBackend` using the domain service.
 
 use async_trait::async_trait;
 use authn_resolver_sdk::{
-    AuthNResolverError, AuthNResolverPluginClient, AuthenticationResult, ClientCredentialsRequest,
+    AuthNResolverPluginBackend, AuthenticationOutcome, AuthenticationRequest,
+    ClientCredentialsOutcome, ClientCredentialsRequest,
 };
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_security::PlatformSecurityContext;
 
 use super::service::Service;
 
 #[async_trait]
-impl AuthNResolverPluginClient for Service {
+impl AuthNResolverPluginBackend for Service {
     async fn authenticate(
         &self,
-        bearer_token: &str,
-    ) -> Result<AuthenticationResult, AuthNResolverError> {
-        self.authenticate(bearer_token)
-            .ok_or_else(|| AuthNResolverError::Unauthorized("invalid token".to_owned()))
+        _ctx: PlatformSecurityContext,
+        req: AuthenticationRequest,
+    ) -> Result<AuthenticationOutcome, CanonicalError> {
+        Ok(Service::authenticate(
+            self,
+            req.bearer_token.expose_secret(),
+        ))
     }
 
     async fn exchange_client_credentials(
         &self,
-        request: &ClientCredentialsRequest,
-    ) -> Result<AuthenticationResult, AuthNResolverError> {
-        self.exchange_client_credentials(request).ok_or_else(|| {
-            AuthNResolverError::TokenAcquisitionFailed("invalid client credentials".to_owned())
-        })
+        _ctx: PlatformSecurityContext,
+        req: ClientCredentialsRequest,
+    ) -> Result<ClientCredentialsOutcome, CanonicalError> {
+        Ok(Service::exchange_client_credentials(self, &req))
     }
 }
 

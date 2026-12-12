@@ -25,9 +25,14 @@
 //! - Other categories (Internal, Unavailable, Unauthenticated, ...) map
 //!   directly via the canonical category mapping.
 
-use toolkit_canonical_errors::{CanonicalError, Problem, ProblemCategory};
+use toolkit_canonical_errors::{CanonicalError, Problem, ProblemCategory, resource_error};
 
 use crate::runtime::transport_error::TransportError;
+
+/// GTS-typed error scope for a contract call whose transport deadline elapsed
+/// before the provider answered (the caller's own deadline, not the provider's).
+#[resource_error(gts_id!("cf.core.contract.transport.v1~"))]
+struct TransportDeadlineError;
 
 impl From<TransportError> for CanonicalError {
     fn from(err: TransportError) -> Self {
@@ -57,9 +62,13 @@ impl From<TransportError> for CanonicalError {
                 .with_retry_after_seconds(retry_after.as_secs().max(1))
                 .with_detail("circuit breaker open: recent calls to the provider failed")
                 .create(),
-            TransportError::Timeout(d) => {
-                CanonicalError::internal(format!("timeout after {d:?}")).create()
-            }
+            // The caller's transport deadline elapsed before the provider
+            // answered: say what happened rather than report an internal fault.
+            // Retry and breaker classification stay on `TransportError` itself.
+            TransportError::Timeout(d) => TransportDeadlineError::deadline_exceeded(format!(
+                "no response from the provider within the {d:?} transport deadline"
+            ))
+            .create(),
             TransportError::Serialization(msg) => {
                 CanonicalError::internal(format!("serialization error: {msg}")).create()
             }
@@ -143,6 +152,13 @@ fn http_status_to_canonical(status: u16, body: &str) -> CanonicalError {
         403 => synth_to_canonical(ProblemCategory::PermissionDenied, preview),
         404 => synth_to_canonical(ProblemCategory::NotFound, preview),
         409 => synth_to_canonical(ProblemCategory::AlreadyExists, preview),
+        // A gateway in front of the provider could not reach it (502) or
+        // gave up waiting for it (504): the provider is unavailable, which a
+        // caller may retry or ride out, not an internal fault. The caller's
+        // own deadline is `TransportError::Timeout` (`DeadlineExceeded`).
+        502 | 504 => CanonicalError::service_unavailable()
+            .with_detail(format!("HTTP {status} from a gateway"))
+            .create(),
         503 => CanonicalError::service_unavailable().create(),
         s => CanonicalError::internal(format!("HTTP {s}: {preview}")).create(),
     }
@@ -174,112 +190,5 @@ fn grpc_code_to_canonical(code: tonic::Code, message: String) -> CanonicalError 
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn problem_not_found_preserves_category() {
-        let original = toolkit_canonical_errors::Problem::from_error(
-            &CanonicalError::try_from(synth_problem(ProblemCategory::NotFound, "missing")).unwrap(),
-        )
-        .unwrap();
-        let err: CanonicalError = TransportError::problem(original).into();
-        assert!(matches!(err, CanonicalError::NotFound { .. }));
-    }
-
-    #[test]
-    fn http_404_fallback_yields_not_found() {
-        let err: CanonicalError = TransportError::HttpStatus {
-            status: 404,
-            body: "missing".into(),
-            retry_after: None,
-        }
-        .into();
-        assert!(matches!(err, CanonicalError::NotFound { .. }));
-    }
-
-    #[test]
-    fn http_status_to_canonical_does_not_panic_on_multibyte_char_at_boundary() {
-        // 199 ASCII bytes + a 3-byte UTF-8 char straddling byte 200 — a raw
-        // `&body[..200]` slice would panic since byte 200 falls inside it.
-        let body = format!("{}€", "a".repeat(199));
-        assert_eq!(body.len(), 202);
-        let err: CanonicalError = TransportError::HttpStatus {
-            status: 403,
-            body,
-            retry_after: None,
-        }
-        .into();
-        assert!(matches!(err, CanonicalError::PermissionDenied { .. }));
-    }
-
-    #[test]
-    fn overloaded_maps_to_service_unavailable_with_detail() {
-        // A locally-shed request (concurrency limiter) is surfaced as a
-        // retryable service-unavailable, with the shed named in the detail so
-        // operators can tell it apart from an upstream 503.
-        let err: CanonicalError = TransportError::Overloaded.into();
-        let problem = Problem::from_error(&err).expect("problem from overloaded");
-        assert_eq!(problem.status, Some(503));
-        assert!(
-            problem.detail.contains("concurrency limit reached"),
-            "detail names the shed: {}",
-            problem.detail
-        );
-    }
-
-    #[test]
-    fn http_403_fallback_yields_permission_denied() {
-        let err: CanonicalError = TransportError::HttpStatus {
-            status: 403,
-            body: "nope".into(),
-            retry_after: None,
-        }
-        .into();
-        assert!(matches!(err, CanonicalError::PermissionDenied { .. }));
-    }
-
-    #[test]
-    fn http_409_fallback_yields_already_exists() {
-        let err: CanonicalError = TransportError::HttpStatus {
-            status: 409,
-            body: "dup".into(),
-            retry_after: None,
-        }
-        .into();
-        assert!(matches!(err, CanonicalError::AlreadyExists { .. }));
-    }
-
-    #[cfg(feature = "grpc-client")]
-    #[test]
-    fn grpc_not_found_preserves_category() {
-        let err: CanonicalError = TransportError::Grpc {
-            code: tonic::Code::NotFound,
-            message: "missing".into(),
-        }
-        .into();
-        assert!(matches!(err, CanonicalError::NotFound { .. }));
-    }
-
-    #[cfg(feature = "grpc-client")]
-    #[test]
-    fn grpc_already_exists_preserves_category() {
-        let err: CanonicalError = TransportError::Grpc {
-            code: tonic::Code::AlreadyExists,
-            message: "dup".into(),
-        }
-        .into();
-        assert!(matches!(err, CanonicalError::AlreadyExists { .. }));
-    }
-
-    #[cfg(feature = "grpc-client")]
-    #[test]
-    fn grpc_permission_denied_preserves_category() {
-        let err: CanonicalError = TransportError::Grpc {
-            code: tonic::Code::PermissionDenied,
-            message: "nope".into(),
-        }
-        .into();
-        assert!(matches!(err, CanonicalError::PermissionDenied { .. }));
-    }
-}
+#[path = "canonical_tests.rs"]
+mod tests;

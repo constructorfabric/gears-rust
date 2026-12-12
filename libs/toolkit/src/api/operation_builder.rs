@@ -16,7 +16,7 @@ use crate::api::api_dto;
 use axum::{Router, handler::Handler, routing::MethodRouter};
 use http::Method;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::time::Duration;
 use toolkit_canonical_errors::problem;
@@ -2297,6 +2297,32 @@ where
             .layer(axum::extract::DefaultBodyLimit::max(bytes));
         self.error_413(registry)
     }
+
+    /// Apply what `options` configure for `operation`: its body limit (see
+    /// [`Self::body_limit`]) and its extra Problem statuses (see
+    /// [`RestRouteOptions::problem_status`]), each documented as an
+    /// `application/problem+json` response referencing the shared `Problem`
+    /// schema. Called by the routes `#[toolkit::rest_contract]` generates.
+    pub fn route_options(
+        self,
+        operation: &str,
+        options: &RestRouteOptions,
+        registry: &dyn OpenApiRegistry,
+    ) -> Self {
+        let builder = match options.body_limit_for(operation) {
+            Some(bytes) => self.body_limit(bytes, registry),
+            None => self,
+        };
+        options
+            .problem_statuses_for(operation)
+            .fold(builder, |builder, status| {
+                builder.problem_response(
+                    registry,
+                    status,
+                    status.canonical_reason().unwrap_or("Error"),
+                )
+            })
+    }
 }
 
 /// Runtime options for the route registration that `#[toolkit::rest_contract]`
@@ -2308,6 +2334,7 @@ where
 #[derive(Debug, Clone, Default)]
 pub struct RestRouteOptions {
     body_limits: BTreeMap<String, usize>,
+    problem_statuses: BTreeMap<String, BTreeSet<u16>>,
 }
 
 impl RestRouteOptions {
@@ -2325,16 +2352,47 @@ impl RestRouteOptions {
         self.body_limits.get(operation).copied()
     }
 
+    /// Document `status` as an extra `application/problem+json` response of
+    /// `operation`, beyond [`OperationBuilder::standard_errors`] (for example
+    /// `415`/`422` from the JSON body extractor, or `501`/`503` the handler
+    /// returns). Documentation only: it does not change what the route
+    /// answers. Meant for `4xx`/`5xx` statuses; repeated statuses are kept once.
+    #[must_use]
+    pub fn problem_status(mut self, operation: &str, status: http::StatusCode) -> Self {
+        self.problem_statuses
+            .entry(operation.to_owned())
+            .or_default()
+            .insert(status.as_u16());
+        self
+    }
+
+    /// The extra Problem statuses configured for `operation`, ascending.
+    pub fn problem_statuses_for(
+        &self,
+        operation: &str,
+    ) -> impl Iterator<Item = http::StatusCode> + '_ {
+        self.problem_statuses
+            .get(operation)
+            .into_iter()
+            .flatten()
+            .filter_map(|status| http::StatusCode::from_u16(*status).ok())
+    }
+
     /// Check that every configured operation is in `known`: a typo would
-    /// otherwise silently leave a route without its limit.
+    /// otherwise silently leave a route without its limit or its documented
+    /// statuses.
     ///
     /// # Errors
     ///
     /// [`UnknownOperations`] naming every configured operation not in `known`.
     pub fn check_operations(&self, known: &[&str]) -> Result<(), UnknownOperations> {
-        let unknown: Vec<String> = self
+        let configured: BTreeSet<&String> = self
             .body_limits
             .keys()
+            .chain(self.problem_statuses.keys())
+            .collect();
+        let unknown: Vec<String> = configured
+            .into_iter()
             .filter(|op| !known.contains(&op.as_str()))
             .cloned()
             .collect();

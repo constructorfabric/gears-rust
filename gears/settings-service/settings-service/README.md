@@ -98,6 +98,14 @@ ordering edge: a gear that reads settings during *its* init names
 `settings-service` in its own `deps` and cannot close a cycle through a
 consumed gear.
 
+The authorization and AuthN resolvers are declared with
+`#[toolkit::consumes]`, which also makes each a readiness dependency. With the
+AuthN resolver in the same process, readiness is satisfied by the local
+provider, even when that resolver serves no REST (`rest.enabled: false`).
+Without one, the service is ready only once the directory resolves an
+`authn-resolver` endpoint; until then calls that authenticate fail with
+`ServiceUnavailable`.
+
 Capabilities are `db`, `rest` and `stateful`; the managed lifecycle runs three
 passes: the minute sweep that releases staged secrets nobody claimed, the
 minute refresh of the `settings_needs_review` gauge, and a daily audit

@@ -1402,7 +1402,7 @@ Idempotent for assistant messages: returns `204` whether or not a reaction exist
 | authn (platform) | Middleware (JWT/opaque token) | Extract `user_id` + `tenant_id` from request |
 | license_manager (platform) | Middleware | Check the tenant license feature (interim: platform base license feature, [ADR-0008](./ADR/0008-cpt-cf-mini-chat-adr-quota-policy-scope.md)); reject with 403 if absent |
 | authz_resolver (platform) | `AuthZResolverApi` via ClientHub (PolicyEnforcer) | Obtain authorization decisions + SQL-compilable constraints for chat operations |
-| authn_resolver (platform) | `AuthNResolverClient` via ClientHub | Exchange `client_credentials` for an S2S security context used for OAGW upstream/route provisioning at gear start |
+| authn_resolver (platform) | `AuthNResolverApi` via ClientHub, taken at first use in `start` and bound with `client_credentials` as `ServiceCredentials` | Exchange `client_credentials` for an S2S security context used for OAGW upstream/route provisioning at gear start and on each reconcile attempt (no refresh-and-retry on an OAGW `401`: the reconcile loop retries) |
 | types_registry (platform) | GTS plugin discovery | Resolve the model-policy plugin (`MiniChatModelPolicyPluginSpecV1`) and the audit plugin (`MiniChatAuditPluginSpecV1`) instances |
 | mini-chat-model-policy-plugin | `MiniChatModelPolicyPluginClientV1` | Policy snapshot (model catalog, kill switches), user limits, usage events (via the usage outbox handler) |
 | audit plugin | `MiniChatAuditPluginClientV1` | Receive audit events delivered by the `mini-chat.audit` outbox handler; bundled `static_audit` logs them ([ADR-0009](./ADR/0009-cpt-cf-mini-chat-adr-data-lifecycle-audit-scope.md)) |

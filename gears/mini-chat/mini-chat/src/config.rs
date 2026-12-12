@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 
-use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
 use crate::gear::DEFAULT_URL_PREFIX;
@@ -388,27 +387,10 @@ fn default_providers() -> HashMap<String, ProviderEntry> {
     m
 }
 
-/// `OAuth2` client credentials for authenticating OAGW provisioning calls.
-#[derive(Clone, Deserialize, toolkit_macros::ExpandVars)]
-#[serde(deny_unknown_fields)]
-pub struct ClientCredentialsConfig {
-    /// `OAuth2` client identifier. Supports `${VAR}` env expansion.
-    #[expand_vars]
-    pub client_id: String,
-    /// `OAuth2` client secret. Supports `${VAR}` env expansion.
-    /// Redacted in `Debug` output.
-    #[expand_vars]
-    pub client_secret: SecretString,
-}
-
-impl std::fmt::Debug for ClientCredentialsConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ClientCredentialsConfig")
-            .field("client_id", &self.client_id)
-            .field("client_secret", &"[REDACTED]")
-            .finish()
-    }
-}
+/// `OAuth2` client credentials for authenticating OAGW provisioning calls: the `AuthN` SDK's
+/// section, with the same keys (`client_id`, `client_secret`, both `${VAR}`-expanded; the
+/// secret redacted in `Debug`) and the same blank-value validation.
+pub use authn_resolver_sdk::ClientCredentialsConfig;
 
 /// SSE streaming tuning parameters.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -493,28 +475,6 @@ impl Default for MiniChatConfig {
             thumbnail: ThumbnailConfig::default(),
             knowledge_search: KnowledgeSearchConfig::default(),
         }
-    }
-}
-
-impl Default for ClientCredentialsConfig {
-    fn default() -> Self {
-        Self {
-            client_id: String::new(),
-            client_secret: SecretString::from(String::new()),
-        }
-    }
-}
-
-impl ClientCredentialsConfig {
-    /// Validate that S2S credentials are configured.
-    pub fn validate(&self) -> Result<(), String> {
-        if self.client_id.trim().is_empty() {
-            return Err("client_credentials client_id must not be empty".to_owned());
-        }
-        if self.client_secret.expose_secret().trim().is_empty() {
-            return Err("client_credentials client_secret must not be empty".to_owned());
-        }
-        Ok(())
     }
 }
 

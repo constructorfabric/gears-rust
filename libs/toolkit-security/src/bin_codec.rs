@@ -1,19 +1,46 @@
 use crate::SecurityContext;
 use postcard::Error as PostcardError;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
 
 /// Format version, written as the first byte of every encoded blob.
 ///
 /// [`decode_bin`] accepts this version and no other, so producer and consumer
 /// must agree exactly — there is no backward-compatible read path.
 ///
-/// **Bump this whenever [`SecurityContext`]'s serialized field list changes.**
-/// postcard is positional and carries no field names, so adding, removing or
-/// reordering a field silently changes the layout: an older decoder would then
-/// read the new bytes as whatever its own field order says, rather than
-/// rejecting them. The version byte is the only thing that turns that into a
-/// clean `UnsupportedVersion` error, and nothing derives it automatically.
+/// The payload is a private v1 DTO ([`SecCtxV1`]), not [`SecurityContext`]
+/// itself, so adding a field to the context does not change these bytes: the
+/// v1 layout is pinned by golden blobs taken from the code that introduced it
+/// (`tests/fixtures/secctx_bin_v1/`). Fields the DTO does not carry — the
+/// bearer token and `expires_at` — do not cross this codec.
+///
+/// **Bump this whenever the DTO's field list changes.** postcard is positional
+/// and carries no field names, so adding, removing or reordering a field
+/// silently changes the layout: an older decoder would then read the new bytes
+/// as whatever its own field order says, rather than rejecting them. The
+/// version byte is the only thing that turns that into a clean
+/// `UnsupportedVersion` error, and nothing derives it automatically.
 pub const SECCTX_BIN_VERSION: u8 = 1;
+
+/// The v1 payload, field for field in wire order. Borrowed for encoding.
+#[derive(Serialize)]
+struct SecCtxV1Ref<'a> {
+    subject_id: Uuid,
+    subject_type: Option<&'a str>,
+    subject_tenant_id: Uuid,
+    token_scopes: &'a [String],
+}
+
+/// The v1 payload, owned for decoding. Same field order as [`SecCtxV1Ref`].
+#[derive(Deserialize)]
+struct SecCtxV1 {
+    subject_id: Uuid,
+    subject_type: Option<String>,
+    subject_tenant_id: Uuid,
+    #[serde(default)]
+    token_scopes: Vec<String>,
+}
 
 /// Why a [`SecurityContext`] could not be encoded.
 #[derive(Debug, Error)]
@@ -49,7 +76,12 @@ pub fn encode_bin(ctx: &SecurityContext) -> Result<Vec<u8>, SecCtxEncodeError> {
     let mut buf = Vec::with_capacity(64);
     buf.push(SECCTX_BIN_VERSION);
 
-    let payload = postcard::to_allocvec(ctx)?;
+    let payload = postcard::to_allocvec(&SecCtxV1Ref {
+        subject_id: ctx.subject_id(),
+        subject_type: ctx.subject_type(),
+        subject_tenant_id: ctx.subject_tenant_id(),
+        token_scopes: ctx.token_scopes(),
+    })?;
     buf.extend_from_slice(&payload);
 
     Ok(buf)
@@ -88,7 +120,12 @@ pub fn decode_bin(bytes: &[u8]) -> Result<SecurityContext, SecCtxDecodeError> {
 
     let payload = &bytes[1..];
 
-    let ctx: SecurityContext = postcard::from_bytes(payload)?;
+    let v1: SecCtxV1 = postcard::from_bytes(payload)?;
 
-    Ok(ctx)
+    Ok(SecurityContext::from_wire_parts(
+        v1.subject_id,
+        v1.subject_type,
+        v1.subject_tenant_id,
+        v1.token_scopes,
+    ))
 }

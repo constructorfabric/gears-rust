@@ -205,6 +205,37 @@ where
     RetryIf::start(strategy, action, retryable).await
 }
 
+/// Send a request that must not be repeated once it may have reached the
+/// `IdP` (the token POST): only a failure to connect is retried
+/// ([`is_retryable_transport`]), so one call issues at most one token. Any
+/// response is returned as is, a `429` or `5xx` included.
+///
+/// # Errors
+///
+/// The last transport error.
+pub async fn send_retrying_unsent<F, Fut>(
+    policy: &RetryPolicyConfig,
+    send: F,
+) -> Result<IdpResponse, HttpError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<IdpResponse, HttpError>>,
+{
+    let jitter_on = policy.jitter;
+    let strategy = ExponentialBackoff::from_millis(policy.backoff_base_ms)
+        .factor(policy.backoff_factor)
+        .max_delay(policy.max_backoff)
+        .map(move |computed| {
+            if jitter_on {
+                jitter(computed)
+            } else {
+                computed
+            }
+        })
+        .take(policy.max_retries as usize);
+    RetryIf::start(strategy, send, is_retryable_transport).await
+}
+
 fn parse_retry_after_delay(raw: &str, now: SystemTime, max_backoff: Duration) -> Option<Duration> {
     if let Ok(secs) = raw.parse::<u64>() {
         return Some(Duration::from_secs(secs).min(max_backoff));
@@ -327,7 +358,8 @@ mod tests {
             ))
             .build()
             .expect("client should build");
-        let client = crate::infra::idp_http::IdpHttpClient::new(http, Duration::from_secs(5));
+        let client =
+            crate::infra::idp_http::IdpHttpClient::new(http.clone(), http, Duration::from_secs(5));
 
         let error = client
             .get(&url::Url::parse("https://idp.example.com/").expect("URL should parse"))

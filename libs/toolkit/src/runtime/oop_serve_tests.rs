@@ -364,6 +364,7 @@ async fn e2e_startup_readiness_transition_and_graceful_shutdown() {
         version: Some("1.0.0".to_owned()),
         advertise_uri: format!("http://{addr}"),
         listen_addr: addr,
+        listener: None,
         probe_bind_addr: None,
         drain_timeout: Duration::from_secs(5),
         heartbeat_interval: Duration::from_secs(30),
@@ -456,6 +457,7 @@ async fn attach_forwards_configured_labels_to_directory_registration() {
         version: None,
         advertise_uri: format!("http://{addr}"),
         listen_addr: addr,
+        listener: None,
         probe_bind_addr: None,
         drain_timeout: Duration::from_secs(5),
         heartbeat_interval: Duration::from_secs(30),
@@ -516,6 +518,7 @@ async fn ephemeral_listen_port_updates_advertise_uri() {
         version: None,
         advertise_uri: "http://127.0.0.1:0".to_owned(),
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        listener: None,
         probe_bind_addr: None,
         drain_timeout: Duration::from_secs(5),
         heartbeat_interval: Duration::from_secs(30),
@@ -551,6 +554,66 @@ async fn ephemeral_listen_port_updates_advertise_uri() {
     assert!(result.is_ok(), "server shutdown should succeed: {result:?}");
 }
 
+/// A caller-bound listener is served as is, with no bind in between. An
+/// advertised port equal to the requested one is rewritten to the listener's;
+/// any other (a load balancer's) is kept.
+#[tokio::test]
+async fn a_caller_bound_listener_is_served() {
+    for (requested, advertised, expected) in [
+        ("127.0.0.1:0", "http://127.0.0.1:0", None),
+        (
+            "127.0.0.1:0",
+            "http://lb.example:8443",
+            Some("http://lb.example:8443"),
+        ),
+    ] {
+        let readiness = readiness(Vec::<String>::new());
+        let cancel = CancellationToken::new();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+        let held = listener.local_addr().expect("an address");
+        let options = OopServeOptions::new(
+            "held-gear".to_owned(),
+            "i-1".to_owned(),
+            advertised.to_owned(),
+            requested.parse().unwrap(),
+            Arc::new(E2eDirectory::default()),
+        )
+        .with_listener(listener);
+
+        let server = super::OopHttpServer::start(readiness, options, cancel.clone())
+            .await
+            .expect("server should serve the held listener");
+
+        assert_eq!(server.options().listen_addr, held);
+        let expected = expected.map_or_else(|| format!("http://{held}/"), str::to_owned);
+        assert_eq!(
+            url::Url::parse(&server.options().advertise_uri).unwrap(),
+            url::Url::parse(&expected).unwrap(),
+            "{advertised}"
+        );
+        let mut stream = tokio::net::TcpStream::connect(held)
+            .await
+            .expect("the held port answers");
+        tokio::io::AsyncWriteExt::write_all(
+            &mut stream,
+            b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("a request");
+        let mut response = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut stream, &mut response)
+            .await
+            .expect("a response");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), server.join())
+            .await
+            .expect("server should shut down promptly after cancel");
+        assert!(result.is_ok(), "server shutdown should succeed: {result:?}");
+    }
+}
+
 #[tokio::test]
 async fn user_advertise_uri_is_not_overwritten_by_ephemeral_bind_port() {
     let readiness = readiness(Vec::<String>::new());
@@ -562,6 +625,7 @@ async fn user_advertise_uri_is_not_overwritten_by_ephemeral_bind_port() {
         version: None,
         advertise_uri: "http://load-balancer.example.com:8080".to_owned(),
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        listener: None,
         probe_bind_addr: None,
         drain_timeout: Duration::from_secs(5),
         heartbeat_interval: Duration::from_secs(30),
@@ -609,6 +673,7 @@ async fn gear_handler_receives_connect_info_through_fallback() {
         version: None,
         advertise_uri: format!("http://{addr}"),
         listen_addr: addr,
+        listener: None,
         probe_bind_addr: None,
         drain_timeout: Duration::from_secs(5),
         heartbeat_interval: Duration::from_secs(30),

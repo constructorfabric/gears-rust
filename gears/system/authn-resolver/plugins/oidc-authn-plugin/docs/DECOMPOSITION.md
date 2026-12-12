@@ -72,7 +72,7 @@ This DECOMPOSITION breaks the OIDC AuthN Resolver Plugin into six features that 
   - [x] `p2` - `cpt-cf-authn-plugin-component-config-validation`
 
 - **API**:
-  - In-process plugin registration contract only (`AuthNResolverPluginClient`)
+  - In-process plugin registration contract only (`AuthNResolverPluginBackend`)
 
 - **Sequences**:
   - None
@@ -126,14 +126,14 @@ This DECOMPOSITION breaks the OIDC AuthN Resolver Plugin into six features that 
 
 - **Domain Model Entities**:
   - `AuthenticationResult`
-  - `AuthNResolverError`
+  - `Rejection` / `CanonicalError`
   - `JwtClaims`
 
 - **Design Components**:
   - [x] `p2` - `cpt-cf-authn-plugin-component-token-validator`
 
 - **API**:
-  - `authenticate(bearer_token) -> Result<AuthenticationResult, AuthNResolverError>`
+  - `authenticate(ctx, AuthenticationRequest) -> Result<AuthenticationOutcome, CanonicalError>`
 
 - **Sequences**:
   - `cpt-cf-authn-plugin-seq-middleware-flow`
@@ -302,7 +302,7 @@ This DECOMPOSITION breaks the OIDC AuthN Resolver Plugin into six features that 
   - [x] `p2` - `cpt-cf-authn-plugin-component-token-client-s2s`
 
 - **API**:
-  - `exchange_client_credentials(request) -> Result<AuthenticationResult, AuthNResolverError>`
+  - `exchange_client_credentials(ctx, ClientCredentialsRequest) -> Result<ClientCredentialsOutcome, CanonicalError>`
 
 - **Sequences**:
   - `cpt-cf-authn-plugin-seq-s2s-exchange`

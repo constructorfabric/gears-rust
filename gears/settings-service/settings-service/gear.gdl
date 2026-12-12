@@ -6,16 +6,20 @@ gdl_version = "1.0"
 #
 # Projected from #[toolkit::gear]: id, runtime_caps (db, rest, stateful),
 # colocated_deps (types-registry, credstore), lifecycle; the authz-resolver
-# edge from #[toolkit::consumes].
+# and authn-resolver edges from #[toolkit::consumes].
 
 
+AUTHN_SDK = cargo(crate_name = "cf-gears-authn-resolver-sdk", lib = "authn_resolver_sdk", path = "../../system/authn-resolver/authn-resolver-sdk", features = ["rest-client"])
 AUTHZ_SDK = cargo(crate_name = "cf-gears-authz-resolver-sdk", lib = "authz_resolver_sdk", path = "../../system/authz-resolver/authz-resolver-sdk", features = ["rest-client"])
 
 gear(
     deps = ["credstore", "types-registry"],
-    # The authorization resolver is consumed, not linked: local when co-located,
-    # REST with the platform token otherwise.
-    consumes = [consume(contract = "AuthZResolverApi", rust = "authz_resolver_sdk::AuthZResolverApi", sdk = AUTHZ_SDK)],
+    # The authorization and authentication resolvers are consumed, not linked:
+    # local when co-located, REST with the platform token otherwise.
+    consumes = [
+        consume(contract = "AuthZResolverApi", rust = "authz_resolver_sdk::AuthZResolverApi", sdk = AUTHZ_SDK),
+        consume(contract = "AuthNResolverApi", rust = "authn_resolver_sdk::AuthNResolverApi", sdk = AUTHN_SDK),
+    ],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/settings-service/settings-service"),
     maturity = "preview",
     implementation = "in-progress",

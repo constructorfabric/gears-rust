@@ -9,7 +9,8 @@ The `cf-gears-authn-resolver` gear provides:
 - **Plugin discovery** — Finds AuthN plugins via GTS types-registry
 - **Vendor-based selection** — Selects plugin by vendor and priority
 - **Token validation routing** — Delegates bearer token authentication to the active plugin
-- **ClientHub integration** — Registers `AuthNResolverClient` for inter-gear use
+- **ClientHub integration** — Registers `AuthNResolverApi` (and a `DynBearerAuthenticator` over it) for inter-gear use
+- **Remote AuthN role** — With `rest.enabled: true`, serves the contract over REST for consumers in other processes
 
 This is a **main gear** — it contains no authentication logic itself. All operations are delegated to the active plugin (e.g., `cf-gears-static-authn-plugin` for development, or a custom OIDC/JWT implementation).
 
@@ -19,13 +20,13 @@ This is a **main gear** — it contains no authentication logic itself. All oper
 API Gateway (middleware)
     │
     ▼
-AuthNResolverClient  (SDK trait, registered in ClientHub)
+AuthNResolverApi  (SDK contract, registered in ClientHub)
     │
     ▼
 authn-resolver gateway  (this crate — discovers & routes)
     │
     ▼
-AuthNResolverPluginClient  (SDK trait, scoped by GTS instance ID)
+AuthNResolverPluginBackend  (SDK trait, scoped by GTS instance ID)
     │
     ▼
 Plugin implementation  (validates tokens, returns SecurityContext)
@@ -38,7 +39,7 @@ publication capability. None depends on the registry gear crate or declares it i
 
 - The resolver and plugins are application gears. `gts_publication(...)` declares the resolver's SDK
   schemas and the plugins' configured instances; runtime publication precedes application `init`.
-- Plugins build and bind their scoped `AuthNResolverPluginClient` in `init`, after admission.
+- Plugins build and bind their scoped `AuthNResolverPluginBackend` in `init`, after admission.
   Refusal or publication-budget expiry prevents application initialization.
 - First authentication lists the platform catalogue, retains locally bound clients and selects
   by vendor/lowest priority. Failures are uncached; legacy is never consulted.
@@ -48,26 +49,72 @@ publication capability. None depends on the registry gear crate or declares it i
 
 ## Usage
 
-The primary consumer is the API Gateway's authentication middleware:
+The primary consumer is the API Gateway's authentication middleware, which calls `AuthNResolverApi` directly. ToolKit
+middleware of other gears goes through the published `DynBearerAuthenticator`. A gear calling the contract directly:
 
 ```rust
-use authn_resolver_sdk::AuthNResolverClient;
+use authn_resolver_sdk::{AuthNResolverApi, AuthenticationRequest};
+use toolkit_security::PlatformSecurityContext;
 
-let authn = hub.get::<dyn AuthNResolverClient>()?;
-
-// Authenticate a bearer token
-let result = authn.authenticate("eyJhbGciOiJSUzI1NiIs...").await?;
-let security_context = result.security_context;
-// security_context contains: subject_id, subject_tenant_id, token_scopes, bearer_token
+let authn = hub.get::<dyn AuthNResolverApi>()?;
+let request = AuthenticationRequest::new(token);
+let presented = request.bearer_token.clone();
+let result = authn
+    .authenticate(PlatformSecurityContext::outbound_marker(), request)
+    .await? // the call failed: never a rejection, never anonymity
+    .into_result()?; // Rejected -> Unauthenticated
+let ctx = result.security_context(presented.as_secret())?;
 ```
+
+See the SDK README for outcomes, `fresh`, client credentials and the out-of-process client.
 
 ## Configuration
 
-The gear is configured via the server's YAML config. Plugin selection is automatic based on GTS registration. Use the `static-authn` feature flag to compile in the development plugin.
+```yaml
+gears:
+  authn-resolver:
+    config:
+      vendor: cf              # selects the plugin: this vendor, lowest priority
+      rest:
+        enabled: false        # true: the dedicated remote AuthN role (below)
+        max_body_bytes: 65536 # per request, both routes; at most 1 MiB; with REST
+                              # enabled at least 32801 (the largest accepted bearer
+                              # as the SDK clients encode it)
+```
+
+Plugin selection is automatic based on GTS registration. Use the `static-authn` feature flag to
+compile in the development plugin.
+
+## REST surface (remote AuthN role)
+
+With `rest.enabled: true` the gear serves, at internal visibility (a valid internal token, never
+a user bearer; both together are refused with `401 MIXED_CREDENTIALS`):
+
+| Route | Answers |
+|---|---|
+| `POST /authn-resolver/v1/authenticate` | `200` with `authenticated` or `rejected` |
+| `POST /authn-resolver/v1/exchange-client-credentials` | `200` with `issued` or `rejected` |
+
+A rejected token or rejected credentials is a `200 rejected`, not an error; so is a token above
+16 KiB or with a C0 control byte (`0x00`-`0x1F`), refused before the plugin. Failures are
+canonical Problems carrying no backend text: `400`, `401`, `413` (body over `max_body_bytes`),
+`415`, `422`, `501` (the plugin does not support the exchange), `503` (plugin or IdP
+unavailable, retryable), `500` (anything else, including an unusable plugin success). Every
+answer of the route handlers (`200` and their Problems) is `Cache-Control: no-store`; a `401`
+from the outer auth middleware carries no credentials and is not covered. The presented bearer
+is never echoed back.
+
+It also advertises itself in the directory under `authn-resolver`, so consumers without a local
+resolver reach it through `AuthNResolverApiRestResolvingClient`. With `rest.enabled: false` (the
+default, as for a resolver embedded in another host) it mounts no route and is not advertised.
+A `clients.provides` REST wiring of its own contract is refused at boot: the routes would call
+themselves.
 
 ## Writing a Plugin
 
-Implement the `AuthNResolverPluginClient` trait from `cf-gears-authn-resolver-sdk` and register it with a GTS instance ID derived from the `AuthNResolverPluginSpecV1` schema.
+Implement `AuthNResolverPluginBackend` from `cf-gears-authn-resolver-sdk` and register it with a GTS
+instance ID derived from the `AuthNResolverPluginSpecV1` schema; see the
+[SDK README](../authn-resolver-sdk/README.md#implementing-a-plugin).
 
 ## Testing
 

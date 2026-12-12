@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use authn_resolver_sdk::{AuthNResolverPluginClient, AuthNResolverPluginSpecV1};
+use authn_resolver_sdk::{AuthNResolverPluginBackend, AuthNResolverPluginSpecV1};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use toolkit::client_hub::{ClientHub, ClientScope};
@@ -38,7 +38,7 @@ fn instance_id() -> String {
 }
 
 fn bound(hub: &ClientHub) -> bool {
-    hub.try_get_scoped::<dyn AuthNResolverPluginClient>(&ClientScope::gts_id(&instance_id()))
+    hub.try_get_scoped::<dyn AuthNResolverPluginBackend>(&ClientScope::gts_id(&instance_id()))
         .is_some()
 }
 
@@ -82,6 +82,7 @@ fn with_runtime_secret() -> Value {
     json!({
         "vendor": "cf",
         "priority": 7,
+        "mode": "static_tokens",
         "s2s_credentials": [{
             "client_id": "svc",
             "client_secret": "${CF_GEARS_TEST_UNSET_STATIC_AUTHN_SECRET}"
@@ -118,7 +119,7 @@ async fn init_refuses_an_unexpanded_runtime_secret() {
 
 #[tokio::test]
 async fn init_binds_the_admitted_instance() {
-    let config = json!({ "vendor": "cf", "priority": 7 });
+    let config = json!({ "vendor": "cf", "priority": 7, "mode": "static_tokens" });
     let ctx = ctx(&config, Some(manifest(&config)));
 
     StaticAuthNPlugin::default().init(&ctx).await.expect("init");
@@ -130,7 +131,7 @@ async fn init_binds_the_admitted_instance() {
 /// binds nothing; it never publishes.
 #[tokio::test]
 async fn init_without_an_admitted_manifest_binds_nothing() {
-    let ctx = ctx(&json!({}), None);
+    let ctx = ctx(&json!({ "mode": "static_tokens" }), None);
 
     let err = StaticAuthNPlugin::default().init(&ctx).await.unwrap_err();
 
@@ -144,7 +145,7 @@ async fn init_without_an_admitted_manifest_binds_nothing() {
 /// A repeated `init` is refused.
 #[tokio::test]
 async fn a_second_init_is_refused() {
-    let config = json!({ "vendor": "cf" });
+    let config = json!({ "vendor": "cf", "mode": "static_tokens" });
     let gear = StaticAuthNPlugin::default();
     gear.init(&ctx(&config, Some(manifest(&config))))
         .await
@@ -156,4 +157,55 @@ async fn a_second_init_is_refused() {
         .unwrap_err();
 
     assert!(err.to_string().contains("already initialized"), "{err}");
+}
+
+/// No configuration section at all: `init` fails instead of accepting every token.
+#[tokio::test]
+async fn init_refuses_a_missing_section() {
+    struct NoConfig;
+    impl ConfigProvider for NoConfig {
+        fn get_gear_config(&self, _gear: &str) -> Option<&Value> {
+            None
+        }
+    }
+    let ctx = GearCtx::new(
+        "static-authn-plugin",
+        uuid::Uuid::new_v4(),
+        Arc::new(NoConfig),
+        Arc::new(ClientHub::new()),
+        CancellationToken::new(),
+    )
+    .with_gts_publication_manifest_for_test(Arc::new(manifest(&json!({}))));
+
+    let err = StaticAuthNPlugin::default().init(&ctx).await.unwrap_err();
+
+    assert!(format!("{err:#}").contains("explicit `mode`"), "{err:#}");
+    assert!(!bound(&ctx.client_hub()));
+}
+
+/// A section without `mode`: `init` fails, no `accept_all` fallback.
+#[tokio::test]
+async fn init_refuses_a_missing_mode() {
+    let config = json!({ "vendor": "cf", "priority": 7 });
+    let ctx = ctx(&config, Some(manifest(&config)));
+
+    let err = StaticAuthNPlugin::default().init(&ctx).await.unwrap_err();
+
+    assert!(format!("{err:#}").contains("explicit `mode`"), "{err:#}");
+    assert!(!bound(&ctx.client_hub()));
+}
+
+#[tokio::test]
+async fn init_accepts_each_explicit_mode() {
+    for mode in ["accept_all", "static_tokens"] {
+        let config = json!({ "vendor": "cf", "priority": 7, "mode": mode });
+        let ctx = ctx(&config, Some(manifest(&config)));
+
+        StaticAuthNPlugin::default()
+            .init(&ctx)
+            .await
+            .unwrap_or_else(|err| panic!("{mode}: {err:#}"));
+
+        assert!(bound(&ctx.client_hub()), "{mode}");
+    }
 }

@@ -30,7 +30,8 @@ grpc-client = [
 # the hub needs its own `gears.grpc-hub` config (listen and advertise address),
 # which a deployment of the REST-only binary does not have.
 grpc-server = ["grpc-client", "dep:grpc_hub", "dep:authn-resolver-sdk"]
-# OoP binary (api-contracts-oop): bootstrap + embedded authn stack. Add
+# OoP binary (api-contracts-oop): bootstrap + embedded authn stack over the
+# platform types registry (found in the directory, never embedded). Add
 # `grpc-server` to serve PaymentApi over gRPC as well.
 oop_module = [
     "dep:tokio",
@@ -39,7 +40,6 @@ oop_module = [
     "toolkit/bootstrap",
     "dep:authn-resolver",
     "dep:static-authn-plugin",
-    "dep:types-registry",
 ]
 # Kubernetes TokenReview platform-plane auth.
 k8s-auth = ["toolkit/k8s-auth", "grpc_hub?/k8s-auth"]
@@ -76,7 +76,7 @@ axum.workspace = true
 tonic = { workspace = true, features = ["transport"], optional = true }
 toolkit-transport-grpc = { workspace = true, optional = true }
 grpc_hub = { workspace = true, optional = true }
-authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.47", path = "../../../../gears/system/authn-resolver/authn-resolver-sdk", optional = true }
+authn-resolver-sdk = { workspace = true, optional = true, features = ["rest-client"] }
 
 # OoP-only, gated behind `oop_module`.
 tokio = { workspace = true, optional = true }
@@ -84,7 +84,6 @@ clap = { workspace = true, optional = true }
 mimalloc = { workspace = true, optional = true }
 authn-resolver = { package = "cf-gears-authn-resolver", path = "../../../../gears/system/authn-resolver/authn-resolver", optional = true }
 static-authn-plugin = { package = "cf-gears-static-authn-plugin", path = "../../../../gears/system/authn-resolver/plugins/static-authn-plugin", optional = true }
-types-registry = { package = "cf-gears-types-registry", path = "../../../../gears/system/types-registry/types-registry", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
@@ -96,3 +95,6 @@ mockall.workspace = true
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 toolkit = { workspace = true, features = ["test-support"] }
+# With `grpc-server`, the tests that boot `HostRuntime` put a local AuthN resolver in
+# the hub (see `tests/runtime_eventual_readiness.rs`).
+authn-resolver-sdk = { workspace = true, features = ["test-util"] }

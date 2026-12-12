@@ -1,99 +1,66 @@
 # AuthN Resolver
 
-Authentication resolution for Gears — validates bearer tokens and produces a `SecurityContext`.
+Authentication for Gears: turns a bearer token into a validated `SecurityContext`, and
+exchanges a gear's client credentials for a service context.
 
 ## Overview
 
-The authorization design that Gears operate on is described in [DESIGN.md](../../../docs/arch/authorization/DESIGN.md).
-The decision to split authentication and authorization into separate resolvers is documented in
-[ADR-0002](../../../docs/arch/authorization/ADR/0002-split-authn-authz-resolvers.md) and
-the minimalist interface choice in [ADR-0003](../../../docs/arch/authorization/ADR/0003-authn-resolver-minimalist-interface.md).
+The authorization design is in [DESIGN.md](../../../docs/arch/authorization/DESIGN.md).
+Splitting authentication and authorization into separate resolvers is
+[ADR-0002](../../../docs/arch/authorization/ADR/0002-split-authn-authz-resolvers.md); the
+minimalist interface is
+[ADR-0003](../../../docs/arch/authorization/ADR/0003-authn-resolver-minimalist-interface.md);
+per-hop validation in an out-of-process topology is
+[ADR-0008](../../../docs/arch/toolkit-oop/ADR/0008-cpt-cf-adr-two-plane-auth.md).
 
-The **authn_resolver** gear provides a single responsibility: convert a bearer token into a validated identity (`SecurityContext`). The resolver is a integration point — it discovers and delegates to a vendor-specific plugin via the types-registry. The actual token validation logic lives in the plugin.
+The resolver is an integration point: it selects a vendor plugin through the Types
+Registry and delegates to it. Token validation and credential exchange live in the
+plugin. Requirements are in [docs/PRD.md](docs/PRD.md), the design in
+[docs/DESIGN.md](docs/DESIGN.md).
+
+## Crates
+
+| Crate | What it holds |
+|---|---|
+| [`authn-resolver-sdk`](authn-resolver-sdk/) | The consumer contract `AuthNResolverApi` and the plugin contract `AuthNResolverPluginBackend`, the wire models, the REST client with the SDK cache, `ServiceCredentials`, the bearer adapter and test doubles. |
+| [`authn-resolver`](authn-resolver/) | The resolver gear: plugin selection, the in-process client and, in the remote AuthN role, the internal REST routes. |
+| [`plugins/static-authn-plugin`](plugins/static-authn-plugin/) | Config-based identities, for development and tests. |
+| [`plugins/oidc-authn-plugin`](plugins/oidc-authn-plugin/) | JWT validation against an OIDC provider, and client-credentials exchange at its token endpoint. |
+| [`plugins/firebase-authn-plugin`](plugins/firebase-authn-plugin/) | Firebase ID tokens. |
 
 ## Public API
 
-The gear registers [`AuthNResolverClient`](authn-resolver-sdk/src/api.rs) in ClientHub:
+`AuthNResolverApi` (in ClientHub):
 
-- `authenticate(bearer_token)` — Validate bearer token and return `AuthenticationResult`
+- `authenticate(ctx, AuthenticationRequest)` returns `AuthenticationOutcome`:
+  `Authenticated` with the identity, a cache policy and an optional exchanged
+  `access_token`, or `Rejected` with a reason.
+- `exchange_client_credentials(ctx, ClientCredentialsRequest)` returns
+  `ClientCredentialsOutcome`: `Issued` with the service identity and its access token, or
+  `Rejected`.
 
-### `AuthenticationResult`
+A rejection is an outcome; a `CanonicalError` means only that the call failed. Usage,
+the out-of-process client and its cache, `ServiceCredentials`, the bearer adapter and
+test doubles: [SDK README](authn-resolver-sdk/README.md). Configuration, the plugin
+catalogue and the REST surface: [resolver README](authn-resolver/README.md).
 
-Contains a `SecurityContext` with:
-- `subject_id` — Authenticated user/service identity
-- `subject_type` — Optional GTS type identifier
-- `subject_tenant_id` — Home tenant of the subject (required)
-- `token_scopes` — Permission scopes (`["*"]` for first-party apps)
-- `bearer_token` — Optionally preserved for downstream PDP forwarding
+## Topologies
 
-### Errors
-
-See [`error.rs`](authn-resolver-sdk/src/error.rs): `Unauthorized`, `NoPluginAvailable`, `ServiceUnavailable`, `Internal`
-
-## Plugin API
-
-Plugins implement [`AuthNResolverPluginClient`](authn-resolver-sdk/src/plugin_api.rs) and register via GTS.
-
-Gears include one plugin out of the box:
-- [`static_authn_plugin`](plugins/static-authn-plugin/) — Config-based plugin for development and testing
-
-## Configuration
-
-### AuthN Resolver Gear
-
-See [`config.rs`](authn-resolver/src/config.rs)
-
-```yaml
-gears:
-  authn_resolver:
-    vendor: "constructorfabric"  # Selects plugin by matching vendor
-```
-
-### Static AuthN Plugin
-
-See [`config.rs`](plugins/static-authn-plugin/src/config.rs)
-
-```yaml
-gears:
-  static_authn_plugin:
-    vendor: "constructorfabric"
-    priority: 100
-    mode: accept_all          # accept_all | static_tokens
-    default_identity:
-      subject_id: "00000000-0000-0000-0000-000000000001"
-      subject_tenant_id: "00000000-0000-0000-0000-000000000001"
-      token_scopes: ["*"]
-    tokens: []                # Used in static_tokens mode
-```
-
-**Modes:**
-- **`accept_all`** — Accepts any non-empty token, returns the default identity (development convenience)
-- **`static_tokens`** — Maps specific tokens to specific identities; returns `Unauthorized` on mismatch
-
-## Usage
-
-```rust
-// API Gateway middleware
-let authn = hub.get::<dyn AuthNResolverClient>()?;
-
-let result = authn.authenticate("Bearer abc123").await?;
-// result.security_context contains validated identity
-```
+- **In process.** A host that runs the resolver gear gets its local client from
+  ClientHub; every call reaches the plugin, which decides what it reuses.
+- **Remote.** A host without the resolver declares
+  `#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]`
+  and resolves the dedicated resolver (`rest.enabled: true`) through the directory; the
+  SDK caches results per the plugin's cache policy. `publish_bearer_authenticator`
+  makes that client the host's bearer authenticator. The e2e suite
+  [`testing/e2e/suites/authn_resolver`](../../../testing/e2e/suites/authn_resolver/)
+  runs this topology.
 
 ## Usage with API Gateway
 
-The API Gateway consumes `AuthNResolverClient` in its authentication middleware. When `auth_disabled: true` is set in the gateway config, a default `SecurityContext` is injected without calling the resolver (development convenience).
-
-## Implementation Phases
-
-### Phase 1: Core (Current)
-
-- Single `authenticate` API
-- Plugin discovery via types-registry
-- Static plugin with `accept_all` and `static_tokens` modes
-- ClientHub registration for in-process consumption
-
-### Phase 2: JWT/OIDC Plugin (Planned)
-
-- JWKS-based token validation
-- Standard OIDC claims mapping to `SecurityContext`
+The API Gateway consumes `AuthNResolverApi` directly
+(`#[toolkit::consumes(... from = "authn-resolver")]`) and authenticates every tenant
+request at the edge. Out-of-process gears re-validate the forwarded bearer through the
+bearer adapter (`DynBearerAuthenticator`). With `auth_disabled: true` in the gateway
+config a default `SecurityContext` is injected without calling the resolver (development
+only).

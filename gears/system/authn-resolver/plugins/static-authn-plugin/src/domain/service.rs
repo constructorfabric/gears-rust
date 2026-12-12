@@ -6,10 +6,13 @@ use std::fmt;
 
 use secrecy::{ExposeSecret, SecretString};
 use toolkit_macros::domain_model;
-use toolkit_security::SecurityContext;
 
 use crate::config::{AuthNMode, IdentityConfig, StaticAuthNPluginConfig};
-use authn_resolver_sdk::{AuthenticationResult, ClientCredentialsRequest};
+use authn_resolver_sdk::{
+    AuthenticationOutcome, AuthenticationResult, CachePolicy, ClientCredentialsOutcome,
+    ClientCredentialsRequest, ClientCredentialsResult, Rejection, RejectionReason,
+    WireSecurityContext,
+};
 
 /// Wraps a `SecretString` bearer token so it can be a `HashMap` key.
 ///
@@ -99,66 +102,76 @@ impl Service {
         }
     }
 
-    /// Authenticate a bearer token and return the identity.
+    /// Authenticate a bearer token.
     ///
-    /// Returns `None` if the token is not recognized (in `static_tokens` mode)
-    /// or empty.
+    /// `Rejected(invalid)` when the token is empty or (in `static_tokens`
+    /// mode) not configured. A success is never reusable (`NoStore`) and
+    /// carries no expiry.
     #[must_use]
-    pub fn authenticate(&self, bearer_token: &str) -> Option<AuthenticationResult> {
+    pub fn authenticate(&self, bearer_token: &str) -> AuthenticationOutcome {
         if bearer_token.is_empty() {
-            return None;
+            return rejected(RejectionReason::Invalid);
         }
-
         let identity = match &self.mode {
             AuthNMode::AcceptAll => &self.default_identity,
-            AuthNMode::StaticTokens => self.token_map.get(bearer_token)?,
+            AuthNMode::StaticTokens => match self.token_map.get(bearer_token) {
+                Some(identity) => identity,
+                None => return rejected(RejectionReason::Invalid),
+            },
         };
-
-        build_result(identity, Some(SecretString::from(bearer_token)))
+        AuthenticationOutcome::Authenticated(AuthenticationResult::new(
+            wire_identity(identity),
+            CachePolicy::NoStore,
+        ))
     }
 
-    /// Exchange client credentials for a `SecurityContext`.
+    /// Exchange client credentials.
     ///
-    /// Looks up `client_id` in the configured S2S credentials and verifies
-    /// the `client_secret`. Returns `None` if credentials are not found or
-    /// do not match.
+    /// Looks up `client_id` in the configured S2S credentials and compares the
+    /// `client_secret` in constant time; `Rejected(invalid_client)` when either
+    /// does not match. The configured `bearer_token`, if any, is the issued
+    /// access token.
     #[must_use]
     pub fn exchange_client_credentials(
         &self,
         request: &ClientCredentialsRequest,
-    ) -> Option<AuthenticationResult> {
-        let entry = self.s2s_credentials.get(&request.client_id)?;
-        if entry.client_secret.expose_secret() != request.client_secret.expose_secret() {
-            return None;
+    ) -> ClientCredentialsOutcome {
+        let Some(entry) = self.s2s_credentials.get(&request.client_id) else {
+            return ClientCredentialsOutcome::Rejected(Rejection::new(
+                RejectionReason::InvalidClient,
+            ));
+        };
+        if !toolkit_security::crypto::constant_time_eq(
+            entry.client_secret.expose_secret().as_bytes(),
+            request.client_secret.expose_secret().as_bytes(),
+        ) {
+            return ClientCredentialsOutcome::Rejected(Rejection::new(
+                RejectionReason::InvalidClient,
+            ));
         }
-        build_result(&entry.identity, entry.bearer_token.clone())
+        let mut result =
+            ClientCredentialsResult::new(wire_identity(&entry.identity), CachePolicy::NoStore);
+        if let Some(token) = &entry.bearer_token {
+            result = result.with_access_token(token.clone());
+        }
+        ClientCredentialsOutcome::Issued(result)
     }
 }
 
-fn build_result(
-    identity: &IdentityConfig,
-    bearer_token: Option<SecretString>,
-) -> Option<AuthenticationResult> {
-    let mut builder = SecurityContext::builder()
-        .subject_id(identity.subject_id)
-        .subject_tenant_id(identity.subject_tenant_id)
-        .token_scopes(identity.token_scopes.clone());
+fn rejected(reason: RejectionReason) -> AuthenticationOutcome {
+    AuthenticationOutcome::Rejected(Rejection::new(reason))
+}
 
-    if let Some(st) = &identity.subject_type {
-        builder = builder.subject_type(st);
+fn wire_identity(identity: &IdentityConfig) -> WireSecurityContext {
+    let wire = WireSecurityContext::new(
+        identity.subject_id,
+        identity.subject_tenant_id,
+        identity.token_scopes.clone(),
+    );
+    match &identity.subject_type {
+        Some(subject_type) => wire.with_subject_type(subject_type),
+        None => wire,
     }
-    if let Some(token) = bearer_token {
-        builder = builder.bearer_token(token);
-    }
-
-    let ctx = builder
-        .build()
-        .map_err(|e| tracing::error!("Failed to build SecurityContext from config: {e}"))
-        .ok()?;
-
-    Some(AuthenticationResult {
-        security_context: ctx,
-    })
 }
 
 #[cfg(test)]

@@ -112,9 +112,10 @@ impl<V: Timestamped + Clone> TtlCache<V> {
                 .min_by_key(|entry| entry.value().last_accessed)
                 .map(|entry| entry.key().clone())
         {
+            // The key is not logged: a cache key can carry a client id or a
+            // credential fingerprint.
             tracing::warn!(
                 max_entries = self.max_entries,
-                evicted_issuer = %oldest_key,
                 "{cache_label} cache at capacity, evicting least-recently-used entry"
             );
 

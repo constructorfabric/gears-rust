@@ -59,12 +59,13 @@ const BIND_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// operation is admitted before the producer is bound (readiness), and none after stop.
 ///
 /// `authn_resolver` is a dependency (D-194): a configured commercial identity must be able to
-/// authenticate at init, and the resolver publishes `AuthNResolverClient` in its own `init`, so
+/// authenticate at init, and the resolver publishes `AuthNResolverApi` in its own `init`, so
 /// without the edge the init order of the two gears would be arbitrary.
 ///
 /// Its GTS declarations — the permission catalog, the resource, error, reason and category types,
 /// the category instances (`entities`) and the event contract (the crate's collector) — are
 /// published by the runtime and admitted before any application `init`.
+#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
 #[toolkit::gear(
     name = "bss-orders",
     deps = [authz_resolver, authn_resolver, tenant_resolver, event_broker],

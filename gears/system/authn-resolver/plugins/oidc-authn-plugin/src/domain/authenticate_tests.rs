@@ -2,14 +2,16 @@ use std::sync::Arc;
 use toolkit_gts::gts_id;
 
 use async_trait::async_trait;
-use authn_resolver_sdk::ClientCredentialsRequest;
+use authn_resolver_sdk::{ClientCredentialsRequest, RejectionReason};
 use jsonwebtoken::jwk::JwkSet;
 use url::Url;
 
 use super::*;
 use crate::config::INSTANCE_SUFFIX;
 use crate::domain::metrics::test_harness::MetricsHarness;
-use crate::domain::ports::{ClientCredentialsExchanger, JwksProvider};
+use crate::domain::ports::{
+    ClientCredentialsExchanger, IssuedAccessToken, JwksProvider, TokenEndpointAnswer,
+};
 
 use crate::test_support::test_fixtures::{
     TEST_ISSUER, TEST_KID, future_exp, sign_jwt, test_jwk_json,
@@ -88,8 +90,35 @@ impl ClientCredentialsExchanger for DisabledTokenExchanger {
         &self,
         _request: &ClientCredentialsRequest,
         _issuer_trust: &IssuerTrustConfig,
-    ) -> Result<String, AuthNError> {
+    ) -> Result<TokenEndpointAnswer, AuthNError> {
         Err(AuthNError::TokenEndpointNotConfigured)
+    }
+}
+
+/// Answer `authenticate` through the backend contract.
+async fn backend_authenticate(
+    plugin: &OidcAuthNPlugin,
+    token: &str,
+) -> Result<AuthenticationOutcome, CanonicalError> {
+    AuthNResolverPluginBackend::authenticate(
+        plugin,
+        PlatformSecurityContext::outbound_marker(),
+        AuthenticationRequest::new(token),
+    )
+    .await
+}
+
+fn authenticated(outcome: Result<AuthenticationOutcome, CanonicalError>) -> AuthenticationResult {
+    match outcome {
+        Ok(AuthenticationOutcome::Authenticated(result)) => result,
+        other => panic!("expected Authenticated, got {other:?}"),
+    }
+}
+
+fn rejection(outcome: Result<AuthenticationOutcome, CanonicalError>) -> RejectionReason {
+    match outcome {
+        Ok(AuthenticationOutcome::Rejected(rejection)) => rejection.reason,
+        other => panic!("expected Rejected, got {other:?}"),
     }
 }
 
@@ -151,13 +180,7 @@ async fn test_opaque_token_rejected_without_network() {
 async fn test_authenticate_validates_with_jwks_provider() {
     let (plugin, _) = jwt_plugin_with_jwks_provider(StaticJwksProvider::available());
     let token = sign_valid_jwt();
-    let result =
-        <OidcAuthNPlugin as AuthNResolverPluginClient>::authenticate(&plugin, &token).await;
-
-    assert!(
-        result.is_ok(),
-        "provided JWKS should allow local JWT validation: {result:?}"
-    );
+    authenticated(backend_authenticate(&plugin, &token).await);
 }
 
 #[tokio::test]
@@ -165,15 +188,10 @@ async fn test_jwks_provider_unavailable_returns_service_unavailable() {
     let (plugin, harness) = jwt_plugin_with_jwks_provider(StaticJwksProvider::unavailable());
     let token = sign_valid_jwt();
 
-    let result =
-        <OidcAuthNPlugin as AuthNResolverPluginClient>::authenticate(&plugin, &token).await;
+    let result = backend_authenticate(&plugin, &token).await;
 
     assert!(
-        matches!(
-            result,
-            Err(AuthNResolverError::ServiceUnavailable(ref msg))
-            if msg == "identity provider unreachable"
-        ),
+        matches!(result, Err(CanonicalError::ServiceUnavailable { .. })),
         "cold cache with IdP unreachable should fail closed with ServiceUnavailable: {result:?}"
     );
 
@@ -189,8 +207,7 @@ async fn test_jwks_provider_unavailable_returns_service_unavailable() {
 async fn metrics_increment_for_successful_jwt_validation() {
     let (plugin, harness) = jwt_plugin_with_jwks_provider(StaticJwksProvider::available());
     let token = sign_valid_jwt();
-    let result =
-        <OidcAuthNPlugin as AuthNResolverPluginClient>::authenticate(&plugin, &token).await;
+    let result = backend_authenticate(&plugin, &token).await;
     assert!(result.is_ok(), "JWT path should succeed: {result:?}");
 
     harness.force_flush();
@@ -227,7 +244,7 @@ fn register_uses_canonical_instance_scope() {
         "registration scope should be canonical plugin instance ID"
     );
     assert!(
-        hub.try_get_scoped::<dyn AuthNResolverPluginClient>(&registered_scope)
+        hub.try_get_scoped::<dyn AuthNResolverPluginBackend>(&registered_scope)
             .is_some(),
         "registered scope should resolve a plugin client from ClientHub"
     );
@@ -353,16 +370,12 @@ async fn concurrent_authenticate_calls_all_succeed() {
         let p = Arc::clone(&plugin);
         let token = sign_valid_jwt();
         handles.push(tokio::spawn(async move {
-            <OidcAuthNPlugin as AuthNResolverPluginClient>::authenticate(p.as_ref(), &token).await
+            backend_authenticate(p.as_ref(), &token).await
         }));
     }
 
     for handle in handles {
-        let result = handle.await.expect("task should not panic");
-        assert!(
-            result.is_ok(),
-            "concurrent authentication should succeed: {result:?}"
-        );
+        authenticated(handle.await.expect("task should not panic"));
     }
 }
 
@@ -394,18 +407,532 @@ async fn es256_token_authenticates_with_ec_jwk() {
         &jsonwebtoken::EncodingKey::from_ec_der(&bytes),
     )
     .unwrap();
-    assert!(
-        <OidcAuthNPlugin as AuthNResolverPluginClient>::authenticate(&plugin, &token)
-            .await
-            .is_ok()
-    );
+    authenticated(backend_authenticate(&plugin, &token).await);
     let (message, signature) = token.rsplit_once('.').unwrap();
     let mut signature = URL_SAFE_NO_PAD.decode(signature).unwrap();
     signature[0] ^= 1;
     let tampered = format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature));
+    assert_eq!(
+        rejection(backend_authenticate(&plugin, &tampered).await),
+        RejectionReason::Invalid
+    );
+}
+
+// --- Inbound policy -------------------------------------------------------
+
+const SUBJECT: &str = "550e8400-e29b-41d4-a716-446655440000";
+const TENANT: &str = "550e8400-e29b-41d4-a716-446655440111";
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_secs()
+}
+
+fn jwt_expiring_at(exp: u64) -> String {
+    sign_jwt(
+        &serde_json::json!({ "sub": SUBJECT, "iss": TEST_ISSUER, "exp": exp, "tenant_id": TENANT }),
+        Some(TEST_KID),
+    )
+}
+
+fn plugin_with_result_ttl(ttl: Duration) -> OidcAuthNPlugin {
+    OidcAuthNPluginBuilder::new(
+        base_jwt_validation_config(),
+        test_issuer_trust(),
+        TEST_S2S_DEFAULT_SUBJECT_TYPE.to_owned(),
+    )
+    .authenticate_result_cache_ttl(ttl)
+    .build(
+        Arc::new(StaticJwksProvider::available()),
+        Arc::new(DisabledTokenExchanger),
+        MetricsHarness::new().metrics(),
+    )
+}
+
+fn max_age(cache: &CachePolicy) -> Duration {
+    match cache {
+        CachePolicy::MaxAge(age) => *age,
+        other => panic!("expected MaxAge, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_valid_jwt_is_reusable_for_30s_by_default_and_carries_its_expiry() {
+    let exp = now_secs() + 3600;
+    let result = authenticated(backend_authenticate(&make_plugin(), &jwt_expiring_at(exp)).await);
+
+    let age = max_age(&result.cache);
     assert!(
-        <OidcAuthNPlugin as AuthNResolverPluginClient>::authenticate(&plugin, &tampered)
-            .await
-            .is_err()
+        age <= Duration::from_secs(30) && age > Duration::from_secs(25),
+        "{age:?}"
+    );
+    assert_eq!(
+        result
+            .security_context
+            .expires_at
+            .map(UtcDateTime::unix_timestamp),
+        Some(i64::try_from(exp).unwrap())
+    );
+    assert!(
+        result.access_token.is_none(),
+        "inbound never returns a token"
+    );
+}
+
+#[tokio::test]
+async fn a_zero_result_ttl_answers_no_store() {
+    let plugin = plugin_with_result_ttl(Duration::ZERO);
+    let result =
+        authenticated(backend_authenticate(&plugin, &jwt_expiring_at(now_secs() + 3600)).await);
+    assert!(matches!(result.cache, CachePolicy::NoStore));
+}
+
+#[test]
+fn the_builder_caps_the_result_ttl_at_300s() {
+    let plugin = plugin_with_result_ttl(Duration::from_secs(3600));
+    assert_eq!(
+        plugin.authenticate_result_cache_ttl,
+        MAX_AUTHENTICATE_RESULT_CACHE_TTL
+    );
+}
+
+#[tokio::test]
+async fn reuse_never_outlives_the_jwt_exp() {
+    let plugin = plugin_with_result_ttl(Duration::from_secs(300));
+    let result =
+        authenticated(backend_authenticate(&plugin, &jwt_expiring_at(now_secs() + 20)).await);
+    assert!(max_age(&result.cache) <= Duration::from_secs(20));
+}
+
+#[tokio::test]
+async fn an_expired_jwt_is_rejected_as_expired() {
+    let reason =
+        rejection(backend_authenticate(&make_plugin(), &jwt_expiring_at(now_secs() - 3600)).await);
+    assert_eq!(reason, RejectionReason::Expired);
+}
+
+#[tokio::test]
+async fn a_jwt_expired_inside_the_skew_leeway_is_rejected_as_expired() {
+    for ttl in [Duration::ZERO, Duration::from_secs(30)] {
+        let plugin = plugin_with_result_ttl(ttl);
+        let reason =
+            rejection(backend_authenticate(&plugin, &jwt_expiring_at(now_secs() - 10)).await);
+        assert_eq!(reason, RejectionReason::Expired, "ttl {ttl:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_opaque_token_is_rejected_as_invalid() {
+    let reason = rejection(backend_authenticate(&make_plugin(), "opaque-no-dots").await);
+    assert_eq!(reason, RejectionReason::Invalid);
+}
+
+#[tokio::test]
+async fn an_unrepresentable_exp_is_rejected_as_invalid() {
+    let reason =
+        rejection(backend_authenticate(&make_plugin(), &jwt_expiring_at(300_000_000_000)).await);
+    assert_eq!(reason, RejectionReason::Invalid);
+}
+
+#[test]
+fn the_cache_policy_counts_from_the_start_of_validation() {
+    let now = UtcDateTime::from_unix_timestamp(1_000_000).unwrap();
+    let exp = now + time::Duration::hours(1);
+    let ten = Duration::from_secs(10);
+    assert!(matches!(
+        authenticate_cache_policy(Duration::from_secs(30), ten, exp, now),
+        Ok(CachePolicy::MaxAge(age)) if age == Duration::from_secs(20)
+    ));
+    assert!(matches!(
+        authenticate_cache_policy(Duration::from_secs(5), ten, exp, now),
+        Ok(CachePolicy::NoStore)
+    ));
+    assert!(matches!(
+        authenticate_cache_policy(Duration::ZERO, Duration::ZERO, exp, now),
+        Ok(CachePolicy::NoStore)
+    ));
+}
+
+/// C-2: the elapsed validation time is monotonic, so a wall clock set back
+/// during validation cannot stretch the reuse past the configured TTL; the
+/// JWT `exp` still caps it.
+#[test]
+fn the_cache_policy_never_exceeds_the_ttl_and_stops_at_exp() {
+    let now = UtcDateTime::from_unix_timestamp(1_000_000).unwrap();
+    let ttl = Duration::from_secs(30);
+    let one = Duration::from_secs(1);
+    assert!(matches!(
+        authenticate_cache_policy(ttl, one, now + time::Duration::hours(1), now),
+        Ok(CachePolicy::MaxAge(age)) if age == Duration::from_secs(29)
+    ));
+    assert!(matches!(
+        authenticate_cache_policy(ttl, one, now + time::Duration::seconds(7), now),
+        Ok(CachePolicy::MaxAge(age)) if age == Duration::from_secs(7)
+    ));
+    assert!(
+        matches!(
+            authenticate_cache_policy(ttl, one, now, now),
+            Err(AuthNError::TokenExpired)
+        ),
+        "at exp the token is no longer authenticated"
+    );
+}
+
+#[test]
+fn an_exchanged_token_lives_until_the_earlier_of_exp_and_expires_in() {
+    let wall = UtcDateTime::from_unix_timestamp(1_000_000).unwrap();
+    let now = Instant::now();
+    let exp = wall + time::Duration::hours(1);
+
+    let (at, left) =
+        exchange_lifetime(exp, Some(Duration::from_secs(600)), now, now, wall).unwrap();
+    assert_eq!(
+        (at, left),
+        (wall + time::Duration::minutes(10), Duration::from_secs(600))
+    );
+
+    let (at, left) =
+        exchange_lifetime(exp, Some(Duration::from_secs(7200)), now, now, wall).unwrap();
+    assert_eq!((at, left), (exp, Duration::from_secs(3600)));
+
+    let (at, left) = exchange_lifetime(exp, None, now, now, wall).unwrap();
+    assert_eq!((at, left), (exp, Duration::from_secs(3600)));
+
+    assert!(matches!(
+        exchange_lifetime(exp, Some(Duration::ZERO), now, now, wall),
+        Err(AuthNError::TokenExpired)
+    ));
+    assert!(matches!(
+        exchange_lifetime(wall, None, now, now, wall),
+        Err(AuthNError::TokenExpired)
+    ));
+}
+
+/// `expires_in` counts from the request: the time the answer took is
+/// already spent, and an answer slower than its lifetime is expired.
+#[test]
+fn an_exchanged_token_loses_the_time_its_answer_took() {
+    let wall = UtcDateTime::from_unix_timestamp(1_000_000).unwrap();
+    let requested_at = Instant::now();
+    let exp = wall + time::Duration::hours(1);
+    let expires_in = Some(Duration::from_secs(600));
+
+    let now = requested_at + Duration::from_secs(100);
+    let (at, left) = exchange_lifetime(exp, expires_in, requested_at, now, wall).unwrap();
+    assert_eq!(
+        (at, left),
+        (
+            wall + time::Duration::seconds(500),
+            Duration::from_secs(500)
+        )
+    );
+
+    for elapsed in [600, 601] {
+        let now = requested_at + Duration::from_secs(elapsed);
+        assert!(
+            matches!(
+                exchange_lifetime(exp, expires_in, requested_at, now, wall),
+                Err(AuthNError::TokenExpired)
+            ),
+            "{elapsed}s"
+        );
+    }
+}
+
+// --- S2S exchange ---------------------------------------------------------
+
+/// A token endpoint answering from a script, counting its calls.
+#[derive(Default)]
+struct ScriptedExchanger {
+    calls: std::sync::atomic::AtomicUsize,
+    answers: std::sync::Mutex<Vec<Result<TokenEndpointAnswer, AuthNError>>>,
+}
+
+impl ScriptedExchanger {
+    fn new(answers: Vec<Result<TokenEndpointAnswer, AuthNError>>) -> Arc<Self> {
+        Arc::new(Self {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            answers: std::sync::Mutex::new(answers.into_iter().rev().collect()),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl ClientCredentialsExchanger for ScriptedExchanger {
+    async fn exchange(
+        &self,
+        _request: &ClientCredentialsRequest,
+        _issuer_trust: &IssuerTrustConfig,
+    ) -> Result<TokenEndpointAnswer, AuthNError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.answers
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("an unscripted token request")
+    }
+}
+
+fn token_answer(token: String, expires_in: Option<u64>) -> TokenEndpointAnswer {
+    TokenEndpointAnswer::Issued(IssuedAccessToken {
+        access_token: token.into(),
+        expires_in: expires_in.map(Duration::from_secs),
+        requested_at: Instant::now(),
+    })
+}
+
+fn s2s_jwt(claims: &serde_json::Value) -> String {
+    let mut base = serde_json::json!({
+        "sub": SUBJECT, "iss": TEST_ISSUER, "exp": now_secs() + 3600, "tenant_id": TENANT,
+    });
+    base.as_object_mut()
+        .unwrap()
+        .extend(claims.as_object().unwrap().clone());
+    sign_jwt(&base, Some(TEST_KID))
+}
+
+fn s2s_plugin(exchanger: Arc<ScriptedExchanger>) -> OidcAuthNPlugin {
+    s2s_plugin_with(exchanger, ClaimMapperOptions::default())
+}
+
+fn s2s_plugin_with(
+    exchanger: Arc<ScriptedExchanger>,
+    options: ClaimMapperOptions,
+) -> OidcAuthNPlugin {
+    OidcAuthNPluginBuilder::new(
+        base_jwt_validation_config(),
+        test_issuer_trust(),
+        TEST_S2S_DEFAULT_SUBJECT_TYPE.to_owned(),
+    )
+    .claim_mapper_options(options)
+    .build(
+        Arc::new(StaticJwksProvider::available()),
+        exchanger,
+        MetricsHarness::new().metrics(),
+    )
+}
+
+async fn exchange(
+    plugin: &OidcAuthNPlugin,
+    request: ClientCredentialsRequest,
+) -> Result<ClientCredentialsOutcome, CanonicalError> {
+    AuthNResolverPluginBackend::exchange_client_credentials(
+        plugin,
+        PlatformSecurityContext::outbound_marker(),
+        request,
+    )
+    .await
+}
+
+fn issued(outcome: Result<ClientCredentialsOutcome, CanonicalError>) -> ClientCredentialsResult {
+    match outcome {
+        Ok(ClientCredentialsOutcome::Issued(result)) => result,
+        other => panic!("expected Issued, got {other:?}"),
+    }
+}
+
+fn credentials() -> ClientCredentialsRequest {
+    ClientCredentialsRequest::new("svc", "secret")
+}
+
+#[tokio::test]
+async fn an_issued_token_is_validated_returned_and_reused() {
+    let token = s2s_jwt(&serde_json::json!({}));
+    let exchanger = ScriptedExchanger::new(vec![Ok(token_answer(token.clone(), Some(600)))]);
+    let plugin = s2s_plugin(Arc::clone(&exchanger));
+
+    let first = issued(exchange(&plugin, credentials()).await);
+    let second = issued(exchange(&plugin, credentials()).await);
+
+    assert!(
+        first.access_token.as_ref().unwrap().expose_secret() == token,
+        "the credential is the expected one"
+    );
+    assert_eq!(
+        first.security_context.subject_type.as_deref(),
+        Some(TEST_S2S_DEFAULT_SUBJECT_TYPE)
+    );
+    let expires_at = first.security_context.expires_at.expect("expiry");
+    let ten_minutes = UtcDateTime::now() + time::Duration::minutes(10);
+    assert!(expires_at <= ten_minutes, "expires_in is earlier than exp");
+    assert!(
+        max_age(&second.cache) <= Duration::from_secs(300),
+        "the cache ttl caps reuse"
+    );
+    assert_eq!(
+        exchanger.calls(),
+        1,
+        "the second call is served from the cache"
+    );
+}
+
+#[tokio::test]
+async fn the_same_invalid_jwt_is_rejected_inbound_and_internal_when_issued() {
+    let bad = sign_jwt(
+        &serde_json::json!({ "sub": "not-a-uuid", "iss": TEST_ISSUER, "exp": now_secs() + 3600, "tenant_id": TENANT }),
+        Some(TEST_KID),
+    );
+    let exchanger = ScriptedExchanger::new(vec![Ok(token_answer(bad.clone(), None))]);
+    let plugin = s2s_plugin(exchanger);
+
+    assert_eq!(
+        rejection(backend_authenticate(&plugin, &bad).await),
+        RejectionReason::Invalid
+    );
+    assert!(matches!(
+        exchange(&plugin, credentials()).await,
+        Err(CanonicalError::Internal { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_token_issued_expired_inside_the_leeway_is_internal_and_not_cached() {
+    let expired = s2s_jwt(&serde_json::json!({ "exp": now_secs() - 10 }));
+    let good = s2s_jwt(&serde_json::json!({}));
+    let exchanger = ScriptedExchanger::new(vec![
+        Ok(token_answer(expired, None)),
+        Ok(token_answer(good.clone(), None)),
+    ]);
+    let plugin = s2s_plugin(Arc::clone(&exchanger));
+
+    assert!(matches!(
+        exchange(&plugin, credentials()).await,
+        Err(CanonicalError::Internal { .. })
+    ));
+    let next = issued(exchange(&plugin, credentials()).await);
+    assert!(
+        next.access_token.unwrap().expose_secret() == good,
+        "the credential is the expected one"
+    );
+    assert_eq!(exchanger.calls(), 2);
+}
+
+#[tokio::test]
+async fn an_unrepresentable_exp_is_internal_and_the_next_issuance_succeeds() {
+    let far = s2s_jwt(&serde_json::json!({ "exp": 300_000_000_000_u64 }));
+    let good = s2s_jwt(&serde_json::json!({}));
+    let exchanger = ScriptedExchanger::new(vec![
+        Ok(token_answer(far, None)),
+        Ok(token_answer(good, None)),
+    ]);
+    let plugin = s2s_plugin(exchanger);
+
+    assert!(matches!(
+        exchange(&plugin, credentials()).await,
+        Err(CanonicalError::Internal { .. })
+    ));
+    issued(exchange(&plugin, credentials()).await);
+}
+
+#[tokio::test]
+async fn a_nil_identity_is_never_cached_and_the_corrected_one_is_issued() {
+    let nil = "00000000-0000-0000-0000-000000000000";
+    for claims in [
+        serde_json::json!({ "sub": nil }),
+        serde_json::json!({ "tenant_id": nil }),
+    ] {
+        let unusable = s2s_jwt(&claims);
+        let good = s2s_jwt(&serde_json::json!({}));
+        let exchanger = ScriptedExchanger::new(vec![
+            Ok(token_answer(unusable.clone(), Some(600))),
+            Ok(token_answer(good.clone(), Some(600))),
+        ]);
+        let plugin = s2s_plugin(Arc::clone(&exchanger));
+
+        assert!(
+            matches!(
+                exchange(&plugin, credentials()).await,
+                Err(CanonicalError::Internal { .. })
+            ),
+            "{claims}"
+        );
+        let next = issued(exchange(&plugin, credentials()).await);
+
+        assert!(
+            next.access_token.unwrap().expose_secret() == good,
+            "the credential is the expected one"
+        );
+        assert_eq!(exchanger.calls(), 2, "{claims}: the IdP is asked again");
+        assert_eq!(
+            rejection(backend_authenticate(&plugin, &unusable).await),
+            RejectionReason::Invalid,
+            "{claims}: inbound refuses it too"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_token_endpoint_rejection_is_answered_as_rejected() {
+    let exchanger = ScriptedExchanger::new(vec![Ok(TokenEndpointAnswer::Rejected(
+        RejectionReason::InvalidClient,
+    ))]);
+    let plugin = s2s_plugin(exchanger);
+
+    let outcome = exchange(&plugin, credentials()).await;
+
+    assert!(matches!(
+        outcome,
+        Ok(ClientCredentialsOutcome::Rejected(rejection)) if rejection.reason == RejectionReason::InvalidClient
+    ));
+}
+
+#[tokio::test]
+async fn an_unreachable_token_endpoint_is_service_unavailable() {
+    let exchanger = ScriptedExchanger::new(vec![Err(AuthNError::IdpUnreachable)]);
+    let plugin = s2s_plugin(exchanger);
+    assert!(matches!(
+        exchange(&plugin, credentials()).await,
+        Err(CanonicalError::ServiceUnavailable { .. })
+    ));
+}
+
+#[tokio::test]
+async fn first_party_scopes_match_on_both_hops_whatever_was_requested() {
+    let options = ClaimMapperOptions {
+        required_claims: vec![],
+        first_party_clients: vec!["svc".to_owned()],
+    };
+    let token = s2s_jwt(&serde_json::json!({ "azp": "svc", "scope": "orders.read" }));
+    let exchanger = ScriptedExchanger::new(vec![Ok(token_answer(token.clone(), None))]);
+    let plugin = s2s_plugin_with(exchanger, options);
+
+    let scoped = credentials().with_scopes(Some(
+        authn_resolver_sdk::ScopeSet::new(["orders.read"]).unwrap(),
+    ));
+    let via_exchange = issued(exchange(&plugin, scoped).await);
+    let inbound = authenticated(backend_authenticate(&plugin, &token).await);
+
+    assert_eq!(
+        via_exchange.security_context.token_scopes,
+        vec!["*".to_owned()]
+    );
+    assert_eq!(
+        inbound.security_context.token_scopes,
+        via_exchange.security_context.token_scopes
+    );
+}
+
+#[tokio::test]
+async fn third_party_scopes_come_from_the_validated_token() {
+    let token = s2s_jwt(&serde_json::json!({ "azp": "partner", "scope": "orders.read" }));
+    let exchanger = ScriptedExchanger::new(vec![Ok(token_answer(token.clone(), None))]);
+    let plugin = s2s_plugin(exchanger);
+
+    let via_exchange = issued(exchange(&plugin, credentials()).await);
+    let inbound = authenticated(backend_authenticate(&plugin, &token).await);
+
+    assert_eq!(
+        via_exchange.security_context.token_scopes,
+        vec!["orders.read".to_owned()]
+    );
+    assert_eq!(
+        inbound.security_context.token_scopes,
+        via_exchange.security_context.token_scopes
     );
 }

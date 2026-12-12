@@ -27,19 +27,18 @@ oop_http:
   listen_addr: "127.0.0.1:9093"
   advertise_uri: "http://127.0.0.1:9093"
   allow_loopback_advertise: true
-
-database:
-  servers:
-    sqlite:
-      engine: "sqlite"
-      params:
-        busy_timeout: "5000"
+  # Platform-plane workload credential (shared with flight-control): the AuthN
+  # plugin instance is published to and read from flight-control's types
+  # registry, found in the directory.
+  internal_auth:
+    provider: shared_secret
+    secret: "oop-e2e-internal-token"
 
 gears:
   api-contracts-consumer:
     config: {}
 
-  # Embedded tenant-plane authn stack, over the registry database below.
+  # Embedded tenant-plane authn stack, over flight-control's types registry.
   authn-resolver:
     config:
       vendor: "constructorfabric"
@@ -49,10 +48,3 @@ gears:
       vendor: "constructorfabric"
       priority: 100
       mode: accept_all
-
-  # Database-backed catalogue for AuthN plugin publication and selection.
-  types-registry:
-    database:
-      server: "sqlite"
-      file: "types_registry.db"
-    config: {}

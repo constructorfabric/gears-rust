@@ -16,7 +16,7 @@
 //! the bearer itself, with the in-process `AuthN` resolver.
 
 use async_trait::async_trait;
-use authn_resolver_sdk::{AuthNResolverBearerAuthenticator, AuthNResolverClient};
+use authn_resolver_sdk::{AuthNResolverApi, AuthNResolverBearerAuthenticator};
 use toolkit::contracts::{GrpcServiceCapability, RegisterGrpcServiceFn};
 use toolkit::{Gear, GearCtx};
 use toolkit_security::DynBearerAuthenticator;
@@ -25,6 +25,7 @@ use crate::api::grpc::PaymentApiGrpcService;
 use crate::gear::domain_service;
 
 /// Hosts the `PaymentApi` v1 gRPC service through grpc-hub.
+#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
 #[toolkit::gear(name = "api-contracts-grpc", capabilities = [grpc])]
 #[derive(Default)]
 pub struct ApiContractsGrpc;
@@ -41,7 +42,7 @@ impl GrpcServiceCapability for ApiContractsGrpc {
     async fn get_grpc_services(&self, ctx: &GearCtx) -> anyhow::Result<Vec<RegisterGrpcServiceFn>> {
         let authn = ctx
             .client_hub()
-            .get::<dyn AuthNResolverClient>()
+            .get::<dyn AuthNResolverApi>()
             .map_err(|e| anyhow::anyhow!("gRPC PaymentApi needs the AuthN resolver: {e}"))?;
         let server = PaymentApiGrpcService::new(domain_service())
             .with_authenticator(DynBearerAuthenticator::new(

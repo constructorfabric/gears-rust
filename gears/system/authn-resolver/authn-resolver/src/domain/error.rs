@@ -1,9 +1,17 @@
-//! Domain errors for the `AuthN` resolver.
+//! Domain errors for the `AuthN` resolver and their canonical form.
+//!
+//! What crosses the contract is a `CanonicalError` built here or by
+//! [`normalize_backend_error`]: a fixed message per category, never a plugin's
+//! or the registry's text (which may echo a credential or the `IdP`'s answer).
 
-use authn_resolver_sdk::AuthNResolverError;
+use toolkit_canonical_errors::{CanonicalError, resource_error};
 use toolkit_macros::domain_model;
 
-/// Internal domain errors.
+/// Error scope of the resolver's own refusals.
+#[resource_error(toolkit_gts::gts_id!("cf.core.authn_resolver.request.v1~"))]
+pub(crate) struct AuthNRequest;
+
+/// Plugin selection and request validation failures.
 #[domain_model]
 #[derive(thiserror::Error, Debug)]
 pub enum DomainError {
@@ -19,14 +27,71 @@ pub enum DomainError {
     #[error("plugin not available for '{gts_id}': {reason}")]
     PluginUnavailable { gts_id: String, reason: String },
 
-    #[error("unauthorized: {0}")]
-    Unauthorized(String),
+    /// A required request field is empty. Names the field, never its value.
+    #[error("{field} must not be empty")]
+    EmptyField { field: &'static str },
 
-    #[error("token acquisition failed: {0}")]
-    TokenAcquisitionFailed(String),
+    /// A request field breaks its syntax. Names the field and the rule, never
+    /// its value.
+    #[error("{field} {rule}")]
+    MalformedField {
+        field: &'static str,
+        rule: &'static str,
+    },
 
     #[error("internal error: {0}")]
     Internal(String),
+}
+
+impl DomainError {
+    /// The canonical form: a fixed message per category. A missing or
+    /// unavailable plugin and a registry outage are retryable (`503`).
+    #[must_use]
+    pub fn into_canonical(self) -> CanonicalError {
+        match self {
+            Self::TypesRegistryUnavailable(_)
+            | Self::PluginNotFound { .. }
+            | Self::PluginUnavailable { .. } => CanonicalError::service_unavailable()
+                .with_detail("no AuthN plugin is available")
+                .create(),
+            Self::EmptyField { field } => AuthNRequest::invalid_argument()
+                .with_field_violation(field, "must not be empty", "EMPTY")
+                .create(),
+            Self::MalformedField { field, rule } => AuthNRequest::invalid_argument()
+                .with_field_violation(field, rule, "MALFORMED")
+                .create(),
+            Self::InvalidPluginInstance { .. } | Self::Internal(_) => {
+                CanonicalError::internal("the AuthN resolver failed").create()
+            }
+        }
+    }
+}
+
+/// A backend (plugin) error in the form the resolver returns and logs.
+///
+/// The documented categories pass with a fixed message and their retry hint;
+/// a backend `DeadlineExceeded` becomes `ServiceUnavailable` (`504` is the
+/// consumer's own transport deadline); anything else — notably
+/// `Unauthenticated`, which would break the `401` invariant — becomes `Internal`.
+#[must_use]
+pub fn normalize_backend_error(err: &CanonicalError) -> CanonicalError {
+    match err {
+        CanonicalError::InvalidArgument { .. } => AuthNRequest::invalid_argument()
+            .with_constraint("the AuthN plugin refused the request as invalid")
+            .create(),
+        CanonicalError::Unimplemented { .. } => {
+            AuthNRequest::unimplemented("the AuthN plugin does not support this operation").create()
+        }
+        CanonicalError::ServiceUnavailable { .. } | CanonicalError::DeadlineExceeded { .. } => {
+            let mut unavailable = CanonicalError::service_unavailable()
+                .with_detail("the AuthN plugin is unavailable");
+            if let Some(seconds) = err.retry_after_seconds() {
+                unavailable = unavailable.with_retry_after_seconds(seconds);
+            }
+            unavailable.create()
+        }
+        _ => CanonicalError::internal("the AuthN plugin failed").create(),
+    }
 }
 
 // TODO(DE1302): `DomainError::Internal` only carries a String, so the From
@@ -65,45 +130,6 @@ impl From<toolkit::plugins::ChoosePluginError> for DomainError {
             toolkit::plugins::ChoosePluginError::PluginNotFound { vendor, .. } => {
                 Self::PluginNotFound { vendor }
             }
-        }
-    }
-}
-
-impl From<AuthNResolverError> for DomainError {
-    fn from(e: AuthNResolverError) -> Self {
-        match e {
-            AuthNResolverError::Unauthorized(msg) => Self::Unauthorized(msg),
-            AuthNResolverError::NoPluginAvailable => Self::PluginNotFound {
-                vendor: "unknown".to_owned(),
-            },
-            AuthNResolverError::ServiceUnavailable(msg) => Self::PluginUnavailable {
-                gts_id: "unknown".to_owned(),
-                reason: msg,
-            },
-            AuthNResolverError::TokenAcquisitionFailed(msg) => Self::TokenAcquisitionFailed(msg),
-            AuthNResolverError::Internal(msg) => Self::Internal(msg),
-        }
-    }
-}
-
-impl From<DomainError> for AuthNResolverError {
-    fn from(e: DomainError) -> Self {
-        match e {
-            DomainError::PluginNotFound { .. } => Self::NoPluginAvailable,
-            DomainError::InvalidPluginInstance { gts_id, reason } => {
-                Self::Internal(format!("invalid plugin instance '{gts_id}': {reason}"))
-            }
-            DomainError::PluginUnavailable { gts_id, reason } => {
-                Self::ServiceUnavailable(format!("plugin not available for '{gts_id}': {reason}"))
-            }
-            DomainError::Unauthorized(msg) => Self::Unauthorized(msg),
-            DomainError::TokenAcquisitionFailed(msg) => Self::TokenAcquisitionFailed(msg),
-            // A registry outage is retryable, like a plugin's; the selection's own
-            // classification already left every non-availability failure `Internal`.
-            DomainError::TypesRegistryUnavailable(reason) => {
-                Self::ServiceUnavailable(format!("types registry is not available: {reason}"))
-            }
-            DomainError::Internal(reason) => Self::Internal(reason),
         }
     }
 }

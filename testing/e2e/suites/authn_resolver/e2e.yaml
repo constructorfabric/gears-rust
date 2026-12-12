@@ -1,0 +1,26 @@
+# AuthN resolver remote-topology E2E suite — self-managed.
+#
+# Boots flight-control (edge + DirectoryService), the api-contracts provider, the
+# dedicated AuthN resolver (authn-resolver-oop, rest.enabled: true) and a worker
+# without a local resolver (api-contracts-consumer-remote-authn-oop), all on
+# loopback, and checks the remote AuthN topology end to end (scenarios/remote.md).
+# The suite's conftest.py builds those binaries and manages the processes.
+#
+#   make e2e-local SUITE=authn-resolver
+#
+# The launcher always builds the example server with at least one feature first;
+# that binary is not used here.
+suite: authn-resolver
+features:
+  - static-authn
+launcher: pytest
+env:
+  AUTHN_E2E: "1"
+# Fixture setup (cargo build, process boot) is excluded from the per-test timeout;
+# the lifecycle scenarios restart processes, hence the longer test timeout.
+pytest_args:
+  - -o
+  - timeout_func_only=true
+  - --timeout
+  - "180"
+  - -vv

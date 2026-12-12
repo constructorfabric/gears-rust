@@ -1,28 +1,68 @@
-//! Error types for the `AuthN` resolver gear
+//! Rejections: the "no" answers of the `AuthN` resolver, returned as
+//! `Ok(…::Rejected)`, never as a `CanonicalError`. Errors are classified by
+//! category, never by text.
 
-use thiserror::Error;
+use serde::{Deserialize, Serialize};
+use toolkit_canonical_errors::CanonicalError;
 
-/// Errors that can occur when using the `AuthN` resolver API.
-#[derive(Debug, Error)]
-pub enum AuthNResolverError {
-    /// The token is invalid, expired, or malformed.
-    #[error("unauthorized: {0}")]
-    Unauthorized(String),
+/// Why a token or client credentials were rejected. No diagnostic text: the
+/// reason does not disclose more than the category, so it does not help probing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+#[non_exhaustive]
+pub struct Rejection {
+    /// The reason.
+    pub reason: RejectionReason,
+}
 
-    /// No `AuthN` plugin is available to handle the request.
-    #[error("no plugin available")]
-    NoPluginAvailable,
+impl Rejection {
+    /// A rejection for `reason`.
+    #[must_use]
+    pub fn new(reason: RejectionReason) -> Self {
+        Self { reason }
+    }
 
-    /// The plugin is not available yet.
-    #[error("service unavailable: {0}")]
-    ServiceUnavailable(String),
+    /// This rejection as `Unauthenticated`, the error `into_result` returns.
+    #[must_use]
+    pub fn into_canonical(self) -> CanonicalError {
+        CanonicalError::unauthenticated()
+            .with_reason(self.reason.as_str())
+            .create()
+    }
+}
 
-    /// Client credentials exchange failed (e.g., invalid credentials,
-    /// `IdP` unreachable, token endpoint error).
-    #[error("token acquisition failed: {0}")]
-    TokenAcquisitionFailed(String),
+/// The reason of a [`Rejection`]. Wire: `snake_case`; a value this client does
+/// not know is read as [`RejectionReason::Unknown`], still a rejection.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RejectionReason {
+    /// `authenticate`: the token is not valid (signature, issuer, audience,
+    /// format, revoked).
+    Invalid,
+    /// `authenticate`: the token has expired.
+    Expired,
+    /// Exchange: wrong `client_id` / `client_secret` (RFC 6749 §5.2 `invalid_client`).
+    InvalidClient,
+    /// Exchange: a requested scope is not allowed (`invalid_scope`).
+    InvalidScope,
+    /// Exchange: the client may not use this grant (`unauthorized_client`).
+    UnauthorizedClient,
+    /// A reason this client does not know. Still a rejection.
+    #[serde(other)]
+    Unknown,
+}
 
-    /// An internal error occurred.
-    #[error("internal error: {0}")]
-    Internal(String),
+impl RejectionReason {
+    /// The wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Invalid => "invalid",
+            Self::Expired => "expired",
+            Self::InvalidClient => "invalid_client",
+            Self::InvalidScope => "invalid_scope",
+            Self::UnauthorizedClient => "unauthorized_client",
+            Self::Unknown => "unknown",
+        }
+    }
 }

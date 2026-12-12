@@ -72,7 +72,7 @@ tokio = { workspace = true, features = ["time", "macros", "rt"] }
 tokio-util = { workspace = true }
 # Step-up: the presented token is validated by the platform's AuthN resolver,
 # fetched from the hub at first use; the freshness claims are read from it.
-authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.47", path = "../../system/authn-resolver/authn-resolver-sdk" }
+authn-resolver-sdk = { workspace = true, features = ["rest-client"] }
 # Write-path counters.
 opentelemetry = { workspace = true }
 # Reading the session token's `sub` (unverified, for subject binding only).
@@ -91,6 +91,8 @@ account-management-sdk = { workspace = true }
 futures-util = { workspace = true }
 
 [dev-dependencies]
+# The SDK mock replaces the hand-written resolver doubles in the step-up tests.
+authn-resolver-sdk = { workspace = true, features = ["test-util"] }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 serde_json = { workspace = true }
 # The manifest admission test boots the real types registry under the host
@@ -107,6 +109,7 @@ opentelemetry_sdk = { workspace = true, features = ["testing"] }
 # The SQL query recorder: the impact walk pins its round trips as a count of
 # statements, which no timing assertion could do without flaking.
 toolkit-db = { workspace = true, features = ["test-support"] }
+toolkit = { workspace = true, features = ["test-support"] }
 # Drives a request through the real router in the REST tests: the routes are
 # registered exactly as the gear registers them, and `oneshot` answers.
 tower = { workspace = true }

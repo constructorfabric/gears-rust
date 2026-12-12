@@ -1034,7 +1034,7 @@ async fn boot_binds_the_gate_ports_and_names_every_missing_provider() -> anyhow:
     use crate::infra::gate::budget::RunBudget;
     use crate::infra::gate::pricing_read::CatalogReads;
     use crate::infra::gate::readiness::{AuthorityState, PortState};
-    use crate::infra::gate::tests::doubles::{FakePricing, FakeProducts, FakeResolver};
+    use crate::infra::gate::tests::doubles::{FakePricing, FakeProducts, fake_resolver};
     let (_container, port) = pg_container::start_postgres().await?;
     let db = toolkit_db::connect_db(
         &format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres"),
@@ -1161,13 +1161,13 @@ async fn boot_binds_the_gate_ports_and_names_every_missing_provider() -> anyhow:
     assert!(hub.get::<dyn OrdersV1>().is_err());
 
     // (4) Identities configured and a resolver published: the authority is bound, exchanging
-    // per read (the SDK carries no token expiry).
+    // per read.
     let hub = dependencies();
     with_catalog(&hub);
-    hub.register::<dyn authn_resolver_sdk::AuthNResolverClient>(Arc::new(FakeResolver::new(
+    hub.register::<dyn authn_resolver_sdk::AuthNResolverApi>(fake_resolver(
         Uuid::from_u128(0x0bd5),
         Uuid::from_u128(0x40e),
-    )));
+    ));
     let gear = boot(with_identities, hub).await?;
     let gate = gear.gate_readiness().expect("init binds the gate manifest");
     assert_eq!(gate.authority, AuthorityState::Bound);

@@ -15,11 +15,7 @@ workspace = true
 
 [dependencies]
 # Local dependencies
-authn-resolver-sdk = {
-    package = "cf-gears-authn-resolver-sdk",
-    version = "0.3",
-    path = "../../authn-resolver-sdk"
-}
+authn-resolver-sdk = { workspace = true }
 # Publishes through the consumed platform API (local or resolving REST client).
 types-registry-sdk = {
     package = "cf-gears-types-registry-sdk", version = "0.7",
@@ -32,6 +28,7 @@ toolkit-gts = { workspace = true }
 toolkit-macros.workspace = true
 toolkit-security = { workspace = true, features = ["jwt"] }
 toolkit-resilience.workspace = true
+toolkit-canonical-errors.workspace = true
 inventory.workspace = true
 
 # JWT validation
@@ -84,8 +81,10 @@ base64.workspace = true
 # Secret string type for S2S client credentials
 secrecy.workspace = true
 
+time.workspace = true
+
 [dev-dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tokio-util.workspace = true
 secrecy.workspace = true
 criterion.workspace = true
@@ -95,6 +94,8 @@ opentelemetry_sdk = { workspace = true, features = ["testing"] }
 rcgen.workspace = true
 tokio-rustls.workspace = true
 tracing-subscriber.workspace = true
+# Captures logs to check they carry no credential or fingerprint.
+tracing-test.workspace = true
 rustls.workspace = true
 # Enables `test-util` for this crate's own integration tests and benches.
 cf-gears-oidc-authn-plugin = { path = ".", features = ["test-util"] }

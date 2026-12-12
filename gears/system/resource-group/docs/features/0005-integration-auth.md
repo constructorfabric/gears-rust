@@ -91,7 +91,7 @@ This feature bridges RG with the AuthZ ecosystem. The integration read port prov
 
 **Steps**:
 1. [x] - `p1` - Actor sends request to any RG REST endpoint with JWT bearer token - `inst-jwt-1`
-2. [x] - `p1` - API Gateway: authenticate JWT via AuthNResolverClient → SecurityContext {subject_id, subject_tenant_id} - `inst-jwt-2`
+2. [x] - `p1` - API Gateway: authenticate JWT via AuthNResolverApi → SecurityContext {subject_id, subject_tenant_id} - `inst-jwt-2`
 3. [x] - `p1` - RG domain service (`GroupService` / `MembershipService`): call PolicyEnforcer.access_scope(ctx, &resource_type, action, resource_id) (or `access_scope_with` when extra resource properties are sent) - `inst-jwt-3`
 4. [x] - `p1` - PolicyEnforcer → AuthZ Resolver: evaluate(EvaluationRequest) - `inst-jwt-4`
 5. [x] - `p1` - AuthZ plugin internally: call ResourceGroupReadHierarchy.list_group_depth() for tenant hierarchy resolution (in-process via `ClientHub` — bypasses AuthZ to break the circular dependency; the MTLS transport variant is `p2` — deferred, not implemented yet) - `inst-jwt-5`
@@ -213,7 +213,7 @@ This feature bridges RG with the AuthZ ecosystem. The integration read port prov
    4. [ ] - `p2` - **IF** all checks pass → create system SecurityContext, skip AuthZ → **RETURN** MTLS mode - `inst-auth-decide-2d`
    5. [ ] - `p2` - **ELSE** → **RETURN** 403 Forbidden - `inst-auth-decide-2e`
 3. [x] - `p1` - **IF** request has JWT bearer token - `inst-auth-decide-3`
-   1. [x] - `p1` - Authenticate via AuthNResolverClient → SecurityContext - `inst-auth-decide-3a`
+   1. [x] - `p1` - Authenticate via AuthNResolverApi → SecurityContext - `inst-auth-decide-3a`
    2. [x] - `p1` - Run PolicyEnforcer.access_scope() → AccessScope - `inst-auth-decide-3b`
    3. [x] - `p1` - **RETURN** JWT mode with SecurityContext + AccessScope - `inst-auth-decide-3c`
 4. [x] - `p1` - **ELSE** → **RETURN** 401 Unauthorized - `inst-auth-decide-4`
@@ -255,7 +255,7 @@ The system **MUST** implement an Integration Read Service that exposes `Resource
 The system **MUST** authenticate every public RG REST/gRPC endpoint via JWT and run AuthZ evaluation.
 
 **JWT mode (all endpoints)**:
-- Authenticate via AuthNResolverClient → SecurityContext
+- Authenticate via AuthNResolverApi → SecurityContext
 - Run PolicyEnforcer.access_scope() for AuthZ evaluation
 - Apply AccessScope via SecureORM to all queries
 - Identical flow to any other domain service (courses, users, etc.)
@@ -360,7 +360,7 @@ In-source `#[cfg(test)]` tests covering auth-mode decision and tenant-scope enfo
 | TC-AUTH-02 | `p2` (deferred) | Request with valid MTLS cert but CN not in allowed_clients | Returns 403 Forbidden |
 | TC-AUTH-03 | `p2` (deferred) | Request with expired MTLS certificate | Returns 403 Forbidden |
 | TC-AUTH-04 | `p2` (deferred) | MTLS request to endpoint not in allowed_endpoints | Returns 403 Forbidden |
-| TC-AUTH-05 | `p1` | Request with JWT bearer token | AuthNResolverClient called, PolicyEnforcer evaluated |
+| TC-AUTH-05 | `p1` | Request with JWT bearer token | AuthNResolverApi called, PolicyEnforcer evaluated |
 | TC-AUTH-06 | `p1` | Request with no credentials | Returns 401 Unauthorized |
 
 ### Tenant Scope Enforcement

@@ -1,13 +1,19 @@
 // @cpt-dod:cpt-cf-settings-service-dod-value-writes-step-up-verifier:p1
 //! The `StepUpVerifier` binding over the platform's `AuthN` resolver.
 //!
-//! The presented token is validated by `AuthNResolverClient::authenticate` —
+//! The presented token is validated by `AuthNResolverApi::authenticate` —
 //! the same path, trust store and key cache that admitted the caller's session
 //! token at the gateway — so this gear carries no key-set address, no HTTP
 //! client and no trust policy of its own. What the resolver does not answer is
 //! *how recently* the person authenticated: a `SecurityContext` carries no
 //! `auth_time`, `acr` or `amr`, so those are read from the token's own payload
 //! once the resolver has vouched for its signature.
+//!
+//! Every verification asks with `fresh`: the resolver re-runs credential
+//! validation, bypassing result reuse in the SDK and the plugin (keys and
+//! discovery keep their own freshness). A result that carries an exchanged
+//! `access_token` is refused: the claims read here come from the presented
+//! token, which an exchanged credential does not vouch for.
 //!
 //! The client is fetched from the hub on first use, never at init, and the
 //! resolver is not in this gear's `deps` (DESIGN.md §4.9): a gear that reads
@@ -19,10 +25,14 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use authn_resolver_sdk::AuthNResolverClient;
-use authn_resolver_sdk::AuthNResolverError;
+use authn_resolver_sdk::{
+    AuthNResolverApi, AuthenticationOutcome, AuthenticationRequest, AuthenticationResult,
+};
+use secrecy::SecretString;
 use serde_json::Value;
 use toolkit::ClientHub;
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_security::PlatformSecurityContext;
 
 use crate::config::StepUpConfig;
 use crate::domain::stepup::{
@@ -32,7 +42,7 @@ use crate::domain::stepup::{
 /// The binding.
 pub struct AuthnStepUpVerifier {
     hub: Arc<ClientHub>,
-    resolver: OnceLock<Arc<dyn AuthNResolverClient>>,
+    resolver: OnceLock<Arc<dyn AuthNResolverApi>>,
     requirement: StepUpRequirement,
     issuer: Option<String>,
     audience: Option<String>,
@@ -107,16 +117,54 @@ impl AuthnStepUpVerifier {
     /// The resolver, fetched from the hub the first time it is needed and
     /// kept: a client the hub handed out once is the one it would hand out
     /// again.
-    fn resolver(&self) -> Result<Arc<dyn AuthNResolverClient>, StepUpRefusal> {
+    fn resolver(&self) -> Result<Arc<dyn AuthNResolverApi>, StepUpRefusal> {
         if let Some(resolver) = self.resolver.get() {
             return Ok(Arc::clone(resolver));
         }
         let resolver = self
             .hub
-            .get::<dyn AuthNResolverClient>()
+            .get::<dyn AuthNResolverApi>()
             .map_err(|_| StepUpRefusal::NotConfigured)?;
         Ok(Arc::clone(self.resolver.get_or_init(|| resolver)))
     }
+}
+
+/// The resolver's answer as a step-up verdict on the token.
+fn authenticated(
+    outcome: Result<AuthenticationOutcome, CanonicalError>,
+) -> Result<AuthenticationResult, StepUpRefusal> {
+    match outcome {
+        Ok(AuthenticationOutcome::Authenticated(result)) => {
+            if result.access_token.is_some() {
+                // The claims below are read from the presented token; an
+                // exchanged credential vouches for a different one.
+                return Err(StepUpRefusal::Signature(
+                    "the credential was exchanged, so its claims cannot prove step-up".to_owned(),
+                ));
+            }
+            if !result.security_context.is_usable() {
+                return Err(unavailable("unusable identity"));
+            }
+            Ok(result)
+        }
+        // The resolver looked at the token and said no.
+        Ok(AuthenticationOutcome::Rejected(rejection)) => Err(StepUpRefusal::Signature(format!(
+            "the token was rejected ({})",
+            rejection.reason.as_str()
+        ))),
+        Ok(_) => Err(unavailable("unknown outcome")),
+        // The resolver could not look. That is an outage of the platform's
+        // AuthN, not a verdict on the token; a challenge here would send the
+        // person to re-authenticate against a dependency that is down.
+        Err(error) => Err(unavailable(error.title())),
+    }
+}
+
+/// Only the category goes to the log; the refusal — which becomes a 503
+/// detail — says only what failed.
+fn unavailable(category: &str) -> StepUpRefusal {
+    tracing::warn!(category, "step-up: the AuthN resolver could not be asked");
+    StepUpRefusal::Unavailable("the AuthN resolver could not be asked".to_owned())
 }
 
 fn now_unix() -> i64 {
@@ -168,30 +216,13 @@ impl StepUpVerifier for AuthnStepUpVerifier {
         // @cpt-begin:cpt-cf-settings-service-algo-value-writes-step-up:p1:inst-vw-su-2
         // The platform validates the token as it validates every session
         // token — same trust store, same key cache, no address of our own.
-        let authenticated = self
+        let request =
+            AuthenticationRequest::new(SecretString::from(token.to_owned())).with_fresh(true);
+        let outcome = self
             .resolver()?
-            .authenticate(token)
-            .await
-            .map_err(|e| match e {
-                // The resolver looked at the token and said no.
-                AuthNResolverError::Unauthorized(detail) => StepUpRefusal::Signature(detail),
-                // The resolver could not look. That is an outage of the
-                // platform's AuthN, not a verdict on the token; a challenge
-                // here would send the person to re-authenticate against a
-                // dependency that is down.
-                outage @ (AuthNResolverError::NoPluginAvailable
-                | AuthNResolverError::ServiceUnavailable(_)
-                | AuthNResolverError::TokenAcquisitionFailed(_)
-                | AuthNResolverError::Internal(_)) => {
-                    // The resolver's own text goes to the log; the refusal —
-                    // which becomes a 503 detail — says only what failed.
-                    tracing::warn!(
-                        error = %crate::log_text::LogSafe(&outage),
-                        "step-up: the AuthN resolver could not be asked"
-                    );
-                    StepUpRefusal::Unavailable("the AuthN resolver could not be asked".to_owned())
-                }
-            })?;
+            .authenticate(PlatformSecurityContext::outbound_marker(), request)
+            .await;
+        let authenticated = authenticated(outcome)?;
         // The resolver vouched for the signature over exactly these bytes, so
         // the payload may now be read for what a `SecurityContext` does not
         // carry. Not a JWT, or not readable: no claim it names is present.
@@ -202,7 +233,7 @@ impl StepUpVerifier for AuthnStepUpVerifier {
         // subject must be this session's — the platform id the resolver
         // returned, or the `sub` the session's own token carried when the
         // provider's ids differ.
-        let same_subject = authenticated.security_context.subject_id() == subject.subject_id;
+        let same_subject = authenticated.security_context.subject_id == subject.subject_id;
         let same_sub = subject
             .session_sub
             .as_deref()

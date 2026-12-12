@@ -1,91 +1,374 @@
 # AuthN Resolver SDK
 
-SDK crate for the AuthN Resolver gear, providing public API contracts for authentication in Gears.
+The SDK of the AuthN Resolver gear: the contracts consumers and plugins use, their models, the
+bearer adapter for the HTTP/gRPC transports, a helper for gears acting as themselves, and a mock
+for consumer tests.
 
 ## Overview
 
-This crate defines the transport-agnostic interface for the AuthN Resolver gear:
+- **`AuthNResolverApi`** — what consumers call: `authenticate` (validate a bearer token) and
+  `exchange_client_credentials` (OAuth2 client credentials → access token and security context).
+- **`AuthNResolverPluginBackend`** — what plugins implement; the resolver selects one per vendor
+  and delegates to it.
+- **Models** — `AuthenticationRequest`, `ClientCredentialsRequest`, the outcomes
+  `AuthenticationOutcome` / `ClientCredentialsOutcome` (`Authenticated`/`Issued` or `Rejected`),
+  `Rejection` / `RejectionReason`, `CachePolicy`, `WireSecurityContext`, `WireSecret`,
+  `TokenSha256`, `ScopeSet`.
+- **`AuthNResolverBearerAuthenticator`** / `publish_bearer_authenticator` — the tenant-plane
+  `BearerAuthenticator` over `AuthNResolverApi`.
+- **`ServiceCredentials`** / `ClientCredentialsConfig` — a gear's own client credentials bound to
+  the resolver.
+- **`testing::MockAuthNResolver`** (feature `test-util`) — a scriptable fake of both contracts.
+- **`cache::CacheTime`** (feature `test-util`) — controlled time for a resolving client's cache
+  (`AuthNResolverApiRestResolvingClient::with_options_and_time`): it stands still until a test
+  advances it.
+- **`AuthNResolverPluginSpecV1`** — the GTS schema plugins register their instances under.
 
-- **`AuthNResolverClient`** — Async trait for consumers (authenticate bearer tokens)
-- **`AuthNResolverPluginClient`** — Async trait for plugin implementations
-- **`AuthenticationResult`** — Result containing the validated `SecurityContext`
-- **`AuthNResolverError`** — Error types for authentication failures
-- **`AuthNResolverPluginSpecV1`** — GTS schema for plugin registration
+Both contracts are platform-plane: the first argument is a plane marker, not the caller's
+identity. Callers without one pass `PlatformSecurityContext::outbound_marker()`.
 
-## Usage
-
-### Getting the Client
-
-Consumers obtain the client from `ClientHub`:
+## Getting the client
 
 ```rust
-use authn_resolver_sdk::AuthNResolverClient;
+use authn_resolver_sdk::AuthNResolverApi;
 
-let authn = hub.get::<dyn AuthNResolverClient>()?;
+let authn = hub.get::<dyn AuthNResolverApi>()?;
 ```
 
-### Authenticating a Token
+Take it where it is used (lazily, after proxy wiring) unless the gear must refuse to start
+without it.
+
+## Out of process: the REST transport and the SDK cache
+
+A gear consumes the resolver with
 
 ```rust
-let result = authn.authenticate("eyJhbGciOiJSUzI1NiIs...").await?;
-let ctx = result.security_context;
-
-println!("Subject: {}", ctx.subject_id());
-println!("Tenant: {}", ctx.subject_tenant_id());
-println!("Scopes: {:?}", ctx.token_scopes());
+#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
 ```
 
-### AuthenticationResult
+plus `consume(contract = "AuthNResolverApi", ...)` in its `gear.gdl`, and the `rest-client`
+feature on this SDK. With a resolver in the same process, `ClientHub` serves it locally. Without
+one, proxy wiring installs `AuthNResolverApiRestResolvingClient`, which resolves `authn-resolver`
+in the directory on each call that reaches the network. `#[consumes]` also registers a readiness
+dependency: a host without a local resolver is ready only once an `authn-resolver` endpoint
+resolves.
+
+Only a dedicated resolver is reachable: one with `rest.enabled: true` serves
+`/authn-resolver/v1` and advertises itself in the directory. A resolver embedded in another host
+(`rest.enabled: false`, the default) is neither.
+
+| Client | Endpoint | Cache |
+|---|---|---|
+| `AuthNResolverApiRestResolvingClient::new(resolver, from, tuning)` | directory | `CachedAuthNResolver`, default options |
+| `AuthNResolverApiRestResolvingClient::with_options(.., &options)` | directory | the given `AuthNClientOptions` (validated) |
+| `AuthNResolverApiRestClient::new(ClientConfig)` | fixed | none |
+
+Both enforce the bearer rule before any request (the resolving client before its cache): a token
+over 16 KiB (`MAX_PRESENTED_TOKEN_BYTES`) or with a C0 control byte (`0x00`-`0x1F`) is answered
+`Rejected(Invalid)` without an RPC.
+
+Both rebuild every call error with fixed text, keeping only its category and `retry_after`, so
+nothing a peer wrote reaches the caller or its logs. A `200` success whose identity has a nil
+subject or tenant is `Internal`.
+
+### The SDK cache
+
+`CachedAuthNResolver` (feature `rest-client`) sits in front of the remote client. The full rules
+are in [DESIGN §4.1](../docs/DESIGN.md#41-sdk-cache-behaviour); in short:
+
+- **`authenticate`** — keyed by SHA-256 of the token. A result is reused for
+  `min(plugin MaxAge, expires_at, max_ttl)`, counted from the start of the call. `NoStore`,
+  `Rejected` and errors are not stored. Concurrent callers of one token share one call; `fresh`
+  forces a new one.
+- **`exchange_client_credentials`** — keyed by client id, an HMAC of the secret under a random
+  per-cache key, and the scopes. A token is reused until the earliest of the plugin's `MaxAge`,
+  `max_ttl` (both from the start of the call) and `expires_at − safety_margin`.
+- **Background refresh by digest.** The first call past a jittered 70–80% point of the reuse
+  lifetime starts a background call carrying the SHA-256 digest of the held token
+  (`replace_if_token_sha256`): a caching plugin returns a different live token it holds, or issues one
+  replacement shared by every consumer of that resolver replica. Callers keep the current token
+  meanwhile.
+- **Failures.** After an error or a rejection the key backs off (`min_backoff` doubling up to
+  `max_backoff`; each window jittered over `[delay, 2 × delay]`, at the cap over
+  `[max_backoff / 2, max_backoff]`, never below `min_backoff`; measured on the monotonic clock): inside the window the last `Rejected`, or `ServiceUnavailable` with
+  `retry_after`, is answered without a call. A live token keeps serving ordinary callers after
+  `ServiceUnavailable` / `DeadlineExceeded` only. `acquisition_timeout` bounds each issuance.
+- **Short-lived tokens.** A token living not much longer than `safety_margin` (60s with the
+  30s default) is a degraded mode: when its reuse comes out empty, every call reaches the
+  resolver until the plugin replaces the token.
+
+Keys and tokens never appear in `Debug` output or logs. A cancelled caller does not cancel a
+shared call for the others.
+
+### Options
+
+`AuthNClientOptions` (serde, durations in humantime, unknown fields refused):
+
+| Field | Default | Bound |
+|---|---|---|
+| `cache.inbound.max_ttl` | `5m` (`0` disables the cache, including call sharing and `max_in_flight`) | ≤ 24h |
+| `cache.inbound.max_entries` | `10000` stored results | 1–100 000 |
+| `cache.inbound.max_in_flight` | `256` concurrent calls; beyond, `ServiceUnavailable` | 1–4096 |
+| `cache.s2s.max_ttl` | `1h` (`0` disables the cache) | ≤ 24h |
+| `cache.s2s.max_entries` | `1024` units: stored tokens, running calls, backoff records, and expiring deliveries still awaited | 1–100 000 |
+| `cache.s2s.safety_margin` | `30s` | ≤ 24h |
+| `cache.s2s.min_backoff` / `max_backoff` | `1s` / `60s` | min non-zero; min ≤ max ≤ 24h |
+| `cache.s2s.acquisition_timeout` | `30s` | non-zero, ≤ 24h |
+
+`validate()` names the offending field. A full inbound store still authenticates (the result
+is delivered, not stored); only `max_in_flight` refuses. The S2S budget refuses a call
+that needs a new unit once every unit is taken; a live stored token is still served, but its
+background refresh waits for a free unit, and a `fresh` or replacement call gives up its unit,
+so an outage on that call leaves nothing to fall back to.
+
+### Transport security
+
+The hop carries presented bearers, client secrets and issued tokens. Run it over TLS with
+certificate verification, or inside a trusted mesh that provides it. To refuse a plaintext
+endpoint, set `require_tls` for the consumed gear:
+
+```yaml
+gears:
+  my-gear:
+    clients:
+      consumes:
+        authn-resolver:
+          require_tls: true
+```
+
+The client then refuses an `http://` endpoint before sending anything. The fixed-endpoint
+`AuthNResolverApiRestClient` takes the same `require_tls` in its `ClientConfig`. In production,
+every consumer of a remote resolver sets it, unless a mesh authenticates both peers, encrypts the
+hop and blocks direct access to the resolver's port.
+
+## Authenticating a token
+
+A "no" is an answer, not an error: a rejected token is `Ok(AuthenticationOutcome::Rejected)`.
+A `CanonicalError` means only that the call failed (no plugin, plugin or IdP unavailable,
+transport failure), and it never turns into a rejection or into anonymity.
+
+Every path either yields a `SecurityContext` or ends the request: when all rejections mean
+"unauthenticated" to the caller, `into_result()` turns `Rejected` into `Unauthenticated`
+(reason kept, nothing else):
 
 ```rust
-pub struct AuthenticationResult {
-    /// Contains: subject_id, subject_tenant_id, token_scopes, bearer_token
-    pub security_context: SecurityContext,
+use authn_resolver_sdk::{AuthNResolverApi, AuthenticationRequest};
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_security::{PlatformSecurityContext, SecurityContext};
+
+async fn authenticate(
+    authn: &dyn AuthNResolverApi,
+    request: AuthenticationRequest,
+) -> Result<SecurityContext, CanonicalError> {
+    let presented = request.bearer_token.clone();
+    let result = authn
+        .authenticate(PlatformSecurityContext::outbound_marker(), request)
+        .await? // the call failed: never a rejection, never anonymity
+        .into_result()?; // Rejected(reason) -> Unauthenticated
+    // The context's bearer is the effective one: the plugin's access token when it
+    // returned one, otherwise the presented token.
+    result.security_context(presented.as_secret())
 }
 ```
 
-The `SecurityContext` carries the authenticated identity through the request pipeline. The original bearer token is preserved for downstream PDP forwarding.
-
-## Error Handling
+A caller that answers differently per reason matches the outcome instead, and still refuses
+every path that is not `Authenticated`:
 
 ```rust
-use authn_resolver_sdk::AuthNResolverError;
+use authn_resolver_sdk::{AuthenticationOutcome, RejectionReason};
 
-match authn.authenticate(token).await {
-    Ok(result) => { /* use result.security_context */ },
-    Err(AuthNResolverError::Unauthorized(msg)) => { /* invalid/expired token */ },
-    Err(AuthNResolverError::NoPluginAvailable) => { /* no AuthN plugin registered */ },
-    Err(AuthNResolverError::ServiceUnavailable(msg)) => { /* plugin not ready */ },
-    Err(AuthNResolverError::Internal(msg)) => { /* unexpected error */ },
-}
+let ctx = match outcome {
+    AuthenticationOutcome::Authenticated(result) => result.security_context(presented.as_secret())?,
+    AuthenticationOutcome::Rejected(rejection) if rejection.reason == RejectionReason::Expired => {
+        return Err(token_expired());
+    }
+    AuthenticationOutcome::Rejected(_) => return Err(invalid_token()),
+    _ => return Err(invalid_token()), // an outcome added later: fail closed
+};
 ```
 
-## Implementing a Plugin
+`security_context(..)` refuses a success with a nil subject or tenant (`Internal`).
 
-Implement `AuthNResolverPluginClient` and register with a GTS instance ID:
+### `fresh`
+
+`AuthenticationRequest::new(token).with_fresh(true)` re-runs the validation, bypassing result
+reuse in the SDK and the plugin. It does not prove a recent login or a stronger authentication
+method: step-up belongs to the IdP and the application. Nor is it an online revocation check: a
+plugin that validates JWTs locally still accepts a revoked token until its `exp`.
+
+## Exchanging client credentials
+
+`exchange_client_credentials` issues a token at the IdP, so it is never retried automatically.
+Rejected credentials are `Ok(ClientCredentialsOutcome::Rejected)` (`InvalidClient`,
+`InvalidScope`, `UnauthorizedClient`); a plugin that does not support the exchange answers
+`Unimplemented`. A success is `Issued(ClientCredentialsResult)`; its context comes from
+`result.security_context()?`, whose bearer is the issued `access_token` — a plugin may issue none
+(static without a configured token), so check the bearer before sending it downstream.
+
+- `.with_fresh(true)` bypasses result reuse. The OIDC plugin makes an issuance attempt, which
+  concurrent callers may share; the static plugin returns its configured token. It does not
+  promise a different token.
+- `.replacing(&token)` asks for a replacement of a token a downstream service refused
+  (compare-and-refresh). Only the SHA-256 digest of the token travels
+  (`replace_if_token_sha256`, 43 base64url characters): a different live token if one is held,
+  otherwise an issuance. The caller never gets the old token back on an error. It takes
+  precedence over `fresh`.
+
+A gear acting as itself uses `ServiceCredentials` and asks for a context every time it needs one,
+never keeping the token or the context:
+
+```rust
+use authn_resolver_sdk::{ClientCredentialsConfig, ServiceCredentials};
+
+// `config` is a `ClientCredentialsConfig` section (`client_id`, `client_secret`, optional
+// `scopes`; both values support `${VAR}`), validated at init.
+let credentials = ServiceCredentials::new(hub.get::<dyn AuthNResolverApi>()?, &config)?;
+let deadline = tokio::time::Instant::now() + CALL_BUDGET; // the operation's original deadline
+let ctx = credentials.security_context().await?;
+let response = tokio::time::timeout_at(deadline, call_downstream(&ctx)).await??;
+// Replay only when the downstream refused *this hop's bearer* before executing anything.
+if response.rejected_this_bearer_before_execution() {
+    // At most one replay, inside the same deadline. `StillRejected` means the resolver
+    // returned the same token or none: do not replay, fail the call.
+    let replacement = tokio::time::timeout_at(
+        deadline,
+        credentials.refreshed_security_context(&ctx),
+    )
+    .await??;
+    // Credential rotation may change the principal: never replay as someone else.
+    if replacement.subject_id() != ctx.subject_id()
+        || replacement.subject_tenant_id() != ctx.subject_tenant_id()
+    {
+        return Err(principal_changed());
+    }
+    return Ok(tokio::time::timeout_at(deadline, call_downstream(&replacement)).await??);
+}
+Ok(response)
+```
+
+The SDK never replays a call itself, and `refreshed_security_context` checks only that the
+bearer differs; the caller owns the identity check, the deadline and the single replay.
+
+## Bearer adapter
+
+`AuthNResolverBearerAuthenticator` is the `BearerAuthenticator` an `OoP` host's tenant-plane
+middleware (`security_context_middleware`) calls, over any `AuthNResolverApi`. The API gateway
+does not use it: it calls `AuthNResolverApi` directly. Mapping: `Authenticated` → the security context
+(its bearer is the `access_token` when the plugin exchanged one, otherwise the presented token);
+`Rejected` → `InvalidToken`; `ServiceUnavailable` / `DeadlineExceeded` → `Unavailable`; any other
+error → `Other` with fixed text. No path turns a failure into success or anonymity.
+
+### Bootstrap: publishing the authenticator
+
+`publish_bearer_authenticator(hub)` registers the adapter over the hub's `AuthNResolverApi` as
+the hub's `DynBearerAuthenticator`, unless one is already registered: an explicitly injected
+authenticator keeps precedence. It returns whether it registered one, and fails when the hub
+has neither.
+
+- **Host with the resolver gear.** The resolver publishes it during its own `init`.
+- **Host without a local resolver.** A gear of the host consumes the contract and publishes
+  the adapter over that client in `post_init`, after proxy wiring. The `OoP` runtime reads the
+  hub's authenticator after the `start` phase and installs the tenant-plane middleware before
+  it serves the routes:
+
+  ```rust
+  #[toolkit::gear(name = "authn-bridge")]
+  #[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
+  struct AuthnBridge;
+
+  // in post_init:
+  authn_resolver_sdk::publish_bearer_authenticator(&ctx.client_hub())?;
+  ```
+
+  The registration is visible to every view of the process hub. When the client lives in a
+  view of its own (an owner-scoped proxy), `publish_bearer_authenticator_from(view, process_hub)`
+  takes it from there. The worker variant of `cf-api-contracts-consumer`
+  (feature `oop_remote_authn`) is a complete example.
+
+Base ToolKit has no dependency on this SDK: the bridge is an ordinary gear of the host.
+
+## Testing consumers
+
+Enable `test-util` on the SDK as a dev-dependency only, and register the mock in `ClientHub`:
+
+```toml
+[dev-dependencies]
+authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", path = "<path>/authn-resolver-sdk", features = ["test-util"] }
+```
+
+```rust
+use std::sync::Arc;
+use authn_resolver_sdk::testing::MockAuthNResolver;
+use authn_resolver_sdk::{AuthNResolverApi, RejectionReason, WireSecurityContext};
+
+let mock = Arc::new(MockAuthNResolver::new());
+mock.on_authenticate(move |request| {
+    Ok(if request.bearer_token.expose_secret() == "good" {
+        MockAuthNResolver::authenticated(WireSecurityContext::new(subject, tenant, vec![]))
+    } else {
+        MockAuthNResolver::rejected(RejectionReason::Invalid)
+    })
+});
+mock.exchange_returns(Ok(MockAuthNResolver::issued(
+    WireSecurityContext::new(service, tenant, vec![]),
+    "service-token",
+)));
+hub.register::<dyn AuthNResolverApi>(mock.clone());
+
+// … exercise the consumer …
+assert_eq!(mock.authenticate_call_count(), 1);
+assert!(mock.exchange_calls()[0].replace_if_token_sha256.is_none());
+```
+
+`authenticate_returns` / `exchange_returns` answer every call the same way; `on_authenticate` /
+`on_exchange` decide per request; `credentials_rejected(reason)` builds a rejected exchange; the
+recorded calls (`authenticate_calls`, `exchange_calls`) and `assert_*_not_called` check what the
+consumer sent. The mock also implements `AuthNResolverPluginBackend`.
+
+## Implementing a plugin
+
+Implement `AuthNResolverPluginBackend` and bind it to the plugin's GTS instance in `init`:
 
 ```rust
 use async_trait::async_trait;
 use authn_resolver_sdk::{
-    AuthNResolverPluginClient, AuthenticationResult, AuthNResolverError,
-    ClientCredentialsRequest,
+    AuthNResolverPluginBackend, AuthenticationOutcome, AuthenticationRequest,
+    ClientCredentialsOutcome, ClientCredentialsRequest,
 };
-
-struct MyOidcPlugin { /* ... */ }
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_security::PlatformSecurityContext;
 
 #[async_trait]
-impl AuthNResolverPluginClient for MyOidcPlugin {
-    async fn authenticate(&self, bearer_token: &str)
-        -> Result<AuthenticationResult, AuthNResolverError> {
-        // Validate token, extract claims, build SecurityContext
+impl AuthNResolverPluginBackend for MyPlugin {
+    async fn authenticate(
+        &self,
+        _ctx: PlatformSecurityContext,
+        req: AuthenticationRequest,
+    ) -> Result<AuthenticationOutcome, CanonicalError> {
+        // Validate req.bearer_token; an invalid or expired token is Ok(Rejected).
     }
 
-    async fn exchange_client_credentials(&self, request: &ClientCredentialsRequest)
-        -> Result<AuthenticationResult, AuthNResolverError> {
-        // OAuth2 client_credentials flow → SecurityContext
+    async fn exchange_client_credentials(
+        &self,
+        _ctx: PlatformSecurityContext,
+        req: ClientCredentialsRequest,
+    ) -> Result<ClientCredentialsOutcome, CanonicalError> {
+        // OAuth2 client_credentials; Unimplemented if unsupported.
     }
 }
 ```
+
+The plugin decides how long a result may be reused (`CachePolicy::NoStore` or
+`CachePolicy::MaxAge`); the policy permits the SDK to reuse it, whether or not the plugin stores
+it. A plugin need not cache, but one without a cache runs the operation on every call that
+reaches it (in-process callers have no SDK cache). A plugin that caches returns the remaining
+lifetime on a hit, bypasses its cache for `fresh`, and for `replace_if_token_sha256` returns a
+live token whose digest differs or issues one replacement. Renewal ahead of expiry is the SDK's
+job. The full rules are in [DESIGN §4.2](../docs/DESIGN.md#42-rules-for-plugins).
+
+The resolver normalises plugin errors: only `InvalidArgument`, `Unimplemented`,
+`ServiceUnavailable` and `Internal` pass (with a neutral message), `DeadlineExceeded` becomes
+`ServiceUnavailable`, and anything else `Internal`.
 
 ## License
 

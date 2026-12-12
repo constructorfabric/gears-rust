@@ -24,13 +24,14 @@ toolkit-http = { workspace = true }
 toolkit-http-middleware = { workspace = true }
 toolkit-gateway = { workspace = true }
 toolkit-security = { workspace = true, features = ["internal-auth-cache"] }
+secrecy = { workspace = true }
 toolkit-k8s-auth = { workspace = true, optional = true }
 toolkit-transport-grpc = { workspace = true }
 # Outbound platform-plane credential for DirectoryService polls.
 toolkit-contract = { workspace = true, features = ["platform-credential"] }
 toolkit-canonical-errors = { workspace = true, features = ["axum"] }
 cf-gears-system-sdks = { workspace = true, features = ["directory_grpc"] }
-authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.47", path = "../authn-resolver/authn-resolver-sdk" }
+authn-resolver-sdk = { workspace = true, features = ["rest-client"] }
 toolkit-gts = { workspace = true }
 grpc_hub = { workspace = true }
 authn-resolver = { workspace = true }
@@ -68,6 +69,8 @@ futures-util = { workspace = true }
 rust-embed = { workspace = true }
 
 [dev-dependencies]
+# The SDK mock replaces the hand-written resolver doubles in the tests.
+authn-resolver-sdk = { workspace = true, features = ["test-util"] }
 futures-core = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tracing-opentelemetry = { workspace = true }

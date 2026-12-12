@@ -1096,10 +1096,11 @@ async fn force_is_an_unknown_submission_field() {
     );
     let violation = &refused.body["context"]["field_violations"][0];
     assert_eq!(violation["reason"], json!("invalid_json_body"));
-    let description = violation["description"].as_str().unwrap_or_default();
-    assert!(
-        description.contains("unknown field `force`"),
-        "{description}"
+    // The extractor reports every data error against `body` with one fixed
+    // description: it never names fields or quotes input.
+    assert_eq!(
+        violation["description"],
+        json!("request body does not match the expected JSON schema")
     );
 }
 
@@ -2384,10 +2385,13 @@ async fn a_misspelled_dry_run_is_refused_rather_than_committed() {
         "an unrecognized body field on a destructive route must not commit: {:?}",
         refused.body,
     );
-    assert!(
-        format!("{:?}", refused.body).contains("dryRun"),
-        "the refusal must name the field the client got wrong: {:?}",
-        refused.body,
+    // The body extractor reports every data error with one fixed description
+    // and never names fields or quotes input; the refusal itself is the point.
+    let violation = &refused.body["context"]["field_violations"][0];
+    assert_eq!(violation["reason"], json!("invalid_json_body"));
+    assert_eq!(
+        violation["description"],
+        json!("request body does not match the expected JSON schema")
     );
 
     let read = call(&router, get(&format!("{PLATFORM}/entities/{CF_TYPE}"))).await;
@@ -4704,10 +4708,12 @@ async fn unknown_batch_body_fields_are_refused() {
         );
         let violation = &response.body["context"]["field_violations"][0];
         assert_eq!(violation["reason"], json!("invalid_json_body"), "{body}");
-        let description = violation["description"].as_str().unwrap_or_default();
-        assert!(
-            description.contains(&format!("unknown field `{field}`")),
-            "the refusal names `{field}`: {description}",
+        // One fixed description for every data error: the extractor never
+        // names fields or quotes input.
+        assert_eq!(
+            violation["description"],
+            json!("request body does not match the expected JSON schema"),
+            "{field}",
         );
     }
 }

@@ -15,8 +15,12 @@ gdl_version = "1.0"
 #
 # Other projected fields are refused by GBX0210; deps drift is GBX0214.
 
+AUTHN_SDK = cargo(crate_name = "cf-gears-authn-resolver-sdk", lib = "authn_resolver_sdk", path = "../authn-resolver/authn-resolver-sdk", features = ["rest-client"])
+
 gear(
     deps = ["authn-resolver", "grpc-hub"],
+    # Local through the deps edge; #[toolkit::consumes] declares the contract.
+    consumes = [consume(contract = "AuthNResolverApi", rust = "authn_resolver_sdk::AuthNResolverApi", sdk = AUTHN_SDK)],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/system/api-gateway"),
     maturity = "preview",
     implementation = "in-progress",

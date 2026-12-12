@@ -17,19 +17,43 @@ name = "authn_resolver"
 [lints]
 workspace = true
 
+[features]
+default = []
+# OoP binary (authn-resolver-oop): the dedicated remote AuthN role with the static
+# plugin. The types registry is the platform's, reached through `consumes` and the
+# directory, never a catalogue embedded in this binary.
+oop_module = [
+    "dep:clap",
+    "dep:mimalloc",
+    "toolkit/bootstrap",
+    "dep:static-authn-plugin",
+]
+
+[[bin]]
+name = "authn-resolver-oop"
+path = "src/main.rs"
+required-features = ["oop_module"]
+
 [dependencies]
 # Trait boundaries of consumed SDKs are `CanonicalError` (ADR 0005).
 toolkit-canonical-errors = { workspace = true }
 # Local dependencies
-authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.47", path = "../authn-resolver-sdk" }
+authn-resolver-sdk = { workspace = true, features = ["rest-client", "rest-server"] }
 # Plugin discovery via `consumes`: local registry or resolving REST client.
 types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.7.1", path = "../../types-registry/types-registry-sdk", features = ["rest-client"] }
 
 # ToolKit dependencies
 toolkit = { workspace = true }
+# `#[toolkit::provides]` wiring (`PolicyStack`) and contract IR.
+toolkit-contract = { workspace = true }
+# `gts_id!` for the resolver's own error scope.
+toolkit-gts = { workspace = true }
 toolkit-macros = { workspace = true }
 # Leaf crate for DynBearerAuthenticator (avoids depending on the bootstrap-gated toolkit runtime).
 toolkit-security = { workspace = true }
+
+# REST hosting of the contract (`register_rest`).
+axum = { workspace = true }
 
 # Async runtime
 async-trait = { workspace = true }
@@ -48,8 +72,33 @@ inventory = { workspace = true }
 # Logging
 tracing = { workspace = true }
 
+# OoP-only, gated behind `oop_module`.
+clap = { workspace = true, optional = true }
+mimalloc = { workspace = true, optional = true }
+static-authn-plugin = { workspace = true, optional = true }
+
 [dev-dependencies]
-# `gts_id!` for the registry error scope the selection tests fail with.
-toolkit-gts = { workspace = true }
+# In-process integration: the static plugin gear beside the resolver gear on one Hub.
+static-authn-plugin = { workspace = true }
+# `bootstrap`: the remote fixture boots resolvers on the production OoP host.
+toolkit = { workspace = true, features = ["test-support", "bootstrap"] }
+tokio-util = { workspace = true }
+secrecy = { workspace = true }
+time = { workspace = true }
+authn-resolver-sdk = { workspace = true, features = ["test-util"] }
+tracing-test = { workspace = true }
+uuid = { workspace = true }
 types-registry-sdk = { workspace = true, features = ["test-util"] }
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "test-util"] }
+tower = { workspace = true, features = ["util"] }
+# Remote fixture (tests/remote_fixture): the resolver served by the OoP host runtime on a TCP
+# listener, an OIDC backend against a mock IdP (key, JWKS, counted token endpoint), raw HTTP.
+oidc-authn-plugin = { package = "cf-gears-oidc-authn-plugin", path = "../plugins/oidc-authn-plugin", features = ["test-util"] }
+toolkit-http = { workspace = true }
+toolkit-http-middleware = { workspace = true }
+httpmock = { workspace = true }
+jsonwebtoken = { workspace = true }
+rcgen = { workspace = true }
+serde_urlencoded = { workspace = true }
+url = { workspace = true }
+opentelemetry = { workspace = true }
