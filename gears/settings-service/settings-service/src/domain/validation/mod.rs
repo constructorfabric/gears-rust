@@ -25,7 +25,7 @@ use crate::domain::error::DomainError;
 /// Tooling matches on `code`, never on `message`; `field` is a JSON pointer
 /// below `value`, so a fault in a nested position names the position.
 #[domain_model]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FieldViolation {
     /// Where in the value the fault lies: `value` for the whole, `value/a/0`
     /// for a nested position.

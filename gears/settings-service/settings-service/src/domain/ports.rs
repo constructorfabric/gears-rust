@@ -169,10 +169,9 @@ pub enum ValueEvent {
     /// The reconcile is the **only** path that can change these fields on a
     /// contributed declaration — the administrative edit refuses one outright
     /// (`409 ContributedDeclarationImmutable`) — and it runs unattended on
-    /// every boot of the owning gear. Without this event the change would be
-    /// observable nowhere: the contribution path writes no audit record
-    /// (§4.2 *Module Contribution Reconciler*), so the event is the whole of
-    /// the trail.
+    /// every boot of the owning gear. The reconcile writes a tenantless audit
+    /// record of the change in its own transaction (§4.2 *Module Contribution
+    /// Reconciler*); this event is what a consumer learns the change from.
     DeclarationUpdated {
         /// The setting key.
         key: String,
