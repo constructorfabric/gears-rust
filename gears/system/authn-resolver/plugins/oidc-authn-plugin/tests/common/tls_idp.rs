@@ -71,10 +71,14 @@ impl TlsIdp {
     pub async fn spawn() -> Self {
         install_crypto_provider();
         let pki = private_pki();
-        let config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![pki.leaf.clone()], pki.leaf_key.clone_key())
-            .expect("server TLS config");
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            toolkit_security::tls::configured_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("server TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![pki.leaf.clone()], pki.leaf_key.clone_key())
+        .expect("server TLS config");
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind IdP");
