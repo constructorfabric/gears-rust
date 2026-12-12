@@ -204,11 +204,15 @@ Why: [binding ADR-0008 § Known asymmetries with the REST projection](../arch/to
 gears:
   grpc-hub:
     config:
-      listen_addr: "0.0.0.0:50051"
-      advertise_addr: "payments:50051"
+      listen_addr: "127.0.0.1:50051"
       internal_auth: { provider: kube, verify: { audiences: ["toolkit-internal"] } }
       internal_auth_enforcement: permissive
 ```
+
+grpc-hub accepts `permissive` only on a loopback, UDS, Windows named-pipe or `none` listener. On a network
+address it refuses to start without `required` enforcement; `allow_unauthenticated_tcp` lifts that check
+for development only. The gRPC client has no TLS yet, so the bearer would also cross the network in clear
+text. A tenant-plane gRPC service is therefore reachable only from the same host.
 
 The `api-contracts` example (`api-contracts/src/grpc_gear.rs`, `config/oop-api-contracts.yaml`) runs this
 setup in the OoP E2E suite.
@@ -257,7 +261,7 @@ Use this only when the generated client cannot express the contract. The referen
 
 ```rust
 // calculator-sdk/src/client.rs
-use toolkit_transport_grpc::attach_secctx;
+use toolkit_transport_grpc::attach_bearer;
 use toolkit_transport_grpc::client::{GrpcClientConfig, connect_with_retry};
 
 pub(crate) struct CalculatorGrpcClient {
@@ -279,7 +283,7 @@ impl CalculatorClientV1 for CalculatorGrpcClient {
     async fn add(&self, ctx: &SecurityContext, a: i64, b: i64) -> Result<i64, CalculatorError> {
         let mut client = self.inner.clone();
         let mut request = tonic::Request::new(AddRequest { a, b });
-        attach_secctx(request.metadata_mut(), ctx)
+        attach_bearer(request.metadata_mut(), ctx) // the caller's bearer → `authorization`
             .map_err(|e| CalculatorError::Internal(e.to_string()))?;
 
         let response = client
@@ -295,6 +299,13 @@ impl CalculatorClientV1 for CalculatorGrpcClient {
     }
 }
 ```
+
+Across a process boundary the caller's identity travels only as its bearer, and the server re-validates
+it (see [Provider](#provider)). Do not send the `SecurityContext` itself: `attach_secctx` /
+`extract_secctx` carry the unsigned `x-secctx-bin` value without the bearer, so whoever sends it picks the
+subject and the tenant. They are for in-process metadata only
+(`docs/arch/toolkit-oop/DESIGN.md` §1.1, ADR `cpt-cf-adr-two-plane-auth`). The calculator example still
+attaches `x-secctx-bin`; its server ignores the value, and the example is due to be removed.
 
 `connect_with_stack` connects once; `connect_with_retry` retries per `GrpcClientConfig`;
 `connect_lazy` builds a channel that connects on first use (`libs/toolkit-transport-grpc/src/client.rs`).
@@ -334,5 +345,5 @@ and, for the generated-contract variant, [Provider](#provider) above.
 - [ ] Prefer `#[toolkit::grpc_contract]` + `#[toolkit::consumes(..., transport = grpc)]`; write the client by hand only when the macros cannot express it.
 - [ ] Create a `*-sdk` crate with the API trait, types and the client.
 - [ ] Implement the gRPC server in the gear crate and expose it with `capabilities = [grpc]` + `GrpcServiceCapability`.
-- [ ] Hand-written clients: connect with `toolkit_transport_grpc::client` utilities and `GrpcClientConfig`; attach the `SecurityContext` with `attach_secctx`.
+- [ ] Hand-written clients: connect with `toolkit_transport_grpc::client` utilities and `GrpcClientConfig`; attach only the caller's bearer with `attach_bearer`, never the `SecurityContext` with `attach_secctx`.
 - [ ] Build the OoP binary with `OopRunOptions { gear_name, .., ..Default::default() }` and `run_oop_with_options`.
