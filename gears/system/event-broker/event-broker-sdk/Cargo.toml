@@ -35,19 +35,16 @@ integration = []
 # integration tests get it through the gear's `test-utils` feature, which
 # turns it on.
 test-util = []
-# REST transport implementation of `EventBrokerApi` (src/rest/) and the
-# `cf-evctl` binary. Off by default so a plain SDK build pulls in no HTTP or
-# wire dependencies (base-trait purity, docs/arch/toolkit-contract-binding).
+# REST transport implementation of `EventBrokerApi` (src/rest/). Off by
+# default so a plain SDK build pulls in no HTTP or wire dependencies
+# (base-trait purity, docs/arch/toolkit-contract-binding).
 rest-client = [
     "dep:toolkit-http",
     "dep:bytes",
     "dep:serde_html_form",
     "dep:async-stream",
-    "dep:clap",
     "dep:secrecy",
     "dep:http-body-util",
-    "dep:tracing-subscriber",
-    "dep:rusqlite",
     "dep:toolkit-auth",
 ]
 
@@ -86,17 +83,9 @@ sea-orm = { workspace = true, optional = true }
 toolkit-http = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 serde_html_form = { workspace = true, optional = true }
-clap = { workspace = true, optional = true }
 secrecy = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
-rusqlite = { workspace = true, optional = true }
-tracing-subscriber = { workspace = true, optional = true }
 toolkit-auth = { workspace = true, optional = true }
-
-[[bin]]
-name = "cf-evctl"
-path = "src/bin/evctl.rs"
-required-features = ["rest-client"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "sync", "net", "test-util"] }

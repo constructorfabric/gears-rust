@@ -221,6 +221,7 @@ members = [
     "gears/system/event-broker/plugins/kafka-event-broker-plugin",
     "gears/system/event-broker/event-broker",
     "gears/system/event-broker/event-broker-server",
+    "gears/system/event-broker/event-broker-cli",
     "gears/system/license-resolver/license-resolver-sdk",
     "gears/system/license-resolver/license-resolver",
     "gears/system/license-resolver/plugins/static-license-plugin",
@@ -703,8 +704,6 @@ sea-orm-migration = { version = "2.0", default-features = false, features = [
 # point for the DB stack -- sea-orm/sea-orm-migration intentionally use runtime-tokio
 # (not runtime-tokio-rustls) to avoid pulling in ring.
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs"] }
-# Demo-only: cf-evctl's shared group-id store (bundled = self-contained, no system libsqlite3).
-rusqlite = { version = "0.37", features = ["bundled"] }
 
 # Kafka client, used only by the event-broker Kafka backend plugin. `cmake-build`
 # compiles the vendored librdkafka, so no system library is needed; the `libz`

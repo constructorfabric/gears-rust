@@ -553,6 +553,7 @@ fn top_level_event_broker_errors_have_full_canonical_representation() {
             EventBrokerError::SubscriptionRecoveryExhausted {
                 attempts: 3,
                 detail: "rejoin failed".into(),
+                last_error: None,
             },
             json!({
                 "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.service_unavailable.v1~",

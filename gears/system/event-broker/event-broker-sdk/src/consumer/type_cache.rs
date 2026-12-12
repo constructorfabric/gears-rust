@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use gts::GtsInstanceId;
+use gts::{GtsInstanceId, GtsTypeId};
 use toolkit_security::SecurityContext;
 
 use crate::api::EventBrokerApi;
 use crate::error::EventBrokerError;
+use crate::models::EventTypeQuery;
 
 /// Which topic each event type publishes to, so a delivered event can be
 /// attributed to a `(topic, partition)` without the frame naming the topic.
@@ -26,9 +27,10 @@ impl ConsumerTypeCache {
     /// Resolves every event type bound to one of `declared_topics`.
     ///
     /// Called once when the consumer starts, so that resolution during delivery
-    /// is a local read. A declared topic with no event types registered against
-    /// it is not an error: a topic with no types yet is a legitimate state, and
-    /// no event can arrive on it.
+    /// is a local read. The broker filters the listing by the declared topics,
+    /// and every page is read: a declared topic with no event types registered
+    /// against it is not an error - a topic with no types yet is a legitimate
+    /// state, and no event can arrive on it.
     ///
     /// # Errors
     /// Propagates the broker's error if the event types cannot be listed.
@@ -38,17 +40,37 @@ impl ConsumerTypeCache {
         ctx: &SecurityContext,
         declared_topics: &[GtsInstanceId],
     ) -> Result<(), EventBrokerError> {
-        let event_types = broker.list_event_types(ctx).await?;
-        let mut cached = self.topics.write().await;
-        for event_type in event_types {
-            if declared_topics
-                .iter()
-                .any(|topic| topic == &event_type.topic)
-            {
-                cached.insert(event_type.id.as_ref().to_owned(), event_type.topic);
+        let mut event_types = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = broker
+                .list_event_types(ctx, Self::prime_query(declared_topics, &cursor))
+                .await?;
+            cursor = page.next_cursor.clone();
+            event_types.extend(page.items);
+            if cursor.is_none() {
+                break;
             }
         }
+
+        let mut cached = self.topics.write().await;
+        for event_type in event_types {
+            cached.insert(event_type.id.as_ref().to_owned(), event_type.topic);
+        }
         Ok(())
+    }
+
+    /// The listing a prime page asks for: the declared topics' types, one page
+    /// on from `cursor`.
+    fn prime_query(declared_topics: &[GtsInstanceId], cursor: &Option<String>) -> EventTypeQuery {
+        let mut query = EventTypeQuery::new();
+        for topic in declared_topics {
+            query = query.topic(topic.clone());
+        }
+        if let Some(cursor) = cursor {
+            query = query.cursor(cursor.clone());
+        }
+        query
     }
 
     /// The topic an event of `type_id` belongs to.
@@ -71,7 +93,16 @@ impl ConsumerTypeCache {
             return Ok(topic.clone());
         }
 
-        let event_type = broker.get_event_type(ctx, type_id).await?;
+        let id = GtsTypeId::try_new(type_id)
+            .map_err(|_| EventBrokerError::unknown_event_type(type_id))?;
+        let page = broker
+            .list_event_types(ctx, EventTypeQuery::new().id(id))
+            .await?;
+        let event_type = page
+            .items
+            .into_iter()
+            .next()
+            .ok_or_else(|| EventBrokerError::unknown_event_type(type_id))?;
         let topic = event_type.topic;
         self.topics
             .write()

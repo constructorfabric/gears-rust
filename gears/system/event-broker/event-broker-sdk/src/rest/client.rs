@@ -18,8 +18,8 @@ use crate::error::EventBrokerError;
 use crate::gts::EventV1;
 use crate::ids::{ConsumerGroupId, ProducerId, SubscriptionId};
 use crate::models::{
-    ConsumerGroup, ConsumerGroupQuery, CreateConsumerGroupRequest, EventType, Page,
-    PartitionAssignment, PartitionRange, ResetScope, Subscription, Topic, TopicSegment,
+    ConsumerGroup, ConsumerGroupQuery, CreateConsumerGroupRequest, EventType, EventTypeQuery, Page,
+    PartitionAssignment, PartitionRange, ResetScope, Subscription, Topic, TopicQuery, TopicSegment,
 };
 use crate::rest::stream;
 use crate::rest::wire;
@@ -512,6 +512,37 @@ fn interest_to_wire(interest: &crate::api::SubscriptionInterest) -> wire::Intere
     }
 }
 
+/// Renders one `$filter` clause over a GTS id list: `field eq '<id>'` for a
+/// single id, `field in ('a','b')` for several, `None` for an empty list.
+fn id_filter(field: &str, ids: &[impl std::fmt::Display]) -> Option<String> {
+    match ids {
+        [] => None,
+        [id] => Some(format!("{field} eq '{id}'")),
+        ids => {
+            let quoted: Vec<String> = ids.iter().map(|id| format!("'{id}'")).collect();
+            Some(format!("{field} in ({})", quoted.join(",")))
+        }
+    }
+}
+
+/// Decodes a paged list response into the SDK's [`Page`], mapping each wire row
+/// through `item_from_wire`.
+fn page_from_wire<T, W>(
+    page: wire::PageWire<W>,
+    item_from_wire: impl FnMut(W) -> Result<T, EventBrokerError>,
+) -> Result<Page<T>, EventBrokerError> {
+    Ok(Page {
+        items: page
+            .items
+            .into_iter()
+            .map(item_from_wire)
+            .collect::<Result<Vec<_>, _>>()?,
+        next_cursor: page.page_info.next_cursor,
+        prev_cursor: page.page_info.prev_cursor,
+        limit: u32::try_from(page.page_info.limit).unwrap_or(u32::MAX),
+    })
+}
+
 /// Parses a group's GTS instance id from a broker response into the SDK's
 /// uuid-backed `ConsumerGroupId`. Only anonymous groups (`<type>~<uuid>`) are
 /// supported for now; a named group's id has no uuid to carry, so it is reported
@@ -833,14 +864,9 @@ impl EventBrokerApi for RestBroker {
         }
         // The documented filterable fields: `id` (eq/in) and `kind` (eq).
         let mut filters = Vec::new();
-        match query.ids.as_slice() {
-            [] => {}
-            [id] => filters.push(format!("id eq '{}'", id.to_gts())),
-            ids => {
-                let quoted: Vec<String> =
-                    ids.iter().map(|id| format!("'{}'", id.to_gts())).collect();
-                filters.push(format!("id in ({})", quoted.join(",")));
-            }
+        let ids: Vec<String> = query.ids.iter().map(|id| id.to_gts()).collect();
+        if let Some(filter) = id_filter("id", &ids) {
+            filters.push(filter);
         }
         if let Some(kind) = query.kind {
             let token = wire::ConsumerGroupKindWire::from(kind).as_str();
@@ -857,16 +883,7 @@ impl EventBrokerApi for RestBroker {
         };
         let page: wire::PageWire<wire::ConsumerGroupWire> =
             self.call_json(ctx, Method::Get, &url, None).await?;
-        Ok(Page {
-            items: page
-                .items
-                .into_iter()
-                .map(consumer_group_from_wire)
-                .collect::<Result<Vec<_>, _>>()?,
-            next_cursor: page.page_info.next_cursor,
-            prev_cursor: page.page_info.prev_cursor,
-            limit: u32::try_from(page.page_info.limit).unwrap_or(u32::MAX),
-        })
+        page_from_wire(page, consumer_group_from_wire)
     }
 
     async fn delete_consumer_group(
@@ -951,9 +968,34 @@ impl EventBrokerApi for RestBroker {
         resolved.into_results()
     }
 
-    async fn list_topics(&self, ctx: &SecurityContext) -> Result<Vec<Topic>, EventBrokerError> {
-        let wires: Vec<wire::TopicWire> = self.list_all(ctx, &format!("{V1}/topics")).await?;
-        wires.into_iter().map(topic_from_wire).collect()
+    /// Sends `ids` as `$filter`. The broker rejects a `$filter` longer than 8 KiB with
+    /// `400` (`FILTER_TOO_LONG`), so one call carries about 100 ids.
+    async fn list_topics(
+        &self,
+        ctx: &SecurityContext,
+        query: TopicQuery,
+    ) -> Result<Page<Topic>, EventBrokerError> {
+        let mut params: Vec<(String, String)> = Vec::new();
+        if let Some(limit) = query.limit {
+            params.push(("limit".to_owned(), limit.to_string()));
+        }
+        if let Some(cursor) = query.cursor {
+            params.push(("cursor".to_owned(), cursor));
+        }
+        // The documented filterable field: `id` (eq/in).
+        let filter = id_filter("id", &query.ids);
+        if let Some(filter) = filter {
+            params.push(("$filter".to_owned(), filter));
+        }
+        let qs = serde_html_form::to_string(&params).unwrap_or_default();
+        let url = if qs.is_empty() {
+            self.url(&format!("{V1}/topics"))
+        } else {
+            self.url(&format!("{V1}/topics?{qs}"))
+        };
+        let page: wire::PageWire<wire::TopicWire> =
+            self.call_json(ctx, Method::Get, &url, None).await?;
+        page_from_wire(page, topic_from_wire)
     }
 
     async fn list_topic_segments(
@@ -991,31 +1033,41 @@ impl EventBrokerApi for RestBroker {
         })
     }
 
+    /// Sends `ids` and `topics` as one `$filter`. The broker rejects a `$filter`
+    /// longer than 8 KiB with `400` (`FILTER_TOO_LONG`), so one call carries
+    /// about 100 ids or topics.
     async fn list_event_types(
         &self,
         ctx: &SecurityContext,
-    ) -> Result<Vec<EventType>, EventBrokerError> {
-        let wires: Vec<wire::EventTypeWire> =
-            self.list_all(ctx, &format!("{V1}/event-types")).await?;
-        wires.into_iter().map(event_type_from_wire).collect()
-    }
-
-    async fn get_event_type(
-        &self,
-        ctx: &SecurityContext,
-        id: &str,
-    ) -> Result<EventType, EventBrokerError> {
-        // No dedicated route: fetch the list and select by id (design - Branch
-        // gaps).
-        let wires: Vec<wire::EventTypeWire> =
-            self.list_all(ctx, &format!("{V1}/event-types")).await?;
-        let found = wires.into_iter().find(|w| w.id == id).ok_or_else(|| {
-            EventBrokerError::EventTypeUnknown {
-                event_type: id.to_owned(),
-                detail: "no such event type".to_owned(),
-            }
-        })?;
-        event_type_from_wire(found)
+        query: EventTypeQuery,
+    ) -> Result<Page<EventType>, EventBrokerError> {
+        let mut params: Vec<(String, String)> = Vec::new();
+        if let Some(limit) = query.limit {
+            params.push(("limit".to_owned(), limit.to_string()));
+        }
+        if let Some(cursor) = query.cursor {
+            params.push(("cursor".to_owned(), cursor));
+        }
+        // The documented filterable fields: `id` and `topic` (both eq/in).
+        let mut filters = Vec::new();
+        if let Some(filter) = id_filter("id", &query.ids) {
+            filters.push(filter);
+        }
+        if let Some(filter) = id_filter("topic", &query.topics) {
+            filters.push(filter);
+        }
+        if !filters.is_empty() {
+            params.push(("$filter".to_owned(), filters.join(" and ")));
+        }
+        let qs = serde_html_form::to_string(&params).unwrap_or_default();
+        let url = if qs.is_empty() {
+            self.url(&format!("{V1}/event-types"))
+        } else {
+            self.url(&format!("{V1}/event-types?{qs}"))
+        };
+        let page: wire::PageWire<wire::EventTypeWire> =
+            self.call_json(ctx, Method::Get, &url, None).await?;
+        page_from_wire(page, event_type_from_wire)
     }
 }
 
