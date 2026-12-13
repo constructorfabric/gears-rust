@@ -695,8 +695,9 @@ Readiness does not use `deps`: `/readyz` already gates on `#[toolkit::consumes]`
   starts first.
 * **Cycles.** A cycle in the combined graph (`#[toolkit::consumes]` and `after` edges) is a start-up
   error that names the gears in the cycle. The combined graph of today's gears has no cycle.
-* **Deterministic order.** Among gears whose edges are satisfied, the lexicographically smallest
-  gear name starts first, so the order is the same on every run. Today it is not: `build_dependency_graph`
+* **Deterministic order.** The system group starts before the application group, as today. Within
+  each group, among gears whose edges are satisfied, the lexicographically smallest gear name starts
+  first, so the order is the same on every run. Today it is not: `build_dependency_graph`
   takes the node order from a `HashMap`, and gears with no edge between them can start in a
   different order from run to run.
 * `stop` keeps running in reverse order.
@@ -744,8 +745,8 @@ has no `init` to precede. It is wired into the process-wide hub:
   (`gears/system/cluster/cluster-sdk/src/wiring.rs`).
 
 Per-gear wiring needs service-discovery's `DirectoryClient` to exist. When service-discovery is
-linked, it is therefore implicitly first in the system group, with an implicit ordering edge to
-every system gear that declares `#[toolkit::consumes]`. A process without service-discovery (Profile 1
+linked, it is therefore implicitly first in the system group: an implicit ordering edge runs from
+service-discovery to every other system gear in the process, and it appears among the reported edges. A process without service-discovery (Profile 1
 with discovery off, see `run_startup_phases` in `libs/toolkit/src/runtime/host_runtime.rs` and
 `cpt-cf-adr-optional-service-discovery`) has no such edge; per-gear wiring then uses static
 endpoints only, and a consumer that needs the directory behaves as today.
