@@ -131,9 +131,17 @@ impl RestartPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RestartDecision {
     /// Restart after `delay`; `attempt` counts restarts in the window, from 1.
-    Restart { delay: Duration, attempt: u32 },
+    Restart {
+        /// Backoff to wait before the respawn.
+        delay: Duration,
+        /// Restarts in the current window, this one included, from 1.
+        attempt: u32,
+    },
     /// The budget is spent: `restarts` restarts already fell inside the window.
-    GiveUp { restarts: u32 },
+    GiveUp {
+        /// Restarts that fell inside the window before giving up.
+        restarts: u32,
+    },
 }
 
 /// Applies a [`RestartPolicy`] to the exits of one child.
@@ -155,6 +163,7 @@ impl RestartTracker {
         }
     }
 
+    /// The policy in effect, after clamping.
     pub(crate) fn policy(&self) -> &RestartPolicy {
         &self.policy
     }
