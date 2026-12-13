@@ -400,7 +400,8 @@ Permissions deny by default: `products:read` covers scoped reads, `products:auth
 reference mutations, the draft delete, the usage-type picker and orphan recovery, `products:submit` lifecycle proposals and withdrawal,
 `products:approve` decisions, and `products:settings` approval-policy writes and reads. A derived usage type is the
 resource `derived_usage_type` with one permission, `author`, for its two writes; its reads take `sku:read` (P-D-231, O-3). `sku:service_read`
-is a platform service principal's read of SKU heads in another tenant through the in-process registry (P-D-283). Reference operations also
+is a platform service principal's read in another tenant's catalog: SKU heads through the in-process registry (P-D-283), a SKU
+through `ProductsClient::get_sku` (P-D-284) and a derived meter through `UsageMeterSemanticsV1::resolve_in` (P-D-285). Reference operations also
 check the authenticated owner gear; operator force-release requires explicit operator authorization and
 reason. SoD and submitter checks apply in the domain regardless of grants (spec §6, §7.3).
 

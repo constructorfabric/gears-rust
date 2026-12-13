@@ -350,12 +350,12 @@ async fn hold_policy_answers_the_configured_policy_behind_a_collection_level_pla
         clock(),
         policy,
     );
-    let answer = service.hold_policy(&ctx("read")).await.unwrap();
+    let answer = service.hold_policy(&ctx("read"), None).await.unwrap();
     assert_eq!((answer.version, answer.duration_seconds), (7, 3600));
     // A caller the PDP refuses `plan:read` is denied; the PDP being down is unavailable.
     assert_eq!(
         service
-            .hold_policy(&ctx("denied"))
+            .hold_policy(&ctx("denied"), None)
             .await
             .unwrap_err()
             .status_code(),
@@ -363,7 +363,7 @@ async fn hold_policy_answers_the_configured_policy_behind_a_collection_level_pla
     );
     assert_eq!(
         service
-            .hold_policy(&ctx("outage"))
+            .hold_policy(&ctx("outage"), None)
             .await
             .unwrap_err()
             .status_code(),

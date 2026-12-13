@@ -30,9 +30,8 @@ impl PricingAssessmentV1 for PricingAssessmentProvider {
     async fn hold_policy(
         &self,
         ctx: &SecurityContext,
-        _query: HoldPolicyQuery,
+        query: HoldPolicyQuery,
     ) -> Result<HoldPolicy, CanonicalError> {
-        // The read has no parameters; the query exists for the contract IR.
-        self.service.hold_policy(ctx).await
+        self.service.hold_policy(ctx, query.catalog_tenant_id).await
     }
 }

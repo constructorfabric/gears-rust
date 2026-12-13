@@ -5,7 +5,7 @@ use crate::{
         pricing_read::{PricingReadProvider, project_resolution},
         rest::authoring::support::{self, DoorError},
     },
-    authz::{actions, resource_types},
+    authz::resource_types,
     domain::{
         RuleError, book,
         commercial_terms::{
@@ -46,6 +46,9 @@ use uuid::Uuid;
 struct Request {
     scope: AccessScope,
     plan_scope: AccessScope,
+    /// Whether the caller accepts on the service path (D-557): a platform service subject of
+    /// another tenant, authorized by `acceptance × service_create` in the seller's tenant.
+    service: bool,
     key: CommandScope,
     digest: bss_pricing_sdk::Digest,
     query: NewSaleQuery,
@@ -60,7 +63,9 @@ impl CommercialTermsService {
         meta: CommandMeta,
     ) -> Result<AcceptanceReceipt, CanonicalError> {
         let tenant = query.tenant_axes.seller_tenant_id;
-        let scope = self.scope(ctx, tenant, actions::CREATE, None).await?;
+        // D-557: a platform service subject of another tenant takes the service path; its plan
+        // read below takes the plan service path too (D-556), through the read provider's gate.
+        let (scope, service) = self.create_scope(ctx, tenant).await?;
         let reader = PricingReadProvider::new(self.state.clone(), self.enforcer.clone());
         let plan_scope = reader
             .scope(ctx, tenant, &resource_types::PLAN, query.plan_revision_id)
@@ -74,6 +79,7 @@ impl CommercialTermsService {
         let request = Arc::new(Request {
             scope,
             plan_scope,
+            service,
             key: CommandScope {
                 tenant_id: tenant,
                 caller_tenant_id: ctx.subject_tenant_id(),
@@ -155,7 +161,7 @@ impl CommercialTermsService {
             .await?;
             let resolved = project_resolution(&snapshot)?;
             let bindings = selected(request.query.plan_id, &request.query.selections, &resolved)?;
-            self.authorize_prices(ctx, &reader, tenant, &bindings)
+            self.authorize_prices(ctx, &reader, tenant, &bindings, request.service)
                 .await?;
             let evidence = self
                 .observe(ctx, &request.query, &snapshot, &bindings, captured_on)
@@ -188,13 +194,18 @@ impl CommercialTermsService {
     }
     /// The price half of the read authorization a sale shares with `resolve`: `price:read` on
     /// each distinct selected binding's price, which must then be visible in that scope. A price
-    /// two bindings share is asked once.
+    /// two bindings share is asked once. On the `service` path no price read is asked: each price
+    /// is only required to exist in the catalog tenant. Only a caller whose plan or command gate
+    /// already took the service path passes `service`: the acceptance command after
+    /// `acceptance × service_create` (D-557), the assessment after `plan × service_read` on every
+    /// line (D-556).
     pub(super) async fn authorize_prices(
         &self,
         ctx: &SecurityContext,
         reader: &PricingReadProvider,
         tenant: Uuid,
         bindings: &[AcceptedBinding],
+        service: bool,
     ) -> Result<(), DoorError> {
         let db = self.state.db.db();
         let mut asked = BTreeSet::new();
@@ -202,9 +213,17 @@ impl CommercialTermsService {
             if !asked.insert(binding.price.price_id) {
                 continue;
             }
-            let price_scope = reader
-                .scope(ctx, tenant, &resource_types::PRICE, binding.price.price_id)
-                .await?;
+            // D-557, as D-555 reads a receipt's prices: on the service path the bound prices are
+            // those the plan's authorized resolution selected, so they are read in the seller's
+            // catalog tenant under no price read of their own; a price row that is gone is still
+            // refused. Every other caller keeps `price:read` (D-511).
+            let price_scope = if service {
+                AccessScope::for_tenant(tenant)
+            } else {
+                reader
+                    .scope(ctx, tenant, &resource_types::PRICE, binding.price.price_id)
+                    .await?
+            };
             price_repo::find(&db.conn()?, &price_scope, tenant, binding.price.price_id)
                 .await?
                 .ok_or_else(|| CanonicalError::from(R::PermissionDenied))?;
@@ -263,9 +282,14 @@ impl CommercialTermsService {
             && s.revision.state == "published";
         for (b, sku) in bindings.iter().zip(&skus) {
             if let Some(policy) = &b.usage_rating_policy {
-                let meter =
-                    meter_semantics::resolve(&self.state.hub, ctx, &(&policy.content).into(), sku)
-                        .await?;
+                let meter = meter_semantics::resolve(
+                    &self.state.hub,
+                    ctx,
+                    tenant,
+                    &(&policy.content).into(),
+                    sku,
+                )
+                .await?;
                 evidence.push(serde_json::json!({"entry_id": b.price_book_entry_id, "sku_revision": sku.revision.to_string(), "meter": meter}));
             }
         }

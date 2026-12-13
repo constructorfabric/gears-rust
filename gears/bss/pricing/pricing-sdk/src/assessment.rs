@@ -182,9 +182,28 @@ pub struct HoldPolicy {
     pub duration_seconds: u32,
 }
 
-/// Input of the hold-policy read, which has no parameters; the contract IR requires a named input.
+/// Input of the hold-policy read.
+///
+/// The policy is the deployment's, so the query only says in which catalog the read is
+/// authorized. `Default` names none: the caller's own tenant decides it, as before. A catalog
+/// tenant other than the caller's lets a platform service subject homed elsewhere read the policy
+/// a sale of that seller follows (D-556).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct HoldPolicyQuery;
+#[non_exhaustive]
+pub struct HoldPolicyQuery {
+    /// The seller catalog's tenant the read is authorized in; `None` is the caller's own tenant.
+    pub catalog_tenant_id: Option<uuid::Uuid>,
+}
+
+impl HoldPolicyQuery {
+    /// A read authorized in `tenant`'s catalog (D-556).
+    #[must_use]
+    pub fn in_catalog(tenant: uuid::Uuid) -> Self {
+        Self {
+            catalog_tenant_id: Some(tenant),
+        }
+    }
+}
 
 /// Non-binding assessment capability. It never writes and never issues an admission token.
 #[async_trait::async_trait]

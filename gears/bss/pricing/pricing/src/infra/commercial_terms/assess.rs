@@ -60,7 +60,9 @@ struct Wanted {
 impl CommercialTermsService {
     /// Assess a basket without admitting it (D-558). Authorized as `resolve` is: `plan:read` on
     /// each named revision before any storage read, then `price:read` on each distinct resolved
-    /// binding's price; a refusal of either fails the whole call. `acceptance:create` is never
+    /// binding's price; a refusal of either fails the whole call. A platform service subject of
+    /// another tenant asks `plan × service_read` in the seller's tenant instead and no price read:
+    /// its prices are those that authorized resolution selected (D-556). `acceptance:create` is never
     /// asked. A basket of more than [`ASSESSMENT_LINES_MAX`] lines is refused before the decision
     /// point is asked.
     pub async fn assess(
@@ -207,7 +209,10 @@ impl CommercialTermsService {
             .filter(|b| authorized.insert(b.price.price_id))
             .cloned()
             .collect();
-        self.authorize_prices(ctx, reader, tenant, &fresh)
+        // A service principal homed elsewhere read every plan on the service path (D-556),
+        // so its prices are those that authorized resolution selected, as at acceptance (D-557).
+        let service = crate::api::pricing_read::plan_service(ctx, tenant);
+        self.authorize_prices(ctx, reader, tenant, &fresh, service)
             .await
             .map_err(read_failure)?;
         // D-524: the book sells today and on the judged day, as `check` asks of a sale.

@@ -184,7 +184,11 @@ async fn the_catalog_family_admits_under_concurrent_publication() {
     let registry = registry().await;
     let pricing = manifest(&BssPricingGear::default());
     let products = manifest(&BssProductsGear::default());
-    assert_owns(&pricing, bss_pricing::authz::labels::ALL, 20);
+    assert_owns(
+        &pricing,
+        bss_pricing::authz::labels::ALL,
+        bss_pricing::gts::permissions::all().len(),
+    );
     assert_owns(&products, bss_products::authz::labels::ALL, 18);
 
     let (a, b) = tokio::join!(

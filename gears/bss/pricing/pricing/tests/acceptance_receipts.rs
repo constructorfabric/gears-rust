@@ -653,7 +653,7 @@ async fn hold_policy_read_writes_nothing() {
         version: std::num::NonZeroU64::new(7).unwrap(),
         duration_seconds: std::num::NonZeroU32::new(3600).unwrap(),
     };
-    let answer = f.service(policy).hold_policy(&f.ctx).await.unwrap();
+    let answer = f.service(policy).hold_policy(&f.ctx, None).await.unwrap();
     assert_eq!((answer.version, answer.duration_seconds), (7, 3600));
     assert_eq!(f.counts().await, before);
 }

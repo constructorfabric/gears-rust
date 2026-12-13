@@ -180,8 +180,9 @@ pub type Decision = (
     Option<authz_resolver_sdk::models::TenantMode>,
 );
 
-/// D-555: a policy whose scope is `In([holds])`. A platform service subject holds only
-/// `acceptance:service_read`; any other subject holds every grant. Every decision is recorded.
+/// D-555, D-557: a policy whose scope is `In([holds])`. A platform service subject holds only the
+/// `service_*` grants (`service_read`, `service_create`); any other subject holds every grant.
+/// Every decision is recorded.
 pub struct ServiceGrant {
     pub holds: Uuid,
     pub seen: parking_lot::Mutex<Vec<Decision>>,
@@ -221,7 +222,7 @@ impl authz_resolver_sdk::AuthZResolverApi for ServiceGrant {
             .as_deref()
             .is_some_and(|t| bss_pricing::authz::SERVICE_SUBJECT_TYPES.contains(&t));
         Ok(EvaluationResponse {
-            decision: !service || request.action.name == "service_read",
+            decision: !service || request.action.name.starts_with("service_"),
             context: EvaluationResponseContext {
                 constraints: vec![Constraint {
                     predicates: vec![Predicate::In(InPredicate::new(
