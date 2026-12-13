@@ -22,7 +22,6 @@ fn request_validation_delegates_name_bounds_without_mutating_inputs() {
     for (name, valid) in [(" name ".to_owned(), true), ("x".repeat(256), false)] {
         let request = CreateTenantRequest::new(
             Uuid::nil(),
-            Uuid::nil(),
             &name,
             gts::GtsTypeId::new(gts_id!("cf.core.am.tenant_type.v1~cf.core.am.customer.v1~")),
         );

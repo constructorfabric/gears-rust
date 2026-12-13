@@ -1,7 +1,10 @@
 //! Account Management SDK — public contract surface.
 //!
-//! This crate publishes the inter-gear client trait
-//! ([`AccountManagementClient`]) and its data types. Per
+//! This crate publishes the inter-gear contract
+//! ([`AccountManagementApi`], formerly `AccountManagementClient`, still
+//! available under that name), its REST projection ([`rest`]: the
+//! generated client behind the `rest-client` feature, the route
+//! registration behind `rest-server`) and its data types. Per
 //! [ADR 0005][adr] the trait boundary is
 //! [`toolkit_canonical_errors::CanonicalError`]; the SDK additionally
 //! ships [`AccountManagementError`] as an **opt-in** typed projection
@@ -50,6 +53,7 @@ pub mod precondition;
 pub mod principal_lifecycle;
 pub mod quota;
 pub mod reason;
+pub mod rest;
 pub mod tenant;
 pub mod tenant_lifecycle;
 mod tenant_validation;
@@ -62,7 +66,7 @@ pub use user_validation::UserInputValidationError;
 #[cfg(test)]
 mod user_validation_tests;
 
-pub use client::AccountManagementClient;
+pub use client::{AccountManagementApi, AccountManagementClient, account_management_api_ir};
 pub use error::AccountManagementError;
 pub use gts::{
     CONVERSION_REQUEST_RESOURCE_TYPE, IdpPluginSpecV1, PrincipalLifecycleHookSpecV1,
@@ -74,9 +78,10 @@ pub use idp::{
     IdpProvisionResult, IdpProvisionTarget, IdpProvisionTenantRequest,
 };
 pub use idp_service_account::{
-    IdpListServiceAccountsRequest, IdpProvisionServiceAccountRequest,
+    CreateServiceAccountRequest, IdpListServiceAccountsRequest, IdpProvisionServiceAccountRequest,
     IdpRevokeServiceAccountRequest, IdpRotateServiceAccountSecretRequest,
     IdpServiceAccountCredentials, IdpServiceAccountFailure, IdpServiceAccountSummary,
+    ServiceAccountList,
 };
 pub use idp_user::{
     IdpDeprovisionUserRequest, IdpListUsersRequest, IdpNewUser, IdpProvisionUserRequest,
@@ -84,12 +89,13 @@ pub use idp_user::{
     IdpUserFilterField, IdpUserOperationFailure, IdpUserPagination, IdpUserPaginationError,
     IdpUserPatch, IdpUserQuery, ListUsersQuery, NewUserPassword,
 };
-pub use metadata::{
-    MetadataEntry, MetadataEntryFilterField, MetadataEntryQuery, UpsertMetadataRequest,
-};
+pub use metadata::{MetadataEntry, MetadataEntryFilterField, MetadataEntryQuery, ResolvedMetadata};
 pub use principal_lifecycle::{
     PrincipalLifecycleEvent, PrincipalLifecycleHookError, PrincipalLifecycleHookV1,
 };
+pub use rest::{AccountManagementApiRest, account_management_api_rest_http_binding};
+#[cfg(feature = "rest-client")]
+pub use rest::{AccountManagementApiRestClient, AccountManagementApiRestResolvingClient};
 pub use tenant::{
     CreateTenantRequest, Tenant, TenantAncestor, TenantId, TenantInfoFilterField, TenantInfoQuery,
     TenantNode, TenantStatus, UpdateTenantRequest,

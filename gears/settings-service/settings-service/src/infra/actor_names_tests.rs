@@ -1115,19 +1115,19 @@ recording_am! {
     update_tenant(Uuid, am::UpdateTenantRequest) -> am::Tenant;
     suspend_tenant(Uuid) -> am::Tenant;
     unsuspend_tenant(Uuid) -> am::Tenant;
-    delete_tenant(Uuid) -> am::Tenant;
+    delete_tenant(Uuid) -> ();
     create_user(Uuid, am::IdpNewUser) -> IdpUser;
     get_user(Uuid, Uuid) -> IdpUser;
     delete_user(Uuid, Uuid) -> ();
     update_user(Uuid, Uuid, am::IdpUserPatch) -> IdpUser;
-    create_service_account(Uuid, String, Vec<String>) -> am::IdpServiceAccountCredentials;
-    list_service_accounts(Uuid) -> Vec<am::IdpServiceAccountSummary>;
+    create_service_account(Uuid, am::CreateServiceAccountRequest) -> am::IdpServiceAccountCredentials;
+    list_service_accounts(Uuid) -> am::ServiceAccountList;
     rotate_service_account_secret(Uuid, &str) -> am::IdpServiceAccountCredentials;
     revoke_service_account(Uuid, &str) -> ();
     get_metadata(Uuid, gts::GtsTypeId) -> am::MetadataEntry;
-    resolve_metadata(Uuid, gts::GtsTypeId) -> Option<am::MetadataEntry>;
+    resolve_metadata(Uuid, gts::GtsTypeId) -> am::ResolvedMetadata;
     list_metadata(Uuid, &toolkit_odata::ODataQuery) -> Page<am::MetadataEntry>;
-    upsert_metadata(Uuid, am::UpsertMetadataRequest) -> am::MetadataEntry;
+    upsert_metadata(Uuid, gts::GtsTypeId, serde_json::Value) -> am::MetadataEntry;
     delete_metadata(Uuid, gts::GtsTypeId) -> ();
 }
 

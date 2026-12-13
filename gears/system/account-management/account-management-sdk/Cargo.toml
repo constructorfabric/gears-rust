@@ -16,6 +16,22 @@ name = "account_management_sdk"
 [lints]
 workspace = true
 
+[features]
+# Generated REST client (`AccountManagementApiRestClient` and its
+# `...RestResolvingClient` wrapper) for out-of-process consumers.
+rest-client = ["toolkit-contract/rest-client", "dep:toolkit-http"]
+# Generated server route registration (`register_account_management_api_rest_routes`)
+# for the account-management gear, which hosts the projection.
+rest-server = ["toolkit-contract/rest-server", "dep:axum"]
+# Real OTEL propagation + client metrics in the generated REST client.
+otel = ["rest-client", "toolkit-contract/otel"]
+
+# `#[toolkit::contract]` puts `#[::async_trait::async_trait]` on the trait it
+# generates; cargo-shear misses it because `--expand` expands that attribute
+# away before it scans.
+[package.metadata.cargo-shear]
+ignored = ["async-trait"]
+
 [dependencies]
 # Per ADR 0005 the trait boundary is `CanonicalError`; the SDK ships
 # `AccountManagementError` as an opt-in `From<CanonicalError>`
@@ -43,8 +59,10 @@ gts = { workspace = true }
 
 # `IdpServiceAccountCredentials::client_secret` is a `SecretString`
 # per the workspace MUST-wrap rule for secret-shaped strings: redacted
-# `Debug`, zeroize-on-drop, and no Serde — so a credential cannot be
-# logged or serialised into a response body by accident.
+# `Debug`, zeroize-on-drop, and no `Serialize` — so a credential cannot be
+# logged or serialised into a response body by accident. It derives
+# `Deserialize` only, so the generated REST client can read the
+# credentials the provision and rotate-secret routes return.
 secrecy = { workspace = true }
 
 # Tenant-resolver SDK is the canonical home for the public-facing
@@ -87,6 +105,13 @@ toolkit-security = { workspace = true }
 # macro generates code against.
 toolkit = { workspace = true }
 toolkit-gts = { workspace = true }
+# Contract runtime the `#[toolkit::contract]` / `#[toolkit::rest_contract]`
+# expansions call into (`AccountManagementApi` and its REST projection).
+toolkit-contract = { workspace = true }
+# Direct deps emitted into the generated REST client (rest-client feature).
+toolkit-http = { workspace = true, optional = true }
+# Direct dep emitted into the generated route registration (rest-server).
+axum = { workspace = true, optional = true }
 schemars = { workspace = true }
 email_address = { workspace = true }
 
@@ -100,4 +125,10 @@ email_address = { workspace = true }
 time = { workspace = true, features = ["serde-well-known", "macros"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net"] }
+# tests/rest_roundtrip.rs: the generated client against stub routes on a
+# local listener.
+axum = { workspace = true }
+http = { workspace = true }
+serde_html_form = { workspace = true }
+cf-gears-account-management-sdk = { path = ".", features = ["rest-client", "rest-server"] }

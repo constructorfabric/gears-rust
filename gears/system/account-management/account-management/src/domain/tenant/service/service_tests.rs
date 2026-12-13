@@ -76,12 +76,14 @@ fn make_service(repo: Arc<FakeTenantRepo>, outcome: FakeOutcome) -> TenantServic
     .with_registry(Arc::new(ConstantTypeRegistry(CUSTOMER_TENANT_TYPE_ID)))
 }
 
-fn child_input(child_id: Uuid, parent_id: Uuid) -> CreateTenantRequest {
-    CreateTenantRequest::new(
+fn child_input(child_id: Uuid, parent_id: Uuid) -> CreateTenantInput {
+    CreateTenantInput::with_child_id(
         child_id,
-        parent_id,
-        "child",
-        gts::GtsTypeId::new(CUSTOMER_TENANT_TYPE_ID),
+        account_management_sdk::CreateTenantRequest::new(
+            parent_id,
+            "child",
+            gts::GtsTypeId::new(CUSTOMER_TENANT_TYPE_ID),
+        ),
     )
 }
 

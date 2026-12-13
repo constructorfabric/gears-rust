@@ -48,8 +48,11 @@
 //! surface mapping.
 
 use gts::GtsTypeId;
-use serde::{Deserialize, Serialize};
+use serde::ser::{Error as _, SerializeMap as _};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
+use toolkit_odata::ast::{CompareOperator, Expr};
+use toolkit_odata::filter::{FilterField, FilterNode, FilterOp};
 use toolkit_odata_macros::ODataFilterable;
 use uuid::Uuid;
 
@@ -737,6 +740,34 @@ impl IdpUserPatch {
     }
 }
 
+/// Serializes as the JSON Merge Patch (RFC 7396) body of
+/// `PATCH /account-management/v1/tenants/{tenant_id}/users/{user_id}`:
+/// a `None` field is left out, `Some(None)` is an explicit `null` (clear)
+/// and `Some(Some(v))` / `Some(v)` is the value. `password` carries its
+/// plaintext value, as the route expects; never log the serialized form.
+impl Serialize for IdpUserPatch {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(username) = &self.username {
+            map.serialize_entry("username", username)?;
+        }
+        for (key, field) in [
+            ("email", &self.email),
+            ("display_name", &self.display_name),
+            ("first_name", &self.first_name),
+            ("last_name", &self.last_name),
+        ] {
+            if let Some(value) = field {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        if let Some(password) = &self.password {
+            map.serialize_entry("password", password)?;
+        }
+        map.end()
+    }
+}
+
 /// Request shape for [`crate::idp::IdpPluginClient::update_user`].
 ///
 /// `tenant_context.tenant_id` is the tenant scope; see
@@ -1140,6 +1171,86 @@ impl ListUsersQuery {
             filter: Some(filter),
             order: None,
         }
+    }
+}
+
+/// Serializes as the query string of
+/// `GET /account-management/v1/tenants/{tenant_id}/users`: `$filter`
+/// (the typed filter rendered as `OData` text), `cursor` when continuing a
+/// listing, otherwise `$orderby`, and `limit` (the page size). A
+/// continuation sends no `$orderby`, because the route takes the order
+/// from the cursor and rejects a request carrying both.
+///
+/// Fails when the filter has no `$filter` spelling: a composite with an
+/// operator other than `and` / `or`, an empty composite, or a binary node
+/// whose operator is not a comparison or string function.
+impl Serialize for ListUsersQuery {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(filter) = &self.filter {
+            let expr = filter_node_to_expr(filter).map_err(S::Error::custom)?;
+            let text = toolkit_odata::encode_filter(&expr).map_err(S::Error::custom)?;
+            map.serialize_entry("$filter", &text)?;
+        }
+        if let Some(cursor) = self.pagination.cursor() {
+            map.serialize_entry("cursor", cursor)?;
+        } else if let Some(order) = &self.order
+            && let Some(text) = toolkit_odata::encode_orderby(order).map_err(S::Error::custom)?
+        {
+            map.serialize_entry("$orderby", &text)?;
+        }
+        map.serialize_entry("limit", &self.pagination.top())?;
+        map.end()
+    }
+}
+
+/// The `OData` expression a typed filter node was lowered from: the inverse
+/// of [`toolkit_odata::filter::convert_expr_to_filter_node`].
+fn filter_node_to_expr<F: FilterField>(node: &FilterNode<F>) -> Result<Expr, String> {
+    match node {
+        FilterNode::Binary { field, op, value } => {
+            let left = Box::new(Expr::Identifier(field.name().to_owned()));
+            let right = Box::new(Expr::Value(value.clone()));
+            let compare = |op| Ok(Expr::Compare(left.clone(), op, right.clone()));
+            let function = |name: &str| {
+                Ok(Expr::Function(
+                    name.to_owned(),
+                    vec![*left.clone(), *right.clone()],
+                ))
+            };
+            match op {
+                FilterOp::Eq => compare(CompareOperator::Eq),
+                FilterOp::Ne => compare(CompareOperator::Ne),
+                FilterOp::Gt => compare(CompareOperator::Gt),
+                FilterOp::Ge => compare(CompareOperator::Ge),
+                FilterOp::Lt => compare(CompareOperator::Lt),
+                FilterOp::Le => compare(CompareOperator::Le),
+                FilterOp::Contains => function("contains"),
+                FilterOp::StartsWith => function("startswith"),
+                FilterOp::EndsWith => function("endswith"),
+                FilterOp::In | FilterOp::And | FilterOp::Or => Err(format!(
+                    "`{op}` is not a comparison on field `{}`",
+                    field.name()
+                )),
+            }
+        }
+        FilterNode::InList { field, values } => Ok(Expr::In(
+            Box::new(Expr::Identifier(field.name().to_owned())),
+            values.iter().cloned().map(Expr::Value).collect(),
+        )),
+        FilterNode::Composite { op, children } => {
+            let join: fn(Box<Expr>, Box<Expr>) -> Expr = match op {
+                FilterOp::And => Expr::And,
+                FilterOp::Or => Expr::Or,
+                other => return Err(format!("`{other}` does not combine filters")),
+            };
+            let mut exprs = children.iter().map(filter_node_to_expr);
+            let first = exprs
+                .next()
+                .ok_or_else(|| format!("an empty `{op}` has no `$filter` spelling"))??;
+            exprs.try_fold(first, |acc, next| Ok(join(Box::new(acc), Box::new(next?))))
+        }
+        FilterNode::Not(inner) => Ok(Expr::Not(Box::new(filter_node_to_expr(inner)?))),
     }
 }
 

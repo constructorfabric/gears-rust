@@ -21,7 +21,7 @@ use crate::api::rest::dto::{TenantCreateRequestDto, TenantDto, TenantUpdateReque
 use crate::api::rest::handlers::common::{
     bind_cursor_to_children_mode, clamp_listing_top, parse_recursive_flag,
 };
-use crate::domain::tenant::service::TenantService;
+use crate::domain::tenant::service::{CreateTenantInput, TenantService};
 use crate::infra::storage::repo_impl::TenantRepoImpl;
 
 /// Concrete alias — pins the generic `TenantService<R>` so axum's
@@ -58,7 +58,7 @@ pub async fn create_tenant(
     Extension(svc): Extension<Arc<ConcreteTenantService>>,
     Json(body): Json<TenantCreateRequestDto>,
 ) -> ApiResult<impl IntoResponse> {
-    let request = body.into_sdk_create_request();
+    let request = CreateTenantInput::from_request(body.into_sdk_create_request());
     let tenant = svc.create_tenant(&ctx, request).await?;
     let id_str = tenant.id.to_string();
     let dto = TenantDto::from_sdk_tenant(tenant);

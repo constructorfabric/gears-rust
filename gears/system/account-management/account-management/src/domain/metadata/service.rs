@@ -10,14 +10,14 @@
 //! * [`MetadataService::list_metadata`] — cursor-paginated direct-on-
 //!   tenant listing (NO ancestor walk per FEATURE §3.1). Accepts an
 //!   [`ODataQuery`] for filter / order / cursor / limit; returns a
-//!   [`toolkit_odata::Page<MetadataEntry>`].
+//!   [`toolkit_odata::Page<MetadataRecord>`].
 //! * [`MetadataService::get_metadata`] — single-entry read; surfaces
 //!   the unified metadata 404 (both "schema unknown to registry"
 //!   and "entry missing for tenant" collapse to
 //!   [`DomainError::MetadataEntryNotFound`]).
 //! * [`MetadataService::upsert_metadata`] — upsert at
 //!   `(tenant_id, schema_uuid)`; returns the post-write
-//!   [`MetadataEntry`]. The insert-vs-update discriminator is recorded
+//!   [`MetadataRecord`]. The insert-vs-update discriminator is recorded
 //!   on the `am.events:metadata_upserted` audit line (`outcome=created`
 //!   / `updated`) and on the internal [`UpsertOutcome`] returned by
 //!   the repo seam — the SDK contract surfaces only the entry per
@@ -44,7 +44,7 @@
 
 use std::sync::Arc;
 
-use account_management_sdk::{MetadataEntry, UpsertMetadataRequest};
+use crate::domain::metadata::{MetadataRecord, UpsertMetadataRequest};
 use authz_resolver_sdk::PolicyEnforcer;
 use authz_resolver_sdk::pep::ResourceType;
 use gts::GtsTypeId;
@@ -343,7 +343,7 @@ impl MetadataService {
     /// `toolkit_db::odata::paginate_odata`. Stable tiebreaker on
     /// `schema_uuid` keeps cursor re-reads deterministic.
     ///
-    /// Each returned [`MetadataEntry`] carries the public chained
+    /// Each returned [`MetadataRecord`] carries the public chained
     /// `type_id` re-hydrated from the registry per FEATURE §2 step
     /// 4 — `dbtable-tenant-metadata` MUST NOT retain the public id
     /// per `dod-tenant-metadata-schema-registration-and-uuid-derivation`.
@@ -372,7 +372,7 @@ impl MetadataService {
         ctx: &SecurityContext,
         tenant_id: Uuid,
         query: &ODataQuery,
-    ) -> Result<Page<MetadataEntry>, DomainError> {
+    ) -> Result<Page<MetadataRecord>, DomainError> {
         // Outer gate: caller must be allowed to LIST on the tenant at
         // all. Per-row schema filtering happens after the page is
         // hydrated (`caller_allows_schema_read` below).
@@ -420,7 +420,7 @@ impl MetadataService {
         // for a row is silently dropped (the documented "omit"
         // semantic); any other PDP failure propagates so transport /
         // policy-load errors fail closed.
-        let mut items: Vec<MetadataEntry> = Vec::with_capacity(page.items.len());
+        let mut items: Vec<MetadataRecord> = Vec::with_capacity(page.items.len());
         for row in page.items {
             let Some(gts_type_id) = id_by_uuid.get(&row.schema_uuid).cloned() else {
                 // Orphan row: `schema_uuid` is in `tenant_metadata`
@@ -499,7 +499,7 @@ impl MetadataService {
         ctx: &SecurityContext,
         tenant_id: Uuid,
         type_id: GtsTypeId,
-    ) -> Result<MetadataEntry, DomainError> {
+    ) -> Result<MetadataRecord, DomainError> {
         let parsed = ParsedTypeId::parse(type_id.as_ref())?;
         let scope = self
             .authorize(ctx, pep::actions::READ, tenant_id, Some(parsed.as_str()))
@@ -544,7 +544,7 @@ impl MetadataService {
     /// Upsert the row at `(tenant_id, schema_uuid)`.
     ///
     /// Implements `cpt-cf-account-management-flow-tenant-metadata-put`.
-    /// The return value is the post-write [`MetadataEntry`]; the
+    /// The return value is the post-write [`MetadataRecord`]; the
     /// insert-vs-update discriminator is recorded on the
     /// `am.events:metadata_upserted` audit line (`outcome=created` /
     /// `updated`) and on the internal [`UpsertOutcome`] crossing the
@@ -588,7 +588,7 @@ impl MetadataService {
         ctx: &SecurityContext,
         tenant_id: Uuid,
         input: UpsertMetadataRequest,
-    ) -> Result<MetadataEntry, DomainError> {
+    ) -> Result<MetadataRecord, DomainError> {
         let UpsertMetadataRequest {
             type_id,
             value,
@@ -759,7 +759,7 @@ impl MetadataService {
         ctx: &SecurityContext,
         tenant_id: Uuid,
         type_id: GtsTypeId,
-    ) -> Result<Option<MetadataEntry>, DomainError> {
+    ) -> Result<Option<MetadataRecord>, DomainError> {
         let parsed = ParsedTypeId::parse(type_id.as_ref())?;
         // Reuse the READ action: the resolved value is the caller's
         // effective config for their schema slot, and the inheritance
@@ -1037,7 +1037,7 @@ impl MetadataService {
 }
 
 /// Project a [`MetadataRow`] + its public chained `type_id` into
-/// the [`MetadataEntry`] surface returned by every read-flow.
-fn project_to_entry(row: MetadataRow, type_id: GtsTypeId) -> MetadataEntry {
-    MetadataEntry::new(type_id, row.value, row.updated_at, row.version)
+/// the [`MetadataRecord`] surface returned by every read-flow.
+fn project_to_entry(row: MetadataRow, type_id: GtsTypeId) -> MetadataRecord {
+    MetadataRecord::new(type_id, row.value, row.updated_at, row.version)
 }

@@ -1,11 +1,11 @@
 //! Newtype adapter that implements
-//! [`account_management_sdk::AccountManagementClient`] by delegating to
+//! [`account_management_sdk::AccountManagementApi`] by delegating to
 //! the impl-side [`TenantService`], [`UserService`], [`ServiceAccountService`],
 //! and [`MetadataService`].
 //!
 //! Construction happens once in
 //! [`crate::gear::AccountManagementGear::init`] (or its bootstrap
-//! sibling) and the resulting `Arc<dyn AccountManagementClient>` is
+//! sibling) and the resulting `Arc<dyn AccountManagementApi>` is
 //! registered in `ClientHub` so every external consumer resolves
 //! through the SDK trait, never the impl service directly.
 //!
@@ -32,28 +32,30 @@
 
 use std::sync::Arc;
 
-use account_management_sdk::client::AccountManagementClient;
+use account_management_sdk::client::AccountManagementApi;
 use account_management_sdk::idp_service_account::{
-    IdpServiceAccountCredentials, IdpServiceAccountSummary,
+    CreateServiceAccountRequest, IdpServiceAccountCredentials, ServiceAccountList,
 };
 use account_management_sdk::idp_user::{IdpNewUser, IdpUser, IdpUserPatch, ListUsersQuery};
-use account_management_sdk::metadata::{MetadataEntry, UpsertMetadataRequest};
+use account_management_sdk::metadata::{MetadataEntry, ResolvedMetadata};
 use account_management_sdk::tenant::{CreateTenantRequest, Tenant, UpdateTenantRequest};
 use async_trait::async_trait;
 use gts::GtsTypeId;
+use serde_json::Value;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
+use crate::domain::metadata::UpsertMetadataRequest;
 use crate::domain::metadata::service::MetadataService;
 use crate::domain::service_account::service::ServiceAccountService;
 use crate::domain::tenant::repo::TenantRepo;
-use crate::domain::tenant::service::TenantService;
+use crate::domain::tenant::service::{CreateTenantInput, TenantService};
 use crate::domain::user::service::UserService;
 
 /// `ClientHub`-shaped adapter implementing
-/// [`AccountManagementClient`] for the production wiring.
+/// [`AccountManagementApi`] for the production wiring.
 ///
 /// Generic over [`TenantRepo`] so the same adapter type is used by
 /// the production SeaORM-backed wiring and by the in-process test
@@ -91,7 +93,7 @@ impl<R: TenantRepo> AccountManagementClientImpl<R> {
 }
 
 #[async_trait]
-impl<R> AccountManagementClient for AccountManagementClientImpl<R>
+impl<R> AccountManagementApi for AccountManagementClientImpl<R>
 where
     R: TenantRepo + Send + Sync + 'static,
 {
@@ -105,14 +107,18 @@ where
         input: CreateTenantRequest,
     ) -> Result<Tenant, CanonicalError> {
         self.tenant_service
-            .create_tenant(ctx, input)
+            .create_tenant(ctx, CreateTenantInput::from_request(input))
             .await
             .map_err(CanonicalError::from)
     }
 
-    async fn get_tenant(&self, ctx: &SecurityContext, id: Uuid) -> Result<Tenant, CanonicalError> {
+    async fn get_tenant(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+    ) -> Result<Tenant, CanonicalError> {
         self.tenant_service
-            .get_tenant(ctx, id)
+            .get_tenant(ctx, tenant_id)
             .await
             .map_err(CanonicalError::from)
     }
@@ -120,11 +126,11 @@ where
     async fn list_children(
         &self,
         ctx: &SecurityContext,
-        parent_id: Uuid,
+        tenant_id: Uuid,
         query: &ODataQuery,
     ) -> Result<Page<Tenant>, CanonicalError> {
         self.tenant_service
-            .list_children(ctx, parent_id, query)
+            .list_children(ctx, tenant_id, query)
             .await
             .map_err(CanonicalError::from)
     }
@@ -132,11 +138,11 @@ where
     async fn update_tenant(
         &self,
         ctx: &SecurityContext,
-        id: Uuid,
+        tenant_id: Uuid,
         patch: UpdateTenantRequest,
     ) -> Result<Tenant, CanonicalError> {
         self.tenant_service
-            .update_tenant(ctx, id, patch)
+            .update_tenant(ctx, tenant_id, patch)
             .await
             .map_err(CanonicalError::from)
     }
@@ -144,10 +150,10 @@ where
     async fn suspend_tenant(
         &self,
         ctx: &SecurityContext,
-        id: Uuid,
+        tenant_id: Uuid,
     ) -> Result<Tenant, CanonicalError> {
         self.tenant_service
-            .suspend_tenant(ctx, id)
+            .suspend_tenant(ctx, tenant_id)
             .await
             .map_err(CanonicalError::from)
     }
@@ -155,10 +161,10 @@ where
     async fn unsuspend_tenant(
         &self,
         ctx: &SecurityContext,
-        id: Uuid,
+        tenant_id: Uuid,
     ) -> Result<Tenant, CanonicalError> {
         self.tenant_service
-            .unsuspend_tenant(ctx, id)
+            .unsuspend_tenant(ctx, tenant_id)
             .await
             .map_err(CanonicalError::from)
     }
@@ -167,10 +173,11 @@ where
         &self,
         ctx: &SecurityContext,
         tenant_id: Uuid,
-    ) -> Result<Tenant, CanonicalError> {
+    ) -> Result<(), CanonicalError> {
         self.tenant_service
             .delete_tenant(ctx, tenant_id)
             .await
+            .map(drop)
             .map_err(CanonicalError::from)
     }
 
@@ -248,11 +255,10 @@ where
         &self,
         ctx: &SecurityContext,
         tenant_id: Uuid,
-        name: String,
-        scopes: Vec<String>,
+        request: CreateServiceAccountRequest,
     ) -> Result<IdpServiceAccountCredentials, CanonicalError> {
         self.service_account_service
-            .create(ctx, tenant_id, name, scopes)
+            .create(ctx, tenant_id, request.name, request.scopes)
             .await
             .map_err(CanonicalError::from)
     }
@@ -261,10 +267,11 @@ where
         &self,
         ctx: &SecurityContext,
         tenant_id: Uuid,
-    ) -> Result<Vec<IdpServiceAccountSummary>, CanonicalError> {
+    ) -> Result<ServiceAccountList, CanonicalError> {
         self.service_account_service
             .list(ctx, tenant_id)
             .await
+            .map(ServiceAccountList::new)
             .map_err(CanonicalError::from)
     }
 
@@ -306,6 +313,7 @@ where
         self.metadata_service
             .get_metadata(ctx, tenant_id, type_id)
             .await
+            .map(MetadataEntry::from)
             .map_err(CanonicalError::from)
     }
 
@@ -314,10 +322,12 @@ where
         ctx: &SecurityContext,
         tenant_id: Uuid,
         type_id: GtsTypeId,
-    ) -> Result<Option<MetadataEntry>, CanonicalError> {
+    ) -> Result<ResolvedMetadata, CanonicalError> {
+        let echoed = type_id.clone();
         self.metadata_service
             .resolve_metadata(ctx, tenant_id, type_id)
             .await
+            .map(|record| ResolvedMetadata::new(tenant_id, echoed, record.map(|r| r.value)))
             .map_err(CanonicalError::from)
     }
 
@@ -330,6 +340,7 @@ where
         self.metadata_service
             .list_metadata(ctx, tenant_id, query)
             .await
+            .map(|page| page.map_items(MetadataEntry::from))
             .map_err(CanonicalError::from)
     }
 
@@ -337,11 +348,13 @@ where
         &self,
         ctx: &SecurityContext,
         tenant_id: Uuid,
-        input: UpsertMetadataRequest,
+        type_id: GtsTypeId,
+        value: Value,
     ) -> Result<MetadataEntry, CanonicalError> {
         self.metadata_service
-            .upsert_metadata(ctx, tenant_id, input)
+            .upsert_metadata(ctx, tenant_id, UpsertMetadataRequest::new(type_id, value))
             .await
+            .map(MetadataEntry::from)
             .map_err(CanonicalError::from)
     }
 

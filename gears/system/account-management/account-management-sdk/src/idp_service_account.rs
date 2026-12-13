@@ -165,9 +165,12 @@ impl IdpListServiceAccountsRequest {
 ///
 /// `client_secret` is a [`secrecy::SecretString`] (workspace MUST-wrap
 /// rule for secret-shaped strings): redacted `Debug`, zeroize-on-drop,
-/// and not serializable by default — which is also why this type, unlike
-/// its request siblings, derives no `Serialize` / `Deserialize`.
-#[derive(Debug)]
+/// and not serializable — which is also why this type, unlike its
+/// request siblings, derives no `Serialize`. It derives `Deserialize`
+/// only, so the generated REST client can read the credentials body of
+/// the provision and rotate-secret routes (`client_id`, `client_secret`,
+/// `token_url`, `subject_id`) straight into the secret wrapper.
+#[derive(Debug, Deserialize)]
 #[non_exhaustive]
 pub struct IdpServiceAccountCredentials {
     /// The adapter-assigned client id, used to address rotate and
@@ -241,6 +244,52 @@ impl IdpServiceAccountSummary {
             enabled,
             scopes,
         }
+    }
+}
+
+/// Input of [`crate::AccountManagementApi::create_service_account`].
+///
+/// The serialized form is the body of
+/// `POST /account-management/v1/tenants/{tenant_id}/service-accounts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CreateServiceAccountRequest {
+    /// Caller-chosen name, unique among the tenant's live accounts; the
+    /// correlation key [`IdpServiceAccountSummary::name`] reports back.
+    pub name: String,
+    /// Client scopes to request. Empty requests none beyond the
+    /// provider's defaults.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+impl CreateServiceAccountRequest {
+    #[must_use]
+    pub fn new(name: impl Into<String>, scopes: Vec<String>) -> Self {
+        Self {
+            name: name.into(),
+            scopes,
+        }
+    }
+}
+
+/// Every service account of a tenant, as returned by
+/// [`crate::AccountManagementApi::list_service_accounts`].
+///
+/// Unpaginated by contract: the listing is also the reconciliation path
+/// after an ambiguous create. The serialized form is the body of
+/// `GET /account-management/v1/tenants/{tenant_id}/service-accounts`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ServiceAccountList {
+    /// The tenant's service accounts, in provider order.
+    pub service_accounts: Vec<IdpServiceAccountSummary>,
+}
+
+impl ServiceAccountList {
+    #[must_use]
+    pub const fn new(service_accounts: Vec<IdpServiceAccountSummary>) -> Self {
+        Self { service_accounts }
     }
 }
 

@@ -83,7 +83,7 @@ pub(crate) mod pep {
 use account_management_sdk::{
     CreateTenantRequest, IdpDeprovisionFailure, IdpDeprovisionTenantRequest, IdpPluginClient,
     IdpProvisionFailure, IdpProvisionTenantRequest, IdpTenantContext, Tenant, TenantAncestor,
-    TenantNode, UpdateTenantRequest,
+    TenantNode, UpdateTenantRequest, validate_tenant_name,
 };
 use serde_json::Value;
 use tenant_resolver_sdk::TenantId;
@@ -165,6 +165,43 @@ pub(crate) fn check_idp_metadata_size(
         });
     }
     Ok(())
+}
+
+/// Input of [`TenantService::create_tenant`]: the contract's
+/// [`CreateTenantRequest`] plus the id of the tenant to create.
+///
+/// The contract does not let a caller choose the id; the local client and
+/// the REST handler allocate it (see [`Self::from_request`]). Tests choose
+/// it so they can assert on the rows the saga writes.
+#[derive(Debug, Clone)]
+pub struct CreateTenantInput {
+    pub child_id: Uuid,
+    pub parent_id: Uuid,
+    pub name: String,
+    pub self_managed: bool,
+    pub tenant_type: gts::GtsTypeId,
+    pub provisioning_metadata: Option<Value>,
+}
+
+impl CreateTenantInput {
+    /// The input for `request` with a freshly allocated tenant id.
+    #[must_use]
+    pub fn from_request(request: CreateTenantRequest) -> Self {
+        Self::with_child_id(Uuid::new_v4(), request)
+    }
+
+    /// The input for `request` creating the tenant `child_id`.
+    #[must_use]
+    pub fn with_child_id(child_id: Uuid, request: CreateTenantRequest) -> Self {
+        Self {
+            child_id,
+            parent_id: request.parent_id,
+            name: request.name,
+            self_managed: request.self_managed,
+            tenant_type: request.tenant_type,
+            provisioning_metadata: request.provisioning_metadata,
+        }
+    }
 }
 
 /// Central AM domain service for tenant-hierarchy CRUD.
@@ -737,7 +774,7 @@ impl<R: TenantRepo> TenantService<R> {
     pub async fn create_tenant(
         &self,
         ctx: &SecurityContext,
-        mut input: CreateTenantRequest,
+        mut input: CreateTenantInput,
     ) -> Result<Tenant, DomainError> {
         // PEP gate (DESIGN §4.2). resource_id=None — child not committed
         // yet; ownership PEP keys on parent_id.
@@ -788,7 +825,7 @@ impl<R: TenantRepo> TenantService<R> {
         // Normalize the owned name, then check the fixed DTO contract before
         // any write or IdP call. Opaque provisioning metadata is not cloned.
         input.name = verify_tenant_name("create_tenant", input.name)?.into_inner();
-        input.validate().map_err(|error| DomainError::Validation {
+        validate_tenant_name(&input.name).map_err(|error| DomainError::Validation {
             detail: format!("create_tenant: {error}"),
         })?;
         let name = input.name;
