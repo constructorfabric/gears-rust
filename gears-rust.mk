@@ -1186,7 +1186,9 @@ e2e-orders: py-env
 
 # Keep literal path characters out of Make and shell expansion.
 export EB_E2E_TARGET_DIR := $(if $(filter @/%,$(firstword @$(value CARGO_TARGET_DIR))),,$(CURDIR)/)$(or $(value CARGO_TARGET_DIR),target)
-# Separate Cargo outputs by feature role while sharing intermediate artifacts.
+# Intermediate artifacts are shared through one build dir.
+# Final binaries land per role: the broker and the cutover-current feature variants in eb-e2e,
+# each staged to its consumer path; the event-broker variant builds into the base target dir.
 # Cargo treats braces in an explicit build-dir as templates, so use its defaults for literal brace paths.
 EB_E2E_BUILD_DIR := $(if $(or $(findstring {,$(EB_E2E_TARGET_DIR)),$(findstring },$(EB_E2E_TARGET_DIR))),,CARGO_BUILD_BUILD_DIR="$${CARGO_BUILD_BUILD_DIR:-$$EB_E2E_TARGET_DIR}")
 EB_E2E_BROKER := "$$EB_E2E_TARGET_DIR/eb-e2e/cf-gears-event-broker-server"
@@ -1231,10 +1233,40 @@ test-event-broker-cutover: e2e-event-broker-build
 ## Run the current-source cutover matrix and the remote Cluster JOIN smoke test
 .PHONY: test-event-broker-cutover-current
 test-event-broker-cutover-current: py-env e2e-event-broker-build
-	$(EB_E2E_BUILD_DIR) cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e/core-only" \
+	$(EB_E2E_BUILD_DIR) cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
 		-p test-flight-control --bin test-flight-control --no-default-features --features core
-	$(EB_E2E_BUILD_DIR) cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e/remote-core" \
+	# Each variant build overwrites the shared eb-e2e/debug binary; stage each one
+	# to the consumer path that names its feature set before building the next.
+	set -e; \
+		dir="$$EB_E2E_TARGET_DIR/eb-e2e/core-only/debug"; \
+		bin="$$dir/test-flight-control"; \
+		mkdir -p "$$dir"; \
+		if [ -d "$$bin" ]; then \
+			printf 'core-only test-flight-control path is a directory: %s\n' "$$bin" >&2; \
+			exit 1; \
+		fi; \
+		staged=$$(mktemp "$$dir/.test-flight-control.XXXXXX"); \
+		trap 'rm -f "$$staged"' EXIT; \
+		trap 'exit 1' HUP INT TERM; \
+		cp -p "$$EB_E2E_TARGET_DIR/eb-e2e/debug/test-flight-control" "$$staged"; \
+		mv -f "$$staged" "$$bin"; \
+		trap - EXIT
+	$(EB_E2E_BUILD_DIR) cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
 		-p test-flight-control --bin test-flight-control --features event-broker-remote-cluster
+	set -e; \
+		dir="$$EB_E2E_TARGET_DIR/eb-e2e/remote-core/debug"; \
+		bin="$$dir/test-flight-control"; \
+		mkdir -p "$$dir"; \
+		if [ -d "$$bin" ]; then \
+			printf 'remote-core test-flight-control path is a directory: %s\n' "$$bin" >&2; \
+			exit 1; \
+		fi; \
+		staged=$$(mktemp "$$dir/.test-flight-control.XXXXXX"); \
+		trap 'rm -f "$$staged"' EXIT; \
+		trap 'exit 1' HUP INT TERM; \
+		cp -p "$$EB_E2E_TARGET_DIR/eb-e2e/debug/test-flight-control" "$$staged"; \
+		mv -f "$$staged" "$$bin"; \
+		trap - EXIT
 	# The historical MIME comparator needs a gateway from outside this checkout.
 	env -u E2E_LEGACY_GATEWAY_BINARY $(EB_E2E_EXECUTABLES) $(EB_E2E_BUILD_DIR) \
 		E2E_REMOTE_FLIGHT_CONTROL_BINARY=$(EB_E2E_REMOTE_CORE) \
@@ -1242,13 +1274,13 @@ test-event-broker-cutover-current: py-env e2e-event-broker-build
 		--features e2e-flight-control --test process_cutover -- --test-threads=1 --exact \
 		--skip ingress::the_gateway_and_worker_apply_the_route_specific_mime_and_credential_policy
 	TEST_FLIGHT_CONTROL_TEST_BINARY="$$EB_E2E_TARGET_DIR/eb-e2e/core-only/debug/test-flight-control" \
-		$(EB_E2E_BUILD_DIR) cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e/core-only" \
+		$(EB_E2E_BUILD_DIR) cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
 		-p test-flight-control --no-default-features --features core --test core_process_tests
 	TEST_FLIGHT_CONTROL_TEST_BINARY="$$EB_E2E_TARGET_DIR/debug/test-flight-control" \
-		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR" \
+		$(EB_E2E_BUILD_DIR) cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
 		-p test-flight-control --features event-broker --test policy_process_tests --bin test-flight-control
 	TEST_FLIGHT_CONTROL_TEST_BINARY=$(EB_E2E_REMOTE_CORE) $(EB_E2E_BUILD_DIR) \
-		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e/remote-core" \
+		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
 		-p test-flight-control --features event-broker-remote-cluster --test policy_process_tests \
 		--bin test-flight-control
 	E2E_BINARY=$(EB_E2E_BROKER) E2E_FLIGHT_CONTROL_BINARY=$(EB_E2E_REMOTE_CORE) \

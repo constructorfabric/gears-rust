@@ -274,18 +274,22 @@ async fn transactional_consumer_does_not_auto_commit_when_handler_omits_commit_i
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    // Give any (erroneous) auto-commit a chance to fire before asserting it didn't.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Give any (erroneous) auto-commit a chance to fire before asserting it
+    // didn't: re-check across many auto-commit intervals (20 x 10 ms vs the
+    // fixture's 5 ms interval).
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            commits.load(Ordering::SeqCst),
+            0,
+            "a handler that omits commit_in_tx must not be auto-committed"
+        );
+    }
 
     handle.stop().await.expect("consumer stops");
     assert!(
         handled.load(Ordering::SeqCst) >= 1,
         "the event must be delivered for this assertion to mean anything"
-    );
-    assert_eq!(
-        commits.load(Ordering::SeqCst),
-        0,
-        "a handler that omits commit_in_tx must not be auto-committed"
     );
 }
 

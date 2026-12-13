@@ -125,6 +125,7 @@ jobs:
               "Test Suite (macos-latest) / nextest")   expected=rust-tests-macOS ;;
               "Integration tests")                     expected=rust-tests-integration ;;
               e2e)                                     expected=e2e-tests-local ;;
+              "e2e-event-broker-process")           expected=e2e-tests-event-broker-process ;;
               e2e-docker)                              expected=e2e-tests-docker ;;
               *) continue ;;
             esac
