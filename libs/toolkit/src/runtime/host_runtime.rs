@@ -95,6 +95,11 @@ pub const TOOLKIT_DIRECTORY_ENDPOINT_ENV: &str = "TOOLKIT_DIRECTORY_ENDPOINT";
 /// Environment variable name for passing rendered gear config to `OoP` gears.
 pub const TOOLKIT_MODULE_CONFIG_ENV: &str = "TOOLKIT_MODULE_CONFIG";
 
+/// Environment variable name for passing the instance id the spawning backend
+/// assigned to an `OoP` gear. The child registers under it, so the host can
+/// deregister a crashed child and its restart keeps the id.
+pub const TOOLKIT_INSTANCE_ID_ENV: &str = "TOOLKIT_INSTANCE_ID";
+
 /// Default shutdown deadline for graceful gear stop (35 seconds).
 ///
 /// This is intentionally 5 seconds longer than `WithLifecycle::stop_timeout` (30s default)
@@ -1813,6 +1818,15 @@ impl HostRuntime {
         // Wait for grpc_hub to publish its endpoint (it runs async in start phase)
         let directory_endpoint = self.wait_for_grpc_hub_endpoint().await;
 
+        // A crashed child's records leave the directory at once, and a child
+        // given up reports the host degraded on `/readyz`, still in rotation.
+        oop_opts
+            .backend
+            .observe_children(Arc::new(super::oop_children::HostChildObserver::new(
+                Arc::clone(&self.client_hub),
+                Arc::clone(&self.dep_checker),
+            )));
+
         for gear_cfg in &oop_opts.gears {
             // Build environment with directory endpoint and rendered config
             // Note: User controls --config via execution.args in master config
@@ -1834,6 +1848,7 @@ impl HostRuntime {
                 args,
                 env,
                 working_directory: gear_cfg.working_directory.clone(),
+                restart: gear_cfg.restart,
             };
 
             oop_opts
