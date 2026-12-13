@@ -1074,7 +1074,7 @@ longhaul-eb-pg:
 
 # -------- E2E tests --------
 
-.PHONY: e2e e2e-local e2e-local-smoke e2e-docker e2e-docker-smoke e2e-tr-authz e2e-oagw-sqlite e2e-usage-collector e2e-event-broker e2e-event-broker-pg e2e-event-broker-sqlite e2e-event-broker-mysql e2e-event-broker-mariadb e2e-event-broker-kafka e2e-oop e2e-event-broker-expense-reports
+.PHONY: e2e e2e-local e2e-local-smoke e2e-docker e2e-docker-smoke e2e-tr-authz e2e-oagw-sqlite e2e-usage-collector e2e-event-broker e2e-event-broker-pg e2e-event-broker-sqlite e2e-event-broker-mysql e2e-event-broker-mariadb e2e-event-broker-kafka e2e-oop e2e-oop-self-hosted e2e-event-broker-expense-reports
 
 E2E_TARGET ?=
 # E2E selectors for `make e2e-local`:
@@ -1362,6 +1362,17 @@ e2e-oop: py-env
 	OOP_E2E=1 $(PYTHON) -m pytest testing/e2e/suites/oop \
 		-o timeout_func_only=true --timeout=30 -vv
 
+## Run the self-hosted (host-spawn, Profile 2) E2E suite
+# Boots Flight Control with `config/oop-self-hosted.yaml`, which spawns the
+# `hello` worker as a child. It uses the same canonical ports as `e2e-oop`, so
+# it is a separate pytest run and must not overlap with it.
+e2e-oop-self-hosted: py-env
+	$(call print_target_banner)
+	cargo build -p cf-gears-flight-control --bin flight-control
+	cargo build -p hello --features oop_module --bin hello-oop
+	OOP_E2E=1 $(PYTHON) -m pytest testing/e2e/suites/oop_self_hosted \
+		-o timeout_func_only=true --timeout=30 -vv
+
 ## Run the expense-reports example's Compose E2E suite (Docker required)
 # The suite is self-managed and opt-in: its conftest builds the example's image
 # through the example's own compose.yaml, starts the whole stack (Keycloak
@@ -1602,6 +1613,14 @@ endif
 else
 	cargo run --bin $(EXAMPLE_SERVER_BIN) $(GEAR_SERVER_FEATURE_ARGS) -- --config config/quickstart.yaml run $(GEAR_RUN_ARGS)
 endif
+
+.PHONY: oop-example
+## Run Flight Control with a spawned hello worker (self-hosted, Profile 2)
+oop-example:
+	$(call print_target_banner)
+	cargo build -p cf-gears-flight-control --bin flight-control
+	cargo build -p hello --features oop_module --bin hello-oop
+	cargo run -p cf-gears-flight-control --bin flight-control -- --config config/oop-self-hosted.yaml run
 
 # Run all quality checks
 check: fmt cfs-validate docker-pins clippy lychee security dylint gts-docs test
