@@ -215,7 +215,7 @@ signing — through the CMVP-validated module.
 
 #### Wire profile contains only Approved algorithms
 
-- [x] `p1` - **ID**: `cpt-toolkit-fips-fr-wire-profile`
+- [ ] `p1` - **ID**: `cpt-toolkit-fips-fr-wire-profile`
 
 The system **MUST** restrict the wire-level cipher-suite list, key-exchange group list, and signature scheme list under
 `--features fips` to FIPS-Approved algorithms: AES-128/256-GCM, ECDHE on NIST P-256/P-384, hybrid ML-KEM (FIPS 203)
@@ -230,6 +230,9 @@ RSA-PSS and RSA-PKCS#1 v1.5 with SHA-256/384/512, HKDF over SHA-256/384, SHA-2 f
 - **Acceptance Evidence**: `tests/fips_provider_invariants.rs` (G-6 regression:
   `fips_provider_has_only_aes_gcm_cipher_suites`, `fips_provider_has_only_nist_kx_groups`,
   `fips_provider_has_only_tls13_protocol`).
+- **Status**: open. The acceptance evidence runs against the macOS provider only. On Linux the `fips` build uses the
+  unfiltered `rustls::crypto::aws_lc_rs::default_provider()` (`libs/toolkit-security/src/provider.rs`), which still
+  offers Ed25519 and ML-DSA-44/65/87 (see §9); tracked in #5672.
 
 #### RSA modulus minimum enforced at key load
 

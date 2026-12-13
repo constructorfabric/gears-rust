@@ -15,7 +15,7 @@ Rust type: `UnauthenticatedV1`
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `reason` | `String` | Machine-readable reason code (e.g., `TOKEN_EXPIRED`, `MISSING_CREDENTIALS`) |
+| `reason` | `Option<String>` | Machine-readable reason code (e.g., `TOKEN_EXPIRED`, `MISSING_CREDENTIALS`). Omitted when not set; `.with_reason("")` also leaves it unset |
 
 ## Constructor Example
 
@@ -45,7 +45,6 @@ let err = CanonicalError::unauthenticated()
         "status": { "const": 401 },
         "context": {
           "type": "object",
-          "required": ["reason"],
           "properties": {
             "reason": {
               "type": "string",

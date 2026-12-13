@@ -16,7 +16,7 @@ The canonical error model needs a REST wire format — a JSON structure that eve
 * Standards alignment — prefer established formats that external consumers already know
 * Extensibility — the format must support platform-specific fields (GTS type, structured context, trace ID) alongside standard fields
 * Tooling ecosystem — existing libraries, validators, and documentation for the format
-* Transport specificity — the format is defined for HTTP; gRPC uses native status codes and carries the same `Problem` JSON in the `x-toolkit-problem-bin` trailer (`toolkit_transport_grpc::attach_problem`)
+* Transport specificity — the format is defined for HTTP; gRPC uses native status codes and carries the same `Problem` JSON in the `x-toolkit-problem-bin` trailer (`toolkit_transport_grpc::attach_problem`), up to a 4096-byte limit (see DESIGN §1.4 for what happens above it)
 
 ## Considered Options
 
@@ -33,7 +33,7 @@ Chosen option: **Option A — RFC 9457 Problem Details**, because it is an IETF 
 * The error library must define a `Problem` struct with the five standard RFC 9457 members (`type`, `title`, `status`, `detail`, `instance`) plus Gears extension members (`trace_id`, `context`)
 * All REST error responses must use `Content-Type: application/problem+json` — middleware must set this header
 * The `type` field carries a GTS URI (not a dereferenceable URL), which deviates from RFC 9457's intent but is valid per spec — this must be documented as a known deviation
-* gRPC and SSE transports need their own wire format mappings — RFC 9457 only covers REST. Since resolved: both carry the same `Problem` JSON, gRPC in the `x-toolkit-problem-bin` trailer and SSE in the `data:` line of an `event: error` frame (see [DESIGN.md](../DESIGN.md) §1.4 Architecture Layers)
+* gRPC and SSE transports need their own wire format mappings — RFC 9457 only covers REST. Since resolved: both carry the same `Problem` JSON, gRPC in the `x-toolkit-problem-bin` trailer and SSE in the `data:` line of an `event: error` frame (see [DESIGN.md](../DESIGN.md) §1.4 Architecture Layers). The gRPC trailer does not always carry the full `Problem`: above 4096 bytes it is truncated to `type`, `title` and `status`, or dropped, as described in DESIGN §1.4
 * Round-trip deserialization (SDK side) must parse the `Problem` JSON and reconstruct `CanonicalError` from the `type` field — the `TryFrom<Problem>` implementation is required
 * Extension members (`context`, `trace_id`) must be defined and versioned alongside the core Problem structure
 

@@ -71,7 +71,12 @@ reaching - while the generic fallback guarantees every response is at least
 a syntactically valid RFC 9457 `Problem` for the cases a wrapper extractor
 architecturally cannot reach: a tower `Layer` that resolves `Ok(response)`
 directly, before axum's Router is ever entered, produces no `Result`/rejection
-for any extractor-shaped wrapper to intercept in the first place.
+for any extractor-shaped wrapper to intercept in the first place. As built,
+the guarantee covers error responses with an unstructured body (no
+`Content-Type` or `text/plain`) and responses that claim
+`application/problem+json` without a valid `Problem` body; an error response
+with any other content type (for example a JSON 503) and a response tagged
+`ForeignPassthrough` pass through unchanged (see Consequences).
 
 ### Consequences
 

@@ -256,7 +256,7 @@ pub trait BillingApiRest: BillingApi {
 | `tag` | `#[rest(tag = "…")]`, or default `"<Module>"` |
 | `.authenticated()` | Always emitted when a `#[secctx]` parameter is present |
 | `.path_param(…)` | One call per `#[path]`-annotated parameter |
-| `.query_param(…)` | One call per `#[query]`-annotated parameter (scalar / flat-struct) |
+| `.query_param(…)` | One call per `#[query]`-annotated parameter (scalar / flat-struct; as built, at most one flat struct per generated route, see [Implementation status](#implementation-status-poc)) |
 | Request body | `.json_request::<ReqType>()` when a Body binding exists |
 | Success response | `.json_response_with_schema::<OkType>()`, overrideable with `#[rest(status = N)]` |
 | Error responses | `.standard_errors()` always — mirrors `ContractError → Problem Details` |
@@ -359,6 +359,12 @@ Server-side generation is on `main`. What it actually builds (the macro crate is
   via `Json` (first non-ctx/non-path param on POST/PUT), remaining params via `Query`. The handler
   calls `svc.method(ctx, ..).await.map(Json)`; the error type (`CanonicalError`) renders the RFC 9457
   `Problem` via its existing `IntoResponse`.
+* **Query parameters are limited** (`check_query_params` in `rest_contract.rs`): a method may carry
+  at most one query parameter, and on a generated route it must be a struct deriving
+  `toolkit_contract::QueryParams`, decoded with `QueryParamsExtractor`. A bare scalar (`count: u64`)
+  or a second query parameter is a `compile_error!` that suggests the wrapper struct (trybuild
+  fixture `rest_scalar_query_param.rs`). A `#[server_manual]` method may keep a single scalar,
+  because its author writes the decoding side.
 * **Streaming server-handler generation is deferred, for every framing.** A `#[streaming]` method
   that is *not* `#[server_manual]` raises a `compile_error!` directing the author to opt out and
   register it by hand. This is unchanged by the framing selector: `#[streaming(multipart_mixed)]`
@@ -386,10 +392,11 @@ Server-side generation is on `main`. What it actually builds (the macro crate is
 
 ### Confirmation
 
-* Codegen tests: the generated routes and their OpenAPI output are exercised end to end in
-  `libs/toolkit-contract/tests/rest_server_codegen.rs` (path and query binding, visibility,
-  security requirements); macro errors are covered by the trybuild suite in
-  `libs/toolkit-contract-macros-tests`.
+* Codegen tests: `libs/toolkit-contract/tests/rest_server_codegen.rs` exercises path and query
+  binding end to end through the generated client and server, and checks visibility and security
+  requirements only as OpenAPI metadata. It does not test enforcement: its harness inserts an
+  anonymous `SecurityContext` into every request in place of the gateway. Macro errors are covered
+  by the trybuild suite in `libs/toolkit-contract-macros-tests`.
 * Parity test: a projection method absent from the base fails to compile, naming the offending
   method — `E0576` from the delegating default body. Covered by the trybuild fixture
   `libs/toolkit-contract-macros-tests/tests/ui/fail/rest_extra_projection_method.rs`; signature drift is covered by

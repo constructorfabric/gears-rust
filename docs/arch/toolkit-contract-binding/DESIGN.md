@@ -489,9 +489,12 @@ pub struct NotificationBackendRestClient {
 // Single source of actual HTTP dispatch — on the BASE trait.
 impl NotificationBackend for NotificationBackendRestClient {
     async fn deliver(&self, ctx: &SecurityContext, req: &DeliverRequest) -> Result<DeliverResponse, Err> {
-        let resp = self.http.post(format!("{}/v1/deliver", self.config.base_url))
-            .bearer_auth(ctx.token())            // tenant plane → Authorization
-            .json(req).send().await?;
+        let url = format!("{}/v1/deliver", self.config.base_url);
+        let mut builder = self.http.post(&url);   // toolkit_http::HttpClient::post(&str)
+        if let Some(token) = ctx.bearer_token() { // tenant plane → Authorization
+            builder = builder.bearer_auth(token.expose_secret());
+        }
+        let resp = builder.json(req)?.send().await?; // RequestBuilder::json returns Result
         if !resp.status().is_success() { return Err(self.parse_error(resp).await); }
         resp.json().await.map_err(Err::from_transport)
     }
@@ -600,8 +603,16 @@ pub enum NotificationError {
     #[error_code("DELIVERY_UNAVAILABLE")]
     #[canonical(ServiceUnavailable)]
     DeliveryUnavailable { channel: String, retry_after_seconds: Option<u64> },
+
+    // Transport fallback: required to use this enum as a generated client's error type.
+    #[error_code("UNKNOWN")]
+    #[canonical(Internal)]
+    #[contract_error(fallback)]
+    Unknown { problem: Problem },
 }
 ```
+
+A generated client converts every failure with `From<TransportError> for NotificationError`. The derive emits that impl only when one variant is marked `#[contract_error(fallback)]` (a unit variant, or one named field of type `Problem` or `Box<Problem>`); a `Problem` that `TryFrom` cannot reconstruct, and any non-`Problem` transport error, lands there.
 
 See `libs/toolkit-contract-macros/src/contract_error.rs` and `libs/toolkit-contract/tests/contract_error_derive.rs`.
 
@@ -710,9 +721,9 @@ impl RestApiCapability for MyGear {
 
 | Crate | Type | Responsibility |
 |-------|------|----------------|
-| `cf-gears-toolkit-contract-macros` | proc-macro | `#[toolkit::rest_contract]` -- generates REST client struct, server route registration function (`register_<name>_routes()`), HTTP binding IR, OpenAPI spec function, SSE streaming, retryable methods. `#[derive(ContractError)]` -- generates Problem Details conversion with `error_code` + `error_domain`. Method annotations: `#[get]`, `#[post]`, `#[put]`, `#[delete]`, `#[patch]`, `#[streaming]`, `#[retryable]`. |
+| `cf-gears-toolkit-contract-macros` | proc-macro | `#[toolkit::rest_contract]` -- generates REST client struct, server route registration functions (`register_<name>_routes()`, `register_<name>_routes_with()`), HTTP binding IR, SSE streaming, retryable methods. There is no per-trait OpenAPI spec function: the route registration function registers each operation into the `OpenApiRegistry` it is given, through `OperationBuilder`. `#[derive(ContractError)]` -- generates Problem Details conversion with `error_code` + `error_domain`. Method annotations: `#[get]`, `#[post]`, `#[put]`, `#[delete]`, `#[patch]`, `#[streaming]`, `#[retryable]`. |
 | `toolkit-contract` (package `cf-gears-toolkit-contract`), `runtime` module | lib | No separate runtime crate. `libs/toolkit-contract/src/runtime/`, behind the `runtime-client` feature (which `rest-client` enables): `ClientConfig` (base URL, timeout, retry policy) and `RetryConfig` in `runtime::config`, `retry_with_backoff` (exponential backoff) in `runtime::retry`, the SSE stream parser (byte stream to typed events) in `runtime::sse`. HTTP goes through `toolkit-http`. The crate root re-exports `Problem` from `toolkit_canonical_errors` (feature `canonical-errors`, `libs/toolkit-contract/src/lib.rs`). |
-| Gear SDK crates (e.g., `notification-sdk`) | lib | Base traits (no transport annotations; they do carry `#[toolkit::contract]`). Transport projection traits (behind `rest-client` feature). Feature-gated: `rest-client` enables `toolkit-contract/rest-client` (HTTP via `toolkit-http`) and the generated REST client. `rest-server` feature enables server route registration function (`register_<name>_routes()`) and `OperationBuilder`, `axum`, `utoipa` dependencies. Without features, only the base trait is available. |
+| Gear SDK crates (e.g., `notification-sdk`) | lib | Base traits (no transport annotations; they do carry `#[toolkit::contract]`). Transport projection traits (unconditional, so both `rest-client` and `rest-server` builds see them; the generated client and the route registration function carry their own feature gates). Feature-gated: `rest-client` enables `toolkit-contract/rest-client` (HTTP via `toolkit-http`) and the generated REST client. `rest-server` feature enables server route registration function (`register_<name>_routes()`) and `OperationBuilder`, `axum`, `utoipa` dependencies. Without features, only the base trait is available. |
 | `cf-toolkit` (modified) | lib | ClientHub: fallback resolution (compile-time first, then REST proxy from directory). Gear lifecycle: new proxy wiring phase after plugin discovery, before post-init. |
 | `cf-toolkit-macros` (modified) | proc-macro | Alignment with ADR-0004 (PR #1380) gear/plugin declaration macros. |
 
@@ -730,7 +741,7 @@ notification-sdk/
   Cargo.toml
     [features]
     rest-client = ["toolkit-contract/rest-client", "dep:toolkit-http", "dep:secrecy"]
-    rest-server = ["toolkit", "axum", "utoipa", "toolkit-contract-macros"]
+    rest-server = ["toolkit-contract/rest-server", "toolkit", "axum", "utoipa", "toolkit-contract-macros"]
 ```
 
 ## 5. Contract Enforcement

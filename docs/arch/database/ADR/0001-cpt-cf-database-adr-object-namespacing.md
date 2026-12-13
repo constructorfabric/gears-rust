@@ -145,7 +145,7 @@ Columns do not need the gear namespace because their containing table already pr
 
 ### ToolKit Enforcement and Gear Author Responsibilities
 
-The convention is enforced by ToolKit and CI rather than relying only on gear-author discipline.
+The convention is to be enforced by ToolKit and CI rather than relying only on gear-author discipline. None of the checks below exists yet (see the Implementation note at the top); this section describes the planned enforcement.
 
 The intended gear declaration is explicit:
 
@@ -199,7 +199,7 @@ This convention provides name isolation and ownership visibility. It is not a se
 
 ### Confirmation
 
-Compliance is confirmed through all of the following:
+Compliance is to be confirmed through all of the following. These checks are planned and not yet implemented (see the Implementation note at the top):
 
 * The gear macro validates the `db_namespace` syntax and identifier length.
 * Runtime registration rejects duplicate database namespaces before the first gear migration runs.

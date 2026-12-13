@@ -85,7 +85,7 @@ application gears run out-of-process. The architecture is built on four pillars:
 | `cpt-cf-adr-instance-addressable-discovery` | Target a specific gear instance (role/shard) via additive directory metadata + targeted resolve; RR stays the default |
 | `cpt-cf-adr-eventual-readiness`     | Runtime-managed self-registration and probes; dependencies gate `/readyz` instead of blocking startup   |
 | `cpt-cf-adr-edge-architecture`      | Two named edge modes (embedded api-gateway, external gateway) with a vendor-independent internal contract |
-| `cpt-cf-adr-optional-service-discovery` | Directory registration optional at runtime; static `clients.consumes.<dep>.endpoint` as the fallback (not implemented yet) |
+| `cpt-cf-adr-optional-service-discovery` | Directory registration optional at runtime; static `clients.consumes.<dep>.endpoint` as the fallback. The static endpoint override already works; the `discovery: none` mode and optional registration are not implemented yet |
 | `cpt-cf-adr-directory-persistence-and-replication` | Instance leases and drain reporting (built); shared storage backends and replicated Flight Control (not built) |
 
 ### 1.3 Architecture Layers
@@ -296,6 +296,11 @@ Implemented in: the Axum server and the `/healthz` / `/readyz` / `/health` probe
 `readiness.rs`); self-registration of the REST endpoint and OpenAPI hash with backoff, lease renewal, drain reporting and
 deregistration on shutdown (`oop_registration.rs`, `presence_manager.rs`); dependency wiring with readiness gating (the
 proxy-wiring phase, `host_runtime.rs`); tenant-plane `security_context_middleware` (`libs/toolkit-http-middleware/src/auth.rs`).
+The bootstrap leaves the tenant `BearerAuthenticator` unset (`build_oop_serve_options` in `libs/toolkit/src/bootstrap/oop.rs`):
+the binary must supply one, or link a gear that registers a `DynBearerAuthenticator` in the `ClientHub` during `init` (the
+`authn-resolver` gear does). An AuthN Resolver running in another process does not install the middleware. Without an
+authenticator, and with the default `oop_http.auth_disabled: false`, a gear that declares tenant routes refuses to start
+(`check_route_auth`, `libs/toolkit/src/runtime/oop_serve.rs`).
 Public routes reach the edge through the directory, not through the bootstrap: the api-gateway polls `ListAllInstances`
 and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
 
@@ -435,7 +440,7 @@ endpoints, and callers need to resolve them.
 ##### Current state
 
 Implemented in: `DirectoryClient::resolve_rest_service` and `RegisterInstanceInfo::rest_endpoint` / `openapi_spec_hash`
-(`libs/system-sdks/sdks/directory/src/api.rs`), served by `LocalDirectoryClient` (`libs/toolkit/src/directory.rs`) and
+(`libs/system-sdks/sdks/directory/src/api.rs`), served by `LocalDirectoryClient` (`gears/system/service-discovery/src/local_directory_client.rs`) and
 the gRPC client (`libs/system-sdks/sdks/directory/src/grpc/client.rs`).
 
 ##### Responsibility scope
