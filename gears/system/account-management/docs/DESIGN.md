@@ -931,7 +931,12 @@ All paths are under `/account-management/v1`. `GET /tenants/{tenant_id}/users/{u
 - `MetadataEntry` has no `version` and `upsert_metadata` takes the bare value: the routes expose no version and accept no expected version. Optimistic concurrency stays in the domain (`MetadataRecord`, domain `UpsertMetadataRequest`).
 - `resolve_metadata` returns `ResolvedMetadata` (`resolved` flag plus optional value), the route body.
 
-**Known gap.** A `SecurityContext` without a bearer cannot cross the process boundary: the REST client sends no credential and AM answers `Unauthenticated`. AM's internal actors and any consumer that calls AM with a system context built in code therefore work only with an in-process AM until a platform-plane credential path for them exists.
+**Listing caps.** The REST routes clamp `limit` to the deployment cap (`listing.max_top`; an absent `limit` becomes the cap) for `list_children` and `list_metadata`, and clamp the user page size to the same maximum for `list_users`. The in-process client applies the same clamps, so a listing answers the same page size whichever transport serves it.
+
+**Known gap.** A `SecurityContext` without a bearer cannot cross the process boundary: the REST client sends no credential and AM answers `Unauthenticated`. AM's internal actors and any consumer that calls AM with a system context built in code therefore work only with an in-process AM until a platform-plane credential path for them exists. In-repo callers that break once AM is wired remote and they call it with such a context:
+
+- `gears/bss/ledger/ledger/src/infra/seller_guard.rs:62` — `get_tenant` for the seller-type gate;
+- `gears/settings-service/settings-service/src/infra/actor_names.rs:85` — `list_users` for actor-name resolution.
 
 #### IdP Provider Plugin
 

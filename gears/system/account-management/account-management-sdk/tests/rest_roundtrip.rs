@@ -48,6 +48,8 @@ struct Seen {
     query: Option<String>,
     body: Option<Value>,
     authorization: Option<String>,
+    /// Whether the request carried the in-process security-context header.
+    secctx_bin: bool,
 }
 
 type Reply = Arc<dyn Fn() -> Response + Send + Sync>;
@@ -86,7 +88,15 @@ impl Stub {
                     body: (!bytes.is_empty())
                         .then(|| serde_json::from_slice(&bytes).expect("a JSON body")),
                     authorization: authorization.clone(),
+                    secctx_bin: parts.headers.contains_key("x-secctx-bin"),
                 });
+                // Fail the call outright, so a request whose `Seen` is never
+                // taken is still checked.
+                if parts.headers.contains_key("x-secctx-bin") {
+                    return CanonicalError::internal("x-secctx-bin crossed the wire")
+                        .create()
+                        .into_response();
+                }
                 if authorization.as_deref() != Some(&format!("Bearer {BEARER}")) {
                     return CanonicalError::unauthenticated()
                         .with_reason("MISSING_CREDENTIALS")
@@ -121,8 +131,16 @@ impl Stub {
         *self.reply.lock().unwrap() = Arc::new(reply);
     }
 
+    /// The last request. Every request is checked here: the caller crosses
+    /// the wire only as its bearer, never as a serialized security context.
     fn take(&self) -> Seen {
-        self.seen.lock().unwrap().take().expect("a request")
+        let seen = self.seen.lock().unwrap().take().expect("a request");
+        assert!(
+            !seen.secctx_bin,
+            "{} {} carried x-secctx-bin",
+            seen.method, seen.path
+        );
+        seen
     }
 }
 

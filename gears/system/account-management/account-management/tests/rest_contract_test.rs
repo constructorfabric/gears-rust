@@ -689,3 +689,118 @@ async fn pagination_order_and_full_patches_survive_the_wire() {
         .expect("rename and password over REST");
     assert_eq!(renamed.username, "robert");
 }
+
+/// What a bearer of another tenant gets for a resource of tenant A: an
+/// error that reveals nothing, never the data and never `Unauthenticated`.
+fn assert_hidden<T: std::fmt::Debug>(what: &str, result: Result<T, CanonicalError>) {
+    match result {
+        Err(CanonicalError::NotFound { .. } | CanonicalError::PermissionDenied { .. }) => {}
+        other => panic!("{what}: tenant B must not see tenant A's resource, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_bearer_of_another_tenant_sees_none_of_tenant_a_resources() {
+    let s = serve().await;
+    let a = caller(BEARER_A);
+    let b = caller(BEARER_B);
+    let type_id = GtsTypeId::new(REGISTERED_METADATA_SCHEMA);
+
+    let user = s
+        .remote
+        .create_user(&a, TENANT_A, IdpNewUser::new("ann"))
+        .await
+        .expect("a user in A");
+    let account = s
+        .remote
+        .create_service_account(&a, TENANT_A, CreateServiceAccountRequest::new("ci", vec![]))
+        .await
+        .expect("a service account in A");
+    s.remote
+        .upsert_metadata(&a, TENANT_A, type_id.clone(), json!({ "enabled": true }))
+        .await
+        .expect("metadata in A");
+
+    // Users.
+    assert_hidden(
+        "list_users",
+        s.remote
+            .list_users(&b, TENANT_A, ListUsersQuery::default())
+            .await,
+    );
+    assert_hidden("get_user", s.remote.get_user(&b, TENANT_A, user.id).await);
+    // Service accounts.
+    assert_hidden(
+        "list_service_accounts",
+        s.remote.list_service_accounts(&b, TENANT_A).await,
+    );
+    assert_hidden(
+        "rotate_service_account_secret",
+        s.remote
+            .rotate_service_account_secret(&b, TENANT_A, &account.client_id)
+            .await,
+    );
+    // Metadata.
+    assert_hidden(
+        "get_metadata",
+        s.remote.get_metadata(&b, TENANT_A, type_id.clone()).await,
+    );
+    assert_hidden(
+        "resolve_metadata",
+        s.remote
+            .resolve_metadata(&b, TENANT_A, type_id.clone())
+            .await,
+    );
+    assert_hidden(
+        "list_metadata",
+        s.remote
+            .list_metadata(&b, TENANT_A, &ODataQuery::default())
+            .await,
+    );
+
+    // Tenant A's resources are intact after B's attempts.
+    assert_eq!(
+        s.remote
+            .list_service_accounts(&a, TENANT_A)
+            .await
+            .expect("A lists its accounts")
+            .service_accounts[0]
+            .client_id,
+        account.client_id
+    );
+    assert!(
+        s.remote
+            .resolve_metadata(&a, TENANT_A, type_id)
+            .await
+            .expect("A resolves its metadata")
+            .resolved
+    );
+}
+
+#[tokio::test]
+async fn an_unlimited_listing_has_the_same_page_size_locally_and_remotely() {
+    let s = serve().await;
+    let a = caller(BEARER_A);
+    let remote = s
+        .remote
+        .list_children(&a, TENANT_A, &ODataQuery::default())
+        .await
+        .expect("remote children");
+    let local = s
+        .local
+        .list_children(&local_a(), TENANT_A, &ODataQuery::default())
+        .await
+        .expect("local children");
+    assert_eq!(remote.page_info.limit, local.page_info.limit);
+    let remote = s
+        .remote
+        .list_metadata(&a, TENANT_A, &ODataQuery::default())
+        .await
+        .expect("remote metadata");
+    let local = s
+        .local
+        .list_metadata(&local_a(), TENANT_A, &ODataQuery::default())
+        .await
+        .expect("local metadata");
+    assert_eq!(remote.page_info.limit, local.page_info.limit);
+}

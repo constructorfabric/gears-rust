@@ -36,7 +36,9 @@ use account_management_sdk::client::AccountManagementApi;
 use account_management_sdk::idp_service_account::{
     CreateServiceAccountRequest, IdpServiceAccountCredentials, ServiceAccountList,
 };
-use account_management_sdk::idp_user::{IdpNewUser, IdpUser, IdpUserPatch, ListUsersQuery};
+use account_management_sdk::idp_user::{
+    IdpNewUser, IdpUser, IdpUserPagination, IdpUserPatch, ListUsersQuery,
+};
 use account_management_sdk::metadata::{MetadataEntry, ResolvedMetadata};
 use account_management_sdk::tenant::{CreateTenantRequest, Tenant, UpdateTenantRequest};
 use async_trait::async_trait;
@@ -47,6 +49,8 @@ use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
+use crate::api::rest::handlers::common::clamp_listing_top;
+use crate::domain::error::DomainError;
 use crate::domain::metadata::UpsertMetadataRequest;
 use crate::domain::metadata::service::MetadataService;
 use crate::domain::service_account::service::ServiceAccountService;
@@ -129,8 +133,11 @@ where
         tenant_id: Uuid,
         query: &ODataQuery,
     ) -> Result<Page<Tenant>, CanonicalError> {
+        // The listing cap the REST route applies, so the page size does not
+        // depend on the transport.
+        let query = clamp_listing_top(query.clone(), self.tenant_service.max_list_children_top());
         self.tenant_service
-            .list_children(ctx, tenant_id, query)
+            .list_children(ctx, tenant_id, &query)
             .await
             .map_err(CanonicalError::from)
     }
@@ -213,8 +220,21 @@ where
         &self,
         ctx: &SecurityContext,
         tenant_id: Uuid,
-        query: ListUsersQuery,
+        mut query: ListUsersQuery,
     ) -> Result<Page<IdpUser>, CanonicalError> {
+        // The page-size cap the REST route applies (`limit` clamped to the
+        // deployment's listing maximum).
+        let cap = self.user_service.max_listing_top().max(1);
+        if query.pagination.top() > cap {
+            query.pagination =
+                IdpUserPagination::new(cap, query.pagination.cursor().map(str::to_owned)).map_err(
+                    |err| {
+                        CanonicalError::from(DomainError::Validation {
+                            detail: format!("list_users: invalid pagination: {err}"),
+                        })
+                    },
+                )?;
+        }
         self.user_service
             .list_users(ctx, tenant_id, query)
             .await
@@ -337,8 +357,10 @@ where
         tenant_id: Uuid,
         query: &ODataQuery,
     ) -> Result<Page<MetadataEntry>, CanonicalError> {
+        // The listing cap the REST route applies.
+        let query = clamp_listing_top(query.clone(), self.metadata_service.max_listing_top());
         self.metadata_service
-            .list_metadata(ctx, tenant_id, query)
+            .list_metadata(ctx, tenant_id, &query)
             .await
             .map(|page| page.map_items(MetadataEntry::from))
             .map_err(CanonicalError::from)
