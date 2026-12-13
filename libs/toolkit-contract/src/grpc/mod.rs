@@ -218,6 +218,9 @@ pub fn lazy_channel(
 /// [`TransportError::Network`] for an `https` endpoint, or for a plaintext
 /// one when TLS is required.
 pub fn check_tls(config: &crate::runtime::config::ClientConfig) -> Result<(), TransportError> {
+    if let Some(error) = config.tls_error() {
+        return Err(TransportError::network(format!("gRPC client: {error}")));
+    }
     if crate::runtime::config::is_https(&config.base_url) {
         return Err(TransportError::network(format!(
             "gRPC client: TLS is not supported yet and tonic would connect to an \

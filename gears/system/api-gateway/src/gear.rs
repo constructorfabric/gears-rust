@@ -94,6 +94,11 @@ pub struct ApiGateway {
     /// disabled or no `internal_auth` is configured).
     proxy_credential: Mutex<Option<InternalAuthInterceptor>>,
 
+    /// The process's inter-process TLS settings (ADR-0013), taken at `init`:
+    /// the reverse proxy and the `OpenAPI` spec fetcher use the process client
+    /// bundle and the transport rules of `tls.between_processes`.
+    client_tls: Mutex<Option<toolkit_contract::runtime::tls::ClientTlsContext>>,
+
     /// Base URL other pods use to reach this gateway, published once the main
     /// listener binds (from `serve`). Read by the runtime's directory-register
     /// phase (via `ApiGatewayCapability::bound_endpoint`) to advertise in-process
@@ -121,6 +126,7 @@ impl Default for ApiGateway {
             registered_handlers: DashMap::new(),
             proxy_registry: Arc::new(toolkit_gateway::ProxyRegistry::new()),
             proxy_credential: Mutex::new(None),
+            client_tls: Mutex::new(None),
             bound_endpoint: OnceLock::new(),
             bootstrap: bootstrap::BootstrapServer::default(),
         }
@@ -155,6 +161,7 @@ impl ApiGateway {
         // Fail fast on a zero request timeout, which would 504 every request.
         cfg.defaults.validate().map_err(|e| anyhow::anyhow!(e))?;
         self.config.store(Arc::new(cfg.clone()));
+        *self.client_tls.lock() = ctx.client_tls();
 
         debug!(
             "Effective api_gateway configuration:\n{:#?}",
@@ -291,6 +298,7 @@ impl ApiGateway {
             registered_handlers: DashMap::new(),
             proxy_registry: Arc::new(toolkit_gateway::ProxyRegistry::new()),
             proxy_credential: Mutex::new(None),
+            client_tls: Mutex::new(None),
             bound_endpoint: OnceLock::new(),
             bootstrap: bootstrap::BootstrapServer::default(),
         }
@@ -1069,8 +1077,9 @@ impl ApiGateway {
         // direction); its clones share one token reader and refresh task.
         let credential = self.proxy_credential.lock().clone();
         let registry = Arc::clone(&self.proxy_registry);
+        let client_tls = self.client_tls.lock().clone();
         tokio::spawn(Self::proxy_sync_supervisor(
-            proxy_cfg, credential, registry, cancel,
+            proxy_cfg, credential, registry, client_tls, cancel,
         ));
     }
 
@@ -1083,6 +1092,7 @@ impl ApiGateway {
         cfg: GatewayProxyConfig,
         credential: Option<InternalAuthInterceptor>,
         registry: Arc<toolkit_gateway::ProxyRegistry>,
+        client_tls: Option<toolkit_contract::runtime::tls::ClientTlsContext>,
         cancel: CancellationToken,
     ) {
         if cfg.directory_endpoint.is_none() {
@@ -1102,7 +1112,7 @@ impl ApiGateway {
                 Arc::new(toolkit_gateway::ToolKitGatewayProvider::new(registry));
             // The edge fetches each gear's OpenAPI document directly from the
             // instance (ADR-0011); build the dedicated fetch client once.
-            let Some(fetcher) = Self::build_spec_fetcher() else {
+            let Some(fetcher) = Self::build_spec_fetcher(client_tls.as_ref()) else {
                 return;
             };
             crate::proxy::spawn_directory_sync(provider, directory, fetcher, interval, cancel);
@@ -1112,8 +1122,10 @@ impl ApiGateway {
 
     /// Build the edge's `OpenAPI` spec fetcher, logging and returning `None` on
     /// failure (the reverse proxy then stays inactive rather than panicking).
-    fn build_spec_fetcher() -> Option<Arc<dyn crate::proxy::SpecFetcher>> {
-        match crate::proxy::HttpSpecFetcher::new() {
+    fn build_spec_fetcher(
+        client_tls: Option<&toolkit_contract::runtime::tls::ClientTlsContext>,
+    ) -> Option<Arc<dyn crate::proxy::SpecFetcher>> {
+        match crate::proxy::HttpSpecFetcher::new(client_tls) {
             Ok(fetcher) => Some(Arc::new(fetcher)),
             Err(err) => {
                 tracing::error!(error = %err, "reverse proxy inactive: could not build the OpenAPI spec-fetch client");
@@ -1197,9 +1209,15 @@ impl ApiGateway {
         // amplify load), no client-side concurrency limit (no gateway-wide 503
         // Overloaded), no response body cap (large downloads stream through),
         // and no 30s request timeout (SSE / streaming upstreams stay open).
-        let client =
-            toolkit_http::HttpClientBuilder::with_config(toolkit_http::HttpClientConfig::proxy())
-                .build()?;
+        // The upstreams are other processes: the process client bundle and the
+        // transport rules of `tls.between_processes` apply (ADR-0013).
+        let builder =
+            toolkit_http::HttpClientBuilder::with_config(toolkit_http::HttpClientConfig::proxy());
+        let client = match self.client_tls.lock().as_ref() {
+            Some(tls) => tls.configure_http_client(builder),
+            None => builder,
+        }
+        .build()?;
         let forwarder = toolkit_gateway::Forwarder::new(Arc::clone(&self.proxy_registry), client);
         let router = router.fallback(move |req: axum::extract::Request| {
             let forwarder = forwarder.clone();
@@ -2096,7 +2114,8 @@ mod tests {
             ..Default::default()
         };
         let registry = Arc::new(toolkit_gateway::ProxyRegistry::new());
-        ApiGateway::proxy_sync_supervisor(cfg, None, registry, CancellationToken::new()).await;
+        ApiGateway::proxy_sync_supervisor(cfg, None, registry, None, CancellationToken::new())
+            .await;
     }
 
     fn kube_internal_auth(token_path: Option<std::path::PathBuf>) -> InternalAuthConfig {
@@ -2250,7 +2269,7 @@ mod tests {
         // Pre-cancel so `backoff_or_cancel` returns immediately after the first
         // failed connect attempt, keeping the test fast and deterministic.
         cancel.cancel();
-        ApiGateway::proxy_sync_supervisor(cfg, None, registry, cancel).await;
+        ApiGateway::proxy_sync_supervisor(cfg, None, registry, None, cancel).await;
     }
 
     #[test]

@@ -691,6 +691,7 @@ struct Prepared {
     db: DbOptions,
     cancel: CancellationToken,
     instance_id: Uuid,
+    client_tls: toolkit_contract::runtime::tls::ClientTlsContext,
 }
 
 struct Connected {
@@ -721,6 +722,7 @@ impl Prepared {
             directory.clone(),
         )])
         .with_internal_token_provider(provider)
+        .with_client_tls(Some(self.client_tls))
         .with_init_deadline(init_deadline)
         .with_shutdown_deadline(shutdown_deadline);
         Ok(Connected {
@@ -900,11 +902,17 @@ fn prepare(
         return Ok(None);
     }
 
+    // TLS bundles and the inter-process mode of this process (ADR-0013),
+    // from its own config: each process holds its own certificate.
+    let process_tls = super::tls::load_process_tls(&final_config)?;
+    process_tls.spawn_reloaders(cancel);
+
     Ok(Some(Prepared {
         config: Arc::new(final_config),
         db: db_options,
         cancel: cancel.clone(),
         instance_id,
+        client_tls: process_tls.client_context(),
     }))
 }
 

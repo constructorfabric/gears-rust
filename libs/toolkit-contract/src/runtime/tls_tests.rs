@@ -1,0 +1,234 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+use toolkit_security::tls::TlsBundleSpec;
+
+use super::*;
+use crate::wiring::{ClientTlsSettings, ClientTuning};
+
+/// Bundles `internal` (with `ca`) and `public` (identity only, no `ca`).
+struct Fixture {
+    _dir: tempfile::TempDir,
+    bundles: BTreeMap<String, Arc<TlsBundle>>,
+}
+
+fn fixture() -> Fixture {
+    // Already installed is fine; FIPS builds refuse to build a TLS config
+    // without one.
+    drop(toolkit_security::tls::configured_provider().install_default());
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec!["worker".to_owned()])
+        .unwrap()
+        .signed_by(&key, &ca)
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, content: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, content).unwrap();
+        path
+    };
+    let ca_path = write("ca.crt", &ca.pem());
+    let cert = write("tls.crt", &leaf.pem());
+    let key = write("tls.key", &key.serialize_pem());
+    let mut bundles = BTreeMap::new();
+    bundles.insert(
+        "internal".to_owned(),
+        TlsBundle::load(
+            "internal",
+            TlsBundleSpec::new(Some(cert.clone()), Some(key.clone()), Some(ca_path)),
+        )
+        .unwrap(),
+    );
+    bundles.insert(
+        "public".to_owned(),
+        TlsBundle::load("public", TlsBundleSpec::new(Some(cert), Some(key), None)).unwrap(),
+    );
+    Fixture { _dir: dir, bundles }
+}
+
+fn context(f: &Fixture, mode: BetweenProcesses, default: Option<&str>) -> ClientTlsContext {
+    ClientTlsContext::new(mode, f.bundles.clone(), default).unwrap()
+}
+
+fn tuning(bundle: Option<&str>, require_tls: Option<bool>) -> ClientTuning {
+    ClientTuning {
+        tls: bundle.map(|b| ClientTlsSettings {
+            bundle: Some(b.to_owned()),
+        }),
+        require_tls,
+        ..ClientTuning::default()
+    }
+}
+
+#[test]
+fn unknown_default_bundle_is_refused() {
+    let f = fixture();
+    let err = ClientTlsContext::new(BetweenProcesses::None, f.bundles, Some("nope")).unwrap_err();
+    assert!(err.contains("tls.client.bundle"), "{err}");
+}
+
+#[test]
+fn per_client_bundle_overrides_the_default() {
+    let f = fixture();
+    let ctx = context(&f, BetweenProcesses::None, Some("public"));
+    let cfg = tuning(Some("internal"), None)
+        .with_client_tls(Some(ctx.clone()))
+        .apply_to("https://billing:8443");
+    assert_eq!(cfg.tls_bundle.as_ref().map(|b| b.name()), Some("internal"));
+    let cfg = ClientTuning::default()
+        .with_client_tls(Some(ctx))
+        .apply_to("https://billing:8443");
+    assert_eq!(cfg.tls_bundle.as_ref().map(|b| b.name()), Some("public"));
+}
+
+#[tokio::test]
+async fn unknown_client_bundle_fails_the_build() {
+    let f = fixture();
+    let ctx = context(&f, BetweenProcesses::None, None);
+    let t = tuning(Some("nope"), None).with_client_tls(Some(ctx));
+    assert!(t.check_tls().unwrap_err().contains("`nope`"));
+    let cfg = t.apply_to("https://billing:8443");
+    assert!(cfg.tls_error().is_some());
+    let err = crate::runtime::client::build_default_http_client("t", &cfg)
+        .err()
+        .unwrap();
+    assert!(matches!(err, toolkit_http::HttpError::Tls(_)), "{err:?}");
+
+    // Without process settings a named bundle fails the same way.
+    let cfg = tuning(Some("internal"), None).apply_to("https://billing:8443");
+    assert!(cfg.tls_error().is_some());
+}
+
+/// The `native` client checks: every inter-process client requires TLS,
+/// has a bundle with `ca`; an explicit `require_tls: false` is refused.
+#[test]
+fn native_client_checks() {
+    let f = fixture();
+    let with_default = context(&f, BetweenProcesses::Native, Some("internal"));
+    assert!(with_default.check_client(None, None).is_ok());
+    assert!(with_default.check_client(None, Some(true)).is_ok());
+    let err = with_default.check_client(None, Some(false)).unwrap_err();
+    assert!(err.contains("require_tls: false"), "{err}");
+    let err = with_default.check_client(Some("public"), None).unwrap_err();
+    assert!(err.contains("has no `ca`"), "{err}");
+
+    let no_default = context(&f, BetweenProcesses::Native, None);
+    let err = no_default.check_client(None, None).unwrap_err();
+    assert!(err.contains("needs a client bundle"), "{err}");
+    assert!(no_default.check_client(Some("internal"), None).is_ok());
+
+    // Other modes check the bundle name only.
+    let none = context(&f, BetweenProcesses::None, None);
+    assert!(none.check_client(None, Some(false)).is_ok());
+    assert!(none.check_client(Some("public"), None).is_ok());
+}
+
+#[tokio::test]
+async fn native_requires_tls_with_the_local_exemption() {
+    let f = fixture();
+    let ctx = context(&f, BetweenProcesses::Native, Some("internal"));
+    let t = ClientTuning::default().with_client_tls(Some(ctx));
+    assert!(t.effective_require_tls());
+    let cfg = t.apply_to("http://127.0.0.1:8080");
+    assert!(cfg.require_tls && cfg.allow_local_plaintext);
+    assert!(cfg.tls_scheme_violation().is_none());
+    if let Err(err) = crate::runtime::client::build_default_http_client("t", &cfg) {
+        panic!("plaintext to a loopback literal under native: {err:?}");
+    }
+
+    for endpoint in [
+        "http://localhost:8080",
+        "http://orders.gears.svc:8080",
+        "http://10.1.2.3:8080",
+    ] {
+        let cfg = t.apply_to(endpoint);
+        let violation = cfg.tls_scheme_violation().expect(endpoint);
+        assert!(violation.contains("native"), "{violation}");
+        let err = crate::runtime::client::build_default_http_client("t", &cfg)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, toolkit_http::HttpError::InvalidScheme { .. }),
+            "{endpoint}: {err:?}"
+        );
+    }
+    for endpoint in [
+        "unix:///run/gears.sock",
+        "http://[::1]:1",
+        "https://orders:8443",
+    ] {
+        assert!(
+            t.apply_to(endpoint).tls_scheme_violation().is_none(),
+            "{endpoint}"
+        );
+    }
+}
+
+/// An explicit `require_tls: true` outside `native` keeps refusing every
+/// plaintext endpoint, loopback literals included.
+#[test]
+fn explicit_require_tls_has_no_local_exemption() {
+    let f = fixture();
+    let ctx = context(&f, BetweenProcesses::None, None);
+    let cfg = tuning(None, Some(true))
+        .with_client_tls(Some(ctx))
+        .apply_to("http://127.0.0.1:8080");
+    assert!(cfg.require_tls && !cfg.allow_local_plaintext);
+    assert!(cfg.tls_scheme_violation().is_some());
+}
+
+/// Under `mesh`, an unset `require_tls` is `false` in every build (FIPS
+/// included); an explicit `true` stays.
+#[test]
+fn mesh_drops_the_require_tls_default() {
+    drop(toolkit_security::tls::configured_provider().install_default());
+    let ctx = ClientTlsContext::new(BetweenProcesses::Mesh, BTreeMap::new(), None).unwrap();
+    assert_eq!(ctx.requirement(None), TlsRequirement::Optional);
+    assert_eq!(ctx.requirement(Some(true)), TlsRequirement::Required);
+    let t = ClientTuning::default().with_client_tls(Some(ctx));
+    assert!(!t.effective_require_tls());
+    assert!(!t.apply_to("http://orders:8080").require_tls);
+}
+
+#[test]
+fn none_keeps_the_build_default() {
+    drop(toolkit_security::tls::configured_provider().install_default());
+    let ctx = ClientTlsContext::default();
+    assert_eq!(
+        ctx.requirement(None) == TlsRequirement::Required,
+        crate::runtime::config::default_require_tls()
+    );
+    assert_eq!(ctx.requirement(Some(false)), TlsRequirement::Optional);
+}
+
+#[tokio::test]
+async fn configure_http_client_builds_in_every_mode() {
+    let f = fixture();
+    for mode in [
+        BetweenProcesses::None,
+        BetweenProcesses::Native,
+        BetweenProcesses::Mesh,
+    ] {
+        let ctx = context(&f, mode, Some("internal"));
+        ctx.configure_http_client(toolkit_http::HttpClientBuilder::new())
+            .build()
+            .unwrap();
+    }
+}
+
+#[test]
+fn tls_is_a_known_tuning_key_and_rejects_unknown_subkeys() {
+    assert!(ClientTuning::KEYS.contains(&"tls"));
+    let t: ClientTuning =
+        serde_json::from_value(serde_json::json!({ "tls": { "bundle": "internal" } })).unwrap();
+    assert_eq!(t.tls_bundle_name(), Some("internal"));
+    assert!(t.grpc_ignored_knobs().contains(&"tls"));
+    assert!(
+        serde_json::from_value::<ClientTuning>(serde_json::json!({ "tls": { "bundel": "x" } }))
+            .is_err()
+    );
+}

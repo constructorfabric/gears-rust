@@ -507,6 +507,26 @@ pub enum TransportSecurity {
     /// [`HttpClientBuilder::deny_insecure_http`]: crate::builder::HttpClientBuilder::deny_insecure_http
     /// [`HttpClientBuilder::build`]: crate::builder::HttpClientBuilder::build
     AllowInsecureHttp,
+    /// Require TLS, except plaintext `http://` to a loopback IP literal
+    /// (`127.0.0.0/8`, `::1`). A host name gets no exemption, `localhost`
+    /// included. The check runs on the request URL and again on every
+    /// connection, so a redirect cannot reach another plaintext host.
+    ///
+    /// The client side of `tls.between_processes: native` (ADR-0013,
+    /// "Exemptions").
+    TlsOnlyExceptLoopback,
+}
+
+impl TransportSecurity {
+    /// Whether an `http://` URL whose host is `host` may be used.
+    #[must_use]
+    pub fn allows_plaintext_to(self, host: &str) -> bool {
+        match self {
+            Self::AllowInsecureHttp => true,
+            Self::TlsOnly => false,
+            Self::TlsOnlyExceptLoopback => toolkit_security::tls::is_loopback_ip_literal(host),
+        }
+    }
 }
 
 impl Default for TransportSecurity {
@@ -704,6 +724,19 @@ pub struct HttpClientConfig {
 
     /// Outbound (forward) proxy (default: [`OutboundProxy::None`]).
     pub outbound_proxy: OutboundProxy,
+
+    /// A reloadable TLS bundle (ADR-0013) for destinations (default: none).
+    ///
+    /// When the bundle has a `ca`, it is the complete trust set: `tls_roots`
+    /// and `extra_root_certs` are not used for destinations. When it has a
+    /// certificate and key, they are the client identity; setting
+    /// [`TlsConfig::client_auth`] as well fails the build. The lowest TLS
+    /// version is the stricter of the bundle's and [`TlsConfig::min_version`].
+    /// Each new connection uses the bundle's current material, so a reload
+    /// applies to new connections without rebuilding the client; open
+    /// connections keep the material they were made with. An `https://` proxy
+    /// is still verified with `tls_roots` and `extra_root_certs`.
+    pub tls_bundle: Option<Arc<toolkit_security::tls::TlsBundle>>,
 }
 
 /// Outbound (forward) proxy for client connections.
@@ -857,6 +890,7 @@ impl std::fmt::Debug for HttpClientConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("extra_root_certs", &self.extra_root_certs.len())
             .field("outbound_proxy", &self.outbound_proxy)
+            .field("tls_bundle", &self.tls_bundle.as_ref().map(|b| b.name()))
             .finish()
     }
 }
@@ -881,6 +915,7 @@ impl Default for HttpClientConfig {
             connect_timeout: None,
             extra_root_certs: Arc::default(),
             outbound_proxy: OutboundProxy::None,
+            tls_bundle: None,
         }
     }
 }
@@ -907,6 +942,7 @@ impl HttpClientConfig {
             connect_timeout: None,
             extra_root_certs: Arc::default(),
             outbound_proxy: OutboundProxy::None,
+            tls_bundle: None,
         }
     }
 
@@ -931,6 +967,7 @@ impl HttpClientConfig {
             connect_timeout: None,
             extra_root_certs: Arc::default(),
             outbound_proxy: OutboundProxy::None,
+            tls_bundle: None,
         }
     }
 
@@ -976,6 +1013,7 @@ impl HttpClientConfig {
             connect_timeout: None,
             extra_root_certs: Arc::default(),
             outbound_proxy: OutboundProxy::None,
+            tls_bundle: None,
         }
     }
 
@@ -1011,6 +1049,7 @@ impl HttpClientConfig {
             connect_timeout: None,
             extra_root_certs: Arc::default(),
             outbound_proxy: OutboundProxy::None,
+            tls_bundle: None,
         }
     }
 
@@ -1074,6 +1113,7 @@ impl HttpClientConfig {
             connect_timeout: None,
             extra_root_certs: Arc::default(),
             outbound_proxy: OutboundProxy::None,
+            tls_bundle: None,
         }
     }
 
@@ -1121,6 +1161,7 @@ impl HttpClientConfig {
             connect_timeout: None,
             extra_root_certs: Arc::default(),
             outbound_proxy: OutboundProxy::None,
+            tls_bundle: None,
         }
     }
 }

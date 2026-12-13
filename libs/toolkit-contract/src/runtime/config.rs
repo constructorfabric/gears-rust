@@ -238,6 +238,26 @@ pub struct ClientConfig {
 
     /// Runs after an attempt the breaker classified as a backend failure.
     pub on_endpoint_failure: Option<crate::runtime::breaker::EndpointFailureHook>,
+
+    /// TLS bundle (ADR-0013): its `ca` replaces the default roots and its
+    /// certificate is presented when the server asks for one; each new
+    /// connection uses the bundle's current material. `None` keeps
+    /// `toolkit-http`'s defaults (`WebPKI` roots, no client certificate). REST
+    /// only for now: the gRPC client gets TLS in a later step.
+    pub tls_bundle: Option<Arc<toolkit_security::tls::TlsBundle>>,
+
+    /// With [`require_tls`](Self::require_tls), still allow plaintext to a
+    /// local endpoint: a loopback IP literal, a UDS or a named pipe, never a
+    /// host name (`localhost` included). Set under
+    /// `tls.between_processes: native` (ADR-0013 "Exemptions"). Outside
+    /// `native`, an explicit `require_tls: true` refuses every plaintext
+    /// endpoint, loopback included; under `native` it changes nothing.
+    pub allow_local_plaintext: bool,
+
+    /// A TLS setting that could not be resolved (an undefined bundle name).
+    /// Building the client fails with it instead of running without the
+    /// bundle.
+    tls_error: Option<String>,
 }
 
 impl ClientConfig {
@@ -259,7 +279,43 @@ impl ClientConfig {
             internal_token_provider: None,
             circuit_breaker: None,
             on_endpoint_failure: None,
+            tls_bundle: None,
+            allow_local_plaintext: false,
+            tls_error: None,
         }
+    }
+
+    /// Use `bundle` for TLS. See [`Self::tls_bundle`].
+    #[must_use]
+    pub fn with_tls_bundle(
+        mut self,
+        bundle: impl Into<Option<Arc<toolkit_security::tls::TlsBundle>>>,
+    ) -> Self {
+        self.tls_bundle = bundle.into();
+        self
+    }
+
+    /// Allow plaintext to local endpoints although TLS is required. See
+    /// [`Self::allow_local_plaintext`].
+    #[must_use]
+    pub fn with_local_plaintext(mut self, allow: bool) -> Self {
+        self.allow_local_plaintext = allow;
+        self
+    }
+
+    /// Make building this client fail with `error`: a TLS setting could not
+    /// be resolved, and running without it would silently drop the trust or
+    /// the identity it asked for.
+    #[must_use]
+    pub(crate) fn with_tls_error(mut self, error: String) -> Self {
+        self.tls_error = Some(error);
+        self
+    }
+
+    /// The unresolved TLS setting, if any. Transports refuse to build with it.
+    #[must_use]
+    pub fn tls_error(&self) -> Option<&str> {
+        self.tls_error.as_deref()
     }
 
     /// Override the per-call (unary) timeout.
@@ -309,6 +365,17 @@ impl ClientConfig {
     pub(crate) fn tls_scheme_violation(&self) -> Option<String> {
         if !self.require_tls || is_https(&self.base_url) {
             return None;
+        }
+        if self.allow_local_plaintext {
+            if toolkit_security::tls::is_local_endpoint(&self.base_url) {
+                return None;
+            }
+            return Some(format!(
+                "tls.between_processes is native: an inter-process endpoint must be https, \
+                 or plaintext to a loopback IP literal, a UDS or a named pipe (a host name, \
+                 localhost included, gets no exemption): {}",
+                self.base_url
+            ));
         }
         let why = if default_require_tls() {
             "require_tls is on (the default in FIPS builds); set `require_tls: false` \

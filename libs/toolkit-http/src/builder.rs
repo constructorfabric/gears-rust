@@ -7,10 +7,10 @@ use crate::error::HttpError;
 use crate::layers::{OtelLayer, RetryLayer, SecureRedirectPolicy, UserAgentLayer};
 use crate::response::ResponseBody;
 use crate::tls;
+use crate::tls_connector::TlsConnector;
 use bytes::Bytes;
 use http::Response;
 use http_body_util::{BodyExt, Full};
-use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::proxy::matcher::Matcher;
@@ -200,6 +200,16 @@ impl HttpClientBuilder {
     #[must_use]
     pub fn client_auth(mut self, client_auth: ClientAuthConfig) -> Self {
         self.config.tls.client_auth = Some(client_auth);
+        self
+    }
+
+    /// Use a reloadable TLS bundle for destinations (ADR-0013): its `ca`
+    /// replaces the roots, its certificate and key are the client identity,
+    /// and every new connection uses its current material. See
+    /// [`HttpClientConfig::tls_bundle`].
+    #[must_use]
+    pub fn tls_bundle(mut self, bundle: Arc<toolkit_security::tls::TlsBundle>) -> Self {
+        self.config.tls_bundle = Some(bundle);
         self
     }
 
@@ -467,7 +477,9 @@ impl HttpClientBuilder {
         let timeout = self.config.request_timeout;
         let total_timeout = self.config.total_timeout;
 
-        // Build the HTTPS connector (may fail for Native roots if no valid certs)
+        // Build the HTTPS connector (may fail for Native roots if no valid certs).
+        // Only `AllowInsecureHttp` reaches arbitrary plaintext hosts, so only
+        // it uses (and checks) an `http` proxy.
         let allow_http = self.config.transport == TransportSecurity::AllowInsecureHttp;
         let proxy_matcher = connector::build_matcher(&self.config.outbound_proxy, allow_http)?;
         let https = build_https_connector(&self.config, proxy_matcher.clone())?;
@@ -788,15 +800,20 @@ fn add_forward_proxy_auth(
 fn build_https_connector(
     config: &HttpClientConfig,
     proxy_matcher: Option<Arc<Matcher>>,
-) -> Result<ConnectTimeout<HttpsConnector<ProxyConnector>>, HttpError> {
-    let allow_http = config.transport == TransportSecurity::AllowInsecureHttp;
-
-    // The `ClientConfig` is built by `tls` (not `with_provider_and_webpki_roots`)
-    // so FIPS hardening applies; see `tls::build_client_config`.
-    let root_store = tls::root_store_with_extra(config.tls_roots, &config.extra_root_certs)
-        .map_err(|e| HttpError::Tls(Box::new(e)))?;
-    let client_config = tls::custom_roots_client_config(root_store.clone(), &config.tls)
-        .map_err(|e| HttpError::Tls(Box::new(e)))?;
+) -> Result<ConnectTimeout<TlsConnector>, HttpError> {
+    let tls_err = |e: tls::TlsConfigError| HttpError::Tls(Box::new(e));
+    let bundle_ca = config.tls_bundle.as_ref().is_some_and(|b| b.has_ca());
+    // The roots from `tls_roots` + `extra_root_certs`: for destinations unless
+    // a bundle `ca` replaces them, and for an `https://` proxy. Not built when
+    // nothing uses them, so a bundle `ca` works without a usable OS store.
+    let static_roots = if bundle_ca && proxy_matcher.is_none() {
+        None
+    } else {
+        Some(
+            tls::root_store_with_extra(config.tls_roots, &config.extra_root_certs)
+                .map_err(tls_err)?,
+        )
+    };
 
     let mut http = HttpConnector::new();
     // The HTTPS connector on top enforces the scheme.
@@ -804,9 +821,8 @@ fn build_https_connector(
     // Split across the resolved addresses; `ConnectTimeout` below bounds the
     // whole connect.
     http.set_connect_timeout(config.connect_timeout);
-    let tcp = match proxy_matcher {
-        None => ProxyConnector::direct(http),
-        Some(matcher) => {
+    let tcp = match (proxy_matcher, &static_roots) {
+        (Some(matcher), Some(roots)) => {
             // Same trust and TLS floor as the destination, but no client
             // certificate (see `ProxyConnector::with_proxy`) and HTTP/1.1 only:
             // `CONNECT` and forwarding are HTTP/1, so ALPN must not pick h2.
@@ -814,25 +830,37 @@ fn build_https_connector(
                 min_version: config.tls.min_version,
                 client_auth: None,
             };
-            let mut proxy_tls = tls::custom_roots_client_config(root_store, &proxy_tls)
-                .map_err(|e| HttpError::Tls(Box::new(e)))?;
+            let mut proxy_tls =
+                tls::custom_roots_client_config(roots.clone(), &proxy_tls).map_err(tls_err)?;
             proxy_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-            let user_agent = http::HeaderValue::from_str(&config.user_agent)?;
-            ProxyConnector::with_proxy(http, matcher, proxy_tls, user_agent)
+            let agent = http::HeaderValue::from_str(&config.user_agent)?;
+            ProxyConnector::with_proxy(http, matcher, proxy_tls, agent)
         }
+        _ => ProxyConnector::direct(http),
     };
 
-    let builder = hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(client_config);
-    let connector = if allow_http {
-        builder
-            .https_or_http()
-            .enable_all_versions()
-            .wrap_connector(tcp)
+    // The `ClientConfig` is built by `tls` (not `with_provider_and_webpki_roots`)
+    // so FIPS hardening applies; see `tls::build_client_config_with`.
+    let connector = if let Some(bundle) = &config.tls_bundle {
+        if bundle.has_identity() && config.tls.client_auth.is_some() {
+            return Err(HttpError::Tls(
+                "both a TLS bundle with a certificate and `client_auth` are set; \
+                 configure the client identity in one place"
+                    .into(),
+            ));
+        }
+        let fallback = if bundle_ca { None } else { static_roots };
+        TlsConnector::for_bundle(
+            tcp,
+            Arc::clone(bundle),
+            config.tls.min_version,
+            fallback,
+            config.transport,
+        )?
     } else {
-        builder
-            .https_only()
-            .enable_all_versions()
-            .wrap_connector(tcp)
+        let roots = static_roots.unwrap_or_else(rustls::RootCertStore::empty);
+        let client_config = tls::custom_roots_client_config(roots, &config.tls).map_err(tls_err)?;
+        TlsConnector::fixed(tcp, client_config, config.transport)
     };
     Ok(ConnectTimeout::new(connector, config.connect_timeout))
 }
