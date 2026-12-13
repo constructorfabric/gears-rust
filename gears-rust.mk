@@ -191,7 +191,7 @@ dylint-oagw-cluster:
 	$(call check_tool_version,cargo-gears,>=$(CARGO_GEARS_VERSION))
 	cargo gears lint --dylint -P cf-gears-oagw -F cluster
 
-.PHONY: ensure-submodules lychee web-docs-check geiger gts-docs docker-pins validate-gear-names pr-review-lint pr-review-test check-packaging-metadata check-release-config check-release-resolver
+.PHONY: ensure-submodules lychee web-docs-check geiger gts-docs docker-pins validate-gear-names check-deps-ratchet pr-review-lint pr-review-test check-packaging-metadata check-release-config check-release-resolver
 
 ## Verify git submodules (e.g. guidelines/DNA) are initialized; fails otherwise.
 ensure-submodules:
@@ -246,6 +246,12 @@ gts-docs:
 		--exclude "gears/chat-engine/*" \
 		--exclude "**/helm/*/templates/*" \
 		docs gears libs examples
+
+## Check that `#[toolkit::gear(deps = [...])]` entries do not grow (#6285)
+check-deps-ratchet: py-env
+	$(call print_target_banner)
+	@$(PYTHON) tools/scripts/check_deps_ratchet.py
+	@$(PYTHON) -m unittest discover -s tools/scripts/tests -p test_deps_ratchet.py
 
 ## Validate gear folder names follow kebab-case convention
 validate-gear-names: py-env

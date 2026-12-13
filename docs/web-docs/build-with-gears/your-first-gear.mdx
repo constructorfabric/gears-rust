@@ -317,19 +317,21 @@ Inside the gear crate, layers are kept strictly separated (DDD-light): `domain/`
 
 6.  ### Wire the gear
 
-    The `#[toolkit::gear]` attribute declares the name, dependencies, and capabilities.
-    `init` builds the services and **registers the local client in `ClientHub`** under the
-    SDK trait; the capability traits supply migrations and routes:
+    `#[toolkit::consumes]` declares the AuthZ contract the gear calls, which also starts a
+    co-located authz-resolver first. The `#[toolkit::gear]` attribute declares the name and
+    capabilities. `init` builds the services and **registers the local client in `ClientHub`**
+    under the SDK trait; the capability traits supply migrations and routes:
 
     ```rust title="users-info/src/gear.rs"
-    #[toolkit::gear(name = "users-info", deps = ["authz-resolver"], capabilities = [db, rest])]
+    #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
+    #[toolkit::gear(name = "users-info", capabilities = [db, rest])]
     pub struct UsersInfo { service: OnceLock<Arc<ConcreteAppServices>>, /* … */ }
 
     #[async_trait]
     impl Gear for UsersInfo {
         async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
             let db = Arc::new(ctx.db_required()?);
-            let authz = ctx.client_hub().get::<dyn AuthZResolverClient>()?;
+            let authz = ctx.client_hub().get::<dyn AuthZResolverApi>()?;
             let services = Arc::new(AppServices::new(/* repos, db, authz, … */));
             self.service.set(services.clone()).ok();
 

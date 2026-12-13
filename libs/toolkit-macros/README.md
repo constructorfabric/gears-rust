@@ -23,7 +23,15 @@ Attribute macro for declaring a ToolKit gear and registering it via `inventory`.
 Parameters:
 
 - **`name = "..."`** (required)
-- **`deps = ["..."]`** (optional)
+- **`after = ["gear-name", ...]`** (optional)
+  - Kebab-case runtime gear names this gear starts after when they are in the same process. It only
+    orders: it links nothing, and a gear that is not in the process adds no edge and no error. A
+    co-located provider of a `#[toolkit::consumes]` contract is ordered first without it.
+  - Duplicates, the gear's own name and names that are not kebab-case are compile errors.
+- **`deps = [crate_ident, ...]`** (deprecated alias of `after`)
+  - Crate identifiers mapped to gear names (`authn_resolver` → `"authn-resolver"`); orders like
+    `after`, and still re-exports the named crate until it is removed (#6285). Do not add new
+    entries: a CI ratchet (`tools/scripts/check_deps_ratchet.py`) holds their count.
 - **`capabilities = [..]`** (optional)
   - Allowed values: `db`, `rest`, `rest_host`, `stateful`, `system`, `grpc_hub`, `grpc`
 - **`ctor = <expr>`** (optional)

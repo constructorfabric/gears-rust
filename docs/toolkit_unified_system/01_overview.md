@@ -27,10 +27,12 @@
 ## Golden path (quick reference)
 
 ```rust
-// Gear registration
+// Gear registration: consume `foo`'s contract (a co-located `foo` starts
+// first), start after `bar` without a contract
+#[toolkit::consumes(contract = foo_sdk::FooApi, from = "foo")]
 #[toolkit::gear(
-    name = "my_gear",
-    deps = ["foo", "bar"],
+    name = "my-gear",
+    after = ["bar"],
     capabilities = [db, rest],
     client = my_gear_sdk::MyGearApi,
 )]

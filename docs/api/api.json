@@ -8076,7 +8076,7 @@
             "type": "array"
           },
           "dependencies": {
-            "description": "Gear dependencies (other gear names)",
+            "description": "Gears of this process that this gear starts after: computed start-up ordering edges (consumed providers, after/deps targets, service-discovery first)",
             "items": {
               "type": "string"
             },

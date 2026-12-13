@@ -1,0 +1,5 @@
+error: after must be an array of gear names, e.g. after = ["tenant-resolver"]
+ --> tests/ui/fail/after_not_string.rs:3:29
+  |
+3 | #[gear(name = "x", after = [tenant_resolver])]
+  |                             ^^^^^^^^^^^^^^^

@@ -369,8 +369,8 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
       dep is resolved when it is wired.
     - When all remote deps resolved: set readiness = true. A co-located provider is resolved immediately.
     - Start-up order within a process comes from `#[toolkit::consumes]` and a soft `after`, and each consumer is
-      wired right before its own `init` ([ADR-0004 amendment of 2026-12-13](../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#amendment-2026-12-13-start-up-order-linking-and-client-entries), not implemented yet; today
-      `deps` orders `init` and consumers are wired after a group's `init`).
+      wired right before its own `init` ([ADR-0004 amendment of 2026-12-13](../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#amendment-2026-12-13-start-up-order-linking-and-client-entries)). The start-up order is
+      implemented (#6285 step 2a); consumers are still wired after a group's `init`.
 - Register the gear's REST endpoint and OpenAPI spec with DirectoryService.
 - **Build the outbound platform-plane credential** from `oop_http.internal_auth` (a shared secret, or the projected SA
   token at `present.token_path`) and attach it to all system-level outgoing calls automatically.

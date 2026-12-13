@@ -1199,6 +1199,12 @@ impl HostRuntime {
         regs: &[&'static crate::discovery::ConsumerRegistration],
     ) -> Result<(), RegistryError> {
         let application = |gear: &str| self.local_group(gear) == Some(false);
+        // A registry from `GearRegistry::discover_and_build` already refuses
+        // this pair (`RegistryError::SystemDependsOnApplication`): it adds the
+        // ordering edge of every linked registration. The check stays for a
+        // registry built by hand with `RegistryBuilder` (tests here and in
+        // downstream crates), whose consumes pairs are not known to the
+        // registry, so the wiring phase never caches a proxy too early.
         for reg in regs {
             if self.local_group(reg.owner_gear) == Some(true) && application(reg.dep_gear) {
                 return Err(RegistryError::ProxyWiring {

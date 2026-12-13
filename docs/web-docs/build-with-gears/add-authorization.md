@@ -62,7 +62,14 @@ owner column) so the PDP can return "only your own rows" constraints.
 ## Construct the enforcer
 
 The `PolicyEnforcer` is built once in `init` from the AuthZ resolver client (resolved through
-`ClientHub`), then shared by all services. The gear must declare `deps = [authz_resolver]`.
+`ClientHub`), then shared by all services. The gear declares the contract it consumes, which also
+starts a co-located authz-resolver first and gates readiness when it runs in another process:
+
+```rust
+#[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
+#[toolkit::gear(name = "my-gear", capabilities = [db, rest])]
+pub struct MyGear { /* ... */ }
+```
 
 ```rust
 let authz = ctx.client_hub().get::<dyn AuthZResolverApi>()?;

@@ -186,9 +186,12 @@ pub struct MyGearPluginSpecV1;
 
 ```rust
 // <gear>/src/gear.rs
+// No ordering declaration: types-registry is a system gear, and the system group
+// starts first. Plugin crates are found through GTS, never declared. A contract
+// the gear consumes (not the legacy `TypesRegistryClient`) gets
+// `#[toolkit::consumes(contract = ..., from = "...")]`.
 #[toolkit::gear(
     name = "my-gear",
-    deps = ["types-registry"],  // depends on types-registry, NOT on plugin crates
     capabilities = [rest]
 )]
 pub struct MyGear { /* ... */ }
@@ -223,8 +226,7 @@ use toolkit::client_hub::ClientScope;
 use toolkit::gts::PluginV1;
 
 #[toolkit::gear(
-    name = "vendor-a-plugin",
-    deps = ["types-registry"],
+    name = "vendor-a-plugin", // types-registry is a system gear: no ordering declaration
 )]
 pub struct VendorAPlugin { /* ... */ }
 
@@ -318,13 +320,18 @@ impl From<toolkit::plugins::ChoosePluginError> for DomainError {
 ### Gear Dependencies
 
 ```rust
-// Main gear depends on types-registry, but NOT on plugin crates
-#[toolkit::gear(name = "my-gear", deps = ["types-registry"], capabilities = [rest])]
+// types-registry is a system gear, so it starts before every application gear:
+// neither the main gear nor a plugin declares it. Plugins are resolved through
+// GTS, so the main gear declares no plugin crate either.
+#[toolkit::gear(name = "my-gear", capabilities = [rest])]
 pub struct MyGear { /* ... */ }
 
-// Each plugin depends on types-registry
-#[toolkit::gear(name = "vendor-a-plugin", deps = ["types-registry"])]
+#[toolkit::gear(name = "vendor-a-plugin")]
 pub struct VendorAPlugin { /* ... */ }
+
+// An application gear this gear calls through a contract is declared with
+// `#[toolkit::consumes]`, which also starts a co-located provider first; order
+// without a contract uses `after = ["gear-name"]`.
 ```
 
 ### Plugin Configuration

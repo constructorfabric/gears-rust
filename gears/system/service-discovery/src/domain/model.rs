@@ -18,6 +18,9 @@ pub enum DeploymentMode {
 pub struct GearInfo {
     pub name: String,
     pub capabilities: Vec<String>,
+    /// Gears of this process the gear starts after (`GearEntry::deps`):
+    /// `#[toolkit::consumes]` providers and `after` / `deps` targets that are
+    /// here, and service-discovery for every other system gear.
     pub dependencies: Vec<String>,
     pub deployment_mode: DeploymentMode,
     pub instances: Vec<InstanceInfo>,

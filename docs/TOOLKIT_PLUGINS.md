@@ -314,9 +314,10 @@ use toolkit_security::SecurityContext;
 use my_sdk::{MyGearClient, MyGearPluginSpecV1};
 use types_registry_sdk::TypesRegistryClient;
 
+// No ordering declaration: types-registry is a system gear and starts first;
+// plugins are resolved dynamically via GTS, not declared.
 #[toolkit::gear(
-    name = "my_gear",
-    deps = ["types_registry"],  // Gear depends on types_registry; plugins are resolved dynamically via GTS, not hard dependencies.
+    name = "my-gear",
     capabilities = [rest]
 )]
 pub struct MyGear {
@@ -460,8 +461,7 @@ use my_sdk::{MyGearPluginClient, MyGearPluginSpecV1};
 use types_registry_sdk::TypesRegistryClient;
 
 #[toolkit::gear(
-    name = "vendor_a_plugin",
-    deps = ["types_registry"],
+    name = "vendor-a-plugin", // types-registry is a system gear: no ordering declaration
 )]
 pub struct VendorAPlugin {
     service: arc_swap::ArcSwapOption<Service>,
@@ -742,20 +742,20 @@ pub enum MyError {
 
 ## Gear Dependencies
 
-Ensure proper initialization order by declaring dependencies:
+Initialization order inside a process comes from `#[toolkit::consumes]` (a co-located provider
+starts before its consumer) and `after = ["gear-name"]` for order without a contract. The system
+group, which includes types-registry, starts before every application gear, so neither the main
+gear nor a plugin declares it. Plugins are resolved indirectly via GTS and are never declared.
 
 ```rust
-// Gear depends on the types_registry and any other required gears, but not on plugins. Plugins are resolved indirectly via GTS.
 #[toolkit::gear(
-    name = "my_gear",
-    deps = ["types_registry"],
+    name = "my-gear",
     capabilities = [rest]
 )]
 pub struct MyGear { /* ... */ }
 
 #[toolkit::gear(
-    name = "plugin_a",
-    deps = ["types_registry"],
+    name = "plugin-a",
 )]
 pub struct PluginA { /* ... */ }
 ```

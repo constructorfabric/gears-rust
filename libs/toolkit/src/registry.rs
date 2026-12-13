@@ -1,5 +1,5 @@
 // toolkit/src/registry/mod.rs
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -230,8 +230,9 @@ impl Default for CapabilitySet {
 pub struct GearEntry {
     /// Gear name.
     pub(crate) name: &'static str,
-    /// Names of gears this gear depends on.
-    pub(crate) deps: &'static [&'static str],
+    /// Gears of this process that start before this one, in name order:
+    /// computed from every ordering edge when the registry is built.
+    pub(crate) deps: Vec<&'static str>,
     /// Core gear implementation.
     pub(crate) core: Arc<dyn contracts::Gear>,
     /// Capabilities declared by this gear.
@@ -245,10 +246,18 @@ impl GearEntry {
         self.name
     }
 
-    /// Returns the gear dependency names.
+    /// Returns the gears of this process that this gear starts after, in name
+    /// order: the ordering edges computed when the registry was built.
+    ///
+    /// They are the providers of its `#[toolkit::consumes]` declarations, the
+    /// targets of its `after = [...]` (and of the legacy `deps = [...]`, which
+    /// means the same while it exists), and `service-discovery` for every other
+    /// system gear when it is in the process. A provider or target that is not in this
+    /// process is not listed, because it orders nothing here. The list does not
+    /// shrink as gears move from `deps` to `#[toolkit::consumes]`.
     #[must_use]
-    pub fn deps(&self) -> &'static [&'static str] {
-        self.deps
+    pub fn deps(&self) -> &[&'static str] {
+        &self.deps
     }
 
     /// Returns the capability set.
@@ -338,7 +347,9 @@ impl GearRegistry {
         &self.gears
     }
 
-    /// Discover via inventory, have registrators fill the builder, then build & topo-sort.
+    /// Discover via inventory, have registrators fill the builder, add the
+    /// ordering edges of every linked `#[toolkit::consumes]` registration, then
+    /// build & topo-sort.
     ///
     /// # Errors
     /// Returns `RegistryError` if gear discovery or dependency resolution fails.
@@ -347,6 +358,7 @@ impl GearRegistry {
         for r in ::inventory::iter::<Registrator> {
             r.0(&mut b);
         }
+        b.register_linked_consumers();
         b.build_topo_sorted()
     }
 
@@ -360,33 +372,85 @@ impl GearRegistry {
     }
 }
 
+/// The gear that registers the process's `DirectoryClient`. When it is a
+/// system gear of the process, it is implicitly first in the system group:
+/// every other system gear starts after it, because consumer wiring needs the
+/// directory client (contract-binding ADR-0004, amendment of 2026-12-13).
+pub(crate) const SERVICE_DISCOVERY_GEAR: &str = "service-discovery";
+
+/// Where an ordering edge comes from; reported per arc in
+/// [`RegistryError::CycleDetected`] and in debug logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum EdgeKind {
+    /// `#[toolkit::consumes]`: the provider starts before the consumer.
+    Consumes,
+    /// `after = [...]` or the legacy `deps = [...]` (merged by the macro).
+    After,
+    /// [`SERVICE_DISCOVERY_GEAR`] before every other system gear.
+    Discovery,
+}
+
+impl EdgeKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Consumes => "consumes",
+            Self::After => "after/deps",
+            Self::Discovery => "service-discovery first",
+        }
+    }
+}
+
+/// Ordering edges between gears of this process: `(gear, starts_after)` to
+/// the sources that declare it, in name order.
+type OrderingEdges = BTreeMap<(&'static str, &'static str), BTreeSet<EdgeKind>>;
+
 /// Type alias for gRPC hub gear configuration.
 type GrpcHubEntry = (&'static str, Arc<dyn contracts::GrpcHubCapability>);
 
 /// Internal builder that macro registrators will feed.
 /// Keys are gear **names**; uniqueness enforced at build time.
+///
+/// Every map is ordered by gear name, so validation, error reporting and the
+/// start-up order do not depend on registration or hash order.
 #[derive(Default)]
 pub struct RegistryBuilder {
-    core: HashMap<&'static str, Arc<dyn contracts::Gear>>,
-    deps: HashMap<&'static str, &'static [&'static str]>,
-    capabilities: HashMap<&'static str, Vec<Capability>>,
+    core: BTreeMap<&'static str, Arc<dyn contracts::Gear>>,
+    /// Soft ordering targets per gear: `after = [...]` and the legacy
+    /// `deps = [...]`, merged by `#[toolkit::gear]`.
+    after: BTreeMap<&'static str, &'static [&'static str]>,
+    /// `(owner, provider)` pairs from `#[toolkit::consumes]`.
+    consumes: BTreeSet<(&'static str, &'static str)>,
+    capabilities: BTreeMap<&'static str, Vec<Capability>>,
     rest_host: Option<RestHostEntry>,
     grpc_hub: Option<GrpcHubEntry>,
     errors: Vec<String>,
 }
 
-/// Type alias for dependency graph: (names, adjacency list, index map)
-type DependencyGraph = (
-    Vec<&'static str>,
-    Vec<Vec<usize>>,
-    HashMap<&'static str, usize>,
-);
+/// The start-up graph over the gears of this process.
+struct OrderGraph {
+    /// Gear names, sorted; a node's index is its position here, so index order
+    /// is name order.
+    names: Vec<&'static str>,
+    /// `adj[u]` holds the gears that start after `u`, sorted and deduplicated.
+    adj: Vec<Vec<usize>>,
+    /// `application[u]`: `u` is in the application group (not `system`).
+    application: Vec<bool>,
+}
 
 impl RegistryBuilder {
+    /// Register a gear's core and its soft ordering targets.
+    ///
+    /// `after` names gears that must start before this one **when they are in
+    /// this process**. A name that is not registered adds no edge and is not an
+    /// error. `#[toolkit::gear]` passes its `after = [...]` list here, merged with
+    /// the legacy `deps = [...]` list (crate identifiers mapped to gear names,
+    /// `authn_resolver` → `"authn-resolver"`), which means the same thing during
+    /// the migration away from `deps` (contract-binding ADR-0004, amendment of
+    /// 2026-12-13).
     pub fn register_core_with_meta(
         &mut self,
         name: &'static str,
-        deps: &'static [&'static str],
+        after: &'static [&'static str],
         m: Arc<dyn contracts::Gear>,
     ) {
         if self.core.contains_key(name) {
@@ -395,7 +459,39 @@ impl RegistryBuilder {
             return;
         }
         self.core.insert(name, m);
-        self.deps.insert(name, deps);
+        self.after.insert(name, after);
+    }
+
+    /// Record that gear `owner` consumes a contract of gear `provider`, as a
+    /// `#[toolkit::consumes]` [`ConsumerRegistration`] declares.
+    ///
+    /// When both are gears of this process, `provider` starts before `owner`.
+    /// Otherwise the pair adds no edge and is not an error: the provider may run
+    /// in another process (the consumer then gets a resolving client), and the
+    /// owner may be an SDK-level registration rather than a gear (cluster-sdk's).
+    /// A gear consuming its own contract adds no edge either.
+    /// [`GearRegistry::discover_and_build`] feeds every linked registration here.
+    ///
+    /// [`ConsumerRegistration`]: crate::discovery::ConsumerRegistration
+    pub(crate) fn register_consumes(&mut self, owner: &'static str, provider: &'static str) {
+        self.consumes.insert((owner, provider));
+    }
+
+    /// Feed every `ConsumerRegistration` linked into this binary to
+    /// [`Self::register_consumes`].
+    ///
+    /// GTS publication registrations add no edge. A publisher's registry client
+    /// is wired before the publication barrier, which precedes every
+    /// application `init`; a system gear cannot publish, and the host refuses a
+    /// publication whose registry provider is an application gear of this
+    /// process (`check_wiring_groups` in `runtime/host_runtime.rs`). So the
+    /// provider is a system gear, which group order already starts first, or is
+    /// not in the process. ADR-0004 (amendment of 2026-12-13) orders only by
+    /// `#[toolkit::consumes]` and `after`.
+    fn register_linked_consumers(&mut self) {
+        for reg in ::inventory::iter::<crate::discovery::ConsumerRegistration> {
+            self.register_consumes(reg.owner_gear, reg.dep_gear);
+        }
     }
 
     pub fn register_rest_with_meta(
@@ -495,6 +591,9 @@ impl RegistryBuilder {
 
     /// Detect cycles in the dependency graph using DFS with path tracking.
     /// Returns the cycle path if found, None otherwise.
+    ///
+    /// Roots are tried in index (name) order and `adj` is sorted, so the same
+    /// graph always reports the same cycle.
     fn detect_cycle_with_path(
         names: &[&'static str],
         adj: &[Vec<usize>],
@@ -593,57 +692,165 @@ impl RegistryBuilder {
         Ok(())
     }
 
-    /// A system gear runs before the application group is prepared, so it
-    /// cannot depend on an application gear.
-    fn validate_system_deps(&self) -> Result<(), RegistryError> {
-        let is_system = |name: &str| {
-            self.capabilities
-                .get(name)
-                .is_some_and(|caps| caps.iter().any(|cap| matches!(cap, Capability::System(_))))
+    /// Every ordering edge between two gears of this process, as
+    /// `(gear, starts_after)` pairs in name order, with their sources.
+    ///
+    /// Sources: `#[toolkit::consumes]` (the provider starts first), the soft
+    /// `after` / `deps` targets, and the implicit edge that puts
+    /// [`SERVICE_DISCOVERY_GEAR`], when it is a system gear here, before every
+    /// other system gear. A target that is not a gear here adds nothing; it is
+    /// logged at debug.
+    fn ordering_edges(&self) -> OrderingEdges {
+        let mut edges = OrderingEdges::new();
+        let mut add = |gear: &'static str, dep: &'static str, kind: EdgeKind| {
+            edges.entry((gear, dep)).or_default().insert(kind);
         };
-        let mut names: Vec<_> = self.deps.keys().copied().collect();
-        names.sort_unstable();
-        for gear in names {
-            if !is_system(gear) {
+        for (&gear, &targets) in &self.after {
+            for &target in targets {
+                if self.core.contains_key(target) {
+                    add(gear, target, EdgeKind::After);
+                } else {
+                    tracing::debug!(
+                        gear,
+                        target,
+                        "after/deps target is not a gear of this process; no ordering edge"
+                    );
+                }
+            }
+        }
+        for &(owner, provider) in &self.consumes {
+            if owner == provider {
                 continue;
             }
-            for dep in self.deps[gear] {
-                if self.core.contains_key(dep) && !is_system(dep) {
-                    return Err(RegistryError::SystemDependsOnApplication {
-                        gear: gear.to_owned(),
-                        depends_on: (*dep).to_owned(),
-                    });
+            match (
+                self.core.contains_key(owner),
+                self.core.contains_key(provider),
+            ) {
+                (true, true) => add(owner, provider, EdgeKind::Consumes),
+                (true, false) => tracing::debug!(
+                    gear = owner,
+                    target = provider,
+                    "consumed provider is not a gear of this process; no ordering edge"
+                ),
+                (false, _) => tracing::debug!(
+                    owner,
+                    target = provider,
+                    "consumer registration owner is not a gear of this process; no ordering edge"
+                ),
+            }
+        }
+        if let Some((&discovery, _)) = self.core.get_key_value(SERVICE_DISCOVERY_GEAR)
+            && self.is_system(discovery)
+        {
+            for &gear in self.core.keys() {
+                if gear != discovery && self.is_system(gear) {
+                    add(gear, discovery, EdgeKind::Discovery);
                 }
+            }
+        }
+        for ((gear, starts_after), kinds) in &edges {
+            tracing::debug!(
+                gear,
+                starts_after,
+                kind = %Self::kinds_label(kinds),
+                "gear ordering edge"
+            );
+        }
+        edges
+    }
+
+    fn kinds_label(kinds: &BTreeSet<EdgeKind>) -> String {
+        kinds
+            .iter()
+            .map(|kind| kind.label())
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+
+    /// Whether `name` is a registered gear with the `system` capability.
+    fn is_system(&self, name: &str) -> bool {
+        self.core.contains_key(name)
+            && self
+                .capabilities
+                .get(name)
+                .is_some_and(|caps| caps.iter().any(|cap| matches!(cap, Capability::System(_))))
+    }
+
+    /// A system gear runs before the application group is prepared, so it
+    /// cannot start after an application gear, whatever the edge's source.
+    /// An application gear after a system gear is satisfied by group order.
+    fn validate_system_deps(&self, edges: &OrderingEdges) -> Result<(), RegistryError> {
+        for &(gear, dep) in edges.keys() {
+            if self.is_system(gear) && !self.is_system(dep) {
+                return Err(RegistryError::SystemDependsOnApplication {
+                    gear: gear.to_owned(),
+                    depends_on: dep.to_owned(),
+                });
             }
         }
         Ok(())
     }
 
-    /// Build dependency graph and return gear names, adjacency list, and index mapping.
-    fn build_dependency_graph(&self) -> Result<DependencyGraph, RegistryError> {
+    /// Build the start-up graph: nodes in name order, an arc `dep -> gear` per
+    /// ordering edge.
+    fn build_dependency_graph(&self, edges: &OrderingEdges) -> OrderGraph {
         let names: Vec<&'static str> = self.core.keys().copied().collect();
-        let mut idx: HashMap<&'static str, usize> = HashMap::new();
-        for (i, &n) in names.iter().enumerate() {
-            idx.insert(n, i);
-        }
+        let idx: BTreeMap<&'static str, usize> =
+            names.iter().enumerate().map(|(i, &n)| (n, i)).collect();
 
-        let mut adj = vec![Vec::<usize>::new(); names.len()];
-
-        for (&n, &deps) in &self.deps {
-            let u = *idx
-                .get(n)
-                .ok_or_else(|| RegistryError::UnknownGear(n.to_owned()))?;
-            for &d in deps {
-                let v = *idx.get(d).ok_or_else(|| RegistryError::UnknownDependency {
-                    gear: n.to_owned(),
-                    depends_on: d.to_owned(),
-                })?;
-                // edge d -> n (dep before gear)
-                adj[v].push(u);
+        let mut adj = vec![BTreeSet::<usize>::new(); names.len()];
+        for &(gear, dep) in edges.keys() {
+            // `ordering_edges` keeps only registered gears.
+            if let (Some(&u), Some(&v)) = (idx.get(gear), idx.get(dep)) {
+                adj[v].insert(u);
             }
         }
 
-        Ok((names, adj, idx))
+        let application = names.iter().map(|&n| !self.is_system(n)).collect();
+        OrderGraph {
+            names,
+            adj: adj.into_iter().map(|s| s.into_iter().collect()).collect(),
+            application,
+        }
+    }
+
+    /// Kahn's algorithm with the ready set ordered by start-up group, then gear
+    /// name: among the gears whose predecessors have all started, a system gear
+    /// goes first, then the lexicographically smallest name. Call only on an
+    /// acyclic graph.
+    ///
+    /// The host runs each group in this order, filtered by group. No system
+    /// gear waits for an application gear (`validate_system_deps`), so the
+    /// whole system group comes first, and each group's order is the
+    /// name-ordered Kahn order of that group alone, with edges to the system
+    /// group already satisfied.
+    fn deterministic_topo_order(graph: &OrderGraph) -> Vec<usize> {
+        let mut indeg = vec![0usize; graph.names.len()];
+        for targets in &graph.adj {
+            for &target in targets {
+                indeg[target] += 1;
+            }
+        }
+
+        let key = |i: usize| (graph.application[i], i);
+        let mut ready: BTreeSet<(bool, usize)> = indeg
+            .iter()
+            .enumerate()
+            .filter(|&(_, &degree)| degree == 0)
+            .map(|(i, _)| key(i))
+            .collect();
+
+        let mut order = Vec::with_capacity(graph.names.len());
+        while let Some((_, u)) = ready.pop_first() {
+            order.push(u);
+            for &w in &graph.adj[u] {
+                indeg[w] -= 1;
+                if indeg[w] == 0 {
+                    ready.insert(key(w));
+                }
+            }
+        }
+        order
     }
 
     /// Assemble final gear entries in topological order.
@@ -651,14 +858,20 @@ impl RegistryBuilder {
         &self,
         order: &[usize],
         names: &[&'static str],
+        edges: &OrderingEdges,
     ) -> Result<Vec<GearEntry>, RegistryError> {
         let mut entries = Vec::with_capacity(order.len());
         for &i in order {
             let name = names[i];
-            let deps = *self
-                .deps
-                .get(name)
-                .ok_or_else(|| RegistryError::MissingDeps(name.to_owned()))?;
+            if !self.after.contains_key(name) {
+                return Err(RegistryError::MissingDeps(name.to_owned()));
+            }
+            // `edges` is sorted by (gear, dep), so this is in name order.
+            let deps: Vec<&'static str> = edges
+                .range((name, "")..)
+                .take_while(|&(&(gear, _), _)| gear == name)
+                .map(|(&(_, dep), _)| dep)
+                .collect();
 
             let core = self
                 .core
@@ -701,56 +914,54 @@ impl RegistryBuilder {
         Ok(entries)
     }
 
-    /// Finalize & topo-sort; verify deps & capability binding to known cores.
+    /// Finalize & topo-sort; verify capability binding to known cores.
+    ///
+    /// The order comes from the `#[toolkit::consumes]` pairs that
+    /// [`GearRegistry::discover_and_build`] collects, from the soft `after`
+    /// targets given to [`Self::register_core_with_meta`], and from the implicit
+    /// edge that starts `service-discovery` first in the system group. Only
+    /// edges whose both ends are registered gears count. Within each start-up
+    /// group, ties are broken by gear name, so the order is the same on every
+    /// run. A builder filled by hand has no `#[toolkit::consumes]` pairs.
     ///
     /// # Errors
-    /// Returns `RegistryError` if validation fails or a dependency cycle is detected.
+    /// Returns `RegistryError` if validation fails, a system gear would start
+    /// after an application gear, or the edges form a cycle
+    /// ([`RegistryError::CycleDetected`] names the gears in it and the source
+    /// of each arc).
     pub fn build_topo_sorted(self) -> Result<GearRegistry, RegistryError> {
         // 1) Validate all capabilities
         self.validate_capabilities()?;
 
-        // 2) Build dependency graph
-        let (names, adj, _idx) = self.build_dependency_graph()?;
-        self.validate_system_deps()?;
+        // 2) Collect ordering edges and check the group rule on all of them
+        let edges = self.ordering_edges();
+        self.validate_system_deps(&edges)?;
 
-        // 3) Cycle detection using DFS with path tracking
-        if let Some(cycle_path) = Self::detect_cycle_with_path(&names, &adj) {
-            return Err(RegistryError::CycleDetected { path: cycle_path });
+        // 3) Build the graph; cycle detection using DFS with path tracking
+        let graph = self.build_dependency_graph(&edges);
+        if let Some(path) = Self::detect_cycle_with_path(&graph.names, &graph.adj) {
+            // Arc `u -> v` of the path means `v` starts after `u`.
+            let arcs = path
+                .windows(2)
+                .map(|pair| {
+                    edges
+                        .get(&(pair[1], pair[0]))
+                        .map_or_else(String::new, Self::kinds_label)
+                })
+                .collect();
+            return Err(RegistryError::CycleDetected { path, arcs });
         }
 
-        // 4) Kahn's algorithm for topological sorting
-        let mut indeg = vec![0usize; names.len()];
-        for adj_list in &adj {
-            for &target in adj_list {
-                indeg[target] += 1;
-            }
-        }
-
-        let mut q = VecDeque::new();
-        for (i, &degree) in indeg.iter().enumerate() {
-            if degree == 0 {
-                q.push_back(i);
-            }
-        }
-
-        let mut order = Vec::with_capacity(names.len());
-        while let Some(u) = q.pop_front() {
-            order.push(u);
-            for &w in &adj[u] {
-                indeg[w] -= 1;
-                if indeg[w] == 0 {
-                    q.push_back(w);
-                }
-            }
-        }
+        // 4) Deterministic topological order
+        let order = Self::deterministic_topo_order(&graph);
 
         // 5) Assemble final entries
-        let entries = self.assemble_entries(&order, &names)?;
+        let entries = self.assemble_entries(&order, &graph.names, &edges)?;
 
         // Collect grpc_hub and grpc_services for the final registry
         let grpc_hub = self.grpc_hub.as_ref().map(|(name, _)| (*name).to_owned());
 
-        // Collect grpc_services from capabilities
+        // Collect grpc_services from capabilities (in gear-name order)
         let mut grpc_services: Vec<(String, Arc<dyn contracts::GrpcServiceCapability>)> =
             Vec::new();
         for (name, caps) in &self.capabilities {
@@ -763,6 +974,7 @@ impl RegistryBuilder {
 
         tracing::info!(
             gears = ?entries.iter().map(|e| e.name).collect::<Vec<_>>(),
+            edges = edges.len(),
             "Gear dependency order resolved (topo)"
         );
 
@@ -772,6 +984,21 @@ impl RegistryBuilder {
             grpc_services,
         })
     }
+}
+
+/// `a -[consumes]-> b -[after/deps]-> a`.
+fn render_cycle(path: &[&'static str], arcs: &[String]) -> String {
+    let mut out = String::new();
+    for (i, gear) in path.iter().enumerate() {
+        if i > 0 {
+            let kind = arcs.get(i - 1).map_or("?", String::as_str);
+            out.push_str(" -[");
+            out.push_str(kind);
+            out.push_str("]-> ");
+        }
+        out.push_str(gear);
+    }
+    out
 }
 
 /// Structured errors for the gear registry.
@@ -904,6 +1131,9 @@ pub enum RegistryError {
     // Build/topo-sort errors
     #[error("unknown gear '{0}'")]
     UnknownGear(String),
+    /// No longer returned: since the ADR-0004 amendment of 2026-12-13 an
+    /// ordering target that is not in the process adds no edge. Kept so
+    /// exhaustive matches outside this crate keep compiling.
     #[error("gear '{gear}' depends on unknown '{depends_on}'")]
     UnknownDependency { gear: String, depends_on: String },
     #[error(
@@ -911,8 +1141,20 @@ pub enum RegistryError {
          the system group starts before the application group is prepared"
     )]
     SystemDependsOnApplication { gear: String, depends_on: String },
-    #[error("cyclic dependency detected: {}", path.join(" -> "))]
-    CycleDetected { path: Vec<&'static str> },
+    /// The ordering edges (`#[toolkit::consumes]`, `after`, `deps`, and the
+    /// implicit `service-discovery` edge) between the gears of this process
+    /// form a cycle. `path` lists it with its first gear repeated at the end;
+    /// each gear must start before the next one. `arcs[i]` names the sources of
+    /// the arc from `path[i]` to `path[i + 1]` (`consumes`, `after/deps`,
+    /// `service-discovery first`, joined with `+`).
+    #[error(
+        "cyclic dependency detected: {} (each gear must start before the next)",
+        render_cycle(path, arcs)
+    )]
+    CycleDetected {
+        path: Vec<&'static str>,
+        arcs: Vec<String>,
+    },
     #[error("missing deps for '{0}'")]
     MissingDeps(String),
     #[error("core not found for '{0}'")]
@@ -956,18 +1198,319 @@ mod tests {
     }
 
     #[test]
-    fn unknown_dependency_error() {
+    fn deps_on_an_absent_gear_is_soft() {
+        // `deps` means `after` during the migration: a target that is not in
+        // the process adds no edge and is not an error.
         let mut b = RegistryBuilder::default();
         b.register_core_with_meta("core_a", &["missing_dep"], Arc::new(DummyCore));
 
+        let reg = b.build_topo_sorted().unwrap();
+
+        assert_eq!(names(&reg), vec!["core_a"]);
+        assert!(
+            reg.gears()[0].deps().is_empty(),
+            "an absent gear is not an ordering edge"
+        );
+    }
+
+    fn names(reg: &GearRegistry) -> Vec<&'static str> {
+        reg.gears().iter().map(|e| e.name).collect()
+    }
+
+    fn system_core(b: &mut RegistryBuilder, name: &'static str, after: &'static [&'static str]) {
+        b.register_core_with_meta(name, after, Arc::new(DummyCore));
+        b.register_system_with_meta(name, Arc::new(DummySystem));
+    }
+
+    #[test]
+    fn consumes_orders_the_provider_first() {
+        let mut b = RegistryBuilder::default();
+        // Names sort the consumer first, so only the edge can put it second.
+        b.register_core_with_meta("a-consumer", &[], Arc::new(DummyCore));
+        b.register_core_with_meta("z-provider", &[], Arc::new(DummyCore));
+        b.register_consumes("a-consumer", "z-provider");
+
+        let reg = b.build_topo_sorted().unwrap();
+
+        assert_eq!(names(&reg), vec!["z-provider", "a-consumer"]);
+        assert_eq!(reg.gears()[1].deps(), &["z-provider"]);
+    }
+
+    #[test]
+    fn consumes_of_an_absent_provider_adds_no_edge() {
+        let mut b = RegistryBuilder::default();
+        b.register_core_with_meta("b-consumer", &[], Arc::new(DummyCore));
+        b.register_core_with_meta("a-other", &[], Arc::new(DummyCore));
+        b.register_consumes("b-consumer", "remote-provider");
+        // An owner that is not a gear (an SDK-level registration) adds nothing.
+        b.register_consumes("some-sdk", "a-other");
+
+        let reg = b.build_topo_sorted().unwrap();
+
+        assert_eq!(names(&reg), vec!["a-other", "b-consumer"]);
+    }
+
+    #[test]
+    fn consumes_of_its_own_contract_adds_no_edge() {
+        let mut b = RegistryBuilder::default();
+        b.register_core_with_meta("loop", &[], Arc::new(DummyCore));
+        b.register_consumes("loop", "loop");
+
+        assert_eq!(names(&b.build_topo_sorted().unwrap()), vec!["loop"]);
+    }
+
+    #[test]
+    fn repeated_consumes_pairs_count_once() {
+        // A gear consuming two contracts of one provider registers the pair twice.
+        let mut b = RegistryBuilder::default();
+        b.register_core_with_meta("a-consumer", &["z-provider"], Arc::new(DummyCore));
+        b.register_core_with_meta("z-provider", &[], Arc::new(DummyCore));
+        b.register_consumes("a-consumer", "z-provider");
+        b.register_consumes("a-consumer", "z-provider");
+
+        let reg = b.build_topo_sorted().unwrap();
+
+        assert_eq!(names(&reg), vec!["z-provider", "a-consumer"]);
+        assert_eq!(reg.gears()[1].deps(), &["z-provider"]);
+    }
+
+    #[test]
+    fn after_orders_and_tolerates_an_absent_gear() {
+        let mut b = RegistryBuilder::default();
+        b.register_core_with_meta("a-late", &["z-early", "not-linked"], Arc::new(DummyCore));
+        b.register_core_with_meta("z-early", &[], Arc::new(DummyCore));
+
+        let reg = b.build_topo_sorted().unwrap();
+
+        assert_eq!(names(&reg), vec!["z-early", "a-late"]);
+    }
+
+    #[test]
+    fn a_consumes_cycle_names_its_gears() {
+        let mut b = RegistryBuilder::default();
+        b.register_core_with_meta("a", &[], Arc::new(DummyCore));
+        b.register_core_with_meta("b", &[], Arc::new(DummyCore));
+        b.register_core_with_meta("c", &[], Arc::new(DummyCore));
+        b.register_consumes("a", "b");
+        b.register_consumes("b", "a");
+
         let err = b.build_topo_sorted().unwrap_err();
-        match err {
-            RegistryError::UnknownDependency { gear, depends_on } => {
-                assert_eq!(gear, "core_a");
-                assert_eq!(depends_on, "missing_dep");
+
+        let RegistryError::CycleDetected { path, arcs } = &err else {
+            panic!("expected CycleDetected, got: {err:?}");
+        };
+        assert_eq!(path, &vec!["a", "b", "a"]);
+        assert_eq!(arcs, &vec!["consumes", "consumes"]);
+        assert!(
+            err.to_string()
+                .contains("a -[consumes]-> b -[consumes]-> a"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_mixed_consumes_and_after_cycle_names_its_gears() {
+        // a consumes b, b starts after c, c starts after a.
+        let mut b = RegistryBuilder::default();
+        b.register_core_with_meta("a", &[], Arc::new(DummyCore));
+        b.register_core_with_meta("b", &["c"], Arc::new(DummyCore));
+        b.register_core_with_meta("c", &["a"], Arc::new(DummyCore));
+        b.register_core_with_meta("d", &[], Arc::new(DummyCore));
+        b.register_consumes("a", "b");
+
+        let err = b.build_topo_sorted().unwrap_err();
+
+        let RegistryError::CycleDetected { path, arcs } = &err else {
+            panic!("expected CycleDetected, got: {err:?}");
+        };
+        // Arcs run from the gear that starts first: a -> c (c after a),
+        // c -> b (b after c), b -> a (a consumes b).
+        assert_eq!(path, &vec!["a", "c", "b", "a"]);
+        assert_eq!(arcs, &vec!["after/deps", "after/deps", "consumes"]);
+    }
+
+    #[test]
+    fn a_system_gear_cannot_consume_an_application_gear() {
+        let mut b = RegistryBuilder::default();
+        system_core(&mut b, "sys", &[]);
+        b.register_core_with_meta("app", &[], Arc::new(DummyCore));
+        b.register_consumes("sys", "app");
+
+        let err = b.build_topo_sorted().unwrap_err();
+
+        assert!(
+            matches!(
+                &err,
+                RegistryError::SystemDependsOnApplication { gear, depends_on }
+                    if gear == "sys" && depends_on == "app"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_system_gear_cannot_start_after_an_application_gear() {
+        let mut b = RegistryBuilder::default();
+        system_core(&mut b, "sys", &["app"]);
+        b.register_core_with_meta("app", &[], Arc::new(DummyCore));
+
+        let err = b.build_topo_sorted().unwrap_err();
+
+        assert!(
+            matches!(&err, RegistryError::SystemDependsOnApplication { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn edges_into_the_system_group_and_to_absent_gears_are_fine() {
+        let mut b = RegistryBuilder::default();
+        system_core(&mut b, "hub", &[]);
+        system_core(&mut b, "sys", &["hub", "absent-app"]);
+        b.register_core_with_meta("app", &["sys"], Arc::new(DummyCore));
+        b.register_consumes("app", "hub");
+        b.register_consumes("sys", "absent-app");
+
+        let reg = b.build_topo_sorted().unwrap();
+
+        assert_eq!(names(&reg), vec!["hub", "sys", "app"]);
+    }
+
+    #[test]
+    fn service_discovery_starts_first_in_the_system_group() {
+        let mut b = RegistryBuilder::default();
+        system_core(&mut b, SERVICE_DISCOVERY_GEAR, &[]);
+        system_core(&mut b, "a-sys-consumer", &[]);
+        system_core(&mut b, "b-sys-plain", &[]);
+        b.register_core_with_meta("a-app-consumer", &[], Arc::new(DummyCore));
+        b.register_consumes("a-sys-consumer", "remote-provider");
+        b.register_consumes("a-app-consumer", "remote-provider");
+        // service-discovery consuming a remote contract adds no self-edge.
+        b.register_consumes(SERVICE_DISCOVERY_GEAR, "remote-provider");
+
+        let reg = b.build_topo_sorted().unwrap();
+
+        assert_eq!(
+            names(&reg),
+            vec![
+                SERVICE_DISCOVERY_GEAR,
+                "a-sys-consumer",
+                "b-sys-plain",
+                "a-app-consumer"
+            ]
+        );
+        let entry = |n: &str| reg.gears().iter().find(|e| e.name == n).unwrap();
+        assert_eq!(entry("a-sys-consumer").deps(), &[SERVICE_DISCOVERY_GEAR]);
+        assert_eq!(entry("b-sys-plain").deps(), &[SERVICE_DISCOVERY_GEAR]);
+        assert!(entry(SERVICE_DISCOVERY_GEAR).deps().is_empty());
+        assert!(
+            entry("a-app-consumer").deps().is_empty(),
+            "an application gear is after the system group already"
+        );
+    }
+
+    #[test]
+    fn an_application_gear_named_service_discovery_adds_no_implicit_edge() {
+        let mut b = RegistryBuilder::default();
+        b.register_core_with_meta(SERVICE_DISCOVERY_GEAR, &[], Arc::new(DummyCore));
+        system_core(&mut b, "a-sys", &[]);
+
+        let reg = b.build_topo_sorted().unwrap();
+
+        assert_eq!(names(&reg), vec!["a-sys", SERVICE_DISCOVERY_GEAR]);
+        assert!(reg.gears().iter().all(|e| e.deps().is_empty()));
+    }
+
+    #[test]
+    fn service_discovery_after_a_system_gear_is_a_cycle() {
+        let mut b = RegistryBuilder::default();
+        system_core(&mut b, SERVICE_DISCOVERY_GEAR, &["x"]);
+        system_core(&mut b, "x", &[]);
+
+        let err = b.build_topo_sorted().unwrap_err();
+
+        let RegistryError::CycleDetected { path, arcs } = &err else {
+            panic!("expected CycleDetected, got: {err:?}");
+        };
+        assert_eq!(
+            path,
+            &vec![SERVICE_DISCOVERY_GEAR, "x", SERVICE_DISCOVERY_GEAR]
+        );
+        assert_eq!(arcs, &vec!["service-discovery first", "after/deps"]);
+    }
+
+    #[test]
+    fn ties_are_broken_by_name_within_each_group() {
+        // `a-app` waits for a system gear; the system group starts first, so
+        // the edge is satisfied and `a-app` still precedes `b-app` by name.
+        let mut b = RegistryBuilder::default();
+        system_core(&mut b, "z-sys", &[]);
+        b.register_core_with_meta("a-app", &["z-sys"], Arc::new(DummyCore));
+        b.register_core_with_meta("b-app", &[], Arc::new(DummyCore));
+
+        let reg = b.build_topo_sorted().unwrap();
+
+        let app: Vec<&str> = reg
+            .gears()
+            .iter()
+            .filter(|e| !e.is_system())
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(app, vec!["a-app", "b-app"]);
+        assert_eq!(names(&reg), vec!["z-sys", "a-app", "b-app"]);
+    }
+
+    #[test]
+    fn deps_reports_every_ordering_edge_in_name_order() {
+        let mut b = RegistryBuilder::default();
+        b.register_core_with_meta("gear", &["z-after", "absent"], Arc::new(DummyCore));
+        b.register_core_with_meta("z-after", &[], Arc::new(DummyCore));
+        b.register_core_with_meta("m-provider", &[], Arc::new(DummyCore));
+        b.register_consumes("gear", "m-provider");
+        b.register_consumes("gear", "remote");
+
+        let reg = b.build_topo_sorted().unwrap();
+        let gear = reg.gears().iter().find(|e| e.name == "gear").unwrap();
+
+        assert_eq!(gear.deps(), &["m-provider", "z-after"]);
+    }
+
+    #[test]
+    fn the_order_is_the_same_on_every_build() {
+        // Independent gears registered in different orders, plus a few edges:
+        // every build yields one order, ties broken by name.
+        const GEARS: [&str; 24] = [
+            "g00", "g01", "g02", "g03", "g04", "g05", "g06", "g07", "g08", "g09", "g10", "g11",
+            "g12", "g13", "g14", "g15", "g16", "g17", "g18", "g19", "g20", "g21", "g22", "g23",
+        ];
+        let build = |rotate: usize| {
+            let mut b = RegistryBuilder::default();
+            let mut gears = GEARS.to_vec();
+            gears.rotate_left(rotate);
+            for name in gears {
+                let after: &'static [&'static str] = if name == "g03" { &["g20"] } else { &[] };
+                b.register_core_with_meta(name, after, Arc::new(DummyCore));
             }
-            other => panic!("unexpected error: {other:?}"),
+            b.register_consumes("g01", "g15");
+            names(&b.build_topo_sorted().unwrap())
+        };
+
+        let first = build(0);
+        for rotate in 1..GEARS.len() {
+            assert_eq!(build(rotate), first, "rotation {rotate}");
         }
+
+        let mut expected: Vec<&str> = GEARS
+            .iter()
+            .copied()
+            .filter(|n| !["g01", "g03"].contains(n))
+            .collect();
+        // g01 becomes ready once g15 starts, g03 once g20 starts; each then
+        // sorts before every remaining name.
+        let at = |v: &Vec<&str>, n: &str| v.iter().position(|x| *x == n).unwrap();
+        expected.insert(at(&expected, "g15") + 1, "g01");
+        expected.insert(at(&expected, "g20") + 1, "g03");
+        assert_eq!(first, expected);
     }
 
     #[test]
@@ -978,7 +1521,7 @@ mod tests {
 
         let err = b.build_topo_sorted().unwrap_err();
         match err {
-            RegistryError::CycleDetected { path } => {
+            RegistryError::CycleDetected { path, .. } => {
                 // Should contain both gears in the cycle
                 assert!(path.contains(&"a"));
                 assert!(path.contains(&"b"));
@@ -999,8 +1542,9 @@ mod tests {
         b.register_core_with_meta("d", &[], Arc::new(DummyCore));
 
         let err = b.build_topo_sorted().unwrap_err();
+        let error_msg = err.to_string();
         match err {
-            RegistryError::CycleDetected { path } => {
+            RegistryError::CycleDetected { path, .. } => {
                 // Should contain all gears in the cycle
                 assert!(path.contains(&"a"));
                 assert!(path.contains(&"b"));
@@ -1009,7 +1553,6 @@ mod tests {
                 assert!(path.len() >= 4); // At least a -> b -> c -> a
 
                 // Verify the error message is helpful
-                let error_msg = format!("{}", RegistryError::CycleDetected { path: path.clone() });
                 assert!(error_msg.contains("cyclic dependency detected"));
                 assert!(error_msg.contains("->"));
             }
@@ -1178,6 +1721,10 @@ mod tests {
             Ok(())
         }
     }
+
+    struct DummySystem;
+    #[async_trait::async_trait]
+    impl contracts::SystemCapability for DummySystem {}
 
     #[derive(Default)]
     struct DummyRestHost;

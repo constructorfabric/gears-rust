@@ -5,7 +5,7 @@ date: 2026-06-02
 
 # Discovery-Driven Consumer Wiring via `#[toolkit::consumes]`
 
-> **Implementation:** `libs/toolkit-contract-macros/src/consumes.rs` (`#[toolkit::consumes]`) and the proxy-wiring phase in `libs/toolkit/src/runtime/host_runtime.rs`; used by gears such as `settings-service`. The [amendment of 2026-12-13](#amendment-2026-12-13-start-up-order-linking-and-client-entries) is not implemented yet (#6285, #6106, #5752).
+> **Implementation:** `libs/toolkit-contract-macros/src/consumes.rs` (`#[toolkit::consumes]`) and the proxy-wiring phase in `libs/toolkit/src/runtime/host_runtime.rs`; used by gears such as `settings-service`. Of the [amendment of 2026-12-13](#amendment-2026-12-13-start-up-order-linking-and-client-entries), the start-up order is implemented (`libs/toolkit/src/registry.rs`, #6285 step 2a); wiring before each gear's `init`, the end of forced linking and the client entries are not yet (#6285, #6106, #5752).
 
 **ID**: `cpt-cf-binding-adr-consumer-wiring`
 
@@ -637,10 +637,10 @@ Document the current pattern; require authors to configure static endpoints.
 * Resolving runtime: `libs/toolkit-contract/src/runtime/resolving.rs` (`DirectoryResolvingClient`,
   `ResolveTarget`, `EndpointResolver`), gated on `runtime-client`; resolvers in
   `libs/toolkit/src/discovery.rs`.
-* Topo-sort entry point: `libs/toolkit/src/registry.rs` — `build_topo_sorted`; it sees only the
-  `deps` declared on `#[toolkit::gear]`, never anything from `#[toolkit::consumes]` (until the
-  [amendment of 2026-12-13](#amendment-2026-12-13-start-up-order-linking-and-client-entries) is
-  implemented).
+* Topo-sort entry point: `libs/toolkit/src/registry.rs` — `build_topo_sorted`, over the
+  `#[toolkit::consumes]` pairs (`RegistryBuilder::register_consumes`, fed by `discover_and_build`)
+  and the `after` / `deps` targets of `#[toolkit::gear]`
+  ([amendment of 2026-12-13](#amendment-2026-12-13-start-up-order-linking-and-client-entries)).
 * `ClientHub`: `libs/toolkit/src/client_hub.rs` — `try_get`, `register`, `get` are the three methods
   used by the generated `wire` closure.
 * Wiring integration point: `libs/toolkit/src/runtime/host_runtime.rs` —
@@ -654,8 +654,10 @@ Document the current pattern; require authors to configure static endpoints.
 
 ## Amendment 2026-12-13: start-up order, linking and client entries
 
-**Accepted, not implemented yet.** Start-up order, per-gear wiring and the end of forced linking
-are #6285; the `transport` and `options` keys and the `clients.provides` change are #6106 and
+**Accepted, partly implemented.** [Start-up order](#start-up-order), `deps` ordering like `after`
+and the ratchet of [migration of `deps`](#migration-of-deps) steps 1–2 are implemented (#6285 step
+2a; `tools/scripts/check_deps_ratchet.py`); the `deps` re-export, per-gear wiring and the rest of
+the migration are the rest of #6285; the `transport` and `options` keys and the `clients.provides` change are #6106 and
 #5752. Until they land, the sections above describe the runtime; each passage this amendment
 reverses carries a pointer here.
 
@@ -689,6 +691,9 @@ Readiness does not use `deps`: `/readyz` already gates on `#[toolkit::consumes]`
 * **`after` for order without a contract.** The syntax is `#[toolkit::gear(after = ["tenant-resolver"])]`:
   string literals with runtime gear names, as in `from`. It only orders: it links nothing, and a named gear that is not in the
   process adds no edge and no error.
+  A missing gear is therefore found only when a consumer asks for its client, so a gear takes a
+  security client (AuthN, AuthZ, tenant resolver) with the failing `get()` and never serves without
+  it ([gear registration template](../../../toolkit_unified_system/10_checklists_and_templates.md#gear-registration-template)).
 * **Groups.** The rule that a system gear cannot depend on an application gear
   (`RegistryError::SystemDependsOnApplication`) applies to `#[toolkit::consumes]` and `after` edges.
   An edge from an application gear to a system gear is satisfied by group order: the system group
@@ -697,20 +702,22 @@ Readiness does not use `deps`: `/readyz` already gates on `#[toolkit::consumes]`
   error that names the gears in the cycle. The combined graph of today's gears has no cycle.
 * **Deterministic order.** The system group starts before the application group, as today. Within
   each group, among gears whose edges are satisfied, the lexicographically smallest gear name starts
-  first, so the order is the same on every run. Today it is not: `build_dependency_graph`
-  takes the node order from a `HashMap`, and gears with no edge between them can start in a
-  different order from run to run.
+  first, so the order is the same on every run. Before #6285 step 2a it was not:
+  `build_dependency_graph` took the node order from a `HashMap`, and gears with no edge between them
+  could start in a different order from run to run.
 * `stop` keeps running in reverse order.
 * **Reported edges.** `GearEntry::deps()` (`libs/toolkit/src/registry.rs`) and the `dependencies`
   field of the service-discovery gears API (`gears/system/service-discovery/src/domain/service.rs`,
   `api/rest/dto.rs`) report the computed ordering edges of the process: the `#[toolkit::consumes]`
   edges whose provider is present, plus the `after` targets (including `deps` while it is an alias),
   as runtime gear names. They are computed when the registry is built, so the field does not empty
-  as gears migrate, and it stays after `deps` is removed. Today the values are the `deps` list, which
-  the macro already maps to runtime gear names (`authn_resolver` → `"authn-resolver"`). The set of
-  values changes (edges from `#[toolkit::consumes]` appear, edges to absent gears go). This is a
-  visible change of the `dependencies` field and is called out in the PR of #6285 step 2a. The
-  signature, `&'static [&'static str]` today, may change to an owned list.
+  as gears migrate, and it stays after `deps` is removed. Before #6285 step 2a the values were the
+  `deps` list, which the macro maps to runtime gear names (`authn_resolver` → `"authn-resolver"`).
+  The set of values changed (edges from `#[toolkit::consumes]` appear, edges to absent gears go, and
+  the implicit service-discovery edge described under
+  [Wiring before each gear's `init`](#wiring-before-each-gears-init) is listed). This is a visible
+  change of the `dependencies` field, called out in the PR of #6285 step 2a. The signature changed
+  from `&'static [&'static str]` to `&[&'static str]` over an owned list in `GearEntry`.
 
 ### Wiring before each gear's `init`
 

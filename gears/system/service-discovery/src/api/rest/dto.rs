@@ -25,7 +25,7 @@ pub struct GearDto {
     pub version: Option<String>,
     /// Declared capabilities (e.g., "rest", "grpc", "system", "db")
     pub capabilities: Vec<String>,
-    /// Gear dependencies (other gear names)
+    /// Gears of this process that this gear starts after: computed start-up ordering edges (consumed providers, after/deps targets, service-discovery first)
     pub dependencies: Vec<String>,
     /// Whether the gear is compiled-in or out-of-process
     pub deployment_mode: DeploymentModeDto,
