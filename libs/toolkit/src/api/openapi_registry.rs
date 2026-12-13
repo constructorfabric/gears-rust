@@ -659,6 +659,11 @@ fn build_response_schema(schema: Option<&operation_builder::ResponseSchema>) -> 
                     .build(),
             ))
         }
+        Some(operation_builder::ResponseSchema::Null) => RefOr::T(Schema::Object(
+            ObjectBuilder::new()
+                .schema_type(SchemaType::Type(utoipa::openapi::schema::Type::Null))
+                .build(),
+        )),
         None => RefOr::T(Schema::Object(ObjectBuilder::new().build())),
     }
 }
@@ -1554,6 +1559,23 @@ mod tests {
         // The array itself is not a component.
         assert!(schema.get("$ref").is_none());
         assert!(doc["components"]["schemas"].get("Vec").is_none());
+    }
+
+    #[test]
+    fn null_response_emits_inline_null_type() {
+        let registry = OpenApiRegistryImpl::new();
+        registry.register_operation(&spec_with_response(
+            "/gear",
+            "reset_gear",
+            Some(ResponseSchema::Null),
+        ));
+
+        let doc = serde_json::to_value(registry.build_openapi(&test_info()).unwrap()).unwrap();
+
+        assert_eq!(
+            response_schema_json(&doc, "/gear"),
+            serde_json::json!({ "type": "null" })
+        );
     }
 
     #[test]

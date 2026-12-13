@@ -1611,11 +1611,14 @@ fn generate_method_route(method: &RestMethodModel, model: &RestContractModel) ->
     let handler = generate_unary_handler(method, &contract_support_path());
 
     // Response schema: derive from the `Ok` type of `Result<Ok, Err>`. A unit
-    // `Ok` type (`Result<(), E>`) has no schema and is not a `ResponseApiDto`,
-    // so it uses the schema-less `.json_response(..)` — matching the generated
-    // handler, which wraps the unit value in `Json(())` (200 + `null` body).
+    // `Ok` type (`Result<(), E>`) is not a `ResponseApiDto`, so it uses
+    // `.json_null_response(..)` — matching the generated handler, which wraps
+    // the unit value in `Json(())` (200 + `null` body).
     let response_registration = match &method.result_types {
-        Some((ok_ty, _)) if !is_unit_type(ok_ty) => {
+        Some((ok_ty, _)) if is_unit_type(ok_ty) => quote! {
+            .json_null_response(::axum::http::StatusCode::OK, "")
+        },
+        Some((ok_ty, _)) => {
             // A `Vec<T>` Ok type must register the ITEM, not the vector:
             // utoipa names every `Vec<_>` `Vec`, so registering the vector
             // would collide with every other list response in the process and
@@ -1632,7 +1635,7 @@ fn generate_method_route(method: &RestMethodModel, model: &RestContractModel) ->
                 }
             }
         }
-        _ => quote! {
+        None => quote! {
             .json_response(::axum::http::StatusCode::OK, "")
         },
     };
@@ -1730,8 +1733,8 @@ fn scalar_openapi_type(ty: &Type) -> Option<(&'static str, bool)> {
     leaf_ident(ty).and_then(openapi_type_for).map(|t| (t, true))
 }
 
-/// True for the unit type `()`. Server response codegen uses this to pick the
-/// schema-less `.json_response(..)` (the unit type is not a `ResponseApiDto`).
+/// True for the unit type `()`. Server response codegen uses this to pick
+/// `.json_null_response(..)` (the unit type is not a `ResponseApiDto`).
 fn is_unit_type(ty: &Type) -> bool {
     matches!(ty, Type::Tuple(t) if t.elems.is_empty())
 }

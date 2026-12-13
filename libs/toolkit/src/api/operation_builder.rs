@@ -325,16 +325,21 @@ pub enum ResponseSchema {
     Ref { schema_name: String },
     /// Inline array whose items `$ref` the named item component.
     Array { items_schema_name: String },
+    /// Inline `{type: null}`: the body is the JSON literal `null`, which is
+    /// what a handler returning `Json(())` writes.
+    Null,
 }
 
 impl ResponseSchema {
     /// The component name this response ultimately references: the type itself
-    /// for [`Self::Ref`], the item type for [`Self::Array`].
+    /// for [`Self::Ref`], the item type for [`Self::Array`], none for
+    /// [`Self::Null`].
     #[must_use]
-    pub fn schema_name(&self) -> &str {
+    pub fn schema_name(&self) -> Option<&str> {
         match self {
-            Self::Ref { schema_name } => schema_name,
-            Self::Array { items_schema_name } => items_schema_name,
+            Self::Ref { schema_name } => Some(schema_name),
+            Self::Array { items_schema_name } => Some(items_schema_name),
+            Self::Null => None,
         }
     }
 }
@@ -399,7 +404,7 @@ impl ResponseSpec {
     /// For an array response this is the **item** component, not the array.
     #[must_use]
     pub fn schema_name(&self) -> Option<&str> {
-        self.schema.as_ref().map(ResponseSchema::schema_name)
+        self.schema.as_ref().and_then(ResponseSchema::schema_name)
     }
 }
 
@@ -1581,6 +1586,35 @@ where
         }
     }
 
+    /// Add a JSON response whose body is the literal `null` (transitions from
+    /// Missing to Present).
+    ///
+    /// Use it for a handler that returns `Json(())`: the response has a body,
+    /// so [`Self::no_content_response`] does not describe it, and the
+    /// free-form object of [`Self::json_response`] excludes `null`.
+    pub fn json_null_response(
+        mut self,
+        status: http::StatusCode,
+        description: impl Into<String>,
+    ) -> OperationBuilder<H, Present, S, A, L> {
+        self.spec.responses.push(ResponseSpec {
+            status: status.as_u16(),
+            content_type: "application/json",
+            description: description.into(),
+            schema: Some(ResponseSchema::Null),
+            headers: Vec::new(),
+        });
+        OperationBuilder {
+            spec: self.spec,
+            method_router: self.method_router,
+            _has_handler: self._has_handler,
+            _has_response: PhantomData::<Present>,
+            _state: self._state,
+            _auth_state: self._auth_state,
+            _license_state: self._license_state,
+        }
+    }
+
     /// Add a JSON response with a registered schema (transitions from Missing to Present).
     pub fn json_response_with_schema<T>(
         mut self,
@@ -1869,6 +1903,22 @@ where
             content_type: "",
             description: description.into(),
             schema: None,
+            headers: Vec::new(),
+        });
+        self
+    }
+
+    /// Add a JSON response whose body is the literal `null` (additional).
+    pub fn json_null_response(
+        mut self,
+        status: http::StatusCode,
+        description: impl Into<String>,
+    ) -> Self {
+        self.spec.upsert_response(ResponseSpec {
+            status: status.as_u16(),
+            content_type: "application/json",
+            description: description.into(),
+            schema: Some(ResponseSchema::Null),
             headers: Vec::new(),
         });
         self

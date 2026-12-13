@@ -52,11 +52,14 @@ read under the caller's context.
 | RG's PolicyEnforcer / SecureORM | Enforcement of those constraints on RG operations and database access |
 | Tenant resolver | Interpretation of tenant hierarchy and barrier metadata |
 
-RG exposes these Rust SDK traits through ClientHub:
+RG provides two ToolKit contracts, each over the `local` and `rest` transports,
+and two in-process traits through ClientHub:
 
-- `ResourceGroupClient`: authorized group, hierarchy and membership operations.
-- `ResourceGroupReadHierarchy`: in-process reads for trusted AuthZ and tenant
-  resolver consumers. The consumer owns scoping on this interface.
+- `ResourceGroupApi` (alias `ResourceGroupClient`): authorized group, hierarchy
+  and membership operations on the tenant plane, under the caller's bearer.
+- `PlatformResourceGroupReadApi`: unscoped reads for trusted AuthZ and tenant
+  resolver consumers on the platform plane. The consumer owns scoping on this
+  interface.
 - `ResourceGroupTenantOwnership`: in-process, un-gated answer to whether a
   tenant still owns a group whose type blocks its deletion, for
   account-management's tenant soft-delete check, whose answer must not depend
@@ -64,7 +67,8 @@ RG exposes these Rust SDK traits through ClientHub:
 - `ResourceGroupTenantCleanup`: in-process, un-gated removal of a hard-deleted
   tenant's groups of one type, for tenant-lifecycle cleanup paths.
 
-HTTP routes expose group and membership operations under `/resource-group/v1`.
+HTTP routes expose group and membership operations under `/resource-group/v1`
+and the platform reads under `/resource-group/v1/platform`.
 The host supplies any outer route prefix, such as `/cf`. Type publication and
 reads use Types Registry's SDK and API.
 
@@ -111,7 +115,7 @@ The GTS identity and traits basis is recorded in `cpt-cf-resource-group-adr-p1-g
 ```mermaid
 flowchart TD
     HTTP[Authenticated HTTP request] --> REST[OperationBuilder routes and DTOs]
-    Client[SDK consumer] --> Full[ResourceGroupClient]
+    Client[SDK consumer] --> Full[ResourceGroupApi]
     REST --> Full
     Full --> Groups[GroupService]
     Full --> Members[MembershipService]
@@ -124,7 +128,8 @@ flowchart TD
     Groups --> Repos[GroupRepository / MembershipRepository]
     Members --> Repos
     Repos --> DB[(Groups / closure / memberships)]
-    Trusted[Trusted PDP / tenant resolver] --> Read[ResourceGroupReadHierarchy]
+    Trusted[Trusted PDP / tenant resolver] --> Read[PlatformResourceGroupReadApi]
+    Internal[Platform-authenticated HTTP request] --> Read
     Read --> Repos
 ```
 
@@ -336,9 +341,13 @@ resources to groups; group nesting is represented by parent and closure rows.
 
 `ResourceGroup` declares database and REST capabilities and publishes the RG SDK
 collector through `gts_publication(crates = [resource_group_sdk])`. It consumes
-AuthZ and Types Registry SDK contracts. `init` constructs repositories, the
-registry adapter, services and the two ClientHub interfaces. It performs no type
-registration or remote registry wait.
+AuthZ and Types Registry SDK contracts and provides `ResourceGroupApi` and
+`PlatformResourceGroupReadApi` (`#[toolkit::provides(transports = [local, rest])]`).
+`init` constructs repositories, the registry adapter and services, publishes the
+services under a crate-private ClientHub key for the local factories, and wires
+both contracts through the generated `wire_*` methods. It performs no type
+registration or remote registry wait. `register_rest` serves both REST
+projections from the local services, never from a ClientHub lookup.
 
 #### Group and hierarchy operations
 
@@ -362,10 +371,13 @@ has no `tenant_id` column.
 
 - [x] `p1` - **ID**: `cpt-cf-resource-group-component-integration-read-service`
 
-`RgReadService` implements the trusted `ResourceGroupReadHierarchy` interface.
+`RgReadService` implements the trusted `PlatformResourceGroupReadApi` contract.
 Its reads bypass PolicyEnforcer to avoid recursing into a PDP that is itself
 requesting RG data. Consumers must supply the appropriate filters and validate
-tenant ownership. This interface has no separate unscoped HTTP route.
+tenant ownership. Its HTTP routes (`/resource-group/v1/platform/...`) are
+internal and platform-authenticated: they admit only a validated internal
+credential, never a tenant bearer, so the bypass is reachable only by platform
+workloads (see `cpt-cf-resource-group-seq-auth-modes`).
 
 #### Tenant cleanup
 
@@ -433,10 +445,34 @@ Paths below are relative to the host prefix.
 | GET | `/resource-group/v1/memberships` | Scoped membership list |
 | POST | `/resource-group/v1/memberships/{group_id}/{resource_type}/{resource_id}` | Add membership |
 | DELETE | `/resource-group/v1/memberships/{group_id}/{resource_type}/{resource_id}` | Remove membership |
+| DELETE | `/resource-group/v1/groups/{group_id}/cascade` | Delete a subtree and its memberships (`delete_group_cascade`, same as `force=true`); macro-generated, so it answers `200` with a `null` body rather than `204` |
+| DELETE | `/resource-group/v1/memberships/{group_id}/type-family/{type_family}/{resource_id}` | Remove a resource's links whose type is the family or derives from it (`remove_resource_memberships`) |
 
-The SDK exposes these operations through `ResourceGroupClient`, including
-`delete_group_cascade`. Its fallible methods return `CanonicalError`; callers
-may project it into `ResourceGroupError` for typed dispatch.
+All of these routes are tenant plane: the bearer is validated and the operation
+runs under the caller's PolicyEnforcer scope.
+
+Platform-plane routes, internal and authenticated by the internal credential
+(`X-ToolKit-Internal-Token`), serve `PlatformResourceGroupReadApi`. They accept
+the same OData parameters as their tenant counterparts and do not authorize the
+caller per row:
+
+| Method | Path | Operation |
+| --- | --- | --- |
+| GET | `/resource-group/v1/platform/groups` | Unscoped group list |
+| GET | `/resource-group/v1/platform/groups/{group_id}` | Unscoped group read |
+| GET | `/resource-group/v1/platform/groups/{group_id}/descendants` | Unscoped descendants |
+| GET | `/resource-group/v1/platform/groups/{group_id}/ancestors` | Unscoped ancestors |
+| GET | `/resource-group/v1/platform/memberships` | Unscoped membership list |
+
+The SDK binds the contracts to these routes in `resource-group-sdk/src/rest.rs`
+(`ResourceGroupApiRest`, `PlatformResourceGroupReadApiRest`). With the
+`rest-client` feature it ships the generated clients, so a consumer in another
+process calls RG through the same traits. Fallible methods return
+`CanonicalError` on both transports: the server writes RFC 9457 problems from
+it and the client restores the typed variant from the problem's GTS type;
+callers may project it into `ResourceGroupError` for typed dispatch. A list
+method sends its `ODataQuery` as `$filter` (rendered from the filter AST and
+checked to parse back unchanged), `$orderby`, `$select`, `limit` and `cursor`.
 
 A group response contains `id`, `type`, `name`, `hierarchy.parent_id`,
 `hierarchy.tenant_id` and optional `metadata`. Hierarchy responses additionally
@@ -458,6 +494,12 @@ dictionary matches no row: `eq`/`in` select nothing for it, `ne`/`not` select
 every row.
 `$orderby=type` orders by the stored key (stable, not lexical). UUID literals
 can be quoted or unquoted. Cursor handling and field validation use ToolKit's OData utilities.
+
+Descendant and ancestor reads filter in memory, because depth is relative to the
+reference group. Their `$filter` is a conjunction (`and`) of `hierarchy/depth`
+predicates (`eq`, `ne`, `gt`, `ge`, `lt`, `le` with an integer) and `type`
+predicates (`eq`, `ne`, `in`). Any other shape (`or`, `not`, `in` on depth) is
+refused with 400 on the tenant and the platform routes, never ignored.
 
 The [OpenAPI document](openapi.yaml) and [SDK traits](rust-traits.md) describe the
 transport and Rust boundaries respectively.
@@ -490,10 +532,44 @@ initialization constructs its adapter without making registry requests.
 **ID**: `cpt-cf-resource-group-seq-auth-modes`
 
 Public group and membership requests authenticate through the gateway and pass
-through PolicyEnforcer. In-process PDP and tenant resolver consumers use the
-narrow trusted ResourceGroupReadHierarchy interface to avoid recursive policy
-evaluation. An external MTLS-only hierarchy read is a deferred deployment design,
-not a currently mounted bypass route.
+through PolicyEnforcer. PDP and tenant resolver consumers use the narrow
+trusted PlatformResourceGroupReadApi contract to avoid recursive policy
+evaluation.
+
+The plane of each contract follows who the call is made for
+(`docs/arch/toolkit-oop/ADR/0008-cpt-cf-adr-two-plane-auth.md`):
+
+- `ResourceGroupApi` is tenant plane. Its callers (account-management, REST
+  clients) act for a tenant subject, and RG must authorize that subject, so the
+  remote client forwards the caller's bearer and RG re-validates it.
+  A caller without a bearer cannot use the remote client.
+- `PlatformResourceGroupReadApi` is platform plane. Its reads deliberately skip
+  authorization, so they must not be reachable with a tenant credential. The
+  remote client presents the workload's internal credential, as AuthZ resolver's
+  `evaluate` does, and the routes refuse a tenant bearer.
+
+**Limitation: tenant deletion needs RG in the same process.**
+account-management's soft-delete ownership check and its hard-delete cleanup of
+user groups call `ResourceGroupTenantOwnership` and `ResourceGroupTenantCleanup`.
+These traits have no REST projection and are resolved only from ClientHub, so an
+account-management process without RG has neither. Their remote forms are tracked
+in [#6534](https://github.com/constructorfabric/gears-rust/issues/6534): a
+platform-plane route for the ownership read, and an event that RG consumes for the
+cleanup. The calls that account-management makes for a user go through
+`ResourceGroupApi` with that user's bearer and are not affected.
+
+**Decision: the platform surface is all-or-nothing.** The platform routes
+serve the hierarchy reads plus `list_groups`, `get_group` and
+`list_memberships` to any workload holding the internal credential; there is
+no per-route or per-caller narrowing, as for AuthZ resolver's `/evaluate`
+(`docs/arch/toolkit-oop/ADR/0006-cpt-cf-adr-platform-plane-auth.md`, ADR-0008).
+The reason is that the platform callers need all of them: rg-tr-plugin uses
+the hierarchy walks and `list_groups` (batch tenant lookup), and the AuthZ plane
+uses `get_group` for scope-existence checks and `list_memberships` for subject
+memberships. This realizes the PRD's dual-auth requirement
+(`cpt-cf-resource-group-fr-dual-auth-modes`) with the platform internal
+credential; a certificate-bound (MTLS) credential is a deployment option of
+that credential, not a separate route.
 
 **ID**: `cpt-cf-resource-group-seq-jwt-rg-request`
 
@@ -522,7 +598,7 @@ id chosen by the creator (`id` in the create request) may be guessable.
 
 **ID**: `cpt-cf-resource-group-seq-authz-rg-sql-split`
 
-The PDP reads hierarchy or memberships through ResourceGroupReadHierarchy,
+The PDP reads hierarchy or memberships through PlatformResourceGroupReadApi,
 interprets them and returns constraints. PolicyEnforcer and SecureORM apply those
 constraints; RG's domain services generate neither policy decisions nor SQL scopes.
 
@@ -537,9 +613,12 @@ see `testing/e2e/suites/resource_group/e2e.yaml`.
 
 **ID**: `cpt-cf-resource-group-seq-mtls-authz-read`
 
-The PRD's unchecked p2 dual-auth requirement reserves a future external,
-certificate-authenticated hierarchy-only path. Current trusted consumers are
-co-located and use ClientHub; this sequence does not claim implemented MTLS routes.
+The PRD's unchecked p2 dual-auth requirement reserves an external,
+certificate-authenticated hierarchy-only path. The platform-plane routes under
+`/resource-group/v1/platform` serve that path for a consumer in another process,
+authenticated by the internal credential; co-located consumers keep using
+ClientHub. Certificate-bound credentials are a deployment concern of the
+platform plane and are not implemented here.
 
 #### Write flows
 
@@ -823,6 +902,7 @@ retried operation are recorded outside the retry closure.
 | Registry adapter | `resource-group/src/infra/types_registry_tests.rs`: projections, caller forwarding, lifecycle, SDK validation of inherited schemas/references |
 | Managed schemas | `resource-group/tests/managed_types_test.rs` uses the SDK mock for inherited payload validation and membership bindings on new and imported groups |
 | Domain and REST | `group_service_test`, `membership_service_test`, `api_rest_test`, `tenant_filtering_db_test`, `registry_types_test` |
+| Remote binding | `resource-group-sdk/tests/rest_roundtrip.rs`: generated route against generated client, RFC 9457 mapping, wire form of the clients; `resource-group/tests/rest_contract_test.rs`: the generated clients against the real routes on a TCP listener behind the route-auth stack (bearer propagation, platform credential, cursor pagination, error mapping). Client and server share one process. Open: the multi-process test that [#6284](https://github.com/constructorfabric/gears-rust/issues/6284) requires; RG has no binary of its own, so the test belongs to [#6289](https://github.com/constructorfabric/gears-rust/issues/6289), which adds the AuthZ-plane binary that hosts RG |
 | Database behavior | `db_behavior_audit_test`, `query_recorder_test`, membership tenant isolation tests |
 | Backend migration | SQLite and PostgreSQL dictionary migration tests: preservation of rows and keys across the group ID rename, constraints, indexes, preflight refusals and transactional rollback |
 | Dictionary use | `pg_concurrency_test`: rejected creates consume no identity values, concurrent and forced-overlap first uses converge on one key; `registry_types_test`: a key admits nothing, reads create no keys |

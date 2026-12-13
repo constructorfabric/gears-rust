@@ -1,7 +1,7 @@
 //! RG Tenant Resolver Plugin
 //!
 //! Resolves tenant hierarchy via the Resource Group gear's
-//! `ResourceGroupReadHierarchy` trait. Production replacement for
+//! `PlatformResourceGroupReadApi` contract (platform plane). Production replacement for
 //! `static-tr-plugin`: tenants are RG groups whose GTS type code is one of
 //! the configured `tenant_types` (default: `TENANT_GROUP_TYPE_ID`, see
 //! `resource_group_sdk`). Metadata contains `status` and `self_managed`

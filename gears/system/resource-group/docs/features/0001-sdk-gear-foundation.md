@@ -162,13 +162,13 @@ The system **MUST** define SDK trait contracts in `resource-group-sdk/src/api.rs
 
 **Required traits**:
 - `ResourceGroupClient` — group and membership trait: group management (`create_group`, `get_group`, `list_groups`, `update_group`, `delete_group`, `list_group_depth`), membership management (`add_membership`, `remove_membership`, `list_memberships`). All methods accept `SecurityContext` as first argument.
-- `ResourceGroupReadHierarchy` — narrow hierarchy-only read trait: `list_group_depth(ctx, group_id, query)` returning `Page<ResourceGroupWithDepth>`. Used exclusively by AuthZ plugin.
-- `ResourceGroupReadPluginClient` — extends `ResourceGroupReadHierarchy` with `list_memberships`. Used for vendor-specific plugin gateway routing.
+- `PlatformResourceGroupReadApi` — narrow hierarchy-only read trait: `list_group_depth(ctx, group_id, query)` returning `Page<ResourceGroupWithDepth>`. Used exclusively by AuthZ plugin.
+- `ResourceGroupReadPluginClient` — extends `PlatformResourceGroupReadApi` with `list_memberships`. Used for vendor-specific plugin gateway routing.
 
 **Constraints**: `cpt-cf-resource-group-constraint-no-authz-decision`, `cpt-cf-resource-group-constraint-no-sql-filter-generation`
 
 **Touches**:
-- Entities: `ResourceGroupClient`, `ResourceGroupReadHierarchy`, `ResourceGroupReadPluginClient`
+- Entities: `ResourceGroupClient`, `PlatformResourceGroupReadApi`, `ResourceGroupReadPluginClient`
 
 ### SDK Error Taxonomy
 
@@ -210,9 +210,9 @@ and PostgreSQL tests cover these invariants, constraints and rollback.
 The system **MUST** provide an RG gear annotated with `#[toolkit::gear]` that registers SDK clients in ClientHub and establishes the phased initialization order for circular dependency resolution with AuthZ.
 
 **Required behavior**:
-- Application `init`: register `dyn ResourceGroupClient` and `dyn ResourceGroupReadHierarchy` in ClientHub, without calling AuthZ. RG does not declare `system`.
+- Application `init`: register `dyn ResourceGroupClient` and `dyn PlatformResourceGroupReadApi` in ClientHub, without calling AuthZ. RG does not declare `system`.
 - After application initialization and client wiring, attach REST/gRPC routes. Write operations use `PolicyEnforcer` → `AuthZResolverApi`; AuthZ plugin selection is lazy. This ordering does not imply completion of every gear’s business bootstrap.
-- ClientHub registration: single `RgService` implementation registered as both `dyn ResourceGroupClient` and `dyn ResourceGroupReadHierarchy`.
+- ClientHub registration: single `RgService` implementation registered as both `dyn ResourceGroupClient` and `dyn PlatformResourceGroupReadApi`.
 - Query profile configuration loaded from gear config (`max_depth`, `max_width`).
 
 **Implements**:
@@ -277,7 +277,7 @@ In-source `#[cfg(test)]` tests for filter field definitions and DTO conversions:
 - [x] `GtsTypePath::new("gts.cf.core.rg.group.v2~")` succeeds; `GtsTypePath::new("invalid")` returns validation error
 - [x] The three group, closure and membership tables are created by migrations with correct constraints and indexes
 - [x] SeaORM entities compile and map to the DB schema without runtime errors
-- [x] Gear registers `dyn ResourceGroupClient` and `dyn ResourceGroupReadHierarchy` in ClientHub during Phase 1 init
+- [x] Gear registers `dyn ResourceGroupClient` and `dyn PlatformResourceGroupReadApi` in ClientHub during Phase 1 init
 - [x] All `ResourceGroupError` variants map to correct HTTP status codes and RFC-9457 Problem responses
 - [x] OData `$filter` parser handles `eq`, `ne`, `in` operators and nested path syntax (`hierarchy/parent_id`)
 - [x] Cursor-based pagination returns correct `PageInfo` with cursor tokens

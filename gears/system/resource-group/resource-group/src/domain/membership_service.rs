@@ -416,7 +416,7 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> MembershipService<
     /// List memberships without `AuthZ` enforcement (private API, no tenant scoping).
     ///
     /// **Internal API** — never expose this through a REST handler. Backs the
-    /// membership read (`ResourceGroupReadHierarchy::list_memberships`): an
+    /// membership read (`PlatformResourceGroupReadApi::list_memberships`): an
     /// in-process `AuthZ` PDP resolves a subject's group memberships while
     /// *being* the PDP, so it cannot re-enter the `PolicyEnforcer` (would
     /// recurse). Only the enforcer gate is skipped; the caller supplies any

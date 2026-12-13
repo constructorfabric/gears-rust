@@ -972,16 +972,19 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
 
     // -- Unscoped reads (for integration read service, bypasses AuthZ) --
     //
-    // These methods are exposed via `ResourceGroupReadHierarchy` trait
-    // (registered in ClientHub as `dyn ResourceGroupReadHierarchy`).
+    // These methods are exposed via `PlatformResourceGroupReadApi` trait
+    // (registered in ClientHub as `dyn PlatformResourceGroupReadApi`).
     // They use `AccessScope::allow_all()` — no tenant WHERE clause.
     //
     // This is by design (DESIGN §3.6): the AuthZ plugin is the primary
     // consumer of these reads. It cannot evaluate itself (circular dep),
     // so the in-process ClientHub path skips AuthZ entirely.
     //
-    // SECURITY: do NOT expose these methods via REST handlers.
-    // REST uses the scoped variants (`get_group_descendants` / `get_group_ancestors`).
+    // SECURITY: never reach these from a tenant-plane REST handler; the
+    // tenant routes use the scoped variants (`get_group_descendants` /
+    // `get_group_ancestors`). The only REST path to them is
+    // `/resource-group/v1/platform/...` through `RgReadService`, whose routes
+    // are `platform_authenticated` (internal credential, never a tenant bearer).
 
     /// Get descendants without `AuthZ` enforcement (private API, no tenant scoping).
     pub async fn get_group_descendants_unscoped(
@@ -998,7 +1001,7 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
 
     /// Get ancestors without `AuthZ` enforcement (private API, no tenant scoping).
     ///
-    /// Used by `ResourceGroupReadHierarchy` consumers (e.g., tenant-resolver plugin)
+    /// Used by `PlatformResourceGroupReadApi` consumers (e.g., tenant-resolver plugin)
     /// that need full ancestor visibility regardless of the caller's tenant scope.
     pub async fn get_group_ancestors_unscoped(
         &self,
@@ -1014,7 +1017,7 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
 
     /// List groups without `AuthZ` enforcement (private API, no tenant scoping).
     ///
-    /// Used by `ResourceGroupReadHierarchy::list_groups` consumers (e.g.,
+    /// Used by `PlatformResourceGroupReadApi::list_groups` consumers (e.g.,
     /// the tenant-resolver RG plugin's batch `get_tenants` path) which need
     /// to resolve groups by id/type predicates regardless of the caller's
     /// tenant scope. Mirrors the pattern of `get_group_*_unscoped`.
@@ -1030,7 +1033,7 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
     /// Get a single group by id without `AuthZ` enforcement.
     ///
     /// **Internal API** — never expose this through a REST handler. Backs
-    /// `ResourceGroupReadHierarchy::get_group`. Mirrors the pattern of the
+    /// `PlatformResourceGroupReadApi::get_group`. Mirrors the pattern of the
     /// other `*_unscoped` methods.
     pub async fn get_group_unscoped(&self, group_id: Uuid) -> Result<ResourceGroup, DomainError> {
         let conn = self.db.conn()?;

@@ -1,5 +1,5 @@
 # Created: 2026-03-06 by Constructor Tech
-# Updated: 2026-11-11 by Constructor Tech
+# Updated: 2026-12-13 by Constructor Tech
 
 # NOTE: the aggregated, CI-verified schema for the whole platform is
 # docs/api/api.json (also served live by the api-gateway at {prefix}/docs).
@@ -43,6 +43,12 @@ tags:
       Every group has `parent_id`, `tenant_id`, and `depth` at the top level.
   - name: memberships
     description: Resource memberships bind resources to groups.
+  - name: platform
+    description: |
+      Internal platform-plane reads (`PlatformResourceGroupReadApi`). Authenticated
+      by the platform internal credential (`X-ToolKit-Internal-Token`), never by a
+      tenant bearer, and not exposed at the gateway. The reads are unscoped: the
+      caller owns tenant filtering.
 
 paths:
 
@@ -361,6 +367,26 @@ paths:
         '204':
           description: Group deleted
 
+  /resource-group/v1/groups/{group_id}/cascade:
+    parameters:
+      - $ref: '#/components/parameters/GroupId'
+    delete:
+      operationId: deleteGroupCascade
+      tags: [groups]
+      summary: Delete a group with its subtree and memberships
+      description: |
+        The `delete_group_cascade` contract operation; the same as
+        `DELETE /resource-group/v1/groups/{group_id}?force=true`.
+      responses:
+        '200':
+          description: Group and subtree deleted; the body is the literal `null`
+          content:
+            application/json:
+              schema:
+                type: 'null'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
   /resource-group/v1/groups/{group_id}/descendants:
     parameters:
       - $ref: '#/components/parameters/GroupId'
@@ -374,12 +400,13 @@ paths:
         - `depth = 0` — the reference group itself
         - `depth > 0` — descendants
 
-        - `$filter`: `depth` (eq, ne, gt, ge, lt, le), `type` (eq, ne, in)
+        - `$filter`: `hierarchy/depth` (eq, ne, gt, ge, lt, le), `type` (eq, ne, in),
+          joined with `and`; any other shape is refused with 400
         - `limit`: page size (1..200), default 25
         - `cursor`: opaque token for pagination
       x-odata-filter:
         supported_fields:
-          depth: [eq, ne, gt, ge, lt, le]
+          hierarchy/depth: [eq, ne, gt, ge, lt, le]
           type: [eq, ne, in]
       parameters:
         - $ref: '#/components/parameters/ODataFilter'
@@ -433,7 +460,7 @@ paths:
                       limit: 25
 
                 depth-eq-1:
-                  summary: "$filter=depth eq 1 — direct children of T1"
+                  summary: "$filter=hierarchy/depth eq 1 — direct children of T1"
                   value:
                     items:
                       - id: 22222222-2222-2222-2222-222222222222
@@ -470,12 +497,13 @@ paths:
         - `depth = 0` — the reference group itself
         - `depth < 0` — ancestors
 
-        - `$filter`: `depth` (eq, ne, gt, ge, lt, le), `type` (eq, ne, in)
+        - `$filter`: `hierarchy/depth` (eq, ne, gt, ge, lt, le), `type` (eq, ne, in),
+          joined with `and`; any other shape is refused with 400
         - `limit`: page size (1..200), default 25
         - `cursor`: opaque token for pagination
       x-odata-filter:
         supported_fields:
-          depth: [eq, ne, gt, ge, lt, le]
+          hierarchy/depth: [eq, ne, gt, ge, lt, le]
           type: [eq, ne, in]
       parameters:
         - $ref: '#/components/parameters/ODataFilter'
@@ -578,6 +606,146 @@ paths:
       responses:
         '204':
           description: Membership detached
+
+  /resource-group/v1/memberships/{group_id}/type-family/{type_family}/{resource_id}:
+    parameters:
+      - $ref: '#/components/parameters/MembershipGroupId'
+      - name: type_family
+        in: path
+        required: true
+        description: "GTS type identifier of the base resource type (ends with `~`)."
+        schema:
+          type: string
+        example: "gts.cf.core.am.user.v1~"
+      - $ref: '#/components/parameters/MembershipResourceId'
+    delete:
+      operationId: deleteResourceMemberships
+      tags: [memberships]
+      summary: Detach a resource's memberships by type family
+      description: |
+        Removes the links of `resource_id` in the group whose stored resource
+        type is `type_family` or derives from it. Matching uses stored types
+        only; the types registry is not consulted.
+      responses:
+        '204':
+          description: Matching memberships detached
+        '400':
+          description: Invalid type family, or `resource_id` longer than 2600 UTF-8 bytes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Missing or invalid bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Refused by the authorization policy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+
+  /resource-group/v1/platform/groups:
+    get:
+      operationId: platformListGroups
+      tags: [platform]
+      summary: List groups of every tenant (platform plane)
+      description: Same parameters and response as `GET /resource-group/v1/groups`, without per-caller scope.
+      parameters:
+        - $ref: '#/components/parameters/ODataFilter'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Paginated groups
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GroupPage'
+
+  /resource-group/v1/platform/groups/{group_id}:
+    parameters:
+      - $ref: '#/components/parameters/GroupId'
+    get:
+      operationId: platformGetGroup
+      tags: [platform]
+      summary: Get a group of any tenant (platform plane)
+      responses:
+        '200':
+          description: Group found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Group'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /resource-group/v1/platform/groups/{group_id}/descendants:
+    parameters:
+      - $ref: '#/components/parameters/GroupId'
+    get:
+      operationId: platformGetGroupDescendants
+      tags: [platform]
+      summary: Group descendants without per-caller scope (platform plane)
+      parameters:
+        - $ref: '#/components/parameters/ODataFilter'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Paginated descendants with relative depth
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GroupHierarchyPage'
+
+  /resource-group/v1/platform/groups/{group_id}/ancestors:
+    parameters:
+      - $ref: '#/components/parameters/GroupId'
+    get:
+      operationId: platformGetGroupAncestors
+      tags: [platform]
+      summary: Group ancestors without per-caller scope (platform plane)
+      parameters:
+        - $ref: '#/components/parameters/ODataFilter'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Paginated ancestors with relative depth
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GroupHierarchyPage'
+
+  /resource-group/v1/platform/memberships:
+    get:
+      operationId: platformListMemberships
+      tags: [platform]
+      summary: List memberships of every tenant (platform plane)
+      description: The caller supplies the subject filter; an unfiltered call returns every row.
+      parameters:
+        - $ref: '#/components/parameters/ODataFilter'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Paginated memberships
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MembershipPage'
 
 # ── Components ─────────────────────────────────────────────────────
 
