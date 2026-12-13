@@ -1635,6 +1635,7 @@ fn entry_of(
         sku_id: e.sku_id,
         charge_kind: e.charge_kind.parse().map_err(|_| bad("charge_kind"))?,
         period: e.period.clone(),
+        model,
         dimension_key: e.dimension_key.clone(),
         reference_state: e
             .reference_state
