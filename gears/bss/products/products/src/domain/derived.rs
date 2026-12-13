@@ -277,7 +277,8 @@ pub fn usage_type_required() -> DomainError {
     DomainError::Validation(report)
 }
 
-/// The unit a derived SKU stores (P-D-259): none. A raw SKU keeps the unit it was given.
+/// The unit a SKU on a derived ref stores (P-D-259): none. Every other SKU keeps the unit it was
+/// given, and a blank unit is no unit (P-D-232, P-D-286).
 ///
 /// PROBE-9-13-5: a derived SKU's unit is not stored.
 #[must_use]
@@ -286,7 +287,7 @@ pub fn persisted_unit(reference: Option<&str>, unit: Option<String>) -> Option<S
     if reference.is_some_and(is_derived_ref) {
         None
     } else {
-        unit
+        unit.filter(|unit| named_unit(Some(unit)).is_some())
     }
 }
 
@@ -356,7 +357,8 @@ pub fn wraps(current_raw: &str, declaration: &DerivedUsageDeclaration, sku_unit:
 }
 
 /// A blank unit is no unit, as a draft may leave its unit for later.
-fn named_unit(unit: Option<&str>) -> Option<&str> {
+#[must_use]
+pub fn named_unit(unit: Option<&str>) -> Option<&str> {
     unit.filter(|unit| !unit.trim().is_empty())
 }
 

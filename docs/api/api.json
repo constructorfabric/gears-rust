@@ -25281,6 +25281,7 @@
             "type": "boolean"
           },
           "unit": {
+            "description": "What the SKU counts (P-D-286): a recurring or one-time SKU's own unit, or the unit of a usage\nSKU's usage type. Null on a bundle, and when the SKU has none.",
             "type": [
               "string",
               "null"
@@ -25468,6 +25469,7 @@
             "type": "string"
           },
           "unit": {
+            "description": "What a recurring or one-time SKU counts, such as `seat` (P-D-286). Optional, and a price per\nunit needs it; a blank one is stored as none.",
             "type": [
               "string",
               "null"
@@ -53449,7 +53451,7 @@
     },
     "/bss-products/v1/approval-units/{id}/approve": {
       "post": {
-        "description": "Approves the unit at the generation its reviewer saw. The body is generation and an optional note; a missing generation is 400 GENERATION_REQUIRED and any other key is 400 BODY_UNEXPECTED (P-D-253). The note is at most 2000 characters (the approval engine's cap). The apply judges the SKU as it is then: a published usage SKU keeps its usage type and its unit (P-D-258), except a raw meter moving onto the identity wrapper of that meter in the same unit (P-D-251). Every other move of the ref or the unit, or a type change away from usage, is 409 METERING_IMMUTABLE, on usage_type_ref when the ref moves and on unit when only the unit moves. Refusals include 400 NOTE_TOO_LONG on a longer note, 400 GENERATION_MISMATCH, 400 UNIT_STALE after a refresh, 403 SOD_VIOLATION, 409 DUPLICATE_VOTE, and the apply's 409 METERING_IMMUTABLE, DERIVED_UNIT_MISMATCH or DERIVED_USAGE_TYPE_UNKNOWN.",
+        "description": "Approves the unit at the generation its reviewer saw. The body is generation and an optional note; a missing generation is 400 GENERATION_REQUIRED and any other key is 400 BODY_UNEXPECTED (P-D-253). The note is at most 2000 characters (the approval engine's cap). The apply judges the SKU as it is then: a published usage SKU keeps its usage type and its unit (P-D-258), except a raw meter moving onto the identity wrapper of that meter in the same unit (P-D-251). Every other move of the ref or the unit, or a type change away from usage, is 409 METERING_IMMUTABLE, on usage_type_ref when the ref moves and on unit when only the unit moves. A published recurring or one-time SKU keeps the unit it has: a change that would rename or remove it then is 409 SKU_UNIT_IMMUTABLE (P-D-286). Refusals include 400 NOTE_TOO_LONG on a longer note, 400 GENERATION_MISMATCH, 400 UNIT_STALE after a refresh, 403 SOD_VIOLATION, 409 DUPLICATE_VOTE, and the apply's 409 METERING_IMMUTABLE, SKU_UNIT_IMMUTABLE, DERIVED_UNIT_MISMATCH or DERIVED_USAGE_TYPE_UNKNOWN.",
         "operationId": "bss_products.approve_unit",
         "parameters": [
           {
@@ -55911,7 +55913,7 @@
         }
       },
       "post": {
-        "description": "Creates a draft SKU of the tenant. Its texts have explicit caps, in characters (P-D-225): code 64, name 200, description 2000, gl_code, tax_category and unit 64, invoice_line_template 2000, usage_type_ref 512. A usage_type_ref of the form `products.derived/<code>@<n>` names one version of the tenant's derived usage type, read from this gear's store; the usage-type catalog is never asked for it (P-D-232). Refusals: 400 VALIDATION, or 400 FIELD_TOO_LONG on a text over its cap; 400 USAGE_TYPE_UNRESOLVED for a GTS ref the configured catalog does not know; 400 DERIVED_USAGE_TYPE_UNKNOWN for a derived ref the tenant does not hold, or one not in that form; 400 DERIVED_UNIT_MISMATCH for a unit other than that version's output unit; 404 for a category the tenant does not hold; 409 SKU_CODE_TAKEN, SKU_NAME_TAKEN or CATEGORY_RETIRED.",
+        "description": "Creates a draft SKU of the tenant. Its texts have explicit caps, in characters (P-D-225): code 64, name 200, description 2000, gl_code, tax_category and unit 64, invoice_line_template 2000, usage_type_ref 512. A usage_type_ref of the form `products.derived/<code>@<n>` names one version of the tenant's derived usage type, read from this gear's store; the usage-type catalog is never asked for it (P-D-232). A recurring or one-time SKU may name the unit it counts, such as `seat`: a price per unit needs it, and it is fixed once published (P-D-286). A blank unit is stored as none. Refusals: 400 VALIDATION, or 400 FIELD_TOO_LONG on a text over its cap; 400 USAGE_TYPE_UNRESOLVED for a GTS ref the configured catalog does not know; 400 DERIVED_USAGE_TYPE_UNKNOWN for a derived ref the tenant does not hold, or one not in that form; 400 DERIVED_UNIT_MISMATCH for a unit other than that version's output unit, and for any unit on a recurring or one-time SKU that names such a ref (P-D-286); 404 for a category the tenant does not hold; 409 SKU_CODE_TAKEN, SKU_NAME_TAKEN or CATEGORY_RETIRED.",
         "operationId": "bss_products.create_sku",
         "parameters": [
           {
@@ -56727,7 +56729,7 @@
     },
     "/bss-products/v1/skus/{id}/changes": {
       "post": {
-        "description": "Submits a change of a published SKU for approval, effective from `effective_from`. The texts it carries have the caps of the create (P-D-225), and the note at most 2000 characters. A published usage SKU keeps its usage type and its unit (P-D-258), except a raw meter moving onto the identity wrapper of that meter, in the same unit (P-D-251). A change that sets either to another value, clears either, or changes the type away from usage is refused before any catalog is asked. The code is 400 METERING_IMMUTABLE, on usage_type_ref when the ref moves and on unit when only the unit moves. Refusals include 400 FIELD_TOO_LONG on a text over its cap, 400 NOTE_TOO_LONG on the note, and 400 METERING_IMMUTABLE.",
+        "description": "Submits a change of a published SKU for approval, effective from `effective_from`. The texts it carries have the caps of the create (P-D-225), and the note at most 2000 characters. A published usage SKU keeps its usage type and its unit (P-D-258), except a raw meter moving onto the identity wrapper of that meter, in the same unit (P-D-251). A change that sets either to another value, clears either, or changes the type away from usage is refused before any catalog is asked. The code is 400 METERING_IMMUTABLE, on usage_type_ref when the ref moves and on unit when only the unit moves. A published recurring or one-time SKU without a unit takes one here, and then keeps it: a change that renames or removes it is 400 SKU_UNIT_IMMUTABLE on unit (P-D-286). A change to a bundle, or to a usage SKU, drops it. Refusals include 400 FIELD_TOO_LONG on a text over its cap, 400 NOTE_TOO_LONG on the note, 400 DERIVED_UNIT_MISMATCH for a unit on a recurring or one-time SKU that still names a derived usage type, 400 METERING_IMMUTABLE and 400 SKU_UNIT_IMMUTABLE.",
         "operationId": "bss_products.change_sku",
         "parameters": [
           {
