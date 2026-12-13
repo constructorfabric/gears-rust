@@ -184,7 +184,8 @@ pub async fn publish(
     let mut prepared = Vec::with_capacity(descriptors.len());
     for (descriptor, tuning) in descriptors.iter().zip(tunings) {
         let owner_hub = hub.for_gear(descriptor.gear);
-        (descriptor.wire)(&owner_hub, Arc::clone(&resolver), tuning)
+        let input = crate::discovery::WireInput::new(Arc::clone(&resolver), tuning);
+        (descriptor.wire)(&owner_hub, input)
             .map_err(|e| e.context(format!("{}: registry wiring", descriptor.gear)))?;
         prepared.push(
             PreparedGtsPublication::prepare(descriptor, config, &owner_hub)?

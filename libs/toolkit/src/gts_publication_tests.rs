@@ -496,8 +496,7 @@ fn an_id_in_two_manifests_is_an_ownership_conflict() {
 )]
 fn no_wire(
     _hub: &ClientHub,
-    _resolver: Arc<dyn crate::discovery::EndpointResolver>,
-    _tuning: toolkit_contract::wiring::ClientTuning,
+    _: crate::discovery::WireInput,
 ) -> anyhow::Result<crate::discovery::WireOutcome> {
     Ok(crate::discovery::WireOutcome::Local)
 }

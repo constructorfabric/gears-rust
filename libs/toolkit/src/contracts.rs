@@ -48,9 +48,10 @@ pub trait SystemCapability: Send + Sync {
 ///    wiring, before routes and `start`.
 ///
 /// `init` can use its configured, migrated database and register local clients.
-/// Ordinary `#[toolkit::consumes]` clients may be absent until proxy wiring;
-/// resolve them in `post_init` or lazily. System-provider and publication registry
-/// clients are wired earlier; `deps` can order local client registration.
+/// The clients it declares with `#[toolkit::consumes]` are in the hub by then: the
+/// local client of a provider in the process, which initialized first, or a proxy
+/// that resolves a remote provider per call. Do not call a remote provider in
+/// `init`. `after = ["gear-name"]` orders start-up without a contract.
 #[async_trait]
 pub trait Gear: Send + Sync + 'static {
     /// Optional hook before this group's migrations; also runs in migration-only mode.

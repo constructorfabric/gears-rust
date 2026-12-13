@@ -321,8 +321,7 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
         #[allow(non_snake_case)]
         fn #wire_fn(
             __hub: &::toolkit::ClientHub,
-            __resolver: ::std::sync::Arc<dyn ::toolkit::discovery::EndpointResolver>,
-            __tuning: ::toolkit::contract_support::wiring::ClientTuning,
+            __input: ::toolkit::discovery::WireInput,
         ) -> ::anyhow::Result<::toolkit::discovery::WireOutcome> {
             // A compile-time (local) impl already registered wins — Profile 1.
             // Report `Local` so the runtime treats the dep as readiness-resolved
@@ -356,9 +355,9 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
             // credential source, so platform-plane methods attach
             // `X-ToolKit-Internal-Token` (`cpt-cf-adr-two-plane-auth`).
             let __client = #resolving_client_path::new(
-                __resolver,
+                __input.resolver,
                 #from,
-                __tuning,
+                __input.tuning,
             );
             __hub.register_remote_proxy::<dyn #contract_path>(::std::sync::Arc::new(__client));
             ::std::result::Result::Ok(#remote)

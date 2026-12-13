@@ -235,9 +235,12 @@ pub struct HostRuntime {
     /// Gears whose `start` the runtime called: the ones the stop phase stops,
     /// on shutdown and after a failed startup alike.
     start_called: parking_lot::Mutex<HashSet<&'static str>>,
-    /// Consumer registrations already wired, by address: the registry
-    /// clients are wired early, the rest after application `init`, each once.
+    /// Consumer registrations already wired, by address, so each is wired
+    /// once whichever start-up point reaches it first (see [`WiringPlan`]).
     wired: parking_lot::Mutex<HashSet<usize>>,
+    /// Whether the missing `DirectoryClient` was already reported: wiring
+    /// runs in one batch per gear, and one error is enough.
+    no_directory_reported: std::sync::atomic::AtomicBool,
     /// Directory targets each consumed dep still waits for, across all wiring
     /// batches and their probes. A dep is resolved only when its entry is gone.
     pending_targets: PendingTargets,
@@ -332,6 +335,7 @@ impl HostRuntime {
             presence: parking_lot::Mutex::new(None),
             start_called: parking_lot::Mutex::new(HashSet::new()),
             wired: parking_lot::Mutex::new(HashSet::new()),
+            no_directory_reported: std::sync::atomic::AtomicBool::new(false),
             pending_targets: PendingTargets::default(),
             #[cfg(test)]
             consumer_registrations: None,
@@ -619,17 +623,25 @@ impl HostRuntime {
         Ok(())
     }
 
-    /// INIT phase over every gear, the system group first.
+    /// INIT phase over every gear, the system group first, wiring nothing.
     #[cfg(test)]
     async fn run_init_phase(&self) -> Result<(), RegistryError> {
-        self.run_init_phase_for(&self.by_group()).await
+        self.run_init_phase_for(&self.by_group(), &WiringPlan::default())
+            .await
     }
 
-    /// INIT phase: initialize `entries` in the given order.
+    /// INIT phase: initialize `entries` in the given order, wiring the
+    /// consumer registrations `plan` puts right before or right after a
+    /// gear's `init` (contract-binding ADR-0004, amendment of 2026-12-13).
     ///
     /// Each gear's context construction and [`Gear::init`] share a force-exit
-    /// watchdog bounded by [`Self::init_deadline`] (see [`Self::init_gear`]).
-    async fn run_init_phase_for(&self, entries: &[&GearEntry]) -> Result<(), RegistryError> {
+    /// watchdog bounded by [`Self::init_deadline`] (see [`Self::init_gear`]);
+    /// wiring is synchronous and runs outside it.
+    async fn run_init_phase_for(
+        &self,
+        entries: &[&GearEntry],
+        plan: &WiringPlan,
+    ) -> Result<(), RegistryError> {
         tracing::info!(gears = entries.len(), "Phase: init");
 
         for entry in entries {
@@ -637,9 +649,11 @@ impl HostRuntime {
                 tracing::warn!("Init phase cancelled by signal");
                 return Err(RegistryError::Cancelled);
             }
+            self.wire_consumer_registrations(plan.before_init(entry.name))?;
             tracing::info!(gear = entry.name, "Initializing a gear...");
             self.init_gear(entry).await?;
             tracing::info!(gear = entry.name, "Initialized a gear.");
+            self.wire_consumer_registrations(plan.after_init(entry.name))?;
         }
 
         Ok(())
@@ -703,18 +717,17 @@ impl HostRuntime {
         }
     }
 
-    /// Consumer proxy-wiring phase (eventual readiness).
+    /// The consumer registrations the proxy wiring replays (eventual
+    /// readiness): every `ConsumerRegistration` emitted by
+    /// `#[toolkit::consumes]` or submitted by an SDK.
     ///
-    /// Runs after init (compile-time / local registrations) and before
-    /// post-init. Replays each `ConsumerRegistration` emitted by
-    /// `#[toolkit::consumes]`: if a compile-time impl is already in the
-    /// `ClientHub` it wins (the wiring closure short-circuits); otherwise a
-    /// directory-resolving REST client is registered under the contract trait.
+    /// Each is wired at the start-up point [`WiringPlan`] gives it, mostly
+    /// right before its owner's `init`: if a compile-time impl is already in
+    /// the `ClientHub` it wins (the wiring closure short-circuits); otherwise
+    /// a directory-resolving client is registered under the contract trait.
     ///
     /// Non-blocking: endpoint discovery is lazy/per-call inside the resolving
-    /// client, so this phase never waits on provider availability (ADR-0007).
-    /// A no-op when no consumer is registered, preserving the phase-order
-    /// invariants relied on by existing tests.
+    /// client, so wiring never waits on provider availability (ADR-0007).
     #[cfg_attr(
         not(test),
         expect(clippy::unused_self, reason = "reads the test override in test builds")
@@ -740,9 +753,9 @@ impl HostRuntime {
     }
 
     /// Wire registrations once, deduplicated by address so contracts sharing a
-    /// provider remain distinct. Registry clients may already be wired early.
-    /// Explicit `regs` let tests avoid process-wide inventory registrations.
-    /// Readiness probes are spawned, not awaited.
+    /// provider remain distinct: a registration an earlier start-up point
+    /// wired is skipped. Explicit `regs` let tests avoid process-wide
+    /// inventory registrations. Readiness probes are spawned, not awaited.
     fn wire_consumer_registrations(
         &self,
         regs: &[&crate::discovery::ConsumerRegistration],
@@ -773,9 +786,10 @@ impl HostRuntime {
         if regs.is_empty() {
             return Ok(Vec::new());
         }
-        tracing::info!(
+        tracing::debug!(
             count = regs.len(),
-            "Phase: proxy-wiring (consumer discovery)"
+            owners = ?regs.iter().map(|reg| reg.owner_gear).collect::<std::collections::BTreeSet<_>>(),
+            "proxy-wiring (consumer discovery)"
         );
 
         // Without a DirectoryClient we cannot resolve *remote* providers, but we
@@ -788,12 +802,17 @@ impl HostRuntime {
             if let Ok(dir) = self.client_hub.get::<dyn crate::DirectoryClient>() {
                 (Arc::new(DirectoryEndpointResolver::new(dir)), true)
             } else {
-                tracing::error!(
-                    consumers = regs.len(),
-                    "proxy-wiring: no DirectoryClient in ClientHub; remote consumer \
-                     dependencies cannot be resolved and will gate /readyz (503). \
-                     Co-located (local) dependencies are unaffected."
-                );
+                if !self
+                    .no_directory_reported
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    tracing::error!(
+                        consumers = regs.len(),
+                        "proxy-wiring: no DirectoryClient in ClientHub; remote consumer \
+                         dependencies cannot be resolved and will gate /readyz (503). \
+                         Co-located (local) dependencies are unaffected."
+                    );
+                }
                 (Arc::new(NullEndpointResolver), false)
             };
 
@@ -925,11 +944,12 @@ impl HostRuntime {
             } else {
                 Arc::clone(&self.client_hub)
             };
-            let outcome = (reg.wire)(&hub, reg_resolver, tuning).map_err(|source| {
-                RegistryError::ProxyWiring {
-                    gear: reg.owner_gear,
-                    source,
-                }
+            let input = crate::discovery::WireInput::new(reg_resolver, tuning).with_config_path(
+                format!("gears.{}.clients.consumes.{}", reg.owner_gear, reg.dep_gear),
+            );
+            let outcome = (reg.wire)(&hub, input).map_err(|source| RegistryError::ProxyWiring {
+                gear: reg.owner_gear,
+                source,
             })?;
             self.dep_checker.register_dep(reg.dep_gear.to_owned());
             let in_process_owner = known_gears.contains(reg.owner_gear);
@@ -987,8 +1007,8 @@ impl HostRuntime {
             outcomes.push(outcome);
         }
 
-        // Wiring runs in batches (registry clients, system gears, the rest),
-        // and one dep can be consumed in several. Record this batch's targets
+        // Wiring runs in batches (one per gear's `init`, the registry clients,
+        // the system group), and one dep can be consumed in several. Record this batch's targets
         // first: a static or local outcome resolves a dep only when no batch
         // still waits for a directory target of it, and a target added now
         // reopens a dep an earlier batch resolved. Startup holds the
@@ -1237,20 +1257,72 @@ impl HostRuntime {
         Ok(())
     }
 
-    /// After system `init`, wire registrations owned or provided by system gears.
-    /// Local system clients now win over proxies and are ready for `post_init`.
-    /// Others wait for application `init` to avoid shadowing its local providers.
-    fn wire_system_clients(
+    /// When each of `regs` is wired during start-up (contract-binding
+    /// ADR-0004, amendment of 2026-12-13). `oop` selects the `OoP` path, where
+    /// the directory client is in the hub before any `init`.
+    ///
+    /// - **Owner is a gear here, provider too.** An application owner with a
+    ///   system provider: after the system group's `init`, as before per-gear
+    ///   wiring. Otherwise right before the owner's `init` when the provider
+    ///   comes earlier in the start-up order, which every
+    ///   `#[toolkit::consumes]` edge guarantees; else (a gear consuming its
+    ///   own contract, or a registry built by hand without the edge) right
+    ///   after the provider's `init`, where its local client exists.
+    /// - **Owner is a gear here, provider absent.** Right before the owner's
+    ///   `init`, where its proxy needs the directory. In process, the
+    ///   directory client comes from service-discovery's `init`, so an owner
+    ///   that does not start after service-discovery (service-discovery
+    ///   itself) is wired right after it.
+    /// - **Owner is not a gear here** (an SDK-level registration such as
+    ///   cluster-sdk's). Provider here: right after the provider's `init`.
+    ///   Provider absent: once a directory client is guaranteed, after the
+    ///   system group's `init` in process and before any `init` on `OoP`.
+    fn wiring_plan(
         &self,
-        all: &[&'static crate::discovery::ConsumerRegistration],
-    ) -> Result<(), RegistryError> {
-        let system = |gear: &str| self.local_group(gear) == Some(true);
-        let regs: Vec<&crate::discovery::ConsumerRegistration> = all
+        regs: &[&'static crate::discovery::ConsumerRegistration],
+        oop: bool,
+    ) -> WiringPlan {
+        let position: std::collections::HashMap<&str, (usize, bool)> = self
+            .by_group()
             .iter()
-            .copied()
-            .filter(|reg| system(reg.owner_gear) || system(reg.dep_gear))
+            .enumerate()
+            .map(|(index, entry)| (entry.name, (index, entry.is_system())))
             .collect();
-        self.wire_consumer_registrations(&regs).map(drop)
+        let discovery = position
+            .get(crate::registry::SERVICE_DISCOVERY_GEAR)
+            .filter(|(_, system)| *system)
+            .map(|(index, _)| *index);
+        let mut plan = WiringPlan::default();
+        for reg in regs.iter().copied() {
+            match (
+                position.get(reg.owner_gear).copied(),
+                position.get(reg.dep_gear).copied(),
+            ) {
+                (Some((_, false)), Some((_, true))) => plan.after_system_group.push(reg),
+                (Some((owner, _)), Some((dep, _))) if dep < owner => {
+                    plan.push_before(reg.owner_gear, reg);
+                }
+                (_, Some(_)) => plan.push_after(reg.dep_gear, reg),
+                (Some((owner, _)), None) => match discovery {
+                    Some(discovery) if !oop && owner <= discovery => {
+                        plan.push_after(crate::registry::SERVICE_DISCOVERY_GEAR, reg);
+                    }
+                    _ => plan.push_before(reg.owner_gear, reg),
+                },
+                (None, None) if oop => plan.before_any_gear.push(reg),
+                (None, None) => plan.after_system_group.push(reg),
+            }
+        }
+        plan
+    }
+
+    /// After the system group's `init`, wire what [`WiringPlan`] puts there:
+    /// an application owner's registrations of system providers, and in
+    /// process the SDK-level registrations of absent providers. Local system
+    /// clients win over proxies and are ready for `post_init`.
+    fn wire_system_clients(&self, plan: &WiringPlan) -> Result<(), RegistryError> {
+        self.wire_consumer_registrations(&plan.after_system_group)
+            .map(drop)
     }
 
     /// `POST_INIT` phase over every gear, the system group first.
@@ -1260,7 +1332,7 @@ impl HostRuntime {
     }
 
     /// `POST_INIT` phase: every gear's `post_init` of `entries`, after their
-    /// group's `init` and proxy wiring, in the given order.
+    /// group's `init` and its consumer wiring, in the given order.
     async fn run_post_init_phase_for(&self, entries: &[&GearEntry]) -> Result<(), RegistryError> {
         tracing::info!(gears = entries.len(), "Phase: post_init");
 
@@ -2154,15 +2226,17 @@ impl HostRuntime {
         let manifests = self.build_gts_manifests()?;
         let regs = self.consumer_registrations();
         self.check_wiring_groups(&manifests, &regs)?;
+        let plan = self.wiring_plan(&regs, false);
         let mut rest = self.bind_rest_bootstrap().await?;
 
-        // System group, complete: pre-init, migrations, init, its clients,
+        // System group, complete: pre-init, migrations, init (each gear's
+        // clients wired right before it), the group's remaining clients,
         // post-init.
         self.run_pre_init_phase_for(&system).await?;
         #[cfg(feature = "db")]
         self.run_db_phase_for(&system).await?;
-        self.run_init_phase_for(&system).await?;
-        self.wire_system_clients(&regs)?;
+        self.run_init_phase_for(&system, &plan).await?;
+        self.wire_system_clients(&plan)?;
         self.run_post_init_phase_for(&system).await?;
 
         // Bring up the per-process presence manager now the directory client is
@@ -2197,7 +2271,9 @@ impl HostRuntime {
             }
         }
 
-        self.run_init_phase_for(&app).await?;
+        self.run_init_phase_for(&app, &plan).await?;
+        // Every registration has had its point by now; anything left (none
+        // with a complete plan) is wired before `post_init`, as before.
         self.wire_consumer_registrations(&regs)?;
         self.run_legacy_finalization().await?;
         self.run_post_init_phase_for(&app).await?;
@@ -2445,13 +2521,17 @@ impl HostRuntime {
         let manifests = self.build_gts_manifests()?;
         let regs = self.consumer_registrations();
         self.check_wiring_groups(&manifests, &regs)?;
+        let plan = self.wiring_plan(&regs, true);
 
-        // System group, complete before the application group.
+        // System group, complete before the application group. The directory
+        // client is in the hub already (`run_oop_serving`), so SDK-level
+        // registrations of absent providers are wired before any `init`.
         self.run_pre_init_phase_for(&system).await?;
         #[cfg(feature = "db")]
         self.run_db_phase_for(&system).await?;
-        self.run_init_phase_for(&system).await?;
-        self.wire_system_clients(&regs)?;
+        self.wire_consumer_registrations(&plan.before_any_gear)?;
+        self.run_init_phase_for(&system, &plan).await?;
+        self.wire_system_clients(&plan)?;
         self.run_post_init_phase_for(&system).await?;
         let mut grpc_seen = HashSet::new();
         self.run_grpc_initial_phase(&mut grpc_seen).await?;
@@ -2495,9 +2575,9 @@ impl HostRuntime {
                 return Ok(other);
             }
         }
-        self.run_init_phase_for(&app).await?;
-        // Proxy-wiring before start: a gear resolving a consumed contract
-        // during `start` finds the client in the hub under both profiles.
+        self.run_init_phase_for(&app, &plan).await?;
+        // Every registration has had its point by now; anything left (none
+        // with a complete plan) is wired before `post_init`, as before.
         self.wire_consumer_registrations(&regs)?;
         self.run_legacy_finalization().await?;
         self.run_post_init_phase_for(&app).await?;
@@ -2526,6 +2606,55 @@ impl HostRuntime {
         }
         self.dep_checker.mark_resolved(PREPARATION_GATE);
         Ok(AppStartup::Started)
+    }
+}
+
+/// When each consumer registration is wired during start-up, computed by
+/// `HostRuntime::wiring_plan` (contract-binding ADR-0004, amendment of
+/// 2026-12-13). Registrations that keep an earlier point (the GTS registry
+/// clients, wired before the publication barrier) are skipped where the plan
+/// reaches them, because each registration is wired once.
+#[derive(Default)]
+struct WiringPlan {
+    /// Wired right before the gear's `init`.
+    before_gear: std::collections::HashMap<
+        &'static str,
+        Vec<&'static crate::discovery::ConsumerRegistration>,
+    >,
+    /// Wired right after the gear's `init`.
+    after_gear: std::collections::HashMap<
+        &'static str,
+        Vec<&'static crate::discovery::ConsumerRegistration>,
+    >,
+    /// Wired after the system group's `init`, before its `post_init`.
+    after_system_group: Vec<&'static crate::discovery::ConsumerRegistration>,
+    /// Wired before any `init` (`OoP` path only).
+    before_any_gear: Vec<&'static crate::discovery::ConsumerRegistration>,
+}
+
+impl WiringPlan {
+    fn push_before(
+        &mut self,
+        gear: &'static str,
+        reg: &'static crate::discovery::ConsumerRegistration,
+    ) {
+        self.before_gear.entry(gear).or_default().push(reg);
+    }
+
+    fn push_after(
+        &mut self,
+        gear: &'static str,
+        reg: &'static crate::discovery::ConsumerRegistration,
+    ) {
+        self.after_gear.entry(gear).or_default().push(reg);
+    }
+
+    fn before_init(&self, gear: &str) -> &[&'static crate::discovery::ConsumerRegistration] {
+        self.before_gear.get(gear).map_or(&[], Vec::as_slice)
+    }
+
+    fn after_init(&self, gear: &str) -> &[&'static crate::discovery::ConsumerRegistration] {
+        self.after_gear.get(gear).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -3099,8 +3228,9 @@ mod tests {
     )]
     fn record_wire(
         _hub: &ClientHub,
-        resolver: Arc<dyn crate::discovery::EndpointResolver>,
-        tuning: toolkit_contract::wiring::ClientTuning,
+        crate::discovery::WireInput {
+            resolver, tuning, ..
+        }: crate::discovery::WireInput,
     ) -> anyhow::Result<crate::discovery::WireOutcome> {
         WIRED.lock().unwrap().push(WiredCall {
             resolver,
@@ -3440,8 +3570,9 @@ mod tests {
     /// resolver and tuning.
     fn wire_shipping(
         hub: &ClientHub,
-        resolver: Arc<dyn crate::discovery::EndpointResolver>,
-        tuning: toolkit_contract::wiring::ClientTuning,
+        crate::discovery::WireInput {
+            resolver, tuning, ..
+        }: crate::discovery::WireInput,
     ) -> anyhow::Result<crate::discovery::WireOutcome> {
         if hub.try_get_local::<dyn ShippingApi>().is_some() {
             return Ok(crate::discovery::WireOutcome::Local);
@@ -3669,10 +3800,9 @@ mod tests {
     /// `wire_shipping` for a gRPC client: same proxy, readiness on the service.
     fn wire_shipping_grpc(
         hub: &ClientHub,
-        resolver: Arc<dyn crate::discovery::EndpointResolver>,
-        tuning: toolkit_contract::wiring::ClientTuning,
+        input: crate::discovery::WireInput,
     ) -> anyhow::Result<crate::discovery::WireOutcome> {
-        match wire_shipping(hub, resolver, tuning)? {
+        match wire_shipping(hub, input)? {
             crate::discovery::WireOutcome::Remote => {
                 Ok(crate::discovery::WireOutcome::RemoteGrpc {
                     service: SHIPPING_GRPC,
@@ -3901,9 +4031,7 @@ mod tests {
         let grpc = crate::discovery::ConsumerRegistration {
             owner_gear: "a",
             dep_gear: "shipping",
-            wire: |hub, resolver, tuning| {
-                wire_shipping_grpc(&hub.for_gear("a-grpc"), resolver, tuning)
-            },
+            wire: |hub, input| wire_shipping_grpc(&hub.for_gear("a-grpc"), input),
         };
         let err = runtime
             .wire_consumer_registrations(&[&rest, &grpc])
@@ -4649,3 +4777,8 @@ mod host_runtime_preparation_tests;
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[path = "host_runtime_rest_bootstrap_tests.rs"]
 mod host_runtime_rest_bootstrap_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "host_runtime_wiring_tests.rs"]
+mod host_runtime_wiring_tests;

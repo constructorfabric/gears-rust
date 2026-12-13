@@ -3469,8 +3469,10 @@ async fn the_grpc_enabled_wiring_keeps_the_prepared_memory_client_local() {
     assert_eq!(
         (registration.wire)(
             &view,
-            resolver.clone(),
-            toolkit::contract_support::wiring::ClientTuning::default(),
+            toolkit::discovery::WireInput::new(
+                resolver.clone(),
+                toolkit::contract_support::wiring::ClientTuning::default(),
+            ),
         )
         .unwrap(),
         WireOutcome::Local

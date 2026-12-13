@@ -108,8 +108,8 @@ impl Gear for CredStoreGear {
         // No PDP capabilities: credstore projects no authorization tables
         // (no `tenant_closure`), so the PDP hands it pre-expanded, flat
         // tenant predicates (AUTHZ_USAGE_SCENARIOS S09–S11). The resolver is
-        // consumed, wired after `init` (locally or remotely), so the enforcer
-        // fetches it from the hub per call.
+        // consumed, wired right before `init` (locally or remotely), and the
+        // enforcer fetches it from the hub per call.
         let enforcer = PolicyEnforcer::from_hub(ctx.client_hub());
         info!("PolicyEnforcer wired to the consumed authz-resolver");
 

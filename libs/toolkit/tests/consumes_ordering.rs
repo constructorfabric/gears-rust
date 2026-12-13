@@ -5,12 +5,10 @@
 //! the gears below.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::sync::Arc;
-
 use anyhow::Result;
 use async_trait::async_trait;
 use toolkit::client_hub::ClientHub;
-use toolkit::discovery::{ConsumerRegistration, EndpointResolver, WireOutcome};
+use toolkit::discovery::{ConsumerRegistration, WireOutcome};
 use toolkit::registry::GearEntry;
 use toolkit::{Gear, GearRegistry, gear};
 
@@ -58,11 +56,7 @@ plain_gear!(Legacy);
 struct Old;
 plain_gear!(Old);
 
-fn never_wired(
-    _hub: &ClientHub,
-    _resolver: Arc<dyn EndpointResolver>,
-    _tuning: toolkit_contract::wiring::ClientTuning,
-) -> Result<WireOutcome> {
+fn never_wired(_hub: &ClientHub, _: toolkit::discovery::WireInput) -> Result<WireOutcome> {
     unreachable!("the registry only reads the gear names")
 }
 

@@ -40,15 +40,16 @@ The runtime starts two groups in dependency order within each group:
 1. **Validate.** Build GTS manifests and publication policies; reject invalid input,
    duplicate GTS owners and invalid startup dependencies before any gear initializes.
    Bind framework probes early in both embedded and OoP hosts.
-2. **Start the system gear group.** Run `pre_init`, migrations, `init`, client wiring,
-   `post_init`, initial gRPC installation and `start`. Attach its bootstrap REST routes
+2. **Start the system gear group.** Run `pre_init`, migrations, `init` (each gear's consumed
+   clients wired right before it), the group's remaining client wiring, `post_init`, initial gRPC
+   installation and `start`. Attach its bootstrap REST routes
    and advertise opted-in system providers before application preparation.
 3. **Prepare applications.** Run their `pre_init` and migrations, wire registry clients,
    then publish declared GTS Type Schemas and Instances concurrently. All must be admitted
    before any application `init`. Publication cannot depend on a local application provider
    or an unstarted child; an explicit external endpoint remains valid.
-4. **Start the application gear group.** Run `init`, remaining client wiring and
-   `post_init`; attach the complete REST router and tenant authenticator, install late
+4. **Start the application gear group.** Run `init` (each gear's consumed clients wired right
+   before it) and `post_init`; attach the complete REST router and tenant authenticator, install late
    gRPC services and call `start`.
    The in-process host advertises REST providers, clears `application/preparation`, then
    spawns children without waiting for their readiness. Parent publication must use a
@@ -58,13 +59,18 @@ Every gear may implement `Gear::pre_init` and `Gear::post_init`, once per gear i
 `pre_init` has no DB handle or admitted manifest; no gear in the group has initialized.
 `init` can use its migrated DB and register clients. Start-up order inside a group comes from
 `#[toolkit::consumes]` (a provider in the process starts first) and `after = ["gear-name"]`;
-`deps` still works as an alias of `after` while it is being replaced. Ordinary consumed
-clients are wired between the group's `init`s and `post_init`s; resolve them in `post_init`
-or lazily. A co-located provider's local client is already registered during a consumer's
-`init`, because the provider initialized first.
+`deps` still works as an alias of `after` while it is being replaced. A gear's consumed
+clients (`#[toolkit::consumes]`) are wired right before its `init`, so `ctx.client_hub().get::<dyn X>()`
+in `init` returns the local client of a co-located provider (it initialized first and registered
+it) or the gear's own resolving proxy for a remote one. A proxy resolves its provider per call, so
+never call a remote provider in `init`. Clients an application gear consumes from a system gear
+are wired after the system group's `init`; an SDK-level registration (no owner gear, such as
+cluster-sdk's) right after its provider's `init`, or, with the provider absent, after the system
+group's `init` in process and before any `init` out of process. Readiness gates on every
+remotely resolved dependency, process-wide.
 
 The temporary `legacy_finalize_after_application_init` hook validates legacy registrations
-between application client wiring and `post_init`. It will be removed with the legacy
+between the application group's `init` and `post_init`. It will be removed with the legacy
 registry's in-memory ready mode.
 
 Migration-only mode runs runtime wiring, `pre_init` and migrations, system gear group first;

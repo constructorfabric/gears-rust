@@ -57,8 +57,8 @@ without the registry in its process declares, beside `#[toolkit::gear]`:
 ```
 
 with this SDK's `rest-client` feature. Where the registry is linked, its local clients win;
-elsewhere the resolving clients are wired after every `init`, so a remote consumer cannot
-call the registry from its own `init()`.
+elsewhere the resolving clients are wired right before the consumer's `init` and resolve the
+registry per call, so a remote consumer must not call the registry from its own `init()`.
 
 The `otel` feature adds trace propagation and RED client metrics to both clients.
 
@@ -312,7 +312,8 @@ gears:
 in `ClientHub`. Missing database or failed seeding leaves neither registered;
 `ClientHub::get` fails without legacy fallback.
 
-- `deps` orders `init()`; remote clients are wired afterwards. AM, the `AuthN`, `AuthZ` and
+- `#[toolkit::consumes]` and `after` order `init()`; each gear's consumed clients, remote
+  ones included, are wired right before its own `init()`. AM, the `AuthN`, `AuthZ` and
   tenant resolvers, and the static `AuthN`, `AuthZ`, TR and `IdP` plugins and the OIDC `AuthN`
   plugin publish with `gts_publication(...)`; the remaining publishers move in T41/T42.
 - `Publication::publish` above runs in its caller's task; it does not perform the

@@ -10,7 +10,7 @@ use toolkit_contract::wiring::ClientTuning;
 use super::{GtsDeploymentOutcome, GtsDeploymentReport, publish};
 use crate::client_hub::ClientHub;
 use crate::config::ConfigProvider;
-use crate::discovery::{EndpointResolver, WireOutcome};
+use crate::discovery::WireOutcome;
 use crate::gts_publication::{
     DeclarationSource, GtsPublicationBackend, GtsPublicationDescriptor, GtsPublicationExpired,
     GtsPublicationRequest,
@@ -42,8 +42,9 @@ static REGISTRY: std::sync::LazyLock<Mutex<Option<Arc<RemoteRegistry>>>> =
 )]
 fn wire(
     hub: &ClientHub,
-    resolver: Arc<dyn EndpointResolver>,
-    tuning: ClientTuning,
+    crate::discovery::WireInput {
+        resolver, tuning, ..
+    }: crate::discovery::WireInput,
 ) -> anyhow::Result<WireOutcome> {
     if hub.try_get_local::<RemoteRegistry>().is_some() {
         return Ok(WireOutcome::Local);

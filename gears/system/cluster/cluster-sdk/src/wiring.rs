@@ -2,12 +2,14 @@
 //! the cluster gear (DESIGN.md).
 //!
 //! The SDK submits one inventory registration on behalf of the gears that link
-//! it with the `grpc-client` feature. In normal and out-of-process startup, the
-//! host wires registrations involving local system gears after system `init`
-//! and before system `post_init` and `start`. It wires other consumers after
-//! application `init` and before application `post_init` and `start`. Registry
-//! clients can wire earlier. Facade resolution uses the client visible to the
-//! caller and can also invoke DNS registration if wiring leaves the hub empty.
+//! it with the `grpc-client` feature. Its owner, `cluster-sdk`, is not a gear,
+//! so the host wires it into the process-wide hub (contract-binding ADR-0004,
+//! amendment of 2026-12-13): right after cluster's `init` when cluster runs in
+//! the process, because cluster registers its local client there; otherwise
+//! once a directory client is guaranteed, which is after the system group's
+//! `init` in normal startup and before any `init` in out-of-process startup.
+//! Facade resolution uses the client visible to the caller and can also invoke
+//! DNS registration if wiring leaves the hub empty.
 //!
 //! # Why the SDK submits its own registration
 //!
@@ -63,9 +65,8 @@ use std::sync::Arc;
 
 use toolkit::DirectoryClient;
 use toolkit::client_hub::ClientHub;
-use toolkit::discovery::{ConsumerRegistration, EndpointResolver, WireOutcome};
+use toolkit::discovery::{ConsumerRegistration, EndpointResolver, WireInput, WireOutcome};
 use toolkit_contract::runtime::config::InternalTokenProvider;
-use toolkit_contract::wiring::ClientTuning;
 
 use crate::client::ClusterClient;
 use crate::client::remote::RemoteClusterClient;
@@ -272,12 +273,9 @@ fn register_built(hub: &ClientHub, client: RemoteClusterClient) {
 // function builds. The client attaches `X-ToolKit-Internal-Token` through its
 // interceptor when a provider is configured. An existing client keeps its
 // credential setup.
-fn wire(
-    hub: &ClientHub,
-    resolver: Arc<dyn EndpointResolver>,
-    tuning: ClientTuning,
-) -> toolkit::Result<WireOutcome> {
-    // Cluster registers its local client in init before consumer wiring runs.
+fn wire(hub: &ClientHub, input: WireInput) -> toolkit::Result<WireOutcome> {
+    // Cluster registers its local client in init; the host wires this
+    // registration right after cluster's init when cluster is in the process.
     if hub.try_get_local::<dyn ClusterClient>().is_some() {
         tracing::debug!(
             "cluster wiring: a local cluster client is registered in this process; \
@@ -293,6 +291,9 @@ fn wire(
         });
     }
 
+    let WireInput {
+        resolver, tuning, ..
+    } = input;
     let tls = TlsRequirement {
         in_effect: tuning.effective_require_tls(),
         explicit: tuning.require_tls == Some(true),

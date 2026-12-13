@@ -45,8 +45,8 @@ const USER: ResourceType = ResourceType::from_static(
 );
 
 // Create enforcer once during service init.
-// In-process: resolve the client eagerly. Out-of-process consumers (the client
-// is wired after `init`) should use `PolicyEnforcer::from_hub(hub)` instead.
+// A consumed client is in the hub during `init`, local or remote, so it can be
+// taken eagerly. `PolicyEnforcer::from_hub(hub)` looks it up per call instead.
 let authz = hub.get::<dyn AuthZResolverApi>()?;
 let enforcer = PolicyEnforcer::new(authz);
 

@@ -91,7 +91,7 @@ impl TenantResolverClient for CountingResolver {
 
 #[tokio::test]
 async fn an_unwired_resolver_is_unavailable_not_a_guess() {
-    // The resolver is a consumed client wired after init; until it is there,
+    // The resolver is looked up in the hub per call; while it is not there,
     // a platform-scoped mutation must be refused as unavailable rather than
     // filed under an invented scope.
     let scope = HubPlatformScope::new(Arc::new(ClientHub::new()));

@@ -8,7 +8,7 @@ use cf_api_contracts::domain::local_client::PaymentLocalClient;
 use cf_api_contracts::domain::service::PaymentDomainService;
 use toolkit::ClientHub;
 use toolkit::contract_support::wiring::ClientTuning;
-use toolkit::discovery::{NullEndpointResolver, WireOutcome};
+use toolkit::discovery::{NullEndpointResolver, WireInput, WireOutcome};
 use toolkit_contract::policy::PolicyStack;
 
 #[toolkit::consumes(contract = api_contracts_sdk::PaymentApi, from = "payment-provider")]
@@ -18,8 +18,7 @@ struct PaymentConsumer;
 fn wire(hub: &ClientHub) -> anyhow::Result<WireOutcome> {
     __toolkit_wire_payment_api_from_payment_provider(
         hub,
-        Arc::new(NullEndpointResolver),
-        ClientTuning::default(),
+        WireInput::new(Arc::new(NullEndpointResolver), ClientTuning::default()),
     )
 }
 

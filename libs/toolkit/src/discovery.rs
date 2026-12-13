@@ -3,7 +3,7 @@
 //! Bridges the service [`DirectoryClient`](crate::DirectoryClient) into the
 //! contract layer's [`EndpointResolver`], and carries the
 //! [`ConsumerRegistration`]s emitted by `#[toolkit::consumes]` that the
-//! runtime's proxy-wiring phase replays at startup.
+//! runtime replays at startup, each right before its owner's `init`.
 //!
 //! Unconditional: consuming another gear over a discovered REST transport is
 //! the normal case, and `#[toolkit::consumes]` emits its registration
@@ -284,6 +284,14 @@ pub enum WireOutcome {
 ///
 /// [`GearRegistry::discover_and_build`]: crate::registry::GearRegistry::discover_and_build
 ///
+/// The runtime wires it right before its owner's `init`, so the owner finds the
+/// client in its hub view there (contract-binding ADR-0004, amendment of
+/// 2026-12-13). Exceptions: an application owner of a system provider is wired
+/// after the system group's `init`; the GTS registry clients before the
+/// publication barrier; a registration whose owner is not a gear here right
+/// after its provider's `init` or, with the provider absent, once a directory
+/// client is guaranteed.
+///
 /// `wire` is a non-capturing `fn` (the provider gear name is inlined into the
 /// generated body). It must:
 ///   1. short-circuit returning [`WireOutcome::Local`] if a compile-time (local)
@@ -316,15 +324,77 @@ pub struct ConsumerRegistration {
 }
 
 /// The wiring function pointer emitted by `#[toolkit::consumes]`: registers the
-/// client into the `ClientHub` from an endpoint resolver and a prepared
-/// [`ClientTuning`](toolkit_contract::wiring::ClientTuning) (the `clients.consumes`
-/// knobs plus the process's platform-plane credential source). Aliased to keep
+/// client into the given `ClientHub` view from a [`WireInput`]. Aliased to keep
 /// the fn-pointer type readable.
-pub type WireFn = fn(
-    &ClientHub,
-    Arc<dyn EndpointResolver>,
-    toolkit_contract::wiring::ClientTuning,
-) -> anyhow::Result<WireOutcome>;
+///
+/// The hub stays a separate argument: it is where the client goes, the input is
+/// what it is built from.
+pub type WireFn = fn(&ClientHub, WireInput) -> anyhow::Result<WireOutcome>;
+
+/// What a [`WireFn`] builds its client from (contract-binding ADR-0004,
+/// amendment of 2026-12-13).
+///
+/// `#[non_exhaustive]` so that fields can be added without changing [`WireFn`]
+/// again: read the fields, and build one outside `toolkit` with [`Self::new`]
+/// and the `with_*` setters.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct WireInput {
+    /// Resolves the provider's address per call: the directory, with the
+    /// consumer's static `endpoint` / `grpc_endpoint` as overrides.
+    pub resolver: Arc<dyn EndpointResolver>,
+    /// Transport knobs from `clients.consumes.<dep>` over `clients.defaults`,
+    /// carrying the process's platform-plane credential source.
+    pub tuning: toolkit_contract::wiring::ClientTuning,
+    /// The SDK-owned client options of the entry
+    /// (`clients.consumes.<dep>.options`), unparsed; the SDK validates them.
+    /// The runtime does not load this key yet (#6106), so it is `None`.
+    pub options: Option<serde_json::Value>,
+    /// Config path of the consumer's entry,
+    /// `gears.<owner>.clients.consumes.<dep>`, for error messages. `None` when
+    /// the caller wires without a config entry (direct calls, tests).
+    pub config_path: Option<String>,
+}
+
+impl WireInput {
+    /// An input with no options and no config path.
+    #[must_use]
+    pub fn new(
+        resolver: Arc<dyn EndpointResolver>,
+        tuning: toolkit_contract::wiring::ClientTuning,
+    ) -> Self {
+        Self {
+            resolver,
+            tuning,
+            options: None,
+            config_path: None,
+        }
+    }
+
+    /// Set the SDK-owned client options.
+    #[must_use]
+    pub fn with_options(mut self, options: serde_json::Value) -> Self {
+        self.options = Some(options);
+        self
+    }
+
+    /// Set the config path of the consumer's entry.
+    #[must_use]
+    pub fn with_config_path(mut self, path: impl Into<String>) -> Self {
+        self.config_path = Some(path.into());
+        self
+    }
+}
+
+impl std::fmt::Debug for WireInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireInput")
+            .field("tuning", &self.tuning)
+            .field("options", &self.options)
+            .field("config_path", &self.config_path)
+            .finish_non_exhaustive()
+    }
+}
 
 inventory::collect!(ConsumerRegistration);
 

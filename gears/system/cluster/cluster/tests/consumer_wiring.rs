@@ -97,8 +97,8 @@ struct Reservations {
 #[async_trait]
 impl toolkit::Gear for Reservations {
     async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
-        // Captured, not resolved: consumer wiring runs after application `init`,
-        // so the remote client is not available yet in Profile 3.
+        // Captured, used in `start`: the client is in the hub by now, but a
+        // remote one resolves cluster per call, so `init` must not call it.
         drop(self.hub.set(ctx.client_hub()));
         Ok(())
     }

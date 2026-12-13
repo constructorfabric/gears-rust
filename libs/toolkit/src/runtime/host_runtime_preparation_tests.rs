@@ -602,7 +602,7 @@ async fn cancelling_a_pending_barrier_stops_the_system_group() {
 /// A manifest error is local and deterministic: it fails startup, named,
 /// before any gear initializes.
 #[tokio::test]
-async fn a_manifest_error_fails_startup_before_any_init() {
+async fn a_manifest_error_fails_startup_before_any_gear() {
     fn conflicting() -> Vec<DeclarationSource> {
         vec![
             DeclarationSource::new(
@@ -931,8 +931,7 @@ pub(super) struct WiredClient;
 )]
 fn wire_client(
     hub: &ClientHub,
-    _resolver: Arc<dyn crate::discovery::EndpointResolver>,
-    _tuning: toolkit_contract::wiring::ClientTuning,
+    _: crate::discovery::WireInput,
 ) -> anyhow::Result<crate::discovery::WireOutcome> {
     hub.register::<WiredClient>(Arc::new(WiredClient));
     Ok(crate::discovery::WireOutcome::Local)
@@ -981,10 +980,10 @@ impl Gear for Consumer {
     }
 }
 
-/// The in-process startup wires a consumed client after the application
-/// group's `init` and before its `post_init`.
+/// The in-process startup wires a gear's consumed client right before its
+/// `init` (contract-binding ADR-0004, amendment of 2026-12-13).
 #[tokio::test]
-async fn a_consumed_client_is_wired_between_init_and_post_init() {
+async fn a_consumed_client_is_wired_before_init() {
     let consumer = Arc::new(Consumer::default());
     let mut builder = RegistryBuilder::default();
     builder.register_core_with_meta("consumer", &[], consumer.clone() as Arc<dyn Gear>);
@@ -1006,14 +1005,14 @@ async fn a_consumed_client_is_wired_between_init_and_post_init() {
     running.await.unwrap().unwrap();
 
     assert!(
-        !consumer.in_init.load(std::sync::atomic::Ordering::SeqCst),
-        "not yet in init"
+        consumer.in_init.load(std::sync::atomic::Ordering::SeqCst),
+        "wired before init"
     );
     assert!(
         consumer
             .in_post_init
             .load(std::sync::atomic::Ordering::SeqCst),
-        "wired before post_init"
+        "still there in post_init"
     );
 }
 
@@ -1113,8 +1112,7 @@ static EARLY_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 )]
 fn remote_wire(
     _hub: &ClientHub,
-    _resolver: Arc<dyn crate::discovery::EndpointResolver>,
-    tuning: toolkit_contract::wiring::ClientTuning,
+    crate::discovery::WireInput { tuning, .. }: crate::discovery::WireInput,
 ) -> anyhow::Result<crate::discovery::WireOutcome> {
     EARLY
         .lock()
@@ -1180,8 +1178,7 @@ async fn each_publisher_uses_its_own_registry_proxy() {
     #[allow(clippy::unnecessary_wraps, reason = "must match the WireFn signature")]
     fn wire(
         hub: &ClientHub,
-        _resolver: Arc<dyn crate::discovery::EndpointResolver>,
-        _tuning: toolkit_contract::wiring::ClientTuning,
+        _: crate::discovery::WireInput,
     ) -> anyhow::Result<crate::discovery::WireOutcome> {
         hub.register_remote_proxy::<FakeRegistry>(FakeRegistry::with(&[]));
         Ok(crate::discovery::WireOutcome::Remote)
@@ -1225,8 +1222,7 @@ async fn each_publisher_uses_its_own_registry_proxy() {
 fn publication_reuses_an_explicit_registry_consumer() {
     fn consume(
         hub: &ClientHub,
-        _resolver: Arc<dyn crate::discovery::EndpointResolver>,
-        _tuning: toolkit_contract::wiring::ClientTuning,
+        _: crate::discovery::WireInput,
     ) -> anyhow::Result<crate::discovery::WireOutcome> {
         anyhow::ensure!(
             !hub.has_remote_proxy::<FakeRegistry>(),
@@ -1237,13 +1233,12 @@ fn publication_reuses_an_explicit_registry_consumer() {
     }
     fn publish(
         hub: &ClientHub,
-        resolver: Arc<dyn crate::discovery::EndpointResolver>,
-        tuning: toolkit_contract::wiring::ClientTuning,
+        input: crate::discovery::WireInput,
     ) -> anyhow::Result<crate::discovery::WireOutcome> {
         if hub.has_remote_proxy::<FakeRegistry>() {
             return Ok(crate::discovery::WireOutcome::Remote);
         }
-        consume(hub, resolver, tuning)
+        consume(hub, input)
     }
     static PUBLICATION: GtsPublicationDescriptor = GtsPublicationDescriptor {
         wire: publish,
@@ -1645,8 +1640,7 @@ async fn a_failed_child_spawn_stops_the_children_and_gears_it_started() {
 )]
 fn no_wire(
     _hub: &ClientHub,
-    _resolver: Arc<dyn crate::discovery::EndpointResolver>,
-    _tuning: toolkit_contract::wiring::ClientTuning,
+    _: crate::discovery::WireInput,
 ) -> anyhow::Result<crate::discovery::WireOutcome> {
     Ok(crate::discovery::WireOutcome::Local)
 }
@@ -1817,9 +1811,7 @@ static APP_CONSUMES_APP: crate::discovery::ConsumerRegistration =
     crate::discovery::ConsumerRegistration {
         owner_gear: "app",
         dep_gear: "app-provider",
-        wire: |hub, resolver, tuning| {
-            remote_wire(hub, resolver, tuning).map(|_| crate::discovery::WireOutcome::Local)
-        },
+        wire: |hub, input| remote_wire(hub, input).map(|_| crate::discovery::WireOutcome::Local),
     };
 /// A system consumer of an application provider of this process.
 static SYSTEM_CONSUMES_APP: crate::discovery::ConsumerRegistration =
@@ -1875,12 +1867,172 @@ fn sorted(mut deps: Vec<String>) -> Vec<String> {
     deps
 }
 
-/// With the system group, the clients a system gear owns or provides are
-/// wired — an SDK registration without an owner gear by its provider; every
-/// other one after the application `init`, each once, so a local application
-/// provider is not shadowed.
+/// The addresses of a plan list, to compare registrations by identity.
+fn addrs(regs: &[&'static crate::discovery::ConsumerRegistration]) -> Vec<usize> {
+    regs.iter()
+        .map(|reg| std::ptr::from_ref(*reg) as usize)
+        .collect()
+}
+
+fn addr(reg: &'static crate::discovery::ConsumerRegistration) -> usize {
+    std::ptr::from_ref(reg) as usize
+}
+
+/// Each registration gets one start-up point (contract-binding ADR-0004,
+/// amendment of 2026-12-13): a gear's own registrations right before its
+/// `init`, an SDK-level registration right after its provider's `init`, an
+/// application owner of a system provider and, in process, an SDK-level
+/// registration of an absent provider after the system group's `init`; on
+/// `OoP` the latter before any `init`. A provider that has not started yet
+/// (no `#[toolkit::consumes]` edge in a registry built by hand) moves the
+/// registration right after the provider's `init`.
+#[test]
+fn each_registration_has_one_wiring_point() {
+    static APP_CONSUMES_SYSTEM: crate::discovery::ConsumerRegistration =
+        crate::discovery::ConsumerRegistration {
+            owner_gear: "app",
+            dep_gear: "sys",
+            wire: remote_wire,
+        };
+    static APP_CONSUMES_EXTERNAL: crate::discovery::ConsumerRegistration =
+        crate::discovery::ConsumerRegistration {
+            owner_gear: "app",
+            dep_gear: "billing",
+            wire: remote_wire,
+        };
+    static SELF_CONSUMING: crate::discovery::ConsumerRegistration =
+        crate::discovery::ConsumerRegistration {
+            owner_gear: "app-provider",
+            dep_gear: "app-provider",
+            wire: remote_wire,
+        };
+    let runtime = wiring_runtime(&Events::default(), None);
+    let all = [
+        &SYSTEM_CONSUMES_EXTERNAL,
+        &SDK_CONSUMES_SYSTEM,
+        &SDK_CONSUMES_EXTERNAL,
+        &APP_CONSUMES_APP,
+        &APP_CONSUMES_SYSTEM,
+        &APP_CONSUMES_EXTERNAL,
+        &SELF_CONSUMING,
+    ];
+
+    for oop in [false, true] {
+        let plan = runtime.wiring_plan(&all, oop);
+        assert_eq!(
+            addrs(plan.before_init("sys")),
+            [addr(&SYSTEM_CONSUMES_EXTERNAL)]
+        );
+        assert_eq!(addrs(plan.after_init("sys")), [addr(&SDK_CONSUMES_SYSTEM)]);
+        assert_eq!(
+            addrs(plan.before_init("app")),
+            [addr(&APP_CONSUMES_EXTERNAL)]
+        );
+        // `app` sorts before `app-provider` and the registry built here has
+        // no consumes edge: the consumer is wired once its provider started.
+        assert_eq!(
+            addrs(plan.after_init("app-provider")),
+            [addr(&APP_CONSUMES_APP), addr(&SELF_CONSUMING)]
+        );
+        assert!(plan.before_init("app-provider").is_empty());
+        let (system_point, before_any) = if oop {
+            (
+                vec![addr(&APP_CONSUMES_SYSTEM)],
+                vec![addr(&SDK_CONSUMES_EXTERNAL)],
+            )
+        } else {
+            (
+                vec![addr(&SDK_CONSUMES_EXTERNAL), addr(&APP_CONSUMES_SYSTEM)],
+                vec![],
+            )
+        };
+        assert_eq!(addrs(&plan.after_system_group), system_point, "oop={oop}");
+        assert_eq!(addrs(&plan.before_any_gear), before_any, "oop={oop}");
+        let planned = plan
+            .before_gear
+            .values()
+            .chain(plan.after_gear.values())
+            .map(Vec::len)
+            .sum::<usize>()
+            + plan.after_system_group.len()
+            + plan.before_any_gear.len();
+        assert_eq!(
+            planned,
+            all.len(),
+            "every registration has exactly one point"
+        );
+    }
+}
+
+/// With the `#[toolkit::consumes]` edge the registry starts the provider
+/// first, and its consumer is wired right before its own `init`.
+#[test]
+fn a_consumer_of_an_earlier_provider_is_wired_before_its_init() {
+    let events = Events::default();
+    let mut builder = RegistryBuilder::default();
+    register(&mut builder, PubGear::new("app", None, &events));
+    register(&mut builder, PubGear::new("app-provider", None, &events));
+    builder.register_consumes("app", "app-provider");
+    let runtime = runtime(
+        builder.build_topo_sorted().unwrap(),
+        &FakeRegistry::with(&[]),
+        &CancellationToken::new(),
+    );
+
+    let plan = runtime.wiring_plan(&[&APP_CONSUMES_APP], false);
+
+    assert_eq!(addrs(plan.before_init("app")), [addr(&APP_CONSUMES_APP)]);
+    assert!(plan.after_init("app-provider").is_empty());
+}
+
+/// In process the directory client comes from service-discovery's `init`:
+/// service-discovery's own registration of an absent provider is wired right
+/// after its `init`. On `OoP` the directory client is there first.
+#[test]
+fn service_discovery_wires_an_absent_provider_after_its_init_in_process() {
+    static DISCOVERY_CONSUMES_EXTERNAL: crate::discovery::ConsumerRegistration =
+        crate::discovery::ConsumerRegistration {
+            owner_gear: crate::registry::SERVICE_DISCOVERY_GEAR,
+            dep_gear: "billing",
+            wire: remote_wire,
+        };
+    let events = Events::default();
+    let mut builder = RegistryBuilder::default();
+    register(
+        &mut builder,
+        PubGear::system_gear(crate::registry::SERVICE_DISCOVERY_GEAR, &events),
+    );
+    register(&mut builder, PubGear::system_gear("sys", &events));
+    let runtime = runtime(
+        builder.build_topo_sorted().unwrap(),
+        &FakeRegistry::with(&[]),
+        &CancellationToken::new(),
+    );
+    let discovery = crate::registry::SERVICE_DISCOVERY_GEAR;
+    let regs = [&DISCOVERY_CONSUMES_EXTERNAL, &SYSTEM_CONSUMES_EXTERNAL];
+
+    let plan = runtime.wiring_plan(&regs, false);
+    assert_eq!(
+        addrs(plan.after_init(discovery)),
+        [addr(&DISCOVERY_CONSUMES_EXTERNAL)]
+    );
+    assert!(plan.before_init(discovery).is_empty());
+    assert_eq!(
+        addrs(plan.before_init("sys")),
+        [addr(&SYSTEM_CONSUMES_EXTERNAL)]
+    );
+
+    let plan = runtime.wiring_plan(&regs, true);
+    assert_eq!(
+        addrs(plan.before_init(discovery)),
+        [addr(&DISCOVERY_CONSUMES_EXTERNAL)]
+    );
+}
+
+/// Wiring the system point and then every registration wires each one once,
+/// and the readiness targets of both batches add up.
 #[tokio::test]
-async fn system_clients_are_wired_with_their_group_the_rest_after_application_init() {
+async fn system_point_then_the_rest_wires_each_registration_once() {
     let _serial = EARLY_TESTS.lock().await;
     let runtime = wiring_runtime(&Events::default(), None);
     let all = [
@@ -1891,17 +2043,18 @@ async fn system_clients_are_wired_with_their_group_the_rest_after_application_in
     ];
     EARLY.lock().unwrap().clear();
 
-    runtime.wire_system_clients(&all).unwrap();
+    let plan = runtime.wiring_plan(&all, false);
+    runtime.wire_system_clients(&plan).unwrap();
     let early_seen = { EARLY.lock().unwrap().len() };
-    assert_eq!(early_seen, 2);
+    assert_eq!(early_seen, 1, "the SDK registration of an absent provider");
     assert_eq!(
         sorted(runtime.dep_checker.unresolved_deps()),
-        ["application/preparation", "billing", "sys"]
+        ["application/preparation", "remote-only"]
     );
 
     runtime.wire_consumer_registrations(&all).unwrap();
     let early_seen = { EARLY.lock().unwrap().len() };
-    assert_eq!(early_seen, 4, "the other two, once each");
+    assert_eq!(early_seen, 4, "the other three, once each");
     assert_eq!(
         sorted(runtime.dep_checker.unresolved_deps()),
         ["application/preparation", "billing", "remote-only", "sys"]
@@ -2226,7 +2379,7 @@ async fn configured_ownership_protects_application_grpc_names_during_preparation
     );
 
     runtime
-        .run_init_phase_for(&runtime.group(false))
+        .run_init_phase_for(&runtime.group(false), &super::WiringPlan::default())
         .await
         .unwrap();
     runtime
@@ -2268,7 +2421,7 @@ async fn a_local_legacy_registry_does_not_hide_a_child_publication_cycle() {
         }
     }
     static REMOTE: GtsPublicationDescriptor = GtsPublicationDescriptor {
-        wire: |_, _, _| Ok(crate::discovery::WireOutcome::Remote),
+        wire: |_, _| Ok(crate::discovery::WireOutcome::Remote),
         ..PUB_A
     };
     let mut builder = RegistryBuilder::default();

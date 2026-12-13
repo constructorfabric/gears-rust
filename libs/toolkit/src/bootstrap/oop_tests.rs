@@ -1225,8 +1225,7 @@ mod publication_config_tests {
     )]
     fn unused_wire(
         _: &crate::ClientHub,
-        _: std::sync::Arc<dyn crate::discovery::EndpointResolver>,
-        _: toolkit_contract::wiring::ClientTuning,
+        _: crate::discovery::WireInput,
     ) -> anyhow::Result<crate::discovery::WireOutcome> {
         anyhow::bail!("not used")
     }

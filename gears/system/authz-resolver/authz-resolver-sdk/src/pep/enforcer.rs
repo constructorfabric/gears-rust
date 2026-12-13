@@ -439,11 +439,10 @@ pub struct PolicyEnforcer {
 /// How the enforcer obtains its `AuthZResolverApi` client.
 ///
 /// - `Eager` — a concrete client supplied up front (in-process, tests).
-/// - `Lazy` — resolved from the `ClientHub` at call time. This is what makes a
-///   PEP work out-of-process: the consumed client (registered by the runtime's
-///   proxy-wiring phase, which runs *after* gear `init`) is not available when
-///   the gear builds its services, but it *is* available by the time a request
-///   is served.
+/// - `Lazy` — resolved from the `ClientHub` at call time. The runtime wires a
+///   consumed client right before the gear's `init`, but a gear built without
+///   `#[toolkit::consumes]` (or a client registered later) is still found by
+///   the time a request is served.
 #[derive(Clone)]
 enum AuthzSource {
     Eager(Arc<dyn AuthZResolverApi>),
@@ -465,9 +464,10 @@ impl PolicyEnforcer {
     ///
     /// Use this in gears that consume the contract via
     /// `#[toolkit::consumes(contract = AuthZResolverApi, from = "authz-resolver")]`:
-    /// the client is wired by the proxy-wiring phase after `init`, so eager
-    /// resolution in `init` would fail. Works transparently in-process too (the
-    /// local provider registers the same `dyn AuthZResolverApi`).
+    /// the runtime wires the client right before `init`, and resolving it per
+    /// call also covers a client registered after the enforcer is built. Works
+    /// transparently in-process too (the local provider registers the same
+    /// `dyn AuthZResolverApi`).
     #[must_use]
     pub fn from_hub(hub: Arc<ClientHub>) -> Self {
         Self {

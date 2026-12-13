@@ -87,8 +87,8 @@ impl TenantResolverClient for UnusedTenantResolver {
     }
 }
 
-/// `AuthZ` is a consumed contract, wired after `init` (locally or remotely), so
-/// `init` must not look it up.
+/// `AuthZ` is a consumed contract the enforcer looks up in the hub per call, so
+/// `init` must not need it.
 #[tokio::test]
 async fn init_does_not_need_authz_in_the_hub() {
     let dsn = format!(

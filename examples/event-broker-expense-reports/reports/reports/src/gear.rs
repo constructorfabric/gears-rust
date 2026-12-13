@@ -258,8 +258,8 @@ impl Gear for ReportsGear {
             self.broker
                 .set(ApiBroker(broker))
                 .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
-            // The PDP client is wired after `init`, so the enforcer finds it
-            // in the hub at each call.
+            // The PDP client is wired right before `init`; a remote one resolves
+            // its provider per call. The enforcer finds it in the hub at each call.
             let enforcer = PolicyEnforcer::from_hub(ctx.client_hub());
             let db = DBProvider::new(ctx.db_required()?.db());
             self.reads

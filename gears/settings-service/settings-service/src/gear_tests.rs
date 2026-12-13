@@ -406,8 +406,7 @@ fn fixture_backend(
 
 fn fixture_wire(
     _: &ClientHub,
-    _: Arc<dyn toolkit::discovery::EndpointResolver>,
-    _: toolkit::contract_support::wiring::ClientTuning,
+    _: toolkit::discovery::WireInput,
 ) -> anyhow::Result<toolkit::discovery::WireOutcome> {
     anyhow::bail!("the fixture wires no registry client")
 }

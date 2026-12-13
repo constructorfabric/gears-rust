@@ -486,8 +486,8 @@ async fn init_claims_the_client_and_start_makes_it_answer() {
     // are asserted separately below because they answer different questions.
     // **`init` registering the client is what keeps a cluster-hosting process from
     // wiring a remote client to its own socket**: cluster-sdk's
-    // `ConsumerRegistration` is replayed in the proxy-wiring phase, which sits
-    // between `init` and `start`, so a client that only arrived with `start` would
+    // `ConsumerRegistration` is replayed right after cluster's `init`, before
+    // `start`, so a client that only arrived with `start` would
     // arrive too late for the local-wins check (DESIGN section 4.9.3 step 1).
     let hub = Arc::new(ClientHub::default());
     let ctx = ctx_with_default_profile(&hub);

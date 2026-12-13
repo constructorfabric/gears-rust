@@ -51,8 +51,7 @@ anonymous routes during application preparation. Tenant operations become availa
 once application routes and tenant authentication are installed.
 
 The legacy registry also uses the temporary
-`legacy_finalize_after_application_init` hook, after application `init` and client
-wiring. It will be removed with the legacy in-memory ready mode.
+`legacy_finalize_after_application_init` hook, after application `init`. It will be removed with the legacy in-memory ready mode.
 
 ## The lifecycle
 
@@ -62,9 +61,9 @@ other gear) follows. Each group runs the same ordered phases, every gear's hooks
 dependency order:
 
 ```text
-system gear group:      pre_init → DB migration → init → client wiring → post_init → gRPC → start
-application gear group: pre_init → DB migration → GTS publication (admission barrier) → init
-                        → client wiring → post_init → REST/gRPC → start
+system gear group:      pre_init → DB migration → (client wiring → init per gear) → post_init → gRPC → start
+application gear group: pre_init → DB migration → GTS publication (admission barrier)
+                        → (client wiring → init per gear) → post_init → REST/gRPC → start
                         → OoP spawn → wait for cancellation → stop (application gear group, then system gear group)
 ```
 
@@ -73,10 +72,11 @@ application gear group: pre_init → DB migration → GTS publication (admission
 - **GTS publication** — the GTS types and instances application gears declare with `gts_publication(...)`
   are published concurrently and admitted before any application `init`.
 - **`init`** — build the gear's own services and register its own SDK implementation in the
-  `ClientHub`. Ordinary consumed clients are wired only after every `init` of the group, so
-  keep handles for lazy use (or resolve them in `post_init`) rather than calling another gear.
+  `ClientHub`. A gear's consumed clients are wired right before its `init`: a co-located
+  provider started first and its local client is there, a remote provider is a resolving
+  proxy. Keep handles for later use rather than calling another gear in `init`.
 - **`post_init`** — optional hook of any gear; a **barrier** within its group: it begins only
-  after every `init` of the group completed and its consumed clients are wired.
+  after every `init` of the group completed.
 - **REST / gRPC wiring** — routes and gRPC services are registered. The API Gateway
   serves probes and system platform routes during preparation, then the full
   authenticated API on the same listener after application initialization.
