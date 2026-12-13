@@ -3,7 +3,7 @@
 
 # Feature: Integration Read Port & Dual Authentication Modes
 
-- [ ] `p1` - **ID**: `cpt-cf-resource-group-featstatus-integration-auth`
+- [x] `p1` - **ID**: `cpt-cf-resource-group-featstatus-integration-auth`
 
 - [x] `p1` - `cpt-cf-resource-group-feature-integration-auth`
 
