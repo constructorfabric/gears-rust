@@ -294,6 +294,49 @@ The OpenTelemetry-to-Prometheus translation (for example the collector's
 
 ---
 
+## Inbound HTTP requests
+
+The `api-gateway` (every in-process gear) and the HTTP server of an
+out-of-process gear install the same ingress stack from
+`toolkit-http-middleware` (`ObservabilityLayers`). Each request then gets:
+
+- an **`x-request-id`**: kept when the caller sent one acceptable value (1 to 128
+  bytes of `[A-Za-z0-9._:-]`), otherwise minted: a missing, over-long, empty,
+  repeated or non-conforming (including non-ASCII) inbound id is replaced. The id
+  is echoed on the response, recorded as `request_id` on the `http_request` span,
+  and forwarded by outbound `toolkit-http` calls. The gateway's reverse proxy
+  passes the edge id on, so the gateway and the gear log the same id, one record
+  each;
+- one **access log** record, target `access_log`, emitted when the response body
+  has been sent: `request_id`, `method`, `uri` (query values redacted),
+  `remote_addr`, `remote_addr_ip`, `remote_addr_port`, `content_length`,
+  `user_agent` (first 256 bytes), `status`, `bytes_sent`, `duration_ms`,
+  `duration` (µs), `pid`. It carries the request's trace context, so the
+  log-correlation formatter splices the request's `trace_id`;
+- **HTTP server metrics**: `http.server.request.duration` (histogram, seconds)
+  and `http.server.active_requests`, with `http.request.method`, `http.route`
+  (the route template, or `unmatched`) and `http.response.status_code`. The
+  instrumentation scope is the serving gear's name (`api-gateway`, or the
+  out-of-process gear), so the exported scope name tells processes apart. The
+  gateway's `metrics.prefix` setting prefixes its instrument names; an
+  out-of-process gear uses the plain names.
+
+The stack sits outside the body limit, the request deadline, authentication and
+canonical-error rendering, so `413`, `504` and auth rejections are logged and
+counted with their request id. On an out-of-process gear:
+
+- the drain `503` and, while only the platform-plane routes are published during
+  start-up, the `503` for a tenant route are answered inside the stack: logged
+  and counted;
+- the health probes (`/healthz`, `/readyz`, `/health`, the `OpenAPI` document)
+  and the `503 starting` the server answers before any gear route is published
+  are outside it: not logged or counted.
+
+On the gateway, probes served on the main listener (`health.serve: main` or
+`both`) pass through the stack like any other route.
+
+---
+
 ## Cargo features
 
 The toolkit enables `otel` by default, so telemetry bootstrap is always present.
@@ -309,6 +352,12 @@ toolkit-contract = { workspace = true, features = ["otel"] }  # generated client
 Without `toolkit-http/otel` the `with_otel()` method does not exist and the
 build fails; without `toolkit-contract/otel` generated clients compile fine but
 drop out of the trace.
+
+The inbound HTTP server metrics are behind `toolkit-http-middleware/otel`. The
+toolkit's `otel` feature turns it on for the out-of-process server (with
+`bootstrap`), and the `api-gateway` enables it itself. Without it the request id
+and the access log still work, but no `http.server.*` metrics are recorded and a
+record emitted after a client disconnect carries no trace ids.
 
 ---
 

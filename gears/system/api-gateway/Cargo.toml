@@ -21,7 +21,8 @@ workspace = true
 [dependencies]
 toolkit = { workspace = true }
 toolkit-http = { workspace = true }
-toolkit-http-middleware = { workspace = true }
+# Shared ingress stack; `otel` adds the HTTP server metrics.
+toolkit-http-middleware = { workspace = true, features = ["otel"] }
 toolkit-gateway = { workspace = true }
 toolkit-security = { workspace = true, features = ["internal-auth-cache"] }
 toolkit-k8s-auth = { workspace = true, optional = true }
@@ -47,7 +48,6 @@ parking_lot = { workspace = true }
 
 dashmap = { workspace = true }
 arc-swap = { workspace = true }
-nanoid = { workspace = true }
 
 axum = { workspace = true }
 tower = { workspace = true }
@@ -61,7 +61,6 @@ chrono = { workspace = true }
 
 utoipa = { workspace = true }
 http = { workspace = true }
-http-body = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true }
 rust-embed = { workspace = true }

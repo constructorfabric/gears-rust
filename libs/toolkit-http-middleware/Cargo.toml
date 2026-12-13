@@ -6,7 +6,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "ToolKit server-side HTTP middleware (two-plane auth) and request extractors"
+description = "ToolKit server-side HTTP middleware (two-plane auth, request id, access log, HTTP metrics) and request extractors"
 readme = "README.md"
 keywords = ["constructorfabric", "cf-gears", "cf-gears-toolkit"]
 categories = ["web-programming"]
@@ -18,6 +18,13 @@ name = "toolkit_http_middleware"
 [lints]
 workspace = true
 
+[features]
+default = []
+# OpenTelemetry HTTP server metrics (`HttpMetrics`, `http_metrics_middleware`)
+# and the access log's trace-context re-attachment on the client-disconnect
+# path. Without it the stack still sets the request id and writes the access log.
+otel = ["dep:opentelemetry"]
+
 [dependencies]
 # SecurityContext + authenticator traits (transport-agnostic). Owns
 # `SecurityContext`, the `BearerAuthenticator` / `InternalAuthenticator` traits,
@@ -27,13 +34,24 @@ toolkit-security = { workspace = true }
 # `axum` feature provides `IntoResponse for CanonicalError` (problem+json).
 toolkit-canonical-errors = { workspace = true, features = ["axum"] }
 
+# `x-request-id` extract and task-local carrier, shared with `toolkit-http`.
+toolkit-trace-context = { workspace = true }
+
 axum = { workspace = true }
+bytes = { workspace = true }
 http = { workspace = true }
+http-body = { workspace = true }
+nanoid = { workspace = true }
 secrecy = { workspace = true }
 thiserror = { workspace = true }
+# `SetRequestIdLayer` / `PropagateRequestIdLayer`.
+tower-http = { workspace = true }
 tracing = { workspace = true }
+opentelemetry = { workspace = true, optional = true }
 
 [dev-dependencies]
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+tracing-subscriber = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 uuid = { workspace = true }
