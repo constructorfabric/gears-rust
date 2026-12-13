@@ -134,6 +134,29 @@ pub fn configured_tunings(
     Ok(tunings)
 }
 
+/// Check every client that the `clients` sections of `gears` configure
+/// against the process TLS settings (ADR-0013): a named bundle exists and,
+/// under `native`, has a `ca`, and `require_tls` is not `false`. Run at
+/// start-up for the gears linked into the binary, before any is wired; gears
+/// of other binaries in a shared config are not checked.
+///
+/// # Errors
+/// A section is malformed, or a client breaks a rule; the message names the
+/// config path.
+pub fn check_client_tls<'a>(
+    cfg: &dyn ConfigProvider,
+    gears: impl IntoIterator<Item = &'a str>,
+    tls: &toolkit_contract::runtime::tls::ClientTlsContext,
+) -> anyhow::Result<()> {
+    for gear in gears {
+        for (path, tuning) in configured_tunings(cfg, gear)? {
+            tls.check_client(tuning.tls_bundle_name(), tuning.require_tls)
+                .map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// The gear's `clients` object, with its own keys and `defaults` checked.
 fn section<'a>(
     cfg: &'a dyn ConfigProvider,

@@ -264,6 +264,13 @@ async fn publish_gts(
     let registry = crate::registry::GearRegistry::discover_and_build()?;
     validate_deployment_configuration(&registry, config)?;
     let process_tls = super::tls::load_process_tls(config)?;
+    process_tls.check_clients(
+        config,
+        registry
+            .gears()
+            .iter()
+            .map(crate::registry::GearEntry::name),
+    )?;
     process_tls.spawn_reloaders(cancel);
     let internal_auth = platform_credential(config)?;
     let provider = toolkit_contract::runtime::platform_credential::build_internal_token_provider(

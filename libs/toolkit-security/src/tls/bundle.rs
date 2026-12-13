@@ -230,8 +230,12 @@ pub enum ReloadOutcome {
 struct ReloadState {
     /// Content of the files in use.
     current: Files,
-    /// Content that last failed, so it is logged and counted once.
-    failed: Option<Files>,
+    /// The last failure: the content that failed (`None` when a file could
+    /// not be read) and the error message. Only for logging and counting a
+    /// failure once; content that differs from `current` is validated again
+    /// on every poll, so a failure that depends on time (a leaf that is not
+    /// valid yet) clears by itself.
+    last_failure: Option<(Option<Files>, String)>,
 }
 
 /// A loaded, reloadable bundle. Share it as `Arc<TlsBundle>`.
@@ -291,7 +295,7 @@ impl TlsBundle {
             material: RwLock::new(Arc::new(material)),
             reload: Mutex::new(ReloadState {
                 current: files,
-                failed: None,
+                last_failure: None,
             }),
             reload_failures: AtomicU64::new(0),
         }))
@@ -335,8 +339,10 @@ impl TlsBundle {
         Arc::clone(&self.material.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// How many reloads failed since the bundle was loaded. Content that keeps
-    /// failing is counted once.
+    /// How many reloads failed since the bundle was loaded, plus failures
+    /// reported by consumers with [`Self::record_failure`]. A failure that
+    /// repeats on every poll (the same content with the same error, or the
+    /// same unreadable file) is counted, and logged at error level, once.
     #[must_use]
     pub fn reload_failures(&self) -> u64 {
         self.reload_failures.load(Ordering::Relaxed)
@@ -355,11 +361,16 @@ impl TlsBundle {
             Err(err) => return self.fail(None, err),
         };
         {
-            let state = self.reload.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.current == files || state.failed.as_ref() == Some(&files) {
+            let mut state = self.reload.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.current == files {
+                // Back to the content in use: a later failure is news again.
+                state.last_failure = None;
                 return ReloadOutcome::Unchanged;
             }
         }
+        // Content that differs from the material in use is validated on every
+        // poll, also when it failed before: whether a leaf is valid depends on
+        // `now`.
         let generation = self.current().generation + 1;
         match validate(
             &self.name,
@@ -376,7 +387,7 @@ impl TlsBundle {
                     .unwrap_or_else(PoisonError::into_inner) = Arc::new(material);
                 let mut state = self.reload.lock().unwrap_or_else(PoisonError::into_inner);
                 state.current = files;
-                state.failed = None;
+                state.last_failure = None;
                 tracing::info!(bundle = %self.name, generation, "TLS bundle reloaded");
                 ReloadOutcome::Reloaded { generation }
             }
@@ -385,19 +396,35 @@ impl TlsBundle {
     }
 
     fn fail(&self, files: Option<Files>, err: TlsBundleError) -> ReloadOutcome {
-        if let Some(files) = files {
-            self.reload
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .failed = Some(files);
+        let failure = (files, err.to_string());
+        let repeated = {
+            let mut state = self.reload.lock().unwrap_or_else(PoisonError::into_inner);
+            let repeated = state.last_failure.as_ref() == Some(&failure);
+            state.last_failure = Some(failure);
+            repeated
+        };
+        if repeated {
+            tracing::debug!(
+                bundle = %self.name,
+                error = %err,
+                "TLS bundle reload still failing; keeping the previous material"
+            );
+        } else {
+            self.reload_failures.fetch_add(1, Ordering::Relaxed);
+            tracing::error!(
+                bundle = %self.name,
+                error = %err,
+                "TLS bundle reload failed; keeping the previous material"
+            );
         }
-        self.reload_failures.fetch_add(1, Ordering::Relaxed);
-        tracing::error!(
-            bundle = %self.name,
-            error = %err,
-            "TLS bundle reload failed; keeping the previous material"
-        );
         ReloadOutcome::Failed(err)
+    }
+
+    /// Count a failure to apply this bundle's current material that a
+    /// consumer met after the reload (for example a TLS client that could
+    /// not build its config from it). The consumer logs the reason.
+    pub fn record_failure(&self) {
+        self.reload_failures.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Poll the files every `reload_interval` until `shutdown` completes. A
@@ -520,17 +547,12 @@ fn validate(
         // The parse error is produced from key bytes: never interpolate it.
         let key_der = PrivateKeyDer::from_pem_slice(key_pem)
             .map_err(|_| key_err("not a PEM private key (PKCS#8, PKCS#1 or SEC1)"))?;
+        // The provider's error describes the key type, never its bytes.
         let signing_key = provider
             .key_provider
             .load_private_key(key_der)
-            .map_err(|_| {
-                key_err("the TLS provider refuses this private key (unsupported type or size)")
-            })?;
-        if !key_matches(&chain, &signing_key, leaf, provider) {
-            return Err(key_err(
-                "the private key does not match the leaf certificate",
-            ));
-        }
+            .map_err(|e| key_err(&format!("the TLS provider refuses this private key: {e}")))?;
+        key_matches(&chain, &signing_key, leaf, provider).map_err(|reason| key_err(&reason))?;
         identity = Some(Arc::new(CertifiedKey::new(chain, signing_key)));
     }
 
@@ -551,13 +573,63 @@ fn validate(
             (None, Arc::from(Vec::new()))
         };
 
-    Ok(TlsMaterial {
+    let material = TlsMaterial {
         generation,
         identity,
         trust,
         trust_certificates,
         leaf_not_after,
-    })
+    };
+    check_client_config(&material, spec.min_version, provider).map_err(|reason| {
+        TlsBundleError::Config {
+            bundle: name.to_owned(),
+            reason,
+        }
+    })?;
+    Ok(material)
+}
+
+/// A TLS client config can be built from `material` with the provider, so
+/// material that a client could not use is never published. Client-specific
+/// hardening (the FIPS checks of `toolkit-http`) does not depend on the
+/// material and is applied by the client.
+fn check_client_config(
+    material: &TlsMaterial,
+    min_version: TlsMinVersion,
+    provider: &CryptoProvider,
+) -> Result<(), String> {
+    #[derive(Debug)]
+    struct Fixed(Arc<CertifiedKey>);
+    impl rustls::client::ResolvesClientCert for Fixed {
+        fn resolve(
+            &self,
+            _root_hint_subjects: &[&[u8]],
+            _sigschemes: &[rustls::SignatureScheme],
+        ) -> Option<Arc<CertifiedKey>> {
+            Some(Arc::clone(&self.0))
+        }
+        fn has_certs(&self) -> bool {
+            true
+        }
+    }
+
+    let versions: &[&'static rustls::SupportedProtocolVersion] = match min_version {
+        TlsMinVersion::Tls12 => &[&rustls::version::TLS13, &rustls::version::TLS12],
+        TlsMinVersion::Tls13 => &[&rustls::version::TLS13],
+    };
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider.clone()))
+        .with_protocol_versions(versions)
+        .map_err(|e| format!("the TLS provider cannot build a client config: {e}"))?
+        .with_root_certificates(
+            material
+                .trust()
+                .map_or_else(RootCertStore::empty, |trust| trust.as_ref().clone()),
+        );
+    drop(match material.identity() {
+        Some(key) => builder.with_client_cert_resolver(Arc::new(Fixed(Arc::clone(key)))),
+        None => builder.with_no_client_auth(),
+    });
+    Ok(())
 }
 
 fn parse_certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, String> {
@@ -617,48 +689,74 @@ fn unix_seconds(time: SystemTime) -> String {
 /// provider that cannot (the macOS corecrypto FIPS provider, for one) gets a
 /// proof of possession instead: a signature by the key, verified against the
 /// leaf's public key with the provider's own verification algorithms.
+///
+/// # Errors
+/// Why the key is refused. The messages come from certificate parsing, the
+/// provider or this function, never from key bytes.
 fn key_matches(
     chain: &[CertificateDer<'static>],
     key: &Arc<dyn SigningKey>,
     leaf: &x509::CertFields<'_>,
     provider: &CryptoProvider,
-) -> bool {
+) -> Result<(), String> {
     use rustls::{Error, InconsistentKeys};
 
     match CertifiedKey::new(chain.to_vec(), Arc::clone(key)).keys_match() {
-        Ok(()) => true,
+        Ok(()) => Ok(()),
         Err(Error::InconsistentKeys(InconsistentKeys::Unknown)) => {
             proves_possession(key.as_ref(), leaf, provider)
         }
-        Err(_) => false,
+        Err(Error::InconsistentKeys(InconsistentKeys::KeyMismatch)) => Err(KEY_MISMATCH.to_owned()),
+        Err(e) => Err(format!(
+            "cannot compare the private key with the leaf certificate: {e}"
+        )),
     }
 }
 
+const KEY_MISMATCH: &str = "the private key does not match the leaf certificate";
+
+/// Sign a fixed message with `key` and verify it against the leaf's public
+/// key.
+///
+/// # Errors
+/// Why possession is not proven: no common signature scheme, signing failed,
+/// the key type does not fit the leaf's key algorithm, or the signature does
+/// not verify (a different key).
 fn proves_possession(
     key: &dyn SigningKey,
     leaf: &x509::CertFields<'_>,
     provider: &CryptoProvider,
-) -> bool {
+) -> Result<(), String> {
     const MESSAGE: &[u8] = b"cf-gears TLS bundle key check";
     let mapping = provider.signature_verification_algorithms.mapping;
     let schemes: Vec<_> = mapping.iter().map(|(scheme, _)| *scheme).collect();
-    let Some(signer) = key.choose_scheme(&schemes) else {
-        return false;
-    };
-    let Ok(signature) = signer.sign(MESSAGE) else {
-        return false;
-    };
+    let signer = key.choose_scheme(&schemes).ok_or_else(|| {
+        "the private key supports no signature scheme the TLS provider can verify".to_owned()
+    })?;
+    let signature = signer
+        .sign(MESSAGE)
+        .map_err(|e| format!("signing with the private key failed: {e}"))?;
     let scheme = signer.scheme();
-    mapping
+    let mut candidates = mapping
         .iter()
         .filter(|(s, _)| *s == scheme)
         .flat_map(|(_, algs)| algs.iter())
-        .any(|alg| {
-            alg.public_key_alg_id().as_ref() == leaf.spki_algorithm
-                && alg
-                    .verify_signature(leaf.spki_key, MESSAGE, &signature)
-                    .is_ok()
-        })
+        .filter(|alg| alg.public_key_alg_id().as_ref() == leaf.spki_algorithm)
+        .peekable();
+    if candidates.peek().is_none() {
+        return Err(format!(
+            "{KEY_MISMATCH}: the key signs with {scheme:?}, which does not fit the leaf's \
+             public key algorithm"
+        ));
+    }
+    if candidates.any(|alg| {
+        alg.verify_signature(leaf.spki_key, MESSAGE, &signature)
+            .is_ok()
+    }) {
+        Ok(())
+    } else {
+        Err(KEY_MISMATCH.to_owned())
+    }
 }
 
 #[cfg(test)]

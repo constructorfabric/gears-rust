@@ -1,6 +1,6 @@
 //! A client with a reloadable TLS bundle (ADR-0013) against real rustls
-//! servers: private CA trust, the client certificate for mTLS, a reload to
-//! another CA, and plaintext only to a loopback IP literal.
+//! servers: private CA trust, the client certificate for mTLS, reloads of
+//! trust and identity, and plaintext only to a loopback IP literal.
 
 #[cfg(test)]
 #[allow(dead_code, reason = "shared fixtures; this suite uses part of them")]
@@ -66,6 +66,47 @@ mod tests {
             );
             (spec, client_ca.der().clone())
         }
+    }
+
+    /// A client CA, and PEM certificate/key pairs it issues.
+    struct ClientCa {
+        issuer: CertifiedIssuer<'static, KeyPair>,
+    }
+
+    impl ClientCa {
+        fn new() -> Self {
+            let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            Self {
+                issuer: CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap(),
+            }
+        }
+
+        fn der(&self) -> CertificateDer<'static> {
+            self.issuer.der().clone()
+        }
+
+        /// Write a fresh client identity and `ca_pem` as the bundle's files.
+        fn write_bundle(&self, files: &BundleFiles, ca_pem: &str) -> TlsBundleSpec {
+            let key = KeyPair::generate().unwrap();
+            let cert = CertificateParams::new(vec!["worker".to_owned()])
+                .unwrap()
+                .signed_by(&key, &self.issuer)
+                .unwrap();
+            TlsBundleSpec::new(
+                Some(files.write("tls.crt", &cert.pem())),
+                Some(files.write("tls.key", &key.serialize_pem())),
+                Some(files.write("ca.crt", ca_pem)),
+            )
+        }
+    }
+
+    fn reload(bundle: &TlsBundle) {
+        let outcome = bundle.reload_if_changed(SystemTime::now());
+        assert!(
+            matches!(outcome, ReloadOutcome::Reloaded { .. }),
+            "{outcome:?}"
+        );
     }
 
     fn load(spec: TlsBundleSpec) -> Arc<TlsBundle> {
@@ -227,6 +268,99 @@ mod tests {
         ));
         assert_eq!(get_text(&client, &url).await.unwrap(), "tls-ok");
         assert_eq!(bundle.reload_failures(), 1);
+    }
+
+    /// Trust and identity rotate against the same host: each new connection
+    /// after a reload uses the new `ca` and the new client certificate.
+    #[tokio::test]
+    async fn rotation_against_the_same_host() {
+        let server = private_pki("server");
+        let foreign = private_pki("foreign");
+        let trusted_clients = ClientCa::new();
+        let other_clients = ClientCa::new();
+        let (addr, client_certs) =
+            spawn_tls_server_with(server.acceptor_requiring(trusted_clients.der())).await;
+        let url = format!("https://localhost:{}/", addr.port());
+        let files = BundleFiles::new();
+
+        // Generation 1: a trusted identity, but the wrong CA for the server.
+        let bundle = load(trusted_clients.write_bundle(&files, &foreign.ca_pem));
+        let client = client(&bundle);
+        let err = get_text(&client, &url)
+            .await
+            .expect_err("server CA not trusted");
+        assert!(is_unknown_issuer(&err), "{err:?}");
+
+        // Generation 2: the server's CA. Same client, same host.
+        trusted_clients.write_bundle(&files, &server.ca_pem);
+        reload(&bundle);
+        assert_eq!(get_text(&client, &url).await.unwrap(), "tls-ok");
+        assert_eq!(client_certs.load(Ordering::SeqCst), 1);
+
+        // Generation 3: an identity the server does not trust.
+        other_clients.write_bundle(&files, &server.ca_pem);
+        reload(&bundle);
+        assert!(get_text(&client, &url).await.is_err());
+
+        // Generation 4: a fresh trusted identity again.
+        trusted_clients.write_bundle(&files, &server.ca_pem);
+        reload(&bundle);
+        assert_eq!(get_text(&client, &url).await.unwrap(), "tls-ok");
+        assert_eq!(client_certs.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_server_requiring_a_client_certificate_refuses_a_client_without_one() {
+        let server = private_pki("server");
+        let files = BundleFiles::new();
+        let bundle = load(files.trust(&server.ca_pem));
+        let (addr, client_certs) =
+            spawn_tls_server_with(server.acceptor_requiring(ClientCa::new().der())).await;
+        let url = format!("https://localhost:{}/", addr.port());
+        assert!(get_text(&client(&bundle), &url).await.is_err());
+        assert_eq!(client_certs.load(Ordering::SeqCst), 0);
+    }
+
+    /// A plaintext server on 127.0.0.1 that redirects to `location`.
+    async fn spawn_redirecting_server(location: String) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let location = location.clone();
+                tokio::spawn(async move {
+                    if common::read_head(&mut tcp).await.is_some() {
+                        let response = format!(
+                            "HTTP/1.1 302 Found\r\nlocation: {location}\r\ncontent-length: \
+                             0\r\nconnection: close\r\n\r\n"
+                        );
+                        drop(tcp.write_all(response.as_bytes()).await);
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// The loopback exemption covers the dialled address of every hop: a
+    /// redirect from a loopback literal to a plaintext host name is refused,
+    /// and the target receives nothing.
+    #[tokio::test]
+    async fn a_redirect_from_loopback_to_a_plaintext_host_name_is_refused() {
+        install_crypto_provider();
+        let target = spawn_plain_server().await;
+        let start = spawn_redirecting_server(format!("http://localhost:{}/", target.port())).await;
+        let client = HttpClientBuilder::new()
+            .retry(None)
+            .transport(TransportSecurity::TlsOnlyExceptLoopback)
+            .redirect(toolkit_http::RedirectConfig::for_testing())
+            .build()
+            .unwrap();
+        let err = get_text(&client, &format!("http://127.0.0.1:{}/", start.port()))
+            .await
+            .expect_err("the redirect target is a plaintext host name");
+        let text = format!("{err:?} {err}");
+        assert!(text.contains("loopback IP literal"), "{text}");
     }
 
     /// A plaintext server answering `200 plain-ok`.

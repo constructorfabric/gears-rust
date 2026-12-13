@@ -286,16 +286,9 @@ fn proof_of_possession_tells_matching_keys_apart() {
             .load_private_key(PrivateKeyDer::from_pem_slice(pem.as_bytes()).unwrap())
             .unwrap()
     };
-    assert!(proves_possession(
-        load_key(&leaf.key_pem).as_ref(),
-        &fields,
-        &provider
-    ));
-    assert!(!proves_possession(
-        load_key(&other.key_pem).as_ref(),
-        &fields,
-        &provider
-    ));
+    assert!(proves_possession(load_key(&leaf.key_pem).as_ref(), &fields, &provider).is_ok());
+    let err = proves_possession(load_key(&other.key_pem).as_ref(), &fields, &provider).unwrap_err();
+    assert!(err.contains("does not match"), "{err}");
 }
 
 #[test]
@@ -340,10 +333,10 @@ fn failed_reload_keeps_the_previous_material_and_counts_once() {
     assert_eq!(bundle.current().generation(), 1);
     assert_eq!(bundle.reload_failures(), 1);
 
-    // The same broken content is not counted again.
+    // The same broken content is validated again but not counted again.
     assert!(matches!(
         bundle.reload_if_changed(SystemTime::now()),
-        ReloadOutcome::Unchanged
+        ReloadOutcome::Failed(_)
     ));
     assert_eq!(bundle.reload_failures(), 1);
 
@@ -371,6 +364,67 @@ fn failed_reload_of_a_removed_file_keeps_serving() {
         ReloadOutcome::Failed(TlsBundleError::Read { .. })
     ));
     assert!(bundle.current().trust().is_some());
+    assert_eq!(bundle.reload_failures(), 1);
+    // A file that stays missing is counted once.
+    assert!(matches!(
+        bundle.reload_if_changed(SystemTime::now()),
+        ReloadOutcome::Failed(TlsBundleError::Read { .. })
+    ));
+    assert_eq!(bundle.reload_failures(), 1);
+    // Once it is back (unchanged), a new failure counts again.
+    files.write("ca.crt", &ca.pem());
+    assert!(matches!(
+        bundle.reload_if_changed(SystemTime::now()),
+        ReloadOutcome::Unchanged
+    ));
+    std::fs::remove_file(files.path("ca.crt")).unwrap();
+    bundle.reload_if_changed(SystemTime::now());
+    assert_eq!(bundle.reload_failures(), 2);
+}
+
+/// A renewal staged before its `notBefore` (or seen under clock skew) fails
+/// while it is not valid yet, and is picked up by the first poll after it
+/// becomes valid, although the file content never changes.
+#[test]
+fn a_renewal_that_is_not_valid_yet_is_picked_up_once_valid() {
+    let ca = Ca::new("a");
+    let files = Files::new();
+    let bundle = load(files.bundle(&ca.leaf(), &ca.pem())).unwrap();
+    let renewal = ca.leaf_with(|p| {
+        p.not_before = date_time_ymd(2090, 1, 1);
+        p.not_after = date_time_ymd(2100, 1, 1);
+    });
+    files.bundle(&renewal, &ca.pem());
+    let before_valid = SystemTime::UNIX_EPOCH + Duration::from_hours(119 * 365 * 24);
+    let outcome = bundle.reload_if_changed(before_valid);
+    assert!(
+        matches!(&outcome, ReloadOutcome::Failed(e) if e.to_string().contains("not valid yet")),
+        "{outcome:?}"
+    );
+    assert!(matches!(
+        bundle.reload_if_changed(before_valid),
+        ReloadOutcome::Failed(_)
+    ));
+    assert_eq!(bundle.reload_failures(), 1);
+    assert_eq!(bundle.current().generation(), 1);
+
+    let once_valid = SystemTime::UNIX_EPOCH + Duration::from_hours(121 * 365 * 24);
+    assert!(matches!(
+        bundle.reload_if_changed(once_valid),
+        ReloadOutcome::Reloaded { generation: 2 }
+    ));
+    assert_eq!(
+        leaf_der(&bundle.current()),
+        parse_certificates(renewal.cert_pem.as_bytes()).unwrap()[0].to_vec()
+    );
+}
+
+#[test]
+fn a_consumer_failure_is_counted() {
+    let ca = Ca::new("a");
+    let files = Files::new();
+    let bundle = load(files.bundle(&ca.leaf(), &ca.pem())).unwrap();
+    bundle.record_failure();
     assert_eq!(bundle.reload_failures(), 1);
 }
 

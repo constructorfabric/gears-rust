@@ -53,9 +53,18 @@ fn parse(yaml: &str) -> Result<AppConfig, serde_saphyr::Error> {
     serde_saphyr::from_str(&format!("server:\n  home_dir: /tmp\n{yaml}"))
 }
 
+/// Load the settings and check the clients of the linked gear `orders`, as
+/// start-up does.
 fn load(yaml: &str) -> Result<ProcessTls> {
+    load_linked(yaml, &["orders"])
+}
+
+fn load_linked(yaml: &str, linked: &[&str]) -> Result<ProcessTls> {
     drop(toolkit_security::tls::configured_provider().install_default());
-    ProcessTls::load(&parse(yaml).unwrap())
+    let config = parse(yaml).unwrap();
+    let tls = ProcessTls::load(&config)?;
+    tls.check_clients(&config, linked.iter().copied())?;
+    Ok(tls)
 }
 
 fn err_of(yaml: &str) -> String {
@@ -237,6 +246,21 @@ fn mesh_needs_a_declared_mesh() {
 
     // Declared outside mesh: a warning, not an error.
     load("tls:\n  mesh: istio\n").unwrap();
+}
+
+/// A shared config may configure clients of gears another binary links:
+/// only the gears linked into this one are checked.
+#[test]
+fn clients_of_gears_not_linked_are_not_checked() {
+    let pki = Pki::new();
+    let yaml = format!(
+        "tls:\n{}gears:\n  orders:\n    clients:\n      consumes:\n        billing:\n          \
+         tls:\n            bundle: nope\n",
+        pki.bundles_yaml()
+    );
+    assert!(load_linked(&yaml, &["orders"]).is_err());
+    load_linked(&yaml, &["billing"]).unwrap();
+    load_linked(&yaml, &[]).unwrap();
 }
 
 #[test]

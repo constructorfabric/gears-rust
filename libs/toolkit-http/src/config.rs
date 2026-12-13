@@ -733,9 +733,14 @@ pub struct HttpClientConfig {
     /// [`TlsConfig::client_auth`] as well fails the build. The lowest TLS
     /// version is the stricter of the bundle's and [`TlsConfig::min_version`].
     /// Each new connection uses the bundle's current material, so a reload
-    /// applies to new connections without rebuilding the client; open
-    /// connections keep the material they were made with. An `https://` proxy
-    /// is still verified with `tls_roots` and `extra_root_certs`.
+    /// applies to new connections without rebuilding the client. Open
+    /// connections keep the material they were made with, pooled ones
+    /// included: an idle pooled connection is closed after
+    /// [`Self::pool_idle_timeout`] (hyper's 90 s when `None`), but one that is
+    /// reused without a pause that long keeps the old trust and identity
+    /// until either side closes it. The client sets no maximum connection
+    /// lifetime. An `https://` proxy is still verified with `tls_roots` and
+    /// `extra_root_certs`.
     pub tls_bundle: Option<Arc<toolkit_security::tls::TlsBundle>>,
 }
 

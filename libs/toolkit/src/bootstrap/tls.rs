@@ -21,15 +21,16 @@ pub struct ProcessTls {
 }
 
 impl ProcessTls {
-    /// Load every bundle of `config.tls` and check the settings: the mesh
-    /// declaration, the default client bundle, and every client configured
-    /// under `gears.*.clients` (bundle names exist; under `native`, no
-    /// `require_tls: false` and only bundles with `ca`).
+    /// Load every bundle of `config.tls` and check the process-wide settings:
+    /// the mesh declaration and the default client bundle. The clients under
+    /// `gears.<gear>.clients` are checked by [`Self::check_clients`], for the
+    /// gears linked into the binary only, once the runtime has discovered
+    /// them: a shared config may list gears of other binaries.
     ///
     /// # Errors
     /// A bundle does not load (unreadable, malformed, expired, key mismatch),
-    /// a name is undefined, or a client breaks a rule of the mode. The message
-    /// names the config path.
+    /// a name is undefined, or the default client bundle breaks a rule of the
+    /// mode. The message names the config path.
     pub fn load(config: &AppConfig) -> Result<Self> {
         let tls = &config.tls;
         check_mesh(tls)?;
@@ -54,7 +55,7 @@ impl ProcessTls {
             mode: tls.between_processes,
             context,
         };
-        loaded.check_clients(config)?;
+        loaded.check_default_client()?;
         if let Some(warning) = mesh_fips_warning(loaded.mode, cfg!(feature = "fips")) {
             tracing::warn!(mesh = tls.mesh.as_deref().unwrap_or_default(), "{warning}");
         }
@@ -67,26 +68,30 @@ impl ProcessTls {
         Ok(loaded)
     }
 
-    /// The `native` checks that need no client: a default client bundle with
+    /// The `native` check that needs no client: a default client bundle with
     /// `ca` exists, so every client wired without its own settings (through
-    /// the directory, or with default tuning) has one. Then the same rules
-    /// for every client the config lists.
-    fn check_clients(&self, config: &AppConfig) -> Result<()> {
+    /// the directory, or with default tuning) has one.
+    fn check_default_client(&self) -> Result<()> {
         if self.mode == BetweenProcesses::Native {
             self.context
                 .check_client(None, None)
                 .map_err(|e| anyhow::anyhow!("tls.client: {e}"))?;
         }
-        let mut gears: Vec<&String> = config.gears.keys().collect();
-        gears.sort();
-        for gear in gears {
-            for (path, tuning) in crate::clients_config::configured_tunings(config, gear)? {
-                self.context
-                    .check_client(tuning.tls_bundle_name(), tuning.require_tls)
-                    .map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
-            }
-        }
         Ok(())
+    }
+
+    /// Check every client configured under `gears.<gear>.clients` of `gears`
+    /// against these settings. See
+    /// [`check_client_tls`](crate::clients_config::check_client_tls).
+    ///
+    /// # Errors
+    /// The message names the config path of the first client that fails.
+    pub fn check_clients<'a>(
+        &self,
+        config: &dyn crate::config::ConfigProvider,
+        gears: impl IntoIterator<Item = &'a str>,
+    ) -> Result<()> {
+        crate::clients_config::check_client_tls(config, gears, &self.context)
     }
 
     /// Refuse `native` and `mesh` until every check of the mode exists

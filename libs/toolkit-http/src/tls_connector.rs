@@ -6,7 +6,10 @@
 //! ([`tls::build_client_config_with`]), so FIPS hardening applies to every
 //! reload. Each new connection takes the connector of the current generation:
 //! identity and trust always come from one snapshot. Open connections keep
-//! the config they were made with.
+//! the config they were made with, including idle pooled ones until the pool
+//! idle timeout closes them (see [`HttpClientConfig::tls_bundle`]).
+//!
+//! [`HttpClientConfig::tls_bundle`]: crate::HttpClientConfig::tls_bundle
 
 use std::future::Future;
 use std::pin::Pin;
@@ -50,8 +53,16 @@ struct BundleSource {
     min_version: TlsVersion,
     /// Trust for a bundle without `ca`; `None` when the bundle has one.
     fallback_roots: Option<rustls::RootCertStore>,
-    /// The connector of the generation in `.0`.
-    current: Mutex<(u64, Https)>,
+    current: Mutex<Current>,
+}
+
+/// The connector in use and the generation it was built from.
+struct Current {
+    generation: u64,
+    https: Https,
+    /// A newer generation whose config could not be built: logged and
+    /// counted once, retried on each new connection.
+    failed: Option<u64>,
 }
 
 impl TlsConnector {
@@ -97,7 +108,11 @@ impl TlsConnector {
                     allow_http,
                     min_version,
                     fallback_roots,
-                    current: Mutex::new((material.generation(), connector)),
+                    current: Mutex::new(Current {
+                        generation: material.generation(),
+                        https: connector,
+                        failed: None,
+                    }),
                 }),
             }),
         })
@@ -113,28 +128,41 @@ impl TlsConnector {
 
 impl BundleSource {
     /// The connector of the bundle's current generation, built on first use.
+    ///
+    /// If the config of a new generation cannot be built, new connections
+    /// keep the previous one; the failure is logged and counted on the bundle
+    /// once per generation, and the build is retried on each new connection
+    /// until it succeeds or a newer generation arrives. (The bundle checks
+    /// that a client config can be built before it publishes material, so
+    /// this takes a failure of client-specific hardening.)
     fn connector(&self) -> Https {
         let material = self.bundle.current();
-        // Each critical section is one assignment, so a poisoned lock still
-        // holds a usable connector.
+        let generation = material.generation();
+        // Each field is replaced whole, so a poisoned lock still holds a
+        // usable connector.
         let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
-        if current.0 != material.generation() {
+        if current.generation != generation {
             match bundle_config(&material, self.fallback_roots.as_ref(), self.min_version) {
                 Ok(config) => {
-                    current.1 = https(self.tcp.clone(), config, self.allow_http);
+                    current.https = https(self.tcp.clone(), config, self.allow_http);
+                    current.generation = generation;
+                    current.failed = None;
                 }
-                Err(err) => tracing::error!(
-                    bundle = self.bundle.name(),
-                    generation = material.generation(),
-                    error = %err,
-                    "cannot build a TLS client config for the reloaded bundle; \
-                     new connections keep the previous material"
-                ),
+                Err(err) if current.failed != Some(generation) => {
+                    current.failed = Some(generation);
+                    self.bundle.record_failure();
+                    tracing::error!(
+                        bundle = self.bundle.name(),
+                        generation,
+                        error = %err,
+                        "cannot build a TLS client config for the reloaded bundle; \
+                         new connections keep the previous material"
+                    );
+                }
+                Err(_) => {}
             }
-            // Either way, do not retry on every connection.
-            current.0 = material.generation();
         }
-        current.1.clone()
+        current.https.clone()
     }
 }
 

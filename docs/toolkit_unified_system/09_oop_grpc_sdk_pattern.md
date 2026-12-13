@@ -115,8 +115,13 @@ Start-up stops with an error naming the config path when:
 
 Every `reload_interval`, the bundle files are re-read. New material is checked like at start-up
 and swapped in whole, identity and trust together; new connections use it, open connections keep
-theirs. A failed reload keeps the previous material, logs an error naming the bundle and the file,
-and counts the failure (`toolkit.tls.bundle.reload_failures`, attribute `bundle`, with `otel`).
+theirs. Pooled connections count as open: an idle one closes after the client's pool idle timeout
+(90 s by default), but one reused without such a pause keeps the old material until either side
+closes it, since clients set no maximum connection lifetime. A failed reload keeps the previous
+material, logs an error naming the bundle and the file, and counts the failure
+(`toolkit.tls.bundle.reload_failures`, attribute `bundle`, with `otel`). A failure that repeats on
+every poll is logged and counted once, but the files are validated again on every poll, so a
+renewal staged before its `notBefore` is picked up once it becomes valid.
 
 Under `native`, a client still allows plaintext to a loopback IP literal (`127.0.0.0/8`, `::1`),
 a UDS or a named pipe. A host name gets no exemption, `localhost` included. Outside `native`, an

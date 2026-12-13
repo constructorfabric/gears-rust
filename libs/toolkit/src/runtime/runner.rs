@@ -290,6 +290,20 @@ fn build_host_runtime(opts: RunOptions) -> anyhow::Result<HostRuntime> {
     // 3. Discover gears.
     let registry = GearRegistry::discover_and_build()?;
 
+    // The clients of the linked gears against the process TLS settings
+    // (ADR-0013), before any gear starts or any client is wired.
+    if let Some(tls) = &opts.client_tls {
+        crate::clients_config::check_client_tls(
+            opts.gears_cfg.as_ref(),
+            registry
+                .gears()
+                .iter()
+                .map(crate::registry::GearEntry::name),
+            tls,
+        )
+        .map_err(|e| anyhow::anyhow!("TLS settings of gear clients: {e:#}"))?;
+    }
+
     // 4. Build shared `ClientHub` and inject pre-registered clients.
     let hub = Arc::new(ClientHub::default());
     for registration in opts.clients {
