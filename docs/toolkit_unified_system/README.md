@@ -31,6 +31,7 @@ This folder contains the ToolKit developer documentation, split by topic for foc
 | DB behavior testing & audit (rules with no exceptions, audit method; choices with a price in TRADEOFFS) | `14_db_behavior_testing.md` | `docs/arch/database/TRADEOFFS.md` |
 | Test strategy, coverage thresholds, test commands, CI jobs, fuzzing | `15_testing_and_ci.md` | |
 | HTTP client (TLS, retries, timeouts, concurrency, OTel tracing, auth hook) | | `docs/adrs/toolkit/0001-toolkit-hyper-tower-http-client.md` |
+| Observability (telemetry config, request id, access log, inbound HTTP metrics on the gateway and OoP servers) | | `docs/TRACING_SETUP.md` |
 | Client circuit breaker (`toolkit-resilience`, generated contract clients) | | `docs/adrs/toolkit/0005-toolkit-client-circuit-breaker.md` |
 | AuthN/AuthZ, PolicyEnforcer, PEP enforcement | `06_authn_authz_secure_orm.md` | `docs/arch/authorization/DESIGN.md` |
 | Authentication (inbound JWT/OIDC policies, outbound OAuth2 client-credentials) | | `docs/adrs/toolkit/0002-toolkit-auth-oauth2-client.md` |
