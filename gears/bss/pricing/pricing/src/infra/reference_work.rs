@@ -17,6 +17,7 @@ use crate::{
     domain::{
         price_book_entry::{
             Model, OpState, ReferenceState, charge_kind_for, default_model, model_allowed,
+            needs_sku_unit,
         },
         reference_op::{self, Effect, Event, Op, OpKind, RefKind},
     },
@@ -1613,6 +1614,17 @@ fn model_to_write(
         },
     }
 }
+/// A `per_unit` entry of a recurring or one-time SKU that has no unit (D-565).
+const MODEL_NEEDS_SKU_UNIT: &str = "MODEL_NEEDS_SKU_UNIT";
+/// [`MODEL_NEEDS_SKU_UNIT`]'s refusal, the door's and Tx B's: 400 on `model`.
+pub(crate) fn model_needs_sku_unit() -> CanonicalError {
+    support::invalid_because(
+        "model",
+        MODEL_NEEDS_SKU_UNIT,
+        "a per_unit price counts the SKU's unit, and the SKU has none; give the SKU a unit first, \
+         or price it flat",
+    )
+}
 /// The entry Tx B writes once its SKU admits it: the create's new entry, or the rereserved
 /// entry with its new receipt.
 async fn entry_written(
@@ -1677,6 +1689,17 @@ async fn entry_written(
                 Event::SkuRefused { code: code.into() },
                 None,
                 Some(Receipt::error(support::invalid("usage_rating_policy", code)).await?),
+            ));
+        }
+        // The SKU can lose its unit between the door's read and this one (D-565). A create only:
+        // a rereserve restores an entry that exists, whatever its SKU's unit is now.
+        if needs_sku_unit(kind, model, sku.unit.as_deref()) {
+            return Ok((
+                Event::SkuRefused {
+                    code: MODEL_NEEDS_SKU_UNIT.into(),
+                },
+                None,
+                Some(Receipt::error(model_needs_sku_unit()).await?),
             ));
         }
     }

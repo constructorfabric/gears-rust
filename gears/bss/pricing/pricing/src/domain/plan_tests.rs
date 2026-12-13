@@ -98,7 +98,11 @@ fn sku(n: u128, name: &str, code: &str, kind: SkuType, usage_type: Option<&str>)
         invoice_line_template: None,
         billing_timing: None,
         usage_type_ref: usage_type.map(str::to_owned),
-        unit: usage_type.map(|_| "GB-month".to_owned()),
+        unit: match kind {
+            SkuType::Usage => Some("GB-month".to_owned()),
+            SkuType::Recurring | SkuType::OneTime => Some("seat".to_owned()),
+            SkuType::Bundle => None,
+        },
         type_change_pending: false,
         retire_pending: false,
         lifecycle_next: None,
@@ -190,6 +194,7 @@ fn entry(
         sku_id: id(sku),
         charge_kind: kind,
         period: period.map(str::to_owned),
+        model: Model::PerUnit,
         dimension_key: None,
         reference_state: EntryReference::Confirmed,
         prices,
@@ -490,6 +495,7 @@ fn the_check_list_is_the_plans_codes_in_order() {
             "ITEM_ENTRY_LOST",
             "ITEM_BUNDLE_SKU",
             "CHARGE_KIND_SKU_TYPE",
+            "ITEM_SKU_UNIT_MISSING",
             "ITEM_BOOK_FOREIGN",
             "ITEM_UNCOVERED",
             "FREQUENCY_MIXED",
@@ -571,6 +577,11 @@ fn every_check_code_names_the_items_that_turn_it_red() {
         ctx("P", EUR, vec![item(1, SUPPORT, Some(E_STORAGE))]),
         vec![1],
     ));
+    let mut unitless = pro();
+    for s in &mut unitless.skus {
+        s.unit = None;
+    }
+    table.push(("ITEM_SKU_UNIT_MISSING", unitless, vec![1]));
     table.push((
         "ITEM_BOOK_FOREIGN",
         ctx(
@@ -785,6 +796,40 @@ fn charge_kind_sku_type_compares_the_entry_kind_with_the_fresh_sku_type() {
         .r#type = SkuType::OneTime;
     assert!(red(&c, "CHARGE_KIND_SKU_TYPE"));
     assert!(green(&pro(), "CHARGE_KIND_SKU_TYPE"));
+}
+
+/// D-565: the row reads the entry's model and the fresh SKU. A flat entry counts nothing, a usage
+/// entry counts its meter, and a SKU the read did not answer is `ITEM_SKU_UNAVAILABLE` alone.
+#[test]
+fn item_sku_unit_missing_is_a_per_unit_entry_of_a_counted_sku_without_a_unit() {
+    let without_units = |unit: Option<&str>| {
+        let mut c = pro();
+        for s in &mut c.skus {
+            s.unit = unit.map(str::to_owned);
+        }
+        c
+    };
+    for unit in [None, Some(" ")] {
+        let c = without_units(unit);
+        let row = check(&c, "ITEM_SKU_UNIT_MISSING").unwrap();
+        assert!(!row.ok, "{unit:?}");
+        assert_eq!(
+            row.detail, "WordPress Basic - priced per_unit, the SKU has no unit",
+            "the usage item is not named"
+        );
+    }
+    let mut flat = without_units(None);
+    flat.entries
+        .iter_mut()
+        .find(|e| e.id == id(E_WPB_M))
+        .unwrap()
+        .model = Model::Flat;
+    assert!(green(&flat, "ITEM_SKU_UNIT_MISSING"));
+    let mut unread = without_units(None);
+    unread.skus.retain(|s| s.id != id(WP_BASIC));
+    assert!(green(&unread, "ITEM_SKU_UNIT_MISSING"));
+    assert!(red(&unread, "ITEM_SKU_UNAVAILABLE"));
+    assert!(green(&pro(), "ITEM_SKU_UNIT_MISSING"));
 }
 
 #[test]
