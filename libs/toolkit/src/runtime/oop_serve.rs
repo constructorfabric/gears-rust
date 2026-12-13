@@ -206,6 +206,11 @@ pub mod request_limits_config {
         Some(OopRequestLimits::default())
     }
 
+    /// Reads `request_limits`: `enabled: false` alone gives `None` (no limits);
+    /// otherwise the configured or default body and timeout limits.
+    ///
+    /// # Errors
+    /// Fails when `enabled: false` is combined with a limit, or a limit is invalid.
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<OopRequestLimits>, D::Error> {
@@ -223,6 +228,11 @@ pub mod request_limits_config {
             .map_err(D::Error::custom)
     }
 
+    /// Writes `request_limits` back in the form [`deserialize`] reads:
+    /// the limits, or `enabled: false` for `None`.
+    ///
+    /// # Errors
+    /// Returns the serializer's error.
     #[allow(clippy::ref_option)] // serde `with` passes `&Option<T>`
     pub fn serialize<S: Serializer>(
         value: &Option<OopRequestLimits>,
