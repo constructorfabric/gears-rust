@@ -110,7 +110,7 @@ See [§ 4. Category Reference](#4-category-reference) for full definitions inclu
 | `cpt-cf-errors-fr-transport-agnostic` | `CanonicalError` enum carries no transport details; `From` impls at boundaries |
 | `cpt-cf-errors-fr-finite-vocabulary` | 16-variant enum with exhaustive `match` |
 | `cpt-cf-errors-fr-structured-context` | Each variant carries a typed context struct |
-| `cpt-cf-errors-fr-mandatory-trace-id` | `Problem.trace_id` field populated by middleware |
+| `cpt-cf-errors-fr-mandatory-trace-id` | `Problem.trace_id` field populated by middleware from the live OpenTelemetry span, else W3C `traceparent`; absent when the request has neither |
 | `cpt-cf-errors-fr-public-private-isolation` | Internal details never included in production responses; `trace_id` used for correlation |
 | `cpt-cf-errors-fr-compile-time-safety` | Typed enum + `#[resource_error]` macro |
 | `cpt-cf-errors-fr-gts-identification` | `CanonicalError::gts_type()` returns one `gts_id!` constant per category; `gts_id!` and `#[resource_error]` validate identifiers at compile time. Types Registry registration is not implemented (see [§3.5](#35-gts-registration)) |
@@ -516,7 +516,7 @@ The base error schema defines the common structure for all error categories, for
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "gts://gts.cf.core.errors.err.v1~",
   "type": "object",
-  "required": ["type", "title", "status", "detail", "trace_id", "context"],
+  "required": ["type", "title", "status", "detail", "context"],
   "properties": {
     "type": {
       "type": "string",
@@ -536,7 +536,7 @@ The base error schema defines the common structure for all error categories, for
     },
     "trace_id": {
       "type": "string",
-      "description": "W3C trace ID for request correlation, injected by error middleware"
+      "description": "W3C trace ID for request correlation, injected by error middleware; absent when the request has neither a live OpenTelemetry span nor a W3C traceparent"
     },
     "context": {
       "type": "object",

@@ -318,20 +318,29 @@ The ToolKit OoP runtime MUST manage the full gear startup lifecycle without gear
 1. Start the HTTP server immediately and serve liveness probe (`/healthz` → 200).
 2. In the background, retry registration with Flight Control (DirectoryService) using exponential backoff until
    successful. Re-register on connection loss.
-3. In the background, resolve all dependencies declared in the gear's `deps` via DirectoryService. Wire REST clients
-   into ClientHub as dependencies become available.
-4. Serve readiness probe (`/readyz`) returning 503 with unresolved dependency list until all critical `deps` are
-   resolved and the gear's registered healthcheck reports `Healthy`/`Degraded`; then 200.
+3. In the background, resolve every remote consumed dependency that has no static address via DirectoryService. The
+   consumed dependencies are the process's `#[toolkit::consumes]` declarations and the registrations a linked SDK
+   submits itself, such as cluster-sdk's. The consumer's client is wired at start-up and resolves the provider per
+   call. A dependency with a static address in `clients.consumes.<dep>` is resolved when it is wired, without a
+   directory lookup.
+4. Serve readiness probe (`/readyz`) returning 503 with unresolved dependency list until all remote consumed
+   dependencies are resolved and the gear's registered healthcheck reports `Healthy`/`Degraded`; then 200.
 5. Serve diagnostics endpoint (`/health`) returning the full `HealthcheckReport` (`status` + per-component `components`),
    `200` for `Healthy`/`Degraded` and `503` for `Unhealthy`.
-6. Gear developers MUST NOT write retry loops, health-check polling, or registration code. The `deps` declaration in
-   `#[toolkit::gear(deps = [...])]` is the only input required.
+6. Gear developers MUST NOT write retry loops, health-check polling, or registration code. The
+   `#[toolkit::consumes]` declarations are the only input required.
 
-Gears with no `deps` (e.g., service-discovery, types-registry) become ready immediately after `start()`.
+Gears with no remote consumed dependency (e.g., service-discovery, types-registry) wait for no directory lookup: they
+become ready after `start()` as soon as the healthcheck condition of step 4 holds. An `Unhealthy` healthcheck still
+returns 503.
+
+Readiness does not use `#[toolkit::gear(deps = [...])]`; `deps` only orders `init` within a process. Its replacement by
+order from `#[toolkit::consumes]` is decided in the
+[contract-binding ADR-0004 amendment of 2026-12-13](../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#amendment-2026-12-13-start-up-order-linking-and-client-entries).
 
 - **Rationale**: Kubernetes-native — no init containers, no deployment ordering, no single point of failure. Gears
-  start independently and converge to ready state. Readiness probes gate traffic naturally. The same `deps` metadata
-  already used for topo-sort in Profile 1 drives readiness gating in Profiles 2 and 3.
+  start independently and converge to ready state. Readiness probes gate traffic naturally. The same
+  `#[toolkit::consumes]` declarations drive readiness gating in every profile.
 - **Actors**: `cpt-cf-actor-oop-worker`
 
 #### Internal Gear Authentication

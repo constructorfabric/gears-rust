@@ -311,7 +311,7 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
     - `/healthz` → `200` from the moment the listener binds — **before** `start()`. The framework serves probes first
       (gear routes reply `503 starting`) and atomically swaps the composed gear routes in after `start()` (no port
       rebind), so liveness survives a slow startup without needing a `startupProbe`.
-    - `/readyz` → `503` with unresolved deps list until all `deps` are resolved AND the gear's registered
+    - `/readyz` → `503` with unresolved deps list until all remote consumed dependencies are resolved AND the gear's registered
       healthcheck reports it can serve (`Healthy`/`Degraded`); then `200`. The JSON body is state-tagged
       (`{"state":"starting|ready|degraded|draining", ...}`) — see cpt-cf-adr-eventual-readiness for the schema.
       The body does not include the full health report; that belongs on `/health`.
@@ -327,8 +327,9 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
       that previously started with no explicit `advertise_uri` on a `0.0.0.0` bind now fails. Production and
       multi-host Profile 2 / Profile 3 must set a routable `advertise_uri` (prefer a stable DNS name). Single-host
       / local-dev must set `oop_http.allow_loopback_advertise: true` (or a routable `advertise_uri`). Profile 1
-      (in-process) and single-node Profile 2 over UDS never reach this check. There are no checked-in `oop_http`
-      configs in this repo; Helm values and local scripts that start an OoP gear on loopback need the opt-out.
+      (in-process) and single-node Profile 2 over UDS never reach this check. The checked-in local configs that start
+      an OoP gear on loopback (`config/oop-hello.yaml`, `config/oop-api-contracts*.yaml`) set the opt-out; Helm values
+      and local scripts that do so need it too.
 - **Custom readiness checks**: readiness reuses the framework's standard healthcheck mechanism, so a gear expresses
   readiness once and it is honored identically whether the gear is hosted in-process by `api-gateway` or run OoP. A
   gear returns **one composite healthcheck** from its REST capability:
@@ -358,11 +359,18 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
     - Retry `RegisterInstance()` with exponential backoff (100ms → 200ms → ... → 30s cap).
     - Re-register on connection loss or Flight Control restart.
     - Gear does not block on registration — HTTP server is up and serving probes immediately.
-- **Background dependency resolution** from `deps` metadata:
-    - For each dep: poll `DirectoryService.ResolveRestService(dep)`.
-    - On resolved: generate/wire REST client into ClientHub.
-    - When all critical deps resolved: set readiness = true.
-    - In Profile 1: no-op (topo-sort guarantees deps are already in-process).
+- **Background dependency resolution** from every `ConsumerRegistration` in the process, not from `deps`. A gear's come
+  from `#[toolkit::consumes]`; a linked SDK can submit its own (cluster-sdk does):
+    - Each consumer is wired once at start-up: the local client when the provider is in the process, otherwise a
+      resolving client that looks the provider up per call.
+    - For each remote dep that a consumer looks up in the directory: poll `DirectoryService.ResolveRestService(dep)`
+      (or `ResolveGrpcService` for gRPC) until it resolves. A consumer with a static address in
+      `clients.consumes.<dep>` (`endpoint` for REST; `grpc_endpoint`, else `endpoint`, for gRPC) needs no lookup: its
+      dep is resolved when it is wired.
+    - When all remote deps resolved: set readiness = true. A co-located provider is resolved immediately.
+    - Start-up order within a process comes from `#[toolkit::consumes]` and a soft `after`, and each consumer is
+      wired right before its own `init` ([ADR-0004 amendment of 2026-12-13](../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#amendment-2026-12-13-start-up-order-linking-and-client-entries), not implemented yet; today
+      `deps` orders `init` and consumers are wired after a group's `init`).
 - Register the gear's REST endpoint and OpenAPI spec with DirectoryService.
 - **Build the outbound platform-plane credential** from `oop_http.internal_auth` (a shared secret, or the projected SA
   token at `present.token_path`) and attach it to all system-level outgoing calls automatically.
@@ -399,7 +407,8 @@ extended for the cross-process case:
 4. **Deregister from DirectoryService** — this informs *consumer* gears that the instance is going away, so they
    stop routing new traffic to it. Only after the local drain has completed so consumers don't have stale "ready"
    state.
-5. **Reverse-dependency wait** — if `Gear A` declares `deps = ["B"]`, B MUST drain *after* A. Within a single
+5. **Reverse-dependency wait** — if `Gear A` depends on B (today `deps = [b]`; after the
+   [ADR-0004 amendment of 2026-12-13](../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#amendment-2026-12-13-start-up-order-linking-and-client-entries) a `#[toolkit::consumes]` or `after` edge), B MUST drain *after* A. Within a single
    process this is the in-process `HostRuntime` topo order; across processes it relies on (4) — the orchestrator /
    k8s preStop hook is responsible for ordering pod termination via dependency-aware shutdown, NOT via simultaneous
    `SIGTERM` blasts.
@@ -1006,7 +1015,7 @@ Key design decisions:
 | Method | Path               | Description                                  | Response                                                             | Stability |
 |--------|--------------------|----------------------------------------------|----------------------------------------------------------------------|-----------|
 | `GET`  | `/healthz`         | Liveness probe — process is up               | `200` + plain text body `ok` (from listener bind, before `start()`)    | stable    |
-| `GET`  | `/readyz`          | Readiness probe — critical `deps` resolved **and** gear healthcheck reports `Healthy` or `Degraded` | `200` + state-tagged JSON (`state: ready` or `state: degraded`) when ready; `503` + JSON (`state: starting` with `unresolved_deps`, or `state: draining` during shutdown) otherwise | stable    |
+| `GET`  | `/readyz`          | Readiness probe — remote consumed deps resolved **and** gear healthcheck reports `Healthy` or `Degraded` | `200` + state-tagged JSON (`state: ready` or `state: degraded`) when ready; `503` + JSON (`state: starting` with `unresolved_deps`, or `state: draining` during shutdown) otherwise | stable    |
 | `GET`  | `/health`          | Diagnostic health report                     | `200`/`503` + full `HealthcheckReport` JSON (`status` + `components`) | stable    |
 | `GET`  | `/.well-known/openapi.json` | Gear's OpenAPI spec (canonical discovery path; fetched by the service directory at registration) | `200` + JSON                                                         | stable    |
 | `*`    | `/{gear-routes}` | Gear-specific routes from OperationBuilder | per-gear                                                           |
@@ -1216,14 +1225,14 @@ sequenceDiagram
             end
         end
     and Background: resolve deps
-        loop For each dep in gear.deps
+        loop For each remote consumed dep without a static address
             Worker->>Dir: ResolveRestService(dep_name)
             alt dep not yet registered
                 Dir-->>Worker: not found
                 Worker->>Worker: backoff, retry
             else resolved
                 Dir-->>Worker: ServiceEndpoint { rest_url }
-                Worker->>Worker: wire REST client into ClientHub
+                Worker->>Worker: mark dep resolved
             end
         end
         Note over Worker: All deps resolved →<br/>/readyz=200, accepting traffic
@@ -1253,9 +1262,9 @@ sequenceDiagram
 **Description**: Flight Control spawns an OoP gear. The ToolKit runtime starts the HTTP server immediately (liveness
 OK), then runs three background tasks managed entirely by the runtime: (1) self-registration with the DirectoryService
 (REST endpoint + OpenAPI spec) via retry with exponential backoff, (2) dependency resolution by polling DirectoryService
-for each `deps` entry and wiring REST clients into ClientHub as they appear, (3) heartbeat. Readiness becomes OK only
-when all deps are resolved. Gear code does not participate in any of this — the developer only declares `deps` in the
-macro. **Route exposure is decoupled from the worker**: the api-gateway edge independently polls `ListAllInstances` and
+for each remote consumed dependency without a static address (its client was wired at start-up and resolves per call), (3)
+heartbeat. Readiness becomes OK only when all remote deps are resolved. Gear code does not participate in any of this —
+the developer only declares `#[toolkit::consumes]`. **Route exposure is decoupled from the worker**: the api-gateway edge independently polls `ListAllInstances` and
 drives its `GatewayProvider` to register/prune reverse-proxy routes, so a worker never calls the gateway directly and
 route withdrawal happens on the edge's next poll after `DeregisterInstance`.
 
@@ -1287,10 +1296,10 @@ sequenceDiagram
         Pod->>GWP: register_routes(gear, openapi, svc_url)
         GWP->>GWP: Kong Admin API → create route/service
     and Background: resolve deps
-        loop For each dep in gear.deps
+        loop For each remote consumed dep without a static address
             Pod->>Dir: ResolveRestService(dep)
             Dir-->>Pod: ServiceEndpoint (or retry)
-            Pod->>Pod: wire REST client into ClientHub
+            Pod->>Pod: mark dep resolved
         end
         Note over Pod: All deps resolved →<br/>/readyz=200
     end
@@ -1299,7 +1308,7 @@ sequenceDiagram
 ```
 
 **Description**: In K8s, the pod starts its HTTP server immediately — liveness probe passes, but readiness probe returns
-503 until all `deps` are resolved. The ToolKit runtime handles self-registration with Flight Control and dependency
+503 until all remote consumed dependencies are resolved. The ToolKit runtime handles self-registration with Flight Control and dependency
 resolution in the background. K8s DNS provides base service discovery; DirectoryService adds gear metadata (REST
 endpoints, OpenAPI specs). The pod starts receiving traffic only after readiness passes. No init containers, no
 deployment ordering — all pods can be scheduled simultaneously.

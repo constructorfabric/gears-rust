@@ -5,7 +5,7 @@ date: 2026-06-02
 
 # Discovery-Driven Consumer Wiring via `#[toolkit::consumes]`
 
-> **Implementation:** `libs/toolkit-contract-macros/src/consumes.rs` (`#[toolkit::consumes]`) and the proxy-wiring phase in `libs/toolkit/src/runtime/host_runtime.rs`; used by gears such as `settings-service`.
+> **Implementation:** `libs/toolkit-contract-macros/src/consumes.rs` (`#[toolkit::consumes]`) and the proxy-wiring phase in `libs/toolkit/src/runtime/host_runtime.rs`; used by gears such as `settings-service`. The [amendment of 2026-12-13](#amendment-2026-12-13-start-up-order-linking-and-client-entries) is not implemented yet (#6285, #6106, #5752).
 
 **ID**: `cpt-cf-binding-adr-consumer-wiring`
 
@@ -17,6 +17,7 @@ date: 2026-06-02
 4. [Decision Outcome](#decision-outcome)
 5. [Pros and Cons of the Options](#pros-and-cons-of-the-options)
 6. [More Information](#more-information)
+7. [Amendment 2026-12-13: start-up order, linking and client entries](#amendment-2026-12-13-start-up-order-linking-and-client-entries)
 
 ## Context and Problem Statement
 
@@ -55,7 +56,9 @@ with the OoP bootstrap and the embedded (in-process) runtime.
 * **Startup must not block on a dependency** — a consumer has to start, and keep starting cleanly,
   while its provider is absent. Ordering is therefore *not* solved by declaring the dependency; it is
   solved by resolving lazily (see the topology note under
-  [What the macro generates](#what-the-macro-generates)).
+  [What the macro generates](#what-the-macro-generates)). **Amended 2026-12-13:** a consumed provider
+  that is in the process will also be ordered first; an absent one will still add nothing
+  ([amendment](#amendment-2026-12-13-start-up-order-linking-and-client-entries)).
 * **Escape hatch** — a developer must be able to override discovery with a static endpoint for local
   development and integration testing.
 
@@ -124,6 +127,10 @@ projection named `<Contract>Grpc`), resolved by its gRPC service name. The SDK m
 `rest-client` or `grpc-client` respectively and re-export the resolving client next to the base
 trait; `resolving_client = path` overrides the path.
 
+> **Amended 2026-12-13:** the transport will become selectable in config, with the code giving the
+> compiled-in transports and the default; see
+> [Client entries](#client-entries-in-clientsconsumes-and-clientsprovides).
+
 ### What the macro generates
 
 For each `#[toolkit::consumes(contract = C, from = "name")]` the macro emits an `inventory::submit!`
@@ -184,6 +191,10 @@ one proxy for both declarations. The macro rejects that at compile time for decl
 struct. The wire fn also refuses it at boot, but only on the remote path: with a co-located
 provider both declarations resolve to the local impl.
 
+> **Amended 2026-12-13:** when the provider is in the process and sets
+> `clients.provides.<contract>.transport`, consumers will build no proxy of their own and get the
+> process-wide one; see [Client entries](#client-entries-in-clientsconsumes-and-clientsprovides).
+
 **The short-circuit must use `try_get_local`, not `try_get`.** Proxies are stored apart from
 local registrations, and `try_get_local` sees only the latter. `try_get` also returns a
 process-wide proxy; reporting that as `Local` would mark the `DependencyChecker` entry resolved.
@@ -209,6 +220,10 @@ auto-injecting `from` would make the topo-sort *fail* whenever the provider is r
 absent from the local registry — the opposite of the non-blocking-startup model this ADR is built on.
 Co-located hard dependencies stay explicit in `#[toolkit::gear(deps = [...])]`; everything else is
 tolerated lazily by the resolving client.
+
+> **Amended 2026-12-13:** each `ConsumerRegistration` will add an ordering edge when its provider is
+> in the process and nothing when it is not, which removes the second objection. `deps` is to be
+> replaced; see [Start-up order](#start-up-order).
 
 ### Runtime integration — proxy-wiring phase (`runtime/host_runtime.rs`)
 
@@ -243,6 +258,9 @@ spawn probe for probes: loop with exponential backoff (100 ms → 200 ms → …
 when no dep_gear remains unresolved:
     state = ready   →   /readyz responds HTTP 200
 ```
+
+> **Amended 2026-12-13:** wiring will move to right before each gear's own `init`; see
+> [Wiring before each gear's init](#wiring-before-each-gears-init).
 
 A dep is resolved at wiring time only when no consumer of it needs discovery: with one consumer on
 a static endpoint and another on discovery, the dep waits for the probe. A dep consumed over both
@@ -321,6 +339,10 @@ resolving client. That is a correctness-preserving fallback rather than a failur
 resolves per call — but it costs an HTTP hop to an in-process gear, so declare co-located providers
 in `deps` when you want the local path guaranteed.
 
+> **Amended 2026-12-13:** the `#[toolkit::consumes]` edge will order a co-located provider first,
+> and the consumer will be wired after it, so the local path will be guaranteed without `deps`; see
+> [Start-up order](#start-up-order).
+
 ### Consumer wiring: endpoint override + client tuning
 
 Client settings live in their own section of the gear's entry, `gears.<gear>.clients`, next to
@@ -376,6 +398,9 @@ entry therefore serves every client the gear builds for that dep. A gRPC client 
 `retry`, `require_tls` and `circuit_breaker`; it ignores the REST pool and concurrency knobs, and
 the phase warns when they are set for it.
 
+> **Amended 2026-12-13:** `ConsumerWiring` will gain optional `transport` and `options` keys; see
+> [Client entries](#client-entries-in-clientsconsumes-and-clientsprovides).
+
 The circuit breaker is on by default for every client wired here, REST and gRPC; `circuit_breaker:
 { enabled: false }` turns it off for the dep (`cpt-cf-binding-adr-client-circuit-breaker`).
 
@@ -404,6 +429,10 @@ uses it to pin a channel to the configured address.
 A gear that consumes one dep over **both** REST and gRPC with only `endpoint` set fails at boot
 (`RegistryError::ProxyWiring`): one address cannot serve an HTTP listener and a gRPC listener, and
 the error asks for `grpc_endpoint`.
+
+> **Amended 2026-12-13:** this rule stays for a gear that consumes the dep over both transports at
+> once. Otherwise `endpoint` is the address of the transport in use, and `grpc_endpoint` becomes
+> deprecated; see [Client entries](#client-entries-in-clientsconsumes-and-clientsprovides).
 
 The `<owner>` segment is `ConsumerRegistration::owner_gear`. `#[toolkit::consumes]` takes it from
 `name = "..."` of a `#[toolkit::gear]` written below it on the same struct; otherwise it uses the
@@ -508,7 +537,8 @@ unit tests and manual integration setups.
   `#[toolkit::gear(deps = [...])]`. A consumed-but-undeclared provider is invisible to cycle
   detection by design — it may not even be in this process. The resolving client's per-call lookup
   is what makes that safe: a mutual dependency degrades to `ServiceUnavailable` until both sides are
-  up, instead of deadlocking startup.
+  up, instead of deadlocking startup. **Amended 2026-12-13:** cycle detection will cover `#[toolkit::consumes]`
+  edges between gears in the process; see [Start-up order](#start-up-order).
 * `SecurityContext` propagation: the generated `BillingApiRestClient` extracts the raw bearer token
   from the passed `SecurityContext` and forwards it in the `Authorization` header. The full
   `SecurityContext` struct is not serialised over the wire; the receiving gear reconstructs context
@@ -608,7 +638,9 @@ Document the current pattern; require authors to configure static endpoints.
   `ResolveTarget`, `EndpointResolver`), gated on `runtime-client`; resolvers in
   `libs/toolkit/src/discovery.rs`.
 * Topo-sort entry point: `libs/toolkit/src/registry.rs` — `build_topo_sorted`; it sees only the
-  `deps` declared on `#[toolkit::gear]`, never anything from `#[toolkit::consumes]`.
+  `deps` declared on `#[toolkit::gear]`, never anything from `#[toolkit::consumes]` (until the
+  [amendment of 2026-12-13](#amendment-2026-12-13-start-up-order-linking-and-client-entries) is
+  implemented).
 * `ClientHub`: `libs/toolkit/src/client_hub.rs` — `try_get`, `register`, `get` are the three methods
   used by the generated `wire` closure.
 * Wiring integration point: `libs/toolkit/src/runtime/host_runtime.rs` —
@@ -619,3 +651,215 @@ Document the current pattern; require authors to configure static endpoints.
   wired client used a hardcoded `ClientTuning::default()`. It now parses `clients.consumes.<dep>` into
   `ConsumerWiring` (optional `endpoint` + flattened `ClientTuning`) and threads it through `WireFn`
   into the resolving client — the caller-owned config specified for remote contracts.
+
+## Amendment 2026-12-13: start-up order, linking and client entries
+
+**Accepted, not implemented yet.** Start-up order, per-gear wiring and the end of forced linking
+are #6285; the `transport` and `options` keys and the `clients.provides` change are #6106 and
+#5752. Until they land, the sections above describe the runtime; each passage this amendment
+reverses carries a pointer here.
+
+### Why
+
+`#[toolkit::gear(deps = [x])]` stops a gear from running out of process:
+
+* **It links the provider.** The macro emits `pub use ::x as _gear_dep_x`
+  (`libs/toolkit-macros/src/lib.rs`), so every binary that contains the gear also contains `x`, and
+  every `#[toolkit::consumes(from = "x")]` there resolves to `WireOutcome::Local`. This breaks the
+  SDK-crate-only driver of this ADR.
+* **An absent provider is fatal.** Registry construction fails with
+  `RegistryError::UnknownDependency` when `x` is not in the process (`libs/toolkit/src/registry.rs`).
+* **It is the only source of `init` order.** Consumers are wired after the `init` of a whole group
+  (`run_startup_phases` in `libs/toolkit/src/runtime/host_runtime.rs`): a registration with a
+  system-group owner or provider after the system group's `init` (`wire_system_clients`), the
+  registry clients of GTS publication before the publication barrier (`wire_registry_clients`), and
+  every other one after the application group's `init`. A `ctx.client_hub().get::<dyn X>()` in an
+  application gear's `init` therefore works only because `deps` started `x` first.
+
+Readiness does not use `deps`: `/readyz` already gates on `#[toolkit::consumes]` only.
+
+### Start-up order
+
+* **Edges from `#[toolkit::consumes]`.** Each `ConsumerRegistration` adds the edge
+  `dep_gear` → `owner_gear` when both are gears in the process, and different ones. When `dep_gear`
+  is not in the process, there is no edge and the consumer gets its resolving client, as before. An
+  absent provider therefore no longer breaks the sort. When `owner_gear` is not a gear in the process
+  (an SDK-level registration), there is no edge either; its wiring point is given
+  [below](#wiring-before-each-gears-init).
+* **`after` for order without a contract.** The syntax is `#[toolkit::gear(after = ["tenant-resolver"])]`:
+  string literals with runtime gear names, as in `from`. It only orders: it links nothing, and a named gear that is not in the
+  process adds no edge and no error.
+* **Groups.** The rule that a system gear cannot depend on an application gear
+  (`RegistryError::SystemDependsOnApplication`) applies to `#[toolkit::consumes]` and `after` edges.
+  An edge from an application gear to a system gear is satisfied by group order: the system group
+  starts first.
+* **Cycles.** A cycle in the combined graph (`#[toolkit::consumes]` and `after` edges) is a start-up
+  error that names the gears in the cycle. The combined graph of today's gears has no cycle.
+* **Deterministic order.** Among gears whose edges are satisfied, the lexicographically smallest
+  gear name starts first, so the order is the same on every run. Today it is not: `build_dependency_graph`
+  takes the node order from a `HashMap`, and gears with no edge between them can start in a
+  different order from run to run.
+* `stop` keeps running in reverse order.
+* **Reported edges.** `GearEntry::deps()` (`libs/toolkit/src/registry.rs`) and the `dependencies`
+  field of the service-discovery gears API (`gears/system/service-discovery/src/domain/service.rs`,
+  `api/rest/dto.rs`) report the computed ordering edges of the process: the `#[toolkit::consumes]`
+  edges whose provider is present, plus the `after` targets (including `deps` while it is an alias),
+  as runtime gear names. They are computed when the registry is built, so the field does not empty
+  as gears migrate, and it stays after `deps` is removed. Today the values are the `deps` list, which
+  the macro already maps to runtime gear names (`authn_resolver` → `"authn-resolver"`). The set of
+  values changes (edges from `#[toolkit::consumes]` appear, edges to absent gears go). This is a
+  visible change of the `dependencies` field and is called out in the PR of #6285 step 2a. The
+  signature, `&'static [&'static str]` today, may change to an owned list.
+
+### Wiring before each gear's `init`
+
+A gear's `ConsumerRegistration`s are wired right before that gear's `init`, in both groups and on
+the OoP path, not once after the group's `init`. Providers ordered before it have registered their
+local clients by then, so `client_hub().get::<dyn X>()` in `init` returns the local client or the
+gear's own proxy in either topology. Readiness stays process-wide and keyed by dependency name
+(`DependencyChecker`, `libs/toolkit/src/runtime/readiness.rs`); the targets of the per-gear batches
+merge through `pending_targets` (`libs/toolkit/src/runtime/host_runtime.rs`). Registrations that are
+already wired before their owner's `init` today (an application owner with a system-group provider,
+and the GTS registry clients) keep that point.
+
+A registration whose owner is not a gear in the process (an SDK-level one, such as cluster-sdk's)
+has no `init` to precede. It is wired into the process-wide hub:
+
+* **Provider in the process:** right after the provider's `init`, because the provider registers its
+  local client there. cluster-sdk's `wire` checks `try_get_local::<dyn ClusterClient>()`, and
+  cluster registers `LocalClusterClient` in its `init` (`gears/system/cluster/cluster/src/gear.rs`).
+  Today such a registration waits for a whole group: with a system-group provider,
+  `wire_system_clients` wires it after every system gear's `init`; with an application-group one, it
+  is wired after every application gear's `init`.
+* **Provider absent:** once a directory client is guaranteed. On the in-process path that is after
+  the system group's `init`, because service-discovery registers `DirectoryClient` in its `init`
+  (`gears/system/service-discovery/src/gear.rs`). On the OoP path it is before any `init`, because
+  `run_oop_serving` registers the directory client first.
+  An in-process host without service-discovery keeps the same point, after the system group's
+  `init`, and wires with no directory client: the runtime logs an error and passes
+  `NullEndpointResolver` (`libs/toolkit/src/discovery.rs`), which resolves nothing. A static address
+  in `gears.<owner>.clients.consumes.<dep>` resolves the dependency; without one it stays unresolved
+  and `/readyz` stays `503`. An SDK's `wire` can refuse this case instead: cluster-sdk's fails
+  start-up when it finds no static address, no `POD_NAMESPACE` and no directory
+  (`gears/system/cluster/cluster-sdk/src/wiring.rs`).
+
+Per-gear wiring needs service-discovery's `DirectoryClient` to exist. When service-discovery is
+linked, it is therefore implicitly first in the system group, with an implicit ordering edge to
+every system gear that declares `#[toolkit::consumes]`. A process without service-discovery (Profile 1
+with discovery off, see `run_startup_phases` in `libs/toolkit/src/runtime/host_runtime.rs` and
+`cpt-cf-adr-optional-service-discovery`) has no such edge; per-gear wiring then uses static
+endpoints only, and a consumer that needs the directory behaves as today.
+
+`WireFn`, the type of `ConsumerRegistration::wire`, takes one input struct (resolver, tuning,
+options, config path), so its signature changes once for this amendment.
+
+### No forced linking
+
+The `_gear_dep_x` re-export is removed. The binary decides which gears it contains: its
+`registered_gears.rs` (`use x as _;` per gear) or the application crate Gearbox generates from GDL.
+A gear left out by mistake is not an error under `after` and `#[toolkit::consumes]`, so each binary
+gets a snapshot test of its registered gears. The `cargo-shear` ignore entries that exist only for
+the re-export are removed with it.
+
+### Migration of `deps`
+
+1. `deps = [x]` orders like `after = ["x"]`, with the crate identifier mapped to the gear name as
+   today (`authn_resolver` → `"authn-resolver"`), and no longer fails when `x` is absent. Its
+   re-export goes as described in [No forced linking](#no-forced-linking).
+2. `deps` raises no compiler warning, because `-D warnings` would fail CI for every gear not yet
+   migrated. A CI ratchet stops the number of `deps` entries from growing.
+3. Each gear moves to `#[toolkit::consumes(from = "x", contract = ...)]` for each contract its code
+   uses (its `init` lookups show which), `after` for order without a contract, and nothing for
+   edges to system-group gears.
+4. At the end `deps` is a compile error. That change breaks external users of `toolkit-macros`, and
+   it waits until Gearbox no longer projects `colocated_deps` from `deps`.
+
+Expected split of the roughly 55 `deps` edges in gears and examples as of this amendment:
+
+| Edges | Target | Becomes |
+|---|---|---|
+| ~18 | `authz_resolver` | `#[toolkit::consumes]` of `authz_resolver_sdk::AuthZResolverApi`. This needs the SDK's `rest-client` feature, and adds `/readyz` gating when authz-resolver runs in another process |
+| ~27 | `tenant_resolver`, `authn_resolver`, `credstore`, `resource_group` and others | `after`, until the provider has a contract a consumer can declare |
+| ~10 | `types_registry`, `grpc_hub` | dropped: both are in the system group, which starts first |
+
+### Client entries in `clients.consumes` and `clients.provides`
+
+```yaml
+gears:
+  orders:
+    clients:
+      consumes:
+        types-registry:
+          transport: grpc          # runtime: which client is built and how readiness probes it
+          endpoint: "http://..."   # runtime: static address of the picked transport, no directory probe
+          timeout: "5s"            # transport knobs (ClientTuning), same keys and place as today
+          options:                 # client options: schema, defaults and validation owned by the SDK
+            cache:
+              max_entries: 2048
+```
+
+* `transport` is optional. The code declares which transports are compiled and the default:
+  `#[toolkit::consumes(transports = [rest, grpc], transport = rest)]` compiles a resolving client
+  for each listed transport. The entry's `transport` picks among them at boot. A transport that is
+  not compiled in is a boot error naming the config path. Readiness follows the client the consumer
+  uses. Its own client is probed in the directory on the picked transport, or is resolved when wired
+  if that transport has a static address. A consumer that gets the process-wide proxy of
+  `clients.provides` (first row of the table below) does not use this `transport`, so it is not
+  probed; that proxy has a static `endpoint`, so the dependency is resolved when wired.
+  A gear that consumes contracts of one dep over different transports (per-contract
+  `transport =` in code) keeps that split; the entry-level key then applies only to contracts that
+  compile more than one transport.
+* `options` is always passed to the SDK together with the binding kind, local or remote. The SDK
+  parses it and decides whether it applies to a local binding, for example by wrapping the local
+  client per consumer (`wrap_local`, proposed in the
+  [#6106 comment of 2026-12-08](https://github.com/constructorfabric/gears-rust/issues/6106#issuecomment-7510242332)).
+* `endpoint` is the static address of the transport in use for the dep, including a transport
+  picked in config from `transports = [rest, grpc]`.
+* `grpc_endpoint` is deprecated, and a `warn!` names the entry when both keys are set. For a gRPC
+  client it still wins over `endpoint`, as today (`grpc_static = grpc_override.or_else(rest_override)`
+  in the proxy-wiring phase, `libs/toolkit/src/runtime/host_runtime.rs`), also when gRPC was picked
+  in config. Only a gear that consumes the dep over both transports at once (per-contract
+  `transport =` in code) needs the pair: `endpoint` for REST and `grpc_endpoint` for gRPC, and
+  `endpoint` alone stays a boot error (the both-transports check in the same file).
+* Every entry, its transport knobs and its `options` are parsed and validated at boot, also when a
+  co-located provider wins, so a typo fails in a single-process run. Errors name the consuming gear,
+  the dependency and the full config path. Existing entries stay valid.
+* `clients.provides.<contract>.transport` registers a process-wide remote proxy, as
+  `ClientRegistration::remote` does (`libs/toolkit/src/runtime/runner.rs`), instead of a local
+  registration. Today it registers the client in the shared local map, so every consumer's
+  wire fn reports `WireOutcome::Local` although the provider is remote.
+  After the change `Local` means in-process, and these consumers report `WireOutcome::Provided`.
+  Readiness still does not probe the remote provider, as it does not probe a consumer's static
+  `endpoint`; whether to probe static addresses is left open.
+
+Precedence for one contract:
+
+| Provider gear | `clients.provides.<contract>.transport` | Every consumer of the contract gets | Consumer's `transport` and `endpoint` | Consumer's `options` |
+|---|---|---|---|---|
+| in the process | `rest` or `grpc` | the process-wide proxy from `provides`; no consumer builds its own | ignored; a `warn!` names the entry if either is set | validated, passed to the SDK as remote |
+| in the process | absent or `local` (`ClientWiring::Local`) | the local client | ignored; a `warn!` names the entry if either is set | validated, passed to the SDK as local |
+| not in the process | not applicable | its own proxy, as today | applied | validated, passed to the SDK as remote |
+
+The first row supersedes step 4 of the plan in the #6106 comments, where per-consumer proxies win:
+one process-wide proxy per contract gives one circuit breaker and one connection pool, and no
+consumer can silently bypass the provider-side choice.
+
+### Consequences of the amendment
+
+* `WireFn` changes once, to the input struct above. It is public API of `toolkit` through
+  `ConsumerRegistration::wire` (see Consequences above).
+* A gear consuming a co-located provider starts after it with no extra declaration, and gets the
+  local client in `init`.
+* A binary links only the gears it lists. A worker no longer carries the providers its gears
+  consume.
+* Gearbox's `colocated_deps`, projected from `deps`, goes away with `deps` (issue in
+  `constructorfabric/gearbox`).
+
+### Confirmation of the amendment
+
+* Registry tests: order from `#[toolkit::consumes]` and `after`, an absent provider adds no edge, a
+  cycle names its gears, system → application is refused, and the order is the same across runs.
+* Runtime tests: a consumer's `init` gets the local client of a co-located provider and a proxy for
+  a remote one; readiness with per-gear wiring batches; `make e2e-oop` and `make test-event-broker-cutover`.
+* Per binary: a snapshot of its registered gears.
+* At the end: no `deps = [` left in the repository apart from the compile-fail test.

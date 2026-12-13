@@ -522,7 +522,9 @@ TLS state machine. Only the crypto-primitive backend behind a `cfg` branch MUST 
   `Security.framework`.
 - [ ] `dumpbin /imports target/release/cf-gears-fips-probe.exe | findstr /i "bcrypt aws"` on Windows+fips shows only
   `bcrypt.dll`.
-- [x] `cargo test -p cf-gears-rustls-corecrypto-provider --features fips --test fips_provider_invariants` passes.
+- [x] `cargo test -p cf-gears-rustls-corecrypto-provider --features fips --test fips_provider_invariants` passes
+  on macOS with its tests executed. The test file is macOS-only (`#![cfg(target_os = "macos")]`), so on another platform
+  the command passes with zero tests and proves nothing.
 - [ ] `cargo run -p cf-gears-fips-probe --features fips -- --url https://www.howsmyssl.com/a/check` reports
   `given_cipher_suites` containing only AES-GCM, and `given_named_groups` / `post_quantum_key_agreement` matching
   the platform's current `fips` row in [ADR 0006](adrs/0006-post-quantum-scope.md) §Platform status (today: Linux also

@@ -15,7 +15,7 @@ Rust type: `UnauthenticatedV1`
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `reason` | `Option<String>` | Machine-readable reason code (e.g., `TOKEN_EXPIRED`, `MISSING_CREDENTIALS`). Omitted when not set; `.with_reason("")` also leaves it unset |
+| `reason` | `Option<String>` | Machine-readable reason code (e.g., `TOKEN_EXPIRED`, `MISSING_CREDENTIALS`). Omitted when not set. `.with_reason("")` on the error builder (`CanonicalError::unauthenticated()`) also leaves it unset; `UnauthenticatedV1::with_reason("")` stores the empty string |
 
 ## Constructor Example
 

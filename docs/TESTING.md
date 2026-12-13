@@ -162,9 +162,10 @@ make test-integration                         # every integration lane (`make he
 
 ### 4.3 CI
 
-The `integration` job in `ci.yml` runs the SQLite, Postgres, PGQ (PostgreSQL 19, with
-`GEARS_TEST_PG_GRAPH_REQUIRED=1` so an unavailable image fails the step rather than skipping
-it) and MySQL integration tests plus macro UI tests on every PR (Ubuntu only).
+The `integration` job in `ci.yml` runs the SQLite, Postgres, PGQ (PostgreSQL 19) and MySQL
+integration tests plus macro UI tests on every PR (Ubuntu only). It does not set
+`GEARS_TEST_PG_GRAPH_REQUIRED`, so when the PostgreSQL 19 image is unavailable the PGQ suite is
+skipped and the step still passes: a green job does not prove that the PGQ tests ran.
 
 ### 4.4 Database container images
 
