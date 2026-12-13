@@ -37,6 +37,8 @@
 //! the bootstrap takes its legacy gRPC-only path and serves no HTTP at all.
 
 mod registered_gears;
+#[cfg(test)]
+mod registered_gears_tests;
 
 // Two flags, both consumed by the bootstrap rather than by cluster.
 //

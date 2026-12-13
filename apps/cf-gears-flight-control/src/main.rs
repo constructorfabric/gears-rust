@@ -12,6 +12,8 @@
 //! Control Composition, ADR-0001) for the authoritative architecture.
 
 mod registered_gears;
+#[cfg(test)]
+mod registered_gears_tests;
 
 // Select the database backend in this executable composition.
 use toolkit_db as _;
