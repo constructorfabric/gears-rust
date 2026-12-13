@@ -154,6 +154,8 @@ behind the `integration` Cargo feature so that `cargo test --workspace` (without
 | `cf-gears-toolkit-db` | `mysql,integration` | MySQL (requires running instance) |
 | `users-info` | `integration` | PostgreSQL |
 | `cf-gears-event-broker` | `integration` | Gear database on SQLite, PostgreSQL and MySQL (testcontainers, or `EB_TEST_POSTGRES_URL` / `EB_TEST_MYSQL_URL`; `make test-integration LANE=eb-gear-db`) |
+| `cf-gears-event-broker-sdk` | `db,integration` | Consumer offset store on SQLite and PostgreSQL (Docker; `make test-integration LANE=eb-sdk-db`) |
+| `cf-gears-vault-credstore-plugin-v2` | ignored tests, run with `--run-ignored ignored-only` | credstore v2 Vault plugin against a `hashicorp/vault` dev server (Docker; `make test-integration LANE=credstore-vault`) |
 
 ### 4.2 Running
 
@@ -298,7 +300,13 @@ The `e2e.yml` workflow runs:
 - **Manual dispatch**: a `mode` input (`smoke` or `full`); both currently run the full suite (TODO in
   `e2e.yml` to switch smoke to `make e2e-local-smoke`).
 - **Specialized lanes**: the same workflow also runs the mini-chat E2E suite, the
-  RG + AuthZ end-to-end chain tests, and the usage-collector suite.
+  RG + AuthZ end-to-end chain tests, the usage-collector suite, the quota-enforcement suite,
+  the OoP (loopback) suite (`make e2e-oop`) and the event-broker suites (`make e2e-event-broker`,
+  `make e2e-event-broker-pg`).
+- **Event-broker process job** (`e2e-event-broker-process`): a separate job that runs the
+  split-process Rust tests (`make test-event-broker-cutover`), the expense-reports example
+  (`make test-event-broker-expense-reports`) and the current-source cutover matrix
+  (`make test-event-broker-cutover-current`).
 
 The `tr-authz` lane is ordinary local mode with a full-config profile
 (`testing/e2e/suites/resource_group/e2e.yaml`, profile `tr-authz`, applied over
@@ -478,8 +486,9 @@ PR opened / updated
   ├── gts-validation.yml  — GTS identifier validation for docs / schema changes
   ├── clusterfuzzlite.yml — fuzzing (PRs touching Rust code)
   └── e2e.yml (PRs to main only)
-        └── e2e           — full E2E suite (local mode), plus mini-chat, TR/AuthZ
-                            and usage-collector E2E lanes
+        ├── e2e           — full E2E suite (local mode), plus mini-chat, TR/AuthZ,
+        │                   usage-collector, quota-enforcement, OoP and event-broker lanes
+        └── e2e-event-broker-process — event-broker split-process and cutover tests
 
 Additional quality workflows
   ├── codeql.yml          — security and quality code scanning
