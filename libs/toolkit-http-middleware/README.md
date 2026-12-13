@@ -45,9 +45,21 @@ maintaining their own.
     `ThrottlingSettings`; the zone config types (`RateLimitZone`, `InFlightLimitZone`, …)
     live here
   - `mime_validation`, `license_validation` — maps built from `(method, path, …)` tuples
-  - `access_log`, `http_metrics`, `request_id`, `client_ip`, `common` (path resolution,
+  - `client_ip`, `common` (path resolution,
     bearer challenges), `errors` (the gateway's canonical error resources)
 - Renders rejections as canonical RFC 9457 `application/problem+json`
+- **Ingress observability**, installed by the `api-gateway` gear and the OoP server
+  alike through `ObservabilityLayers`:
+  - `request_id` — replaces an inbound `x-request-id` that is not 1 to 128 bytes of
+    `[A-Za-z0-9._:-]` (or is repeated), mints one when the request has none, echoes it on the
+    response, stores it as `XRequestId` and scopes it for outbound `toolkit-http` calls in the same task
+  - `access_log` — one `access_log` record per request, when the body completes, errors or is dropped
+  - `http_metrics` — `http.server.active_requests` has only `http.request.method`.
+    `http.server.request.duration` also has `http.route` and `http.response.status_code`.
+    The instrumentation scope is the serving gear's name.
+  - `observability::HealthProbe` — the gateway marks only its built-in probes before merging
+    them with gear routes. Their `GET` and implicit `HEAD` skip access logs and metrics.
+    An explicit gear `HEAD` at the same path stays observable, including raw Axum routes.
 
 ## What it does NOT do
 
@@ -77,6 +89,20 @@ let router = layer_route_auth(
     bearer,
     internal,
 );
+```
+
+The observability layers wrap the host's own layers and its request-span layer:
+
+```rust
+use std::sync::Arc;
+use axum::middleware::from_fn;
+use toolkit_http_middleware::{ObservabilityLayers, http_metrics::{HttpMetrics, propagate_matched_path}};
+
+let router = router.route_layer(from_fn(propagate_matched_path));
+
+let layers = ObservabilityLayers::new()
+    .with_metrics(Arc::new(HttpMetrics::new("my-gear", "")));
+let router = layers.layer(router, request_span_layer);
 ```
 
 ## License

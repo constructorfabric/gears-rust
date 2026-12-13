@@ -16,14 +16,15 @@ use tower_http::{body::Limited, limit::RequestBodyLimit};
 use super::common::resolve_path;
 use crate::config::Defaults;
 
-/// Layer the per-operation transport limit, then the default extractor limit.
-pub fn apply(router: Router, specs: &[OperationSpec], defaults: &Defaults) -> Router {
-    router
-        .layer(from_fn_with_state(
-            Arc::new(RequestBodyLimits::new(specs, defaults)),
-            request_body_limit,
-        ))
-        .layer(DefaultBodyLimit::max(defaults.body_limit_bytes))
+/// Resolve and log the limits once for both the main and probe routers.
+pub fn layers(specs: &[OperationSpec], defaults: &Defaults) -> impl Fn(Router) -> Router {
+    let limits = Arc::new(RequestBodyLimits::new(specs, defaults));
+    let body_limit = defaults.body_limit_bytes;
+    move |router| {
+        router
+            .layer(from_fn_with_state(Arc::clone(&limits), request_body_limit))
+            .layer(DefaultBodyLimit::max(body_limit))
+    }
 }
 
 struct RequestBodyLimits {

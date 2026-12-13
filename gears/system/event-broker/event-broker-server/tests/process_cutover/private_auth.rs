@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result, ensure};
 use reqwest::{Response as HttpResponse, StatusCode};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     convert::Infallible,
     net::SocketAddr,
     sync::{Arc, Mutex},
@@ -730,14 +730,12 @@ async fn the_broker_forwards_only_request_scoped_correlation_to_the_private_serv
             );
         }
     }
-    for (parents, ids, expected_ids) in [
-        (vec![], vec![], vec![]),
-        (vec!["invalid"], vec!["bad id"], vec![]),
-        (
-            vec![PARENT, second],
-            vec!["first-id", "second-id"],
-            vec!["first-id"],
-        ),
+    // The edge replaces missing, invalid and repeated ids before private validation.
+    let mut seen = HashSet::new();
+    for (parents, ids) in [
+        (vec![], vec![]),
+        (vec!["invalid"], vec!["bad id"]),
+        (vec![PARENT, second], vec!["first-id", "second-id"]),
     ] {
         let mut request = pair
             .client
@@ -746,28 +744,32 @@ async fn the_broker_forwards_only_request_scoped_correlation_to_the_private_serv
         for parent in parents {
             request = request.header("traceparent", parent);
         }
-        for id in ids {
+        for &id in &ids {
             request = request.header("x-request-id", id);
         }
         let before = monitor.count();
-        assert_eq!(request.send().await?.status(), StatusCode::OK);
-        let expected = if expected_ids.is_empty() {
-            BTreeMap::new()
-        } else {
-            BTreeMap::from([(
-                "x-request-id".into(),
-                expected_ids.into_iter().map(str::to_owned).collect(),
-            )])
-        };
-        let records = monitor
-            .peer
-            .observations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let response = request.send().await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut echoed = response.headers().get_all("x-request-id").iter();
+        let id = echoed.next().context("missing x-request-id")?.to_str()?;
+        assert!(echoed.next().is_none(), "multiple response ids");
+        // Check the wire format independently of the ingress validator.
+        assert!(
+            (1..=128).contains(&id.len()),
+            "replacement id length {} outside 1..=128",
+            id.len()
+        );
+        let allowed = |b: u8| b.is_ascii_alphanumeric() || b"._:-".contains(&b);
+        assert!(
+            id.bytes().all(allowed),
+            "replacement id {id:?} has a byte outside [A-Za-z0-9._:-]"
+        );
+        assert!(!ids.contains(&id), "edge kept a client request id");
+        assert!(seen.insert(id.to_owned()), "reused request id");
         assert_eq!(
-            &records[before..],
+            monitor.observations_since(before),
             [Observation {
-                metadata: expected,
+                metadata: BTreeMap::from([("x-request-id".into(), vec![id.to_owned()])]),
                 workload_matches: true,
                 known_bearer: true
             }]

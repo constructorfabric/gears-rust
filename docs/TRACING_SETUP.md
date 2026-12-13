@@ -294,6 +294,60 @@ The OpenTelemetry-to-Prometheus translation (for example the collector's
 
 ---
 
+## Inbound HTTP requests
+
+The `api-gateway` (every in-process gear) and the HTTP server of an
+out-of-process gear install the same ingress stack from
+`toolkit-http-middleware` (`ObservabilityLayers`). Each request then gets:
+
+- an **`x-request-id`**: kept when the caller sent one acceptable value (1 to 128
+  bytes of `[A-Za-z0-9._:-]`), otherwise minted: a missing, over-long, empty,
+  repeated or non-conforming (including non-ASCII) inbound id is replaced. The id
+  is echoed on the response, recorded as `request_id` on the `http_request` span,
+  and forwarded by `toolkit-http` unless the caller sets an explicit header.
+  The id is task-local. Before `tokio::spawn`, capture it with
+  `toolkit_trace_context::current_request_id()` and wrap the spawned future in
+  `toolkit_trace_context::with_request_id(id, future)` to propagate it.
+- one **access log** record (target `access_log`) when the response body
+  completes, errors or is dropped, including on a client disconnect.
+  `bytes_sent` counts data bytes yielded by the body. It cannot confirm delivery.
+  Other fields are `request_id`, `method`, `uri` (query values redacted),
+  `remote_addr`, `remote_addr_ip`, `remote_addr_port`, `content_length`,
+  `user_agent` (first 256 bytes), `status`, `duration_ms`, `duration` (µs) and
+  `pid`. The log formatter can add the trace id from the captured context.
+- **HTTP server metrics** (requires `toolkit/otel` on out-of-process servers).
+  `http.server.active_requests` has only `http.request.method`.
+  `http.server.request.duration` (histogram, seconds) also has `http.route`
+  (route template or `unmatched`) and `http.response.status_code`.
+  The scope is the serving gear's name. A non-empty gateway `metrics.prefix`
+  prefixes both names. Out-of-process gears use the plain names.
+
+The stack sits outside the body limit, the request deadline, authentication and
+canonical-error rendering, so `413`, `504` and auth rejections are logged and
+counted with their request id. On an out-of-process gear:
+
+- the drain `503` and, while only the platform-plane routes are published during
+  start-up, the `503` for a tenant route are answered inside the stack: logged
+  and counted;
+- the health probes (`/healthz`, `/readyz`, `/health`, the `OpenAPI` document)
+  and the `503 starting` the server answers before any gear route is published
+  are outside it: not logged or counted.
+
+On the gateway, the built-in probes (`/healthz`, `/readyz`, `/health`) served on
+the main listener (`health.serve: main` or `both`, under `prefix_path` when set)
+get a request id and the `http_request` span, but a `GET` or `HEAD` on them
+writes no access log record and no HTTP metric. A gear that registers its own
+`HEAD` operation at a probe path (`OperationBuilder::new(Method::HEAD, "/healthz")`)
+takes `HEAD` from the built-in probe, and that `HEAD` is logged and counted;
+`GET` on the probe stays excluded. Other methods on those paths, unmatched
+requests (including those the reverse proxy forwards) and every other route are
+logged and counted. The probes on the separate health listener
+(`separate` or `both`) bypass the stack entirely. In `separate` mode the main
+router has no built-in probes, so a gateway route at one of those paths is
+logged and counted like any other.
+
+---
+
 ## Cargo features
 
 The toolkit enables `otel` by default, so telemetry bootstrap is always present.
@@ -309,6 +363,10 @@ toolkit-contract = { workspace = true, features = ["otel"] }  # generated client
 Without `toolkit-http/otel` the `with_otel()` method does not exist and the
 build fails; without `toolkit-contract/otel` generated clients compile fine but
 drop out of the trace.
+
+An out-of-process server built without `toolkit/otel` still echoes request ids
+and writes access logs. It skips HTTP server metrics. The gateway always
+installs the metrics layer. Export requires `opentelemetry.metrics.enabled`.
 
 ---
 

@@ -90,16 +90,25 @@ Every JSON record emitted inside a sampled span then carries top-level
 
 ## Spans, request IDs, and health — for free
 
-With tracing enabled the gateway and toolkit give you, without per-gear wiring:
+With tracing enabled the gateway and toolkit give you, without per-gear wiring,
+on the gateway and on the HTTP server of an out-of-process gear alike:
 
-- a **span per request** (method, route, `request_id`, `trace_id`);
+- a **span per request** (fields `method`, `uri` (the URL path), `request_id`, `trace_id`);
 - **W3C trace-context** propagation in and out (`traceparent`);
 - a **request id** correlated across logs, echoed as an `x-request-id` response
-  header, and forwarded on downstream contract calls — every gear a request
-  touches logs the same `request_id` on its request span;
+  header and forwarded on downstream contract calls in the same task;
+- one **access log** record per request (target `access_log`, written whether or
+  not tracing is enabled) and, with `opentelemetry.metrics.enabled`, the
+  **HTTP server metrics** `http.server.request.duration` and
+  `http.server.active_requests`. A non-empty gateway `metrics.prefix` prefixes
+  both names. Out-of-process gears use the plain names and require the
+  `toolkit/otel` feature for metrics. The scope is the serving gear's name;
 - health endpoints **`/healthz`** (liveness, shallow "ok"), **`/readyz`** (readiness,
   200/503), and **`/health`** (detailed per-component JSON) exposed by the API Gateway. All
-  three are public (no auth) and run on the gateway's middleware surface.
+  three are public. Built-in probes (`GET` and its implicit `HEAD`) are excluded from
+  access logs and HTTP server metrics. On the main listener they still get request IDs
+  and tracing. A gear's own `HEAD` operation at a probe path replaces the implicit `HEAD`
+  and is logged and measured like any other route.
 
 ### Health serving modes
 
