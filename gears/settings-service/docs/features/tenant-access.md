@@ -111,7 +111,7 @@ The standalone seam lives here too, because it is the same boundary drawn from t
 
 ### Clear a Restriction
 
-- [x] `p1` - **ID**: `cpt-cf-settings-service-flow-tenant-access-clear`
+- [ ] `p1` - **ID**: `cpt-cf-settings-service-flow-tenant-access-clear`
 
 **Actor**: `cpt-cf-settings-service-actor-tenant-admin`
 
@@ -134,6 +134,7 @@ The standalone seam lives here too, because it is the same boundary drawn from t
 9. [x] - `p1` - Invoke eviction for the target tenant and every descendant - `inst-ta-clear-8`
 10. [x] - `p1` - Render the response's supplying tenant for the reader as the read does (`inst-ta-read-8`): `supplied_by` is absent with `supplied_from_above: true` when the supplying tenant is above the reader tenant - `inst-ta-clear-11`
 11. [x] - `p1` - **RETURN** `200` with the tenant's resulting effective access, which an ancestor row may still narrow, with its supplying tenant `supplied_by` — absent with `supplied_from_above` when above the reader tenant — and the absent-state ETag - `inst-ta-clear-9`
+12. [ ] - `p1` - Replacing the DELETE in step 7: DB: UPDATE the row to `access` = `overridable` with `updated_at` stamped after the version the tag was compared against, so the pair's version survives the clear; the read, the listing and effective access treat that row as no restriction, and the response carries the cleared row's tag instead of the absent-state tag - `inst-ta-clear-12`
 
 ### Read a Tenant's Access
 
@@ -371,3 +372,6 @@ An access change **MUST** evict the setting's cached entries for the target tena
 - [x] An upsert over an existing restriction rewrites `set_by_tenant` together with `set_by`
 - [x] The set and clear responses collapse a supplying tenant above the reader tenant: `supplied_by` absent and `supplied_from_above: true`, and a setter off the path is withheld there too
 - [x] A platform administrator sees every setter and every supplying tenant on the permissions surface
+- [ ] Restriction rows are carried to the successor when their declaration is upgraded to a new major, by a gear or by an administrator, and the predecessor keeps its own
+- [ ] After absent → set → clear, a `PUT` presenting the absent-state tag read before the set returns `412` and stores nothing, while a `PUT` presenting the cleared row's tag is stored
+- [ ] A cleared pair reads `overridable`, is absent from the restriction listing, and does not narrow the effective access of the tenant or its descendants
