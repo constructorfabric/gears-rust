@@ -573,6 +573,27 @@ enum Rejoin {
     Cancelled,
 }
 
+/// The run-scoped re-JOIN budget: the failures spent since the last opened stream,
+/// and the last failure's error, which an exhausted run reports as its cause.
+struct RecoveryBudget {
+    failures: u32,
+    last_error: Option<EventBrokerError>,
+}
+
+impl RecoveryBudget {
+    fn new() -> Self {
+        Self {
+            failures: 0,
+            last_error: None,
+        }
+    }
+
+    /// Records `error` as the last failure, which an exhausted run reports as its cause.
+    fn record(&mut self, error: EventBrokerError) {
+        self.last_error = Some(error);
+    }
+}
+
 /// What differs between the plain and the transactional slot: the handler call,
 /// where frame positions go, the auto-commit timer and the log texts. The JOIN,
 /// stream, dispatch, retry and re-JOIN loop is shared, as the provided methods.
@@ -628,7 +649,7 @@ trait SlotFlavour: Sync {
         let slot = self.settings();
         trace!(slot_idx = slot.slot_idx, "{}", Self::TEXTS.starting);
         let group_id = slot.group;
-        let mut consecutive_failures = 0u32;
+        let mut budget = RecoveryBudget::new();
         let mut assignment = slot.join_subscription(&ctx, &group_id).await?;
         slot.publish_subscription_id(assignment.id).await;
 
@@ -637,15 +658,10 @@ trait SlotFlavour: Sync {
         // opening the stream. Without this, the broker returns `409
         // PositionsNotSet` on stream-open (defensive backstop). A failed SEEK
         // leaves the subscription and re-JOINs within the re-JOIN budget.
-        if !self.seek_or_leave(&ctx, &group_id, &assignment).await {
+        if let Err(e) = self.seek_or_leave(&ctx, &group_id, &assignment).await {
+            budget.record(e);
             match self
-                .rejoin_and_seek(
-                    &ctx,
-                    &group_id,
-                    assignment.id,
-                    &mut consecutive_failures,
-                    &cancel,
-                )
+                .rejoin_and_seek(&ctx, &group_id, assignment.id, &mut budget, &cancel)
                 .await?
             {
                 Rejoin::Joined(next) => assignment = next,
@@ -683,12 +699,13 @@ trait SlotFlavour: Sync {
             }
             let (first, rest) = match opened {
                 Ok(opened) => opened,
-                Err(EventBrokerError::SubscriptionRecoveryExhausted { .. })
+                Err(EventBrokerError::SubscriptionRecoveryExhausted { last_error, .. })
                     if Self::OPEN_EXHAUSTION_ENDS_RUN =>
                 {
                     return Err(EventBrokerError::SubscriptionRecoveryExhausted {
-                        attempts: consecutive_failures,
+                        attempts: budget.failures,
                         detail: "stream open: recovery exhausted".into(),
+                        last_error,
                     });
                 }
                 Err(e) => {
@@ -697,19 +714,14 @@ trait SlotFlavour: Sync {
                         error = %e,
                         "{}", Self::TEXTS.open_failed
                     );
+                    budget.record(e);
                     // A member whose stream never opened, or never got past its first
                     // frame, may still hold a share of the partitions; a JOIN evicts only
                     // `Disconnected` members. Leave it first; a failed leave leaves it to
                     // the broker's timeouts.
                     let _ = slot.broker.leave(&ctx, sub_id).await;
                     match self
-                        .rejoin_and_seek(
-                            &ctx,
-                            &group_id,
-                            sub_id,
-                            &mut consecutive_failures,
-                            &cancel,
-                        )
+                        .rejoin_and_seek(&ctx, &group_id, sub_id, &mut budget, &cancel)
                         .await?
                     {
                         Rejoin::Joined(next) => assignment = next,
@@ -729,7 +741,7 @@ trait SlotFlavour: Sync {
             };
 
             // Only an open stream starts the re-JOIN budget over.
-            consecutive_failures = 0;
+            budget = RecoveryBudget::new();
             let drain_before_rejoin = match self
                 .consume_stream(&cancel, &mut stream, state, active)
                 .await
@@ -763,7 +775,7 @@ trait SlotFlavour: Sync {
             })
             .await;
             match self
-                .rejoin_and_seek(&ctx, &group_id, sub_id, &mut consecutive_failures, &cancel)
+                .rejoin_and_seek(&ctx, &group_id, sub_id, &mut budget, &cancel)
                 .await
             {
                 Ok(Rejoin::Joined(next)) => assignment = next,
@@ -1294,17 +1306,18 @@ trait SlotFlavour: Sync {
         }
     }
 
-    /// SEEKs a just-joined `assignment` and returns whether it is seeded. A failed
-    /// SEEK is warned and its subscription left, so the slot can re-JOIN in its place;
-    /// a failed leave leaves it to the broker's timeouts.
+    /// SEEKs a just-joined `assignment`. A failed SEEK is warned and its subscription
+    /// left, so the slot can re-JOIN in its place; a failed leave leaves it to the
+    /// broker's timeouts. The SEEK's error is returned for the caller's budget to
+    /// record; the run carries it as the cause once the budget is spent.
     async fn seek_or_leave(
         &self,
         ctx: &SecurityContext,
         group_id: &ConsumerGroupId,
         assignment: &SubscriptionAssignment,
-    ) -> bool {
+    ) -> Result<(), EventBrokerError> {
         let Err(e) = self.resolve_and_seek(ctx, group_id, assignment).await else {
-            return true;
+            return Ok(());
         };
         let slot = self.settings();
         warn!(
@@ -1313,19 +1326,20 @@ trait SlotFlavour: Sync {
             "{}", Self::TEXTS.seek_failed
         );
         let _ = slot.broker.leave(ctx, assignment.id).await;
-        false
+        Err(e)
     }
 
     /// Re-JOINs in place of `previous_subscription_id` and seeds the new subscription's
     /// positions: a fresh subscription id has no SEEK history on the broker.
     ///
-    /// Each attempt counts one failure in `consecutive_failures`, emits
+    /// Each attempt counts one failure in the run's `RecoveryBudget`, emits
     /// `SubscriptionRejoining` and waits 250 ms times the failures so far, then JOINs
-    /// and SEEKs. A failed JOIN is warned and attempted again; a failed SEEK is warned,
-    /// its subscription left, and attempted again. The count is the run's and carries
-    /// over between calls, so every re-JOIN attempt (after a stream end, a failed open,
-    /// or a failed JOIN or SEEK) spends one, and only an opened stream resets it. Past
-    /// `max_rejoin_attempts` the run ends with `SubscriptionRecoveryExhausted`. Every
+    /// and SEEKs. A failed JOIN is warned, recorded in the budget and attempted again;
+    /// a failed SEEK is warned, its subscription left, recorded, and attempted again.
+    /// The budget is the run's and carries over between calls, so every re-JOIN attempt
+    /// (after a stream end, a failed open, or a failed JOIN or SEEK) spends one, and
+    /// only an opened stream resets it. Past `max_rejoin_attempts` the run ends with
+    /// `SubscriptionRecoveryExhausted`, carrying the last recorded failure. Every
     /// attempt counts before it waits, so the loop ends within the budget whatever each
     /// attempt does.
     ///
@@ -1338,16 +1352,17 @@ trait SlotFlavour: Sync {
         ctx: &SecurityContext,
         group_id: &ConsumerGroupId,
         mut previous_subscription_id: SubscriptionId,
-        consecutive_failures: &mut u32,
+        budget: &mut RecoveryBudget,
         cancel: &CancellationToken,
     ) -> Result<Rejoin, EventBrokerError> {
         let slot = self.settings();
         loop {
-            *consecutive_failures += 1;
-            if *consecutive_failures > slot.max_rejoin_attempts {
+            budget.failures += 1;
+            if budget.failures > slot.max_rejoin_attempts {
                 return Err(EventBrokerError::SubscriptionRecoveryExhausted {
-                    attempts: *consecutive_failures,
+                    attempts: budget.failures,
                     detail: Self::TEXTS.rejoin_exhausted.into(),
+                    last_error: budget.last_error.take().map(Box::new),
                 });
             }
             slot.emit_runtime_event(ConsumerRuntimeEvent::SubscriptionRejoining {
@@ -1355,7 +1370,7 @@ trait SlotFlavour: Sync {
                 previous_subscription: previous_subscription_id,
             })
             .await;
-            let backoff = Duration::from_millis(250) * (*consecutive_failures);
+            let backoff = Duration::from_millis(250) * budget.failures;
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Ok(Rejoin::Cancelled),
@@ -1374,14 +1389,18 @@ trait SlotFlavour: Sync {
                         error = %e,
                         "{}", Self::TEXTS.rejoin_failed
                     );
+                    budget.record(e);
                     continue;
                 }
             };
             slot.publish_subscription_id(assignment.id).await;
-            if self.seek_or_leave(ctx, group_id, &assignment).await {
-                return Ok(Rejoin::Joined(assignment));
+            match self.seek_or_leave(ctx, group_id, &assignment).await {
+                Ok(()) => return Ok(Rejoin::Joined(assignment)),
+                Err(e) => {
+                    budget.record(e);
+                    previous_subscription_id = assignment.id;
+                }
             }
-            previous_subscription_id = assignment.id;
         }
     }
 }

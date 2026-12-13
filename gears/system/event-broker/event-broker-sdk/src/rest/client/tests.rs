@@ -474,6 +474,201 @@ async fn a_typed_consumer_group_query_renders_its_odata_filter() {
     );
 }
 
+/// The typed topic query renders the documented filterable field (`id`, `eq`
+/// for one id, `in` for several) as `$filter`; an empty query sends no query
+/// string at all. The served page decodes into the SDK's `Topic` model with
+/// its page fields. The query strings are compared decoded: the
+/// percent-encoding is the form encoder's.
+#[tokio::test]
+async fn list_topics_sends_the_id_filter() {
+    use axum::extract::RawQuery;
+    use axum::routing::get;
+    use toolkit_utils::iso8601_duration::Iso8601Duration;
+
+    use ::gts::GtsInstanceId;
+
+    use crate::models::TopicQuery;
+
+    let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+    let recorder = Arc::clone(&seen);
+    let orders = GtsInstanceId::try_new("gts.cf.core.events.topic.v1~example.eb.sdk.orders.v1")
+        .expect("a valid topic instance id");
+    let audit = GtsInstanceId::try_new("gts.cf.core.events.topic.v1~example.eb.sdk.audit.v1")
+        .expect("a valid topic instance id");
+    let orders_wire = orders.clone();
+    let audit_wire = audit.clone();
+    let base_url = serve(Router::new().route(
+        "/event-broker/v1/topics",
+        get(move |RawQuery(query): RawQuery| async move {
+            recorder.lock().expect("the recorder lock").push(query);
+            axum::Json(json!({
+                "items": [
+                    {
+                        "id": orders_wire.as_ref(),
+                        "description": "orders topic",
+                        "retention": "PT168H",
+                    },
+                    {
+                        "id": audit_wire.as_ref(),
+                        "description": "audit topic",
+                        "retention": null,
+                    },
+                ],
+                "page_info": {"next_cursor": "page-2", "prev_cursor": "page-0", "limit": 25},
+            }))
+        }),
+    ))
+    .await;
+    let broker = RestBroker::new(base_url).expect("build the client");
+    let ctx = SecurityContext::anonymous();
+
+    let page = broker
+        .list_topics(&ctx, TopicQuery::new().id(orders.clone()).id(audit.clone()))
+        .await
+        .expect("the listing succeeds");
+
+    let recorded: Vec<Option<String>> = seen.lock().expect("the recorder lock").clone();
+    type Pairs = Vec<(String, String)>;
+    let decoded: Vec<Option<Pairs>> = recorded
+        .iter()
+        .map(|query| {
+            query
+                .as_deref()
+                .map(|q| serde_html_form::from_str(q).expect("the query string decodes as a form"))
+        })
+        .collect();
+    assert_eq!(
+        decoded,
+        vec![Some(vec![(
+            "$filter".to_owned(),
+            format!("id in ('{orders}','{audit}')"),
+        )])],
+    );
+
+    let [orders_topic, audit_topic] = page.items.as_slice() else {
+        panic!("the served page holds two topics: {:?}", page.items);
+    };
+    assert_eq!(orders_topic.id, orders);
+    assert_eq!(orders_topic.description, "orders topic");
+    assert_eq!(
+        orders_topic.retention,
+        Some(Iso8601Duration::from(Duration::from_secs(168 * 60 * 60))),
+    );
+    assert_eq!(audit_topic.id, audit);
+    assert_eq!(audit_topic.description, "audit topic");
+    assert_eq!(audit_topic.retention, None);
+    assert_eq!(page.next_cursor.as_deref(), Some("page-2"));
+    assert_eq!(page.prev_cursor.as_deref(), Some("page-0"));
+    assert_eq!(page.limit, 25);
+
+    broker
+        .list_topics(&ctx, TopicQuery::default())
+        .await
+        .expect("the default listing succeeds");
+    let recorded: Vec<Option<String>> = seen.lock().expect("the recorder lock").clone();
+    assert_eq!(recorded[1], None, "an empty query sends no query string");
+}
+
+/// The typed event-type query renders the documented filterable fields (`id`,
+/// `topic`) as one `$filter`; an empty query sends no query string at all. The
+/// served page decodes into the SDK's `EventType` model with its page fields.
+#[tokio::test]
+async fn list_event_types_sends_the_filter_and_reads_one_page() {
+    use axum::extract::RawQuery;
+    use axum::routing::get;
+
+    use ::gts::{GtsInstanceId, GtsTypeId};
+
+    use crate::models::EventTypeQuery;
+
+    let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+    let recorder = Arc::clone(&seen);
+    let placed = GtsTypeId::try_new("gts.cf.core.events.event.v1~example.eb.sdk.placed.v1~")
+        .expect("a valid event type id");
+    let orders = GtsInstanceId::try_new("gts.cf.core.events.topic.v1~example.eb.sdk.orders.v1")
+        .expect("a valid topic instance id");
+    let placed_wire = placed.clone();
+    let orders_wire = orders.clone();
+    let base_url = serve(Router::new().route(
+        "/event-broker/v1/event-types",
+        get(move |RawQuery(query): RawQuery| async move {
+            recorder.lock().expect("the recorder lock").push(query);
+            axum::Json(json!({
+                "items": [{
+                    "id": placed_wire.as_ref(),
+                    "topic": orders_wire.as_ref(),
+                    "description": "the placed order type",
+                    "allowed_subject_types": ["gts.x.eb.sdk.subject.v1~"],
+                    "partition_key": "/subject_tenant",
+                    "data_schema": {"type": ["object", "null"]},
+                }],
+                "page_info": {"next_cursor": null, "prev_cursor": null, "limit": 25},
+            }))
+        }),
+    ))
+    .await;
+    let broker = RestBroker::new(base_url).expect("build the client");
+    let ctx = SecurityContext::anonymous();
+
+    let page = broker
+        .list_event_types(
+            &ctx,
+            EventTypeQuery::new()
+                .id(placed.clone())
+                .topic(orders.clone()),
+        )
+        .await
+        .expect("the listing succeeds");
+
+    let recorded: Vec<Option<String>> = seen.lock().expect("the recorder lock").clone();
+    type Pairs = Vec<(String, String)>;
+    let decoded: Vec<Option<Pairs>> = recorded
+        .iter()
+        .map(|query| {
+            query
+                .as_deref()
+                .map(|q| serde_html_form::from_str(q).expect("the query string decodes as a form"))
+        })
+        .collect();
+    assert_eq!(
+        decoded,
+        vec![Some(vec![(
+            "$filter".to_owned(),
+            format!("id eq '{placed}' and topic eq '{orders}'"),
+        )])],
+    );
+
+    let [event_type] = page.items.as_slice() else {
+        panic!("the served page holds one event type: {:?}", page.items);
+    };
+    assert_eq!(event_type.id, placed);
+    assert_eq!(event_type.topic, orders);
+    assert_eq!(
+        event_type.description.as_deref(),
+        Some("the placed order type")
+    );
+    assert_eq!(
+        event_type
+            .allowed_subject_types
+            .iter()
+            .map(|pattern| pattern.pattern().to_owned())
+            .collect::<Vec<_>>(),
+        vec!["gts.x.eb.sdk.subject.v1~".to_owned()],
+    );
+    assert_eq!(event_type.partition_key, "/subject_tenant");
+    assert_eq!(event_type.data_schema, json!({"type": ["object", "null"]}));
+    assert_eq!(page.next_cursor, None);
+    assert_eq!(page.prev_cursor, None);
+    assert_eq!(page.limit, 25);
+
+    broker
+        .list_event_types(&ctx, EventTypeQuery::default())
+        .await
+        .expect("the default listing succeeds");
+    let recorded: Vec<Option<String>> = seen.lock().expect("the recorder lock").clone();
+    assert_eq!(recorded[1], None, "an empty query sends no query string");
+}
+
 /// `with_sync_wait` caps the wait a persisted publish asks for, so the client's request
 /// timeout ([`request_timeout`]) always outlasts the broker's hold.
 #[tokio::test]
@@ -1104,15 +1299,20 @@ fn context_with_bearer(bearer: &str) -> SecurityContext {
 
 #[tokio::test]
 async fn a_rest_broker_without_a_token_provider_sends_the_contexts_bearer() {
+    use crate::models::TopicQuery;
+
     let (base_url, seen) = topics_server().await;
     let broker = RestBroker::new(base_url).expect("build the client");
 
-    let topics = tokio::time::timeout(BOUND, broker.list_topics(&context_with_bearer("ctx-token")))
-        .await
-        .expect("the call ends within the bound")
-        .expect("an empty page is a success");
+    let topics = tokio::time::timeout(
+        BOUND,
+        broker.list_topics(&context_with_bearer("ctx-token"), TopicQuery::default()),
+    )
+    .await
+    .expect("the call ends within the bound")
+    .expect("an empty page is a success");
 
-    let [] = topics.as_slice() else {
+    let [] = topics.items.as_slice() else {
         panic!("an empty page lists no topic, got {topics:?}");
     };
     assert_eq!(recorded(&seen), vec![Some("Bearer ctx-token".to_owned())]);
@@ -1188,6 +1388,8 @@ fn provider(token_base: &str, secret: &str) -> TokenProvider {
 
 #[tokio::test]
 async fn a_rest_broker_with_a_token_provider_sends_the_providers_current_bearer_on_every_call() {
+    use crate::models::TopicQuery;
+
     let (token_base, token_requests) = token_server().await;
     let (base_url, seen) = topics_server().await;
     let tokens = provider(&token_base, "test-secret");
@@ -1198,9 +1400,9 @@ async fn a_rest_broker_with_a_token_provider_sends_the_providers_current_bearer_
     let ctx = context_with_bearer("ctx-token");
 
     let (first, invalidated, second) = tokio::time::timeout(BOUND, async {
-        let first = broker.list_topics(&ctx).await;
+        let first = broker.list_topics(&ctx, TopicQuery::default()).await;
         let invalidated = tokens.invalidate().await;
-        let second = broker.list_topics(&ctx).await;
+        let second = broker.list_topics(&ctx, TopicQuery::default()).await;
         (first, invalidated, second)
     })
     .await
@@ -1209,7 +1411,7 @@ async fn a_rest_broker_with_a_token_provider_sends_the_providers_current_bearer_
     let first = first.expect("the first call succeeds");
     invalidated.expect("the provider fetches a new token");
     let second = second.expect("the second call succeeds");
-    let ([], []) = (first.as_slice(), second.as_slice()) else {
+    let ([], []) = (first.items.as_slice(), second.items.as_slice()) else {
         panic!("an empty page lists no topic, got {first:?} and {second:?}");
     };
     assert_eq!(
@@ -1224,6 +1426,8 @@ async fn a_rest_broker_with_a_token_provider_sends_the_providers_current_bearer_
 
 #[tokio::test]
 async fn a_provider_bearer_survives_a_later_sync_wait_change() {
+    use crate::models::TopicQuery;
+
     let (token_base, _) = token_server().await;
     let (base_url, seen) = topics_server().await;
     let broker = RestBroker::new(base_url)
@@ -1233,12 +1437,15 @@ async fn a_provider_bearer_survives_a_later_sync_wait_change() {
         .with_sync_wait(Duration::from_secs(10))
         .expect("rebuild the client with a new sync wait");
 
-    let topics = tokio::time::timeout(BOUND, broker.list_topics(&context_with_bearer("ctx-token")))
-        .await
-        .expect("the call ends within the bound")
-        .expect("an empty page is a success");
+    let topics = tokio::time::timeout(
+        BOUND,
+        broker.list_topics(&context_with_bearer("ctx-token"), TopicQuery::default()),
+    )
+    .await
+    .expect("the call ends within the bound")
+    .expect("an empty page is a success");
 
-    let [] = topics.as_slice() else {
+    let [] = topics.items.as_slice() else {
         panic!("an empty page lists no topic, got {topics:?}");
     };
     assert_eq!(recorded(&seen), vec![Some("Bearer tok-1".to_owned())]);
