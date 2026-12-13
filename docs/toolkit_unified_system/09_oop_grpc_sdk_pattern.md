@@ -62,18 +62,21 @@ From `examples/oop-gears/calculator/calculator/src/main.rs`:
 ```rust
 use toolkit::bootstrap::oop::{OopRunOptions, run_oop_with_options};
 
+let defaults = OopRunOptions::default();
 let opts = OopRunOptions {
     gear_name: "calculator".to_string(),
     verbose: cli.verbose,
-    config_path: cli.config,
-    ..Default::default()
+    // `--config` wins; otherwise keep the `TOOLKIT_CONFIG_PATH` path read by `default()`.
+    config_path: cli.config.or(defaults.config_path),
+    ..defaults
 };
 
 run_oop_with_options(opts).await
 ```
 
 `OopRunOptions::default()` reads `TOOLKIT_CONFIG_PATH` and `TOOLKIT_DIRECTORY_ENDPOINT` (fallback
-`http://127.0.0.1:50051`). The master host sets `TOOLKIT_DIRECTORY_ENDPOINT` and `TOOLKIT_MODULE_CONFIG`;
+`http://127.0.0.1:50051`). Setting `config_path: cli.config` directly would replace the environment
+path with `None` when `--config` is absent, so fall back to the default's value as above. The master host sets `TOOLKIT_DIRECTORY_ENDPOINT` and `TOOLKIT_MODULE_CONFIG`;
 the config path comes from the gear's `execution.args`.
 
 ### OopRunOptions fields

@@ -14,7 +14,7 @@
 - **Rule**: Read request bodies, paths and queries with `toolkit::api::rest::extract::{Json, Path, Query}` so rejections are `Problem` responses.
 - **Rule**: Observability is provided by gateway: request tracing and `X-Request-Id` are already handled.
 - **Rule**: Do not add transport middlewares (CORS, timeouts, compression, body limits) at gear level.
-- **Rule**: The gateway enforces a per-route request deadline (`request_timeout_middleware`, `gears/system/api-gateway/src/middleware/request_timeout.rs`). Routes inherit `defaults.request_timeout` from the api-gateway config (`DEFAULT_REQUEST_TIMEOUT` = 30s in `gears/system/api-gateway/src/config.rs`). If work may exceed it, return `202 Accepted`, or declare a longer deadline with `.request_timeout(..)` / opt out with `.no_request_timeout()` (see [Auth, license, visibility and timeout](#auth-license-visibility-and-timeout)).
+- **Rule**: The gateway enforces a per-route request deadline (`request_timeout_middleware`, `gears/system/api-gateway/src/middleware/request_timeout.rs`). Routes inherit `defaults.request_timeout` from the api-gateway config (`DEFAULT_REQUEST_TIMEOUT` = 30s in `gears/system/api-gateway/src/config.rs`). The deadline ends when the handler returns its response; a streamed response body is not timed. If work may exceed it, return `202 Accepted`, or declare a longer deadline with `.request_timeout(..)` / opt out with `.no_request_timeout()` (see [Auth, license, visibility and timeout](#auth-license-visibility-and-timeout)).
 
 ## Registration
 
@@ -105,7 +105,7 @@ Every operation picks one auth mode, and `register()` requires a license decisio
 | `.exposed()` | Visibility axis, independent of auth. Emits `x-toolkit-visibility: exposed` on the operation in OpenAPI (`libs/toolkit/src/api/openapi_registry.rs`); edge `GatewayProvider`s (`libs/toolkit-gateway`) read it to route traffic to out-of-process gears. In-process routes are served by api-gateway whether or not they are exposed. Ignored with a warning on platform-authenticated routes. |
 | `.public()` | Deprecated alias for `.anonymous().exposed()`. |
 | `.request_timeout(Duration)` | Per-route deadline replacing the gateway's `defaults.request_timeout` (capped by `defaults.max_request_timeout` when set). |
-| `.no_request_timeout()` | Exempts the route from the gateway deadline; for long-lived streams (SSE, multipart). When `defaults.max_request_timeout` is set, the route gets that maximum instead and the gateway logs a warning. |
+| `.no_request_timeout()` | Exempts the route from the gateway deadline. The deadline covers the time until the handler returns its response (headers), not the response body stream, so an SSE route that returns headers promptly does not need it; use it only when producing the response takes longer, for example a handler that reads a long multipart upload. Without a configured `defaults.max_request_timeout` the route then has no deadline at all, including when the handler hangs. When `defaults.max_request_timeout` is set, the route gets that maximum instead and the gateway logs a warning. |
 
 Anonymous endpoint:
 

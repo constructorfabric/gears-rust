@@ -29,12 +29,13 @@ async fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
 
-    // Use CLI config if provided, otherwise fall back to Default (which checks MODULE_CONFIG_PATH env var)
+    // `--config` wins; otherwise keep the `TOOLKIT_CONFIG_PATH` path read by `default()`.
+    let defaults = OopRunOptions::default();
     let opts = OopRunOptions {
         gear_name: "calculator".to_string(),
         verbose: cli.verbose,
-        config_path: cli.config,
-        ..Default::default()
+        config_path: cli.config.or(defaults.config_path),
+        ..defaults
     };
 
     run_oop_with_options(opts).await

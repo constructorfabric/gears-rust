@@ -82,8 +82,8 @@ The workspace `coverage` job itself has no floor and does not fail on a percenta
 
 > **No "integration" coverage mode.** `make coverage-unit` does not enable the
 > `integration` feature, so integration tests are not in the local coverage report.
-> In CI, the `graph-storage` and `github-mirror` jobs upload coverage from their own
-> PostgreSQL lanes (2.3).
+> In CI, the `graph-storage` job uploads coverage from its own PostgreSQL lane, and the
+> `github-mirror` job uploads coverage from its own SQLite-backed run (2.3).
 
 ### 2.3 CI coverage
 
@@ -91,8 +91,10 @@ The `coverage` job in `ci.yml` runs on every PR using `cargo-llvm-cov` (nightly)
 uploads an LCOV report to Codecov. It does not fail on a coverage percentage; Codecov
 evaluates the uploaded reports and posts the `patch` and `project` status checks on the PR
 (see 2.1). The
-graph-storage and github-mirror jobs upload their own reports as well, since the workspace
-job cannot run their PostgreSQL lanes.
+graph-storage and github-mirror jobs upload their own reports as well. graph-storage runs its
+PostgreSQL lane, which the workspace job cannot. The github-mirror coverage job does not enable
+`integration`, so its tests use `sqlite::memory:`; the PostgreSQL and MariaDB lane
+(`make test-github-mirror-db`) runs in a separate job and uploads no coverage.
 
 ### 2.4 Reports
 

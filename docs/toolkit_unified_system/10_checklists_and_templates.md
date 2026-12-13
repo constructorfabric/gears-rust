@@ -55,4 +55,11 @@ pub fn ctx_deny_all() -> SecurityContext {
 }
 ```
 
+Despite its name, `ctx_deny_all` only builds an anonymous context; whether access is denied is the
+PDP's decision. The users-info `MockAuthZResolver` allows an anonymous subject: on the
+`require_constraints(false)` path that `get_user` uses it returns `decision: true`, and
+`list_users_page` fails only because the PEP requires constraints and the mock returns none
+(`deny_all_returns_forbidden` in `tests_tenant_scoping.rs`). For a denial test, use a mock PDP that
+returns `decision: false`.
+
 For tenant isolation, build one context per tenant and assert that a context for tenant A does not see rows seeded for tenant B. The same file has the in-memory DB, seeding, and mock PDP helpers (`inmem_db`, `seed_user`, `build_services_with_authz`); copy the pattern instead of writing new fixtures.

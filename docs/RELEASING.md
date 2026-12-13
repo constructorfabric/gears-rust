@@ -16,7 +16,9 @@ This repository uses **release-plz** to automate:
    an ordinary push it finds nothing to do and exits. This is also what makes the pipeline
    self-healing: the job retries a failed publish up to twice
    ([`tools/scripts/release_retry.py`](../tools/scripts/release_retry.py)), and if it is
-   still interrupted, the next push to `main` finishes it — no manual intervention.
+   still interrupted, the next push to `main` finishes the crate publish — no manual
+   intervention. Images and charts are not self-healing in the same way; see
+   [Images and Helm charts](#images-and-helm-charts).
 2. `release-plz release-pr` opens or updates a **Release PR** with:
    - crate versions (per-crate, based on each crate's `Cargo.toml`)
    - the root [`CHANGELOG.md`](../CHANGELOG.md)
@@ -48,6 +50,12 @@ Helm chart, and signs both with keyless cosign. Released crates that are not in
 `deploy/components.yaml` get no image or chart. The `toolkit-platform` umbrella chart is not a
 crate and is published by running `publish-artifacts.yml` manually (`workflow_dispatch`).
 See [`deploy/README.md`](../deploy/README.md) for details.
+
+A release is listed in `releases` only by the run that tags it. If that run is cancelled after
+the tag is created and before `Collect releases`, or a `publish` matrix entry fails, no later push
+lists the release again, so its image and chart are never published automatically. Publish them
+by hand: run `publish-artifacts.yml` with that `component` and `version`
+([`deploy/README.md`](../deploy/README.md#releasing)).
 
 ### What gets published
 
@@ -181,10 +189,13 @@ If you need a hotfix / manual release, prefer triggering the GitHub Actions work
 
 Note: `mode = release` publishes whatever is on the target branch and does not block on
 CI, so confirm the branch is green first. Running the workspace tests locally gives
-faster feedback than waiting for CI:
+faster feedback than waiting for CI. `GEAR=` clears a `GEAR` set in the environment, which
+would otherwise narrow `make test` to one gear. nextest does not run doctests, so run them
+separately:
 
 ```bash
-make test
+make test GEAR=
+cargo test --workspace --doc
 ```
 
 Fallback if CI is unavailable: publish locally from a clean checkout (you must have `CARGO_REGISTRY_TOKEN` set):

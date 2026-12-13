@@ -190,8 +190,10 @@ sequenceDiagram
 | Secure DB access: `.secure().scope_with(&scope)`, `secure_insert`, `secure_update_with_scope` | `get` / `list_page` / `create` / `update` in `gears/mini-chat/mini-chat/src/infra/db/repo/chat_repo.rs`; enforcement points in [authorization DESIGN § Scope Determination](../arch/authorization/DESIGN.md#scope-determination) |
 | Response: `ApiResult<T>`, `IntoResponse for CanonicalError`, `canonical_error_middleware` | [05_errors_rfc9457.md](05_errors_rfc9457.md) |
 
-For a point operation the gear maps "0 rows in scope" to `404`, so an unauthorized
-caller cannot tell a forbidden row from a missing one.
+For a point operation the gear maps "0 rows in scope" to `404`: a row that the PDP's
+constraints filter out of an allowed, scoped query looks the same as a missing row. This
+holds only for rows filtered by the query. A PDP denial is returned before the query runs and
+maps to `403`.
 
 ### Plugins in the trajectory
 

@@ -200,8 +200,13 @@ export APP__LOGGING__DEFAULT__CONSOLE_LEVEL="debug"
 export APP__OPENTELEMETRY__TRACING__ENABLED=true
 ```
 
+Gear files in `gears_dir` are merged after these overrides and replace the whole gear entry: if
+`gears_dir` contains `api-gateway.yaml`, an `APP__GEARS__API_GATEWAY__...` variable has no effect and
+the file's values win.
+
 `${VAR}` placeholders in YAML are expanded from the environment in database `dsn`, `password` and `params`, and in gear
-`config` fields marked `#[expand_vars]` (see [guidelines/SECURITY.md](guidelines/SECURITY.md#secrets)). Use them to
+`config` fields marked `#[expand_vars]`. A database `password` is expanded only when the whole value is one `${VAR}`;
+`prefix_${DB_PASSWORD}` stays literal (see [guidelines/SECURITY.md](guidelines/SECURITY.md#secrets)). Use them to
 keep secrets out of config files.
 
 ## Testing

@@ -868,9 +868,14 @@ where
         self
     }
 
-    /// Exempt this operation from the gateway request timeout entirely; for
-    /// long-lived streaming routes (SSE, multipart streams) that a unary
-    /// deadline would truncate.
+    /// Exempt this operation from the gateway request timeout entirely.
+    ///
+    /// The gateway deadline ends when the handler returns its response
+    /// (headers); a streamed response body, such as SSE, is not timed. Use
+    /// this only when producing the response takes longer, for example a
+    /// handler that reads a long multipart upload. Unless
+    /// `defaults.max_request_timeout` is set, the route then has no deadline,
+    /// even if the handler hangs.
     pub fn no_request_timeout(mut self) -> Self {
         self.spec.request_timeout = RouteTimeout::Disabled;
         self

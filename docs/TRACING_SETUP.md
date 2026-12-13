@@ -288,19 +288,26 @@ The OpenTelemetry-to-Prometheus translation (for example the collector's
 ## Cargo features
 
 The toolkit enables `otel` by default, so telemetry bootstrap is always present.
-Two features are **not** default and silently remove outbound instrumentation
-when missing:
+Two features are **not** default and remove outbound client metrics when missing:
 
 ```toml
 [dependencies]
-toolkit-http = { workspace = true, features = ["otel"] }      # traceparent injection, .with_metrics()
-toolkit-contract = { workspace = true, features = ["otel"] }  # generated clients
+toolkit-http = { workspace = true, features = ["otel"] }      # .with_metrics(), .with_metrics_by()
+toolkit-contract = { workspace = true, features = ["otel"] }  # RED metrics in generated clients
 ```
 
-Without `toolkit-http/otel`, `with_otel()` still compiles and creates the client
-span but injects no `traceparent`, so the downstream service starts a new trace;
+`traceparent` injection is gated by `toolkit-trace-context/otel`. Both features above
+enable it, but so does the toolkit's default `otel` feature, and Cargo unifies features
+across the binary, so a binary that uses `toolkit` with default features injects
+`traceparent` (given an active span and a configured propagator) even without
+`toolkit-http/otel`. Only when nothing in the build enables
+`toolkit-trace-context/otel` does injection become a no-op, and the downstream
+service then starts a new trace.
+
+What the two features gate on their own: without `toolkit-http/otel`,
 `with_metrics` / `with_metrics_by` do not exist and the build fails. Without
-`toolkit-contract/otel` generated clients compile fine but drop out of the trace.
+`toolkit-contract/otel`, generated clients compile but are built without
+`.with_metrics(..)`, so they emit no RED client metrics.
 
 ---
 
@@ -374,7 +381,7 @@ runs a connectivity probe; look for `OpenTelemetry layer created successfully`
 and `OpenTelemetry metrics initialized successfully`.
 
 **Traces stop at a service boundary.** Outbound HTTP needs `.with_otel()` and
-the `toolkit-http/otel` feature. Note that **gRPC hops do not propagate trace
+`toolkit-trace-context/otel` enabled somewhere in the build (see [Cargo features](#cargo-features)). Note that **gRPC hops do not propagate trace
 context yet**, so an internal gRPC call currently starts a new, unlinked trace.
 
 **Config file fails to load.** `deny_unknown_fields` rejects any key it does not

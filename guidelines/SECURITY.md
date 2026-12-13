@@ -8,11 +8,15 @@ Short secure-coding rules for gear code. The full security model is in
 
 1. Deserialize request input into typed DTOs through `toolkit::api::rest::extract::{Json, Path, Query}`, not axum's
    built-in extractors. A failed extraction (oversized body, wrong `Content-Type`, schema mismatch) renders as an RFC 9457
-   problem (`400` for path and query, `413`/`415`/`422` for JSON bodies) instead of axum's plain-text rejection.
+   problem instead of axum's plain-text rejection. The status is axum's: `400` for a bad path or query value and for
+   malformed JSON, `413`/`415`/`422` for oversized, wrong-type or schema-mismatched JSON bodies, and `500` for a path
+   extractor that does not match its route (a server bug, not client input). Do not treat this list as exhaustive.
 2. Check business invariants in the domain layer and return `InvalidArgument` (HTTP `400`), as described in
    [docs/arch/errors/DESIGN.md](../docs/arch/errors/DESIGN.md).
 3. Declare every route through `OperationBuilder` with `.authenticated()` (tenant bearer token),
-   `.platform_authenticated()` (internal platform token), or `.anonymous()` only for routes that are public by design. Authentication runs in the API Gateway middleware; handlers receive a ready `SecurityContext`.
+   `.platform_authenticated()` (internal platform token), or `.anonymous()` only for routes that are public by design. Authentication runs in the API Gateway middleware. Handlers of `.authenticated()` and `.anonymous()` routes
+   read `Extension<SecurityContext>`; handlers of `.platform_authenticated()` routes read
+   `Extension<PlatformSecurityContext>` instead and get no `SecurityContext`.
 
 ## Data access
 

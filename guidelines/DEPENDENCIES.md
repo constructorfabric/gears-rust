@@ -30,8 +30,10 @@ or define a struct.
 
 ## Errors
 
-- Domain errors are `thiserror` enums (`DomainError` in `<gear>/src/domain/error.rs`), and SDK traits return the
-  gear's typed SDK error (`<GearName>Error` in `<gear>-sdk/src/errors.rs`); see the error placement table in
+- Domain errors are `thiserror` enums (`DomainError` in `<gear>/src/domain/error.rs`). New SDK traits return
+  `Result<_, CanonicalError>`; a gear-specific SDK error enum is either a legacy type or an optional typed
+  projection with `From<CanonicalError>`
+  ([ADR 0005](../docs/arch/errors/ADR/0005-cpt-cf-adr-sdk-canonical-projection.md)). See the core invariants in
   [05_errors_rfc9457.md](../docs/toolkit_unified_system/05_errors_rfc9457.md).
 - `anyhow` appears at the gear lifecycle boundary and in binaries: `Gear::init` returns `anyhow::Result<()>`
   (`libs/toolkit/src/contracts.rs`).

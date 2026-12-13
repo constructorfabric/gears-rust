@@ -22,6 +22,7 @@ The DNA documents (items 1 and 2) are shared across projects. Where they conflic
   `libs/toolkit-canonical-errors`, which renders as that crate's RFC 9457 `Problem`; do not define a local one
   ([canonical error categories](../docs/arch/errors/DESIGN.md#12-canonical-error-categories)).
 - **Validation status.** DNA uses `422` for validation errors. In Gears canonical `InvalidArgument` maps to `400`
-  (`ProblemCategory::http_status` in `libs/toolkit-canonical-errors/src/problem.rs`). `413`, `415` and `422` come only
-  from request extraction rejections in `toolkit::api::rest::extract` (see the `OperationBuilder::standard_errors` doc
-  comment).
+  (`ProblemCategory::http_status` in `libs/toolkit-canonical-errors/src/problem.rs`). Request extraction rejections in
+  `toolkit::api::rest::extract` are one source of `413`, `415` and `422` (see the `OperationBuilder::standard_errors`
+  doc comment); they are not the only one, for example OAGW returns `413` from its proxy handler when
+  `Content-Length` exceeds its limit.
