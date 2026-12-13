@@ -4,7 +4,7 @@ status: superseded by cpt-cf-binding-adr-consumer-wiring and cpt-toolkit-adr-cli
 
 # ADR-0003: Universal Lazy Typed REST Clients for OoP Gears
 
-> **Superseded by [Consumer Wiring via `#[toolkit::consumes]`](../../arch/toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md) and [ADR-0005: Client Circuit Breaker](./0005-toolkit-client-circuit-breaker.md).** Only part of Phase 1 shipped: REST endpoint discovery (`DirectoryClient::resolve_rest_service`). The `ClientDescriptor` trait, `RestClientProvider` / `GrpcClientProvider`, `LazyClientError`, the `clients = [...]` gear attribute and the `libs/toolkit/src/clients/` module were never built. Consumers declare dependencies with `#[toolkit::consumes]`, the runtime wires lazily resolving clients in its proxy-wiring phase, and the circuit breaker lives in `libs/toolkit-resilience`. The design below is kept as a historical record.
+> **Superseded by [Consumer Wiring via `#[toolkit::consumes]`](../../arch/toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md) and [ADR-0005: Client Circuit Breaker](./0005-toolkit-client-circuit-breaker.md).** Only part of Phase 1 shipped: REST endpoint discovery (`DirectoryClient::resolve_rest_service`). The `ClientDescriptor` trait, `RestClientProvider` / `GrpcClientProvider`, `LazyClientError`, the `clients = [...]` gear attribute and the `libs/toolkit/src/clients/` module were never built. Consumers declare dependencies with `#[toolkit::consumes]`, the runtime wires lazily resolving clients in its proxy-wiring phase, and the circuit breaker lives in `libs/toolkit-resilience`. The design below is kept as a historical record; the `calculator` example it uses was removed.
 
 ## Executive Summary
 

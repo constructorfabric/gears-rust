@@ -99,7 +99,7 @@ COMMA := ,
 EXAMPLE_SERVER_BIN ?= cf-gears-example-server
 EXAMPLE_SERVER_DEBUG_BINARY ?= target/debug/$(EXAMPLE_SERVER_BIN)
 EXAMPLE_SERVER_MANIFEST ?= apps/cf-gears-example-server/Cargo.toml
-EXAMPLE_SERVER_FEATURE_EXCLUDES ?= default fips k8s otel oop-example timescaledb-usage-collector clickhouse-usage-collector magika graph-storage construct quota-enforcement quota-resolver
+EXAMPLE_SERVER_FEATURE_EXCLUDES ?= default fips k8s otel timescaledb-usage-collector clickhouse-usage-collector magika graph-storage construct quota-enforcement quota-resolver
 EXAMPLE_SERVER_ALL_FEATURES := $(strip $(shell cargo gears ls features --manifest $(EXAMPLE_SERVER_MANIFEST) 2>/dev/null))
 EXAMPLE_SERVER_FEATURES ?= $(subst $(SPACE),$(COMMA),$(filter-out $(EXAMPLE_SERVER_FEATURE_EXCLUDES),$(EXAMPLE_SERVER_ALL_FEATURES)))
 EXAMPLE_SERVER_FEATURE_ARGS ?= $(if $(EXAMPLE_SERVER_FEATURES),--features $(EXAMPLE_SERVER_FEATURES),)
@@ -1566,12 +1566,10 @@ example:
 
 # Server presets for `make run PRESET=<preset>`: Cargo features, config file
 # (default config/quickstart.yaml) and an optional command run before the server.
-RUN_PRESETS := fips mini-chat oop-example
+RUN_PRESETS := fips mini-chat
 run_features_fips := fips,static-authn,static-authz,single-tenant,static-credstore,otel
 run_features_mini-chat := mini-chat,static-authn,static-authz,single-tenant,static-credstore,otel
 run_config_mini-chat := config/mini-chat.yaml
-run_features_oop-example := oop-example,users-info-example,static-authn,static-authz,static-tenants,static-credstore
-run_prebuild_oop-example := cargo build -p calculator --features oop_gear
 
 HELP_PARAMS += PRESET MATRIX_PRESET BENCH_GROUP BENCH_GEAR BENCH_SCENARIO BENCH_VERBOSE
 help.PRESET.usage := PRESET=<preset>
@@ -1596,7 +1594,7 @@ help.BENCH_VERBOSE.usage := BENCH_VERBOSE=1
 help.BENCH_VERBOSE.targets := make-benchmark
 help.BENCH_VERBOSE.text = Print each scenario's output.
 
-# Run the example server: default features, one gear (GEAR=<gear>) or a preset (PRESET=fips|mini-chat|oop-example)
+# Run the example server: default features, one gear (GEAR=<gear>) or a preset (PRESET=fips|mini-chat)
 # Skipped when GEAR has no corresponding example-server feature (e.g. libs).
 run:
 	$(call print_target_banner)

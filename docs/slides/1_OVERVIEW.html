@@ -286,7 +286,7 @@ correctness, and maintainability matter more than raw implementation speed.</p>
 │  ├─ system/       # Control plane (api-gateway, authn/authz, tenant, registries, oagw)
 │  └─ &lt;service&gt;/    # Business/domain &amp; GenAI gears (mini-chat, file-parser, ...)
 ├─ apps/            # Executable apps composing gears (example server)
-├─ examples/        # Reference gears (users-info, oop-gears, fips-probe)
+├─ examples/        # Reference gears (users-info, api-contracts, hello, fips-probe)
 ├─ tools/           # CI scripts, fuzz targets
 └─ docs/            # Manifest, gears registry, toolkit_unified_system, arch, security
 </code></pre>
@@ -360,7 +360,7 @@ into the platform. Directory is still <code>gears/&lt;name&gt;/</code>.</p>
 <ul>
 <li><code>HostRuntime</code> OoP orchestration hooks</li>
 <li><code>toolkit-transport-grpc</code> transport library</li>
-<li><code>examples/oop-gears/</code> demonstrates the pattern</li>
+<li><code>examples/toolkit/api-contracts/</code> demonstrates the pattern</li>
 </ul>
 </li>
 </ul>
