@@ -444,10 +444,10 @@ make fmt        # formatting check (cargo fmt --all -- --check)
 make dev-fmt    # auto-format (cargo fmt --all)
 make clippy     # linting (clippy --workspace --all-targets --all-features)
 make lint       # compile with -D warnings
-make gears-lint # custom architectural lints (via cargo gears lint)
+make dylint     # custom architectural lints (cargo gears lint --dylint)
 make deny       # cargo deny check
 make kani       # Kani formal verification (optional)
-make safety     # clippy + kani + lint + gears-lint
+make safety     # clippy + kani + lint + dylint
 ```
 
 Common gear-scoped targets accept `GEAR=<name>` for focused local iteration. `make build GEAR=<name>` and `make test GEAR=<name>` select the gear crate plus its SDK crate. `make run GEAR=<name>` composes `cf-gears-example-server` with the gear feature and the static local development core gears. E2E instead uses `SUITE=<name>`: `make e2e-local SUITE=<name>` maps kebab-case suite names to `testing/e2e/suites/<name_with_underscores>` (a suite is often, but not always, a gear).
@@ -525,8 +525,8 @@ separate `cf-cli` repository) and are run via `cargo gears lint`.
 Useful local commands include:
 
 ```bash
-cargo gears lint          # run custom lints across the workspace
-make gears-lint           # Makefile shortcut for the above
+cargo gears lint --dylint # run custom lints across the workspace
+make dylint               # Makefile shortcut for the above
 make gts-docs             # validate GTS identifiers in docs and schema files
 ```
 

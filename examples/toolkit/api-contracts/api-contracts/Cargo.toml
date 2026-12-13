@@ -88,6 +88,10 @@ types-registry = { package = "cf-gears-types-registry", path = "../../../../gear
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
+# `grpc_oop_identity`: the provider re-validates the bearer with
+# `AuthNResolverBearerAuthenticator`, and the hub layer takes a shared secret.
+authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.47", path = "../../../../gears/system/authn-resolver/authn-resolver-sdk" }
+secrecy = { workspace = true }
 toolkit-resilience = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }

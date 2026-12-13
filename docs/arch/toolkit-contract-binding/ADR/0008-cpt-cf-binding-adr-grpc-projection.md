@@ -242,7 +242,12 @@ Recorded deliberately rather than left to be rediscovered:
   has `internal_auth` set (required off loopback) must therefore use
   `internal_auth_enforcement: permissive`. grpc-hub has no tenant-plane layer:
   the hand-written server authenticates the bearer itself (the `api-contracts`
-  example does it with the `AuthN` resolver).
+  example does it with the `AuthN` resolver). grpc-hub accepts `permissive`
+  only on a loopback, UDS or named-pipe listener, unless
+  `allow_unauthenticated_tcp` is set (development only, never production), so
+  a tenant-plane gRPC service is a same-host path: see the
+  [transport per scenario](../../toolkit-oop/DESIGN.md#311-transport-per-scenario)
+  table.
 * **Errors in trailers after headers are not seen by the circuit breaker.** The
   classifier reads trailers-only responses, which is how tonic servers send
   unary errors; a status that arrives after the response headers (a

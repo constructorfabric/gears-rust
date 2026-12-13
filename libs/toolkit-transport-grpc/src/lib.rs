@@ -112,6 +112,11 @@ pub fn attach_bearer<C: BearerContext>(metadata: &mut MetadataMap, ctx: &C) -> R
 
 /// Encode `SecurityContext` into gRPC metadata.
 ///
+/// For in-process metadata only. The value is unsigned and does not carry the
+/// bearer token, so the receiver cannot verify it. To call another process,
+/// send the caller's bearer with [`attach_bearer`] and let the receiver
+/// re-validate it (`cpt-cf-adr-two-plane-auth`).
+///
 /// # Errors
 /// Returns `Status::internal` if encoding fails.
 pub fn attach_secctx(meta: &mut MetadataMap, ctx: &SecurityContext) -> Result<(), Status> {
@@ -122,6 +127,11 @@ pub fn attach_secctx(meta: &mut MetadataMap, ctx: &SecurityContext) -> Result<()
 }
 
 /// Decode `SecurityContext` from gRPC metadata.
+///
+/// This authenticates nothing: it returns whatever subject, tenant and scopes
+/// the sender put into the unsigned value. For in-process metadata only. A
+/// server reached from another process re-validates the caller's bearer (the
+/// `authorization` metadata) with a `BearerAuthenticator` instead.
 ///
 /// # Errors
 /// Returns `Status::unauthenticated` if the metadata is missing or decoding fails.

@@ -235,7 +235,7 @@ pub enum DomainError {
 - [ ] Register client in `init()`: `ctx.client_hub().register::<dyn Trait>(api)`
 - [ ] Consume client: `ctx.client_hub().get::<dyn Trait>()?`
 - [ ] For plugins: use `ClientScope::gts_id()` and `register_scoped()`
-- [ ] For OoP: use gRPC client utilities and register both local and remote clients
+- [ ] For OoP: declare `#[toolkit::provides]` / `#[toolkit::consumes]`; the consumer gets the local client or the generated REST client (gRPC only with `transport = grpc`)
 
 ### Client registration template
 
@@ -288,17 +288,22 @@ pub fn spawn_background_task(cancel: CancellationToken) {
 
 ## Out-of-Process (OoP) Gears
 
+REST is the default transport between processes; gRPC is an opt-in projection. Transport and auth plane per
+scenario: [Transport per Scenario](../arch/toolkit-oop/DESIGN.md#311-transport-per-scenario). Full pattern:
+[09_oop_grpc_sdk_pattern.md](09_oop_grpc_sdk_pattern.md).
+
 ### Checklist
 
-- [ ] Create `*-sdk` crate with API trait, types, gRPC client, and wiring helpers
-- [ ] Define `.proto` file and generate gRPC stubs in SDK
-- [ ] Implement gRPC server in gear crate
-- [ ] Use `toolkit_transport_grpc::client` utilities for connections
-- [ ] Register both local and remote clients in gear
+- [ ] Contract in the `*-sdk` crate (`#[toolkit::contract]`) with a REST projection (`#[toolkit::rest_contract]`)
+- [ ] Provider declares `#[toolkit::provides]`; consumers declare `#[toolkit::consumes]`
+- [ ] OoP binary boots with `run_oop_with_options`; config has an `oop_http` section
+- [ ] Tenant-plane calls carry only the bearer; the provider links a `BearerAuthenticator` (it refuses to start with tenant routes and none)
+- [ ] Never send `x-secctx-bin` (`attach_secctx`) to another process
+- [ ] gRPC only as an opt-in projection (`#[toolkit::grpc_contract]`), served through grpc-hub (`GrpcServiceCapability`), never an own tonic server
+- [ ] Hand-written gRPC clients use `toolkit_transport_grpc::client` utilities and `attach_bearer`
 - [ ] Use `CancellationToken` for coordinated shutdown
-- [ ] Test with mock gRPC servers
 
-### SDK wiring template
+### SDK wiring template (hand-written gRPC client)
 
 ```rust
 // In SDK crate
@@ -315,14 +320,9 @@ pub async fn wire_client(endpoint: &str) -> Result<Box<dyn MyGearApi>, Box<dyn s
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let opts = OopRunOptions {
-        gear_name: "my_gear".to_string(),
-        instance_id: None,
-        directory_endpoint: "http://127.0.0.1:50051".to_string(),
-        config_path: None,
-        verbose: 0,
-        print_config: false,
-        heartbeat_interval_secs: 5,
-        version: None,
+        gear_name: "my_gear".to_owned(),
+        version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        ..Default::default()
     };
 
     run_oop_with_options(opts).await

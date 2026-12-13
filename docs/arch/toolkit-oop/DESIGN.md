@@ -47,7 +47,8 @@ application gears run out-of-process. The architecture is built on four pillars:
 
 4. **SecurityContext propagates across process boundaries** (tenant plane) by forwarding `Authorization: Bearer <jwt>`,
    which each hop **re-validates** via AuthN Resolver (cpt-cf-adr-two-plane-auth). Infra calls use a separate tenant-less platform-plane
-   identity (SA token first phase, mTLS+SPIFFE next). `x-secctx-bin` is not used over HTTP.
+   identity (SA token first phase, mTLS+SPIFFE next). `x-secctx-bin` is not used across a process boundary, over
+   HTTP or gRPC. The transport of each scenario is in § 3.11.
 
 ### 1.2 Architecture Drivers
 
@@ -69,7 +70,7 @@ application gears run out-of-process. The architecture is built on four pillars:
 
 | NFR ID                            | NFR Summary                  | Allocated To                                               | Design Response                                                                           | Verification Approach                                            |
 |-----------------------------------|------------------------------|------------------------------------------------------------|-------------------------------------------------------------------------------------------|------------------------------------------------------------------|
-| `cpt-cf-nfr-oop-latency`          | OoP call overhead < 5 ms p95 (localhost; 10 ms k8s) | `toolkit-http`, OoP HTTP server                             | Connection pooling in `toolkit-http`; Axum's zero-copy routing; UDS transport on same-host | Automated benchmark: 1000 echo requests, measure p95             |
+| `cpt-cf-nfr-oop-latency`          | OoP call overhead < 5 ms p95 (localhost; 10 ms k8s) | `toolkit-http`, OoP HTTP server                             | Connection pooling in `toolkit-http`; Axum's zero-copy routing; loopback TCP on same-host (§ 3.11) | Automated benchmark: 1000 echo requests, measure p95             |
 | `cpt-cf-nfr-per-hop-revalidation`  | One JWT verify per hop (~0.5 ms) | `api-gateway` authn + OoP `security_context_middleware` | Each hop re-validates via `authn-resolver` with cached JWKS (cpt-cf-adr-two-plane-auth); single IdP trust root | Latency benchmark + forged-signature rejection test |
 | `cpt-cf-nfr-graceful-degradation` | Unavailable OoP → 503        | Generated REST client, `toolkit-http`                       | `toolkit-http` timeout + connection error → mapped to 503 Problem response                 | Integration test: stop target, assert 503                        |
 
@@ -123,7 +124,7 @@ application gears run out-of-process. The architecture is built on four pillars:
 │  Transport Layer                                              │
 │  - toolkit-http (REST clients, connection pooling, retry)     │
 │  - tonic (optional gRPC for perf-critical paths)              │
-│  - UDS / TCP / k8s DNS resolution                             │
+│  - TCP / k8s DNS resolution (transports: § 3.11)              │
 └───────────────────────────────────────────────────────────────┘
 ```
 
@@ -256,7 +257,7 @@ token). `encode_bin` / `decode_bin` (which exclude `bearer_token`) remain in use
 │  │         (wired directly into host Axum router)          │   │
 │  └─────────────────────────────────────────────────────────┘   │
 └─────────┬──────────────────────────────────────┬───────────────┘
-          │ UDS / TCP                            │ UDS / TCP
+          │ HTTP / gRPC over TCP                 │ HTTP / gRPC over TCP
           ▼                                      ▼
 ┌──────────────────┐                  ┌──────────────────┐
 │   OoP gear A     │                  │   OoP gear B     │
@@ -326,9 +327,9 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
       unspecified advertise host (`127.0.0.1`, `::1`, `localhost`, `0.0.0.0`, `[::]`) refuses to boot, so a gear
       that previously started with no explicit `advertise_uri` on a `0.0.0.0` bind now fails. Production and
       multi-host Profile 2 / Profile 3 must set a routable `advertise_uri` (prefer a stable DNS name). Single-host
-      / local-dev must set `oop_http.allow_loopback_advertise: true` (or a routable `advertise_uri`). Profile 1
-      (in-process) and single-node Profile 2 over UDS never reach this check. The checked-in local configs that start
-      an OoP gear on loopback (`config/oop-hello.yaml`, `config/oop-api-contracts*.yaml`) set the opt-out; Helm values
+      / local-dev must set `oop_http.allow_loopback_advertise: true` (or a routable `advertise_uri`); a Profile 2
+      child on the same host is served on loopback TCP (§ 3.11). Profile 1 (in-process) never reaches this check.
+      The checked-in local configs that start an OoP gear on loopback (`config/oop-hello.yaml`, `config/oop-api-contracts*.yaml`) set the opt-out; Helm values
       and local scripts that do so need it too.
 - **Custom readiness checks**: readiness reuses the framework's standard healthcheck mechanism, so a gear expresses
   readiness once and it is honored identically whether the gear is hosted in-process by `api-gateway` or run OoP. A
@@ -695,7 +696,8 @@ rebuilds the full context (including the bearer token) from it.
   postcard respects serde attributes, `bearer_token` is excluded from the binary encoding.
 - `toolkit-transport-grpc` already provides `attach_secctx(meta, ctx)` and `extract_secctx(meta)` for gRPC binary
   metadata using the key `"x-secctx-bin"`. This works because gRPC binary metadata (keys ending in `-bin`) carries raw
-  bytes.
+  bytes. They authenticate nothing and are for metadata inside one process only; a gRPC call to another process sends
+  the bearer with `attach_bearer` and the server re-validates it (§ 3.11).
 - For HTTP, raw binary cannot be used in headers — base64 encoding is required.
 - Implemented in: `attach_bearer_http` and `attach_internal_token_http` (`libs/toolkit-http/src/security.rs`);
   `security_context_middleware` (`libs/toolkit-http-middleware/src/auth.rs`); the edge forwards the original
@@ -1108,7 +1110,7 @@ and no bespoke gateway admin API is needed. Notes:
 | authn-resolver        | AuthNResolverClient SDK          | JWT validation at gateway edge                         |
 | toolkit-http           | HttpClient                       | Transport for generated REST clients and gateway proxy |
 | toolkit-security       | SecurityContext                  | Auth context propagation                               |
-| toolkit-transport-grpc | gRPC metadata helpers            | SecurityContext gRPC propagation (existing)            |
+| toolkit-transport-grpc | gRPC channel, `attach_bearer`, `InternalAuthGrpcLayer` | gRPC transport (directory, opt-in contracts); `x-secctx-bin` helpers are in-process only (§ 3.11) |
 
 ### 3.5 External Dependencies
 
@@ -1400,7 +1402,7 @@ service discovery state. Persistence and replication are decided in
 │  │ Gear A    │               │
 │  └───────────┘               │
 └────────┬──────────────┬──────┘
-   UDS/TCP│              │UDS/TCP
+       TCP│              │TCP
          ▼              ▼
 ┌────────────┐  ┌────────────┐
 │ OoP gear   │  │ OoP gear   │
@@ -1410,7 +1412,8 @@ service discovery state. Persistence and replication are decided in
 ```
 
 - Flight Control runs selected core gears: gears in the system gear group and its application AuthN resolver/plugin. Core gears are all gears under `gears/system/`; only the `system` capability selects the early startup group.
-- OoP gears are separate processes on the same host (UDS) or remote hosts (TCP, P2: mTLS).
+- OoP gears are separate processes on the same host (loopback TCP) or on other hosts (TCP; mTLS is not built). The
+  transport of each call is in § 3.11.
 - api-gateway reverse-proxies public OoP routes via `ToolKitGatewayProvider`.
 - DirectoryService tracks all gear endpoints.
 
@@ -1871,6 +1874,39 @@ Regardless of edge mode, the following is always true:
 - No Tyk/Kong/GitHub-specific claims appear in `SecurityContext`
 - Switching from Mode A to Mode B (or vice versa) requires **zero changes** to application gears
 
+### 3.11 Transport per Scenario
+
+This table lists the transport and the auth plane of each supported 1.0 scenario (#6280). It applies
+[ADR-0002](ADR/0002-cpt-cf-adr-rest-first-oop.md) (REST by default, gRPC opt-in),
+[ADR-0008](ADR/0008-cpt-cf-adr-two-plane-auth.md) (one plane per request; the tenant identity crosses a process only as
+`Authorization: Bearer`, re-validated at each hop) and [ADR-0006](ADR/0006-cpt-cf-adr-platform-plane-auth.md) (the
+platform credential). Other documents link here instead of repeating it.
+
+| # | Scenario | Transport | Auth plane and credential | Where it is built |
+|---|----------|-----------|---------------------------|-------------------|
+| 1 | Provider and consumer in one process (Profile 1, or a co-located pair in any profile) | Direct Rust call through `ClientHub`. `#[toolkit::provides]` registers the `local` implementation, and `#[toolkit::consumes]` takes it when it is in the hub | No wire. The caller's `SecurityContext` is passed as a value; the process boundary is the trust root | Proxy-wiring phase, `libs/toolkit/src/runtime/host_runtime.rs` |
+| 2 | Profile 2 child on the same host (a gear marked `runtime.type: oop`, spawned by the host) | Gear to gear: REST over loopback TCP to the child's `oop_http.listen_addr`. Child to directory: gRPC over loopback TCP to the host's grpc-hub, address passed in `TOOLKIT_DIRECTORY_ENDPOINT`. Neither the gRPC channel nor the edge forwarder can dial a Unix domain socket, so a `uds://` hub serves callers in its own process only | Tenant plane as in row 3; platform plane as in row 6, with `shared_secret`. A loopback hub may run without `internal_auth`, and then any local process can register. The Profile 2 bootstrap token of ADR-0006 is not built | `libs/toolkit/src/backends/local.rs`, `run_oop_spawn_phase` (`host_runtime.rs`); the child boots with `run_oop_with_options`; `config/oop-hello.yaml` sets `allow_loopback_advertise: true` |
+| 3 | Gear to gear across processes or nodes, found through the directory (a standalone OoP unit, multi-node Profile 2, Profile 3) | REST. `#[toolkit::consumes]` wires the generated `<Contract>RestResolvingClient`, which resolves the provider per call through a cached resolver (`DirectoryEndpointResolver`: `ResolveRestService` answers kept for `TTL`, 1500 ms; an entry is dropped when the circuit breaker sees the endpoint fail, contract-binding ADR-0004); `clients.consumes.<dep>.endpoint` pins a static address instead | Tenant plane. The generated client sends only `Authorization: Bearer`. The provider's `security_context_middleware` re-validates it with the process's `BearerAuthenticator` (`AuthNResolverBearerAuthenticator` over the in-process AuthN resolver) and rebuilds the `SecurityContext`. A provider that declares tenant routes and has no authenticator refuses to start (`check_route_auth`) | `#[toolkit::rest_contract]`, `#[toolkit::consumes]`; `examples/toolkit/api-contracts/` (`api-contracts-consumer`, `config/oop-api-contracts-consumer.yaml`) |
+| 4 | Edge to gear (built-in api-gateway: Profile 2, Profile 3 Mode A) | HTTP reverse proxy. api-gateway reads instances with `ListAllInstances` and proxies the routes registered with `.exposed()` (`ToolKitGatewayProvider`, `Forwarder`); routes are internal by default. In Mode B an external gateway routes to the gear's Service | Tenant plane. The edge validates the bearer through authn-resolver and forwards `Authorization` unchanged; the gear re-validates it. The forwarder strips a client-supplied `x-toolkit-internal-token` | `gears/system/api-gateway/src/proxy.rs`, `libs/toolkit-gateway/src/forward.rs`; § 3.10 |
+| 5 | Platform-plane REST call, no tenant: a PEP calling authz-resolver (`/authz-resolver/v1/evaluate`, `/evaluations`); GTS publication to types-registry (`/types-registry/v2/platform/...`); resource-group platform reads (#6284, in review) | REST, on internal routes (`.platform_authenticated()`, never exposed at the edge). The client attaches the platform credential and no bearer: for authz-resolver the client generated from its `#[toolkit::rest_contract]` projection, whose methods take `PlatformSecurityContext`; for types-registry a hand-written client (`Credential::Internal`) | Platform plane. `X-ToolKit-Internal-Token` (shared secret, or the projected SA token, from `oop_http.internal_auth`), validated by `internal_auth_middleware` into `PlatformSecurityContext` | `gears/system/authz-resolver/authz-resolver-sdk/src/rest.rs`; `gears/system/types-registry/types-registry-sdk/src/rest_client/` (`transport.rs`, `platform_client.rs`) |
+| 6 | Directory: any process to service-discovery's `DirectoryService` (register, heartbeat, resolve, `ListAllInstances`) | gRPC through grpc-hub in the host process (Flight Control or another `HostRuntime` host) | Platform plane. `x-toolkit-internal-token` attached by `InternalAuthInterceptor`, validated by the hub's `InternalAuthGrpcLayer` with `internal_auth_enforcement: required` (the default). A hub on a non-loopback TCP address without `required` enforcement refuses to start, unless `allow_unauthenticated_tcp` (development only) is set | `libs/system-sdks/sdks/directory/src/grpc/client.rs`, `gears/system/grpc-hub/src/gear.rs` |
+| 7 | Cluster coordination (leader election, locks, cache) from another process | gRPC, the generated `cluster-sdk` client to the grpc-hub that hosts the cluster gear, at `clients.consumes.cluster.grpc_endpoint` (e.g. `gears.cluster-sdk.clients.consumes.cluster.grpc_endpoint` in Event Broker) | Platform plane (`PlatformSecurityContext`), checked by the hub's layer as in row 6 | `gears/system/cluster/cluster-sdk/src/contract.rs`, `gears/system/cluster/cluster/src/api/grpc/identity.rs` |
+| 8 | Tenant-plane contract with an opt-in gRPC projection (`#[toolkit::grpc_contract]`, e.g. `PaymentApi`) | gRPC. The provider returns the service from `GrpcServiceCapability` and its process's grpc-hub serves and publishes it; it never starts its own tonic server. `#[toolkit::consumes(.., transport = grpc)]` resolves the service name with `ResolveGrpcService` | Tenant plane. The generated client sends only the bearer (`attach_bearer`); the server re-validates it (`AuthNResolverBearerAuthenticator`). grpc-hub has no tenant-plane layer and refuses a bearer-only call under `required`, so this hub today runs `internal_auth_enforcement: permissive`, which grpc-hub accepts only on a loopback, UDS or named-pipe listener, unless `allow_unauthenticated_tcp` is set (development only, never production). A `required` hub that lists the service in `internal_auth_exempt_methods` also works (the test below covers it) but is not adopted. **Same host only; not a 1.0 path across nodes**: tenant-plane calls between nodes use REST (row 3) until grpc-hub selects the plane per method (#5927) | `examples/toolkit/api-contracts/api-contracts/src/grpc_gear.rs`, `config/oop-api-contracts.yaml`; refusals pinned by `examples/toolkit/api-contracts/api-contracts/tests/grpc_oop_identity.rs` |
+| 9 | Event Broker clients (producers and consumers) | REST, as rows 3 and 4: `POST /event-broker/v1/events`, `/events:batch`; consumption on a long-lived response, `GET /event-broker/v1/events:stream` (`multipart/mixed`) or `/events:sse` (`text/event-stream`). In cluster mode the broker coordinates through row 7 | Tenant plane, the bearer, as row 3 | `gears/system/event-broker/event-broker/src/api/rest/`, `gears/system/event-broker/docs/DESIGN.md` |
+
+Rules that hold in every row:
+
+- **No `x-secctx-bin` across a process.** `attach_secctx` / `extract_secctx` (`libs/toolkit-transport-grpc/src/lib.rs`)
+  carry an unsigned `SecurityContext` without the bearer, so the sender picks the subject and the tenant. They are for
+  gRPC metadata inside one process (Profile 1) only ([SecurityContext Serialization
+  Constraint](#securitycontext-serialization-constraint)).
+- **One plane per request.** A tenant-plane call sends the bearer and no platform token; a platform-plane call sends
+  the platform token and no bearer (ADR-0008).
+- **Not decided here:** encryption on the wire (#6288; the gRPC channel has no TLS today, see contract-binding
+  [ADR-0008](../toolkit-contract-binding/ADR/0008-cpt-cf-binding-adr-grpc-projection.md)), bearer validation by a
+  remote AuthN resolver (#6273), and the Profile 2 bootstrap token and mTLS credentials
+  ([Platform-Plane Authentication](#platform-plane-authentication)).
+
 ## 4. Additional context
 
 ### REST Client Generation — Flow
@@ -1887,10 +1923,11 @@ The flow for REST clients:
    over `toolkit_http::HttpClient`: each method maps to an HTTP call, forwards the bearer token via
    `attach_bearer_http`, and maps non-2xx responses to Problem Details.
 
-3. **ClientHub wiring**: at startup the gear's `init` picks the transport by deployment profile —
-    - **Embedded**: registers the in-process implementation directly.
-    - **OoP**: resolves the target gear's base URL via DirectoryService (`ApiContractsConfig.remote_endpoints`) and
-      registers the `RestXxxClient`.
+3. **ClientHub wiring**: `#[toolkit::provides]` registers the in-process implementation; a consumer declared with
+   `#[toolkit::consumes]` gets it when it is in the process, and otherwise the generated resolving client, which resolves
+   the provider per call through a cached DirectoryService resolver (1500 ms TTL, entry dropped on an endpoint failure;
+   [contract-binding ADR-0004](../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md)). The
+   transport of each scenario is in § 3.11.
 
 ### SecurityContext Reconstruction
 

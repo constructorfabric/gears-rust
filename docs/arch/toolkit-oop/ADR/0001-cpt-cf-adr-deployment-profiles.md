@@ -48,6 +48,10 @@ Flight Control spawns OoP Worker processes on the same host (or across hosts for
 communicate with it via UDS (single-node) or TCP+mTLS (multi-node). Flight Control runs the DirectoryService
 (service-discovery) and the control-plane core gears; Workers run the AuthZ plane and application gears.
 
+> **Amended 2026-12-13** ([below](#amendment-2026-12-13-the-profile-2-host-need-not-be-flight-control)): the host need
+> not be Flight Control. UDS and mTLS between the processes are not built; the transport of each call is in
+> [DESIGN § 3.11](../DESIGN.md#311-transport-per-scenario).
+
 ### Profile 3: K8s Native
 
 Each gear runs as an independent Kubernetes pod. Service discovery uses K8s DNS
@@ -142,3 +146,22 @@ for the corresponding deployment target. Recorded in
 multi-node P2 variant described above remains in scope for this ADR, and
 `Self-Hosted` covers it: deploying across your own machines is still
 self-hosting, so adopting the multi-node variant will not require renaming again.
+
+## Amendment 2026-12-13: the Profile 2 host need not be Flight Control
+
+**The topology is unchanged; the host is any `HostRuntime` binary.** Spawning is a capability of the ToolKit bootstrap,
+not of Flight Control: a binary started with `run_server` spawns every gear its configuration marks
+`runtime.type: oop` (`build_oop_spawn_options` in `libs/toolkit/src/bootstrap/run.rs`, `run_oop_spawn_phase` in
+`libs/toolkit/src/runtime/host_runtime.rs`). Flight Control (`apps/cf-gears-flight-control`) is the minimal such host:
+it links only the control plane. A product may instead build a host that links the control-plane gears and the
+gears it keeps in-process, and spawn only the gears that need isolation, as the 2026-09-09 amendment records for
+Gearbox.
+
+Where the 2026-09-09 amendment says "The host is Flight Control", read: the host runs the control plane, and Flight
+Control is the minimal host. The `host` and `worker` roles, the test-matrix entry and the name Self-Hosted do not
+change.
+
+**Transport.** The Profile 2 paragraph above names UDS (single-node) and TCP+mTLS (multi-node). Neither is built: a
+spawned worker reaches the host's directory and its peers over TCP (loopback on one host), REST between gears and gRPC
+to the directory, with the platform credential when the hub sets `internal_auth`. The table in
+[DESIGN § 3.11](../DESIGN.md#311-transport-per-scenario) (row 2 for this case) is the owner of that list.

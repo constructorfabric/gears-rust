@@ -1,6 +1,6 @@
 ---
 title: Deploy Gears
-description: Run the same gear code as a single node, across processes over gRPC, or as containers on Kubernetes — selected by configuration.
+description: Run the same gear code as a single node, across processes over REST, or as containers on Kubernetes — selected by configuration.
 sidebar:
   label: Deploy Gears
   order: 14
@@ -19,9 +19,9 @@ gears:
       type: local
 ```
 
-## Multi-node (gRPC)
+## Multi-node
 
-Gears split across processes or machines over gRPC, without container orchestration. Out-of-process gears self-register with a directory (the gRPC hub) and consumers get a gRPC client behind the same SDK trait.
+Gears split across processes or machines, without container orchestration. Each out-of-process gear serves its own HTTP API and registers it with the directory (service-discovery, reached over gRPC through grpc-hub). Consumers get a REST client behind the same SDK trait; gRPC is an opt-in projection. A host process spawns the gears its config marks `runtime.type: oop`, or an operator starts them against the directory of a running host such as Flight Control.
 
 ```yaml
 gears:
@@ -30,7 +30,7 @@ gears:
       type: oop
 ```
 
-The example ships a master config wiring the gateway, gRPC hub, and orchestrator. See [Run a gear out-of-process](../out-of-process/).
+`config/oop-flight-control.yaml` runs the directory and the edge; `config/oop-hello.yaml` runs one gear against it. See [Run a gear out-of-process](../out-of-process/).
 
 ## Kubernetes
 

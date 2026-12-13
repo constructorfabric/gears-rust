@@ -17,8 +17,16 @@ It is the distributed counterpart to `cf-gears-example-server`, which links
 deliberately links *only* the control-plane gears, so every other gear can be
 deployed and scaled independently:
 
-- **Profile 2 (Self-Hosted)** — flight-control runs the directory + edge; OoP
-  worker processes register with it over UDS (single-node) or TCP.
+- **Profile 2 (Self-Hosted)** — flight-control is the minimal `HostRuntime`
+  host: it runs the directory + edge and spawns the gears its config marks
+  `runtime.type: oop`. Workers it spawns, and workers an operator starts, register
+  with its `DirectoryService` over TCP, so the host's grpc-hub must listen on TCP:
+  use `config/oop-flight-control.yaml` (`127.0.0.1:50051`). The single-process dev
+  config `config/flight-control.yaml` binds grpc-hub to `uds://`, which only
+  callers inside the process can use (the gRPC client cannot dial a `unix://`
+  endpoint). A product may use its own host instead (ADR-0001, amendment of
+  2026-12-13); the transport of each call is in the DESIGN "Transport per
+  Scenario" section.
 - **Profile 3 (K8s Native)** — flight-control runs as the platform pod; each
   other gear runs as its own pod, fronted by an external gateway.
 

@@ -1,9 +1,20 @@
 # Out-of-Process Gears and gRPC SDK Pattern
 
-ToolKit supports running gears as separate processes with gRPC-based inter-process communication. This enables process isolation, language flexibility, and independent scaling.
+ToolKit can run a gear as a separate process. Between processes the default transport is REST: the contract's
+`#[toolkit::rest_contract]` projection, served by the gear's own HTTP server (`oop_http`) and consumed with
+`#[toolkit::consumes]` (`docs/arch/toolkit-oop/ADR/0002-cpt-cf-adr-rest-first-oop.md`). gRPC is an opt-in projection,
+covered by most of this page. The transport and auth plane of each scenario are listed in
+[Transport per Scenario](../arch/toolkit-oop/DESIGN.md#311-transport-per-scenario); the REST walkthrough is
+`docs/web-docs/build-with-gears/out-of-process.md`, on `examples/toolkit/hello` and `examples/toolkit/api-contracts`.
 
 ## Core invariants
 
+- **Rule**: REST is the default between processes; add a gRPC projection only when a contract needs it.
+- **Rule**: A tenant-plane call to another process sends only the caller's bearer (`attach_bearer`); the server
+  re-validates it with a `BearerAuthenticator` (`AuthNResolverBearerAuthenticator`). Never send `x-secctx-bin`
+  (`attach_secctx` / `extract_secctx`) to another process: it is unsigned and authenticates nothing.
+- **Rule**: A gear serves gRPC through grpc-hub (`GrpcServiceCapability`), never with its own
+  `tonic::transport::Server`, which would bypass the hub's platform-plane check and the directory.
 - **Rule**: For OoP gears, use the SDK pattern with a single `*-sdk` crate containing API trait, types, gRPC client, and wiring helpers.
 - **Rule**: For gRPC: server implementations live in the gear itself; the SDK crate provides only the client.
 - **Rule**: Prefer the generated client: declare the contract with `#[toolkit::grpc_contract]` and consume it with `#[toolkit::consumes(..., transport = grpc)]` (see [Generated gRPC consumer](#generated-grpc-consumer)).
@@ -72,14 +83,10 @@ use toolkit::bootstrap::oop::{OopRunOptions, run_oop_with_options};
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let opts = OopRunOptions {
-        gear_name: "my_gear".to_string(),
-        instance_id: None,  // Auto-generated UUID
-        directory_endpoint: "http://127.0.0.1:50051".to_string(),
-        config_path: None,
-        verbose: 0,
-        print_config: false,
-        heartbeat_interval_secs: 5,
-        version: None,
+        gear_name: "my_gear".to_owned(),
+        version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        // directory_endpoint from TOOLKIT_DIRECTORY_ENDPOINT, config_path from TOOLKIT_CONFIG_PATH
+        ..Default::default()
     };
 
     run_oop_with_options(opts).await
@@ -91,10 +98,11 @@ async fn main() -> anyhow::Result<()> {
 | Field | Description |
 |-------|-------------|
 | `gear_name` | Logical gear name (e.g., "file-parser") |
+| `config_gear_name` | Name of the gear's entry in the config, when it differs from `gear_name` (default: `gear_name`) |
 | `instance_id` | Instance ID (defaults to random UUID) |
-| `directory_endpoint` | DirectoryService gRPC endpoint |
+| `directory_endpoint` | DirectoryService gRPC endpoint (default: `TOOLKIT_DIRECTORY_ENDPOINT`, else `http://127.0.0.1:50051`) |
 | `config_path` | Path to configuration file |
-| `verbose` | Log verbosity (0=default, 1=info, 2=debug, 3=trace) |
+| `verbose` | Log verbosity (0=default, 1=debug, 2=trace) |
 | `print_config` | Print effective config and exit |
 | `heartbeat_interval_secs` | Heartbeat interval (default: 5) |
 | `version` | Gear version used for `DirectoryService` registration and the generated `OpenAPI` spec version; `None` means no explicit version |
@@ -191,20 +199,27 @@ under the generated name, so grpc-hub publishes it in the directory under that n
 ```rust
 #[async_trait]
 impl GrpcServiceCapability for PaymentsGear {
-    async fn get_grpc_services(&self, _ctx: &GearCtx) -> anyhow::Result<Vec<RegisterGrpcServiceFn>> {
-        let svc = Arc::clone(&self.service);
+    async fn get_grpc_services(&self, ctx: &GearCtx) -> anyhow::Result<Vec<RegisterGrpcServiceFn>> {
+        let authn = ctx.client_hub().get::<dyn AuthNResolverClient>()?;
+        let server = PaymentApiGrpcService::new(Arc::clone(&self.service)) // hand-written
+            .with_authenticator(DynBearerAuthenticator::new(
+                AuthNResolverBearerAuthenticator::new(authn),
+            ))
+            .into_server();
         Ok(vec![RegisterGrpcServiceFn {
             service_name: payments_sdk::PAYMENT_API_GRPC_SERVICE,
             register: Box::new(move |routes| {
-                routes.add_service(PaymentApiGrpcService::new(Arc::clone(&svc)).into_server()); // hand-written
+                routes.add_service(server.clone());
             }),
         }])
     }
 }
 ```
 
-The provider's process must run grpc-hub with a `listen_addr` and an `advertise_addr` the directory can
-register; otherwise the consumer's readiness probe never finds the service and logs a hint after about
+The provider's process must run grpc-hub on a TCP `listen_addr` whose address the directory can register.
+On a concrete address (such as `127.0.0.1:50051`) the hub registers the bound address and needs no
+`advertise_addr`; on an unspecified one (`0.0.0.0`) it skips registration unless `advertise_addr` is set.
+Without a registration the consumer's readiness probe never finds the service and logs a hint after about
 ten rounds.
 
 For a tenant-plane contract (methods take `SecurityContext`):
@@ -216,20 +231,23 @@ For a tenant-plane contract (methods take `SecurityContext`):
   Serve only tenant-plane services from a process whose hub is `permissive`, and keep platform-plane
   services (cluster, the directory) in processes whose hub is `required`;
 - grpc-hub does not authenticate the bearer. The server does it itself, for example with the in-process
-  `AuthNResolverClient` wrapped in `AuthNResolverBearerAuthenticator`.
+  `AuthNResolverClient` wrapped in `AuthNResolverBearerAuthenticator`, as above. It never reads an
+  `x-secctx-bin` value;
+- grpc-hub accepts `permissive` only on a loopback, UDS or named-pipe listener, unless `allow_unauthenticated_tcp` is set (development only, never production).
+  A tenant-plane gRPC service is therefore reachable only from the same host. This is not the 1.0 path between nodes: tenant-plane
+  calls across nodes use the REST projection until grpc-hub selects the plane per method (#5927).
 
 ```yaml
 gears:
   grpc-hub:
     config:
-      listen_addr: "0.0.0.0:50051"
-      advertise_addr: "payments:50051"
-      internal_auth: { provider: kube, verify: { audiences: ["toolkit-internal"] } }
+      listen_addr: "127.0.0.1:50051"
+      internal_auth: { provider: shared_secret, secret: "dev-internal-token" }
       internal_auth_enforcement: permissive
 ```
 
 The `api-contracts` example (`api-contracts/src/grpc_gear.rs`, `config/oop-api-contracts.yaml`) runs this
-setup in the OoP E2E suite.
+setup in the OoP E2E suite. `api-contracts/tests/grpc_oop_identity.rs` pins what such a server refuses.
 
 ### Consumer
 
@@ -360,6 +378,10 @@ impl MyGearApi for MyGearGrpcClient {
             message: input.message,
         };
 
+        // A tenant-plane method also takes the caller's `SecurityContext` and sends its bearer:
+        // let mut request = tonic::Request::new(request);
+        // toolkit_transport_grpc::attach_bearer(request.metadata_mut(), &ctx)?;
+        // Never `attach_secctx`: the receiver could not verify it.
         let response = self
             .inner
             .call(|client| async move { client.do_something(request).await })
@@ -465,48 +487,48 @@ impl MyGearService for MyGearGrpcServer {
 
 ### Gear registration with gRPC
 
+The gear hands the server to grpc-hub through the `grpc` capability. grpc-hub serves it on its listener,
+applies its platform-plane layer and publishes the service in the directory. Do not start a
+`tonic::transport::Server` in the gear: it would bypass both.
+
 ```rust
 // my_gear/src/gear.rs
-#[toolkit::gear(
-    name = "my_gear",
-    capabilities = [stateful],
-    client = my_gear_sdk::MyGearApi,
-    lifecycle(entry = "serve", stop_timeout = "30s")
-)]
+#[toolkit::gear(name = "my_gear", capabilities = [grpc])]
+#[derive(Default)] // the gear macro builds the gear with `Default`; `MyService: Default` here
 pub struct MyGear {
     service: Arc<crate::domain::service::MyService>,
 }
 
-impl MyGear {
-    pub fn new() -> Self {
-        Self {
-            service: Arc::new(crate::domain::service::MyService::new()),
-        }
-    }
-
-    async fn serve(
-        self: Arc<Self>,
-        cancel: CancellationToken,
-        ready: ReadySignal,
-    ) -> anyhow::Result<()> {
-        // Create gRPC server
-        let addr = "0.0.0.0:50051".parse()?;
-        let grpc_server = MyGearGrpcServer::new(self.service.clone());
-
-        // Start server
-        let server_future = tonic::transport::Server::builder()
-            .add_service(my_gear_sdk::proto::my_gear_service_server::MyGearServiceServer::new(grpc_server))
-            .serve_with_shutdown(addr, cancel.cancelled());
-
-        ready.notify();
-
-        server_future.await?;
+#[async_trait]
+impl Gear for MyGear {
+    async fn init(&self, _ctx: &GearCtx) -> anyhow::Result<()> {
         Ok(())
+    }
+}
+
+#[async_trait]
+impl GrpcServiceCapability for MyGear {
+    async fn get_grpc_services(&self, _ctx: &GearCtx) -> anyhow::Result<Vec<RegisterGrpcServiceFn>> {
+        let server = my_gear_sdk::proto::my_gear_service_server::MyGearServiceServer::new(
+            MyGearGrpcServer::new(self.service.clone()),
+        );
+        Ok(vec![RegisterGrpcServiceFn {
+            service_name: my_gear_sdk::SERVICE_NAME,
+            register: Box::new(move |routes| {
+                routes.add_service(server.clone());
+            }),
+        }])
     }
 }
 ```
 
-> The `client = ...` attribute validates the trait at compile time and exposes MODULE_NAME, but does not auto-register the client into ClientHub. You must still register it explicitly in your `init()` method using `ctx.client_hub().register::<dyn my_gear_sdk::MyGearApi>(client)`.
+`MyGearApi` takes no `SecurityContext`, so this service is platform-plane: serve it from a hub with
+`internal_auth_enforcement: required` (the default), whose layer authenticates every caller's platform
+credential. A tenant-plane service instead takes the caller's identity from its bearer: build the server
+with `.with_authenticator(...)`, read the `AuthNResolverClient` from `ctx`, and serve it as in
+[Provider](#provider) above.
+
+> The in-process client is registered separately: with `#[toolkit::provides]`, or explicitly in `init()` with `ctx.client_hub().register::<dyn my_gear_sdk::MyGearApi>(client)`.
 
 ## Client Registration (in gear)
 
@@ -521,7 +543,8 @@ async fn register_clients(&self, ctx: &GearCtx) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Fall back to remote client
+    // Fall back to remote client. Prefer `#[toolkit::consumes(..., transport = grpc)]`, which resolves
+    // the endpoint from the directory; a fixed address is for hand-written clients only.
     let endpoint = "http://127.0.0.1:50051";
     let remote_client = my_gear_sdk::wire_client(endpoint).await?;
     ctx.client_hub().register::<dyn my_gear_sdk::MyGearApi>(remote_client);
@@ -557,6 +580,9 @@ async fn test_grpc_client() {
 
 ## Quick checklist
 
+- [ ] Use REST between processes unless the contract needs gRPC; add gRPC as a projection, not instead of REST.
+- [ ] Tenant-plane calls send only the bearer (`attach_bearer`); the server re-validates it. No `attach_secctx` / `extract_secctx` across processes.
+- [ ] Serve gRPC through grpc-hub (`GrpcServiceCapability`), never with an own `tonic::transport::Server`.
 - [ ] Prefer `#[toolkit::grpc_contract]` + `#[toolkit::consumes(..., transport = grpc)]`; write the client by hand only when the macros cannot express it.
 - [ ] Create `*-sdk` crate with API trait, types, gRPC client, and wiring helpers.
 - [ ] Define `.proto` file and generate gRPC stubs in SDK.
@@ -564,4 +590,4 @@ async fn test_grpc_client() {
 - [ ] Use `toolkit_transport_grpc::client` utilities for connections.
 - [ ] Register both local and remote clients in gear.
 - [ ] Use `CancellationToken` for coordinated shutdown.
-- [ ] Test with mock gRPC servers.
+- [ ] Test with mock gRPC servers, including a call without a bearer and one with a forged `x-secctx-bin`.
