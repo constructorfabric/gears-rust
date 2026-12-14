@@ -667,12 +667,17 @@ Implemented: the secure-profile check and the TLS variant of the e2e OoP suite.
   (`libs/toolkit-security/src/tls/profile.rs`), applied to `oop_http`, api-gateway's internal listener and
   grpc-hub's TCP listener: `client_auth: optional` is refused in every mode; under `none` a listener not bound to
   loopback is refused; under `native` a listener not bound to loopback needs `client_auth: required`. A loopback,
-  UDS or named-pipe listener is exempt, as for the mode checks.
+  UDS or named-pipe listener is exempt, as for the mode checks. Without `internal_bind_addr` the edge listener
+  serves the internal and platform routes, so the same rule applies to api-gateway's `bind_addr`: under `none` the
+  edge must then be bound to loopback. With `oop_http.probe_bind_addr` the plaintext probe listener serves only the
+  probes, also when `oop_http` has no `tls`.
 * **Clients.** Under `native` the default bundle (`tls.client.bundle`) and every bundle a client names must carry
   `certificate`, `private_key` and `ca`. Under `none` every inter-process client is local-only
-  (`TlsRequirement::LocalOnly`, `TransportSecurity::LoopbackOnly`): plaintext and TLS alike are refused at connect
-  time unless the endpoint is a loopback IP literal, a UDS or a named pipe, since directory-resolved endpoints are
-  not known at start-up. `localhost` by name is refused here too, as for the loopback exemption.
+  (`ClientTlsContext::local_only`): an endpoint that is not a loopback IP literal, a UDS or a named pipe is refused
+  at connect time over any scheme, since directory-resolved endpoints are not known at start-up. `localhost` by name
+  is refused here too, as for the loopback exemption. The host rule sits on top of the client's own TLS
+  requirement and never loosens it: a client with `require_tls: true`, or the FIPS-build default, keeps refusing
+  plaintext also to loopback (`TransportSecurity::LoopbackTlsOnly`; `LoopbackOnly` when plaintext was allowed).
 * **Edge.** api-gateway drops the internal routes from the edge listener under the profile, whatever
   `internal_routes_on_edge` says.
 * **E2E.** `make e2e-oop-tls` (CI step "Run OoP (native mTLS) E2E tests") runs the e2e OoP suite with
@@ -687,6 +692,11 @@ Not covered by [Confirmation](#confirmation): the authn-resolver remote role ove
 example workers authenticate tenant requests with an embedded authn stack, and no worker in the e2e topology
 calls authn-resolver remotely, so a worker reaches Flight Control's REST surface only through the GTS publication
 job.
+
+Follow-up: the event broker's REST SDK client (`RestBroker`,
+`gears/system/event-broker/event-broker-sdk/src/rest/client.rs`) builds its HTTP client without the process TLS
+settings, so it carries neither the client bundle nor the mode and profile rules; its constructors take no
+`ClientTlsContext` yet.
 
 ### Follow-up document changes
 

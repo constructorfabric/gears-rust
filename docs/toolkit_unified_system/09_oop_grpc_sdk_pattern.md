@@ -195,14 +195,19 @@ unchanged. With it on, start-up also stops when:
 
 - an inter-process listener (`oop_http`, api-gateway's internal listener, grpc-hub) sets
   `client_auth: optional`, in any mode;
-- under `none`: such a listener is not bound to loopback, a UDS or a named pipe;
+- under `none`: such a listener is not bound to loopback, a UDS or a named pipe, and neither is
+  api-gateway's edge listener (`bind_addr`) when no `internal_bind_addr` is set, since the edge
+  then serves the internal routes;
 - under `native`: such a listener is not bound to loopback and has no `client_auth: required`,
   or the default client bundle or a client's own bundle lacks `certificate`, `private_key` or
   `ca`.
 
 Under `none` the profile also makes every inter-process client local-only: an endpoint other than
 a loopback IP literal, a UDS or a named pipe is refused at connect time, over `http` and `https`
-alike, since directory-resolved endpoints are not known at start-up. Under `mesh` the profile adds
+alike, since directory-resolved endpoints are not known at start-up. A client that requires TLS
+(`require_tls: true`, or the FIPS-build default) keeps requiring it on loopback. The plaintext
+probe listener (`oop_http.probe_bind_addr`) serves only the probes under the profile, also without
+`oop_http.tls`. Under `mesh` the profile adds
 only the `optional` refusal. api-gateway drops the internal routes from the edge listener under the profile, whatever
 `internal_routes_on_edge` says. Each process logs one `secure profile: ...` line at start-up.
 
