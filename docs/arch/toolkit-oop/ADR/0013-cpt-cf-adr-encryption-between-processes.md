@@ -307,7 +307,7 @@ The directory record carries the scheme, and clients choose TLS from it:
 * api-gateway's `internal_advertise_uri` follows the same rules as `oop_http.advertise_uri`; the edge listener's
   `advertise_uri` is not affected.
 * A client with `require_tls` refuses an `http` endpoint, whether configured or resolved through the directory, as it
-  does today (`HttpError::InvalidScheme`, `check_tls`). The gRPC client accepts `https` once TLS-3 lands.
+  does today (`HttpError::InvalidScheme`, `check_tls`). The gRPC client accepts `https` (TLS-3).
 
 ### Client authentication and the auth planes
 
@@ -590,6 +590,37 @@ Until the checks of a mode exist, start-up refuses that mode, so `native` and `m
 enforced. The checks of both modes are complete with TLS-3, which adds the last of them (grpc-hub's listener, the
 directory client and the cluster client); TLS-3 lifts the refusal of `native` and `mesh`. The secure-profile check
 follows in TLS-4.
+
+#### TLS-3 implementation status
+
+Implemented: gRPC client and server TLS on the TLS-1 rustls configuration, without tonic's TLS features.
+
+* **Clients.** The contract gRPC client (`toolkit_contract::grpc::lazy_channel` and `connect_channel`, used by
+  `#[grpc_contract]` clients) and the directory client connect to an `https` endpoint through
+  `toolkit_http::H2TlsConnector`: hyper-rustls on the process provider, ALPN `h2`, the client's TLS bundle (its `ca`
+  and client certificate) with reload, one rustls config per bundle generation. Plaintext and UDS endpoints keep
+  tonic's own connector. `check_tls` accepts `https` and refuses `http` when TLS is required; the `tls` client key
+  applies to gRPC clients too.
+* **Directory client.** Built from the process TLS context (`ClientTlsContext::directory_connector`,
+  `libs/toolkit/src/bootstrap/directory_client.rs`, and api-gateway's REST-proxy directory channel): `https` uses the
+  default bundle; under `native`, an `http` endpoint is refused before any connection unless its host is a loopback
+  IP literal, a UDS or a named pipe (`localhost` by name is refused).
+* **grpc-hub listener.** `grpc-hub.config.tls` (`bundle`, `client_auth`) serves TLS on the TCP listener through a
+  tokio-rustls acceptor, ALPN `h2`. Each handshake runs in its own task with a 10 s timeout, at most 1024 at once
+  (`overloaded` beyond that), with the server config of the bundle's current generation. Failed handshakes use the
+  audit event, reasons and metric of [Failure behaviour](#failure-behaviour) with `listener = "grpc_hub"`. The
+  verified client chain reaches services as the request extension `grpc_hub::TlsConnectInfo` (not used for
+  authorization). With `tls` set, both endpoints the hub writes are `https`; the bound endpoint passed to Profile 2
+  children uses the advertise host, or the bound IP (loopback for an unspecified bind).
+* **grpc-hub mode checks** (start-up errors): `tls` on a UDS or named-pipe listener in every mode; `tls` under
+  `mesh`; under `native`, a listener not bound to loopback without `tls`, without an `advertise_addr` host, or whose
+  advertise host is not a SAN of the leaf; under `native`, a plaintext loopback listener that advertises a host that
+  is not a loopback IP literal. With `tls` in any mode, an advertise host must be a SAN of the leaf.
+* **No tonic TLS features.** `tools/scripts/check_tonic_tls.py` (CI step "No tonic TLS features") fails when any
+  tonic TLS feature, `_tls-any` included, is resolved with every feature of every workspace member enabled.
+
+Start-up still refuses `native` and `mesh` (`ProcessTls::refuse_unenforced_mode` in `load_process_tls`,
+`libs/toolkit/src/bootstrap/tls.rs`); the refusal is lifted once TLS-2a and TLS-3 are combined.
 
 ### Follow-up document changes
 

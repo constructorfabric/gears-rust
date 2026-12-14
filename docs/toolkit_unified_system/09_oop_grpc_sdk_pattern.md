@@ -105,7 +105,7 @@ gears:
 | `tls.mesh` | The declared mesh. Required, and non-empty, with `mesh`; ignored with a warning otherwise. |
 | `tls.bundles.<name>` | A named bundle. `certificate` and `private_key` go together (the identity presented for mTLS); `ca` replaces the WebPKI roots and any `tls_roots`. A bundle needs an identity, a `ca`, or both. |
 | `tls.client.bundle` | The bundle of every inter-process client that names none, including clients wired through the directory, the edge reverse proxy, the `OpenAPI` spec fetcher and the `publish-gts` job. |
-| `clients.*.tls.bundle` | Under `gears.<gear>.clients.defaults`, `.consumes.<dep>` or `.provides.<contract>`: the bundle of that client. REST only for now; a gRPC client logs that it ignores the key. |
+| `clients.*.tls.bundle` | Under `gears.<gear>.clients.defaults`, `.consumes.<dep>` or `.provides.<contract>`: the bundle of that client, for REST and gRPC (`https`) clients alike. |
 
 Start-up stops with an error naming the config path when:
 
@@ -377,6 +377,29 @@ gears:
 `endpoint` also works for a gRPC-only consumer; a gear that consumes the same dep over both REST and gRPC
 must set `grpc_endpoint` for the gRPC client. REST pool and concurrency knobs have no effect on a gRPC
 client. See ADR `cpt-cf-binding-adr-consumer-wiring` and `cpt-cf-binding-adr-client-circuit-breaker`.
+
+### gRPC over TLS
+
+gRPC uses the rustls configuration of [`tls`](#tls-between-processes-tls) (ADR-0013, TLS-3 of
+#6470); tonic's own TLS features stay off, and CI fails if one is enabled
+(`tools/scripts/check_tonic_tls.py`).
+
+- **Client.** An `https` endpoint (`grpc_endpoint`, or one resolved from the directory) connects
+  through `toolkit_http::H2TlsConnector`: hyper-rustls on the process provider, ALPN `h2`, the
+  client's bundle (`clients.*.tls.bundle`, else `tls.client.bundle`) with its `ca` and client
+  certificate, one rustls config per bundle generation, so a reload applies to new connections.
+  Without a bundle the WebPKI roots apply. `http` and `unix` endpoints keep tonic's plaintext
+  connector. `check_tls` refuses `http` when TLS is required (`require_tls`, the FIPS default,
+  `native`), except, under `native`, a loopback IP literal, a UDS or a named pipe. A hand-written
+  client gets the same channel from `toolkit_contract::grpc::lazy_channel` or `connect_channel`.
+- **Directory client.** The bootstrap directory client and api-gateway's REST-proxy directory
+  channel take the process `tls.client.bundle` for an `https` directory endpoint. Under `native`
+  an `http` directory endpoint is refused before any connection, unless its host is a loopback
+  IP literal (`localhost` by name is refused), a UDS or a named pipe.
+- **Server.** grpc-hub serves TLS on its TCP listener from `grpc-hub.config.tls` (`bundle`,
+  `client_auth`), the same block shape as `oop_http.tls`; with it, the endpoints the hub
+  registers and hands to Profile 2 children are `https`. Configuration, mode checks and the
+  handshake audit: [grpc-hub README](../../gears/system/grpc-hub/README.md#tls).
 
 ## SDK Crate Structure
 

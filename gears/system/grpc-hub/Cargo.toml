@@ -46,6 +46,14 @@ http = { workspace = true }
 # gRPC server
 tonic = { workspace = true }
 
+# TLS on the TCP listener (ADR-0013): tokio-rustls on the process rustls
+# provider; tonic's own TLS features stay off. Its `aws-lc-rs` feature only
+# names rustls' own.
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+# The handshake-failure counter of the TLS listener.
+opentelemetry = { workspace = true }
+
 [target.'cfg(unix)'.dependencies]
 # The effective uid, to replace only a stale socket this service owns.
 rustix = { workspace = true }
@@ -56,3 +64,8 @@ uuid = { workspace = true }
 bytes = { workspace = true }
 secrecy = { workspace = true }
 tonic = { workspace = true, features = ["transport"] }
+# TLS tests: a CA and leaves, the contract gRPC client over TLS, raw TLS
+# clients.
+rcgen = { workspace = true }
+toolkit-contract = { workspace = true, features = ["grpc-client"] }
+toolkit-http = { workspace = true }
