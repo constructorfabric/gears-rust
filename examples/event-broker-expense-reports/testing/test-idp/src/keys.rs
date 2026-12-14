@@ -18,8 +18,8 @@ struct SigningKey {
 
 impl SigningKey {
     fn generate(kid: &str) -> Self {
-        let key_pair =
-            rcgen::KeyPair::generate().unwrap_or_else(|error| panic!("ES256 key: {error}"));
+        let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .unwrap_or_else(|error| panic!("ES256 key: {error}"));
         let encoding_key = EncodingKey::from_ec_pem(key_pair.serialize_pem().as_bytes())
             .unwrap_or_else(|error| panic!("ES256 key as a JWT signing key: {error}"));
         let mut jwk = Jwk::from_encoding_key(&encoding_key, Algorithm::ES256)
