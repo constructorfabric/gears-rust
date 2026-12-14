@@ -39,8 +39,10 @@ use crate::infra::storage::repo_impl::SecretRepoImpl;
 use crate::infra::tenant_resolver::TenantResolverDir;
 use crate::infra::types_registry::GtsSecretTypeResolver;
 
-// Consumers such as `oagw` find this gear's client during `init` because they name
-// `credstore-v2` in their own `after` or `deps`; this gear declares no ordering on them.
+// This gear registers `CredStoreClientV2` only. A consumer of that client finds it
+// during `init` by naming `credstore-v2` in its own `after` or `deps`; this gear
+// declares no ordering on its consumers. Consumers of `CredStoreClientV1` (such as
+// `oagw`) order after `credstore` instead.
 #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
