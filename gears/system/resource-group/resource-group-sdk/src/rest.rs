@@ -176,6 +176,7 @@ pub trait ResourceGroupApiRest: ResourceGroupApi {
     ) -> Result<Page<ResourceGroupMembership>, CanonicalError>;
 }
 
+// @cpt-begin:cpt-cf-resource-group-flow-integration-auth-platform-request:p2:inst-platform-1
 /// HTTP projection of [`PlatformResourceGroupReadApi`] (platform plane).
 #[toolkit::rest_contract(base_path = "/resource-group/v1/platform", require_full_coverage)]
 pub trait PlatformResourceGroupReadApiRest: PlatformResourceGroupReadApi {
@@ -231,3 +232,4 @@ pub trait PlatformResourceGroupReadApiRest: PlatformResourceGroupReadApi {
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroupMembership>, CanonicalError>;
 }
+// @cpt-end:cpt-cf-resource-group-flow-integration-auth-platform-request:p2:inst-platform-1

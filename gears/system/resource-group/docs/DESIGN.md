@@ -96,6 +96,7 @@ reads use Types Registry's SDK and API.
 | `cpt-cf-resource-group-fr-query-profile`, `cpt-cf-resource-group-fr-profile-change-no-rewrite`, `cpt-cf-resource-group-fr-reduced-constraints-behavior` | QueryProfile checks subsequent writes without truncating reads or rewriting existing data. |
 | `cpt-cf-resource-group-fr-rest-api`, `cpt-cf-resource-group-fr-odata-query` | OperationBuilder mounts group/membership routes; typed OData filters and cursors use stored identifiers. |
 | `cpt-cf-resource-group-fr-integration-read-port`, `cpt-cf-resource-group-fr-no-authz-and-sql-logic`, `cpt-cf-resource-group-fr-jwt-auth` | Public writes use authentication and PolicyEnforcer; trusted hierarchy reads bypass the PDP recursion without returning policy or SQL. |
+| `cpt-cf-resource-group-fr-dual-auth-modes` | The tenant routes authenticate a bearer and authorize through PolicyEnforcer; the platform routes are `platform_authenticated`, admit only the internal credential and read unscoped, with no tenant bearer accepted (see Authentication and integration reads). |
 | `cpt-cf-resource-group-fr-deterministic-errors` | Domain errors and registry refusals map to canonical RFC-9457 categories; REST conversion tests verify their wire representation. |
 
 | Non-functional requirement | Design allocation and verification |
@@ -567,7 +568,7 @@ The reason is that the platform callers need all of them: rg-tr-plugin uses
 the hierarchy walks and `list_groups` (batch tenant lookup), and the AuthZ plane
 uses `get_group` for scope-existence checks and `list_memberships` for subject
 memberships. This realizes the PRD's dual-auth requirement
-(`cpt-cf-resource-group-fr-dual-auth-modes`) with the platform internal
+(driver table in section 1.2) with the platform internal
 credential; a certificate-bound (MTLS) credential is a deployment option of
 that credential, not a separate route.
 

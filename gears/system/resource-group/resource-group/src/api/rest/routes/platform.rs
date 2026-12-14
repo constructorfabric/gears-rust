@@ -5,6 +5,9 @@
 //! the wire match the SDK projection, so the generated
 //! `PlatformResourceGroupReadApiRestClient` calls them.
 
+// @cpt-flow:cpt-cf-resource-group-flow-integration-auth-platform-request:p2
+// @cpt-algo:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2
+// @cpt-dod:cpt-cf-resource-group-dod-integration-auth-dual-auth:p2
 use super::{dto, handlers};
 use axum::Router;
 use resource_group_sdk::odata::{GroupFilterField, HierarchyFilterField, MembershipFilterField};
@@ -17,13 +20,29 @@ pub(super) fn register_platform_routes(
     mut router: Router,
     openapi: &dyn OpenApiRegistry,
 ) -> Router {
+    // @cpt-begin:cpt-cf-resource-group-flow-integration-auth-platform-request:p2:inst-platform-2
+    // The plane is the one each route declares: every route below is a
+    // platform-plane route, so the ToolKit route-auth stack picks the platform credential for it.
+    // @cpt-begin:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-1
+    // @cpt-begin:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-2
     // GET /resource-group/v1/platform/groups
     router = OperationBuilder::get("/resource-group/v1/platform/groups")
         .operation_id("resource_group.platform_list_groups")
         .summary("List resource groups (platform plane)")
         .description("List groups of every tenant, without authorization, for platform workloads")
         .tag(API_TAG)
+        // Declared on all five routes; the ToolKit route-auth stack enforces it before the handler runs.
+        // @cpt-begin:cpt-cf-resource-group-flow-integration-auth-platform-request:p2:inst-platform-3
+        // @cpt-begin:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-2a
+        // @cpt-begin:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-2b
+        // @cpt-begin:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-2d
+        // @cpt-begin:cpt-cf-resource-group-flow-integration-auth-platform-request:p2:inst-platform-4
         .platform_authenticated()
+        // @cpt-end:cpt-cf-resource-group-flow-integration-auth-platform-request:p2:inst-platform-4
+        // @cpt-end:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-2d
+        // @cpt-end:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-2b
+        // @cpt-end:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-2a
+        // @cpt-end:cpt-cf-resource-group-flow-integration-auth-platform-request:p2:inst-platform-3
         .no_license_required()
         .query_param_typed(
             "limit",
@@ -129,6 +148,10 @@ pub(super) fn register_platform_routes(
         .with_odata_filter::<MembershipFilterField>()
         .standard_errors(openapi)
         .register(router, openapi);
+
+    // @cpt-end:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-2
+    // @cpt-end:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-1
+    // @cpt-end:cpt-cf-resource-group-flow-integration-auth-platform-request:p2:inst-platform-2
 
     router
 }
