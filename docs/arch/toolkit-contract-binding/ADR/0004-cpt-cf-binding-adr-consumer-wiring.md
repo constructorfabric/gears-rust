@@ -856,6 +856,15 @@ gears:
 * Every entry, its transport knobs and its `options` are parsed and validated at boot, also when a
   co-located provider wins, so a typo fails in a single-process run. Errors name the consuming gear,
   the dependency and the full config path. Existing entries stay valid.
+  *As implemented in #6106:* the runtime parses every entry's keys and transport knobs; `options`
+  are validated by the SDK, which sees them only when a wire fn of the gear for that dependency
+  runs (a `#[toolkit::consumes]` or GTS-publication registration), and only an SDK with a schema
+  rejects anything. A non-empty `options` block that no client read (the gear consumes nothing
+  from the dependency, or only clients without options) is not an error: the runtime logs a
+  `warn!` naming its config path after start-up wiring.
+* One entry serves every contract the gear consumes from the dependency, so all SDK clients of one
+  provider gear share one `options` schema: each of them parses the same block, and a client that
+  has no options accepts it unread.
 * `clients.provides.<contract>.transport` registers a process-wide remote proxy, as
   `ClientRegistration::remote` does (`libs/toolkit/src/runtime/runner.rs`), instead of a local
   registration. Today it registers the client in the shared local map, so every consumer's

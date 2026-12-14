@@ -338,6 +338,7 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
                 tuning: __tuning,
                 options: __options,
                 config_path: __config_path,
+                options_read: __options_read,
                 ..
             } = __input;
             // A compile-time (local) impl already registered wins — Profile 1.
@@ -363,7 +364,8 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
                         ::toolkit::discovery::Binding::Remote
                     },
                     &__config_path,
-                ),
+                )
+                .with_read_flag(&__options_read),
             )
             .map_err(|__e| {
                 ::anyhow::anyhow!(

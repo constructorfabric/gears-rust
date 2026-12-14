@@ -15,6 +15,10 @@
 //!   (`wrap_local`, #6106) is not implemented: an SDK whose options would
 //!   matter for a local binding should say so, for example with a `warn!`.
 //!
+//! One entry serves every contract the gear consumes from the dependency, so
+//! by convention all SDK clients of one provider gear share one options
+//! schema.
+//!
 //! [`ConsumedClient`] is implemented by every resolving client that
 //! `#[toolkit::consumes]` can register: the generated `<Trait>RestResolvingClient`
 //! and `<Trait>GrpcResolvingClient` implement it with no options (the block is
@@ -22,6 +26,7 @@
 //! with its own [`ConsumedClient::Options`].
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::de::DeserializeOwned;
 
@@ -47,6 +52,7 @@ pub struct ClientOptions<'a> {
     value: Option<&'a serde_json::Value>,
     binding: Binding,
     config_path: &'a str,
+    read: Option<&'a AtomicBool>,
 }
 
 impl<'a> ClientOptions<'a> {
@@ -63,20 +69,41 @@ impl<'a> ClientOptions<'a> {
             value,
             binding,
             config_path,
+            read: None,
         }
     }
 
-    /// The raw block; `None` when the entry has none or sets it to `null`.
+    /// Set `read` when the client reads the block ([`Self::value`] or
+    /// [`Self::deserialize`]). The runtime warns at boot for a non-empty block
+    /// no client of the dependency read.
     #[must_use]
-    pub fn value(&self) -> Option<&'a serde_json::Value> {
+    pub fn with_read_flag(mut self, read: &'a AtomicBool) -> Self {
+        self.read = Some(read);
+        self
+    }
+
+    /// The raw block, without marking it read.
+    fn raw(&self) -> Option<&'a serde_json::Value> {
         self.value.filter(|v| !v.is_null())
     }
 
-    /// Whether the entry sets no option: no block, `null` or `{}`.
+    /// The raw block; `None` when the entry has none or sets it to `null`.
+    /// Marks the block read.
+    #[must_use]
+    pub fn value(&self) -> Option<&'a serde_json::Value> {
+        if let Some(read) = self.read {
+            read.store(true, Ordering::Relaxed);
+        }
+        self.raw()
+    }
+
+    /// Whether the entry sets no option: no block, `null`, or an object whose
+    /// values are all empty in the same sense (`{}`, `{"cache": {}}`), so it
+    /// changes no default of a client whose options are all optional. A
+    /// scalar or an array is not empty. Does not mark the block read.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.value()
-            .is_none_or(|v| v.as_object().is_some_and(serde_json::Map::is_empty))
+        self.raw().is_none_or(is_empty_value)
     }
 
     /// The binding the options are wired for.
@@ -92,8 +119,8 @@ impl<'a> ClientOptions<'a> {
         self.config_path
     }
 
-    /// Deserialize the block into `T`; `T::default()` when it is empty or
-    /// absent (no block or `null`).
+    /// Deserialize the block into `T`; `T::default()` when it is absent (no
+    /// block or `null`). Marks the block read.
     ///
     /// # Errors
     /// The block does not deserialize into `T` (wrong type, unknown key when
@@ -104,6 +131,22 @@ impl<'a> ClientOptions<'a> {
             Some(value) => T::deserialize(value).map_err(ClientOptionsError::new),
         }
     }
+}
+
+/// `null`, or an object whose values are all empty.
+fn is_empty_value(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => true,
+        serde_json::Value::Object(map) => map.values().all(is_empty_value),
+        _ => false,
+    }
+}
+
+/// Whether `value`, an entry's `options` block, sets no option (see
+/// [`ClientOptions::is_empty`]).
+#[must_use]
+pub fn options_are_empty(value: &serde_json::Value) -> bool {
+    is_empty_value(value)
 }
 
 /// Invalid client options. The wire fn adds the consuming gear, the dependency

@@ -263,6 +263,7 @@ pub fn expand(cfg: &GtsPublicationCfg, ident: &Ident, name: &LitStr) -> TokenStr
                 tuning,
                 options,
                 config_path,
+                options_read,
                 ..
             } = input;
             let local = hub.try_get_local::<#publisher::Registry>().is_some();
@@ -278,7 +279,8 @@ pub fn expand(cfg: &GtsPublicationCfg, ident: &Ident, name: &LitStr) -> TokenStr
                         ::toolkit::discovery::Binding::Remote
                     },
                     &config_path,
-                ),
+                )
+                .with_read_flag(&options_read),
             )
             .map_err(|e| {
                 ::anyhow::anyhow!(

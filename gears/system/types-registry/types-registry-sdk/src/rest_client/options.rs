@@ -25,7 +25,8 @@
 //! (`gears.types-registry.config.local_client.cache`). The block is then
 //! still validated, not applied, and a warning names it.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -49,7 +50,9 @@ pub struct TypesRegistryClientOptions {
 }
 
 /// `options.cache`: overrides of [`CacheSettings`], key by key. The keys and
-/// their meaning are those of the provider's `local_client.cache`.
+/// their meaning are those of the provider's `local_client.cache`, except that
+/// `max_size_bytes` is a plain integer byte count here, not a size string
+/// such as `"64MB"`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct CacheOptions {
@@ -57,7 +60,7 @@ pub struct CacheOptions {
     /// revalidates every snapshot read.
     #[serde(with = "toolkit_utils::humantime_serde::option")]
     pub freshness_window: Option<Duration>,
-    /// [`CacheSettings::max_size_bytes`], in bytes.
+    /// [`CacheSettings::max_size_bytes`], as an integer number of bytes.
     pub max_size_bytes: Option<usize>,
     /// [`CacheSettings::max_entries`]; zero disables snapshot retention.
     pub max_entries: Option<usize>,
@@ -95,10 +98,18 @@ impl TypesRegistryClientOptions {
 }
 
 /// The cache settings of `options`, warning when a local binding leaves a
-/// non-empty block unapplied.
+/// non-empty block unapplied: once per entry and process, although both
+/// clients parse the block.
 fn cache_settings(options: &ClientOptions<'_>) -> Result<CacheSettings, ClientOptionsError> {
+    static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
     let parsed = TypesRegistryClientOptions::parse(options)?;
-    if options.binding() == Binding::Local && !options.is_empty() {
+    if options.binding() == Binding::Local
+        && !options.is_empty()
+        && WARNED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(options.config_path().to_owned())
+    {
         tracing::warn!(
             path = %format_args!("{}.options", options.config_path()),
             "types-registry is co-located: the client options are valid but not applied; \

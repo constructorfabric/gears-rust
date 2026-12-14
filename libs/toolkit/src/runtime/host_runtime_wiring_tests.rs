@@ -464,6 +464,81 @@ async fn the_wire_fn_gets_the_entrys_options_for_either_binding() {
     assert_eq!(*journal.options.lock(), [None], "the entry sets no options");
 }
 
+/// [`wire_widget`] for a client that has options: it reads the block.
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "must match the WireFn signature the consumes macro emits"
+)]
+fn wire_widget_reading_options(hub: &ClientHub, input: WireInput) -> anyhow::Result<WireOutcome> {
+    if input.options.is_some() {
+        input
+            .options_read
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    wire_widget(hub, input)
+}
+
+/// Collects formatted log lines.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A non-empty `options` block no client read is reported at boot by its
+/// path: one for a dependency the gear does not consume, one for a client
+/// without options. A read block and an empty one are not (#6106).
+#[tokio::test]
+async fn an_options_block_no_client_reads_is_warned_about() {
+    static READS_OPTIONS: ConsumerRegistration = ConsumerRegistration {
+        owner_gear: "consumer",
+        dep_gear: "provider",
+        wire: wire_widget_reading_options,
+    };
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .finish();
+    crate::test_tracing::keep_interest_shared();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let gears = [
+        Spec::app("consumer").consumer(),
+        Spec::app("provider").provider(),
+    ];
+    let cfg = config(serde_json::json!({
+        "consumer": { "clients": { "consumes": {
+            "provider": { "options": { "read": 1 } },
+            "remote": { "options": { "unread": 1 } },
+            "ghost": { "options": { "unread": 1 } },
+            "quiet": { "options": { "cache": {} } },
+        } } }
+    }));
+    start(&gears, vec![&READS_OPTIONS, &CONSUMER_OF_REMOTE], cfg).await;
+
+    let logs = String::from_utf8(captured.0.lock().clone()).unwrap();
+    let unread = |dep: &str| {
+        logs.contains(&format!(
+            "gears.consumer.clients.consumes.{dep}.options is not read by any client"
+        ))
+    };
+    assert!(unread("remote"), "{logs}");
+    assert!(unread("ghost"), "{logs}");
+    assert!(!unread("provider"), "{logs}");
+    assert!(!unread("quiet"), "{logs}");
+}
+
 /// The same in the system group.
 #[tokio::test]
 async fn a_co_located_system_provider_is_local_in_its_system_consumers_init() {

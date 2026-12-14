@@ -74,7 +74,7 @@ gears:
             cache:
               freshness_window: "10s"  # default 30s; "0s" revalidates every snapshot read
               max_entries: 2048        # default 16384; 0 disables snapshot retention
-              max_size_bytes: 33554432 # default 64 MiB
+              max_size_bytes: 33554432 # integer bytes; default 64 MiB
               max_identity_entries: 0  # default 16384
 ```
 

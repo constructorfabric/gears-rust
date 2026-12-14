@@ -238,6 +238,9 @@ pub struct HostRuntime {
     /// Consumer registrations already wired, by address, so each is wired
     /// once whichever start-up point reaches it first (see [`WiringPlan`]).
     wired: parking_lot::Mutex<HashSet<usize>>,
+    /// `(owner, dep)` client entries whose `options` block a client read
+    /// during wiring; see [`Self::warn_unread_client_options`].
+    options_read: parking_lot::Mutex<HashSet<(&'static str, &'static str)>>,
     /// Whether the missing `DirectoryClient` was already reported: wiring
     /// runs in one batch per gear, and one error is enough.
     no_directory_reported: std::sync::atomic::AtomicBool,
@@ -349,6 +352,7 @@ impl HostRuntime {
             presence: parking_lot::Mutex::new(None),
             start_called: parking_lot::Mutex::new(HashSet::new()),
             wired: parking_lot::Mutex::new(HashSet::new()),
+            options_read: parking_lot::Mutex::new(HashSet::new()),
             no_directory_reported: std::sync::atomic::AtomicBool::new(false),
             wiring_logged: std::sync::atomic::AtomicBool::new(false),
             directory_resolver: parking_lot::Mutex::new(None),
@@ -782,6 +786,44 @@ impl HostRuntime {
         self.wire_untracked(&regs)
     }
 
+    /// After start-up wiring, warn for each gear's non-empty
+    /// `clients.consumes.<dep>.options` block that no client read: the gear
+    /// has no `#[toolkit::consumes]` (or GTS publication) of `dep`, or every
+    /// client it consumes from `dep` takes no options. Such a block is
+    /// silently ineffective otherwise (contract-binding ADR-0004, "Client
+    /// entries"). Malformed sections were refused during wiring.
+    fn warn_unread_client_options(&self) {
+        let read = self.options_read.lock();
+        for gear in self.registry.gears() {
+            let Some(entries) = self
+                .gears_cfg
+                .get_gear_config(gear.name)
+                .and_then(|entry| entry.get(crate::clients_config::CLIENTS_KEY))
+                .and_then(|clients| clients.get("consumes"))
+                .and_then(serde_json::Value::as_object)
+            else {
+                continue;
+            };
+            for (dep, entry) in entries {
+                let unread = entry.get("options").is_some_and(|options| {
+                    !toolkit_contract::runtime::client_options::options_are_empty(options)
+                }) && !read
+                    .iter()
+                    .any(|(owner, read_dep)| *owner == gear.name && read_dep == dep);
+                if unread {
+                    tracing::warn!(
+                        gear = gear.name,
+                        dep = dep.as_str(),
+                        "gears.{}.clients.consumes.{dep}.options is not read by any client: \
+                         the gear consumes no contract from `{dep}`, or none of its clients \
+                         of `{dep}` takes options",
+                        gear.name,
+                    );
+                }
+            }
+        }
+    }
+
     fn unwired_consumer_registrations<'a>(
         &self,
         regs: &[&'a crate::discovery::ConsumerRegistration],
@@ -949,10 +991,16 @@ impl HostRuntime {
             if let Some(options) = options {
                 input = input.with_options(options);
             }
+            let options_read = Arc::clone(&input.options_read);
             let outcome = (reg.wire)(&hub, input).map_err(|source| RegistryError::ProxyWiring {
                 gear: reg.owner_gear,
                 source,
             })?;
+            if options_read.load(std::sync::atomic::Ordering::Relaxed) {
+                self.options_read
+                    .lock()
+                    .insert((reg.owner_gear, reg.dep_gear));
+            }
             self.dep_checker.register_dep(reg.dep_gear.to_owned());
             let in_process_owner = known_gears.contains(reg.owner_gear);
             match outcome {
@@ -2361,6 +2409,7 @@ impl HostRuntime {
         self.run_start_phase_for(&app).await?;
         let all: Vec<&GearEntry> = self.registry.gears().iter().collect();
         self.run_directory_register_phase(&all).await?;
+        self.warn_unread_client_options();
         self.dep_checker.mark_resolved(PREPARATION_GATE);
 
         // Children only start once the parent can serve them. Neither the
@@ -2677,6 +2726,7 @@ impl HostRuntime {
         if root_is_advertised() {
             server.start_presence();
         }
+        self.warn_unread_client_options();
         self.dep_checker.mark_resolved(PREPARATION_GATE);
         Ok(AppStartup::Started)
     }

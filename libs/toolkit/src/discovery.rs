@@ -359,6 +359,12 @@ pub struct WireInput {
     /// `gears.<owner>.clients.consumes.<dep>`, for error messages. `None` when
     /// the caller wires without a config entry (direct calls, tests).
     pub config_path: Option<String>,
+    /// Set by the wire fn's [`ClientOptions`] when a client reads
+    /// [`Self::options`] ([`ClientOptions::with_read_flag`]). After start-up
+    /// wiring the runtime warns for a non-empty `options` block no client of
+    /// the dependency read: no `#[toolkit::consumes]` of it, or only clients
+    /// without options.
+    pub options_read: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl WireInput {
@@ -373,6 +379,7 @@ impl WireInput {
             tuning,
             options: None,
             config_path: None,
+            options_read: Arc::default(),
         }
     }
 

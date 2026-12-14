@@ -28,11 +28,11 @@ use toolkit::directory::{
 };
 use toolkit::registry::RegistryBuilder;
 use toolkit::runtime::{DbOptions, HostRuntime};
-use toolkit_security::PlatformSecurityContext;
+use toolkit_security::{PlatformSecurityContext, SecurityContext};
 use types_registry_sdk::testing_platform::MockTypesRegistry;
 use types_registry_sdk::{
     EntityField, FieldSelection, GtsTypeId, PlatformTypesRegistryApi, PlatformTypesRegistryApiExt,
-    ReadOptions, TypesRegistryApi,
+    ReadOptions, TypesRegistryApi, TypesRegistryApiExt,
 };
 
 const STUB_TYPE: &str = "gts.cf.core.example.options_stub.v1~";
@@ -260,19 +260,49 @@ async fn wired(hub: &ClientHub, owner: &str) -> Arc<ClientHub> {
     view
 }
 
-/// Two exact reads through `view`'s platform client; the validators sent.
-async fn two_reads(view: &ClientHub, received: &Mutex<Vec<Option<String>>>) -> Vec<Option<String>> {
+/// Which client of a consumer reads.
+#[derive(Clone, Copy)]
+enum Plane {
+    Platform,
+    Tenant,
+}
+
+/// A tenant caller; the stub ignores its bearer.
+fn caller() -> SecurityContext {
+    SecurityContext::builder()
+        .subject_id(uuid::Uuid::from_u128(1))
+        .subject_tenant_id(uuid::Uuid::from_u128(2))
+        .bearer_token("options-bearer".to_owned())
+        .build()
+        .expect("a tenant context")
+}
+
+/// Two exact reads through `view`'s client of `plane`; the validators sent.
+async fn two_reads(
+    view: &ClientHub,
+    plane: Plane,
+    received: &Mutex<Vec<Option<String>>>,
+) -> Vec<Option<String>> {
     received.lock().unwrap().clear();
-    let platform = view.get::<dyn PlatformTypesRegistryApi>().unwrap();
     let id = GtsTypeId::try_new(STUB_TYPE).unwrap();
-    let marker = PlatformSecurityContext::outbound_marker();
     for _ in 0..2 {
         let options =
             ReadOptions::new().with_projection(FieldSelection::with(&[EntityField::Content]));
-        let schema = platform
-            .get_type_schema(&marker, &id, options)
-            .await
-            .expect("the stub answers");
+        let schema = match plane {
+            Plane::Platform => {
+                view.get::<dyn PlatformTypesRegistryApi>()
+                    .unwrap()
+                    .get_type_schema(&PlatformSecurityContext::outbound_marker(), &id, options)
+                    .await
+            }
+            Plane::Tenant => {
+                view.get::<dyn TypesRegistryApi>()
+                    .unwrap()
+                    .get_type_schema(&caller(), &id, options)
+                    .await
+            }
+        }
+        .expect("the stub answers");
         assert_eq!(schema.content, Some(json!({"title": "stub"})));
     }
     received.lock().unwrap().clone()
@@ -300,16 +330,19 @@ async fn two_consumers_of_the_remote_registry_get_their_own_options() {
 
     let alpha = wired(&hub, ALPHA).await;
     let beta = wired(&hub, BETA).await;
-    assert_eq!(
-        two_reads(&alpha, &received).await,
-        [None, Some("\"t1\"".to_owned())],
-        "a zero freshness window revalidates the cached snapshot"
-    );
-    assert_eq!(
-        two_reads(&beta, &received).await,
-        [None],
-        "omitted options keep the default window: the second read is a cache hit"
-    );
+    // One block configures both clients of a consumer, each with its own cache.
+    for plane in [Plane::Platform, Plane::Tenant] {
+        assert_eq!(
+            two_reads(&alpha, plane, &received).await,
+            [None, Some("\"t1\"".to_owned())],
+            "a zero freshness window revalidates the cached snapshot"
+        );
+        assert_eq!(
+            two_reads(&beta, plane, &received).await,
+            [None],
+            "omitted options keep the default window: the second read is a cache hit"
+        );
+    }
 
     cancel.cancel();
     host.await.expect("host task").expect("a clean shutdown");
@@ -371,7 +404,17 @@ async fn a_co_located_registry_still_validates_the_options() {
     assert_names_the_entry(&error, "invalid type");
 
     // Valid options with a co-located registry: the consumer gets the local
-    // client and builds no resolving client of its own.
+    // client and builds no resolving client of its own, and one warning says
+    // the block is not applied.
+    let logs = Captured::default();
+    let writer = logs.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish(),
+    );
     let initialized = Arc::new(AtomicBool::new(false));
     let (runtime, hub, cancel) = runtime(
         gears(AlphaConsumer {
@@ -398,4 +441,35 @@ async fn a_co_located_registry_still_validates_the_options() {
     assert!(!view.has_remote_proxy::<dyn TypesRegistryApi>());
     cancel.cancel();
     host.await.expect("host task").expect("a clean shutdown");
+
+    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        logs.matches("the client options are valid but not applied")
+            .count(),
+        1,
+        "one warning for the entry, though both clients parse it: {logs}"
+    );
+    assert!(
+        logs.contains("gears.alpha-consumer.clients.consumes.types-registry.options"),
+        "{logs}"
+    );
+    assert!(
+        !logs.contains("is not read by any client"),
+        "the registry's clients read the block: {logs}"
+    );
+}
+
+/// Collects formatted log lines.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
