@@ -13,8 +13,9 @@
 # Prerequisites: release/gear name `event-broker` (the Directory's ServiceAccount-name rule,
 # gears/system/service-discovery/src/domain/authz.rs); the cluster unit; Flight Control; the
 # AuthZ plane unit at authz-plane:8082 (not yet shipped, #6289). The broker reports ready with
-# a static authz endpoint even when it is unreachable. The issuer, discovery, JWKS and
-# audience values below are placeholders (idp.example.com) and must be overridden.
+# a static authz endpoint even when it is unreachable. The issuer, discovery URL and
+# audience values below are placeholders (idp.example.com) and must be overridden; signing
+# keys come from OIDC discovery.
 #
 # Secrets are never written here. They arrive as environment variables that this file
 # references with `${VAR}`; the chart sets them from Kubernetes Secrets:

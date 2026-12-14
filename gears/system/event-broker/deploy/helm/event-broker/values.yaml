@@ -8,8 +8,9 @@
 #  - The AuthZ plane unit at `authz-plane:8082` (authz-resolver; not yet shipped, #6289).
 #    The broker reports ready with a static authz endpoint even if it is unreachable, so a
 #    green /readyz does not prove authorization works.
-#  - Override the OIDC placeholders below (`idp.example.com` issuer, discovery and JWKS
-#    URLs, audience); with them unchanged no token validates.
+#  - Override the OIDC placeholders below (`idp.example.com` issuer and discovery URLs,
+#    audience; signing keys come from OIDC discovery); with them unchanged no token
+#    validates.
 
 replicaCount: 1
 
@@ -99,8 +100,11 @@ secrets: []
 # unit, types-registry, authz-resolver and the OIDC provider.
 networkPolicy:
   enabled: false
+# maxUnavailable 1 keeps node drains possible at replicaCount 1 (the shared template's
+# fallback, minAvailable 1, would block them). Setting minAvailable takes precedence.
 pdb:
   enabled: false
+  maxUnavailable: 1
 extraVolumes: []
 extraVolumeMounts: []
 podLabels: {}
@@ -108,6 +112,8 @@ podAnnotations: {}
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 1000
+  seccompProfile:
+    type: RuntimeDefault
 containerSecurityContext:
   allowPrivilegeEscalation: false
   readOnlyRootFilesystem: false

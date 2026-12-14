@@ -3,7 +3,7 @@
 #    gear whose name equals the account's name
 #    (gears/system/service-discovery/src/domain/authz.rs).
 #  - Secret `cluster-db` with key `password`, and a PostgreSQL database `cluster`
-#    (host `cluster-postgres`).
+#    (host `cluster-postgres`). The password is used as is, not URL-encoded.
 #  - Flight Control for Directory registration.
 #  - Optional: enable networkPolicy to restrict the coordination port (50051) to platform
 #    namespaces, and pdb. A preStop delay needs toolkit-common support (not available yet).
@@ -73,6 +73,7 @@ resources:
 extraEnv:
   # Password of the PostgreSQL database behind the cache provider, as is (not URL-encoded).
   # The driver reads PGPASSWORD because the connection string below has no password.
+  # The Secret value must not end with a newline: it would become part of the password.
   - name: PGPASSWORD
     valueFrom:
       secretKeyRef:
@@ -91,8 +92,11 @@ secrets: []
 # Kubernetes API server (TokenReview) and the Directory.
 networkPolicy:
   enabled: false
+# maxUnavailable 1 keeps node drains possible at replicaCount 1 (the shared template's
+# fallback, minAvailable 1, would block them). Setting minAvailable takes precedence.
 pdb:
   enabled: false
+  maxUnavailable: 1
 extraVolumes: []
 extraVolumeMounts: []
 podLabels: {}
@@ -100,6 +104,8 @@ podAnnotations: {}
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 1000
+  seccompProfile:
+    type: RuntimeDefault
 containerSecurityContext:
   allowPrivilegeEscalation: false
   readOnlyRootFilesystem: false
