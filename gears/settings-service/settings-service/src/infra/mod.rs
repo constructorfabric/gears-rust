@@ -5,6 +5,8 @@ pub mod actor_names;
 pub mod contribution_client;
 pub mod lifecycle_metrics;
 pub mod platform_scope;
+pub mod process_published_settings;
+pub mod published_settings;
 pub mod read_metrics;
 pub mod reader_client;
 pub mod sdk_error_mapping;
