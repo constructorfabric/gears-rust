@@ -73,7 +73,7 @@ toolkit-canonical-errors = { workspace = true }
 authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.47", path = "../../../system/authn-resolver/authn-resolver-sdk" }
 # Bounded concurrent SKU reads (`buffer_unordered` up to the run bulkhead).
 futures = { workspace = true }
-authz-resolver-sdk = { workspace = true }
+authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
 # The publisher `gts_publication(...)` uses (local when co-located, REST otherwise).
 types-registry-sdk = { workspace = true, features = ["rest-client"] }
 toolkit = { workspace = true, features = ["db"] }

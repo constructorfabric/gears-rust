@@ -55,7 +55,7 @@ tokio-retry = { workspace = true }
 tokio-util = { workspace = true }
 axum = { workspace = true }
 arc-swap = { workspace = true }
-authz-resolver-sdk = { workspace = true }
+authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
 types-registry-sdk = { workspace = true, features = ["rest-client"] }
 toolkit-security = { workspace = true }
 toolkit-gts = { workspace = true }

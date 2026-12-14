@@ -21,10 +21,10 @@ struct PricingRuntime {
 // GTS: the runtime publishes the permission catalog (this crate's collector)
 // and the authz-label stub Type Schemas (`entities`) before any application
 // `init`; `init` refuses to run without the admitted manifest.
+#[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::gear(
     name = "bss-pricing",
     capabilities = [db, rest, stateful],
-    deps = [authz_resolver],
     lifecycle(entry = "serve", stop_timeout = "30s"),
     gts_publication(crates = [crate], entities = Self::authz_label_entities),
 )]

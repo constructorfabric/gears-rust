@@ -80,9 +80,10 @@ fn register_pricing_ports(
 // GTS: the runtime publishes the permission catalog (this crate's collector)
 // and the authz-label stub Type Schemas (`entities`) before any application
 // `init`; `init` refuses to run without the admitted manifest.
+#[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::gear(
     name = "bss-products",
-    deps = [authz_resolver, usage_collector],
+    after = ["usage-collector"],
     capabilities = [db, rest, stateful],
     lifecycle(entry = "serve", stop_timeout = "30s"),
     gts_publication(crates = [crate], entities = Self::authz_label_entities),

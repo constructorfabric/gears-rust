@@ -19,7 +19,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 # Gear code. `libs/` holds the macro, its docs and its own test gears.
 SCOPES = ("apps", "examples", "gears", "testing")
-BASELINE = 54
+BASELINE = 44
 
 RUST_RAW_STRING = r'r(?P<hashes>#{0,255})".*?"(?P=hashes)'
 RUST_STRING = r'"(?:\\.|[^"\\])*"'
