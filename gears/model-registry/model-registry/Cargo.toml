@@ -32,7 +32,7 @@ model-registry-sdk = { package = "cf-gears-model-registry-sdk", version = "0.2.4
 # System SDKs
 tenant-resolver-sdk = { workspace = true }
 authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
-types-registry-sdk = { workspace = true }
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 # CredStore v2 SDK: `CredStoreClientV2::get_record` for the secret_ref ownership
 # check (DESIGN §4 Credential Binding). A path dependency until the v2 switch
 # (gears/credstore/v2/plan.md).
