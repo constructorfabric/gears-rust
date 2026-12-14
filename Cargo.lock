@@ -2350,6 +2350,7 @@ version = "0.3.10"
 dependencies = [
  "async-stream",
  "async-trait",
+ "bytes",
  "cf-gears-toolkit",
  "cf-gears-toolkit-canonical-errors",
  "cf-gears-toolkit-contract",
@@ -2360,6 +2361,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "gts",
+ "http-body",
  "opentelemetry",
  "prost",
  "rand 0.10.3",

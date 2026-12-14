@@ -9,18 +9,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use toolkit::client_hub::ClientHub;
 use toolkit::directory::test_support::ManagerDirectoryClient;
-use toolkit::discovery::{EndpointResolver, NullEndpointResolver, WireOutcome};
+use toolkit::discovery::{
+    DirectoryEndpointResolver, EndpointResolver, NullEndpointResolver, StaticEndpointResolver,
+    WireOutcome,
+};
 use toolkit::registry::RegistryBuilder;
-use toolkit::runtime::{DbOptions, DependencyChecker, GearManager, HostRuntime};
+use toolkit::runtime::{
+    DbOptions, DependencyChecker, Endpoint, GearInstance, GearManager, HostRuntime,
+};
 use toolkit::{ConfigProvider, DirectoryClient, Gear, GearCtx};
 use toolkit_contract::wiring::ClientTuning;
 
 use super::{
-    CLUSTER_GEAR, CLUSTER_GRPC_PORT, POD_NAMESPACE_ENV, derive_endpoint, register_remote_client,
-    wire,
+    CLUSTER_GEAR, CLUSTER_GRPC_PORT, POD_NAMESPACE_ENV, PROFILE_SERVICE, STATIC_ENDPOINT_KEYS,
+    derive_endpoint, register_remote_client, wire,
 };
 use crate::ClusterError;
 use crate::client::ClusterClient;
@@ -266,6 +272,68 @@ async fn cluster_addressing_uses_the_sdk_owners_static_grpc_endpoint() {
     }
 }
 
+/// Real inventory replay with only `grpc_endpoint` configured and no
+/// `POD_NAMESPACE`, with and without a directory: the SDK builds a client for
+/// that address, and the host marks cluster resolved.
+#[tokio::test]
+async fn host_wiring_builds_a_client_from_the_static_grpc_endpoint() {
+    const HOST_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    for with_directory in [true, false] {
+        let (listener, uri) = listener().await;
+        let root = Arc::new(ClientHub::new());
+        if with_directory {
+            root.register::<dyn DirectoryClient>(Arc::new(ManagerDirectoryClient::new(Arc::new(
+                GearManager::new(),
+            ))));
+        }
+        let cancel = CancellationToken::new();
+        let mut registry = RegistryBuilder::default();
+        registry.register_core_with_meta(
+            "event-broker",
+            &[],
+            Arc::new(CancelAfterWiring(cancel.clone())),
+        );
+        let config = ConfigByGear(json!({
+            "cluster-sdk": { "clients": { "consumes": { "cluster": {
+                "grpc_endpoint": uri,
+                "require_tls": false
+            } } } }
+        }));
+        let host = HostRuntime::new(
+            registry
+                .build_topo_sorted()
+                .expect("fixture registry builds"),
+            Arc::new(config),
+            DbOptions::None,
+            Arc::clone(&root),
+            cancel,
+            "00000000-0000-0000-0000-000000000000"
+                .parse()
+                .expect("nil instance ID"),
+            None,
+        );
+        let checker = root
+            .get::<DependencyChecker>()
+            .expect("host publishes a dependency checker");
+
+        temp_env::async_with_vars([(POD_NAMESPACE_ENV, None::<&str>)], async {
+            tokio::time::timeout(HOST_LIFECYCLE_TIMEOUT, host.run_gear_phases())
+                .await
+                .expect("the host lifecycle completes within the timeout")
+                .expect("the host lifecycle completes successfully");
+        })
+        .await;
+
+        assert!(
+            checker.unresolved_deps().is_empty(),
+            "a static address resolves cluster (directory: {with_directory}): {:?}",
+            checker.unresolved_deps()
+        );
+        assert_dials(&root, &listener).await;
+    }
+}
+
 /// The DNS fallback needs a Tokio reactor for lazy channel construction. It
 /// schedules descriptor prefetch on the current-thread runtime. The test
 /// checks the outcome and registration without yielding to the prefetch task.
@@ -311,24 +379,263 @@ async fn wiring_twice_reuses_the_first_client() {
     );
 }
 
-/// An undeivable endpoint fails the wiring phase, which fails startup — and that
-/// is the intended classification: a missing deployment variable is a permanent
-/// configuration error (§4.7), not something readiness should wait out.
+/// With no source at all, wiring fails startup. A missing deployment setting is
+/// a permanent configuration error (§4.7), not something readiness should wait
+/// out, and the error names every way to fix it.
 #[test]
-fn an_underivable_endpoint_fails_the_wiring_rather_than_reporting_local() {
+fn no_address_source_fails_the_wiring_and_names_the_keys() {
     let hub = ClientHub::default();
     temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
-        let result = wire(&hub, resolver(), ClientTuning::default());
-        assert!(
-            result.is_err(),
-            "an empty hub with no derivable endpoint must not report Local - that would \
-             mark the dependency readiness-resolved with nothing behind it"
-        );
+        let err = wire(&hub, resolver(), ClientTuning::default())
+            .expect_err("an empty hub with no address source must not report Local");
+        let message = format!("{err:#}");
+        for needle in STATIC_ENDPOINT_KEYS
+            .iter()
+            .copied()
+            .chain([POD_NAMESPACE_ENV])
+        {
+            assert!(
+                message.contains(needle),
+                "the error must name `{needle}`, got: {message}"
+            );
+        }
         assert!(
             hub.try_get::<dyn ClusterClient>().is_none(),
-            "a failed derivation must leave the hub untouched"
+            "a failed wiring must leave the hub untouched"
         );
     });
+}
+
+/// A namespace that is set but not a DNS label is still a wiring error.
+#[test]
+fn an_invalid_namespace_fails_the_wiring() {
+    let hub = ClientHub::default();
+    temp_env::with_var(POD_NAMESPACE_ENV, Some("ns/evil"), || {
+        let err = wire(&hub, resolver(), ClientTuning::default())
+            .expect_err("an invalid namespace must fail the wiring");
+        assert!(format!("{err:#}").contains(POD_NAMESPACE_ENV), "{err:#}");
+        assert!(hub.try_get::<dyn ClusterClient>().is_none());
+    });
+}
+
+// Static and directory addressing
+
+const RGRPC: WireOutcome = WireOutcome::RemoteGrpc {
+    service: "cluster.profile.v1.ClusterProfileApi",
+};
+
+/// A listener on a free loopback port, and its address as a URI.
+async fn listener() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback port");
+    let uri = format!(
+        "http://{}",
+        listener
+            .local_addr()
+            .expect("a bound listener has an address")
+    );
+    (listener, uri)
+}
+
+/// Asserts that the client wiring registered connects to `listener` when it is
+/// used: a descriptor call (or the wiring's own prefetch) must open a connection.
+async fn assert_dials(hub: &ClientHub, listener: &TcpListener) {
+    let client = hub
+        .try_get::<dyn ClusterClient>()
+        .expect("wiring registered a cluster client");
+    let call = tokio::spawn(async move { drop(client.descriptor("orders").await) });
+    let accepted = tokio::time::timeout(Duration::from_secs(10), listener.accept()).await;
+    call.abort();
+    accepted
+        .expect("the client must dial the configured address")
+        .expect("accept succeeds");
+}
+
+/// A directory with no instance, as a resolver.
+fn empty_directory(hub: &ClientHub) -> Arc<dyn EndpointResolver> {
+    let directory: Arc<dyn DirectoryClient> =
+        Arc::new(ManagerDirectoryClient::new(Arc::new(GearManager::new())));
+    hub.register::<dyn DirectoryClient>(Arc::clone(&directory));
+    Arc::new(DirectoryEndpointResolver::new(directory))
+}
+
+/// Plaintext explicitly allowed, so the tests hold under a FIPS build too.
+fn plaintext() -> ClientTuning {
+    ClientTuning {
+        require_tls: Some(false),
+        ..ClientTuning::default()
+    }
+}
+
+/// The VM case: a static address and no `POD_NAMESPACE`. The client dials that
+/// address, and the outcome lets the host settle addressing without a probe.
+#[tokio::test]
+async fn a_static_endpoint_without_a_namespace_dials_that_endpoint() {
+    let (listener, uri) = listener().await;
+    let hub = ClientHub::default();
+
+    let outcome = temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
+        wire(
+            &hub,
+            Arc::new(StaticEndpointResolver::new(uri.clone())),
+            plaintext(),
+        )
+        .expect("a static address wires without a namespace")
+    });
+
+    assert_eq!(outcome, RGRPC);
+    assert!(hub.has_remote_proxy::<dyn ClusterClient>());
+    assert!(hub.try_get_local::<dyn ClusterClient>().is_none());
+    assert_dials(&hub, &listener).await;
+}
+
+/// A configured address is the operator's explicit choice, so it wins over the
+/// Kubernetes convention and over a directory in the hub.
+#[tokio::test]
+async fn a_static_endpoint_wins_over_the_namespace_and_the_directory() {
+    let (listener, uri) = listener().await;
+    let hub = ClientHub::default();
+    drop(empty_directory(&hub));
+
+    let outcome = temp_env::with_var(POD_NAMESPACE_ENV, Some(NS), || {
+        wire(
+            &hub,
+            Arc::new(
+                StaticEndpointResolver::new("http://192.0.2.1:9999")
+                    .with_grpc_endpoint(uri.clone()),
+            ),
+            plaintext(),
+        )
+        .expect("a static address wires")
+    });
+
+    assert_eq!(outcome, RGRPC, "the gRPC address is used, not `endpoint`");
+    assert_dials(&hub, &listener).await;
+}
+
+/// Without a static address or a namespace, a directory in the hub addresses
+/// cluster: the client resolves the profile service through it on each call.
+#[tokio::test]
+async fn the_directory_addresses_cluster_without_a_namespace() {
+    let (listener, uri) = listener().await;
+    let hub = ClientHub::default();
+    let manager = Arc::new(GearManager::new());
+    let directory: Arc<dyn DirectoryClient> =
+        Arc::new(ManagerDirectoryClient::new(Arc::clone(&manager)));
+    hub.register::<dyn DirectoryClient>(Arc::clone(&directory));
+    let resolver: Arc<dyn EndpointResolver> = Arc::new(DirectoryEndpointResolver::new(directory));
+
+    let outcome = temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
+        wire(&hub, Arc::clone(&resolver), plaintext())
+            .expect("a directory wires without a namespace")
+    });
+    assert_eq!(
+        outcome, RGRPC,
+        "the host probes the profile service in the directory for readiness"
+    );
+
+    // Registered after wiring: the client resolves per call, not at wiring time.
+    manager
+        .register_instance(Arc::new(
+            GearInstance::new(
+                CLUSTER_GEAR,
+                "00000000-0000-0000-0000-000000000001"
+                    .parse()
+                    .expect("a literal instance ID"),
+            )
+            .with_grpc_service(PROFILE_SERVICE, Endpoint::from_uri(uri)),
+        ))
+        .expect("the directory accepts the cluster instance");
+    assert_dials(&hub, &listener).await;
+}
+
+/// Before cluster registers, a call through the directory client fails fast with
+/// a retryable error instead of hanging or dialing a guessed address.
+#[tokio::test]
+async fn an_unresolved_directory_call_fails_retryably() {
+    let hub = ClientHub::default();
+    let resolver = empty_directory(&hub);
+
+    let outcome = temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
+        wire(&hub, resolver, plaintext()).expect("a directory wires")
+    });
+    assert_eq!(outcome, RGRPC);
+
+    let client = hub
+        .try_get::<dyn ClusterClient>()
+        .expect("wiring registered a cluster client");
+    let err = tokio::time::timeout(Duration::from_secs(5), client.descriptor("orders"))
+        .await
+        .expect("an unresolved call returns at once")
+        .expect_err("no address means no descriptor");
+    assert!(
+        err.is_retryable(),
+        "an unresolved address is transient: {err:?}"
+    );
+}
+
+fn tls_required() -> ClientTuning {
+    ClientTuning {
+        require_tls: Some(true),
+        ..ClientTuning::default()
+    }
+}
+
+/// The cluster client dials plaintext only, so `require_tls` on a static or
+/// directory address fails the wiring instead of being ignored.
+#[test]
+fn require_tls_refuses_the_static_and_directory_paths() {
+    let static_hub = ClientHub::default();
+    let directory_hub = ClientHub::default();
+    let directory = empty_directory(&directory_hub);
+    temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
+        for (hub, resolver) in [
+            (
+                &static_hub,
+                Arc::new(StaticEndpointResolver::new("http://127.0.0.1:50051"))
+                    as Arc<dyn EndpointResolver>,
+            ),
+            (&directory_hub, directory),
+        ] {
+            let err = wire(hub, resolver, tls_required())
+                .expect_err("a plaintext-only client must not satisfy require_tls");
+            assert!(format!("{err:#}").contains("require_tls"), "{err:#}");
+            assert!(hub.try_get::<dyn ClusterClient>().is_none());
+        }
+    });
+}
+
+/// The channel has no TLS connector, so an `https://` static address is refused
+/// at wiring rather than failing every RPC at connect.
+#[test]
+fn an_https_static_endpoint_is_refused_at_wiring() {
+    let hub = ClientHub::default();
+    temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
+        let err = wire(
+            &hub,
+            Arc::new(StaticEndpointResolver::new("https://cluster.example:50051")),
+            plaintext(),
+        )
+        .expect_err("an https address cannot be dialed");
+        assert!(format!("{err:#}").contains("https"), "{err:#}");
+        assert!(hub.try_get::<dyn ClusterClient>().is_none());
+    });
+}
+
+/// A Kubernetes deployment that sets no address keeps the DNS client and the
+/// `Remote` outcome even though the directory is in the hub, as before.
+#[tokio::test]
+async fn a_namespace_keeps_dns_ahead_of_the_directory() {
+    let hub = ClientHub::default();
+    let resolver = empty_directory(&hub);
+
+    let outcome = temp_env::with_var(POD_NAMESPACE_ENV, Some(NS), || {
+        wire(&hub, resolver, ClientTuning::default()).expect("a derivable endpoint wires")
+    });
+
+    assert_eq!(outcome, WireOutcome::Remote);
+    assert!(hub.has_remote_proxy::<dyn ClusterClient>());
 }
 
 // The profile-marker registry
