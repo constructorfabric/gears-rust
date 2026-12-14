@@ -85,6 +85,8 @@ event-broker = { workspace = true, features = ["test-utils"] }
 event-broker-sdk = { workspace = true }
 reqwest = { workspace = true, features = ["json", "stream"] }
 tempfile = { workspace = true }
+# Sets or clears `POD_NAMESPACE` around a host run (cluster-sdk's DNS fallback).
+temp-env = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "process", "time", "test-util"] }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }

@@ -2780,6 +2780,7 @@ dependencies = [
  "reqwest",
  "serde-saphyr 1.3.0",
  "serde_json",
+ "temp-env",
  "tempfile",
  "tokio",
  "tokio-stream",
