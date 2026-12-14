@@ -979,11 +979,15 @@ mod secure_profile {
     fn none_makes_every_client_local_only() {
         let tls = load("tls:\n  secure_profile: true\n").unwrap();
         let context = tls.client_context();
-        assert_eq!(context.requirement(None), TlsRequirement::LocalOnly);
-        assert_eq!(context.requirement(Some(false)), TlsRequirement::LocalOnly);
-        let tuning = toolkit_contract::wiring::ClientTuning::default()
+        assert!(context.local_only());
+        // A host rule on top of the TLS requirement, which keeps its own value.
+        assert_eq!(context.requirement(Some(false)), TlsRequirement::Optional);
+        assert_eq!(context.requirement(Some(true)), TlsRequirement::Required);
+        let mut tuning = toolkit_contract::wiring::ClientTuning::default()
             .with_client_tls(Some(context.clone()));
-        assert!(tuning.local_only());
+        // Plaintext is opted in explicitly, so the FIPS build runs this too.
+        tuning.require_tls = Some(false);
+        assert!(tuning.local_only() && !tuning.allows_local_plaintext());
         for endpoint in [
             "https://orders.gears.svc:8443",
             "http://orders.gears.svc:8080",
@@ -1007,9 +1011,25 @@ mod secure_profile {
                 .unwrap();
         }
 
+        // The profile never loosens a client that requires TLS: plaintext to
+        // loopback stays refused, TLS to loopback is allowed.
+        let mut strict = tuning;
+        strict.require_tls = Some(true);
+        assert!(strict.local_only() && strict.effective_require_tls());
+        let err = strict
+            .apply_to("http://127.0.0.1:8080")
+            .check_tls_scheme()
+            .unwrap_err();
+        assert!(err.contains("https"), "{err}");
+        strict
+            .apply_to("https://127.0.0.1:8443")
+            .check_tls_scheme()
+            .unwrap();
+
         let mesh = load("tls:\n  secure_profile: true\n  between_processes: mesh\n  mesh: istio\n")
             .unwrap()
             .client_context();
+        assert!(!mesh.local_only());
         assert_eq!(mesh.requirement(None), TlsRequirement::Optional);
     }
 

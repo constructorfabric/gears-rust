@@ -347,9 +347,12 @@ async fn the_secure_profile_tightens_the_client_rules() {
     );
 
     let none = context(&f, BetweenProcesses::None, Some("internal")).with_secure_profile(true);
-    assert_eq!(none.requirement(None), TlsRequirement::LocalOnly);
-    let t = ClientTuning::default().with_client_tls(Some(none.clone()));
-    assert!(t.local_only() && t.allows_local_plaintext() && t.effective_require_tls());
+    assert!(none.local_only());
+    assert_eq!(none.requirement(Some(false)), TlsRequirement::Optional);
+    let mut t = ClientTuning::default().with_client_tls(Some(none.clone()));
+    // Plaintext is opted in explicitly, so the FIPS build runs this too.
+    t.require_tls = Some(false);
+    assert!(t.local_only() && !t.allows_local_plaintext() && !t.effective_require_tls());
     for remote in ["https://billing.gears.svc:8443", "http://localhost:8080"] {
         let cfg = t.apply_to(remote);
         assert!(cfg.local_only);
@@ -370,4 +373,47 @@ async fn the_secure_profile_tightens_the_client_rules() {
     none.configure_http_client(toolkit_http::HttpClientBuilder::new())
         .build()
         .unwrap();
+}
+
+/// The secure profile with mode `none` restricts the hosts and never loosens
+/// a client that requires TLS: an explicit `require_tls: true`, and the
+/// TLS-only builder of the process-level clients (the FIPS-build default, set
+/// explicitly here so every build runs it), keep refusing plaintext to
+/// loopback.
+#[tokio::test]
+async fn the_secure_profile_never_loosens_a_tls_requirement() {
+    let f = fixture();
+    let none = context(&f, BetweenProcesses::None, Some("internal")).with_secure_profile(true);
+    assert_eq!(none.requirement(Some(true)), TlsRequirement::Required);
+
+    let mut t = ClientTuning::default().with_client_tls(Some(none.clone()));
+    t.require_tls = Some(true);
+    assert!(t.local_only() && t.effective_require_tls() && !t.allows_local_plaintext());
+    let cfg = t.apply_to("http://127.0.0.1:8080");
+    assert!(cfg.local_only && cfg.require_tls && !cfg.allow_local_plaintext);
+    let err = crate::runtime::client::build_default_http_client("t", &cfg)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, toolkit_http::HttpError::InvalidScheme { .. }),
+        "{err:?}"
+    );
+    crate::runtime::client::build_default_http_client("t", &t.apply_to("https://127.0.0.1:8443"))
+        .unwrap();
+
+    // The edge proxy and spec fetcher: a TLS-only builder stays TLS-only.
+    let client = none
+        .configure_http_client(
+            toolkit_http::HttpClientBuilder::new()
+                .transport(toolkit_http::TransportSecurity::TlsOnly),
+        )
+        .build()
+        .unwrap();
+    for url in ["http://127.0.0.1:9/", "https://localhost:9/"] {
+        let err = client.get(url).send().await.unwrap_err();
+        assert!(
+            matches!(err, toolkit_http::HttpError::InvalidScheme { .. }),
+            "{url}: {err:?}"
+        );
+    }
 }

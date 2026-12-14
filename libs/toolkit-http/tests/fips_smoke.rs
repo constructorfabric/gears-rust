@@ -6,8 +6,9 @@
 //!
 //! Runs in the CI job "FIPS verification": on Linux through `make test-fips`
 //! (AWS-LC FIPS) and on macOS in the corecrypto lane
-//! (`cargo test -p cf-gears-toolkit-http --features fips`); the Windows lane
-//! only checks that it builds.
+//! (`cargo test -p cf-gears-toolkit-http --features fips`). The Windows lane
+//! does not compile it: it runs `cargo check` on the library only, without
+//! `--all-targets`.
 
 #![cfg(feature = "fips")]
 

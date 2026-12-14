@@ -314,21 +314,19 @@ impl ClientTuning {
     }
 
     /// Whether plaintext to a local endpoint stays allowed although TLS is
-    /// required (`native` mode, and the secure profile with mode `none`).
+    /// required (`native` mode).
     #[must_use]
     pub fn allows_local_plaintext(&self) -> bool {
-        matches!(
-            self.tls_requirement(),
-            crate::runtime::tls::TlsRequirement::RequiredExceptLocal
-                | crate::runtime::tls::TlsRequirement::LocalOnly
-        )
+        self.tls_requirement() == crate::runtime::tls::TlsRequirement::RequiredExceptLocal
     }
 
-    /// Whether only local endpoints may be dialled, over any scheme (the
-    /// secure profile with mode `none`).
+    /// Whether only local endpoints may be dialled, over any scheme the TLS
+    /// requirement allows (the secure profile with mode `none`).
     #[must_use]
     pub fn local_only(&self) -> bool {
-        self.tls_requirement() == crate::runtime::tls::TlsRequirement::LocalOnly
+        self.client_tls
+            .as_ref()
+            .is_some_and(crate::runtime::tls::ClientTlsContext::local_only)
     }
 
     fn tls_requirement(&self) -> crate::runtime::tls::TlsRequirement {

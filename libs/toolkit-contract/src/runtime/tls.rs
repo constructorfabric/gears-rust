@@ -25,10 +25,6 @@ pub enum TlsRequirement {
     /// TLS is required except to a loopback IP literal, a UDS or a named pipe
     /// (`native` mode, ADR-0013 "Exemptions").
     RequiredExceptLocal,
-    /// Only a loopback IP literal, a UDS or a named pipe may be dialled, in
-    /// plaintext or over TLS; every other endpoint is refused (the secure
-    /// profile with mode `none`, ADR-0013 "Secure installation profile").
-    LocalOnly,
 }
 
 /// The inter-process TLS settings of this process. Cheap to clone.
@@ -96,7 +92,7 @@ impl ClientTlsContext {
     /// (`tls.secure_profile`, ADR-0013 "Secure installation profile"). Under
     /// the profile, a `native` client bundle also needs an identity
     /// ([`Self::check_client`]), and with mode `none` every inter-process
-    /// client may dial only a local endpoint ([`TlsRequirement::LocalOnly`]).
+    /// client may dial only a local endpoint ([`Self::local_only`]).
     #[must_use]
     pub fn with_secure_profile(mut self, on: bool) -> Self {
         self.secure_profile = on;
@@ -116,8 +112,11 @@ impl ClientTlsContext {
     }
 
     /// Under the secure profile with mode `none`: every inter-process
-    /// endpoint must be local, whatever its scheme.
-    fn local_only(&self) -> bool {
+    /// endpoint must be local (a loopback IP literal, a UDS or a named pipe),
+    /// whatever its scheme. A host rule on top of [`Self::requirement`],
+    /// which it never loosens: a client that requires TLS keeps requiring it.
+    #[must_use]
+    pub fn local_only(&self) -> bool {
         self.secure_profile && self.mode == BetweenProcesses::None
     }
 
@@ -164,13 +163,9 @@ impl ClientTlsContext {
     ///   `require_tls` is `false` even in a FIPS build; an explicit `true`
     ///   stays.
     /// - `none`: `explicit`, else the build default (`true` in FIPS builds).
-    /// - `none` under the secure profile: only local endpoints
-    ///   ([`TlsRequirement::LocalOnly`]), whatever `explicit` says.
+    ///   Under the secure profile [`Self::local_only`] adds a host rule.
     #[must_use]
     pub fn requirement(&self, explicit: Option<bool>) -> TlsRequirement {
-        if self.local_only() {
-            return TlsRequirement::LocalOnly;
-        }
         let required = match self.mode {
             BetweenProcesses::Native => return TlsRequirement::RequiredExceptLocal,
             BetweenProcesses::Mesh => explicit.unwrap_or(false),
@@ -295,8 +290,9 @@ impl ClientTlsContext {
     /// fetcher): the default bundle, and the transport of this mode.
     /// `native` requires TLS with the local exemption; `mesh` allows
     /// plaintext even where the FIPS default would refuse it; `none` keeps
-    /// the builder's transport, or under the secure profile allows only
-    /// loopback IP literals.
+    /// the builder's transport, and under the secure profile restricts it to
+    /// loopback IP literals without loosening its scheme rule (a TLS-only
+    /// builder, such as the FIPS default, stays TLS-only).
     #[must_use]
     pub fn configure_http_client(
         &self,
@@ -307,7 +303,7 @@ impl ClientTlsContext {
             None => builder,
         };
         if self.local_only() {
-            return builder.transport(toolkit_http::TransportSecurity::LoopbackOnly);
+            return builder.restrict_to_loopback();
         }
         match self.mode {
             BetweenProcesses::Native => {

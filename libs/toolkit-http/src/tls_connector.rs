@@ -210,6 +210,11 @@ pub fn plaintext_refusal(transport: TransportSecurity) -> &'static str {
              (transport security is TlsOnlyExceptLoopback)"
         }
         TransportSecurity::LoopbackOnly => host_refusal(transport),
+        TransportSecurity::LoopbackTlsOnly => {
+            "HTTPS required, and only to a loopback IP literal (transport security is \
+             LoopbackTlsOnly: the secure profile with tls.between_processes none, for a client \
+             that requires TLS)"
+        }
         _ => "HTTPS required (transport security is TlsOnly)",
     }
 }
@@ -221,6 +226,11 @@ pub fn host_refusal(transport: TransportSecurity) -> &'static str {
             "only a loopback IP literal may be dialled (transport security is LoopbackOnly: \
              the secure profile with tls.between_processes none); a host name, localhost \
              included, is refused"
+        }
+        TransportSecurity::LoopbackTlsOnly => {
+            "only a loopback IP literal may be dialled, over https (transport security is \
+             LoopbackTlsOnly: the secure profile with tls.between_processes none); a host name, \
+             localhost included, is refused"
         }
         _ => "the destination host is refused by the transport security",
     }

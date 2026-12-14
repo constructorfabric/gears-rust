@@ -477,6 +477,39 @@ mod tests {
         ] {
             assert!(other.allows_host("orders.gears.svc"), "{other:?}");
         }
+        let strict = TransportSecurity::LoopbackTlsOnly;
+        assert!(strict.allows_host("127.0.0.1") && !strict.allows_host("localhost"));
+        assert!(!strict.allows_plaintext_to("127.0.0.1"));
+    }
+
+    /// Restricting to loopback keeps the scheme rule: a TLS-only transport
+    /// stays TLS-only.
+    #[test]
+    fn restricted_to_loopback_keeps_the_scheme_rule() {
+        for (from, to) in [
+            (
+                TransportSecurity::TlsOnly,
+                TransportSecurity::LoopbackTlsOnly,
+            ),
+            (
+                TransportSecurity::LoopbackTlsOnly,
+                TransportSecurity::LoopbackTlsOnly,
+            ),
+            (
+                TransportSecurity::TlsOnlyExceptLoopback,
+                TransportSecurity::LoopbackOnly,
+            ),
+            (
+                TransportSecurity::AllowInsecureHttp,
+                TransportSecurity::LoopbackOnly,
+            ),
+            (
+                TransportSecurity::LoopbackOnly,
+                TransportSecurity::LoopbackOnly,
+            ),
+        ] {
+            assert_eq!(from.restricted_to_loopback(), to, "{from:?}");
+        }
     }
 
     #[test]

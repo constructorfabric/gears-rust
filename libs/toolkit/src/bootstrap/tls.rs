@@ -145,7 +145,7 @@ impl ProcessTls {
 ///   pipe (checked where each listener is built, by
 ///   [`secure_profile_listener_violation`]), and every inter-process client
 ///   refuses an endpoint that is not local when it connects
-///   ([`TlsRequirement::LocalOnly`](toolkit_contract::runtime::tls::TlsRequirement::LocalOnly)).
+///   ([`ClientTlsContext::local_only`]), keeping its own TLS requirement.
 /// - `mesh`: the mode checks suffice; the operator carries the requirement-7
 ///   conditions of the mesh.
 ///

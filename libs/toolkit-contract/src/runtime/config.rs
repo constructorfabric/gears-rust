@@ -255,7 +255,8 @@ pub struct ClientConfig {
     pub allow_local_plaintext: bool,
 
     /// Dial only a local endpoint (a loopback IP literal, a UDS or a named
-    /// pipe), in plaintext or over TLS; any other endpoint is refused. Set
+    /// pipe); any other endpoint is refused. A host rule on top of
+    /// [`Self::require_tls`]: plaintext stays refused when that is set. Set
     /// under the secure profile with `tls.between_processes: none` (ADR-0013
     /// "Secure installation profile").
     pub local_only: bool,
