@@ -7,19 +7,26 @@ Each test boots its own host through the `self_hosted_host` fixture. The sibling
 """
 from __future__ import annotations
 
+import re
+import subprocess
 import time
 
 import httpx
+import pytest
 
 from ..oop.conftest import _port_in_use
 from .conftest import BASE_URL, HOST_LOG, REQUEST_TIMEOUT, WORKER_PORT
+
+SHUTDOWN_TIMEOUT = 20
+SPAWN_LINE = re.compile(r"^.*Spawned OoP gear via backend.*\bgear=hello(?:\s|$)", re.MULTILINE)
 
 
 def test_host_spawns_child_and_it_registers(self_hosted_host):
     """The host's spawn phase launched hello-oop, and it registered: its own
     listener is up and the edge serves its route from the directory."""
     log = HOST_LOG.read_text(errors="replace")
-    assert "Spawned OoP gear via backend" in log and "gear=hello" in log, log[-2000:]
+    # Both on the one spawn line, and `hello` as the whole field value.
+    assert SPAWN_LINE.search(log), log[-2000:]
     assert _port_in_use(WORKER_PORT)
 
 
@@ -35,10 +42,15 @@ def test_edge_call_reaches_spawned_child(self_hosted_host):
 def test_stopping_host_stops_child(self_hosted_host):
     """SIGTERM to the host must stop the spawned child, not orphan it."""
     assert _port_in_use(WORKER_PORT)
+    # One bound for host exit and child exit, under the 30s pytest timeout of
+    # `make e2e-oop-self-hosted`, so a failure reports this message.
+    deadline = time.monotonic() + SHUTDOWN_TIMEOUT
     self_hosted_host.terminate()
-    self_hosted_host.wait(timeout=20)
+    try:
+        self_hosted_host.wait(timeout=SHUTDOWN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"host did not exit within {SHUTDOWN_TIMEOUT}s of SIGTERM")
 
-    deadline = time.monotonic() + 15
     while _port_in_use(WORKER_PORT) and time.monotonic() < deadline:
         time.sleep(0.5)
     assert not _port_in_use(WORKER_PORT), (

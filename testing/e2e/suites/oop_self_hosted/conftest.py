@@ -41,6 +41,10 @@ HOST_LOG = LOG_DIR / "oop-self-hosted-flight-control.log"
 BASE_URL = f"http://127.0.0.1:{EDGE_PORT}"
 REQUEST_TIMEOUT = 5.0
 BOOT_TIMEOUT = int(os.environ.get("OOP_SELF_HOSTED_E2E_BOOT_TIMEOUT", "180"))
+# Bound on teardown: the host's process group gone and its ports released, so
+# the next test's port check does not race the previous host's shutdown.
+RELEASE_TIMEOUT = 15.0
+HOST_PORTS = (EDGE_PORT, DIRECTORY_PORT, WORKER_PORT)
 
 
 def host_log_tail(n: int = 60) -> str:
@@ -73,9 +77,13 @@ def self_hosted_host(_binaries, tmp_path_factory):
     """Boot Flight Control with the spawn config, wait until the spawned worker
     answers through the edge, yield the host `Popen`. Tears the host and any
     child it left behind down after the test."""
-    for port in (EDGE_PORT, DIRECTORY_PORT, WORKER_PORT):
+    for port in HOST_PORTS:
         if _port_in_use(port):
-            pytest.skip(f"port {port} already in use — another server is running")
+            message = f"port {port} already in use — another server is running"
+            # In CI a skip would pass the step with no test run.
+            if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+                pytest.fail(message)
+            pytest.skip(message)
 
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     # Throwaway HOME: the SQLite files and `~/.cf-gears-*` state land there.
@@ -128,3 +136,23 @@ def self_hosted_host(_binaries, tmp_path_factory):
         except (ProcessLookupError, PermissionError):
             pass
         log_fh.close()
+        _wait_released(popen.pid)
+
+
+def _wait_released(pgid: int) -> None:
+    """Wait until the host's process group has exited and its ports are free."""
+    deadline = time.monotonic() + RELEASE_TIMEOUT
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+            group_alive = True
+        except (ProcessLookupError, PermissionError):
+            group_alive = False
+        if not group_alive and not any(_port_in_use(p) for p in HOST_PORTS):
+            return
+        time.sleep(0.2)
+    busy = [p for p in HOST_PORTS if _port_in_use(p)]
+    pytest.fail(
+        f"host process group {pgid} or ports {busy} not released "
+        f"{RELEASE_TIMEOUT:.0f}s after teardown"
+    )

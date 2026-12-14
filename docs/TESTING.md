@@ -49,6 +49,8 @@ make e2e-tr-authz          # E2E — AuthZ -> TR -> RG chain (resource_group/e2e
 make e2e-usage-collector   # E2E — usage-collector lane, both backends (BACKEND= for one, below)
 make e2e-usage-collector BACKEND=timescaledb  # E2E — usage-collector lane, TimescaleDB only (dedicated binary; needs Docker)
 make e2e-usage-collector BACKEND=clickhouse  # E2E — usage-collector lane, ClickHouse only (dedicated binary; needs Docker)
+make e2e-oop               # E2E — out-of-process topology (edge, directory, workers as separate processes)
+make e2e-oop-self-hosted   # E2E — Flight Control spawns hello-oop as a child process (Profile 2)
 make fuzz                  # fuzz — 30 s smoke per target
 make check                 # full quality gate (fmt + clippy + test + security)
 make all                   # full pipeline (build + check + toolkit-db-sqlite lane + e2e-local)

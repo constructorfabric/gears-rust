@@ -15,7 +15,7 @@ Every pattern in this section maps to runnable code in the framework repository.
 ## Out-of-process gears
 
 - **`examples/toolkit/hello/`** — the smallest gear that runs in its own process. `config/oop-self-hosted.yaml` runs it as a child of Flight Control. See [Run a gear out-of-process](../out-of-process/).
-- **`examples/toolkit/api-contracts/`** — a contract with REST and gRPC projections, a provider and consumers in separate processes, each calling the other through `ClientHub`. See [SDK contracts and ClientHub](../../concepts/sdk-and-clienthub/).
+- **`examples/toolkit/api-contracts/`** — a contract with REST and gRPC projections, a provider and consumers in separate processes; the consumers call the provider through `ClientHub`. See [SDK contracts and ClientHub](../../concepts/sdk-and-clienthub/).
 
 ## Toolkit feature examples
 
