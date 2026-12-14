@@ -42,6 +42,22 @@ pub enum DomainError {
 }
 
 impl DomainError {
+    /// A fixed code for logs: tells a vendor typo, a bad plugin instance and a
+    /// registry outage apart without the variant's text (registry and parser
+    /// text can carry content-derived values).
+    #[must_use]
+    pub const fn reason(&self) -> &'static str {
+        match self {
+            Self::TypesRegistryUnavailable(_) => "registry_unavailable",
+            Self::PluginNotFound { .. } => "plugin_not_found",
+            Self::InvalidPluginInstance { .. } => "invalid_plugin_instance",
+            Self::PluginUnavailable { .. } => "plugin_unavailable",
+            Self::EmptyField { .. } => "empty_field",
+            Self::MalformedField { .. } => "malformed_field",
+            Self::Internal(_) => "internal",
+        }
+    }
+
     /// The canonical form: a fixed message per category. A missing or
     /// unavailable plugin and a registry outage are retryable (`503`).
     #[must_use]

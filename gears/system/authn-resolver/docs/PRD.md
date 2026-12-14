@@ -292,7 +292,7 @@ Documentation **MUST** explain that fresh validation can use cached keys and can
 
 Except at capacity (§6.1), the caching client **MUST** start background renewal on the first eligible ordinary
 call past the refresh point and keep serving the token to ordinary callers while it remains reusable, including
-during temporary outages. At capacity, renewal can be deferred and a forced or conditional exchange can
+when the renewal fails with an error rather than a rejection. At capacity, renewal can be deferred and a forced or conditional exchange can
 consume the space needed to retain a fallback token.
 
 A consumer **MUST** be able to request replacement of a particular token. With shared issuance, callers on one

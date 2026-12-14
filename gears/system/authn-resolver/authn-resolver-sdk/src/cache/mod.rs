@@ -287,6 +287,9 @@ where
 {
     let work = work.in_current_span();
     let dispatcher = tracing::dispatcher::get_default(Clone::clone);
+    // Not `with_current_subscriber()`: it would capture `NoSubscriber` as
+    // well, and `WithDispatch` sets the captured dispatcher on every poll,
+    // hiding the global subscriber installed after the caller ran.
     if dispatcher.is::<tracing::subscriber::NoSubscriber>() {
         tokio::spawn(work)
     } else {

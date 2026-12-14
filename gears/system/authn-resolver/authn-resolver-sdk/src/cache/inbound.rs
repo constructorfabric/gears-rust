@@ -11,12 +11,16 @@
 //!
 //! Waiters share rejections and errors without caching them. `NoStore`
 //! prevents storage. Zero `max_ttl` also disables load sharing.
-//! At `max_entries` we deliver without storing. At `max_in_flight` we refuse
-//! new loads locally with `ServiceUnavailable` until a load task exits.
+//! At `max_entries` a new entry evicts the least recently used one, so the
+//! work under the lock stays bounded. Ended entries are dropped on lookup.
+//! At `max_in_flight` we refuse new loads locally with `ServiceUnavailable`
+//! until a load task exits.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use lru::LruCache;
 use tokio::sync::watch;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::PlatformSecurityContext;
@@ -84,9 +88,9 @@ impl Loads {
     }
 }
 
-#[derive(Default)]
 struct State {
-    entries: HashMap<Key, Entry>,
+    /// At most `max_entries`, allocated as it fills.
+    entries: LruCache<Key, Entry>,
     loads: HashMap<Key, Loads>,
     /// The last load id handed out; never reset, so ids stay unique.
     next_id: u64,
@@ -98,12 +102,22 @@ struct State {
 }
 
 impl State {
+    fn new(max_entries: NonZeroUsize) -> Self {
+        Self {
+            entries: LruCache::sparse(max_entries),
+            loads: HashMap::new(),
+            next_id: 0,
+            running: 0,
+            recovered_through: 0,
+        }
+    }
+
     /// The state after a poison recovery, fencing every load started before.
     fn recovered(&self) -> Self {
         Self {
             next_id: self.next_id,
             recovered_through: self.next_id,
-            ..Self::default()
+            ..Self::new(self.entries.cap())
         }
     }
 }
@@ -182,12 +196,14 @@ impl InboundCache {
         settings: InboundCacheSettings,
         clock: Clock,
     ) -> Self {
+        // `validate` keeps it within `1..=100_000`.
+        let max_entries = NonZeroUsize::new(settings.max_entries).unwrap_or(NonZeroUsize::MIN);
         Self {
             shared: Arc::new(Shared {
                 api,
                 settings,
                 clock,
-                state: Mutex::new(State::default()),
+                state: Mutex::new(State::new(max_entries)),
             }),
         }
     }
@@ -255,7 +271,7 @@ impl InboundCache {
                             now,
                         ));
                     }
-                    state.entries.remove(&key);
+                    state.entries.pop(&key);
                 }
                 let joined = state.loads.get(&key).and_then(|loads| {
                     loads
@@ -267,7 +283,7 @@ impl InboundCache {
                 }
             }
             Kind::Forced => {
-                state.entries.remove(&key);
+                state.entries.pop(&key);
                 let joined = state
                     .loads
                     .get(&key)
@@ -318,7 +334,8 @@ async fn load(guard: FlightGuard, token: WireSecret) {
 }
 
 /// Record a finished load: store a reusable success if no newer load
-/// superseded it and there is room, release the flight and the load budget.
+/// superseded it (evicting the least recently used entry at capacity),
+/// release the flight and the load budget.
 fn settle(shared: &Shared, key: Key, id: u64, started: Option<Now>, outcome: Outcome) -> Delivery {
     let reuse = match (&outcome, started) {
         (Ok(AuthenticationOutcome::Authenticated(result)), Some(started)) => match result.cache {
@@ -352,14 +369,9 @@ fn settle(shared: &Shared, key: Key, id: u64, started: Option<Now>, outcome: Out
     let fenced = state.loads.get(&key).is_some_and(|loads| id < loads.fence);
     if let (Ok(outcome @ AuthenticationOutcome::Authenticated(_)), Some(reuse)) = (&outcome, reuse)
     {
-        let newer = state.entries.get(&key).is_some_and(|entry| entry.id > id);
-        if reuse.is_live(now)
-            && !expired(expiry, now)
-            && !fenced
-            && !newer
-            && has_room(&mut state, key, shared, now)
-        {
-            state.entries.insert(
+        let newer = state.entries.peek(&key).is_some_and(|entry| entry.id > id);
+        if reuse.is_live(now) && !expired(expiry, now) && !fenced && !newer {
+            state.entries.put(
                 key,
                 Entry {
                     id,
@@ -382,16 +394,6 @@ fn settle(shared: &Shared, key: Key, id: u64, started: Option<Now>, outcome: Out
         reuse,
         expiry,
     }
-}
-
-/// Whether `key` can be stored: it already has an entry, or there is a free
-/// slot after dropping expired entries.
-fn has_room(state: &mut State, key: Key, shared: &Shared, now: Now) -> bool {
-    if state.entries.contains_key(&key) || state.entries.len() < shared.settings.max_entries {
-        return true;
-    }
-    state.entries.retain(|_, entry| entry.reuse.is_live(now));
-    state.entries.len() < shared.settings.max_entries
 }
 
 /// The answer one caller gets: a success past its expiry (on either clock)

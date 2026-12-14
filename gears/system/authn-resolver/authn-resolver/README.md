@@ -74,7 +74,7 @@ See the SDK README for outcomes, `fresh`, client credentials and the out-of-proc
 gears:
   authn-resolver:
     config:
-      vendor: cf              # selects the plugin: this vendor, lowest priority
+      vendor: constructorfabric  # selects the plugin: this vendor, lowest priority
       rest:
         enabled: false        # true: the dedicated remote AuthN role (below)
         max_body_bytes: 65536 # per request, both routes; at most 1 MiB; with REST

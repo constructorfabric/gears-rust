@@ -92,7 +92,9 @@ are in [DESIGN §4.1](../docs/DESIGN.md#41-sdk-cache-behaviour); in short:
   `max_backoff`; each window jittered over `[delay, 2 × delay]`, at the cap over
   `[max_backoff / 2, max_backoff]`, never below `min_backoff`; measured on the monotonic clock): inside the window the last `Rejected`, or `ServiceUnavailable` with
   `retry_after`, is answered without a call. A live token keeps serving ordinary callers after
-  `ServiceUnavailable` / `DeadlineExceeded` only. `acquisition_timeout` bounds each issuance.
+  `ServiceUnavailable` / `DeadlineExceeded`, and after any error of a background refresh (one log
+  event per failed refresh: category and whether the token was kept); a rejection retires it.
+  `acquisition_timeout` bounds each issuance.
 - **Short-lived tokens.** A token living not much longer than `safety_margin` (60s with the
   30s default) is a degraded mode: when its reuse comes out empty, every call reaches the
   resolver until the plugin replaces the token.
@@ -101,6 +103,11 @@ Keys and tokens never appear in `Debug` output or logs. A cancelled caller does 
 shared call for the others.
 
 ### Options
+
+> **Not configurable yet.** `#[toolkit::consumes]` builds every client with
+> `AuthNClientOptions::default()` until per-dependency client options land (#6106): the keys below
+> cannot be set in gear configuration. Only clients built by hand (`with_options`) and tests can
+> change them.
 
 `AuthNClientOptions` (serde, durations in humantime, unknown fields refused):
 
@@ -115,17 +122,21 @@ shared call for the others.
 | `cache.s2s.min_backoff` / `max_backoff` | `1s` / `60s` | min non-zero; min ≤ max ≤ 24h |
 | `cache.s2s.acquisition_timeout` | `30s` | non-zero, ≤ 24h |
 
-`validate()` names the offending field. A full inbound store still authenticates (the result
-is delivered, not stored); only `max_in_flight` refuses. The S2S budget refuses a call
+`validate()` names the offending field. A full inbound store evicts its least recently used
+result (rejections are never stored); only `max_in_flight` refuses. The S2S budget refuses a call
 that needs a new unit once every unit is taken; a live stored token is still served, but its
 background refresh waits for a free unit, and a `fresh` or replacement call gives up its unit,
 so an outage on that call leaves nothing to fall back to.
 
 ### Transport security
 
-The hop carries presented bearers, client secrets and issued tokens. Run it over TLS with
-certificate verification, or inside a trusted mesh that provides it. To refuse a plaintext
-endpoint, set `require_tls` for the consumed gear:
+The hop carries presented bearers, client secrets and issued tokens. The OoP resolver serves
+plain HTTP: it has no TLS listener. TLS comes only from a terminator in front of it (an ingress
+or a mesh sidecar) with certificate verification, or the hop stays inside a trusted mesh that
+encrypts it. `require_tls` is off by default outside FIPS builds (on in FIPS builds), since a
+mesh-encrypted hop presents an `http://` endpoint. With it on and an `http://` endpoint advertised,
+readiness still passes (it checks only that an endpoint resolves), but every call fails before
+sending. To refuse a plaintext endpoint, set `require_tls` for the consumed gear:
 
 ```yaml
 gears:
@@ -203,7 +214,14 @@ Rejected credentials are `Ok(ClientCredentialsOutcome::Rejected)` (`InvalidClien
 `InvalidScope`, `UnauthorizedClient`); a plugin that does not support the exchange answers
 `Unimplemented`. A success is `Issued(ClientCredentialsResult)`; its context comes from
 `result.security_context()?`, whose bearer is the issued `access_token` — a plugin may issue none
-(static without a configured token), so check the bearer before sending it downstream.
+(static without a configured token), so check the bearer before sending it downstream:
+
+```rust,ignore
+let ctx = result.security_context()?;
+let Some(bearer) = ctx.bearer_token() else {
+    anyhow::bail!("the resolver issued no access token");
+};
+```
 
 - `.with_fresh(true)` bypasses result reuse. The OIDC plugin makes an issuance attempt, which
   concurrent callers may share; the static plugin returns its configured token. It does not

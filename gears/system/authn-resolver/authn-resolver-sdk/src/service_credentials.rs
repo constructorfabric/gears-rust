@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::{PlatformSecurityContext, SecurityContext};
 
-use crate::client_id::is_well_formed_client_id;
+use crate::client_id::{DebugClientId, is_well_formed_client_id};
 use crate::contract::AuthNResolverApi;
 use crate::error::Rejection;
 use crate::models::{ClientCredentialsOutcome, ClientCredentialsRequest, WireSecret};
@@ -109,7 +109,7 @@ impl ClientCredentialsConfig {
 impl fmt::Debug for ClientCredentialsConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientCredentialsConfig")
-            .field("client_id", &self.client_id)
+            .field("client_id", &DebugClientId(&self.client_id))
             .field("client_secret", &"[REDACTED]")
             .field("scopes", &self.scopes)
             .finish()
@@ -188,6 +188,10 @@ impl ServiceCredentials {
 
     /// The gear's security context, from an exchange through the resolver.
     ///
+    /// Its bearer is the issued access token, absent when the plugin issued
+    /// none (the static development plugin without a configured token).
+    /// Check it before sending the context to another process.
+    ///
     /// # Errors
     ///
     /// [`ServiceCredentialsError::Rejected`] when the `IdP` refused the
@@ -256,7 +260,7 @@ impl ServiceCredentials {
 impl fmt::Debug for ServiceCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServiceCredentials")
-            .field("client_id", &self.client_id)
+            .field("client_id", &DebugClientId(&self.client_id))
             .field("client_secret", &self.client_secret)
             .field("scopes", &self.scopes)
             .finish_non_exhaustive()

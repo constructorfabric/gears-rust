@@ -496,14 +496,20 @@ impl Runtime {
             .await
             .map_err(|e| anyhow!("the platform token could not be checked: {}", e.title()))?;
         match outcome {
-            AuthenticationOutcome::Authenticated(result) => result
-                .security_context(presented.as_secret())
-                .map_err(|e| anyhow!("the platform token was refused: {}", e.title())),
+            // Only a rejection refuses the token; the rest is a check that failed.
+            AuthenticationOutcome::Authenticated(result) => {
+                result.security_context(presented.as_secret()).map_err(|e| {
+                    anyhow!(
+                        "the AuthN resolver returned an unusable security context: {}",
+                        e.title()
+                    )
+                })
+            }
             AuthenticationOutcome::Rejected(rejection) => Err(anyhow!(
                 "the platform token was refused ({})",
                 rejection.reason.as_str()
             )),
-            _ => Err(anyhow!("the platform token was refused")),
+            _ => Err(anyhow!("the platform token could not be checked")),
         }
     }
 

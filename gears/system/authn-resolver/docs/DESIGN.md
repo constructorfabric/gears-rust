@@ -500,7 +500,7 @@ sequenceDiagram
         I-->>P: new token
         P-->>C: new token
     end
-    Note over C: Entry replaced. ServiceUnavailable or DeadlineExceeded keeps<br/>the current entry. A rejection or any other error retires it.
+    Note over C: Entry replaced. Any error keeps the current entry<br/>until its reuse ends. A rejection retires it.
 ```
 
 **Description**: callers continue to receive the current token during background refresh. This sequence shows
@@ -561,6 +561,12 @@ and coordinates requests to the IdP for each set of credentials and scopes (sect
 - Set `gears.authn-resolver.config.rest.enabled: true` only on the dedicated instance. This one flag controls
   route mounting and directory advertisement as `authn-resolver`. Embedded hosts must leave it off (default).
   The flag itself does not detect whether the host is at the edge.
+- With the flag on, the resolver selects its plugin in `post_init`, after every plugin bound its client and
+  before the routes go live and the directory advertises the instance. No bound plugin of the configured vendor
+  (plugins bind in their `init`, before this check), or an invalid plugin instance, fails start-up (logged by
+  reason code and vendor). A registry outage is retried with a capped backoff while the instance stays
+  unadvertised; so is a selected plugin whose client is not available. Shutdown during the wait ends start-up
+  with an error. Embedded resolvers select lazily on the first call.
 - Set `TOOLKIT_DIRECTORY_ENDPOINT` on both processes to the deployment's Flight Control directory endpoint.
   With `oop_http.internal_auth.provider: shared_secret`, set matching `oop_http.internal_auth.secret` values.
   ToolKit sends the secret in `X-ToolKit-Internal-Token`. See the local [resolver](../../../../config/oop-authn-resolver.yaml)
@@ -655,8 +661,9 @@ load running for others. A late response cannot overwrite a newer result.
   current one. The returned cache policy is applied first (`NoStore` retires the entry); then the next background
   attempt is made no earlier than `min_backoff` from now. This is not failure backoff: other calls are not held back.
 
-**Limits.** At the inbound storage limit a miss can still return a result without storing it. At the load
-limit a new load returns `ServiceUnavailable`. Each S2S entry (including one set aside), running load, pending
+**Limits.** At the inbound storage limit a new result evicts the least recently used entry, so the work done
+under the cache lock stays bounded. Rejections and errors are never stored, so a flood of invalid tokens
+evicts nothing. At the load limit a new load returns `ServiceUnavailable`. Each S2S entry (including one set aside), running load, pending
 delivery and backoff record costs a unit. A delivery shares a unit with its own stored entry. A full budget
 preserves ordinary hits, defers background refresh and rejects new work requiring a unit. A forced or conditional
 load can reclaim its set-aside entry's unit, losing that fallback on an outage.
@@ -670,7 +677,10 @@ an S2S exchange by `acquisition_timeout` (`ServiceUnavailable`). A shorter trans
 then applies the following rules to its entry.
 
 - `ServiceUnavailable` or `DeadlineExceeded` retains a reusable entry, restoring it if set aside and still held.
-- A rejection or any other error retires the entry.
+- Any error of a background refresh retains the reusable entry too. The token in hand is still within its own
+  reuse window, and a failed replacement (a proxy's bare 429 or 500 included) is no evidence against it. The
+  SDK logs one event per failed refresh with the error category and whether the entry was retained.
+- A rejection, or any other error of a forced, conditional or ordinary load, retires the entry.
 
 Both cases start a retry delay for the key. Start at `min_backoff`, double on successive failures up to
 `max_backoff` and reset on success. Set `upper = min(2 × delay, max_backoff)` and draw the interval from
@@ -769,6 +779,9 @@ immediately. A miss behind a conditional recovery waits (section 4.1).
 - **Production bearer enforcement.** The service and SDK reject an empty issued token but accept an absent
   one for the static development plugin. Verify that every supported production exchange returns a bearer on
   success. The v1 types alone cannot enforce this. A caller that needs a bearer must stop if it is missing.
+- **Packaging of the dedicated resolver.** `authn-resolver-oop` links only the static plugin and has no `k8s-auth`
+  or `otel` features, no `deploy/components.yaml` entry and no chart. It serves the remote-topology E2E suite;
+  a production image needs the OIDC plugin, `k8s-auth` (for `internal_auth.provider: kube`) and `otel`.
 - **Host dependencies.** An embedded resolver requires a REST host even with `rest.enabled: false`.
   Linking a consumer crate can introduce a readiness dependency even without a registered consumer gear.
 - **Gears bound to a local resolver.** api-gateway, orders and mini-chat declare `deps = [authn_resolver]` and so

@@ -1,7 +1,8 @@
 //! `OAuth2` client IDs for the resolver, SDK configuration and plugin logs.
 //!
 //! RFC 6749 §2.2 and Appendix A.1 allow `*VSCHAR` (`%x20-7E`). The issuer
-//! sets the length limit. Only [`LoggedClientId`] truncates the value.
+//! sets the length limit. Only [`LoggedClientId`] truncates the value;
+//! `Debug` output of the SDK's types shows its length only.
 
 use std::fmt;
 
@@ -44,6 +45,16 @@ impl fmt::Display for LoggedClientId<'_> {
 impl fmt::Debug for LoggedClientId<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
+    }
+}
+
+/// A `client_id` in `Debug` output: its length only. A secret mounted as the
+/// id by mistake must not reach a debug print, not even truncated.
+pub(crate) struct DebugClientId<'a>(pub(crate) &'a str);
+
+impl fmt::Debug for DebugClientId<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} bytes>", self.0.len())
     }
 }
 

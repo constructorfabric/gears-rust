@@ -305,7 +305,10 @@ impl ClientCredentialsRequest {
 impl fmt::Debug for ClientCredentialsRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientCredentialsRequest")
-            .field("client_id", &self.client_id)
+            .field(
+                "client_id",
+                &crate::client_id::DebugClientId(&self.client_id),
+            )
             .field("client_secret", &self.client_secret)
             .field("scopes", &self.scopes)
             .field("fresh", &self.fresh)
@@ -594,6 +597,10 @@ impl ClientCredentialsResult {
 
     /// The [`SecurityContext`] for this result, with the issued access token as
     /// its bearer (none when no token was issued).
+    ///
+    /// A plugin may issue no token (the static development plugin without a
+    /// configured one). Such a context authenticates no hop: a caller that
+    /// sends it downstream checks its bearer first.
     ///
     /// # Errors
     ///

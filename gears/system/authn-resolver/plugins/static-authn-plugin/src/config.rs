@@ -8,10 +8,9 @@ use toolkit_security::constants::{DEFAULT_SUBJECT_ID, DEFAULT_TENANT_ID};
 
 /// Plugin configuration.
 ///
-/// `mode` has no default in configuration: a missing section or a missing
-/// `mode` fails `init`, so an unconfigured plugin never accepts every token.
-/// [`Default`] is a code-level convenience (tests, examples) and selects
-/// `accept_all`.
+/// `mode` has no default, in configuration or in code: a missing section or
+/// a missing `mode` fails `init`, and there is no [`Default`], so no code path
+/// (such as `config_or_default`) can fall back to accepting every token.
 #[derive(Debug, Clone, Deserialize, toolkit_macros::ExpandVars)]
 #[serde(deny_unknown_fields)]
 pub struct StaticAuthNPluginConfig {
@@ -52,8 +51,10 @@ const fn default_priority() -> i16 {
     100
 }
 
-impl Default for StaticAuthNPluginConfig {
-    fn default() -> Self {
+#[cfg(test)]
+impl StaticAuthNPluginConfig {
+    /// `accept_all` with the default identity: an explicit choice for tests.
+    pub(crate) fn accept_all() -> Self {
         Self {
             vendor: default_vendor(),
             priority: default_priority(),

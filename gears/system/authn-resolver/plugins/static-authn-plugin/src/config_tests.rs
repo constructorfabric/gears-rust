@@ -14,7 +14,7 @@ fn configured(token: &str) -> StaticAuthNPluginConfig {
             identity: IdentityConfig::default(),
             bearer_token: Some(SecretString::from("${STATIC_AUTHN_TEST_BEARER}")),
         }],
-        ..Default::default()
+        ..StaticAuthNPluginConfig::accept_all()
     }
 }
 

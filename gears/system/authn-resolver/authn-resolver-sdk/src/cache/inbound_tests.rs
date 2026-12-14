@@ -276,7 +276,7 @@ async fn a_load_older_than_a_forced_one_never_stores() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_an_exhausted_load_budget_refuses_and_a_full_store_still_delivers() {
+async fn only_an_exhausted_load_budget_refuses_and_a_full_store_evicts() {
     let (fake, time) = (Fake::new(), TestTime::start());
     fake.mock
         .authenticate_returns(Ok(authenticated(1, CachePolicy::MaxAge(SECONDS(30)))));
@@ -287,14 +287,16 @@ async fn only_an_exhausted_load_budget_refuses_and_a_full_store_still_delivers()
     ));
     drop(cache.authenticate(ctx(), request("a")).await);
 
-    // Store full: "b" is loaded and delivered, not stored.
+    // Store full: "b" is stored and evicts "a".
     let b = success(cache.authenticate(ctx(), request("b")).await);
     drop(cache.authenticate(ctx(), request("b")).await);
     assert_eq!(b.0, 1);
+    assert_eq!(fake.mock.authenticate_call_count(), 2, "b stored");
+    drop(cache.authenticate(ctx(), request("a")).await);
     assert_eq!(
         fake.mock.authenticate_call_count(),
         3,
-        "b loaded twice, never stored"
+        "a was evicted, loaded again and now evicts b"
     );
 
     fake.hold();
@@ -319,6 +321,36 @@ async fn only_an_exhausted_load_budget_refuses_and_a_full_store_still_delivers()
     assert_eq!(hit.0, 1, "a stored entry is still served");
     fake.release(1);
     drop(held.await.unwrap());
+}
+
+/// At capacity the least recently used entry goes first: a hit keeps an
+/// entry, an ended entry is dropped on lookup.
+#[tokio::test(start_paused = true)]
+async fn a_full_store_evicts_the_least_recently_used_entry() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock
+        .authenticate_returns(Ok(authenticated(1, CachePolicy::MaxAge(SECONDS(30)))));
+    let cache = cached(&fake, &options(&json!({ "max_entries": 2 })), time);
+
+    drop(cache.authenticate(ctx(), request("a")).await);
+    drop(cache.authenticate(ctx(), request("b")).await);
+    drop(cache.authenticate(ctx(), request("a")).await); // hit: "b" is now the oldest
+    drop(cache.authenticate(ctx(), request("c")).await); // evicts "b"
+    assert_eq!(fake.mock.authenticate_call_count(), 3);
+
+    drop(cache.authenticate(ctx(), request("a")).await);
+    drop(cache.authenticate(ctx(), request("c")).await);
+    assert_eq!(fake.mock.authenticate_call_count(), 3, "a and c are hits");
+    drop(cache.authenticate(ctx(), request("b")).await);
+    assert_eq!(fake.mock.authenticate_call_count(), 4, "b was evicted");
+
+    tokio::time::advance(SECONDS(30)).await;
+    drop(cache.authenticate(ctx(), request("c")).await);
+    assert_eq!(
+        fake.mock.authenticate_call_count(),
+        5,
+        "an ended entry is not served"
+    );
 }
 
 #[tokio::test(start_paused = true)]

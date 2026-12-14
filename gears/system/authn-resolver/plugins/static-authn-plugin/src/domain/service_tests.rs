@@ -7,7 +7,7 @@ use crate::config::{S2sCredentialMapping, TokenMapping};
 use uuid::Uuid;
 
 fn default_config() -> StaticAuthNPluginConfig {
-    StaticAuthNPluginConfig::default()
+    StaticAuthNPluginConfig::accept_all()
 }
 
 /// The context `authenticate(token)` yields, as a consumer builds it.

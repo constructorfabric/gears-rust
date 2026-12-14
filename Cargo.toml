@@ -567,7 +567,7 @@ async-stream = { version = "0.3" }
 # High-performance data structures
 dashmap = "6.1"
 arc-swap = "1.7"
-lru = "0.18.2"
+lru = "0.18.3"
 
 # Security
 zeroize = { version = "1", features = ["derive"] }

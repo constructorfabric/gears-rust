@@ -386,11 +386,12 @@ async fn a_rejection_during_a_refresh_retires_the_entry() {
     );
 }
 
-/// During backoff after a gateway 502 or 504, ordinary callers keep the live
-/// token without another RPC. Recovery callers see the outage.
+/// During backoff after a failed refresh (a gateway 502 or 504, or a proxy's
+/// bare 429 or 500), ordinary callers keep the live token without another
+/// RPC. Recovery callers see the failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_gateway_failure_during_a_refresh_keeps_the_entry() {
-    for status in [502, 504] {
+async fn a_gateway_or_proxy_failure_during_a_refresh_keeps_the_entry() {
+    for status in [502, 504, 429, 500] {
         let idp = MockIdp::spawn(Duration::from_secs(300));
         let replica = Replica::oidc(&idp).await;
         let (pod, time) = pod(

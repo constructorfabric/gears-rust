@@ -294,3 +294,30 @@ async fn the_secret_never_reaches_debug_errors_or_logs() {
     assert!(logs_contain("diagnostics"));
     assert!(!logs_contain("SENTINEL"));
 }
+
+/// `Debug` shows a `client_id` by its length only: a secret mounted as the id
+/// by mistake is not printed, not even truncated, and nor is a malformed one.
+#[test]
+fn debug_shows_a_client_id_by_its_length_only() {
+    let mock = Arc::new(MockAuthNResolver::new());
+    for id in [
+        "id-sentinel-4b2e".repeat(8),
+        "id-sentinel-4b2e\nx".to_owned(),
+    ] {
+        let cfg = ClientCredentialsConfig::new(id.clone(), SecretString::from(SECRET.to_owned()));
+        let request = ClientCredentialsRequest::new(id.clone(), SECRET);
+        let mut rendered = vec![format!("{cfg:?}"), format!("{request:?}")];
+        if let Ok(creds) =
+            ServiceCredentials::new(Arc::clone(&mock) as Arc<dyn AuthNResolverApi>, &cfg)
+        {
+            rendered.push(format!("{creds:?}"));
+        }
+        for text in rendered {
+            assert!(!text.contains("id-sentinel"), "the id is not printed");
+            assert!(
+                text.contains(&format!("<{} bytes>", id.len())),
+                "its length is"
+            );
+        }
+    }
+}

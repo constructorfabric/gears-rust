@@ -226,3 +226,119 @@ async fn registry_failures_are_outages_only_when_retryable() {
         }
     }
 }
+
+/// A failed selection is logged by reason code and vendor, never with the
+/// registry's or the parser's text.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_failed_selection_is_logged_by_reason_without_the_registry_text() {
+    for (fault, reason) in [
+        (
+            Some(
+                CanonicalError::service_unavailable()
+                    .with_detail("registry-sentinel-91d0")
+                    .create(),
+            ),
+            "reason=\"registry_unavailable\"",
+        ),
+        (None, "reason=\"plugin_not_found\""),
+    ] {
+        let registry = Arc::new(MockTypesRegistry::new());
+        let hub = hub_with(&registry);
+        publish(&registry, "cf.builtin.idle.plugin.v1", "cf", 0);
+        if let Some(error) = fault {
+            registry.inject(Fault::on(Call::List).fail(error));
+        }
+        let service = Service::new(hub, "cf".to_owned());
+
+        let outcome = service
+            .authenticate(
+                PlatformSecurityContext::outbound_marker(),
+                AuthenticationRequest::new("token"),
+            )
+            .await;
+
+        assert!(matches!(
+            outcome,
+            Err(CanonicalError::ServiceUnavailable { .. })
+        ));
+        assert!(logs_contain(reason), "{reason}");
+    }
+    assert!(logs_contain("vendor=cf"));
+    assert!(!logs_contain("registry-sentinel-91d0"));
+}
+
+/// The dedicated role's start-up check: a configuration mismatch fails at
+/// once, by reason code and vendor.
+#[tokio::test]
+async fn the_start_up_check_fails_on_a_missing_plugin() {
+    let registry = Arc::new(MockTypesRegistry::new());
+    let hub = hub_with(&registry);
+    // Bound and running, but of another vendor.
+    let other = publish(&registry, "cf.builtin.other.plugin.v1", "acme", 0);
+    run(&hub, &other, "other");
+    let service = Service::new(hub, "cf".to_owned());
+
+    let err = service
+        .await_selection(&tokio_util::sync::CancellationToken::new())
+        .await
+        .expect_err("no plugin of the vendor");
+
+    let text = err.to_string();
+    assert!(
+        text.contains("plugin_not_found") && text.contains("'cf'"),
+        "{text}"
+    );
+}
+
+/// A registry outage is retried until a plugin can be selected.
+#[tokio::test(start_paused = true)]
+async fn the_start_up_check_waits_out_a_registry_outage() {
+    let registry = Arc::new(MockTypesRegistry::new());
+    let hub = hub_with(&registry);
+    let id = publish(&registry, "cf.builtin.late.plugin.v1", "cf", 0);
+    run(&hub, &id, "late");
+    registry.inject(
+        Fault::on(Call::List)
+            .first(2)
+            .fail(CanonicalError::service_unavailable().create()),
+    );
+    let service = Service::new(hub, "cf".to_owned());
+
+    service
+        .await_selection(&tokio_util::sync::CancellationToken::new())
+        .await
+        .expect("selected after the outage");
+
+    assert_eq!(selected(&service).await.unwrap(), "late");
+}
+
+/// Cancellation ends the wait with an error, also while a discovery is
+/// stalled: start-up never goes on as if a plugin had been selected.
+#[tokio::test(start_paused = true)]
+async fn the_start_up_check_ends_on_cancellation() {
+    let registry = Arc::new(MockTypesRegistry::new());
+    let hub = hub_with(&registry);
+    registry.inject(Fault::on(Call::List).delay(Duration::from_secs(3600)));
+    let service = Service::new(hub, "cf".to_owned());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let started = tokio::time::Instant::now();
+
+    let wait = service.await_selection(&cancel);
+    let cancelled = async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        cancel.cancel();
+    };
+    let (outcome, ()) = tokio::join!(wait, cancelled);
+
+    let err = outcome.expect_err("cancellation is not a selection");
+    assert!(
+        err.to_string()
+            .contains("stopped before a plugin was selected")
+    );
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_secs(5),
+        "not the discovery budget"
+    );
+}

@@ -57,8 +57,10 @@ axum = { workspace = true }
 
 # Async runtime
 async-trait = { workspace = true }
-# Bounds a cold plugin selection (`DISCOVERY_BUDGET`).
-tokio = { workspace = true, features = ["time"] }
+# Bounds a cold plugin selection (`DISCOVERY_BUDGET`) and paces the start-up check.
+tokio = { workspace = true, features = ["time", "macros"] }
+# The cancellation token of the dedicated role's start-up selection check.
+tokio-util = { workspace = true }
 
 # Error handling and serialization
 anyhow = { workspace = true }

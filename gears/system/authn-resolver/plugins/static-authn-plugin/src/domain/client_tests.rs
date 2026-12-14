@@ -11,7 +11,7 @@ fn marker() -> PlatformSecurityContext {
 
 #[tokio::test]
 async fn plugin_trait_accept_all_succeeds() {
-    let service = Service::from_config(&StaticAuthNPluginConfig::default());
+    let service = Service::from_config(&StaticAuthNPluginConfig::accept_all());
     let plugin: &dyn AuthNResolverPluginBackend = &service;
     let result = plugin
         .authenticate(marker(), AuthenticationRequest::new("any-token"))
@@ -22,7 +22,7 @@ async fn plugin_trait_accept_all_succeeds() {
 
 #[tokio::test]
 async fn plugin_trait_empty_token_is_rejected() {
-    let service = Service::from_config(&StaticAuthNPluginConfig::default());
+    let service = Service::from_config(&StaticAuthNPluginConfig::accept_all());
     let plugin: &dyn AuthNResolverPluginBackend = &service;
     let result = plugin
         .authenticate(marker(), AuthenticationRequest::new(""))
@@ -43,7 +43,7 @@ async fn plugin_trait_s2s_valid_credentials() {
             identity: IdentityConfig::default(),
             bearer_token: None,
         }],
-        ..StaticAuthNPluginConfig::default()
+        ..StaticAuthNPluginConfig::accept_all()
     };
     let service = Service::from_config(&cfg);
     let plugin: &dyn AuthNResolverPluginBackend = &service;
@@ -56,7 +56,7 @@ async fn plugin_trait_s2s_valid_credentials() {
 
 #[tokio::test]
 async fn plugin_trait_s2s_invalid_credentials_are_rejected() {
-    let service = Service::from_config(&StaticAuthNPluginConfig::default());
+    let service = Service::from_config(&StaticAuthNPluginConfig::accept_all());
     let plugin: &dyn AuthNResolverPluginBackend = &service;
     let result = plugin
         .exchange_client_credentials(marker(), ClientCredentialsRequest::new("unknown", "bad"))

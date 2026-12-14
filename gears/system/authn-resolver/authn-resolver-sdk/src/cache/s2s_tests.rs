@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
-use toolkit_canonical_errors::CanonicalError;
+use toolkit_canonical_errors::{CanonicalError, resource_error};
 
 use super::super::CachedAuthNResolver;
 use super::super::fake::{
@@ -21,6 +21,10 @@ use crate::options::AuthNClientOptions;
 use crate::scopes::ScopeSet;
 
 const SECONDS: fn(u64) -> Duration = Duration::from_secs;
+
+/// A peer's error scope, for categories that need one.
+#[resource_error(toolkit_gts::gts_id!("cf.core.authn_resolver.peer_test.v1~"))]
+struct Peer;
 
 type Outcome = Result<ClientCredentialsOutcome, CanonicalError>;
 
@@ -487,11 +491,21 @@ async fn a_rejection_is_repeated_for_the_window_and_drops_the_entry() {
     assert_eq!(fake.mock.exchange_call_count(), 2);
 }
 
+/// Any error of a background refresh keeps the live entry for ordinary
+/// callers until its own reuse ends; the window is not extended.
 #[tokio::test(start_paused = true)]
-async fn a_failed_background_refresh_keeps_serving_a_live_entry_only_after_an_outage() {
-    for (error, serves) in [
-        (CanonicalError::service_unavailable().create(), true),
-        (CanonicalError::internal("boom").create(), false),
+async fn a_failed_background_refresh_keeps_serving_the_live_entry_until_it_ends() {
+    for error in [
+        CanonicalError::service_unavailable().create(),
+        CanonicalError::internal("boom").create(),
+        Peer::unknown("boom").create(),
+        Peer::resource_exhausted("quota")
+            .with_quota_violation("resolver", "quota")
+            .create(),
+        Peer::aborted("boom")
+            .with_resource("resolver")
+            .with_reason("ABORTED")
+            .create(),
     ] {
         let (fake, time) = (Fake::new(), TestTime::start());
         issuing(&fake, SECONDS(330));
@@ -504,13 +518,77 @@ async fn a_failed_background_refresh_keeps_serving_a_live_entry_only_after_an_ou
         settle().await;
         let after = cache.exchange_client_credentials(ctx(), request()).await;
 
-        assert_eq!(fake.mock.exchange_call_count(), 2);
-        if serves {
-            assert!(token(after) == 1, "the live entry serves");
-        } else {
-            assert!(unavailable(&after), "an internal failure drops the entry");
-        }
+        assert_eq!(fake.mock.exchange_call_count(), 2, "one failed refresh");
+        assert_eq!(
+            policy(&after),
+            CachePolicy::MaxAge(SECONDS(70)),
+            "the entry serves the rest of its own window (300s reuse - 230s)"
+        );
+        assert!(token(after) == 1, "the live entry serves");
+
+        // Past the window nothing is served: the error did not extend it, and
+        // the backoff (at most 2s here) has ended, so a new load runs.
+        tokio::time::advance(SECONDS(70)).await;
+        let ended = cache.exchange_client_credentials(ctx(), request()).await;
+        assert!(ended.is_err(), "the failing resolver answers the new load");
+        assert_eq!(fake.mock.exchange_call_count(), 3);
     }
+}
+
+/// A failed background refresh is logged once, by category, without the
+/// peer's text.
+#[tracing_test::traced_test]
+#[tokio::test(start_paused = true)]
+async fn a_failed_background_refresh_is_logged_by_category_only() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    issuing(&fake, SECONDS(330));
+    let cache = cached(&fake, &AuthNClientOptions::default(), time);
+    drop(cache.exchange_client_credentials(ctx(), request()).await);
+    fake.mock
+        .exchange_returns(Err(CanonicalError::internal("peer-text-7c1e").create()));
+    tokio::time::advance(SECONDS(230)).await;
+    drop(cache.exchange_client_credentials(ctx(), request()).await);
+    settle().await;
+
+    assert!(logs_contain("S2S background refresh failed"));
+    assert!(logs_contain("retained=true"));
+    assert!(logs_contain("superseded=false"));
+    assert!(!logs_contain("peer-text-7c1e"), "no peer text in the logs");
+}
+
+/// A conditional caller that joined a failing background refresh gets its
+/// error; ordinary callers keep the entry.
+#[tokio::test(start_paused = true)]
+async fn a_conditional_caller_joining_a_failed_background_refresh_gets_the_error() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    issuing(&fake, SECONDS(330));
+    let cache = Arc::new(cached(&fake, &AuthNClientOptions::default(), time));
+    drop(cache.exchange_client_credentials(ctx(), request()).await);
+    fake.mock
+        .exchange_returns(Err(CanonicalError::internal("boom").create()));
+    fake.hold_plain();
+    tokio::time::advance(SECONDS(230)).await;
+    drop(cache.exchange_client_credentials(ctx(), request()).await);
+    settle().await;
+
+    let conditional = spawn_exchange(&cache, replacing("tok-1")).await;
+    fake.release(1);
+    let conditional = conditional.await.unwrap();
+    let ordinary = cache.exchange_client_credentials(ctx(), request()).await;
+
+    assert!(
+        matches!(conditional, Err(CanonicalError::Internal { .. })),
+        "the conditional caller gets the load's own error"
+    );
+    assert!(
+        token(ordinary) == 1,
+        "an ordinary caller gets the live entry"
+    );
+    assert_eq!(
+        fake.mock.exchange_call_count(),
+        2,
+        "the conditional caller joined"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -727,7 +805,7 @@ async fn an_expired_delivery_backs_off_only_its_own_generation() {
         scopes: None,
     };
     drop(cache.exchange_client_credentials(ctx(), request()).await);
-    let first = s2s.shared.lock().slots[&key].settled;
+    let first = s2s.shared.lock().slots[&key].floor;
     tokio::time::advance(SECONDS(300)).await;
     drop(cache.exchange_client_credentials(ctx(), request()).await);
 
@@ -737,7 +815,7 @@ async fn an_expired_delivery_backs_off_only_its_own_generation() {
         "older: ignored"
     );
 
-    let second = s2s.shared.lock().slots[&key].settled;
+    let second = s2s.shared.lock().slots[&key].floor;
     s2s.fail_delivery(&key, second);
     s2s.fail_delivery(&key, second);
     assert!(unavailable(
@@ -895,7 +973,7 @@ async fn an_unrelated_admission_keeps_the_generation_of_an_idle_key() {
         scopes: None,
     };
     drop(cache.exchange_client_credentials(ctx(), request()).await);
-    let published = s2s.shared.lock().slots[&key].settled;
+    let published = s2s.shared.lock().slots[&key].floor;
     drop(
         cache
             .exchange_client_credentials(ctx(), ClientCredentialsRequest::new("other", "secret"))
@@ -1489,6 +1567,34 @@ async fn an_ended_entry_stays_ended_after_its_unit_was_reused() {
     assert_eq!(fake.mock.exchange_call_count(), 2);
 }
 
+/// R-1: an entry that ended (on the wall clock) while its background refresh
+/// ran is not kept by the refresh's failure, so a rewind cannot revive it.
+#[tokio::test(start_paused = true)]
+async fn a_failed_refresh_does_not_keep_an_entry_that_ended_meanwhile() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    issuing(&fake, SECONDS(330));
+    let cache = cached(&fake, &AuthNClientOptions::default(), time);
+    drop(cache.exchange_client_credentials(ctx(), request()).await);
+    fake.mock
+        .exchange_returns(Err(CanonicalError::internal("boom").create()));
+    fake.hold_plain();
+    tokio::time::advance(SECONDS(230)).await;
+    drop(cache.exchange_client_credentials(ctx(), request()).await);
+    settle().await;
+
+    time.jump(SECONDS(400));
+    fake.release(1);
+    settle().await;
+    time.rewind(SECONDS(400));
+
+    let after = cache.exchange_client_credentials(ctx(), request()).await;
+    assert!(
+        unavailable(&after),
+        "tok-1 is not revived; the key backs off"
+    );
+    assert_eq!(fake.mock.exchange_call_count(), 2);
+}
+
 /// C-10: the backoff window runs on the monotonic clock only; a wall-clock
 /// jump does not end it early.
 #[tokio::test(start_paused = true)]
@@ -1623,6 +1729,34 @@ async fn a_parked_waiter_keeps_the_unit_its_backoff_needs() {
 
     assert!(unavailable(&retry), "inside the hold");
     assert_eq!(fake.mock.exchange_call_count(), 1);
+}
+
+/// A stored token and its parked delivery share one unit. Setting the entry
+/// aside for a forced call splits them; dropping the set-aside entry frees
+/// only one of the two, so the forced load is refused at `max_entries: 1`.
+#[tokio::test(start_paused = true)]
+async fn a_forced_call_beside_a_parked_delivery_of_the_stored_token_is_refused() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    issuing(&fake, SECONDS(300));
+    let cache = cached(&fake, &options(&json!({ "max_entries": 1 })), time);
+    let delayed = parked(cache.exchange_client_credentials(ctx(), request()));
+    settle().await;
+    assert_eq!(
+        used_units(&cache),
+        1,
+        "the entry and its delivery share a unit"
+    );
+
+    let forced = cache
+        .exchange_client_credentials(ctx(), request().with_fresh(true))
+        .await;
+
+    assert!(unavailable(&forced), "no unit for the forced load");
+    assert_eq!(fake.mock.exchange_call_count(), 1);
+    assert!(
+        token(delayed.await) == 1,
+        "the parked caller still gets its token"
+    );
 }
 
 /// F3-9: a parked waiter of an older load never backs off a key a newer
