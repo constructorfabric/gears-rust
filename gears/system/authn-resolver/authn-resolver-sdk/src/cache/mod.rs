@@ -323,6 +323,11 @@ impl CachedAuthNResolver {
         Self::parts(inner, &options, Clock::system())
     }
 
+    /// Like [`Self::new`], reading time from `clock` (tests drive a manual one).
+    ///
+    /// # Errors
+    ///
+    /// When `options` do not pass [`AuthNClientOptions::validate`].
     pub(crate) fn with_clock(
         inner: Arc<dyn AuthNResolverApi>,
         options: &AuthNClientOptions,

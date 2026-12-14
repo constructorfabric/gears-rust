@@ -4,7 +4,7 @@
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use authn_resolver_sdk::AuthNResolverClient;
+use authn_resolver_sdk::AuthNResolverApi;
 use authz_resolver_sdk::PolicyEnforcer;
 use axum::Router;
 use event_broker_sdk::rest::RestBroker;
@@ -118,7 +118,7 @@ const REPLICA_ID_VARIABLE: &str = "REPLICA_ID";
 /// answers 503 and the Directory lists the instance as `registered`, then 200
 /// and `healthy`.
 ///
-/// `authn_resolver` is a dependency so its `AuthNResolverClient` is in the
+/// `authn_resolver` is a dependency so its `AuthNResolverApi` is in the
 /// `ClientHub` when this gear initializes, and its bearer bridge, the
 /// listener's tenant authenticator, is registered. The PDP is remote: the
 /// `consumes` wiring reaches authz-resolver at the endpoint the configuration
@@ -268,7 +268,7 @@ impl Gear for ReportsGear {
         }
         if config.role() == Role::Worker {
             let replica = Self::replica_id()?;
-            let authn = ctx.client_hub().get::<dyn AuthNResolverClient>()?;
+            let authn = ctx.client_hub().get::<dyn AuthNResolverApi>()?;
             let sign_in =
                 WorkerSignIn::new(config.worker_token_issuer(), config.broker_url(), authn)?;
             let tenants = config

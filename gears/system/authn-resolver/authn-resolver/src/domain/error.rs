@@ -8,6 +8,7 @@ use toolkit_canonical_errors::{CanonicalError, resource_error};
 use toolkit_macros::domain_model;
 
 /// Error scope of the resolver's own refusals.
+#[domain_model]
 #[resource_error(toolkit_gts::gts_id!("cf.core.authn_resolver.request.v1~"))]
 pub(crate) struct AuthNRequest;
 

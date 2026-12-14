@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use authn_resolver_sdk::{AuthNResolverClient, AuthNResolverError};
+use authn_resolver_sdk::{AuthNResolverApi, AuthenticationOutcome, AuthenticationRequest};
 use event_broker_sdk::EventBrokerApi;
 use event_broker_sdk::EventBrokerError;
 use event_broker_sdk::rest::RestBroker;
@@ -17,7 +17,7 @@ use toolkit_auth::{
     ClientCredentials, OAuthClientConfig, SecretString, TokenEndpoint, TokenError, TokenProvider,
 };
 use toolkit_http::HttpClientConfig;
-use toolkit_security::SecurityContext;
+use toolkit_security::{PlatformSecurityContext, SecurityContext};
 use url::Url;
 use uuid::Uuid;
 
@@ -89,7 +89,7 @@ impl TokenIssuer {
 pub struct WorkerSignIn {
     issuer: TokenIssuer,
     broker_url: String,
-    authn: Arc<dyn AuthNResolverClient>,
+    authn: Arc<dyn AuthNResolverApi>,
 }
 
 impl fmt::Debug for WorkerSignIn {
@@ -112,7 +112,7 @@ impl WorkerSignIn {
     pub fn new(
         issuer: &WorkerTokenIssuer,
         broker_url: &Url,
-        authn: Arc<dyn AuthNResolverClient>,
+        authn: Arc<dyn AuthNResolverApi>,
     ) -> Result<Self, WorkerSignInSetupError> {
         Ok(Self {
             issuer: TokenIssuer::load(issuer)?,
@@ -157,11 +157,23 @@ impl WorkerSignIn {
         tokens: &TokenProvider,
     ) -> Result<(SecurityContext, Arc<dyn EventBrokerApi>), SignInFailure> {
         let token = tokens.get().await?;
-        let context = self
+        let presented = secrecy::SecretString::from(token.expose().to_owned());
+        // A rejection, a failed call and a context that cannot be built are
+        // all "not accepted": the worker has no identity to act as.
+        let outcome = self
             .authn
-            .authenticate(token.expose())
-            .await?
-            .security_context;
+            .authenticate(
+                PlatformSecurityContext::outbound_marker(),
+                AuthenticationRequest::new(presented.clone()),
+            )
+            .await
+            .map_err(|_| SignInFailure::NotAccepted)?;
+        let AuthenticationOutcome::Authenticated(result) = outcome else {
+            return Err(SignInFailure::NotAccepted);
+        };
+        let context = result
+            .security_context(&presented)
+            .map_err(|_| SignInFailure::NotAccepted)?;
         Self::check_identity(&context, tenant_id)?;
         let broker =
             RestBroker::new(self.broker_url.as_str())?.with_token_provider(tokens.clone())?;
@@ -260,12 +272,6 @@ impl From<TokenError> for SignInFailure {
             TokenError::Http(_) => Self::Unreachable,
             _ => Self::InvalidResponse,
         }
-    }
-}
-
-impl From<AuthNResolverError> for SignInFailure {
-    fn from(_: AuthNResolverError) -> Self {
-        Self::NotAccepted
     }
 }
 

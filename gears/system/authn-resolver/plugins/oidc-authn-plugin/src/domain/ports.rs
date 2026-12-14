@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use authn_resolver_sdk::{ClientCredentialsRequest, RejectionReason};
 use jsonwebtoken::jwk::JwkSet;
 use secrecy::SecretString;
+use toolkit_macros::domain_model;
 use url::Url;
 
 use crate::config::IssuerTrustConfig;
@@ -29,6 +30,7 @@ pub trait JwksProvider: Send + Sync {
 }
 
 /// A token the token endpoint issued, before validation. `Debug` omits the token.
+#[domain_model]
 pub struct IssuedAccessToken {
     /// The access token (a JWT, validated by the caller).
     pub access_token: SecretString,
@@ -47,6 +49,7 @@ impl std::fmt::Debug for IssuedAccessToken {
 }
 
 /// The token endpoint's answer to one `client_credentials` request.
+#[domain_model]
 #[derive(Debug)]
 pub enum TokenEndpointAnswer {
     /// A token was issued.

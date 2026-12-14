@@ -179,9 +179,11 @@ async fn an_unknown_tenant_is_a_denial_not_a_failure() {
 
 #[tokio::test]
 async fn a_tenant_resolver_failure_fails_the_whole_batch() {
-    let svc = Arc::new(Service::new(Arc::new(MockTr::failing_descendants())));
-    let client: Arc<dyn AuthZResolverPluginClient> = svc;
     let tenant = Uuid::now_v7();
+    let svc = Arc::new(Service::new(Arc::new(
+        MockTr::failing_descendants().knowing(tenant),
+    )));
+    let client: Arc<dyn AuthZResolverPluginClient> = svc;
     let err = client
         .evaluate_batch(&authz_resolver_sdk::EvaluationBatchRequest::from_requests(
             vec![

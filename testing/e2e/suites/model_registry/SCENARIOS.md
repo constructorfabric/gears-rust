@@ -19,7 +19,7 @@ The suite uses the static tenant tree and tokens of `config/e2e-local.yaml`:
 
 Two provider types derived from `gts.cf.genai.model.provider.v1~` are seeded in Types Registry: `…~cf.e2e._.open.v1~` leaves `provider_settings` unconstrained, and `…~cf.e2e._.strict.v1~` requires a string `deployment` and no other key.
 
-The static PDP permits every request of a known tenant, so denial is covered only by the nil-tenant token (MR-R08). CredStore v2 is not linked, which is the documented state in which a new `secret_ref` fails closed (MR-M10).
+Denial is covered only by `e2e-token-denied` (MR-R08): a tenant-A subject listed in static-authz `denied_subjects`. CredStore v2 is not linked, which is the documented state in which a new `secret_ref` fails closed (MR-M10).
 
 Every test creates providers under a unique slug and deletes them on teardown. List assertions filter by the test's own provider, name or `family`.
 
@@ -104,7 +104,7 @@ Source: `cpt-cf-model-registry-fr-resolve-model`, `-fr-list-available-models`, `
 | MR-R05 | l1a's catalog with inherited, own, shadowed, unshared, unapproved and disabled-provider models | The available list holds exactly the canonical ids that resolve |
 | MR-R06 | `$filter=vision eq true` over a vision model, a model without vision, and one with vision disabled | Only the first matches, on the available list and the management list |
 | MR-R07 | Filter that matches nothing | 200 with an empty page |
-| MR-R08 | No token; nil-tenant token | 401; 403 `NOT_PERMITTED` |
+| MR-R08 | No token; denied-subject token | 401; 403 `NOT_PERMITTED` |
 | MR-R09 | Root, l1a and l2b each own models; l1a has one tenant-mode model | l2b's available list is Root's shared, l1a's shared and its own models, each with its owner's `tenant_id`; l1a's list has Root's and its own; Root's has only its own |
 
 ## Listing — [test_listing.py](test_listing.py)

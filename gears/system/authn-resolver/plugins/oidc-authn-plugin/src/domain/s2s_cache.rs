@@ -40,10 +40,12 @@ use time::UtcDateTime;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use toolkit_canonical_errors::CanonicalError;
+use toolkit_macros::domain_model;
 use toolkit_security::crypto::hash::Sha256;
 use tracing::Instrument as _;
 
 /// A token issued and validated by the plugin, ready to answer with.
+#[domain_model]
 pub struct Issued {
     /// The result; its `cache` is set by the cache on every answer.
     pub result: ClientCredentialsResult,
@@ -53,12 +55,16 @@ pub struct Issued {
 }
 
 /// What one issuance produced.
+#[domain_model]
 pub enum Loaded {
+    /// A token was issued and validated.
     Issued(Issued),
+    /// The token endpoint refused the credentials.
     Rejected(RejectionReason),
 }
 
 /// The cache key: client id, scopes and a SHA-256 of the secret. Never printed.
+#[domain_model]
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
     client_id: String,
@@ -67,6 +73,7 @@ pub struct CacheKey {
 }
 
 impl CacheKey {
+    /// The key of `request`'s credentials and scopes.
     pub fn of(request: &ClientCredentialsRequest) -> Self {
         Self {
             client_id: request.client_id.clone(),
@@ -77,14 +84,20 @@ impl CacheKey {
 }
 
 /// The kind of a call (see the module docs).
+#[domain_model]
 #[derive(Clone, Copy)]
 pub enum CallKind {
+    /// A stored token may answer.
     Plain,
+    /// A stored token may answer unless its SHA-256 is this one, which the
+    /// caller saw rejected.
     Conditional(TokenSha256),
+    /// No stored token answers: a new one is issued.
     Forced,
 }
 
 impl CallKind {
+    /// The kind of `request`, from `replace_if_token_sha256` and `fresh`.
     pub fn of(request: &ClientCredentialsRequest) -> Self {
         match (request.replace_if_token_sha256, request.fresh) {
             (Some(rejected), _) => Self::Conditional(rejected),
@@ -177,6 +190,7 @@ struct Inner {
 }
 
 /// The S2S token cache. Cloning shares it.
+#[domain_model]
 #[derive(Clone)]
 pub struct S2sTokenCache {
     inner: Arc<Inner>,
@@ -198,6 +212,7 @@ impl S2sTokenCache {
         Self::with_clock(ttl, max_entries, Arc::new(UtcDateTime::now))
     }
 
+    /// As [`Self::new`], with `wall` as the wall clock.
     pub fn with_clock(ttl: Duration, max_entries: usize, wall: WallClock) -> Self {
         Self {
             inner: Arc::new(Inner {

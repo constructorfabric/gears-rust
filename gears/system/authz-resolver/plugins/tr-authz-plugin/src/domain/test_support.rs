@@ -41,10 +41,16 @@ use crate::domain::service::Service;
 ///   `is_ancestor` traverse the in-memory parent map.
 /// - `descendants_error == true` → `FailingOnDescendants`-style: every
 ///   `get_descendants` call returns `TenantResolverError::Internal`.
+///
+/// `get_tenant` answers a tenant of `all` with its `statuses` entry (`Active`
+/// when absent) and any other id with `TenantNotFound`; `tenant_unavailable`
+/// makes it fail with `ServiceUnavailable` instead.
 pub struct MockTr {
     pub all: Vec<Uuid>,
     pub parent: HashMap<Uuid, Option<Uuid>>,
     pub descendants_error: bool,
+    pub statuses: HashMap<Uuid, TenantStatus>,
+    pub tenant_unavailable: bool,
 }
 
 impl MockTr {
@@ -55,6 +61,8 @@ impl MockTr {
             all: Vec::new(),
             parent: HashMap::new(),
             descendants_error: false,
+            statuses: HashMap::new(),
+            tenant_unavailable: false,
         }
     }
 
@@ -64,6 +72,8 @@ impl MockTr {
             all,
             parent,
             descendants_error: false,
+            statuses: HashMap::new(),
+            tenant_unavailable: false,
         }
     }
 
@@ -74,7 +84,17 @@ impl MockTr {
             all: Vec::new(),
             parent: HashMap::new(),
             descendants_error: true,
+            statuses: HashMap::new(),
+            tenant_unavailable: false,
         }
+    }
+
+    /// This resolver, also knowing `tenant` (a root, active), so a subject of
+    /// it passes the home-tenant check and the test reaches its own TR call.
+    #[must_use]
+    pub fn knowing(mut self, tenant: Uuid) -> Self {
+        self.all.push(tenant);
+        self
     }
 
     fn is_ancestor_of(&self, anc: Uuid, desc: Uuid) -> bool {
@@ -105,7 +125,22 @@ impl TenantResolverClient for MockTr {
         _ctx: &SecurityContext,
         id: TenantId,
     ) -> Result<TenantInfo, TenantResolverError> {
-        Err(TenantResolverError::TenantNotFound { tenant_id: id })
+        if self.tenant_unavailable {
+            return Err(TenantResolverError::ServiceUnavailable(
+                "simulated TR outage".to_owned(),
+            ));
+        }
+        if !self.all.contains(&id.0) {
+            return Err(TenantResolverError::TenantNotFound { tenant_id: id });
+        }
+        Ok(TenantInfo {
+            id,
+            name: format!("T-{}", id.0),
+            status: self.statuses.get(&id.0).copied().unwrap_or_default(),
+            tenant_type: None,
+            parent_id: self.parent.get(&id.0).copied().flatten().map(TenantId),
+            self_managed: false,
+        })
     }
 
     async fn get_root_tenant(
@@ -193,6 +228,11 @@ impl TenantResolverClient for MockTr {
 /// Build the canonical `r → t1 → t2 → {t3, t4}` hierarchy and wrap it in a
 /// ready-to-use `Service`. Used by every R-rule test in `service_tests`.
 pub fn setup_svc() -> (Service, [Uuid; 5]) {
+    setup_svc_with(|_| {})
+}
+
+/// [`setup_svc`] with `configure` applied to the mock first (statuses, outages).
+pub fn setup_svc_with(configure: impl FnOnce(&mut MockTr)) -> (Service, [Uuid; 5]) {
     let r = Uuid::now_v7();
     let t1 = Uuid::now_v7();
     let t2 = Uuid::now_v7();
@@ -207,6 +247,7 @@ pub fn setup_svc() -> (Service, [Uuid; 5]) {
     ]
     .into_iter()
     .collect();
-    let mock = MockTr::with_hierarchy(vec![r, t1, t2, t3, t4], parent);
+    let mut mock = MockTr::with_hierarchy(vec![r, t1, t2, t3, t4], parent);
+    configure(&mut mock);
     (Service::new(Arc::new(mock)), [r, t1, t2, t3, t4])
 }

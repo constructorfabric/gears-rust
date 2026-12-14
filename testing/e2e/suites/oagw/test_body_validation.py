@@ -176,7 +176,7 @@ async def test_unauthorized_caller_gets_403_before_body_checks(
 
     A caller the policy denies gets 403 for a body over the limit (413 for an
     allowed caller) and for a WebSocket upgrade with a body (400 for an
-    allowed caller). The deny is static-authz's nil-tenant case. A
+    allowed caller). The deny is static-authz's `denied_subjects` list. A
     non-numeric Content-Length never reaches OAGW (the HTTP server refuses
     it); `denied_caller_gets_403_before_body_checks` covers it.
     """
@@ -184,8 +184,8 @@ async def test_unauthorized_caller_gets_403_before_body_checks(
         alias = await _echo_upstream(
             client, oagw_base_url, oagw_headers, mock_upstream_url, cleanup, "body-authz",
         )
-    nil_token = os.getenv("E2E_AUTH_TOKEN_NIL_TENANT", "e2e-token-nil-tenant")
-    denied = {"Authorization": f"Bearer {nil_token}"}
+    denied_token = os.getenv("E2E_AUTH_TOKEN_DENIED", "e2e-token-denied")
+    denied = {"Authorization": f"Bearer {denied_token}"}
     path = f"/oagw/v1/proxy/{alias}/echo"
 
     oversized = str(OAGW_MAX_BODY_BYTES + 1)
