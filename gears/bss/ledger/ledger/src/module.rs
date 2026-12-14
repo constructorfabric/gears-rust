@@ -165,11 +165,12 @@ pub(crate) struct LedgerRuntime {
     pub recon_tick: Duration,
 }
 
-// NOTE: `event-broker` is intentionally NOT a declared edge (`after` or `consumes`) — the event layer is
-// parked (no `event-broker-sdk` in this repo; `build_event_publisher` builds a
-// broker-free no-op/metrics-only publisher). Declaring it would make the gear
-// unschedulable (the orchestrator can't satisfy a dep no gear provides). Re-add
-// it here once the broker gear exists and `events_enabled` is wired to it.
+// NOTE: `event-broker` has no edge (`after` or `consumes`): `init` fetches no
+// event-broker client. The event layer is parked (`event-broker-sdk` is not used
+// here; `build_event_publisher` builds a broker-free no-op/metrics-only
+// publisher), so there is nothing to order against. Add `after = ["event-broker"]`
+// (or a `consumes`) once `events_enabled` is wired to a real broker client that
+// `init` fetches.
 //
 // NOTE: the FX rate-provider adapter is NOT a `deps` edge — the `RateSyncJob`
 // discovers it lazily from the types-registry each tick (see `resolve_rate_provider`),
