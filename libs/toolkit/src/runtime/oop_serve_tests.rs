@@ -385,6 +385,7 @@ async fn e2e_startup_readiness_transition_and_graceful_shutdown() {
         labels: std::collections::BTreeMap::new(),
         tls: None,
         handshake_timeout: crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
+        probes_only_sidecar: false,
     };
 
     let mut server = super::OopHttpServer::start(Arc::clone(&readiness), options, cancel.clone())
@@ -478,6 +479,7 @@ async fn attach_forwards_configured_labels_to_directory_registration() {
         labels: labels.clone(),
         tls: None,
         handshake_timeout: crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
+        probes_only_sidecar: false,
     };
 
     let mut server = super::OopHttpServer::start(readiness, options, cancel.clone())
@@ -540,6 +542,7 @@ async fn ephemeral_listen_port_updates_advertise_uri() {
         labels: std::collections::BTreeMap::new(),
         tls: None,
         handshake_timeout: crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
+        probes_only_sidecar: false,
     };
 
     let server = super::OopHttpServer::start(readiness, options, cancel.clone())
@@ -588,6 +591,7 @@ async fn user_advertise_uri_is_not_overwritten_by_ephemeral_bind_port() {
         labels: std::collections::BTreeMap::new(),
         tls: None,
         handshake_timeout: crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
+        probes_only_sidecar: false,
     };
 
     let server = super::OopHttpServer::start(readiness, options, cancel.clone())
@@ -638,6 +642,7 @@ async fn gear_handler_receives_connect_info_through_fallback() {
         labels: std::collections::BTreeMap::new(),
         tls: None,
         handshake_timeout: crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
+        probes_only_sidecar: false,
     };
 
     let mut server = super::OopHttpServer::start(readiness, options, cancel.clone())
@@ -2490,6 +2495,39 @@ mod tls {
             Some(200)
         );
         assert_eq!(http_get(probe, "/openapi.json").await, Some(200));
+        stop(server, &cancel).await;
+    }
+
+    /// The secure profile (`probes_only_sidecar`) keeps the `OpenAPI`
+    /// documents off the plaintext sidecar also without TLS; the main
+    /// listener keeps serving them.
+    #[tokio::test]
+    async fn under_the_secure_profile_the_sidecar_serves_only_probes() {
+        let addr = free_addr();
+        let probe = free_addr();
+        let cancel = CancellationToken::new();
+        let mut options = OopServeOptions::new(
+            "plain-gear".to_owned(),
+            "i-1".to_owned(),
+            format!("http://{addr}"),
+            addr,
+            Arc::new(E2eDirectory::default()),
+        )
+        .with_auth_disabled(true)
+        .with_probe_bind_addr(Some(probe));
+        options.probes_only_sidecar = true;
+        let mut server =
+            OopHttpServer::start(readiness(Vec::<String>::new()), options, cancel.clone())
+                .await
+                .expect("server should bind");
+        server
+            .attach(Router::new(), "{}".to_owned(), OopRoutePolicy::default())
+            .expect("attach");
+        assert_eq!(http_get(probe, "/healthz").await, Some(200));
+        for path in ["/.well-known/openapi.json", "/openapi.json"] {
+            assert_eq!(http_get(probe, path).await, Some(404), "{path}");
+        }
+        assert_eq!(http_get(addr, "/.well-known/openapi.json").await, Some(200));
         stop(server, &cancel).await;
     }
 

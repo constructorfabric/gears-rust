@@ -847,6 +847,42 @@ fn the_secure_profile_refuses_internal_listeners() {
     .unwrap();
 }
 
+/// Without the internal listener the edge serves the internal routes, so the
+/// profile with mode `none` holds the edge to a loopback bind.
+#[test]
+fn the_secure_profile_refuses_internal_routes_on_a_routable_edge() {
+    let pki = Pki::new();
+    let resolve = |profile: bool, mode: BetweenProcesses, bind: &str| {
+        let cfg: ApiGatewayConfig = serde_json::from_value(json!({"bind_addr": bind})).unwrap();
+        let context = pki.context(mode).with_secure_profile(profile);
+        InternalListenerSettings::resolve(&cfg, Some(&context), "")
+    };
+    let err = format!(
+        "{:#}",
+        resolve(true, BetweenProcesses::None, "0.0.0.0:8080").unwrap_err()
+    );
+    assert!(
+        err.contains("api-gateway.config.bind_addr (0.0.0.0:8080)"),
+        "{err}"
+    );
+    assert!(err.contains("bound to a loopback address"), "{err}");
+    assert!(
+        resolve(true, BetweenProcesses::None, "127.0.0.1:8080")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        resolve(true, BetweenProcesses::Mesh, "0.0.0.0:8080")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        resolve(false, BetweenProcesses::None, "0.0.0.0:8080")
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn the_directory_advertises_the_explicit_internal_uri() {
     let pki = Pki::new();

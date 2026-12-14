@@ -2308,6 +2308,7 @@ mod request_limits {
             "advertise_uri":"http://127.0.0.1:8000",
             "allow_loopback_advertise":true
         });
+        let base_profile = base.clone();
         let mut limited = base.clone();
         limited["request_limits"] = json!({"body_limit_bytes":BYTES,"request_timeout":"30s"});
         let directory: Arc<dyn DirectoryClient> =
@@ -2332,6 +2333,7 @@ mod request_limits {
                 labels,
                 tls,
                 handshake_timeout,
+                probes_only_sidecar,
             } = tokio::time::timeout(
                 BOUND,
                 build_oop_serve_options(
@@ -2391,6 +2393,32 @@ mod request_limits {
             assert!(Arc::ptr_eq(&actual_directory, &directory));
             assert!(tls.is_none(), "no oop_http.tls, no listener TLS");
             assert_eq!(handshake_timeout, crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT);
+            assert!(
+                !probes_only_sidecar,
+                "no secure profile, no probes-only sidecar"
+            );
         }
+
+        // The secure profile keeps the OpenAPI documents off the plaintext
+        // probe sidecar, also without oop_http.tls.
+        let profile = toolkit_contract::runtime::tls::ClientTlsContext::new(
+            toolkit_security::tls::BetweenProcesses::None,
+            std::collections::BTreeMap::new(),
+            None,
+        )
+        .expect("context")
+        .with_secure_profile(true);
+        let options = build_oop_serve_options(
+            &config(base_profile),
+            "limits-gear",
+            INSTANCE,
+            None,
+            Duration::from_secs(5),
+            Arc::clone(&directory),
+            Some(&profile),
+        )
+        .await
+        .expect("options build");
+        assert!(options.tls.is_none() && options.probes_only_sidecar);
     }
 }
