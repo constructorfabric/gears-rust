@@ -47,8 +47,8 @@ use crate::log_text::LogSafe;
 /// Holds what initialization resolves, so later phases can hang services off it
 /// without changing the startup contract.
 ///
-/// `after` names only the gear whose client this service resolves during its
-/// **own** init — the credential store (the types registry is a `system` gear
+/// `after` names only the gears whose client this service resolves during its
+/// **own** init — the credential store, v1 or v2 (the types registry is a `system` gear
 /// and always starts first) — because an ordering edge is a claim that a gear
 /// reading settings during *its* init could turn into an unsortable cycle
 /// (DESIGN.md §4.9). Everything else is consumed: the authorization resolver is
@@ -69,7 +69,7 @@ pub type ConcreteResolver = crate::domain::resolution::ValueResolver<
 #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::gear(
     name = "settings-service",
-    after = ["credstore"],
+    after = ["credstore", "credstore-v2"],
     capabilities = [db, rest, stateful],
     lifecycle(entry = "serve", stop_timeout = "30s", await_ready),
     gts_publication(crates = [crate, settings_service_sdk])
@@ -1098,7 +1098,8 @@ impl Gear for SettingsService {
                 ctx.client_hub(),
                 &config.step_up,
             )?);
-        // `credstore` is in `after`, so its client is available here.
+        // `credstore` and `credstore-v2` are in `after`, so whichever runs in this
+        // process has its client available here.
         let credstore = ctx
             .client_hub()
             .get::<dyn credstore_sdk::CredStoreClientV1>()

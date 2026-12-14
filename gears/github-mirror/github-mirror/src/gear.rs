@@ -47,7 +47,7 @@ type ConcreteService = Service;
 #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::gear(
     name = "github-mirror",
-    after = ["credstore"],
+    after = ["credstore", "credstore-v2"],
     capabilities = [rest, db, stateful]
 )]
 #[derive(Default)]
