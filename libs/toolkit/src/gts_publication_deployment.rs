@@ -155,7 +155,10 @@ fn publisher_tunings(
                  endpoint is not https",
                 descriptor.gear,
                 descriptor.provider,
-                if tuning.require_tls.is_none() {
+                if tuning.allows_local_plaintext() {
+                    " (tls.between_processes is native: plaintext only to a loopback IP literal, \
+                     a UDS or a named pipe)"
+                } else if tuning.require_tls.is_none() {
                     " (the FIPS-build default; set `require_tls: false` to opt in to plaintext)"
                 } else {
                     ""
