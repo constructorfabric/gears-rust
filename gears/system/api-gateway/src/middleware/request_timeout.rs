@@ -192,6 +192,7 @@ mod tests {
             vendor_extensions: toolkit::api::operation_builder::VendorExtensions::default(),
             license_requirement: None,
             request_timeout: timeout,
+            max_request_body: None,
         }
     }
 

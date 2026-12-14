@@ -768,6 +768,7 @@ mod tests {
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         }
     }
 
@@ -944,6 +945,7 @@ mod tests {
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         };
 
         registry.register_operation(&spec);
@@ -1111,6 +1113,7 @@ mod tests {
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         };
 
         registry.register_operation(&spec);
@@ -1173,6 +1176,7 @@ mod tests {
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         };
 
         registry.register_operation(&spec);
@@ -1254,6 +1258,7 @@ mod tests {
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         };
         spec.vendor_extensions.x_odata_filter = Some(filter);
         spec.vendor_extensions.x_odata_orderby = Some(order_by);
@@ -1310,6 +1315,7 @@ mod tests {
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         };
         registry.register_operation(&spec);
         spec.method = Method::GET;
@@ -1364,6 +1370,7 @@ mod tests {
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         };
         // A second, internal operation must NOT carry the extension.
         let mut internal = public.clone();
@@ -1421,6 +1428,7 @@ mod tests {
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         };
 
         registry.register_operation(&platform);

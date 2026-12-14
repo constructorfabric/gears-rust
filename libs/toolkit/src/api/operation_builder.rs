@@ -516,6 +516,8 @@ pub struct OperationSpec {
     pub license_requirement: Option<LicenseReqSpec>,
     /// Per-route request deadline; see [`RouteTimeout`]. `Inherit` by default.
     pub request_timeout: RouteTimeout,
+    /// Transport limit for this operation. `None` inherits the gateway default.
+    pub max_request_body: Option<usize>,
 }
 
 impl OperationSpec {
@@ -790,6 +792,7 @@ impl<S> OperationBuilder<Missing, Missing, S, AuthNotSet> {
                 vendor_extensions: VendorExtensions::default(),
                 license_requirement: None,
                 request_timeout: RouteTimeout::Inherit,
+                max_request_body: None,
             },
             method_router: (), // no router in Missing state
             _has_handler: PhantomData,
@@ -873,6 +876,24 @@ where
     /// deadline would truncate.
     pub fn no_request_timeout(mut self) -> Self {
         self.spec.request_timeout = RouteTimeout::Disabled;
+        self
+    }
+
+    /// Set the transport body limit in bytes for this method and path on the
+    /// in-process API gateway. A limit above `defaults.body_limit_bytes` takes
+    /// effect only up to `defaults.max_body_limit_bytes`, which the operator sets.
+    /// Out-of-process gears ignore it: only `oop_http.request_limits`, if
+    /// configured, limits their request bodies.
+    ///
+    /// A handler that reads the body with `Json`, `Bytes` or `Multipart` must
+    /// also raise the extractor limit with [`Self::body_limit`], or it still
+    /// answers 413 at the gateway default. A handler that streams the body
+    /// needs only this limit. This method does not add the 413 response to the
+    /// `OpenAPI` document: call [`Self::error_413`], which [`Self::body_limit`]
+    /// already does. For a long upload, also set [`Self::request_timeout`] or
+    /// [`Self::no_request_timeout`].
+    pub fn max_request_body(mut self, bytes: usize) -> Self {
+        self.spec.max_request_body = Some(bytes);
         self
     }
 
@@ -2288,9 +2309,11 @@ where
     /// Limit the request body of this route to `bytes` and document `413`.
     ///
     /// Applies [`axum::extract::DefaultBodyLimit`] to this route only, which
-    /// overrides the gateway-wide body limit for body extractors such as
-    /// `Json`; an over-limit body is rejected with `413 Payload Too Large`.
-    /// Call it after the handler is set.
+    /// sets the extractor limit for `Json`, `Bytes`, and `Multipart`. An
+    /// extractor that exceeds this limit returns HTTP 413. The transport limit
+    /// is configured separately via [`Self::max_request_body`], and the smaller
+    /// of the two applies.
+    /// Call this method after setting the handler.
     pub fn body_limit(mut self, bytes: usize, registry: &dyn OpenApiRegistry) -> Self {
         self.method_router = self
             .method_router
