@@ -424,6 +424,61 @@ mod tests {
         assert!(matches!(err, HttpError::InvalidScheme { .. }), "{err:?}");
     }
 
+    /// `LoopbackOnly` (the client side of the secure profile under mode
+    /// `none`): a loopback IP literal works; every other host is refused
+    /// whatever the scheme, `https` included, before anything is sent; a
+    /// redirect away from loopback is refused too.
+    #[tokio::test]
+    async fn loopback_only_refuses_every_other_host_on_any_scheme() {
+        install_crypto_provider();
+        let addr = spawn_plain_server().await;
+        let client = HttpClientBuilder::new()
+            .retry(None)
+            .transport(TransportSecurity::LoopbackOnly)
+            .redirect(toolkit_http::RedirectConfig::for_testing())
+            .build()
+            .unwrap();
+        let body = get_text(&client, &format!("http://127.0.0.1:{}/", addr.port()))
+            .await
+            .unwrap();
+        assert_eq!(body, "plain-ok");
+
+        for url in [
+            format!("http://localhost:{}/", addr.port()),
+            format!("https://localhost:{}/", addr.port()),
+            "https://orders.gears.svc:8443/".to_owned(),
+        ] {
+            let err = get_text(&client, &url).await.expect_err(&url);
+            let text = format!("{err:?} {err}");
+            assert!(text.contains("LoopbackOnly"), "{url}: {text}");
+        }
+
+        let start = spawn_redirecting_server(format!("https://localhost:{}/", addr.port())).await;
+        let err = get_text(&client, &format!("http://127.0.0.1:{}/", start.port()))
+            .await
+            .expect_err("the redirect target is not loopback");
+        let text = format!("{err:?} {err}");
+        assert!(text.contains("LoopbackOnly"), "{text}");
+    }
+
+    #[test]
+    fn allows_host_matrix() {
+        let t = TransportSecurity::LoopbackOnly;
+        assert!(t.allows_host("127.0.0.1"));
+        assert!(t.allows_host("[::1]"));
+        assert!(!t.allows_host("localhost"));
+        assert!(!t.allows_host("orders.gears.svc"));
+        assert!(t.allows_plaintext_to("127.0.0.1"));
+        assert!(!t.allows_plaintext_to("orders"));
+        for other in [
+            TransportSecurity::TlsOnly,
+            TransportSecurity::TlsOnlyExceptLoopback,
+            TransportSecurity::AllowInsecureHttp,
+        ] {
+            assert!(other.allows_host("orders.gears.svc"), "{other:?}");
+        }
+    }
+
     #[test]
     fn allows_plaintext_to_matrix() {
         let t = TransportSecurity::TlsOnlyExceptLoopback;

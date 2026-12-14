@@ -259,6 +259,7 @@ impl InternalListenerSettings {
                 advertise_uri: &settings.advertise_uri(addr),
                 advertise_explicit: settings.explicit_advertise.is_some(),
                 tls: settings.tls.as_deref(),
+                secure_profile: tls_context.is_some_and(ClientTlsContext::secure_profile),
             },
         )?;
         if addr.ip().is_unspecified() && settings.explicit_advertise.is_none() {

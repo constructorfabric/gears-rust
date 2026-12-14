@@ -138,6 +138,17 @@ fn publisher_tunings(
                     descriptor.provider
                 )
             })?;
+            // Under the secure profile with mode `none`, only a local registry
+            // endpoint may be dialled, whatever its scheme.
+            anyhow::ensure!(
+                !tuning.local_only()
+                    || toolkit_security::tls::is_local_endpoint(&endpoint.to_string()),
+                "gears.{}.clients (consumes.{} over defaults): the secure profile \
+                 (tls.secure_profile) with tls.between_processes none allows only a registry \
+                 endpoint at a loopback IP literal, a UDS or a named pipe",
+                descriptor.gear,
+                descriptor.provider
+            );
             anyhow::ensure!(
                 !tuning.effective_require_tls() || https || local_plaintext,
                 "gears.{}.clients (consumes.{} over defaults) requires TLS{}, but registry \

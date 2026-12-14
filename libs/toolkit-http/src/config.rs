@@ -515,6 +515,14 @@ pub enum TransportSecurity {
     /// The client side of `tls.between_processes: native` (ADR-0013,
     /// "Exemptions").
     TlsOnlyExceptLoopback,
+    /// Only loopback IP literals (`127.0.0.0/8`, `::1`), over `http://` or
+    /// `https://`; every other host is refused, `localhost` included. The
+    /// check runs on the request URL and again on every connection.
+    ///
+    /// The client side of the secure installation profile with
+    /// `tls.between_processes: none` (ADR-0013, "Secure installation
+    /// profile"): a single-host installation on loopback.
+    LoopbackOnly,
 }
 
 impl TransportSecurity {
@@ -524,7 +532,19 @@ impl TransportSecurity {
         match self {
             Self::AllowInsecureHttp => true,
             Self::TlsOnly => false,
-            Self::TlsOnlyExceptLoopback => toolkit_security::tls::is_loopback_ip_literal(host),
+            Self::TlsOnlyExceptLoopback | Self::LoopbackOnly => {
+                toolkit_security::tls::is_loopback_ip_literal(host)
+            }
+        }
+    }
+
+    /// Whether `host` may be dialled at all, whatever the scheme: only
+    /// [`Self::LoopbackOnly`] restricts it, to a loopback IP literal.
+    #[must_use]
+    pub fn allows_host(self, host: &str) -> bool {
+        match self {
+            Self::LoopbackOnly => toolkit_security::tls::is_loopback_ip_literal(host),
+            Self::AllowInsecureHttp | Self::TlsOnly | Self::TlsOnlyExceptLoopback => true,
         }
     }
 }

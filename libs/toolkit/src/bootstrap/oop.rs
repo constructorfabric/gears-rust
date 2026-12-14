@@ -1016,6 +1016,8 @@ async fn build_oop_serve_options(
         advertise_uri: &advertise_uri,
         advertise_explicit: cfg.advertise_uri.is_some(),
         tls: server_tls.as_deref(),
+        secure_profile: tls
+            .is_some_and(toolkit_contract::runtime::tls::ClientTlsContext::secure_profile),
     })?;
     log_auth_disabled_when_routable(cfg.auth_disabled, &advertise_uri);
 

@@ -471,7 +471,8 @@ impl GrpcHub {
     ///
     /// # Errors
     /// The bundle is not defined or cannot serve (no identity, no `ca` for
-    /// `client_auth`), or a mode check fails ([`crate::tls::check_mode`]).
+    /// `client_auth`), a mode check fails ([`crate::tls::check_mode`]), or
+    /// the listener breaks the secure profile.
     fn init_tls(
         &self,
         tls: Option<&crate::tls::ListenerTlsConfig>,
@@ -504,6 +505,21 @@ impl GrpcHub {
                 advertise_host: self.advertise_addr.get().map(|(host, _)| host.as_str()),
             },
         )?;
+        // The listener rule of the secure installation profile (ADR-0013,
+        // "Secure installation profile"): a UDS, named-pipe or `none`
+        // listener counts as local.
+        if process
+            .is_some_and(toolkit::contract_support::runtime::tls::ClientTlsContext::secure_profile)
+            && let Some(why) = toolkit_security::tls::secure_profile_listener_violation(
+                mode,
+                self.listen_addr_tcp(),
+                server_tls
+                    .as_deref()
+                    .map(toolkit_security::tls::ServerTls::client_auth),
+            )
+        {
+            anyhow::bail!("grpc-hub listen_addr, grpc-hub tls: {why}");
+        }
         if let Some(server_tls) = server_tls {
             if let (None, Some(addr)) = (self.advertise_addr.get(), self.listen_addr_tcp()) {
                 let host = bound_ip_host(addr).to_string();
@@ -3819,6 +3835,66 @@ mod tests {
         .await
         .unwrap();
         assert!(!serves_tls, "a loopback hub is exempt");
+    }
+
+    /// The listener rule of the secure installation profile
+    /// (`tls.secure_profile`) for grpc-hub: `client_auth: optional` is
+    /// refused, mode `none` refuses a listener not bound to loopback, and
+    /// under `native` a routable listener needs `client_auth: required`.
+    #[tokio::test]
+    async fn init_applies_the_secure_profile() {
+        use toolkit_security::tls::BetweenProcesses;
+
+        let pki = crate::tls::tests::Pki::new("installation");
+        let init = |config: serde_json::Value, mode| {
+            let ctx = tls_ctx(config, mode, &pki);
+            let profile = ctx.client_tls().map(|tls| tls.with_secure_profile(true));
+            let ctx = ctx.with_client_tls(profile);
+            async move { GrpcHub::default().init(&ctx).await }
+        };
+        let routable = |client_auth: &str| {
+            serde_json::json!({
+                "listen_addr": "0.0.0.0:0",
+                "advertise_addr": "localhost:50051",
+                "allow_unauthenticated_tcp": true,
+                "tls": { "bundle": "internal", "client_auth": client_auth },
+            })
+        };
+
+        let err = init(routable("optional"), BetweenProcesses::Native)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("`client_auth: optional`"),
+            "{err:#}"
+        );
+        let err = init(routable("none"), BetweenProcesses::Native)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("needs `client_auth: required`"),
+            "{err:#}"
+        );
+        init(routable("required"), BetweenProcesses::Native)
+            .await
+            .unwrap();
+
+        let err = init(
+            serde_json::json!({ "listen_addr": "0.0.0.0:0", "allow_unauthenticated_tcp": true }),
+            BetweenProcesses::None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("bound to a loopback address"),
+            "{err:#}"
+        );
+        init(
+            serde_json::json!({ "listen_addr": "127.0.0.1:0" }),
+            BetweenProcesses::None,
+        )
+        .await
+        .unwrap();
     }
 
     /// `tls` on a UDS listener is refused in every mode.

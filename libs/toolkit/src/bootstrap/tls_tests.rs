@@ -434,6 +434,7 @@ mod oop_listener {
             advertise_uri: case.advertise,
             advertise_explicit: case.explicit,
             tls: server.as_deref(),
+            secure_profile: false,
         })
     }
 
@@ -692,6 +693,7 @@ mod internal_listener {
                 advertise_uri: advertise,
                 advertise_explicit: explicit,
                 tls: server.as_deref(),
+                secure_profile: false,
             },
         )
     }
@@ -846,5 +848,310 @@ mod internal_listener {
         check_internal_listener_configured(NATIVE, true).unwrap();
         check_internal_listener_configured(NONE, false).unwrap();
         check_internal_listener_configured(MESH, false).unwrap();
+    }
+}
+
+/// The secure installation profile (`tls.secure_profile`, ADR-0013 "Secure
+/// installation profile"): the process check at start-up, the listener rule
+/// for `oop_http` and the internal listener, and the client requirement.
+mod secure_profile {
+    use toolkit_contract::runtime::tls::TlsRequirement;
+    use toolkit_security::tls::ClientAuth;
+
+    use super::*;
+    use crate::runtime::tls_test_pki::TestPki;
+
+    /// `tls.secure_profile: true` under `mode`, with `rest` appended to the
+    /// `tls` section.
+    fn profile(pki: &Pki, mode: &str, rest: &str) -> String {
+        format!(
+            "tls:\n  secure_profile: true\n  between_processes: {mode}\n{}{rest}",
+            pki.bundles_yaml()
+        )
+    }
+
+    #[test]
+    fn is_off_by_default_and_parses() {
+        let config = parse("tls:\n  secure_profile: true\n").unwrap();
+        assert!(config.tls.secure_profile);
+        assert!(!parse("").unwrap().tls.secure_profile);
+        assert!(!load("").unwrap().client_context().secure_profile());
+    }
+
+    /// Under `native`, a client bundle without a certificate is refused:
+    /// the default bundle at load, a client's own bundle at the client
+    /// check.
+    #[test]
+    fn native_refuses_a_client_bundle_without_a_certificate() {
+        let pki = Pki::new();
+        // `trust`: `ca` only.
+        let trust = format!(
+            "    trust:\n      ca: {}\n      reload_interval: 0s\n",
+            pki.path("ca.crt")
+        );
+        let err = err_of(&profile(
+            &pki,
+            "native",
+            &format!("{trust}  client:\n    bundle: trust\n"),
+        ));
+        assert!(
+            err.contains("needs `certificate`, `private_key` and `ca`")
+                || err.contains("has no `certificate` and `private_key`"),
+            "{err}"
+        );
+
+        let err = err_of(&profile(
+            &pki,
+            "native",
+            &format!(
+                "{trust}  client:\n    bundle: internal\ngears:\n  orders:\n    clients:\n      \
+                 consumes:\n        billing:\n          tls:\n            bundle: trust\n"
+            ),
+        ));
+        assert!(
+            err.contains("gears.orders.clients.consumes.billing"),
+            "{err}"
+        );
+        assert!(
+            err.contains("has no `certificate` and `private_key`"),
+            "{err}"
+        );
+
+        // The same bundle outside the profile is accepted.
+        load(&format!(
+            "tls:\n  between_processes: native\n{}{trust}  client:\n    bundle: internal\n\
+             gears:\n  orders:\n    clients:\n      consumes:\n        billing:\n          tls:\n            \
+             bundle: trust\n",
+            pki.bundles_yaml()
+        ))
+        .unwrap();
+
+        // A full bundle passes.
+        let tls = load(&profile(
+            &pki,
+            "native",
+            "  client:\n    bundle: internal\n",
+        ))
+        .unwrap();
+        assert!(tls.client_context().secure_profile());
+    }
+
+    /// `check_secure_profile` itself, as the installation profile calls it.
+    #[test]
+    fn the_process_check_names_the_default_bundle() {
+        let pki = Pki::new();
+        let config = parse(&format!(
+            "tls:\n  between_processes: native\n{}  client:\n    bundle: public\n",
+            pki.bundles_yaml()
+        ))
+        .unwrap();
+        // Without the profile `public` (no `ca`) already fails the mode
+        // check, so build the context directly.
+        drop(toolkit_security::tls::configured_provider().install_default());
+        let bundles = config
+            .tls
+            .bundles
+            .iter()
+            .map(|(name, b)| {
+                let spec =
+                    TlsBundleSpec::new(b.certificate.clone(), b.private_key.clone(), b.ca.clone())
+                        .with_reload_interval(std::time::Duration::ZERO);
+                (name.clone(), TlsBundle::load(name, spec).unwrap())
+            })
+            .collect();
+        let context =
+            ClientTlsContext::new(BetweenProcesses::Native, bundles, Some("public")).unwrap();
+        let err = format!("{:#}", check_secure_profile(&context).unwrap_err());
+        assert!(
+            err.contains("tls.client.bundle: TLS bundle `public`"),
+            "{err}"
+        );
+        let none = ClientTlsContext::new(BetweenProcesses::Native, BTreeMap::new(), None).unwrap();
+        let err = format!("{:#}", check_secure_profile(&none).unwrap_err());
+        assert!(err.contains("needs a default client bundle"), "{err}");
+        check_secure_profile(&ClientTlsContext::default()).unwrap();
+    }
+
+    /// Under `none`, the profile makes every inter-process client local-only
+    /// (refused at connect time for an endpoint that is not local); `mesh`
+    /// and `native` keep their requirement.
+    #[test]
+    fn none_makes_every_client_local_only() {
+        let tls = load("tls:\n  secure_profile: true\n").unwrap();
+        let context = tls.client_context();
+        assert_eq!(context.requirement(None), TlsRequirement::LocalOnly);
+        assert_eq!(context.requirement(Some(false)), TlsRequirement::LocalOnly);
+        let tuning = toolkit_contract::wiring::ClientTuning::default()
+            .with_client_tls(Some(context.clone()));
+        assert!(tuning.local_only());
+        for endpoint in [
+            "https://orders.gears.svc:8443",
+            "http://orders.gears.svc:8080",
+            "http://localhost:8080",
+        ] {
+            let err = tuning.apply_to(endpoint).check_tls_scheme().unwrap_err();
+            assert!(err.contains("secure profile"), "{endpoint}: {err}");
+            let err = context
+                .process_grpc_connector("directory", endpoint)
+                .unwrap_err();
+            assert!(err.contains("secure profile"), "{endpoint}: {err}");
+        }
+        for endpoint in [
+            "http://127.0.0.1:8080",
+            "https://[::1]:8443",
+            "unix:///run/hub.sock",
+        ] {
+            tuning.apply_to(endpoint).check_tls_scheme().unwrap();
+            context
+                .process_grpc_connector("directory", endpoint)
+                .unwrap();
+        }
+
+        let mesh = load("tls:\n  secure_profile: true\n  between_processes: mesh\n  mesh: istio\n")
+            .unwrap()
+            .client_context();
+        assert_eq!(mesh.requirement(None), TlsRequirement::Optional);
+    }
+
+    fn oop_check(
+        pki: &TestPki,
+        mode: BetweenProcesses,
+        listen: &str,
+        advertise: &str,
+        client_auth: Option<ClientAuth>,
+    ) -> Result<()> {
+        let server = client_auth.map(|auth| pki.server_tls(auth));
+        check_oop_listener(&OopListenerCheck {
+            mode,
+            listen_addr: listen.parse().unwrap(),
+            advertise_uri: advertise,
+            advertise_explicit: true,
+            tls: server.as_deref(),
+            secure_profile: true,
+        })
+    }
+
+    fn internal_check(
+        pki: &TestPki,
+        mode: BetweenProcesses,
+        listen: &str,
+        advertise: &str,
+        client_auth: Option<ClientAuth>,
+    ) -> Result<()> {
+        let server = client_auth.map(|auth| pki.server_tls(auth));
+        check_listener_tls(
+            &API_GATEWAY_INTERNAL_LISTENER,
+            &ListenerTlsCheck {
+                mode,
+                listen_addr: listen.parse().unwrap(),
+                advertise_uri: advertise,
+                advertise_explicit: true,
+                tls: server.as_deref(),
+                secure_profile: true,
+            },
+        )
+    }
+
+    /// The listener refusals of the profile, for `oop_http` and the internal
+    /// listener alike: `none` with a listener that is not loopback,
+    /// `client_auth: optional` anywhere, and under `native` a routable
+    /// listener without `client_auth: required`. Loopback is exempt.
+    #[test]
+    fn listener_refusals() {
+        type Check = fn(&TestPki, BetweenProcesses, &str, &str, Option<ClientAuth>) -> Result<()>;
+        let pki = TestPki::new();
+        let routable = "https://orders.gears.svc:8443";
+        for (check, setting) in [
+            (oop_check as Check, "oop_http.listen_addr"),
+            (
+                internal_check as Check,
+                "api-gateway.config.internal_bind_addr",
+            ),
+        ] {
+            let refused = |result: Result<()>, needle: &str| {
+                let err = format!("{:#}", result.unwrap_err());
+                assert!(err.contains(needle), "expected `{needle}` in: {err}");
+                assert!(err.contains(setting), "expected `{setting}` in: {err}");
+            };
+            // `none`: no listener beyond loopback, with or without TLS.
+            refused(
+                check(
+                    &pki,
+                    BetweenProcesses::None,
+                    "0.0.0.0:8443",
+                    "http://orders.gears.svc:8443",
+                    None,
+                ),
+                "allows only inter-process listeners bound to a loopback address",
+            );
+            refused(
+                check(
+                    &pki,
+                    BetweenProcesses::None,
+                    "10.0.0.5:8443",
+                    routable,
+                    Some(ClientAuth::Required),
+                ),
+                "allows only inter-process listeners bound to a loopback address",
+            );
+            check(
+                &pki,
+                BetweenProcesses::None,
+                "127.0.0.1:8443",
+                "http://127.0.0.1:8443",
+                None,
+            )
+            .unwrap();
+            // `optional` is refused, on loopback too.
+            for listen in ["0.0.0.0:8443", "127.0.0.1:8443"] {
+                refused(
+                    check(
+                        &pki,
+                        BetweenProcesses::Native,
+                        listen,
+                        routable,
+                        Some(ClientAuth::Optional),
+                    ),
+                    "`client_auth: optional` is refused under the secure profile",
+                );
+            }
+            // `native`: `required` on a routable listener.
+            refused(
+                check(
+                    &pki,
+                    BetweenProcesses::Native,
+                    "0.0.0.0:8443",
+                    routable,
+                    Some(ClientAuth::None),
+                ),
+                "needs `client_auth: required`",
+            );
+            check(
+                &pki,
+                BetweenProcesses::Native,
+                "0.0.0.0:8443",
+                routable,
+                Some(ClientAuth::Required),
+            )
+            .unwrap();
+            // A loopback listener stays exempt under `native`.
+            check(
+                &pki,
+                BetweenProcesses::Native,
+                "127.0.0.1:8443",
+                "http://127.0.0.1:8443",
+                None,
+            )
+            .unwrap();
+            // `mesh` adds nothing.
+            check(
+                &pki,
+                BetweenProcesses::Mesh,
+                "0.0.0.0:8443",
+                "http://orders.gears.svc:8443",
+                None,
+            )
+            .unwrap();
+        }
     }
 }

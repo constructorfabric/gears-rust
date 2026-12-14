@@ -223,6 +223,9 @@ fn reject_plaintext_if_tls_required(config: &ClientConfig) -> Result<(), toolkit
 }
 
 fn transport_security(config: &ClientConfig) -> toolkit_http::TransportSecurity {
+    if config.local_only {
+        return toolkit_http::TransportSecurity::LoopbackOnly;
+    }
     match (config.require_tls, config.allow_local_plaintext) {
         (false, _) => toolkit_http::TransportSecurity::AllowInsecureHttp,
         (true, false) => toolkit_http::TransportSecurity::TlsOnly,

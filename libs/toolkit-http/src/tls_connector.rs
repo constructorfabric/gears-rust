@@ -177,6 +177,14 @@ impl Service<Uri> for TlsConnector {
     }
 
     fn call(&mut self, dst: Uri) -> Self::Future {
+        let host = dst.host().unwrap_or_default();
+        if !self.inner.transport.allows_host(host) {
+            let err = HttpError::InvalidScheme {
+                scheme: dst.scheme_str().unwrap_or_default().to_owned(),
+                reason: host_refusal(self.inner.transport).to_owned(),
+            };
+            return Box::pin(async move { Err(BoxError::from(err)) });
+        }
         if dst.scheme_str() == Some("http")
             && !self
                 .inner
@@ -201,7 +209,20 @@ pub fn plaintext_refusal(transport: TransportSecurity) -> &'static str {
             "HTTPS required; plaintext is allowed only to a loopback IP literal \
              (transport security is TlsOnlyExceptLoopback)"
         }
+        TransportSecurity::LoopbackOnly => host_refusal(transport),
         _ => "HTTPS required (transport security is TlsOnly)",
+    }
+}
+
+/// Why a destination host is refused under `transport`, whatever the scheme.
+pub fn host_refusal(transport: TransportSecurity) -> &'static str {
+    match transport {
+        TransportSecurity::LoopbackOnly => {
+            "only a loopback IP literal may be dialled (transport security is LoopbackOnly: \
+             the secure profile with tls.between_processes none); a host name, localhost \
+             included, is refused"
+        }
+        _ => "the destination host is refused by the transport security",
     }
 }
 

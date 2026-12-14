@@ -157,6 +157,7 @@ pub struct AppConfig {
 ///       reload_interval: 30s    # default 30s; 0s turns reloading off
 ///   client:
 ///     bundle: internal          # default bundle of every inter-process client
+///   secure_profile: false       # the TLS check of the secure installation profile
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -173,6 +174,13 @@ pub struct TlsConfig {
     /// Defaults for inter-process clients.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<TlsClientConfig>,
+    /// Run the TLS check of the secure installation profile (ADR-0013,
+    /// "Secure installation profile"; #6292) at start-up: see
+    /// [`check_secure_profile`](crate::bootstrap::tls::check_secure_profile).
+    /// Off by default. The installation profile of #6292 turns it on; it can
+    /// also be set on its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secure_profile: bool,
 }
 
 impl TlsConfig {

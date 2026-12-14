@@ -751,6 +751,102 @@ async fn the_edge_drops_internal_routes_when_told_to() {
     running.stop().await;
 }
 
+/// The secure installation profile (`tls.secure_profile`) drops the internal
+/// routes from the edge, whatever `internal_routes_on_edge` says (it defaults
+/// to `true`): they answer 404 there, while external clients and the probes
+/// still reach the edge and the internal listener serves them over mTLS.
+#[tokio::test]
+async fn under_the_secure_profile_the_edge_drops_internal_routes() {
+    let pki = Pki::new();
+    let mut extra: serde_json::Value = serde_json::from_str(TLS_REQUIRED).unwrap();
+    extra["internal_routes_on_edge"] = json!(true);
+    let running = Running::start(
+        gateway_config(&extra),
+        Some(
+            pki.context(BetweenProcesses::Native)
+                .with_secure_profile(true),
+        ),
+    )
+    .await;
+    for path in [TENANT_PATH, PLATFORM_PATH] {
+        assert_eq!(
+            running.edge_status(path, Some(BEARER)).await,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        running.edge_status(EXPOSED_PATH, None).await,
+        StatusCode::OK
+    );
+    assert_eq!(running.edge_status("/healthz", None).await, StatusCode::OK);
+    assert_eq!(running.edge_status("/readyz", None).await, StatusCode::OK);
+    let worker = pki.client(Some(false));
+    assert_eq!(
+        status(
+            &worker,
+            &format!("{}{PLATFORM_PATH}", running.endpoint),
+            &[(INTERNAL_HEADER, INTERNAL_SECRET)]
+        )
+        .await
+        .unwrap(),
+        StatusCode::OK
+    );
+    running.stop().await;
+}
+
+/// The listener rule of the secure profile for the internal listener:
+/// `client_auth: optional` is refused, and with mode `none` a listener that
+/// is not bound to loopback.
+#[test]
+fn the_secure_profile_refuses_internal_listeners() {
+    let pki = Pki::new();
+    let resolve = |mode: BetweenProcesses, config: serde_json::Value| {
+        let cfg: ApiGatewayConfig = serde_json::from_value(config).unwrap();
+        let context = pki.context(mode).with_secure_profile(true);
+        InternalListenerSettings::resolve(&cfg, Some(&context), "")
+    };
+    let err = resolve(
+        BetweenProcesses::None,
+        json!({
+            "bind_addr": "127.0.0.1:0",
+            "internal_bind_addr": "127.0.0.1:8443",
+            "internal_tls": {"bundle": "internal", "client_auth": "optional"},
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("`client_auth: optional`"),
+        "{err:#}"
+    );
+    let err = resolve(
+        BetweenProcesses::None,
+        json!({
+            "bind_addr": "127.0.0.1:0",
+            "internal_bind_addr": "0.0.0.0:8443",
+            "internal_advertise_uri": "http://fc-internal.gears.svc:8443",
+        }),
+    )
+    .unwrap_err();
+    let err = format!("{err:#}");
+    assert!(
+        err.contains("api-gateway.config.internal_bind_addr"),
+        "{err}"
+    );
+    assert!(err.contains("bound to a loopback address"), "{err}");
+    resolve(
+        BetweenProcesses::Native,
+        json!({
+            "bind_addr": "0.0.0.0:8080",
+            "internal_bind_addr": "0.0.0.0:8443",
+            "internal_advertise_uri": "https://fc-internal.gears.svc:8443",
+            "internal_tls": {"bundle": "internal", "client_auth": "required"},
+        }),
+    )
+    .unwrap()
+    .unwrap();
+}
+
 #[tokio::test]
 async fn the_directory_advertises_the_explicit_internal_uri() {
     let pki = Pki::new();
