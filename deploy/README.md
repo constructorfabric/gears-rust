@@ -76,6 +76,11 @@ global:
     endpoint: "http://otel-collector:4317"
 ```
 
+### TLS between processes (opt-in)
+
+Every chart built on `toolkit-common` carries a `tls` values block, off by default: native TLS/mTLS with an
+existing Secret or a cert-manager `Certificate`, or a declared mesh. See [TLS_INSTALL.md](TLS_INSTALL.md).
+
 ### Capability templates (opt-in)
 
 `toolkit-common` also defines optional resources — Secrets, HPA, PDB, NetworkPolicy,
