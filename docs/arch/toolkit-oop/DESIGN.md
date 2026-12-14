@@ -1695,12 +1695,15 @@ tls:
     issuerRef: { name: "", kind: Issuer, group: cert-manager.io }
     duration: 168h         # short-lived: ADR-0013 adds no revocation list
     renewBefore: 48h
-  probePort: 8081          # plaintext probe listener (oop_http.probe_bind_addr) while TLS is on; 0 keeps probes on `http`
-  config: {}               # chart-specific config merged over the rendered one (Flight Control: internal listener, grpc-hub tls)
+  probePort: 8081          # OoP charts: plaintext probe listener (oop_http.probe_bind_addr) while TLS is on;
+                           # Flight Control defaults to 0 (probes stay on the edge listener `http`)
+  config: {}               # chart-specific config merged last, so an operator override wins
+                           # (Flight Control: grpc-hub tls, reverse proxy at https://127.0.0.1)
 ```
 
 `dnsNames` come from the Service names (`<name>`, `.<ns>`, `.svc`, `.svc.<clusterDomain>`, and the `-internal` Service
-of Flight Control) plus `tls.extraDnsNames`. cert-manager Secret rotation reaches the process through the bundle
+of Flight Control, also while `listeners: false`) plus `tls.extraDnsNames`; Flight Control adds the IP SAN `127.0.0.1`
+(`tls.loopbackIpSan`) for its reverse proxy's pod-local dial of grpc-hub. cert-manager Secret rotation reaches the process through the bundle
 reload (`reloadInterval`, default 30 s); no pod restart is involved. The Secret is mounted with mode `0440` and the pod gets `fsGroup: 1000` (`tls.fsGroup`). Each chart validates its `tls` block with a `values.schema.json`; `native` fails at render time for a plaintext non-loopback `directoryEndpoint`, `listeners: false`, or a disabled internal listener. The Flight Control chart adds a separate
 `<name>-internal` Service and container port for the internal listener (`internal_bind_addr`, `internal_tls`,
 `internal_advertise_uri` from that Service's DNS name) and keeps its probes on the edge listener; grpc-hub serves TLS

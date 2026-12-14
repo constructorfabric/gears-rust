@@ -15,7 +15,10 @@ Values (each chart carries the full set; see its values.yaml):
   tls.probePort          plaintext probe listener port when TLS is on; 0 keeps probes on the main port.
   tls.internalListener   {enabled, port, config}: Flight Control's internal listener (container port, Service,
                          and `config`, merged only while the listener is enabled).
-  tls.config             chart-specific config merged over the rendered one when TLS is on.
+  tls.loopbackIpSan      Flight Control: add the IP SAN 127.0.0.1, so the reverse proxy reaches its own grpc-hub
+                         at https://127.0.0.1 (pod-local, never another replica's directory).
+  tls.config             chart-specific config merged when TLS is on, last: over the rendered config and over
+                         `internalListener.config`, so an operator's override always wins.
 */}}
 
 {{/* The fixed mount path of the TLS Secret. */}}
@@ -38,6 +41,9 @@ Values (each chart carries the full set; see its values.yaml):
 {{- end -}}
 {{- if and (eq $mode "native") (eq (toString (get $tls "listeners")) "false") -}}
 {{- fail "tls.betweenProcesses: native needs tls.listeners: true: native refuses plaintext inter-process listeners" -}}
+{{- end -}}
+{{- if and (get ($tls.certManager | default dict) "enabled") (not $tls.enabled) -}}
+{{- fail "tls.certManager.enabled needs tls.enabled: true: without it the chart renders no Certificate and mounts no Secret" -}}
 {{- end -}}
 {{- if and $tls.enabled (get ($tls.certManager | default dict) "enabled") $tls.secretName -}}
 {{- fail "tls.certManager.enabled and tls.secretName exclude each other: the Certificate would write into your Secret. Use one or the other" -}}
@@ -131,10 +137,11 @@ Values (each chart carries the full set; see its values.yaml):
 {{- end -}}
 {{- end -}}
 {{- if include "toolkit-common.tls.serve" . -}}
-{{- $out = mustMergeOverwrite $out (deepCopy ($tls.config | default dict)) -}}
 {{- if include "toolkit-common.tls.internal" . -}}
 {{- $out = mustMergeOverwrite $out (deepCopy (($tls.internalListener | default dict).config | default dict)) -}}
 {{- end -}}
+{{- /* tls.config last: an operator's override in it wins over every chart default above. */ -}}
+{{- $out = mustMergeOverwrite $out (deepCopy ($tls.config | default dict)) -}}
 {{- end -}}
 {{- toYaml $out -}}
 {{- end -}}
@@ -152,20 +159,67 @@ exactly `toYaml .Values.config.data`, so the rendered ConfigMap does not change.
 {{- end -}}
 {{- end -}}
 
-{{/* The DNS names a peer may dial for a Service of this release. */}}
+{{/*
+The DNS names a peer may dial for a Service of this release. The `-internal` Service names are
+included whenever the internal listener is enabled, also with `listeners: false`, so turning the
+listeners on later needs no new certificate.
+*/}}
 {{- define "toolkit-common.tls.dnsNames" -}}
 {{- $ns := .Release.Namespace -}}
-{{- $domain := (.Values.tls | default dict).clusterDomain | default "cluster.local" -}}
+{{- $tls := .Values.tls | default dict -}}
+{{- $domain := $tls.clusterDomain | default "cluster.local" -}}
 {{- $names := list -}}
 {{- $services := list (include "toolkit-common.fullname" .) -}}
-{{- if include "toolkit-common.tls.internal" . -}}
+{{- if and (include "toolkit-common.tls.on" .) ($tls.internalListener | default dict).enabled -}}
 {{- $services = append $services (printf "%s-internal" (include "toolkit-common.fullname" .)) -}}
 {{- end -}}
 {{- range $svc := $services -}}
 {{- $names = concat $names (list $svc (printf "%s.%s" $svc $ns) (printf "%s.%s.svc" $svc $ns) (printf "%s.%s.svc.%s" $svc $ns $domain)) -}}
 {{- end -}}
-{{- $names = concat $names ((.Values.tls | default dict).extraDnsNames | default list) -}}
+{{- $names = concat $names ($tls.extraDnsNames | default list) -}}
 {{- toYaml $names -}}
+{{- end -}}
+
+{{/* The IP SANs: 127.0.0.1 with `tls.loopbackIpSan`, then `tls.ipAddresses`. */}}
+{{- define "toolkit-common.tls.ipAddresses" -}}
+{{- $tls := .Values.tls | default dict -}}
+{{- $ips := list -}}
+{{- if $tls.loopbackIpSan -}}
+{{- $ips = append $ips "127.0.0.1" -}}
+{{- end -}}
+{{- $ips = concat $ips ($tls.ipAddresses | default list) | uniq -}}
+{{- if $ips -}}
+{{- toYaml $ips -}}
+{{- end -}}
+{{- end -}}
+
+{{/* The cert-manager privateKey: size defaults by algorithm (ECDSA 256, RSA 2048, none for Ed25519). */}}
+{{- define "toolkit-common.tls.privateKey" -}}
+{{- $pk := ((.Values.tls | default dict).certManager | default dict).privateKey | default dict -}}
+{{- $alg := $pk.algorithm | default "ECDSA" -}}
+{{- $size := int ($pk.size | default 0) -}}
+{{- if eq $alg "ECDSA" -}}
+{{- $size = ternary 256 $size (eq $size 0) -}}
+{{- if not (has $size (list 256 384 521)) -}}
+{{- fail (printf "tls.certManager.privateKey.size %d is not an ECDSA size: use 256, 384 or 521" $size) -}}
+{{- end -}}
+{{- else if eq $alg "RSA" -}}
+{{- $size = ternary 2048 $size (eq $size 0) -}}
+{{- if lt $size 2048 -}}
+{{- fail (printf "tls.certManager.privateKey.size %d is too small for RSA: use 2048 or more" $size) -}}
+{{- end -}}
+{{- else if eq $alg "Ed25519" -}}
+{{- if $size -}}
+{{- fail "tls.certManager.privateKey.size must be 0 (unset) for Ed25519" -}}
+{{- end -}}
+{{- else -}}
+{{- fail (printf "tls.certManager.privateKey.algorithm %q: use ECDSA, RSA or Ed25519" $alg) -}}
+{{- end -}}
+algorithm: {{ $alg }}
+{{- if $size }}
+size: {{ $size }}
+{{- end }}
+rotationPolicy: Always
 {{- end -}}
 
 {{/* cert-manager Certificate for the process (opt-in, `tls.certManager.enabled`). */}}
@@ -189,18 +243,16 @@ spec:
   duration: {{ $cm.duration | default "168h" }}
   renewBefore: {{ $cm.renewBefore | default "48h" }}
   privateKey:
-    algorithm: {{ ($cm.privateKey | default dict).algorithm | default "ECDSA" }}
-    size: {{ ($cm.privateKey | default dict).size | default 256 }}
-    rotationPolicy: Always
+    {{- include "toolkit-common.tls.privateKey" . | nindent 4 }}
   usages:
     - digital signature
     - server auth
     - client auth
   dnsNames:
     {{- include "toolkit-common.tls.dnsNames" . | nindent 4 }}
-  {{- with $tls.ipAddresses }}
+  {{- with (include "toolkit-common.tls.ipAddresses" .) }}
   ipAddresses:
-    {{- toYaml . | nindent 4 }}
+    {{- . | nindent 4 }}
   {{- end }}
   issuerRef:
     name: {{ $issuer.name }}

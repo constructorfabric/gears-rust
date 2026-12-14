@@ -65,11 +65,15 @@ tls:
 
 What the chart then does:
 
-- creates a `Certificate` (ECDSA P-256, usages digital signature, server auth and client auth, `rotationPolicy: Always`) whose
+- creates a `Certificate` (ECDSA P-256 by default; `tls.certManager.privateKey.algorithm: RSA` defaults to 2048 bits;
+  usages digital signature, server auth and client auth, `rotationPolicy: Always`) whose
   `dnsNames` are the Service name and its `.<ns>`, `.<ns>.svc` and `.<ns>.svc.<clusterDomain>` forms (Flight Control
-  also covers `<name>-internal`); add per-instance names with `tls.extraDnsNames`;
+  also covers `<name>-internal`, already in step 1 of the rollout, and the IP address `127.0.0.1`); add per-instance
+  names with `tls.extraDnsNames` and IP addresses with `tls.ipAddresses`;
 - mounts the Secret read-only at `/etc/gears/tls` (keys `tls.crt`, `tls.key`, `ca.crt`; file mode `0440`, with
-  `fsGroup: 1000` (`tls.fsGroup`) added to the pod security context so the uid 1000 process can read the key);
+  `fsGroup: 1000` (`tls.fsGroup`) added to the pod security context so the uid 1000 process can read the key). Under
+  admission that assigns groups per namespace (OpenShift's `restricted` SCC, for example), set `tls.fsGroup` to a
+  group in the namespace's range, or set `podSecurityContext.fsGroup`, which takes precedence;
 - merges the `tls` bundles, `oop_http.tls` and the `https` `advertise_uri` into the config;
 - adds a `probe` port, sets `oop_http.probe_bind_addr` to it and points the kubelet probes there. The probe port is
   plaintext and serves only `/healthz`, `/readyz` and `/health`. Flight Control keeps its probes on the edge
@@ -78,23 +82,56 @@ What the chart then does:
 `ca.crt` in the Secret: cert-manager fills it for CA, Vault and Venafi issuers; a self-signed or ACME issuer does not.
 For those, create the Secret yourself (`tls.secretName`, keys renamed with `tls.secretKeys` if needed). To use a
 Secret you manage instead of a `Certificate`, set `tls.enabled: true` and `tls.secretName: <secret>` and leave
-`certManager.enabled: false`.
+`certManager.enabled: false`. The leaf must carry the SANs the chart would have requested: the Service names above,
+and for Flight Control also the four `<name>-internal` forms and the IP address `127.0.0.1` (its reverse proxy dials
+its own grpc-hub at `https://127.0.0.1:<grpc.port>`). `tls.certManager.enabled` without `tls.enabled` is a render
+error.
 
 Rotation needs no restart: cert-manager renews the Secret, the kubelet updates the mounted files, and the process
 re-reads them within `reloadInterval`. A failed reload keeps the old material, logs the bundle and file and counts
 `toolkit.tls.bundle.reload_failures`; alert on `toolkit.tls.bundle.leaf_remaining_validity` before an expiry. New
-handshakes use the new leaf; established connections keep theirs until they close. Rotate the CA by adding the new
-CA to `ca` everywhere, rolling the leaves, then removing the old CA.
+handshakes use the new leaf; established connections keep theirs until they close.
+
+Rotate the CA in three phases, and start each one only when every replica of every process has loaded the material of
+the previous one. A process whose reload failed stays ready with the old material, so readiness does not show the
+difference.
+
+1. Add the new CA to the trust set. With cert-manager, `ca.crt` holds only the issuing CA, so it cannot carry both CAs
+   during the overlap. Distribute the trust set separately: a trust-manager `Bundle` (or a ConfigMap you manage) with
+   the old and new CA, mounted with `extraVolumes` and `extraVolumeMounts`, and `tls.config.tls.bundles.internal.ca`
+   pointed at that file (`tls.config` is merged last). Every bundle that verifies these peers needs both CAs,
+   `gear-facing` of the gateway split below included.
+2. When every replica has loaded both CAs, switch the issuer to the new CA and renew every leaf. A process that still
+   has the old trust set refuses peers with a new leaf.
+3. When every replica has loaded its new leaf, drop the old CA from the trust set. A process that still presents an old
+   leaf is refused by its peers after that.
+
+A replica has loaded the new files when, after the change, it logs `TLS bundle reloaded` (level `INFO`, fields `bundle`
+and `generation`) for each affected bundle, or when it was started after the change reached its volume: start-up reads
+the files and fails on bad ones. Check it per pod, for example:
+
+```sh
+for pod in $(kubectl get pods -n <namespace> -l app.kubernetes.io/instance=<release> -o name); do
+  echo "$pod: $(kubectl logs -n <namespace> "$pod" --since=15m | grep -c 'TLS bundle reloaded')"
+done
+```
+
+In phase 2, `toolkit.tls.bundle.leaf_remaining_validity` also rises on each replica that has its new leaf. A flat
+`toolkit.tls.bundle.reload_failures` is not a confirmation: it also stays flat while the files have not reached the pod.
+With `reload_interval: 0s` nothing is reloaded, so restart the processes in each phase.
 
 Flight Control (the `flight-control` chart) with `tls.enabled: true`:
 
 - opens the internal listener on `tls.internalListener.port` (8443) behind a separate Service
   `<name>-internal`, and sets `internal_advertise_uri` to that Service's DNS name;
 - turns grpc-hub's TCP listener into a TLS listener that advertises `<name>:<grpc.port>`;
-- points its own reverse proxy at `https://<name>:<grpc.port>`, because a loopback `http` endpoint cannot talk to a
-  TLS listener;
+- points its own reverse proxy at `https://127.0.0.1:<grpc.port>`: a plaintext endpoint cannot talk to a TLS
+  listener, and the loopback address keeps the proxy on its own pod's in-memory directory (through the Service it
+  could reach another replica during a rolling update). The certificate covers `127.0.0.1` (`tls.loopbackIpSan`);
 - keeps `internal_routes_on_edge: true` until every worker uses the internal listener. Then set
   `tls.config.gears.api-gateway.config.internal_routes_on_edge: false`. The secure profile (#6292) requires it.
+  `tls.config` is merged last, so a key you set there overrides every chart default, including
+  `tls.internalListener.config`.
 
 Workers: set `directoryEndpoint` to `https://<flight-control>:50051` in the step that switches grpc-hub (below).
 The charts do not rewrite it, because that switch is a rollout window of its own. With `betweenProcesses: native`
@@ -202,6 +239,8 @@ the change up by polling; it needs no signal and no restart.
    default; `0s` turns reloading off) and validates the chain, the key match and the validity period before it swaps.
    If a poll sees the new certificate with the old key, that poll fails once, keeps the old material and succeeds on
    the next tick.
+   Rotate the CA in the three phases of the cert-manager section above, with the same confirmation in the log of every
+   process; here `ca.crt` itself holds both CAs during the overlap.
 6. Watch the same two metrics as above, and treat a rising `reload_failures` count as an incident.
 
 A Profile 2 host that spawns children on loopback needs no certificates for them: a listener bound to loopback, a UDS
@@ -282,8 +321,10 @@ Moving a running installation from none to native. Each step is one config or ch
    `tls.listeners: true`, `tls.clientAuth: optional`): its listener turns to TLS and workers re-register with `https`. Change every static `clients.*.endpoint` that points at it to `https` in the
    same step. A listener is TLS or plaintext, never both, so this step is not seamless for the service being
    switched: while its replicas roll, a Service VIP balances over pods of both kinds and the directory holds both
-   schemes. Calls that land on the wrong kind fail at connect time and retries and the circuit breaker absorb them for the
-   length of that roll. Plan the window per service and switch the least critical first.
+   schemes. Calls that land on the wrong kind fail at connect time. A retry hides such a failure only when a later
+   attempt reaches a replica of the right kind: callers still see errors when the attempts run out, when the method is
+   not retryable, and while the circuit breaker of the endpoint is open. Expect failed calls for the length of that
+   roll, plan a window per service and switch the least critical first.
    - **Directory endpoint window.** When Flight Control's grpc-hub switches, change every worker's
      `TOOLKIT_DIRECTORY_ENDPOINT` (the chart's `directoryEndpoint`) to `https` in the same step. A worker that has
      not restarted with the `https` endpoint cannot register or heartbeat; it re-registers once it reaches
@@ -297,11 +338,20 @@ Moving a running installation from none to native. Each step is one config or ch
    - To switch Flight Control's REST internal listener first and the hub later, set
      `tls.config.gears.grpc-hub.config.tls=null`, `...grpc-hub.config.advertise_addr=null` and
      `...api-gateway.config.gateway_proxy.directory_endpoint=null`, then remove the overrides at the hub step.
-   - Flight Control's `internal_routes_on_edge` stays `true`, so workers with a static edge endpoint keep working.
+   - **Static Flight Control endpoints.** The routes that workers call (types-registry, GTS publication, a resolver
+     hosted there) move to the internal listener. Workers that resolve through the directory follow it without a
+     change. Change every static `clients.*.endpoint` that points at Flight Control, and the registry endpoint of the
+     GTS publication Job, from the edge listener to the host and port of `internal_advertise_uri` (the chart:
+     `https://<name>-internal:8443`). Changing only the scheme does not work: the edge
+     listener has no TLS setting. Flight Control's `internal_routes_on_edge` stays `true` in this step, so workers that
+     still have the edge endpoint keep working until they are changed.
 3. **Require certificates.** Set `client_auth: required` (`tls.clientAuth: required`) on the listeners.
-4. **Declare native and enable the secure profile.** Set `tls.between_processes: native` (`tls.betweenProcesses:
+4. **Declare native and enable the secure profile.** First confirm that no static endpoint points at Flight Control's
+   edge listener any more: native refuses its plaintext address, and without the internal routes the edge answers 404.
+   Set `tls.between_processes: native` (`tls.betweenProcesses:
    native`): every inter-process client now requires TLS, and a plaintext inter-process endpoint is a start-up
-   error. Then set `internal_routes_on_edge: false` and enable the secure profile (#6292).
+   error. Then set `tls.config.gears.api-gateway.config.internal_routes_on_edge: false` on Flight Control and enable
+   the secure profile (#6292).
 
 For mesh the order is the mesh's own (permissive, then strict); declare `tls.between_processes: mesh` once strict
 mode is on, and remove any Gears TLS config at the same time.

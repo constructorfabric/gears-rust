@@ -72,12 +72,13 @@ tls:
     duration: 168h              # short-lived: there is no revocation list
     renewBefore: 48h
     privateKey:
-      algorithm: ECDSA
-      size: 256
+      algorithm: ECDSA          # ECDSA | RSA | Ed25519
+      size: 0                   # 0: by algorithm (ECDSA 256, RSA 2048, none for Ed25519)
   fsGroup: 1000                 # group of the mounted key (mode 0440); the pods run as uid 1000
   clusterDomain: cluster.local
   extraDnsNames: []             # more names peers dial (for example per-instance names)
   ipAddresses: []
+  loopbackIpSan: true           # IP SAN 127.0.0.1: the reverse proxy dials its own grpc-hub pod-locally
   probePort: 0                  # Flight Control's probes stay on the edge listener
   internalListener:             # the listener other processes call (ADR-0013); only with TLS on
     enabled: true
@@ -93,14 +94,16 @@ tls:
               client_auth: "{{ .Values.tls.clientAuth }}"
             # Set to false once every worker uses the internal listener (the secure profile requires it).
             internal_routes_on_edge: true
-  # Merged over the rendered config when TLS is on. grpc-hub serves TLS and advertises its Service
-  # DNS name; the reverse proxy reaches it through the Service (loopback http would not speak TLS).
+  # Merged last when TLS is on, over the rendered config and internalListener.config: an override
+  # here (for example api-gateway.config.internal_routes_on_edge: false) always wins. grpc-hub serves
+  # TLS and advertises its Service DNS name; the reverse proxy reaches its own pod's grpc-hub at
+  # https://127.0.0.1 (a SAN with loopbackIpSan), never another replica's in-memory directory.
   config:
     gears:
       api-gateway:
         config:
           gateway_proxy:
-            directory_endpoint: 'https://{{ include "toolkit-common.fullname" . }}:{{ .Values.grpc.port }}'
+            directory_endpoint: 'https://127.0.0.1:{{ .Values.grpc.port }}'
       grpc-hub:
         config:
           advertise_addr: '{{ include "toolkit-common.fullname" . }}:{{ .Values.grpc.port }}'

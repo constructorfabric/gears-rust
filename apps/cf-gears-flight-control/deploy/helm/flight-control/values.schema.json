@@ -97,7 +97,8 @@
                   ]
                 },
                 "size": {
-                  "type": "integer"
+                  "type": "integer",
+                  "minimum": 0
                 }
               }
             }
@@ -120,6 +121,9 @@
           "items": {
             "type": "string"
           }
+        },
+        "loopbackIpSan": {
+          "type": "boolean"
         },
         "probePort": {
           "type": "integer",

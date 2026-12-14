@@ -97,7 +97,8 @@
                   ]
                 },
                 "size": {
-                  "type": "integer"
+                  "type": "integer",
+                  "minimum": 0
                 }
               }
             }
