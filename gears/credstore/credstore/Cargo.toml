@@ -27,9 +27,7 @@ toolkit-db = { workspace = true }
 toolkit-canonical-errors = { workspace = true }
 authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
 tenant-resolver-sdk = { workspace = true }
-tenant-resolver = { workspace = true }
 types-registry-sdk = { workspace = true }
-types-registry = { workspace = true }
 
 async-trait = { workspace = true }
 axum = { workspace = true }

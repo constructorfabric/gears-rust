@@ -477,6 +477,10 @@ use your_gear as _;  // ensures inventory discovers the gear at link time
 - The `inventory` crate discovers gears at link time
 - Without importing the gear, it won't be linked into the binary
 - This results in missing API endpoints and the gear won't be initialized
+- `deps`, `after` and `#[toolkit::consumes]` link nothing: if your gear needs another gear in
+  the same process, the feature that links yours enables the feature that links that gear
+- Add your gear's row to `apps/cf-gears-example-server/src/registered_gears_tests.rs`, the
+  snapshot of the gears each feature registers
 
 After registration, rebuild and verify at `http://127.0.0.1:8087/cf/docs` in the example setup.
 The `/cf` prefix comes from `gears.api-gateway.config.prefix_path` and is configurable.
@@ -530,4 +534,4 @@ For additional endpoints, see <http://127.0.0.1:8087/cf/docs>.
 - [ ] Use `SecureConn` + `SecurityContext` for all DB operations.
 - [ ] Register client in `init()`: `ctx.client_hub().register::<dyn MyGearApi>(api)`.
 - [ ] Export SDK types from gear crate `lib.rs`.
-- [ ] Register gear in `apps/cf-gears-example-server/Cargo.toml` and `registered_gears.rs`.
+- [ ] Register gear in `apps/cf-gears-example-server/Cargo.toml`, `registered_gears.rs` and the snapshot in `registered_gears_tests.rs`.

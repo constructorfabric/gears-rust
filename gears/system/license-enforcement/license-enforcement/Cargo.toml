@@ -25,9 +25,7 @@ license-resolver-sdk = { workspace = true }
 # lets the runtime wire a remote registry when none runs in this process.
 types-registry-sdk = { workspace = true, features = ["rest-client"] }
 authz-resolver-sdk = { workspace = true }
-authz-resolver = { workspace = true }
 tenant-resolver-sdk = { workspace = true }
-tenant-resolver = { workspace = true }
 
 # ToolKit dependencies
 toolkit = { workspace = true }

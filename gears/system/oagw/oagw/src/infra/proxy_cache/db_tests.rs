@@ -910,8 +910,6 @@ async fn cluster_gear(
     config: serde_json::Value,
 ) -> Arc<dyn toolkit::contracts::RunnableCapability> {
     use toolkit::registry::RunnableCap;
-    // Linked, so the inventory resolves the OAGW gear's dependencies.
-    use {credstore as _, tenant_resolver as _, types_registry as _};
 
     struct ClusterSection(serde_json::Value);
 

@@ -1000,20 +1000,6 @@ regorus = { version = "=0.12.0", default-features = false, features = ["arc", "s
 
 [workspace.metadata.cargo-shear]
 ignored-paths = ["**/tests/ui/**", "**/tests/trybuild/**"]
-# Gear crate deps only consumed by macro-generated re-exports in #[toolkit::gear(deps = [...])].
-# cargo-shear cannot trace usage through proc-macro expansion, so these appear unused.
-ignored = [
-    "account-management",
-    "authn-resolver",
-    "authz-resolver",
-    "credstore",
-    "grpc_hub",
-    "oagw",
-    "resource-group",
-    "tenant-resolver",
-    "types-registry",
-    "usage-collector",
-]
 
 [workspace.metadata.dylint]
 libraries = [{ git = "https://github.com/constructorfabric/cargo-gears", tag = "cargo-gears-v0.0.10", pattern = "crates/cargo-gears-lints" }]

@@ -29,10 +29,6 @@ tenant-resolver-sdk = { workspace = true }
 types-registry-sdk = { workspace = true, features = ["rest-client"] }
 authz-resolver-sdk = { workspace = true }
 
-# Same-process dependencies whose clients init resolves.
-tenant-resolver = { workspace = true }
-authz-resolver = { workspace = true }
-
 # ToolKit dependencies
 toolkit = { workspace = true }
 toolkit-macros = { workspace = true }

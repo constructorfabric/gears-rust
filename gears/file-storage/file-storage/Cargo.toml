@@ -36,7 +36,6 @@ cf-gears-file-storage-sdk = { version = "0.3.6", path = "../file-storage-sdk" }
 
 # Authorization Service (PEP) — per-type access decisions
 authz-resolver-sdk = { workspace = true }
-authz-resolver = { workspace = true }
 
 # Core dependencies
 anyhow = { workspace = true }

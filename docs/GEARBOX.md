@@ -28,7 +28,8 @@ The Rust attributes already carry most of what Gearbox needs. `#[toolkit::gear]`
 id, the runtime capabilities, the link-time dependencies and the lifecycle. Gearbox reads
 those directly out of the source.
 
-The link-time dependencies (`colocated_deps`, projected from `deps`) are being removed. The
+The link-time dependencies (`colocated_deps`, projected from `deps`) are being removed: since
+#6285 step 2c `deps` no longer links the named gear, it only orders start-up. The
 [contract-binding ADR-0004 amendment of 2026-12-13](arch/toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#amendment-2026-12-13-start-up-order-linking-and-client-entries)
 replaces `deps` with start-up order from `#[toolkit::consumes]` and a soft `after`. Neither
 links the other gear or requires it in the process, and the application, not the gear crate,

@@ -23,7 +23,6 @@ tenant-resolver-sdk = { package = "cf-gears-tenant-resolver-sdk", version = "0.4
 resource-group-sdk = { package = "cf-gears-resource-group-sdk", version = "0.4.2", path = "../../../resource-group/resource-group-sdk" }
 # Publishes through the consumed platform API (local or resolving REST client).
 types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.7.1", path = "../../../types-registry/types-registry-sdk", features = ["rest-client"] }
-resource-group = { workspace = true }
 
 # ToolKit dependencies
 toolkit = { workspace = true }

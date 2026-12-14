@@ -25,6 +25,8 @@ github_mirror = { package = "cf-gears-github-mirror", path = "../github-mirror" 
 authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", path = "../../system/authn-resolver/authn-resolver-sdk" }
 
 api-gateway = { workspace = true }
+# api-gateway hosts gRPC services through grpc-hub; the binary links it itself.
+grpc_hub = { workspace = true }
 types-registry = { workspace = true }
 tenant-resolver = { workspace = true }
 authn-resolver = { workspace = true }

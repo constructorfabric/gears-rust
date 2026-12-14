@@ -23,7 +23,6 @@ users-info-sdk = { path = "../users-info-sdk", features = ["odata"] }
 
 # AuthZ resolver for authorization (PEP flow)
 authz-resolver-sdk = { workspace = true }
-authz-resolver = { workspace = true }
 
 # Core dependencies
 anyhow = { workspace = true }

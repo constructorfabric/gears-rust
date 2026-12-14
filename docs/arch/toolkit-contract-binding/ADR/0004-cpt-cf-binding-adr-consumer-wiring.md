@@ -5,7 +5,7 @@ date: 2026-06-02
 
 # Discovery-Driven Consumer Wiring via `#[toolkit::consumes]`
 
-> **Implementation:** `libs/toolkit-contract-macros/src/consumes.rs` (`#[toolkit::consumes]`) and the proxy-wiring phase in `libs/toolkit/src/runtime/host_runtime.rs`; used by gears such as `settings-service`. Of the [amendment of 2026-12-13](#amendment-2026-12-13-start-up-order-linking-and-client-entries), the start-up order (`libs/toolkit/src/registry.rs`, #6285 step 2a) and wiring before each gear's `init` with the `WireInput` argument of `WireFn` (`wiring_plan` in `libs/toolkit/src/runtime/host_runtime.rs`, #6285 step 2b) are implemented; the end of forced linking and the client entries are not yet (#6285, #6106, #5752).
+> **Implementation:** `libs/toolkit-contract-macros/src/consumes.rs` (`#[toolkit::consumes]`) and the proxy-wiring phase in `libs/toolkit/src/runtime/host_runtime.rs`; used by gears such as `settings-service`. Of the [amendment of 2026-12-13](#amendment-2026-12-13-start-up-order-linking-and-client-entries), the start-up order (`libs/toolkit/src/registry.rs`, #6285 step 2a) and wiring before each gear's `init` with the `WireInput` argument of `WireFn` (`wiring_plan` in `libs/toolkit/src/runtime/host_runtime.rs`, #6285 step 2b) and the end of forced linking (`libs/toolkit-macros/src/lib.rs` emits no re-export for `deps`; a snapshot test of registered gears per binary, #6285 step 2c) are implemented; the client entries are not yet (#6106, #5752).
 
 **ID**: `cpt-cf-binding-adr-consumer-wiring`
 
@@ -663,7 +663,7 @@ Document the current pattern; require authors to configure static endpoints.
 and the ratchet of [migration of `deps`](#migration-of-deps) steps 1–2 are implemented (#6285 step
 2a; `tools/scripts/check_deps_ratchet.py`), and so are
 [wiring before each gear's `init`](#wiring-before-each-gears-init) and the `WireFn` input struct
-(#6285 step 2b); the `deps` re-export and the rest of the migration are the rest of #6285; the `transport` and `options` keys and the `clients.provides` change are #6106 and
+(#6285 step 2b), and so is [no forced linking](#no-forced-linking) (#6285 step 2c); the rest of the migration is the rest of #6285; the `transport` and `options` keys and the `clients.provides` change are #6106 and
 #5752. Until they land, the sections above describe the runtime; each passage this amendment
 reverses carries a pointer here.
 
@@ -671,7 +671,7 @@ reverses carries a pointer here.
 
 `#[toolkit::gear(deps = [x])]` stops a gear from running out of process:
 
-* **It links the provider.** The macro emits `pub use ::x as _gear_dep_x`
+* **It links the provider.** Until #6285 step 2c the macro emitted `pub use ::x as _gear_dep_x`
   (`libs/toolkit-macros/src/lib.rs`), so every binary that contains the gear also contains `x`, and
   every `#[toolkit::consumes(from = "x")]` there resolves to `WireOutcome::Local`. This breaks the
   SDK-crate-only driver of this ADR.
@@ -777,6 +777,15 @@ The `_gear_dep_x` re-export is removed. The binary decides which gears it contai
 A gear left out by mistake is not an error under `after` and `#[toolkit::consumes]`, so each binary
 gets a snapshot test of its registered gears. The `cargo-shear` ignore entries that exist only for
 the re-export are removed with it.
+
+Implemented in #6285 step 2c. A gear crate no longer depends on the crates its `deps` name unless its
+code uses them, and a binary that relied on the re-export links those gears itself (the example
+server's features now enable the features of the gears they need, for example `mini-chat` enables
+`oagw` and `oagw` enables `credstore`). The snapshot is a `#[test]` beside each binary's
+`registered_gears.rs` that compares the sorted names from `GearRegistry::discover_and_build` with
+the expected list (`registered_gears_tests.rs` in the example server, Flight Control, github-mirror
+CLI and `cluster-oop`; `composition_tests.rs` in event-broker-server; `authn_bridge_tests.rs` in
+test-flight-control).
 
 ### Migration of `deps`
 
