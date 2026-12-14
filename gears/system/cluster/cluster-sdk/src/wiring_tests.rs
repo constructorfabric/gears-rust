@@ -14,8 +14,8 @@ use tokio_util::sync::CancellationToken;
 use toolkit::client_hub::ClientHub;
 use toolkit::directory::test_support::ManagerDirectoryClient;
 use toolkit::discovery::{
-    DirectoryEndpointResolver, EndpointResolver, NullEndpointResolver, StaticEndpointResolver,
-    WireOutcome,
+    DirectoryEndpointResolver, EndpointResolver, NullEndpointResolver, ResolveError,
+    StaticEndpointResolver, WireOutcome,
 };
 use toolkit::registry::RegistryBuilder;
 use toolkit::runtime::{
@@ -334,6 +334,103 @@ async fn host_wiring_builds_a_client_from_the_static_grpc_endpoint() {
     }
 }
 
+/// Signals when the host has finished consumer wiring.
+struct SignalAfterWiring(Arc<tokio::sync::Notify>);
+
+#[async_trait::async_trait]
+impl Gear for SignalAfterWiring {
+    async fn init(&self, _ctx: &GearCtx) -> toolkit::Result<()> {
+        Ok(())
+    }
+
+    async fn post_init(&self, _ctx: &GearCtx) -> toolkit::Result<()> {
+        self.0.notify_one();
+        Ok(())
+    }
+}
+
+/// Real inventory replay on the directory path: `cluster` gates readiness
+/// until the cluster profile service registers in the directory, then
+/// resolves.
+#[tokio::test]
+async fn host_directory_path_gates_readiness_until_cluster_registers() {
+    const DEADLINE: Duration = Duration::from_secs(10);
+
+    let (listener, uri) = listener().await;
+    let root = Arc::new(ClientHub::new());
+    let manager = Arc::new(GearManager::new());
+    root.register::<dyn DirectoryClient>(Arc::new(ManagerDirectoryClient::new(Arc::clone(
+        &manager,
+    ))));
+    let cancel = CancellationToken::new();
+    let wired = Arc::new(tokio::sync::Notify::new());
+    let mut registry = RegistryBuilder::default();
+    registry.register_core_with_meta(
+        "event-broker",
+        &[],
+        Arc::new(SignalAfterWiring(Arc::clone(&wired))),
+    );
+    let config = ConfigByGear(json!({
+        "cluster-sdk": { "clients": { "consumes": { "cluster": { "require_tls": false } } } }
+    }));
+    let host = HostRuntime::new(
+        registry
+            .build_topo_sorted()
+            .expect("fixture registry builds"),
+        Arc::new(config),
+        DbOptions::None,
+        Arc::clone(&root),
+        cancel.clone(),
+        "00000000-0000-0000-0000-000000000000"
+            .parse()
+            .expect("nil instance ID"),
+        None,
+    );
+    let checker = root
+        .get::<DependencyChecker>()
+        .expect("host publishes a dependency checker");
+
+    temp_env::async_with_vars([(POD_NAMESPACE_ENV, None::<&str>)], async {
+        let lifecycle = tokio::spawn(host.run_gear_phases());
+        tokio::time::timeout(DEADLINE, wired.notified())
+            .await
+            .expect("the host wires consumers");
+        assert_eq!(
+            checker.unresolved_deps(),
+            ["cluster"],
+            "cluster gates readiness while the directory does not know it"
+        );
+
+        manager
+            .register_instance(Arc::new(
+                GearInstance::new(
+                    CLUSTER_GEAR,
+                    "00000000-0000-0000-0000-000000000002"
+                        .parse()
+                        .expect("a literal instance ID"),
+                )
+                .with_grpc_service(PROFILE_SERVICE, Endpoint::from_uri(uri)),
+            ))
+            .expect("the directory accepts the cluster instance");
+        tokio::time::timeout(DEADLINE, async {
+            while !checker.unresolved_deps().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("cluster resolves once its profile service is in the directory");
+
+        cancel.cancel();
+        tokio::time::timeout(DEADLINE, lifecycle)
+            .await
+            .expect("the lifecycle returns after cancellation")
+            .expect("the lifecycle task does not panic")
+            .expect("the lifecycle completes");
+    })
+    .await;
+    assert_dials(&root, &listener).await;
+}
+
 /// The DNS fallback needs a Tokio reactor for lazy channel construction. It
 /// schedules descriptor prefetch on the current-thread runtime. The test
 /// checks the outcome and registration without yielding to the prefetch task.
@@ -621,6 +718,71 @@ fn an_https_static_endpoint_is_refused_at_wiring() {
         assert!(format!("{err:#}").contains("https"), "{err:#}");
         assert!(hub.try_get::<dyn ClusterClient>().is_none());
     });
+}
+
+/// An explicit `require_tls: true` refuses the plaintext DNS client too.
+#[test]
+fn an_explicit_require_tls_refuses_the_dns_path() {
+    let hub = ClientHub::default();
+    temp_env::with_var(POD_NAMESPACE_ENV, Some(NS), || {
+        let err = wire(&hub, resolver(), tls_required())
+            .expect_err("an explicit require_tls must not get a plaintext DNS client");
+        assert!(format!("{err:#}").contains("require_tls"), "{err:#}");
+        assert!(hub.try_get::<dyn ClusterClient>().is_none());
+    });
+}
+
+/// A directory whose lookups fail, counting them.
+struct FailingDirectory(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl EndpointResolver for FailingDirectory {
+    async fn resolve_endpoint(&self, gear: &str) -> Result<Option<String>, ResolveError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(ResolveError::new(gear, "directory down"))
+    }
+
+    async fn resolve_grpc_endpoint(&self, service: &str) -> Result<Option<String>, ResolveError> {
+        self.resolve_endpoint(service).await
+    }
+}
+
+/// Wiring reads no address from a directory: it neither looks one up nor reads
+/// a failing directory as a static address. A failed lookup on a call is a
+/// retryable error.
+#[tokio::test]
+async fn wiring_never_looks_the_directory_up_and_a_failed_lookup_is_retryable() {
+    let hub = ClientHub::default();
+    drop(empty_directory(&hub));
+    let failing = Arc::new(FailingDirectory(std::sync::atomic::AtomicUsize::new(0)));
+
+    let outcome = temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
+        wire(
+            &hub,
+            Arc::clone(&failing) as Arc<dyn EndpointResolver>,
+            plaintext(),
+        )
+        .expect("a directory wires")
+    });
+    assert_eq!(outcome, RGRPC);
+    assert_eq!(
+        failing.0.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "wiring must not look the directory up"
+    );
+
+    let client = hub
+        .try_get::<dyn ClusterClient>()
+        .expect("wiring registered a cluster client");
+    let err = tokio::time::timeout(Duration::from_secs(5), client.descriptor("orders"))
+        .await
+        .expect("a failed lookup returns at once")
+        .expect_err("no address means no descriptor");
+    assert!(
+        err.is_retryable(),
+        "a directory outage is transient: {err:?}"
+    );
+    assert!(failing.0.load(std::sync::atomic::Ordering::SeqCst) >= 1);
 }
 
 /// A Kubernetes deployment that sets no address keeps the DNS client and the

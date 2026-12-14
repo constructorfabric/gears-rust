@@ -43,13 +43,13 @@
 //!
 //! The cluster client dials plaintext `http://` only, so steps 3 and 5 fail
 //! wiring when `require_tls` is in effect for the registration (set, or the
-//! FIPS default), as a generated client would refuse the address. Step 4 keeps
-//! its earlier behaviour and does not read the setting.
+//! FIPS default), as a generated client would refuse the address. Step 4 fails
+//! only when `require_tls` is set to `true` explicitly: under the FIPS default
+//! it keeps its earlier behaviour, so FIPS Kubernetes deployments that rely on
+//! a mesh keep working.
 //!
-//! The host passes the static address only inside the resolver. The wire
-//! function is synchronous, so it polls the resolver once for a service name no
-//! gear registers: a static override answers at once whatever the name, and a
-//! directory answers `None` or is still pending. See `static_endpoint`.
+//! The host passes the static address inside the resolver, which reports it
+//! through [`EndpointResolver::static_grpc_endpoint`] without a lookup.
 //!
 //! DNS comes before the directory so a Kubernetes deployment that sets no
 //! address keeps the client and readiness behaviour it had. Whether the
@@ -61,7 +61,6 @@
 
 use std::sync::Arc;
 
-use futures_util::FutureExt as _;
 use toolkit::DirectoryClient;
 use toolkit::client_hub::ClientHub;
 use toolkit::discovery::{ConsumerRegistration, EndpointResolver, WireOutcome};
@@ -103,10 +102,6 @@ pub const STATIC_ENDPOINT_KEYS: [&str; 2] = [
     "gears.cluster-sdk.clients.consumes.cluster.grpc_endpoint",
     "gears.cluster-sdk.clients.consumes.cluster.endpoint",
 ];
-
-/// A well-formed gRPC service name that no gear registers, used to detect a
-/// static override. See [`static_endpoint`].
-const STATIC_PROBE_SERVICE: &str = "cluster.sdk.v1.StaticEndpointProbe";
 
 /// The downward-API variable the namespace is read from (§4.5 source 2).
 ///
@@ -245,25 +240,6 @@ fn spawn_descriptor_prefetch(client: Arc<dyn ClusterClient>) {
     });
 }
 
-/// The static cluster address the host put into `resolver`, if any.
-///
-/// The host wraps a configured `grpc_endpoint` (else `endpoint`) around its
-/// directory or null resolver, and the override answers a gRPC lookup at once
-/// for any service name. The probe asks for [`STATIC_PROBE_SERVICE`], which no
-/// gear registers, so a directory answers `None`, or is still pending on its
-/// first poll and is dropped. Neither is read as a static address. A resolver
-/// that answers some address at once for an unregistered service is a fixed
-/// address by definition.
-fn static_endpoint(resolver: &dyn EndpointResolver) -> Option<String> {
-    match resolver
-        .resolve_grpc_endpoint(STATIC_PROBE_SERVICE)
-        .now_or_never()
-    {
-        Some(Ok(Some(uri))) => Some(uri),
-        _ => None,
-    }
-}
-
 /// The wiring error when no source can address cluster.
 fn no_address_error() -> ClusterError {
     let [grpc_endpoint, endpoint] = STATIC_ENDPOINT_KEYS;
@@ -317,13 +293,25 @@ fn wire(
         });
     }
 
-    let require_tls = tuning.effective_require_tls();
+    let tls = TlsRequirement {
+        in_effect: tuning.effective_require_tls(),
+        explicit: tuning.require_tls == Some(true),
+    };
     let internal_token_provider = tuning.internal_token_provider;
-    build_remote(hub, resolver, require_tls, internal_token_provider.as_ref())
+    build_remote(hub, resolver, tls, internal_token_provider.as_ref())
 }
 
-/// The wiring error when `require_tls` is in effect for a client this function
-/// would build over a static or directory address.
+/// The registration's `require_tls`, as the two readings the sources use.
+#[derive(Clone, Copy)]
+struct TlsRequirement {
+    /// Set, or the FIPS default. Refuses the static and directory paths.
+    in_effect: bool,
+    /// Set to `true` in configuration. Also refuses the DNS path.
+    explicit: bool,
+}
+
+/// The wiring error when `require_tls` refuses a client this function would
+/// build.
 ///
 /// The cluster client dials plaintext `http://` only: its channel carries no TLS
 /// connector. A generated client refuses a plaintext address under
@@ -333,9 +321,10 @@ fn tls_required_error(source: &str) -> ClusterError {
         reason: format!(
             "cannot address the cluster gear through {source}: `require_tls` is in effect \
              (`gears.cluster-sdk.clients.consumes.cluster.require_tls`, or the FIPS \
-             default), and the cluster client supports only plaintext `http://` \
-             addresses. Set `require_tls: false` where the path to the cluster process \
-             is protected by other means (a mesh or a private network)"
+             default for a static or directory address), and the cluster client supports \
+             only plaintext `http://` addresses. Set `require_tls: false` where the path \
+             to the cluster process is protected by other means (a mesh or a private \
+             network)"
         ),
     }
 }
@@ -345,14 +334,14 @@ fn tls_required_error(source: &str) -> ClusterError {
 fn build_remote(
     hub: &ClientHub,
     resolver: Arc<dyn EndpointResolver>,
-    require_tls: bool,
+    tls: TlsRequirement,
     internal_token_provider: Option<&InternalTokenProvider>,
 ) -> toolkit::Result<WireOutcome> {
-    if let Some(endpoint) = static_endpoint(resolver.as_ref()) {
-        if require_tls {
+    if let Some(endpoint) = resolver.static_grpc_endpoint() {
+        if tls.in_effect {
             return Err(tls_required_error("the static address").into());
         }
-        let client = RemoteClusterClient::connect_lazy(&endpoint, internal_token_provider)?;
+        let client = RemoteClusterClient::connect_lazy(endpoint, internal_token_provider)?;
         tracing::info!(
             endpoint = %endpoint,
             "cluster: registered a remote client (static address from clients.consumes)"
@@ -366,14 +355,19 @@ fn build_remote(
     if std::env::var(POD_NAMESPACE_ENV).is_ok_and(|namespace| !namespace.trim().is_empty()) {
         // Unchanged Kubernetes path. A namespace that is not a DNS label is a
         // wiring error from `derive_endpoint`, as before. A blank one reads as
-        // unset, as it does there.
+        // unset, as it does there. Only an explicit `require_tls: true` refuses
+        // it; the FIPS default does not, so FIPS Kubernetes deployments behind a
+        // mesh keep working.
+        if tls.explicit {
+            return Err(tls_required_error("Kubernetes DNS").into());
+        }
         let client = register_remote_client(hub, internal_token_provider)?;
         spawn_descriptor_prefetch(client);
         return Ok(WireOutcome::Remote);
     }
 
     if hub.try_get::<dyn DirectoryClient>().is_some() {
-        if require_tls {
+        if tls.in_effect {
             return Err(tls_required_error("the service directory").into());
         }
         let client =

@@ -201,11 +201,11 @@ impl EndpointResolver for StaticEndpointResolver {
     }
 
     async fn resolve_grpc_endpoint(&self, _service: &str) -> Result<Option<String>, ResolveError> {
-        Ok(Some(
-            self.grpc_endpoint
-                .clone()
-                .unwrap_or_else(|| self.endpoint.clone()),
-        ))
+        Ok(self.static_grpc_endpoint().map(str::to_owned))
+    }
+
+    fn static_grpc_endpoint(&self) -> Option<&str> {
+        Some(self.grpc_endpoint.as_deref().unwrap_or(&self.endpoint))
     }
 }
 
@@ -239,6 +239,13 @@ impl EndpointResolver for OverrideResolver {
 
     fn invalidate(&self, target: &ResolveTarget) {
         self.fallback.invalidate(target);
+    }
+
+    /// The gRPC override, else whatever the fallback pins (a directory: none).
+    fn static_grpc_endpoint(&self) -> Option<&str> {
+        self.grpc
+            .as_deref()
+            .or_else(|| self.fallback.static_grpc_endpoint())
     }
 }
 
@@ -419,6 +426,56 @@ mod tests {
             dir.calls.load(Ordering::SeqCst),
             3,
             "only the gRPC answer was looked up again"
+        );
+    }
+
+    /// A static override reports its gRPC address without a lookup; a
+    /// directory, the null resolver and a REST-only override report none.
+    #[test]
+    fn static_grpc_endpoint_reports_only_a_fixed_grpc_address() {
+        assert_eq!(
+            StaticEndpointResolver::new("http://svc:8080").static_grpc_endpoint(),
+            Some("http://svc:8080")
+        );
+        assert_eq!(
+            StaticEndpointResolver::new("http://svc:8080")
+                .with_grpc_endpoint("http://svc:50051")
+                .static_grpc_endpoint(),
+            Some("http://svc:50051")
+        );
+        assert_eq!(NullEndpointResolver.static_grpc_endpoint(), None);
+        let counting = Arc::new(CountingDirectory {
+            calls: AtomicUsize::new(0),
+        });
+        let dir: Arc<dyn DirectoryClient> = Arc::clone(&counting) as Arc<dyn DirectoryClient>;
+        let directory: Arc<dyn EndpointResolver> = Arc::new(DirectoryEndpointResolver::new(dir));
+        assert_eq!(directory.static_grpc_endpoint(), None);
+
+        let rest_only = OverrideResolver {
+            rest: Some("http://svc:8080".to_owned()),
+            grpc: None,
+            fallback: Arc::clone(&directory),
+        };
+        assert_eq!(rest_only.static_grpc_endpoint(), None);
+        let grpc = OverrideResolver {
+            rest: None,
+            grpc: Some("http://svc:50051".to_owned()),
+            fallback: directory,
+        };
+        assert_eq!(grpc.static_grpc_endpoint(), Some("http://svc:50051"));
+        let over_static = OverrideResolver {
+            rest: None,
+            grpc: None,
+            fallback: Arc::new(StaticEndpointResolver::new("http://fixed:50051")),
+        };
+        assert_eq!(
+            over_static.static_grpc_endpoint(),
+            Some("http://fixed:50051")
+        );
+        assert_eq!(
+            counting.calls.load(Ordering::SeqCst),
+            0,
+            "reporting a fixed address never looks the directory up"
         );
     }
 
