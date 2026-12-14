@@ -11,6 +11,9 @@
 //! - **Not ready yet** — the provider hasn't registered → resolution yields
 //!   `None` → calls fail with [`TransportError::Unresolved`] (a transient
 //!   error that maps to `service_unavailable`), never a panic.
+//! - **Directory stalled** — a lookup gets at most the client's `timeout`
+//!   ([`resolve_within`]), then the call fails with `Unresolved` too. It never
+//!   reached the provider, so no circuit breaker counts it.
 //! - **Provider moved / pod replaced** — the directory returns a new endpoint
 //!   → the wrapper builds a client for it on the next call.
 //! - **Several instances** — the directory rotates between them; each keeps
@@ -30,6 +33,7 @@
 //! churn handling lives inside this transport.
 
 use std::sync::{Arc, RwLock};
+use std::task::Poll;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -37,7 +41,7 @@ use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::runtime::breaker::EndpointFailureHook;
-use crate::runtime::config::ClientConfig;
+use crate::runtime::config::{ClientConfig, DEFAULT_TIMEOUT};
 use crate::runtime::transport_error::TransportError;
 use crate::wiring::ClientTuning;
 
@@ -189,6 +193,33 @@ pub trait EndpointResolver: Send + Sync {
     }
 }
 
+/// Ask `resolver` for `target`, waiting at most `limit` for the whole answer.
+///
+/// The bound belongs here and not in the resolver's transport: a directory that
+/// sends its response headers and then stalls has already met a header timeout.
+/// An answer that is ready at once (memoized or static) starts no timer.
+///
+/// # Errors
+/// What the resolver returns, or a [`ResolveError`] when `limit` passes first.
+pub async fn resolve_within(
+    resolver: &dyn EndpointResolver,
+    target: &ResolveTarget,
+    limit: Duration,
+) -> Result<Option<String>, ResolveError> {
+    let mut lookup = resolver.resolve_target(target);
+    let first = std::future::poll_fn(|cx| Poll::Ready(lookup.as_mut().poll(cx))).await;
+    if let Poll::Ready(answer) = first {
+        return answer;
+    }
+    match tokio::time::timeout(limit, lookup).await {
+        Ok(answer) => answer,
+        Err(_) => Err(ResolveError::new(
+            target.gear(),
+            format!("no answer within {limit:?}"),
+        )),
+    }
+}
+
 type ClientBuilder<C> = dyn Fn(ClientConfig) -> Result<C, TransportError> + Send + Sync;
 
 /// Self-healing transport that resolves its endpoint from the directory.
@@ -268,12 +299,17 @@ impl<C: Send + Sync + 'static> DirectoryResolvingClient<C> {
     /// Returns [`TransportError::Unresolved`] when no live instance is
     /// registered.
     ///
+    /// The lookup runs once per logical call, before the retry loop, and takes
+    /// at most the `timeout` of one attempt ([`resolve_within`]).
+    ///
     /// # Errors
-    /// - [`TransportError::Unresolved`] if the directory has no live endpoint.
+    /// - [`TransportError::Unresolved`] if the directory has no live endpoint,
+    ///   fails, or does not answer in time.
     /// - Whatever `build` returns if constructing the client fails.
     pub async fn resolved(&self) -> Result<Arc<C>, TransportError> {
         let gear = self.target.gear();
-        let uri = match self.resolver.resolve_target(&self.target).await {
+        let limit = self.tuning.timeout.unwrap_or(DEFAULT_TIMEOUT);
+        let uri = match resolve_within(&*self.resolver, &self.target, limit).await {
             Ok(Some(uri)) => uri,
             Ok(None) => {
                 debug!(gear, target = ?self.target, "no live instance registered; provider not ready");
@@ -454,6 +490,67 @@ mod tests {
             0,
             "must not build a client on directory failure"
         );
+    }
+
+    /// A directory that takes the request and never answers.
+    struct Stalled;
+
+    #[async_trait]
+    impl EndpointResolver for Stalled {
+        async fn resolve_endpoint(&self, _gear: &str) -> Result<Option<String>, ResolveError> {
+            std::future::pending().await
+        }
+
+        async fn resolve_grpc_endpoint(
+            &self,
+            _service: &str,
+        ) -> Result<Option<String>, ResolveError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_lookup_ends_after_the_client_timeout() {
+        for target in [
+            ResolveTarget::rest("billing"),
+            ResolveTarget::grpc("billing", "billing.v1.BillingApi"),
+        ] {
+            for (timeout, expected) in [
+                (Some(Duration::from_secs(2)), Duration::from_secs(2)),
+                (None, DEFAULT_TIMEOUT),
+            ] {
+                let tuning = ClientTuning {
+                    timeout,
+                    ..ClientTuning::default()
+                };
+                let c = DirectoryResolvingClient::for_target(
+                    Arc::new(Stalled),
+                    target.clone(),
+                    tuning,
+                    Ok,
+                );
+                let started = Instant::now();
+
+                let err = c.resolved().await.unwrap_err();
+
+                assert!(matches!(err, TransportError::Unresolved { .. }), "{err:?}");
+                assert!(err.is_transient());
+                assert_eq!(started.elapsed(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_ready_at_once_starts_no_timer() {
+        // Creating a timer on a runtime without a time driver panics.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (c, _builds) = resolving(vec![Step::Found("http://a:8080".into())]);
+
+        let client = runtime.block_on(c.resolved()).unwrap();
+
+        assert_eq!(client.base_url, "http://a:8080");
     }
 
     #[tokio::test]

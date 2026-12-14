@@ -88,6 +88,9 @@ types-registry = { package = "cf-gears-types-registry", path = "../../../../gear
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
+http-body = { workspace = true }
+hyper-util = { workspace = true, features = ["tokio"] }
+tower = { workspace = true, features = ["util"] }
 toolkit-resilience = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }

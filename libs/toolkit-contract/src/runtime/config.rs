@@ -109,6 +109,9 @@ impl std::fmt::Debug for InternalTokenProvider {
     }
 }
 
+/// [`ClientConfig::timeout`] when nothing sets it.
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Base configuration for a generated REST client.
 ///
 /// `#[non_exhaustive]`: construct via [`ClientConfig::new`] and the `with_*`
@@ -125,7 +128,9 @@ pub struct ClientConfig {
     /// so the worst-case wall-clock for a logical call is bounded by
     /// `max_attempts × (timeout + retry.max_delay)` (the per-retry backoff is
     /// itself clamped to [`RetryConfig::max_delay`], including a server-advised
-    /// `Retry-After`). There is deliberately no separate whole-call budget field.
+    /// `Retry-After`). A directory-resolving client adds one endpoint lookup of
+    /// at most `timeout` before the first attempt. There is deliberately no
+    /// separate whole-call budget field.
     pub timeout: Duration,
     /// Per-**item** idle deadline for streams of any framing: the maximum gap
     /// between two received wire chunks before the stream is treated as timed
@@ -246,7 +251,7 @@ impl ClientConfig {
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
-            timeout: Duration::from_secs(30),
+            timeout: DEFAULT_TIMEOUT,
             stream_idle_timeout: Duration::from_mins(1),
             retry: RetryConfig::default(),
             stream_reconnect: ReconnectConfig::default(),
