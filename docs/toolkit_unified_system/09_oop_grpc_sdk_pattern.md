@@ -255,13 +255,51 @@ gears:
           timeout: "5s"                              # per-call deadline (client side; not sent as grpc-timeout)
           retry: { max_attempts: 3 }                 # for #[retryable] methods
           circuit_breaker: { open_for: "30s" }       # on by default; { enabled: false } turns it off
-          # grpc_endpoint: "http://payments:50051"  # static address instead of the directory
+          # endpoint: "http://payments:50051"       # static address instead of the directory
           # options: { ... }                         # client options, schema owned by the SDK
 ```
 
-`endpoint` also works for a gRPC-only consumer; a gear that consumes the same dep over both REST and gRPC
-must set `grpc_endpoint` for the gRPC client. REST pool and concurrency knobs have no effect on a gRPC
+`endpoint` is the static address of the transport in use. `grpc_endpoint` is deprecated: only a gear
+that consumes the same dep over REST and gRPC at once needs it, next to `endpoint` for REST, and the
+runtime logs a `warn!` when an entry sets both. REST pool and concurrency knobs have no effect on a gRPC
 client. See ADR `cpt-cf-binding-adr-consumer-wiring` and `cpt-cf-binding-adr-client-circuit-breaker`.
+
+#### Transport chosen in config
+
+`transports = [rest, grpc]` compiles a resolving client for each transport, and the consumer's entry picks
+one at boot; `transport =` stays the default and must be listed. The SDK needs both `rest-client` and
+`grpc-client`.
+
+```rust
+#[toolkit::consumes(
+    contract = payments_sdk::PaymentApi,
+    from = "payments",
+    transports = [rest, grpc],
+    transport = rest,
+)]
+pub struct OrdersGear { /* ... */ }
+```
+
+```yaml
+gears:
+  orders:
+    clients:
+      consumes:
+        payments:
+          transport: grpc                            # rest | grpc; omit for the code's default
+          endpoint: "http://payments:50051"          # optional: address of the transport in use
+```
+
+- Readiness probes the chosen transport: the gear's REST endpoint, or the gRPC service name.
+- Each consumer picks on its own: two gears consuming one provider can use different transports.
+- A provider in the same process still wins: the consumer gets the local client, and an entry that
+  sets `transport` or `endpoint` gets a `warn!` that they have no effect. When that provider sets
+  `clients.provides.<contract>.transport: rest | grpc`, its one process-wide client is used by every
+  consumer, which builds none of its own.
+- A value other than `rest` or `grpc` is a boot error naming
+  `gears.<gear>.clients.consumes.<dep>.transport`, and so is a transport that no contract the gear
+  consumes from that dep compiled in. A contract compiled for one transport keeps it when the entry
+  asks for another; the entry then applies to the dep's other contracts.
 
 #### Client options
 

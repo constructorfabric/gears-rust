@@ -14,7 +14,7 @@
 # process over gRPC: `#[toolkit::consumes(.., transport = grpc)]` resolves the
 # api_contracts.payment.v1.PaymentApi service through the DirectoryService on each
 # call, and /readyz stays 503 until the provider has published it. No
-# clients.consumes.api-contracts.grpc_endpoint here: that would pin the address and
+# clients.consumes.api-contracts.endpoint here: that would pin the address and
 # skip the directory.
 
 server:
