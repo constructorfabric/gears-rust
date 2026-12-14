@@ -69,6 +69,7 @@ jobs:
             examples/toolkit/api-contracts/deploy/helm/api-contracts-consumer; do
             helm template demo "$chart" --set tls.enabled=true --set tls.secretName=gears-tls >/dev/null
             helm template demo "$chart" --set tls.enabled=true --set tls.betweenProcesses=native \
+              --set directoryEndpoint=https://flight-control:50051 \
               --set tls.certManager.enabled=true --set tls.certManager.issuerRef.name=gears-ca >/dev/null
             helm template demo "$chart" --set tls.betweenProcesses=mesh --set tls.mesh=istio >/dev/null
           done

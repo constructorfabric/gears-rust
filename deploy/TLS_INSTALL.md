@@ -68,7 +68,8 @@ What the chart then does:
 - creates a `Certificate` (ECDSA P-256, usages server auth and client auth, `rotationPolicy: Always`) whose
   `dnsNames` are the Service name and its `.<ns>`, `.<ns>.svc` and `.<ns>.svc.<clusterDomain>` forms (Flight Control
   also covers `<name>-internal`); add per-instance names with `tls.extraDnsNames`;
-- mounts the Secret read-only at `/etc/gears/tls` (keys `tls.crt`, `tls.key`, `ca.crt`);
+- mounts the Secret read-only at `/etc/gears/tls` (keys `tls.crt`, `tls.key`, `ca.crt`; file mode `0440`, with
+  `fsGroup: 1000` (`tls.fsGroup`) added to the pod security context so the uid 1000 process can read the key);
 - merges the `tls` bundles, `oop_http.tls` and the `https` `advertise_uri` into the config;
 - adds a `probe` port, sets `oop_http.probe_bind_addr` to it and points the kubelet probes there. The probe port is
   plaintext and serves only `/healthz`, `/readyz` and `/health`. Flight Control keeps its probes on the edge
@@ -96,7 +97,12 @@ Flight Control (the `flight-control` chart) with `tls.enabled: true`:
   `tls.config.gears.api-gateway.config.internal_routes_on_edge: false`. The secure profile (#6292) requires it.
 
 Workers: set `directoryEndpoint` to `https://<flight-control>:50051` in the step that switches grpc-hub (below).
-The charts do not rewrite it, because that switch is a rollout window of its own.
+The charts do not rewrite it, because that switch is a rollout window of its own. With `betweenProcesses: native`
+the chart refuses a plaintext non-loopback `directoryEndpoint` and a Flight Control chart with the internal
+listener disabled. The default worker endpoint host is `flight-control`, which matches the Flight Control
+certificate only when that release's full name is `flight-control` (the umbrella sets `fullnameOverride:
+flight-control`). For any other release name, set `directoryEndpoint` to its Service name, which the certificate
+covers.
 
 Install order inside the cluster: install the issuer, then Flight Control, then the workers, as without TLS.
 
@@ -177,7 +183,8 @@ the change up by polling; it needs no signal and no restart.
    Include the usages server auth and client auth. Use an ECDSA P-256 or RSA key; a FIPS build accepts only what
    its provider accepts.
 2. Put `tls.crt` (leaf first, then intermediates), `tls.key` and `ca.crt` in one directory, for example
-   `/etc/gears/tls`, readable by the service user only (`0750` directory, `0640` key, owner `gears`).
+   `/etc/gears/tls`, readable by the service user only (`0750` directory, `0640` key, owner `root`, group `gears`,
+   or `0400` owned by `gears`). The charts use `0440` with an `fsGroup` for the same reason.
 3. Configure `tls.bundles`, `oop_http.tls` and the `https` advertise URI as in the example above. With
    `client_auth: required` set `oop_http.probe_bind_addr` to a loopback or management address and point your
    monitoring there: a probe without a client certificate fails the TLS listener.
@@ -305,8 +312,10 @@ mode is on, and remove any Gears TLS config at the same time.
 helm lint <chart>
 helm template demo <chart> --set tls.enabled=true --set tls.secretName=gears-tls     # existing Secret
 helm template demo <chart> --set tls.enabled=true --set tls.betweenProcesses=native \
-  --set tls.certManager.enabled=true --set tls.certManager.issuerRef.name=gears-ca  # cert-manager
+  --set directoryEndpoint=https://flight-control:50051 \
+  --set tls.certManager.enabled=true --set tls.certManager.issuerRef.name=gears-ca  # cert-manager, native
 ```
 
-Look for `https` in `advertise_uri`, a `probe` port with the probes on it, the Secret mount, and the SANs of the
+Each chart validates its `tls` values with a `values.schema.json`, so a misspelt key or an unknown mode is an
+error instead of a silent plaintext install. Look for `https` in `advertise_uri`, a `probe` port with the probes on it, the Secret mount, and the SANs of the
 `Certificate`. With the default values the render is byte-identical to a chart that has no `tls` block.

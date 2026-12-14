@@ -50,7 +50,7 @@ saToken:
   expirationSeconds: 3600
 
 # Native TLS/mTLS between processes (ADR-0013). Off by default: with these values the chart renders
-# exactly as it did before they existed. Install guide: docs/arch/toolkit-oop/guides/TLS_INSTALL.md
+# exactly as it did before they existed. Install guide: deploy/TLS_INSTALL.md
 tls:
   enabled: false                # mount the certificate Secret, render `tls.bundles` and `tls.client`
   listeners: true               # false: bundle and clients only, listeners stay plaintext (rollout step 1)
@@ -74,6 +74,7 @@ tls:
     privateKey:
       algorithm: ECDSA
       size: 256
+  fsGroup: 1000                 # group of the mounted key (mode 0440); the pods run as uid 1000
   clusterDomain: cluster.local
   extraDnsNames: []             # more names peers dial (for example per-instance names)
   ipAddresses: []
@@ -81,19 +82,23 @@ tls:
   internalListener:             # the listener other processes call (ADR-0013); only with TLS on
     enabled: true
     port: 8443
+    config:                     # merged only while the listener is enabled
+      gears:
+        api-gateway:
+          config:
+            internal_bind_addr: "0.0.0.0:{{ .Values.tls.internalListener.port }}"
+            internal_advertise_uri: 'https://{{ include "toolkit-common.fullname" . }}-internal:{{ .Values.tls.internalListener.port }}'
+            internal_tls:
+              bundle: internal
+              client_auth: "{{ .Values.tls.clientAuth }}"
+            # Set to false once every worker uses the internal listener (the secure profile requires it).
+            internal_routes_on_edge: true
   # Merged over the rendered config when TLS is on. grpc-hub serves TLS and advertises its Service
   # DNS name; the reverse proxy reaches it through the Service (loopback http would not speak TLS).
   config:
     gears:
       api-gateway:
         config:
-          internal_bind_addr: "0.0.0.0:{{ .Values.tls.internalListener.port }}"
-          internal_advertise_uri: 'https://{{ include "toolkit-common.fullname" . }}-internal:{{ .Values.tls.internalListener.port }}'
-          internal_tls:
-            bundle: internal
-            client_auth: "{{ .Values.tls.clientAuth }}"
-          # Set to false once every worker uses the internal listener (the secure profile requires it).
-          internal_routes_on_edge: true
           gateway_proxy:
             directory_endpoint: 'https://{{ include "toolkit-common.fullname" . }}:{{ .Values.grpc.port }}'
       grpc-hub:

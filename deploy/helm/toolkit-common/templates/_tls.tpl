@@ -13,7 +13,8 @@ Values (each chart carries the full set; see its values.yaml):
   tls.secretName         an existing Secret (tls.crt, tls.key, ca.crt by default); or
   tls.certManager.*      a cert-manager Certificate that creates it.
   tls.probePort          plaintext probe listener port when TLS is on; 0 keeps probes on the main port.
-  tls.internalListener   {enabled, port}: Flight Control's internal listener (container port + Service).
+  tls.internalListener   {enabled, port, config}: Flight Control's internal listener (container port, Service,
+                         and `config`, merged only while the listener is enabled).
   tls.config             chart-specific config merged over the rendered one when TLS is on.
 */}}
 
@@ -34,6 +35,21 @@ Values (each chart carries the full set; see its values.yaml):
 {{- end -}}
 {{- if and (eq $mode "mesh") (not $tls.mesh) -}}
 {{- fail "tls.betweenProcesses: mesh needs tls.mesh (the name of the declared mesh)" -}}
+{{- end -}}
+{{- if and (eq $mode "native") (eq (toString (get $tls "listeners")) "false") -}}
+{{- fail "tls.betweenProcesses: native needs tls.listeners: true: native refuses plaintext inter-process listeners" -}}
+{{- end -}}
+{{- if and $tls.enabled (get ($tls.certManager | default dict) "enabled") $tls.secretName -}}
+{{- fail "tls.certManager.enabled and tls.secretName exclude each other: the Certificate would write into your Secret. Use one or the other" -}}
+{{- end -}}
+{{- if eq $mode "native" -}}
+{{- $dir := .Values.directoryEndpoint | default "" -}}
+{{- if and (hasPrefix "http://" $dir) (not (regexMatch "^http://(127\\.[0-9.]+|\\[::1\\])(:|/|$)" $dir)) -}}
+{{- fail (printf "tls.betweenProcesses: native refuses the plaintext directoryEndpoint %q: set it to the https:// endpoint of Flight Control's grpc-hub" $dir) -}}
+{{- end -}}
+{{- if and (hasKey $tls "internalListener") (not ($tls.internalListener | default dict).enabled) -}}
+{{- fail "tls.betweenProcesses: native needs tls.internalListener.enabled: true (Flight Control's internal listener)" -}}
+{{- end -}}
 {{- end -}}
 {{- if or $tls.enabled (eq $mode "mesh") -}}true{{- end -}}
 {{- end -}}
@@ -58,7 +74,7 @@ Values (each chart carries the full set; see its values.yaml):
 {{/* The probe port number when probes move off the main listener; empty otherwise. */}}
 {{- define "toolkit-common.tls.probePort" -}}
 {{- $tls := .Values.tls | default dict -}}
-{{- if and (include "toolkit-common.tls.serve" .) (gt (int ($tls.probePort | default 0)) 0) -}}
+{{- if and (include "toolkit-common.tls.serve" .) .Values.config.data.oop_http (gt (int ($tls.probePort | default 0)) 0) -}}
 {{- int $tls.probePort -}}
 {{- end -}}
 {{- end -}}
@@ -116,6 +132,9 @@ Values (each chart carries the full set; see its values.yaml):
 {{- end -}}
 {{- if include "toolkit-common.tls.serve" . -}}
 {{- $out = mustMergeOverwrite $out (deepCopy ($tls.config | default dict)) -}}
+{{- if include "toolkit-common.tls.internal" . -}}
+{{- $out = mustMergeOverwrite $out (deepCopy (($tls.internalListener | default dict).config | default dict)) -}}
+{{- end -}}
 {{- end -}}
 {{- toYaml $out -}}
 {{- end -}}
@@ -174,6 +193,7 @@ spec:
     size: {{ ($cm.privateKey | default dict).size | default 256 }}
     rotationPolicy: Always
   usages:
+    - digital signature
     - server auth
     - client auth
   dnsNames:

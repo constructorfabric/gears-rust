@@ -40,7 +40,7 @@ saToken:
   expirationSeconds: 3600
 
 # Native TLS/mTLS between processes (ADR-0013). Off by default: with these values the chart renders
-# exactly as it did before they existed. Install guide: docs/arch/toolkit-oop/guides/TLS_INSTALL.md
+# exactly as it did before they existed. Install guide: deploy/TLS_INSTALL.md
 tls:
   enabled: false                # mount the certificate Secret, render `tls.bundles` and `tls.client`
   listeners: true               # false: bundle and clients only, listeners stay plaintext (rollout step 1)
@@ -64,6 +64,7 @@ tls:
     privateKey:
       algorithm: ECDSA
       size: 256
+  fsGroup: 1000                 # group of the mounted key (mode 0440); the pods run as uid 1000
   clusterDomain: cluster.local
   extraDnsNames: []             # more names peers dial (for example per-instance names)
   ipAddresses: []

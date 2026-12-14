@@ -1,0 +1,152 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "tls": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "listeners": {
+          "type": "boolean"
+        },
+        "betweenProcesses": {
+          "type": "string",
+          "enum": [
+            "none",
+            "native",
+            "mesh"
+          ]
+        },
+        "mesh": {
+          "type": "string"
+        },
+        "clientAuth": {
+          "type": "string",
+          "enum": [
+            "none",
+            "optional",
+            "required"
+          ]
+        },
+        "reloadInterval": {
+          "type": "string"
+        },
+        "secretName": {
+          "type": "string"
+        },
+        "secretKeys": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "certificate": {
+              "type": "string"
+            },
+            "privateKey": {
+              "type": "string"
+            },
+            "ca": {
+              "type": "string"
+            }
+          }
+        },
+        "certManager": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "issuerRef": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "Issuer",
+                    "ClusterIssuer"
+                  ]
+                },
+                "group": {
+                  "type": "string"
+                }
+              }
+            },
+            "duration": {
+              "type": "string"
+            },
+            "renewBefore": {
+              "type": "string"
+            },
+            "privateKey": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "algorithm": {
+                  "type": "string",
+                  "enum": [
+                    "RSA",
+                    "ECDSA",
+                    "Ed25519"
+                  ]
+                },
+                "size": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "fsGroup": {
+          "type": "integer"
+        },
+        "clusterDomain": {
+          "type": "string"
+        },
+        "extraDnsNames": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ipAddresses": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "probePort": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "config": {
+          "type": "object"
+        },
+        "internalListener": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "config": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    }
+  }
+}

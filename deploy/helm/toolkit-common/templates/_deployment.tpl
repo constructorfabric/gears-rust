@@ -6,6 +6,10 @@
 {{- $registry := $global.imageRegistry | default .Values.image.registry | default "" -}}
 {{- $renderedSecrets := include "toolkit-common.secrets" . | trim -}}
 {{- $tlsOn := include "toolkit-common.tls.on" . -}}
+{{- $psc := .Values.podSecurityContext -}}
+{{- if $tlsOn -}}
+{{- $psc = mustMergeOverwrite (dict "fsGroup" (int (((.Values.tls | default dict).fsGroup) | default 1000))) (deepCopy ($psc | default dict)) -}}
+{{- end -}}
 {{- $probePort := include "toolkit-common.tls.probePort" . -}}
 {{- $probeTarget := ternary "probe" "http" (not (empty $probePort)) -}}
 apiVersion: apps/v1
@@ -44,7 +48,7 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.podSecurityContext }}
+      {{- with $psc }}
       securityContext:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -170,6 +174,7 @@ spec:
         - name: tls
           secret:
             secretName: {{ include "toolkit-common.tls.secretName" . }}
+            defaultMode: 0440
         {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}

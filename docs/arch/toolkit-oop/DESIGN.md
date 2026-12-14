@@ -1701,7 +1701,7 @@ tls:
 
 `dnsNames` come from the Service names (`<name>`, `.<ns>`, `.svc`, `.svc.<clusterDomain>`, and the `-internal` Service
 of Flight Control) plus `tls.extraDnsNames`. cert-manager Secret rotation reaches the process through the bundle
-reload (`reloadInterval`, default 30 s); no pod restart is involved. The Flight Control chart adds a separate
+reload (`reloadInterval`, default 30 s); no pod restart is involved. The Secret is mounted with mode `0440` and the pod gets `fsGroup: 1000` (`tls.fsGroup`). Each chart validates its `tls` block with a `values.schema.json`; `native` fails at render time for a plaintext non-loopback `directoryEndpoint`, `listeners: false`, or a disabled internal listener. The Flight Control chart adds a separate
 `<name>-internal` Service and container port for the internal listener (`internal_bind_addr`, `internal_tls`,
 `internal_advertise_uri` from that Service's DNS name) and keeps its probes on the edge listener; grpc-hub serves TLS
 and advertises the Service name. A worker's `directoryEndpoint` is switched to `https` by the operator as a separate
