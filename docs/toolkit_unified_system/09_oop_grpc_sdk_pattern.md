@@ -202,8 +202,8 @@ unchanged. With it on, start-up also stops when:
 
 Under `none` the profile also makes every inter-process client local-only: an endpoint other than
 a loopback IP literal, a UDS or a named pipe is refused at connect time, over `http` and `https`
-alike, since directory-resolved endpoints are not known at start-up. `mesh` gets only the mode
-checks. api-gateway drops the internal routes from the edge listener under the profile, whatever
+alike, since directory-resolved endpoints are not known at start-up. Under `mesh` the profile adds
+only the `optional` refusal. api-gateway drops the internal routes from the edge listener under the profile, whatever
 `internal_routes_on_edge` says. Each process logs one `secure profile: ...` line at start-up.
 
 ### Native mTLS between the example processes

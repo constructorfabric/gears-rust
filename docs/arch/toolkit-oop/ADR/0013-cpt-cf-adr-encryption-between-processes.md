@@ -468,6 +468,8 @@ profile:
   is exempt).
 * `between_processes: mesh` passes the mode checks above; the install guide lists the requirement-7 conditions as
   operator obligations.
+* In every mode, `client_auth: optional` is refused on every inter-process listener (see
+  [Client authentication and the auth planes](#client-authentication-and-the-auth-planes)).
 
 Flight Control's internal listener is part of this check, and with it configured the internal routes are not
 mounted on the edge listener.
@@ -681,8 +683,10 @@ Implemented: the secure-profile check and the TLS variant of the e2e OoP suite.
   `https` endpoints in the directory, and a worker calling Flight Control's types-registry over the internal
   listener (`api-contracts-consumer-oop publish-gts`, GTS publication).
 
-Not covered by [Confirmation](#confirmation): the authn-resolver remote role over the internal listener, since no
-remote authn-resolver client exists yet; a worker calls Flight Control only through the GTS publication job.
+Not covered by [Confirmation](#confirmation): the authn-resolver remote role over the internal listener. The
+example workers authenticate tenant requests with an embedded authn stack, and no worker in the e2e topology
+calls authn-resolver remotely, so a worker reaches Flight Control's REST surface only through the GTS publication
+job.
 
 ### Follow-up document changes
 
