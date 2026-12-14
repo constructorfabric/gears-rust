@@ -89,6 +89,7 @@ pub fn provided_wiring(
         return Ok(ClientWiring::Local);
     };
     let path = format!("gears.{gear}.clients.provides.{key}");
+    check_provided_endpoint(entry, &path)?;
     let merged = merged(section, Some(entry), &path, PROVIDED_KEYS)?;
     serde_json::from_value(Value::Object(merged)).map_err(|e| anyhow::anyhow!("{path}: {e}"))
 }
@@ -160,6 +161,25 @@ fn merge_into(base: &mut Map<String, Value>, over: &Map<String, Value>) {
                 base.insert(key.clone(), value.clone());
             }
         }
+    }
+}
+
+/// The `endpoint` of a remote `provides` entry is an absolute URI: consumers in
+/// the process treat its client as resolved at wiring time. Checked here so the
+/// error names the key; serde rejects it too, without the key.
+fn check_provided_endpoint(entry: &Map<String, Value>, path: &str) -> anyhow::Result<()> {
+    let remote = entry
+        .get("transport")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t == "rest" || t == "grpc");
+    match entry.get("endpoint").and_then(Value::as_str) {
+        Some(endpoint) if remote && !toolkit_contract::wiring::is_absolute_endpoint(endpoint) => {
+            anyhow::bail!(
+                "{path}.endpoint: {}",
+                toolkit_contract::wiring::not_absolute_message(endpoint)
+            )
+        }
+        _ => Ok(()),
     }
 }
 

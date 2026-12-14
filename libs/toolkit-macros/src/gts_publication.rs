@@ -256,8 +256,9 @@ pub fn expand(cfg: &GtsPublicationCfg, ident: &Ident, name: &LitStr) -> TokenStr
             input: ::toolkit::discovery::WireInput,
         ) -> ::anyhow::Result<::toolkit::discovery::WireOutcome> {
             // As `#[toolkit::consumes]`: the entry's options are parsed for
-            // either binding, a local provider wins, an existing proxy is
-            // reused, otherwise the adapter's resolving client. The registry
+            // either binding, a local provider wins, then a provider's
+            // `clients.provides` client, an existing proxy is reused,
+            // otherwise the adapter's resolving client. The registry
             // client is REST only: an entry's `transport: rest` is compiled in
             // here, `grpc` must come from a `#[toolkit::consumes]` of the dep.
             input.report_compiled(&[::toolkit::discovery::RemoteTransport::Rest]);
@@ -298,6 +299,11 @@ pub fn expand(cfg: &GtsPublicationCfg, ident: &Ident, name: &LitStr) -> TokenStr
             })?;
             if local {
                 return ::core::result::Result::Ok(::toolkit::discovery::WireOutcome::Local);
+            }
+            // The co-located registry serves elsewhere and registered its
+            // process-wide client (`clients.provides`): use it, build none.
+            if hub.has_provided_proxy::<#publisher::Registry>() {
+                return ::core::result::Result::Ok(::toolkit::discovery::WireOutcome::Provided);
             }
             if hub.has_remote_proxy::<#publisher::Registry>() {
                 // Without an owning gear the proxy is process-wide and was

@@ -179,14 +179,16 @@ pub enum ClientWiring {
     /// In-process. The provider gear's local factory is invoked.
     #[default]
     Local,
-    /// Generated REST client points at `endpoint`.
+    /// Generated REST client points at `endpoint`, an absolute URI.
     Rest {
+        #[serde(deserialize_with = "deserialize_endpoint")]
         endpoint: String,
         #[serde(default, flatten)]
         tuning: ClientTuning,
     },
-    /// Generated gRPC client connects to `endpoint`.
+    /// Generated gRPC client connects to `endpoint`, an absolute URI.
     Grpc {
+        #[serde(deserialize_with = "deserialize_endpoint")]
         endpoint: String,
         #[serde(default, flatten)]
         tuning: ClientTuning,
@@ -237,13 +239,35 @@ impl std::fmt::Display for RemoteTransport {
 }
 
 /// Whether `s` is an absolute URI (scheme + authority) — the shape a usable
-/// static endpoint override must have. A bare host, relative path or empty string
+/// static endpoint must have. A bare host, relative path or empty string
 /// would otherwise be marked resolved with no probe (`/readyz` 200 while every
-/// call fails). Enforced at parse time by [`ConsumerWiring`]'s `endpoint` deserializer.
+/// call fails). Enforced at parse time for [`ConsumerWiring`]'s `endpoint` and
+/// `grpc_endpoint` and for the `endpoint` of [`ClientWiring::Rest`] and
+/// [`ClientWiring::Grpc`], whose process-wide client consumers treat as
+/// resolved at wiring time.
 #[must_use]
-fn is_absolute_endpoint(s: &str) -> bool {
+pub fn is_absolute_endpoint(s: &str) -> bool {
     s.parse::<http::Uri>()
         .is_ok_and(|uri| uri.scheme().is_some() && uri.authority().is_some())
+}
+
+/// The message for an endpoint that is not an absolute URI.
+#[must_use]
+pub fn not_absolute_message(endpoint: &str) -> String {
+    format!("`{endpoint}` is not an absolute URI (needs scheme + host, e.g. `http://host:port`)")
+}
+
+/// `deserialize_with` for the `endpoint` of [`ClientWiring::Rest`] and
+/// [`ClientWiring::Grpc`]: rejects a value that is not an absolute URI.
+fn deserialize_endpoint<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let endpoint = String::deserialize(deserializer)?;
+    if !is_absolute_endpoint(&endpoint) {
+        return Err(serde::de::Error::custom(not_absolute_message(&endpoint)));
+    }
+    Ok(endpoint)
 }
 
 /// `deserialize_with` for [`ConsumerWiring::endpoint`]: keeps the field a plain
@@ -257,9 +281,7 @@ where
     if let Some(ref s) = endpoint
         && !is_absolute_endpoint(s)
     {
-        return Err(serde::de::Error::custom(format!(
-            "`{s}` is not an absolute URI (needs scheme + host, e.g. `http://host:port`)"
-        )));
+        return Err(serde::de::Error::custom(not_absolute_message(s)));
     }
     Ok(endpoint)
 }
@@ -481,6 +503,33 @@ mod tests {
                 .expect("omitted endpoint keeps discovery");
         assert_eq!(no_endpoint.endpoint, None);
         assert_eq!(no_endpoint.tuning.max_concurrent_requests, Some(1));
+    }
+
+    /// A provided REST or gRPC client needs an absolute `endpoint`: its
+    /// consumers treat it as resolved at wiring time.
+    #[test]
+    fn client_wiring_validates_endpoint_on_deserialize() {
+        for transport in ["rest", "grpc"] {
+            let ok: ClientWiring = serde_json::from_value(serde_json::json!({
+                "transport": transport,
+                "endpoint": "http://payments:8080",
+                "timeout": "1s"
+            }))
+            .expect(transport);
+            assert!(!matches!(ok, ClientWiring::Local), "{transport}");
+            for bad in ["", "x", "payments:8080", "/path"] {
+                let err = serde_json::from_value::<ClientWiring>(serde_json::json!({
+                    "transport": transport,
+                    "endpoint": bad
+                }))
+                .expect_err(bad)
+                .to_string();
+                assert!(
+                    err.contains("is not an absolute URI"),
+                    "{transport} {bad}: {err}"
+                );
+            }
+        }
     }
 
     /// `transport` takes `rest` or `grpc`; anything else, `local` included,

@@ -18,7 +18,7 @@ use crate::config::ConfigProvider;
 use crate::discovery::{
     ConsumerRegistration, EndpointResolver, RemoteTransport, WireInput, WireOutcome,
 };
-use crate::registry::RegistryError;
+use crate::registry::{RegistryBuilder, RegistryError};
 use crate::runtime::PREPARATION_GATE;
 
 const PARCEL_GRPC: &str = "parcel.v1.ParcelApi";
@@ -28,9 +28,14 @@ trait Parcel: Send + Sync {
     fn client(&self) -> &ParcelClient;
 }
 
+#[derive(Default)]
 struct ParcelClient {
     transport: Option<RemoteTransport>,
     resolver: Option<Arc<dyn EndpointResolver>>,
+    timeout: Option<Duration>,
+    require_tls: Option<bool>,
+    /// The `endpoint` of a provider's `clients.provides` entry.
+    endpoint: Option<String>,
 }
 
 impl Parcel for ParcelClient {
@@ -59,7 +64,10 @@ fn wire_parcel(
     }
     hub.register_remote_proxy::<dyn Parcel>(Arc::new(ParcelClient {
         transport: Some(transport),
+        timeout: input.tuning.timeout,
+        require_tls: input.tuning.require_tls,
         resolver: Some(input.resolver),
+        endpoint: None,
     }));
     Ok(match transport {
         RemoteTransport::Rest => WireOutcome::Remote,
@@ -353,10 +361,7 @@ async fn a_local_provider_wins_over_an_explicit_transport() {
     ));
     runtime
         .client_hub
-        .register::<dyn Parcel>(Arc::new(ParcelClient {
-            transport: None,
-            resolver: None,
-        }));
+        .register::<dyn Parcel>(Arc::new(ParcelClient::default()));
 
     let logs = Captured::warnings(|| {
         let outcomes = runtime.wire_consumer_registrations(&[&A_BOTH]).unwrap();
@@ -368,7 +373,7 @@ async fn a_local_provider_wins_over_an_explicit_transport() {
     assert!(
         logs.contains(
             "gears.a.clients.consumes.parcel: `parcel` is in this process and its local client \
-             is used"
+             is used; the entry's keys have no effect: endpoint, transport"
         ),
         "{logs}"
     );
@@ -381,10 +386,7 @@ async fn a_local_provider_wins_over_an_explicit_transport() {
     ));
     runtime
         .client_hub
-        .register::<dyn Parcel>(Arc::new(ParcelClient {
-            transport: None,
-            resolver: None,
-        }));
+        .register::<dyn Parcel>(Arc::new(ParcelClient::default()));
     runtime
         .wire_consumer_registrations(&[&A_REST_ONLY])
         .unwrap();
@@ -400,10 +402,7 @@ async fn consumers_use_the_client_of_a_provides_entry() {
         serde_json::json!({ "transport": "grpc" }),
         serde_json::json!({}),
     ));
-    let provided: Arc<dyn Parcel> = Arc::new(ParcelClient {
-        transport: None,
-        resolver: None,
-    });
+    let provided: Arc<dyn Parcel> = Arc::new(ParcelClient::default());
     runtime
         .client_hub
         .for_gear("parcel")
@@ -492,4 +491,232 @@ async fn start_up_fails_for_a_transport_not_compiled_in() {
         msg.contains("gears.consumer.clients.consumes.parcel.transport"),
         "{msg}"
     );
+}
+
+/// The no-effect warning covers the entry's own tuning knobs and a non-empty
+/// `options` block, not `clients.defaults` and not an empty block.
+#[tokio::test]
+async fn a_local_provider_makes_the_entrys_knobs_and_options_ineffective() {
+    let cfg = config(serde_json::json!({
+        "a": { "clients": {
+            "defaults": { "timeout": "9s" },
+            "consumes": { "parcel": {
+                "timeout": "1s",
+                "require_tls": false,
+                "options": { "cache": { "max_entries": 8 } }
+            } }
+        } },
+        "b": { "clients": {
+            "defaults": { "timeout": "9s" },
+            "consumes": { "parcel": { "options": {} } }
+        } },
+    }));
+    let runtime = runtime(cfg);
+    runtime
+        .client_hub
+        .register::<dyn Parcel>(Arc::new(ParcelClient::default()));
+
+    let logs = Captured::warnings(|| {
+        runtime
+            .wire_consumer_registrations(&[&A_BOTH, &B_BOTH])
+            .unwrap();
+    });
+
+    assert!(
+        logs.contains("the entry's keys have no effect: options, require_tls, timeout"),
+        "{logs}"
+    );
+    assert!(!logs.contains("gears.b.clients.consumes.parcel"), "{logs}");
+}
+
+/// Two consumers of one provider on different transports keep their own
+/// tuning, whichever wires first.
+#[tokio::test]
+async fn two_consumers_keep_their_own_tuning_across_transports() {
+    let runtime = runtime(entries(
+        serde_json::json!({ "transport": "grpc", "timeout": "1s", "require_tls": false }),
+        serde_json::json!({ "transport": "rest", "timeout": "10s", "require_tls": true }),
+    ));
+    runtime
+        .wire_consumer_registrations(&[&B_BOTH, &A_BOTH])
+        .unwrap();
+
+    let (a, b) = (client_of(&runtime, "a"), client_of(&runtime, "b"));
+    assert_eq!(
+        (
+            a.client().transport,
+            a.client().timeout,
+            a.client().require_tls
+        ),
+        (
+            Some(RemoteTransport::Grpc),
+            Some(Duration::from_secs(1)),
+            Some(false)
+        )
+    );
+    assert_eq!(
+        (
+            b.client().transport,
+            b.client().timeout,
+            b.client().require_tls
+        ),
+        (
+            Some(RemoteTransport::Rest),
+            Some(Duration::from_secs(10)),
+            Some(true)
+        )
+    );
+}
+
+/// A gear that wired the dep over REST and gRPC needs both endpoints: no
+/// deprecation warning for it.
+#[tokio::test]
+async fn both_endpoints_are_not_deprecated_for_a_gear_on_both_transports() {
+    let runtime = runtime(entries(
+        serde_json::json!({
+            "transport": "grpc",
+            "endpoint": "http://parcel:8080",
+            "grpc_endpoint": "http://parcel:50051"
+        }),
+        serde_json::json!({}),
+    ));
+    let logs = Captured::warnings(|| {
+        let outcomes = runtime
+            .wire_consumer_registrations(&[&A_OTHER_REST_ONLY, &A_BOTH])
+            .unwrap();
+        assert_eq!(
+            outcomes,
+            [
+                WireOutcome::Remote,
+                WireOutcome::RemoteGrpc {
+                    service: PARCEL_GRPC
+                }
+            ]
+        );
+    });
+    assert!(!logs.contains("grpc_endpoint is deprecated"), "{logs}");
+}
+
+/// A provider gear whose `init` does what `#[toolkit::provides]` generates:
+/// read `clients.provides.parcel_api` and register the local client, or a
+/// remote one as the contract's process-wide proxy.
+struct ParcelProvider;
+
+#[async_trait::async_trait]
+impl crate::contracts::Gear for ParcelProvider {
+    async fn init(&self, ctx: &crate::context::GearCtx) -> anyhow::Result<()> {
+        use toolkit_contract::wiring::ClientWiring;
+        match crate::wiring::read_wiring(ctx, "parcel_api")? {
+            ClientWiring::Local => ctx
+                .client_hub()
+                .register::<dyn Parcel>(Arc::new(ParcelClient::default())),
+            ClientWiring::Rest { endpoint, .. } | ClientWiring::Grpc { endpoint, .. } => ctx
+                .client_hub()
+                .register_provided_proxy::<dyn Parcel>(Arc::new(ParcelClient {
+                    endpoint: Some(endpoint),
+                    ..ParcelClient::default()
+                })),
+        }
+        Ok(())
+    }
+}
+
+/// A gear that only consumes.
+struct Consumer;
+
+#[async_trait::async_trait]
+impl crate::contracts::Gear for Consumer {
+    async fn init(&self, _ctx: &crate::context::GearCtx) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+static CONSUMER_BOTH: ConsumerRegistration = ConsumerRegistration {
+    owner_gear: "consumer",
+    dep_gear: "parcel",
+    wire: wire_both,
+};
+
+/// The in-process start-up of a `parcel` provider with `provides` as its
+/// `clients.provides.parcel_api` entry and a consumer of it that picks gRPC.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "callers build the entry inline"
+)]
+fn provider_and_consumer(
+    provides: serde_json::Value,
+) -> (Arc<ClientHub>, CancellationToken, HostRuntime) {
+    let mut builder = RegistryBuilder::default();
+    builder.register_core_with_meta("parcel", &[], Arc::new(ParcelProvider));
+    builder.register_core_with_meta("consumer", &[], Arc::new(Consumer));
+    builder.register_consumes(CONSUMER_BOTH.owner_gear, CONSUMER_BOTH.dep_gear);
+    let hub = Arc::new(ClientHub::new());
+    let cancel = CancellationToken::new();
+    let runtime = HostRuntime::new(
+        builder.build_topo_sorted().unwrap(),
+        config(serde_json::json!({
+            "parcel": { "clients": { "provides": { "parcel_api": provides } } },
+            "consumer": { "clients": { "consumes": { "parcel": { "transport": "grpc" } } } },
+        })),
+        DbOptions::None,
+        Arc::clone(&hub),
+        cancel.clone(),
+        Uuid::new_v4(),
+        None,
+    )
+    .with_shutdown_deadline(Duration::from_secs(2))
+    .with_consumer_registrations(vec![&CONSUMER_BOTH]);
+    (hub, cancel, runtime)
+}
+
+/// The provider sets `clients.provides.parcel_api.transport`: the consumer in
+/// the same process gets that one client, builds none, and the dependency is
+/// resolved without a probe.
+#[tokio::test]
+async fn a_consumer_in_the_process_gets_the_client_of_a_provides_entry() {
+    let (hub, cancel, runtime) = provider_and_consumer(serde_json::json!({
+        "transport": "rest",
+        "endpoint": "http://parcel.elsewhere:8080"
+    }));
+    let checker = hub.get::<crate::runtime::DependencyChecker>().unwrap();
+    let running = tokio::spawn(runtime.run_gear_phases());
+    super::host_runtime_wiring_tests::until("the end of the preparation", || {
+        !checker
+            .unresolved_deps()
+            .iter()
+            .any(|dep| dep == PREPARATION_GATE)
+    })
+    .await;
+
+    assert_eq!(checker.unresolved_deps(), Vec::<String>::new());
+    let consumer = hub.for_gear("consumer");
+    let client = consumer.get::<dyn Parcel>().unwrap();
+    assert_eq!(
+        client.client().endpoint.as_deref(),
+        Some("http://parcel.elsewhere:8080")
+    );
+    assert!(Arc::ptr_eq(&client, &hub.get::<dyn Parcel>().unwrap()));
+    assert!(!consumer.has_remote_proxy::<dyn Parcel>(), "built none");
+    assert!(hub.try_get_local::<dyn Parcel>().is_none(), "not local");
+    cancel.cancel();
+    running.await.unwrap().unwrap();
+}
+
+/// A provided endpoint that is not an absolute URI fails start-up naming it.
+#[tokio::test]
+async fn an_invalid_provides_endpoint_fails_start_up() {
+    let (_hub, _cancel, runtime) = provider_and_consumer(serde_json::json!({
+        "transport": "grpc",
+        "endpoint": "parcel:50051"
+    }));
+    let err = tokio::time::timeout(Duration::from_secs(10), runtime.run_gear_phases())
+        .await
+        .expect("start-up must fail, not hang")
+        .expect_err("start-up must fail");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("gears.parcel.clients.provides.parcel_api.endpoint"),
+        "{msg}"
+    );
+    assert!(msg.contains("is not an absolute URI"), "{msg}");
 }

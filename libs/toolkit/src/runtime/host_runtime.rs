@@ -830,13 +830,13 @@ impl HostRuntime {
     }
 
     /// Record what wiring `reg` showed about its entry, and warn once per
-    /// entry and batch: `grpc_endpoint` next to `endpoint` is deprecated, and a
-    /// provider in the process makes `transport` and the endpoints have no
-    /// effect (contract-binding ADR-0004, "Client entries").
+    /// entry and batch when a provider in the process makes the entry's own
+    /// keys (`transport`, endpoints, tuning knobs, non-empty `options`) have
+    /// no effect (contract-binding ADR-0004, "Client entries").
     fn note_entry<'a>(
         &self,
         reg: &'a crate::discovery::ConsumerRegistration,
-        notes: EntryNotes,
+        notes: &EntryNotes<'_>,
         outcome: crate::discovery::WireOutcome,
         warned: &mut HashSet<(&'a str, &'a str, &'static str)>,
     ) {
@@ -848,26 +848,19 @@ impl HostRuntime {
                 .or_insert((transport, false))
                 .1 |= notes.transport_compiled;
         }
-        if notes.both_endpoints && warned.insert((owner, dep, "grpc_endpoint")) {
-            tracing::warn!(
-                owner,
-                dep,
-                "gears.{owner}.clients.consumes.{dep}.grpc_endpoint is deprecated: `endpoint` is \
-                 the address of the transport in use; the pair is needed only by a gear that \
-                 consumes `{dep}` over REST and gRPC at once",
-            );
-        }
         let binding = match outcome {
             crate::discovery::WireOutcome::Local => "its local client",
             crate::discovery::WireOutcome::Provided => "the client of its `clients.provides` entry",
             _ => return,
         };
-        if notes.sets_overrides && warned.insert((owner, dep, "in-process")) {
+        if !notes.own_keys.is_empty() && warned.insert((owner, dep, "in-process")) {
             tracing::warn!(
                 owner,
                 dep,
+                ignored = ?notes.own_keys,
                 "gears.{owner}.clients.consumes.{dep}: `{dep}` is in this process and {binding} \
-                 is used; the entry's `transport`, `endpoint` and `grpc_endpoint` have no effect",
+                 is used; the entry's keys have no effect: {}",
+                notes.own_keys.join(", "),
             );
         }
     }
@@ -990,6 +983,8 @@ impl HostRuntime {
         // `(owner, dep, what)` already warned about in this batch: one line
         // per entry, not one per contract.
         let mut warned: HashSet<(&str, &str, &str)> = HashSet::new();
+        // `(owner, dep)` entries that set `endpoint` and `grpc_endpoint`.
+        let mut both_endpoints: HashSet<(&str, &str)> = HashSet::new();
         for reg in regs {
             // The consumer's `clients.consumes.<dep>` entry (if any): the
             // static-endpoint overrides, the transport, the options and the
@@ -1000,10 +995,11 @@ impl HostRuntime {
                 transport,
                 options,
                 mut tuning,
+                own_keys,
             } = ConsumerEntry::read(self.gears_cfg.as_ref(), reg)?;
-            let sets_overrides =
-                transport.is_some() || rest_override.is_some() || grpc_override.is_some();
-            let both_endpoints = rest_override.is_some() && grpc_override.is_some();
+            if rest_override.is_some() && grpc_override.is_some() {
+                both_endpoints.insert((reg.owner_gear, reg.dep_gear));
+            }
             let grpc_ignored_knobs = tuning.grpc_ignored_knobs();
 
             // Thread the process's platform-plane credential onto the tuning so
@@ -1073,12 +1069,11 @@ impl HostRuntime {
             }
             self.note_entry(
                 reg,
-                EntryNotes {
+                &EntryNotes {
                     transport,
                     transport_compiled: transport_compiled
                         .load(std::sync::atomic::Ordering::Relaxed),
-                    sets_overrides,
-                    both_endpoints,
+                    own_keys: &own_keys,
                 },
                 outcome,
                 &mut warned,
@@ -1141,6 +1136,7 @@ impl HostRuntime {
             outcomes.push(outcome);
         }
 
+        warn_deprecated_grpc_endpoints(&both_endpoints, &transports_by_pair);
         self.record_targets(&probes, &resolved_now, resolver, have_directory);
         Ok(outcomes)
     }
@@ -2912,12 +2908,11 @@ impl WiringPlan {
 
 /// What one wiring showed about its consumer entry; see
 /// [`HostRuntime::note_entry`].
-#[derive(Clone, Copy)]
-struct EntryNotes {
+struct EntryNotes<'a> {
     transport: Option<toolkit_contract::wiring::RemoteTransport>,
     transport_compiled: bool,
-    sets_overrides: bool,
-    both_endpoints: bool,
+    /// The keys the entry sets itself; see [`ConsumerEntry::own_keys`].
+    own_keys: &'a [String],
 }
 
 /// `(owner, dep)` client entries that set `transport`: the value, and whether
@@ -2941,6 +2936,10 @@ struct ConsumerEntry {
     options: Option<serde_json::Value>,
     /// Transport knobs over `clients.defaults`.
     tuning: toolkit_contract::wiring::ClientTuning,
+    /// The keys the entry sets itself (not `clients.defaults`), sorted; an
+    /// empty `options` block is left out. What a provider in the process
+    /// makes ineffective.
+    own_keys: Vec<String>,
 }
 
 impl ConsumerEntry {
@@ -2954,13 +2953,43 @@ impl ConsumerEntry {
                 source,
             }
         })?;
+        let own_keys = Self::own_keys(cfg, reg);
         Ok(wiring.map_or_else(Self::default, |mut wiring| Self {
             grpc_override: wiring.grpc_endpoint.take(),
             transport: wiring.transport,
             options: wiring.options.take(),
             rest_override: wiring.endpoint.take(),
             tuning: wiring.tuning,
+            own_keys,
         }))
+    }
+
+    /// The keys of `gears.<owner>.clients.consumes.<dep>` itself, sorted,
+    /// without an empty `options` block. Read after the entry parsed, so the
+    /// shape is known to be valid.
+    fn own_keys(
+        cfg: &dyn crate::config::ConfigProvider,
+        reg: &crate::discovery::ConsumerRegistration,
+    ) -> Vec<String> {
+        let Some(entry) = cfg
+            .get_gear_config(reg.owner_gear)
+            .and_then(|gear| gear.get(crate::clients_config::CLIENTS_KEY))
+            .and_then(|clients| clients.get("consumes"))
+            .and_then(|consumes| consumes.get(reg.dep_gear))
+            .and_then(serde_json::Value::as_object)
+        else {
+            return Vec::new();
+        };
+        let mut keys: Vec<String> = entry
+            .iter()
+            .filter(|(key, value)| {
+                key.as_str() != "options"
+                    || !toolkit_contract::runtime::client_options::options_are_empty(value)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        keys.sort_unstable();
+        keys
     }
 }
 
@@ -2999,6 +3028,31 @@ impl PairTransports {
             });
         }
         Ok(())
+    }
+}
+
+/// `grpc_endpoint` next to `endpoint` is deprecated: `endpoint` is the
+/// address of the transport in use. Not for a gear that wired the dep over
+/// REST and gRPC in this batch, which needs the pair (ADR-0004, "Client
+/// entries").
+fn warn_deprecated_grpc_endpoints(
+    both_endpoints: &HashSet<(&str, &str)>,
+    transports_by_pair: &std::collections::HashMap<(&str, &str), PairTransports>,
+) {
+    for &(owner, dep) in both_endpoints {
+        if transports_by_pair
+            .get(&(owner, dep))
+            .is_some_and(|seen| seen.rest && seen.grpc)
+        {
+            continue;
+        }
+        tracing::warn!(
+            owner,
+            dep,
+            "gears.{owner}.clients.consumes.{dep}.grpc_endpoint is deprecated: `endpoint` is the \
+             address of the transport in use; the pair is needed only by a gear that consumes \
+             `{dep}` over REST and gRPC at once",
+        );
     }
 }
 
