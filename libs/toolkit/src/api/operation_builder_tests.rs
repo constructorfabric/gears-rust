@@ -526,6 +526,26 @@ fn exposed_is_independent_of_auth() {
 }
 
 #[test]
+fn internal_routes_are_the_unexposed_and_the_platform_ones() {
+    let route = |exposed: bool, auth: RouteAuth| {
+        let mut op = OperationBuilder::<Missing, Missing, ()>::get("/tests/v1/r")
+            .authenticated()
+            .handler(test_handler)
+            .json_response(http::StatusCode::OK, "OK");
+        op.spec.exposed = exposed;
+        op.spec.auth = auth;
+        op.spec
+    };
+    assert!(route(false, RouteAuth::Authenticated).is_internal());
+    assert!(route(false, RouteAuth::Anonymous).is_internal());
+    assert!(route(false, RouteAuth::Platform).is_internal());
+    // A platform route is never exposed, even when the flag was set by hand.
+    assert!(route(true, RouteAuth::Platform).is_internal());
+    assert!(!route(true, RouteAuth::Authenticated).is_internal());
+    assert!(!route(true, RouteAuth::Anonymous).is_internal());
+}
+
+#[test]
 #[allow(deprecated)]
 fn deprecated_public_maps_to_anonymous_and_exposed() {
     // The `.public()` shim must set both axes: anonymous (no auth) AND

@@ -626,3 +626,190 @@ mod oop_listener {
         assert!(probe_warning(None, None).is_none());
     }
 }
+
+/// api-gateway's internal listener in Flight Control (ADR-0013, TLS-2b): the
+/// `oop_http` rules under the listener's own config paths, and the `native`
+/// refusal of Flight Control without it.
+mod internal_listener {
+    use toolkit_security::tls::ClientAuth;
+
+    use super::*;
+    use crate::runtime::tls_test_pki::TestPki;
+
+    const NONE: BetweenProcesses = BetweenProcesses::None;
+    const NATIVE: BetweenProcesses = BetweenProcesses::Native;
+    const MESH: BetweenProcesses = BetweenProcesses::Mesh;
+
+    fn check(
+        pki: &TestPki,
+        mode: BetweenProcesses,
+        listen: &str,
+        advertise: &str,
+        explicit: bool,
+        tls: bool,
+    ) -> Result<()> {
+        let server = tls.then(|| pki.server_tls(ClientAuth::Required));
+        check_listener_tls(
+            &API_GATEWAY_INTERNAL_LISTENER,
+            &ListenerTlsCheck {
+                mode,
+                listen_addr: listen.parse().unwrap(),
+                advertise_uri: advertise,
+                advertise_explicit: explicit,
+                tls: server.as_deref(),
+            },
+        )
+    }
+
+    fn refused(result: Result<()>, needle: &str) {
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains(needle), "expected `{needle}` in: {err}");
+    }
+
+    #[test]
+    fn builds_the_server_tls_under_its_own_path() {
+        let pki = TestPki::new();
+        let mut bundles = BTreeMap::new();
+        bundles.insert("internal".to_owned(), pki.server_bundle(true));
+        let context = ClientTlsContext::new(NONE, bundles, None).unwrap();
+        let config: ListenerTlsConfig = serde_json::from_value(
+            serde_json::json!({"bundle": "internal", "client_auth": "required"}),
+        )
+        .unwrap();
+        let path = API_GATEWAY_INTERNAL_LISTENER.tls;
+        let tls = build_listener_tls(path, Some(&config), Some(&context))
+            .unwrap()
+            .unwrap();
+        assert_eq!(tls.client_auth(), ClientAuth::Required);
+        assert!(
+            build_listener_tls(path, None, Some(&context))
+                .unwrap()
+                .is_none()
+        );
+        let unknown: ListenerTlsConfig =
+            serde_json::from_value(serde_json::json!({"bundle": "nope"})).unwrap();
+        refused(
+            build_listener_tls(path, Some(&unknown), Some(&context)).map(drop),
+            "api-gateway.config.internal_tls.bundle: TLS bundle `nope` is not defined",
+        );
+    }
+
+    #[test]
+    fn the_advertise_and_mode_matrix_names_the_internal_settings() {
+        let pki = TestPki::new();
+        // Accepted.
+        for (mode, listen, advertise, explicit, tls) in [
+            (NONE, "0.0.0.0:8443", "http://fc-internal:8443", true, false),
+            (
+                NONE,
+                "0.0.0.0:8443",
+                "https://orders.gears.svc:8443",
+                true,
+                true,
+            ),
+            (
+                NATIVE,
+                "0.0.0.0:8443",
+                "https://orders.gears.svc:8443",
+                true,
+                true,
+            ),
+            (
+                NATIVE,
+                "127.0.0.1:8443",
+                "http://127.0.0.1:8443",
+                false,
+                false,
+            ),
+            (
+                NATIVE,
+                "127.0.0.1:8443",
+                "https://127.0.0.1:8443",
+                false,
+                true,
+            ),
+            (MESH, "0.0.0.0:8443", "http://fc-internal:8443", true, false),
+        ] {
+            check(&pki, mode, listen, advertise, explicit, tls)
+                .unwrap_or_else(|e| panic!("{mode} {listen} {advertise}: {e:#}"));
+        }
+        // Refused.
+        refused(
+            check(
+                &pki,
+                NONE,
+                "127.0.0.1:8443",
+                "http://127.0.0.1:8443",
+                true,
+                true,
+            ),
+            "api-gateway.config.internal_advertise_uri: `http://127.0.0.1:8443` is not https",
+        );
+        refused(
+            check(
+                &pki,
+                NATIVE,
+                "0.0.0.0:8443",
+                "https://fc-internal:8443",
+                true,
+                false,
+            ),
+            "api-gateway.config.internal_tls: `tls.between_processes: native` requires TLS",
+        );
+        refused(
+            check(
+                &pki,
+                NATIVE,
+                "127.0.0.1:8443",
+                "http://localhost:8443",
+                true,
+                false,
+            ),
+            "only a loopback IP literal may be advertised without TLS",
+        );
+        refused(
+            check(
+                &pki,
+                NATIVE,
+                "0.0.0.0:8443",
+                "https://0.0.0.0:8443",
+                false,
+                true,
+            ),
+            "api-gateway.config.internal_advertise_uri: must be set",
+        );
+        refused(
+            check(
+                &pki,
+                NATIVE,
+                "0.0.0.0:8443",
+                "https://other.gears.svc:8443",
+                true,
+                true,
+            ),
+            "matches no SAN",
+        );
+        refused(
+            check(
+                &pki,
+                MESH,
+                "0.0.0.0:8443",
+                "https://orders.gears.svc:8443",
+                true,
+                true,
+            ),
+            "api-gateway.config.internal_tls: must not be set under `tls.between_processes: mesh`",
+        );
+    }
+
+    #[test]
+    fn native_refuses_flight_control_without_its_internal_listener() {
+        refused(
+            check_internal_listener_configured(NATIVE, false),
+            "api-gateway.config.internal_bind_addr: `tls.between_processes: native` requires",
+        );
+        check_internal_listener_configured(NATIVE, true).unwrap();
+        check_internal_listener_configured(NONE, false).unwrap();
+        check_internal_listener_configured(MESH, false).unwrap();
+    }
+}

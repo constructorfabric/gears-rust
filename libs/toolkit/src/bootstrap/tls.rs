@@ -447,6 +447,104 @@ pub(crate) fn load_process_tls(config: &AppConfig) -> Result<ProcessTls> {
     Ok(tls)
 }
 
+/// The config paths of an inter-process listener's settings, named in
+/// start-up errors (for example `api-gateway.config.internal_tls`).
+#[derive(Debug, Clone, Copy)]
+pub struct ListenerSettingPaths {
+    /// The listener's `tls` block.
+    pub tls: &'static str,
+    /// The listener's advertised URI.
+    pub advertise_uri: &'static str,
+    /// The listener's bind address.
+    pub listen_addr: &'static str,
+}
+
+/// The config paths of api-gateway's internal listener in Flight Control
+/// (ADR-0013, "Flight Control internal listener").
+pub const API_GATEWAY_INTERNAL_LISTENER: ListenerSettingPaths = ListenerSettingPaths {
+    tls: "api-gateway.config.internal_tls",
+    advertise_uri: "api-gateway.config.internal_advertise_uri",
+    listen_addr: "api-gateway.config.internal_bind_addr",
+};
+
+/// What [`check_listener_tls`] checks: an inter-process listener other than
+/// `oop_http`, such as api-gateway's internal listener.
+#[derive(Debug)]
+pub struct ListenerTlsCheck<'a> {
+    /// The inter-process protection mode.
+    pub mode: BetweenProcesses,
+    /// The address the listener binds.
+    pub listen_addr: SocketAddr,
+    /// The advertised URI: explicit, or derived from the bind.
+    pub advertise_uri: &'a str,
+    /// Whether `advertise_uri` was configured rather than derived.
+    pub advertise_explicit: bool,
+    /// The listener's server TLS.
+    pub tls: Option<&'a ServerTls>,
+}
+
+/// The server TLS of an inter-process listener's `tls` block (`setting` is
+/// its config path), from the process bundles in `context`; `None` without
+/// a `tls` block. Built as for `oop_http.tls`.
+///
+/// # Errors
+/// The bundle is not defined, has no identity, has no `ca` for
+/// `client_auth: optional | required`, or the provider cannot build the
+/// server config. The message names `setting`.
+pub fn build_listener_tls(
+    setting: &str,
+    tls: Option<&ListenerTlsConfig>,
+    context: Option<&ClientTlsContext>,
+) -> Result<Option<Arc<ServerTls>>> {
+    listener_tls(setting, tls, context)
+}
+
+/// The listener-side rules of ADR-0013 that apply to `oop_http`, for another
+/// inter-process listener: the `https` advertise rules, and under `native`
+/// TLS on a non-loopback bind and an explicit advertised host that a SAN of
+/// the leaf names; under `mesh` no TLS on a non-loopback bind.
+///
+/// # Errors
+/// The first rule broken, naming the config path from `paths`.
+pub fn check_listener_tls(
+    paths: &ListenerSettingPaths,
+    check: &ListenerTlsCheck<'_>,
+) -> Result<()> {
+    check_listener(
+        &ListenerSettings {
+            tls: paths.tls,
+            advertise_uri: paths.advertise_uri,
+            listen_addr: paths.listen_addr,
+        },
+        &OopListenerCheck {
+            mode: check.mode,
+            listen_addr: check.listen_addr,
+            advertise_uri: check.advertise_uri,
+            advertise_explicit: check.advertise_explicit,
+            tls: check.tls,
+        },
+    )
+}
+
+/// Under `native`, Flight Control's REST host must serve the routes other
+/// processes call on its internal listener (ADR-0013 "Modes"): the edge
+/// listener is outside ADR-0013 and may stay plaintext, so without the
+/// internal listener those calls would not be encrypted.
+///
+/// # Errors
+/// The mode is `native` and the internal listener is not configured.
+pub fn check_internal_listener_configured(mode: BetweenProcesses, configured: bool) -> Result<()> {
+    if mode == BetweenProcesses::Native && !configured {
+        anyhow::bail!(
+            "{}: `tls.between_processes: native` requires Flight Control's internal listener: \
+             the routes other processes call are served there with TLS, while the edge \
+             listener (bind_addr) is outside the inter-process checks",
+            API_GATEWAY_INTERNAL_LISTENER.listen_addr
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[path = "tls_tests.rs"]
