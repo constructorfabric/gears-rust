@@ -133,12 +133,7 @@ data:
           max_field_length: 100
 
       static-credstore-plugin:
-        config:
-          secrets:
-            - key: "azure-openai-key"
-              value: "${AZURE_OPENAI_API_KEY}"
-            - key: "vllm-local-key"
-              value: "local-dev-key"
+        config: {}   # values are written through the credstore API
 
       file-parser:
         config:

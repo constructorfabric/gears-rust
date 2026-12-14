@@ -5,17 +5,21 @@ gdl_version = "1.0"
 # Gearbox product metadata for the credstore gear.
 #
 # Projected from #[toolkit::gear]: id, runtime_caps (db, rest, stateful),
-# colocated_deps (authz-resolver, tenant-resolver, types-registry)
-# and the lifecycle clause.
+# colocated_deps (tenant-resolver), the consumed contracts (authz-resolver,
+# types-registry) and the lifecycle clause.
 
 
 AUTHZ_SDK = cargo(crate_name = "cf-gears-authz-resolver-sdk", lib = "authz_resolver_sdk", path = "../../system/authz-resolver/authz-resolver-sdk", features = ["rest-client"])
+TR_SDK = cargo(crate_name = "cf-gears-types-registry-sdk", lib = "types_registry_sdk", path = "../../system/types-registry/types-registry-sdk", features = ["rest-client"])
 
 gear(
-    deps = ["tenant-resolver", "types-registry"],
-    # The authorization resolver is consumed, not linked: local when co-located,
-    # REST with the platform token otherwise.
-    consumes = [consume(contract = "AuthZResolverApi", rust = "authz_resolver_sdk::AuthZResolverApi", sdk = AUTHZ_SDK)],
+    deps = ["tenant-resolver"],
+    # The authorization resolver and the types registry are consumed, not
+    # linked: local when co-located, REST with the platform token otherwise.
+    consumes = [
+        consume(contract = "AuthZResolverApi", rust = "authz_resolver_sdk::AuthZResolverApi", sdk = AUTHZ_SDK),
+        consume(contract = "PlatformTypesRegistryApi", rust = "types_registry_sdk::PlatformTypesRegistryApi", sdk = TR_SDK),
+    ],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/credstore/credstore"),
     maturity = "preview",
     implementation = "in-progress",
@@ -42,7 +46,7 @@ gear(
     # under and this gear selects by. Declared, and checked against the sdk: the
     # spec must be a `PluginV1` type it declares, the trait a `pub trait` in it.
     extension_points = [
-        extension_point("cf.core.credstore.plugin.v1~", trait = "CredStorePluginClientV1"),
+        extension_point("cf.core.credstore.plugin.v2~", trait = "CredStorePluginClientV2"),
     ],
 
     # Deliberately empty rather than absent: `test-support` pulls an

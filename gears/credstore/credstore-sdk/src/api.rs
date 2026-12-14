@@ -1,152 +1,185 @@
-//! Consumer contract for tenant-scoped credential operations.
+// Updated: 2026-10-06 by Constructor Tech
+//! Consumer contract for tenant-scoped credential operations (ADR-0004,
+//! "Read actions follow the projection"; ADR-0007 for writes).
 //!
-//! Defines anti-enumerating reads and explicit optimistic-concurrency semantics
-//! for create, update, and delete operations.
+//! Defines anti-enumerating reads over one item shape — the record
+//! ([`crate::models::Credential`]) and its value ([`crate::models::Secret`]),
+//! served by a separate method — and explicit optimistic-concurrency
+//! preconditions on every write.
 
+use crate::models::{
+    Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition, Secret,
+    SecretListItem, SecretRef, TenantId, Validator, WritePrecondition,
+};
 use async_trait::async_trait;
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::SecurityContext;
 
-use crate::error::CredStoreError;
-use crate::models::{
-    GetSecretResponse, SecretRef, SecretValue, SharingMode, WriteOptions, WritePrecondition,
-};
-
 /// Consumer-facing API trait for credential storage operations.
+///
+/// Every fallible method returns [`CanonicalError`]; for typed dispatch,
+/// project it with [`CredStoreError`](crate::CredStoreError)
+/// (`.map_err(CredStoreError::from)`). Reason and field codes are in
+/// [`crate::reason`] and [`crate::field`]. There is no `create`: `put` under
+/// [`PutPrecondition::CreateOnly`] is create.
 #[async_trait]
-pub trait CredStoreClientV1: Send + Sync {
-    /// Retrieves a secret by reference, applying hierarchical resolution.
+pub trait CredStoreClientV2: Send + Sync {
+    /// Returns the credential record resolved for `key` through the tenant
+    /// hierarchy, without its value (see [`Self::get_secret`]). `Ok(None)`
+    /// means nothing the caller may see, including a record the PDP
+    /// constraints exclude. Requires `read`.
     ///
-    /// Returns `Ok(Some(_))` with the value and metadata when an accessible
-    /// secret is found, `Ok(None)` when none exists or is inaccessible (a
-    /// single 404 surface that prevents enumeration), and
-    /// `Err(AccessDenied)` only when the caller lacks read permission.
-    async fn get(
+    /// # Errors
+    ///
+    /// Projected by [`crate::CredStoreError`]:
+    /// * `PermissionDenied` — `read` is denied, whether or not the record exists.
+    /// * `ServiceUnavailable`, `Internal` — a dependency is unreachable or failed.
+    async fn get_record(
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-    ) -> Result<Option<GetSecretResponse>, CredStoreError>;
+    ) -> Result<Option<Credential>, CanonicalError>;
 
-    /// Updates an existing secret with default [`WriteOptions`]: the type is
-    /// preserved and so is the expiry
-    /// ([`ExpiryWrite::Preserve`](crate::ExpiryWrite::Preserve)), so a value
-    /// rotation never strips an existing expiry. Use [`Self::put_opts`] to set
-    /// or clear it explicitly.
+    /// Returns the secret value resolved for `key`. A winning record without
+    /// a value is `Ok(None)`, the same as a missing one; an expired winner is
+    /// an error, never a fall-through to an ancestor. Requires `read_secret`.
     ///
-    /// # Concurrency
+    /// # Errors
     ///
-    /// Every write names its concurrency stance — `precondition` is required,
-    /// there is no unconditional overwrite:
+    /// Projected by [`crate::CredStoreError`]:
+    /// * `PermissionDenied` — `read_secret` is denied, whether or not the record exists.
+    /// * `FailedPrecondition` (`SECRET_EXPIRED`) — the winning record is past `expires_at`.
+    /// * `ServiceUnavailable`, `Internal` — a dependency is unreachable or failed.
+    async fn get_secret(
+        &self,
+        ctx: &SecurityContext,
+        key: &SecretRef,
+    ) -> Result<Option<Secret>, CanonicalError>;
+
+    /// Like [`Self::get_secret`], but the value is served only when the row
+    /// it comes from belongs to `bound` or to a tenant below `bound` in the
+    /// caller's chain. The answer never names a tenant. In-process only: it
+    /// has no REST counterpart. Requires `read_secret`.
     ///
-    /// * Read-modify-write callers (must not overwrite a concurrent update)
-    ///   pass [`WritePrecondition::Matches`] with the `(id, version)` from the
-    ///   [`GetSecretResponse`] they derived the new value from — the
-    ///   in-process `If-Match` — and handle [`CredStoreError::Conflict`] by
-    ///   re-reading. The generation-bound validator also closes the ABA hole
-    ///   (a validator from a deleted-and-recreated secret never matches).
-    /// * Blind create-or-replace flows (rotation / provisioning controllers
-    ///   that own their references, where the new value is not derived from
-    ///   the stored one) pass [`WritePrecondition::Exists`] — an explicit
-    ///   last-writer-wins overwrite, `create` + retry when the secret may not
-    ///   exist yet. `Exists` is also the healing path for a fence-poisoned
-    ///   reference (ADR-0003): its `GET` fails closed with `Ok(None)`, so no
-    ///   version validator can be obtained.
+    /// # Errors
     ///
-    /// A `put` never creates: the target must exist, and a missing target
-    /// fails the precondition with [`CredStoreError::Conflict`] regardless of
-    /// the variant. Use [`Self::create`] for the create path (the only
-    /// preconditionless write).
+    /// Projected by [`crate::CredStoreError`]:
+    /// * `PermissionDenied`: `read_secret` is denied, whatever `bound` is.
+    /// * `InvalidArgument` (`BOUND_NOT_ON_CHAIN`): `bound` is not on the caller's
+    ///   chain as the caller sees it (isolation barriers respected).
+    /// * `FailedPrecondition` (`OWNER_ABOVE_BOUND`): a value exists, but its row
+    ///   belongs to a tenant above `bound`; the value is not read.
+    /// * `FailedPrecondition` (`SECRET_EXPIRED`): the winning record is within
+    ///   the bound and past `expires_at`.
+    /// * `ServiceUnavailable`, `Internal`: a dependency is unreachable or failed.
+    async fn get_secret_within(
+        &self,
+        ctx: &SecurityContext,
+        key: &SecretRef,
+        bound: TenantId,
+    ) -> Result<Option<Secret>, CanonicalError>;
+
+    /// Creates or replaces the whole credential, record and value together.
+    /// [`PutPrecondition::CreateOnly`] only creates; [`PutPrecondition::Exists`]
+    /// and [`PutPrecondition::Matches`] only replace. A replace overwrites
+    /// every field, so `expires_at: None` clears the expiry; use
+    /// [`Self::patch`] to change some fields only. Requires `write`, plus
+    /// `write_secret` when the value is set or removed.
+    ///
+    /// # Errors
+    ///
+    /// Projected by [`crate::CredStoreError`]:
+    /// * `AlreadyExists` — `CreateOnly` over an existing own record.
+    /// * `Aborted` — the precondition does not hold, or the type conflicts.
+    /// * `InvalidArgument` — the write violates a type trait or lacks a required field.
+    /// * `PermissionDenied` — a required action is denied.
+    /// * `ServiceUnavailable`, `Internal` — a dependency is unreachable or failed.
     async fn put(
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-        value: SecretValue,
-        sharing: SharingMode,
-        precondition: WritePrecondition,
-    ) -> Result<(), CredStoreError> {
-        self.put_opts(
-            ctx,
-            key,
-            value,
-            sharing,
-            precondition,
-            WriteOptions::default(),
-        )
-        .await
-    }
+        write: CredentialWrite,
+        precondition: PutPrecondition,
+    ) -> Result<PutOutcome, CanonicalError>;
 
-    /// Updates an existing secret with explicit [`WriteOptions`] (secret type,
-    /// expiry). The type is immutable: an `opts.secret_type` differing from
-    /// the existing secret's type is rejected. A failed `precondition` yields
-    /// [`CredStoreError::Conflict`] — see [`Self::put`] for the concurrency
-    /// contract.
+    /// Applies a partial change with JSON Merge Patch semantics: a present
+    /// field is applied as [`Self::put`] would apply it, an absent one is
+    /// kept. Never creates. Requires `write` for metadata fields and
+    /// `write_secret` for `secret`.
     ///
-    /// The default implementation reports the operation as unsupported so
-    /// value-store test doubles that only override [`Self::get`] stay valid;
-    /// real gear clients override it.
-    async fn put_opts(
-        &self,
-        ctx: &SecurityContext,
-        key: &SecretRef,
-        value: SecretValue,
-        sharing: SharingMode,
-        precondition: WritePrecondition,
-        opts: WriteOptions,
-    ) -> Result<(), CredStoreError> {
-        let _ = (ctx, key, value, sharing, precondition, opts);
-        Err(CredStoreError::internal(
-            "put_opts is not supported by this CredStoreClientV1 implementation",
-        ))
-    }
-
-    /// Creates a secret, failing with [`CredStoreError::Conflict`] if one of the
-    /// same sharing class already exists (create-only — the 409 path behind the
-    /// REST `POST`, and the only write without a precondition). Use
-    /// [`Self::put`] to update an existing secret.
-    async fn create(
-        &self,
-        ctx: &SecurityContext,
-        key: &SecretRef,
-        value: SecretValue,
-        sharing: SharingMode,
-    ) -> Result<(), CredStoreError> {
-        self.create_opts(ctx, key, value, sharing, WriteOptions::default())
-            .await
-    }
-
-    /// Create-only variant of [`Self::put_opts`]. See it for the default
-    /// implementation contract.
-    async fn create_opts(
-        &self,
-        ctx: &SecurityContext,
-        key: &SecretRef,
-        value: SecretValue,
-        sharing: SharingMode,
-        opts: WriteOptions,
-    ) -> Result<(), CredStoreError> {
-        let _ = (ctx, key, value, sharing, opts);
-        Err(CredStoreError::internal(
-            "create_opts is not supported by this CredStoreClientV1 implementation",
-        ))
-    }
-
-    /// Deletes a secret, guarded by a required optimistic-concurrency
-    /// [`WritePrecondition`] (the in-process equivalent of a REST `If-Match`
-    /// delete; [`WritePrecondition::Exists`] is the explicit
-    /// delete-whatever-is-there form). A failed precondition yields
-    /// [`CredStoreError::Conflict`].
+    /// # Errors
     ///
-    /// The default implementation reports the operation as unsupported so
-    /// value-store test doubles that only override [`Self::get`] stay valid;
-    /// real gear clients override it.
+    /// Projected by [`crate::CredStoreError`]:
+    /// * `NotFound` — the caller holds no own record under `key`.
+    /// * `Aborted` — the `Matches` validator no longer holds, or the patch changes the type.
+    /// * `InvalidArgument` — an empty patch or a violated type trait.
+    /// * `FailedPrecondition` (`UNSUPPORTED_TRANSITION`) — an unsupported `sharing` change.
+    /// * `PermissionDenied` — a required action is denied.
+    /// * `ServiceUnavailable`, `Internal` — a dependency is unreachable or failed.
+    async fn patch(
+        &self,
+        ctx: &SecurityContext,
+        key: &SecretRef,
+        patch: CredentialPatch,
+        precondition: WritePrecondition,
+    ) -> Result<Validator, CanonicalError>;
+
+    /// Deletes the caller's own record and its value, and frees the
+    /// reference at once. Requires `delete`.
+    ///
+    /// # Errors
+    ///
+    /// Projected by [`crate::CredStoreError`]:
+    /// * `NotFound` — the caller holds no own record under `key`.
+    /// * `Aborted` — the `Matches` validator no longer holds.
+    /// * `PermissionDenied` — `delete` is denied.
+    /// * `ServiceUnavailable`, `Internal` — a dependency is unreachable or failed.
     async fn delete(
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
         precondition: WritePrecondition,
-    ) -> Result<(), CredStoreError> {
-        let _ = (ctx, key, precondition);
-        Err(CredStoreError::internal(
-            "delete is not supported by this CredStoreClientV1 implementation",
-        ))
-    }
+    ) -> Result<(), CanonicalError>;
+
+    /// Lists the credentials visible to the caller's tenant, walking up its
+    /// ancestor chain only: one item per reference, reduced as
+    /// [`Self::get_record`] would. Metadata only; the secrets of the
+    /// collection are read by [`Self::list_secrets`]. Requires `list`.
+    ///
+    /// # Errors
+    ///
+    /// Projected by [`crate::CredStoreError`]:
+    /// * `PermissionDenied`: `list` is denied, even when no record exists.
+    /// * `InvalidArgument`: an unsupported filter, order, selection, limit or
+    ///   cursor; a `$select` naming `secret` is `INVALID_SELECT`.
+    /// * `ServiceUnavailable`, `Internal`: a dependency is unreachable or failed.
+    async fn list(
+        &self,
+        ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<Credential>, CanonicalError>;
+
+    /// Reads the secrets of the collection: one item per reference visible to
+    /// the caller's tenant (same walk and reduction as [`Self::list`]), each
+    /// carrying its value with the reference, type and expiry, and nothing
+    /// administrative. Items whose value the caller may not read are omitted.
+    /// Requires `read_secret` alone. `$select` is optional and, when given,
+    /// may name only `reference`, `type`, `expires_at` and `secret`; it does
+    /// not change the shape of the SDK item (the REST layer uses it to
+    /// project the response).
+    ///
+    /// # Errors
+    ///
+    /// Projected by [`crate::CredStoreError`]:
+    /// * `PermissionDenied`: `read_secret` is denied, even when no record exists.
+    /// * `InvalidArgument`: an unsupported filter, order, limit or cursor, or
+    ///   a `$select` naming a field other than `reference`, `type`,
+    ///   `expires_at` and `secret` (`SECRET_SELECT_FIELDS`).
+    /// * `ServiceUnavailable`, `Internal`: a dependency is unreachable or failed.
+    async fn list_secrets(
+        &self,
+        ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<SecretListItem>, CanonicalError>;
 }

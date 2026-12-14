@@ -2,7 +2,7 @@ use crate::domain::plugin::credentials::{
     CLIENT_ID_REF_KEY, CLIENT_SECRET_REF_KEY, PRIVATE_KEY_REF_KEY, PrivateKeyJwtConfig, SigningAlg,
     credstore_error_kind, parse_credential_ref,
 };
-use credstore_sdk::CredStoreClientV1;
+use credstore_sdk::CredStoreClientV2;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -254,7 +254,7 @@ fn hash_config(config: &HashMap<String, String>) -> u64 {
 /// Auth plugin implementing the OAuth2 Client Credentials flow, one instance
 /// per client authentication method.
 pub struct OAuth2ClientCredAuthPlugin {
-    credstore: Arc<dyn CredStoreClientV1>,
+    credstore: Arc<dyn CredStoreClientV2>,
     auth_method: ClientAuthMethod,
     http_config: Option<toolkit_http::HttpClientConfig>,
     cache: TtlCache<String, CachedToken>,
@@ -265,7 +265,7 @@ impl OAuth2ClientCredAuthPlugin {
     /// Create the plugin with a token cache of the given TTL and capacity.
     #[must_use]
     pub fn new(
-        credstore: Arc<dyn CredStoreClientV1>,
+        credstore: Arc<dyn CredStoreClientV2>,
         auth_method: ClientAuthMethod,
         cache_ttl: Duration,
         cache_capacity: usize,
@@ -489,7 +489,7 @@ mod tests {
     use toolkit_security::SecurityContext;
     use uuid::Uuid;
 
-    use credstore_sdk::CredStoreClientV1;
+    use credstore_sdk::CredStoreClientV2;
 
     use crate::domain::plugin::{AuthContext, AuthPlugin, PluginError};
     use crate::domain::test_support::MockCredStoreClient;
@@ -537,7 +537,7 @@ mod tests {
         AuthContext::new(config, test_security_context())
     }
 
-    fn make_plugin(credstore: Arc<dyn CredStoreClientV1>) -> OAuth2ClientCredAuthPlugin {
+    fn make_plugin(credstore: Arc<dyn CredStoreClientV2>) -> OAuth2ClientCredAuthPlugin {
         OAuth2ClientCredAuthPlugin::new(
             credstore,
             ClientAuthMethod::Form,
@@ -706,8 +706,8 @@ mod tests {
         let server = MockServer::start();
         let plugin = make_plugin(Arc::new(crate::domain::test_support::ErroringCredStore(
             || {
-                credstore_sdk::CredStoreError::Internal(
-                    "store failed reading test-client-id".into(),
+                crate::domain::test_support::cs_error::internal(
+                    "store failed reading test-client-id",
                 )
             },
         )));
@@ -731,7 +731,7 @@ mod tests {
     async fn an_inaccessible_secret_is_not_found() {
         let server = MockServer::start();
         let plugin = make_plugin(Arc::new(crate::domain::test_support::ErroringCredStore(
-            || credstore_sdk::CredStoreError::AccessDenied,
+            crate::domain::test_support::cs_error::permission_denied,
         )));
         let mut ctx = make_auth_ctx(make_config(&server));
 
@@ -1630,7 +1630,7 @@ mod tests {
         ])
     }
 
-    fn make_pk_plugin(credstore: Arc<dyn CredStoreClientV1>) -> OAuth2ClientCredAuthPlugin {
+    fn make_pk_plugin(credstore: Arc<dyn CredStoreClientV2>) -> OAuth2ClientCredAuthPlugin {
         OAuth2ClientCredAuthPlugin::new(
             credstore,
             ClientAuthMethod::PrivateKeyJwt,

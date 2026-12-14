@@ -16,7 +16,7 @@ pub(crate) mod request_id_transform;
 /// Guard plugin that requires configured headers on the request.
 pub(crate) mod required_headers_guard;
 
-use credstore_sdk::{CredStoreClientV1, SecretRef, SecretValue};
+use credstore_sdk::{CredStoreClientV2, CredStoreError, SecretRef, SecretValue};
 use toolkit_security::SecurityContext;
 
 use crate::domain::plugin::PluginError;
@@ -32,15 +32,15 @@ pub(crate) use registry::TransformPluginRegistry;
 /// Each names the key only, never the reference or the store's own text,
 /// which may quote it (F0008).
 pub(crate) async fn read_credential(
-    credstore: &dyn CredStoreClientV1,
+    credstore: &dyn CredStoreClientV2,
     security_context: &SecurityContext,
     key: &'static str,
     secret_ref: &SecretRef,
 ) -> Result<SecretValue, PluginError> {
     let response = credstore
-        .get(security_context, secret_ref)
+        .get_secret(security_context, secret_ref)
         .await
-        .map_err(|e| credstore_read_error(key, &e))?
+        .map_err(|e| credstore_read_error(key, &CredStoreError::from(e)))?
         .ok_or_else(|| secret_missing(key))?;
-    Ok(response.value)
+    Ok(response.secret)
 }

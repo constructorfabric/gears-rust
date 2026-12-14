@@ -1,28 +1,34 @@
+// Updated: 2026-10-06 by Constructor Tech
 //! `ToolKit` gear registration for the static credential backend.
 //!
-//! Loads and validates configuration, registers its GTS plugin instance, and
-//! publishes a scoped `CredStorePluginClientV1` through `ClientHub`.
+//! The runtime publishes the GTS plugin instance built from the configuration
+//! before `init`; `init` loads and validates configuration and binds a scoped
+//! `CredStorePluginClientV2` to the admitted instance through `ClientHub`.
 
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use credstore_sdk::{CredStorePluginClientV1, CredStorePluginSpecV1};
+use credstore_sdk::{CredStorePluginClientV2, CredStorePluginSpecV2};
 use toolkit::Gear;
-use toolkit::client_hub::ClientScope;
 use toolkit::context::GearCtx;
 use toolkit::gts::PluginV1;
-use tracing::info;
-use types_registry_sdk::{RegisterResult, TypesRegistryClient};
+use toolkit::gts_publication::GtsPublicationInputs;
+use toolkit::plugins::bind_plugin_instances;
+use tracing::{info, warn};
+use types_registry_sdk::GtsId;
 
 use crate::config::StaticCredStorePluginConfig;
 use crate::domain::Service;
+
+/// The GTS segment of this plugin's instance.
+const INSTANCE_SEGMENT: &str = "cf.core._.static_credstore.v1";
 
 /// Static credstore plugin gear.
 ///
 /// Serves pre-configured secrets from YAML configuration for development and testing.
 #[toolkit::gear(
     name = "static-credstore-plugin",
-    deps = [types_registry]
+    gts_publication(entities = Self::plugin_instance),
 )]
 pub struct StaticCredStorePlugin {
     service: OnceLock<Arc<Service>>,
@@ -36,6 +42,21 @@ impl Default for StaticCredStorePlugin {
     }
 }
 
+impl StaticCredStorePlugin {
+    /// The publication's config-only documents: the plugin instance.
+    fn plugin_instance(
+        inputs: &GtsPublicationInputs<'_>,
+    ) -> anyhow::Result<Vec<(GtsId, serde_json::Value)>> {
+        let cfg: StaticCredStorePluginConfig = inputs.config_expanded_or_default()?;
+        let (id, document) = PluginV1::<CredStorePluginSpecV2>::build_registration(
+            INSTANCE_SEGMENT,
+            cfg.vendor,
+            cfg.priority,
+        )?;
+        Ok(vec![(GtsId::try_new(id.as_ref())?, document)])
+    }
+}
+
 #[async_trait]
 impl Gear for StaticCredStorePlugin {
     async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
@@ -45,36 +66,34 @@ impl Gear for StaticCredStorePlugin {
         info!(
             vendor = %cfg.vendor,
             priority = cfg.priority,
-            secret_count = cfg.secrets.len(),
             "Loaded plugin configuration"
         );
 
-        // Create service from config (validate early, before registration).
+        warn!(
+            "static credstore plugin is a non-durable in-memory value store for development \
+             and tests only: stored values do not survive a restart; do not use it in production"
+        );
+
+        // Create service from config (validate early, before binding).
         let service = Arc::new(Service::from_config(&cfg)?);
 
-        // Build registration payload and instance id for this plugin.
-        let (instance_id, instance_json) = PluginV1::<CredStorePluginSpecV1>::build_registration(
-            "cf.core._.static_credstore.v1",
-            cfg.vendor.clone(),
-            cfg.priority,
-        )?;
-
-        // Publish to types-registry.
-        let registry = ctx.client_hub().get::<dyn TypesRegistryClient>()?;
-        let results = registry.register(vec![instance_json]).await?;
-        RegisterResult::ensure_all_ok(&results)?;
-
-        // All fallible steps done — commit service to shared state
+        // All fallible steps done: commit service to shared state.
         self.service
-            .set(service.clone())
+            .set(Arc::clone(&service))
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
 
-        // Register scoped client in ClientHub
-        let api: Arc<dyn CredStorePluginClientV1> = service;
-        ctx.client_hub()
-            .register_scoped::<dyn CredStorePluginClientV1>(ClientScope::gts_id(&instance_id), api);
-
-        info!(instance_id = %instance_id);
-        Ok(())
+        // The instance was admitted before `init`: bind the scoped client to
+        // it, as the admitted manifest lists it.
+        let api: Arc<dyn CredStorePluginClientV2> = service;
+        bind_plugin_instances::<CredStorePluginSpecV2, _>(
+            &ctx.client_hub(),
+            ctx.gts_publication_manifest()?.documents(),
+            &api,
+        )
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "gear_tests.rs"]
+mod gear_tests;
