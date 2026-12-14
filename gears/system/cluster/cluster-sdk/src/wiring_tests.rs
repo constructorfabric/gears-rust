@@ -255,7 +255,7 @@ async fn cluster_addressing_uses_the_sdk_owners_static_grpc_endpoint() {
             .get::<DependencyChecker>()
             .expect("host publishes a dependency checker");
 
-        tokio::time::timeout(HOST_LIFECYCLE_TIMEOUT, host.run_gear_phases())
+        tokio::time::timeout(HOST_LIFECYCLE_TIMEOUT, Box::pin(host.run_gear_phases()))
             .await
             .expect("the host lifecycle completes within the timeout")
             .expect("the host lifecycle completes successfully");
@@ -318,7 +318,7 @@ async fn host_wiring_builds_a_client_from_the_static_grpc_endpoint() {
             .expect("host publishes a dependency checker");
 
         temp_env::async_with_vars([(POD_NAMESPACE_ENV, None::<&str>)], async {
-            tokio::time::timeout(HOST_LIFECYCLE_TIMEOUT, host.run_gear_phases())
+            tokio::time::timeout(HOST_LIFECYCLE_TIMEOUT, Box::pin(host.run_gear_phases()))
                 .await
                 .expect("the host lifecycle completes within the timeout")
                 .expect("the host lifecycle completes successfully");
@@ -391,7 +391,7 @@ async fn host_directory_path_gates_readiness_until_cluster_registers() {
         .expect("host publishes a dependency checker");
 
     temp_env::async_with_vars([(POD_NAMESPACE_ENV, None::<&str>)], async {
-        let lifecycle = tokio::spawn(host.run_gear_phases());
+        let lifecycle = tokio::spawn(Box::pin(host.run_gear_phases()));
         tokio::time::timeout(DEADLINE, wired.notified())
             .await
             .expect("the host wires consumers");
