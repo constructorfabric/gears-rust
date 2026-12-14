@@ -186,6 +186,16 @@ where
     addr
 }
 
+/// How the test builds its client.
+#[derive(Clone, Copy)]
+enum Build {
+    /// `connect_lazy`, as wiring does: tonic's endpoint timeout is set too.
+    ConnectLazy,
+    /// `new` over a bare tonic channel with no endpoint timeout, so only the
+    /// client's own deadline layer can end a header stall.
+    BareChannel,
+}
+
 fn config(addr: SocketAddr) -> (ClientConfig, Arc<CircuitBreaker>) {
     let breaker = Arc::new(
         CircuitBreaker::new(
@@ -202,9 +212,18 @@ fn config(addr: SocketAddr) -> (ClientConfig, Arc<CircuitBreaker>) {
     (config, breaker)
 }
 
-fn client(addr: SocketAddr) -> (PaymentApiGrpcClient, Arc<CircuitBreaker>) {
+fn client(addr: SocketAddr, build: Build) -> (PaymentApiGrpcClient, Arc<CircuitBreaker>) {
     let (config, breaker) = config(addr);
-    (PaymentApiGrpcClient::connect_lazy(config).unwrap(), breaker)
+    let client = match build {
+        Build::ConnectLazy => PaymentApiGrpcClient::connect_lazy(config).unwrap(),
+        Build::BareChannel => {
+            let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+                .unwrap()
+                .connect_lazy();
+            PaymentApiGrpcClient::new(channel, config)
+        }
+    };
+    (client, breaker)
 }
 
 /// Charge, and return the error with the time the call took.
@@ -232,7 +251,9 @@ async fn a_server_that_withholds_the_headers_times_out_and_is_counted() {
         delay: Duration::from_secs(30),
     }))
     .await;
-    let (client, breaker) = client(addr);
+    // A bare channel: without the client's deadline layer nothing would end
+    // the wait, and the call would hang.
+    let (client, breaker) = client(addr, Build::BareChannel);
 
     let (err, took) = charge(&client).await;
 
@@ -251,7 +272,7 @@ async fn a_server_that_stalls_the_message_after_the_headers_times_out() {
         delay: Duration::ZERO,
     })))
     .await;
-    let (client, _breaker) = client(addr);
+    let (client, _breaker) = client(addr, Build::ConnectLazy);
 
     let (err, took) = charge(&client).await;
 
@@ -382,7 +403,7 @@ async fn a_stream_open_without_headers_times_out() {
     }))
     .await;
     for open in [Open::Immediate, Open::Fallible] {
-        let (client, _breaker) = client(addr);
+        let (client, _breaker) = client(addr, Build::BareChannel);
 
         let (first, took) = first_item(&client, open).await;
 
@@ -399,7 +420,7 @@ async fn items_of_an_open_stream_are_not_bounded() {
     }))
     .await;
     for open in [Open::Immediate, Open::Fallible] {
-        let (client, _breaker) = client(addr);
+        let (client, _breaker) = client(addr, Build::ConnectLazy);
 
         let (first, took) = first_item(&client, open).await;
 
@@ -415,7 +436,7 @@ async fn an_open_stream_outlives_its_client() {
     }))
     .await;
     for open in [Open::Immediate, Open::Fallible] {
-        let (client, _breaker) = client(addr);
+        let (client, _breaker) = client(addr, Build::ConnectLazy);
         let ctx = SecurityContext::anonymous();
         let filter = ListPaymentsFilter::default();
         let mut items = match open {
