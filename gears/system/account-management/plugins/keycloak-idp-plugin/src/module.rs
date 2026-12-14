@@ -45,7 +45,7 @@ const INSTANCE_SEGMENT: &str = "cf.builtin.keycloak_idp.plugin.v1";
 /// instance.
 #[toolkit::gear(
     name = "keycloak-idp-plugin",
-    after = ["credstore"],
+    after = ["credstore", "credstore-v2"],
     gts_publication(entities = Self::plugin_instance),
 )]
 #[derive(Default)]
