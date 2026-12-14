@@ -82,7 +82,14 @@ async fn a_resume_queues_the_scope_the_interrupted_sync_used() {
     let ctx = common::caller_in(tenant);
 
     service
-        .enqueue_sync(&ctx, OWNER, NAME, Some(narrow_scope()), ForceMode::None, None)
+        .enqueue_sync(
+            &ctx,
+            OWNER,
+            NAME,
+            Some(narrow_scope()),
+            ForceMode::None,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(pump.interrupt(&service).await, 1);
@@ -109,7 +116,14 @@ async fn a_resume_without_a_stored_scope_queues_the_configured_one() {
     let scope = AccessScope::for_tenant(tenant);
 
     service
-        .enqueue_sync(&ctx, OWNER, NAME, Some(narrow_scope()), ForceMode::None, None)
+        .enqueue_sync(
+            &ctx,
+            OWNER,
+            NAME,
+            Some(narrow_scope()),
+            ForceMode::None,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(pump.interrupt(&service).await, 1);
