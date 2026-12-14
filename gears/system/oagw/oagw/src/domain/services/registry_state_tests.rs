@@ -671,9 +671,7 @@ impl Pod {
             &*self.provisioner,
             &ProvisioningMetrics::default(),
             &CancellationToken::new(),
-            upstreams,
-            routes,
-            Some(root),
+            &RegistryInputs::fixed(upstreams, routes, Some(root)),
         )
         .await
         .expect("a gated run")
@@ -694,12 +692,22 @@ impl Pod {
                 &*provisioner,
                 &ProvisioningMetrics::default(),
                 &cancel,
-                &upstreams,
-                &routes,
-                Some(root),
+                &RegistryInputs::fixed(&upstreams, &routes, Some(root)),
             )
             .await
         })
+    }
+
+    async fn upstream_tags(&self, root: Uuid, upstream: &ProvisionedUpstream) -> Vec<String> {
+        use crate::domain::services::ControlPlaneService;
+        self.cp
+            .get_upstream(
+                &super::super::registry_reconcile::provisioning_ctx(root).unwrap(),
+                upstream.request.id.expect("a registry upstream has an id"),
+            )
+            .await
+            .expect("the upstream")
+            .tags
     }
 
     async fn upstream_count(&self, root: Uuid) -> usize {
@@ -850,6 +858,8 @@ gate_cases!(
     a_cancelled_wait_writes_nothing,
     a_failed_run_releases_the_lease_at_once,
     a_rollback_after_an_unclean_run_reconciles,
+    a_pod_applies_the_content_it_reads_under_the_lease,
+    a_failed_reread_releases_the_lease_and_writes_nothing,
 );
 
 /// ADR-0018: PERS-GATE-001.
@@ -1100,6 +1110,137 @@ async fn a_cancelled_wait_writes_nothing(state: Arc<dyn RegistryStateStore>) {
     assert_eq!(waiting.upstream_count(root).await, 0);
 }
 
+/// One registry read of [`Reads`].
+#[derive(Clone)]
+enum Read {
+    Content(RegistryInputs),
+    Fails,
+    /// Stops the run, as a shutdown during the read would.
+    Cancels(CancellationToken),
+}
+
+/// Registry content that changes between reads: each load returns the next
+/// read, and the last one from then on. Every read after the first checks
+/// that it comes under the lease: the acquisition cleared the stored hash.
+struct Reads {
+    state: Arc<dyn RegistryStateStore>,
+    reads: parking_lot::Mutex<std::collections::VecDeque<Read>>,
+    loads: std::sync::atomic::AtomicUsize,
+}
+
+impl Reads {
+    fn new(state: &Arc<dyn RegistryStateStore>, reads: impl IntoIterator<Item = Read>) -> Self {
+        Self {
+            state: state.clone(),
+            reads: parking_lot::Mutex::new(reads.into_iter().collect()),
+            loads: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl InputSource for Reads {
+    async fn load(&self) -> anyhow::Result<RegistryInputs> {
+        if self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+            assert_eq!(
+                self.state.read().await.unwrap().content_hash,
+                None,
+                "a second read comes under the lease"
+            );
+        }
+        let read = {
+            let mut reads = self.reads.lock();
+            if reads.len() > 1 {
+                reads.pop_front()
+            } else {
+                reads.front().cloned()
+            }
+        };
+        match read.expect("a read") {
+            Read::Content(inputs) => Ok(inputs),
+            Read::Fails => anyhow::bail!("types-registry unavailable"),
+            Read::Cancels(cancel) => {
+                cancel.cancel();
+                std::future::pending().await
+            }
+        }
+    }
+}
+
+/// A pod that read the registry before another pod applied a newer
+/// revision of an instance applies what it reads once it holds the lease,
+/// not its earlier read: the newer revision stays, and so does its hash.
+///
+/// ADR-0018: PERS-GATE-014.
+async fn a_pod_applies_the_content_it_reads_under_the_lease(state: Arc<dyn RegistryStateStore>) {
+    let root = Uuid::new_v4();
+    let (upstreams, routes) = registry_instances(root);
+    let mut revised = upstreams.clone();
+    revised[0].request.tags = vec!["revised".to_owned()];
+    let old = RegistryInputs::fixed(&upstreams, &routes, Some(root));
+    let new = RegistryInputs::fixed(&revised, &routes, Some(root));
+    let new_hash = content_hash(&revised, &routes, Some(root)).unwrap();
+
+    // Another pod applied the revision.
+    let other = Pod::new(&state, None);
+    assert!(reconciled_clean(&other.run(&revised, &routes, root).await));
+    assert_eq!(
+        state.read().await.unwrap().content_hash.as_deref(),
+        Some(new_hash.as_str())
+    );
+
+    // This pod read the registry before the revision, then got the lease.
+    let pod = Pod::new(&state, None);
+    let outcome = gated_reconcile(
+        &pod.gate,
+        &*pod.provisioner,
+        &ProvisioningMetrics::default(),
+        &CancellationToken::new(),
+        &Reads::new(&state, [Read::Content(old), Read::Content(new)]),
+    )
+    .await
+    .expect("a gated run");
+    assert!(reconciled_clean(&outcome), "{outcome:?}");
+    assert_eq!(pod.upstream_tags(root, &revised[0]).await, ["revised"]);
+    assert_eq!(state.read().await.unwrap().content_hash, Some(new_hash));
+}
+
+/// A run whose read under the lease fails, or is cut off by a stop,
+/// releases the lease at once and writes nothing: the read left no
+/// statement that could still land.
+///
+/// ADR-0018: PERS-GATE-006.
+async fn a_failed_reread_releases_the_lease_and_writes_nothing(state: Arc<dyn RegistryStateStore>) {
+    let root = Uuid::new_v4();
+    let (upstreams, routes) = registry_instances(root);
+    let content = Read::Content(RegistryInputs::fixed(&upstreams, &routes, Some(root)));
+    let cancel = CancellationToken::new();
+    for (second, expected_err) in [(Read::Fails, true), (Read::Cancels(cancel.clone()), false)] {
+        let pod = Pod::new(&state, None);
+        let result = gated_reconcile(
+            &pod.gate,
+            &*pod.provisioner,
+            &ProvisioningMetrics::default(),
+            &cancel,
+            &Reads::new(&state, [content.clone(), second]),
+        )
+        .await;
+        match result {
+            Err(_) if expected_err => {}
+            Ok(RunOutcome::Cancelled) if !expected_err => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(pod.upstream_count(root).await, 0);
+        assert_eq!(state.read().await.unwrap().content_hash, None);
+        let probe = Uuid::new_v4();
+        assert!(
+            state.try_acquire(probe, LEASE_TTL, None).await.unwrap(),
+            "the lease was released"
+        );
+        assert!(state.finish(probe, None).await.unwrap());
+    }
+}
+
 /// A run that fails on an outage releases its lease on the way out: another
 /// pod takes it at once instead of waiting out the TTL, and no hash is
 /// recorded.
@@ -1131,9 +1272,7 @@ async fn a_failed_run_releases_the_lease_at_once(state: Arc<dyn RegistryStateSto
         &*pod.provisioner,
         &ProvisioningMetrics::default(),
         &CancellationToken::new(),
-        &upstreams,
-        &routes,
-        Some(root),
+        &RegistryInputs::fixed(&upstreams, &routes, Some(root)),
     )
     .await;
     assert!(result.is_err(), "{result:?}");
@@ -1205,9 +1344,7 @@ async fn gated_run_of(
         &*provisioner,
         &ProvisioningMetrics::default(),
         &CancellationToken::new(),
-        upstreams,
-        routes,
-        Some(root),
+        &RegistryInputs::fixed(upstreams, routes, Some(root)),
     )
     .await
 }
