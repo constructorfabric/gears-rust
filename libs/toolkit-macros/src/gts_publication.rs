@@ -257,7 +257,10 @@ pub fn expand(cfg: &GtsPublicationCfg, ident: &Ident, name: &LitStr) -> TokenStr
         ) -> ::anyhow::Result<::toolkit::discovery::WireOutcome> {
             // As `#[toolkit::consumes]`: the entry's options are parsed for
             // either binding, a local provider wins, an existing proxy is
-            // reused, otherwise the adapter's resolving client.
+            // reused, otherwise the adapter's resolving client. The registry
+            // client is REST only: an entry's `transport: rest` is compiled in
+            // here, `grpc` must come from a `#[toolkit::consumes]` of the dep.
+            input.report_compiled(&[::toolkit::discovery::RemoteTransport::Rest]);
             let ::toolkit::discovery::WireInput {
                 resolver,
                 tuning,

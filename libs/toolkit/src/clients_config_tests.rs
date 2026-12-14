@@ -243,3 +243,48 @@ fn an_invalid_value_names_the_entry() {
     );
     assert!(err.contains("not an absolute URI"), "{err}");
 }
+
+#[test]
+fn a_consumes_entry_reads_each_transport() {
+    for (value, expected) in [
+        ("rest", super::RemoteTransport::Rest),
+        ("grpc", super::RemoteTransport::Grpc),
+    ] {
+        let gear = clients(&json!({ "consumes": { "billing": { "transport": value } } }));
+        let wiring = consumer_wiring(&gear, "orders", "billing")
+            .unwrap()
+            .unwrap();
+        assert_eq!(wiring.transport, Some(expected), "{value}");
+    }
+    let gear = clients(&json!({ "consumes": { "billing": { "timeout": "1s" } } }));
+    let wiring = consumer_wiring(&gear, "orders", "billing")
+        .unwrap()
+        .unwrap();
+    assert_eq!(wiring.transport, None, "no key keeps the code's default");
+}
+
+/// An unknown transport, `local` included, fails with the key's full path.
+#[test]
+fn an_unknown_transport_names_its_path() {
+    for value in [json!("local"), json!("soap"), json!("GRPC"), json!(1)] {
+        let gear = clients(&json!({ "consumes": { "billing": { "transport": value } } }));
+        let err = error(consumer_wiring(&gear, "orders", "billing"));
+        assert!(
+            err.starts_with("gears.orders.clients.consumes.billing.transport: "),
+            "{err}"
+        );
+        assert!(err.contains("expected one of: rest, grpc"), "{err}");
+    }
+}
+
+/// `transport` is a `consumes` key; a `provides` entry keeps its own tag.
+#[test]
+fn transport_is_known_in_a_consumes_entry() {
+    let gear = clients(&json!({ "consumes": { "billing": { "transport": "grpc", "bogus": 1 } } }));
+    let err = error(consumer_wiring(&gear, "orders", "billing"));
+    assert!(err.contains("transport"), "{err}");
+    assert!(
+        err.starts_with("gears.orders.clients.consumes.billing.bogus: unknown key"),
+        "{err}"
+    );
+}

@@ -9,6 +9,7 @@
 //!         timeout: "5s"
 //!       consumes:
 //!         billing:           # #[toolkit::consumes(from = "billing")]
+//!           transport: grpc  # one of the transports the code compiled in
 //!           timeout: "2s"
 //!           options:         # owned by the contract's SDK, parsed by it
 //!             cache: { max_entries: 1024 }
@@ -26,7 +27,7 @@
 
 use serde_json::{Map, Value};
 use toolkit_contract::wiring::ClientTuning;
-pub use toolkit_contract::wiring::{ClientWiring, ConsumerWiring};
+pub use toolkit_contract::wiring::{ClientWiring, ConsumerWiring, RemoteTransport};
 
 use crate::config::ConfigProvider;
 
@@ -36,7 +37,7 @@ pub const CLIENTS_KEY: &str = "clients";
 const SECTION_KEYS: &[&str] = &["defaults", "consumes", "provides"];
 /// `options` is the SDK-owned block, passed to the wire fn unparsed
 /// (`toolkit_contract::runtime::client_options`).
-const CONSUMER_KEYS: &[&str] = &["endpoint", "grpc_endpoint", "options"];
+const CONSUMER_KEYS: &[&str] = &["endpoint", "grpc_endpoint", "options", "transport"];
 const PROVIDED_KEYS: &[&str] = &["transport", "endpoint"];
 
 /// The settings for the client gear `owner` uses to consume `dep`:
@@ -58,6 +59,9 @@ pub fn consumer_wiring(
     let entry = entry(section, "consumes", dep, owner)?;
     if entry.is_none() && section.get("defaults").is_none() {
         return Ok(None);
+    }
+    if let Some(transport) = entry.and_then(|e| e.get("transport")) {
+        check_transport(transport, &path)?;
     }
     let merged = merged(section, entry, &path, CONSUMER_KEYS)?;
     serde_json::from_value(Value::Object(merged))
@@ -157,6 +161,24 @@ fn merge_into(base: &mut Map<String, Value>, over: &Map<String, Value>) {
             }
         }
     }
+}
+
+/// `transport` of a `consumes` entry is `rest` or `grpc`. Checked here so the
+/// error names the key: serde reports a flattened struct's fields without one.
+fn check_transport(value: &Value, path: &str) -> anyhow::Result<()> {
+    if value
+        .as_str()
+        .and_then(RemoteTransport::from_config)
+        .is_some()
+    {
+        return Ok(());
+    }
+    let known: Vec<&str> = RemoteTransport::ALL.iter().map(|t| t.as_str()).collect();
+    anyhow::bail!(
+        "{path}.transport: {value} is not a transport; expected one of: {} \
+         (a provider in the process is used without one)",
+        known.join(", ")
+    )
 }
 
 fn as_object<'a>(value: &'a Value, path: &str) -> anyhow::Result<&'a Map<String, Value>> {

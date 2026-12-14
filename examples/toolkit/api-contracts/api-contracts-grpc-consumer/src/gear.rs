@@ -14,7 +14,7 @@ use crate::rest;
 
 /// Calls `PaymentApi` of the `api-contracts` gear over gRPC.
 ///
-/// No `grpc_endpoint` is configured in the example: the client resolves the
+/// No `endpoint` is configured in the example: the client resolves the
 /// service through the directory, and follows the provider if it moves.
 #[toolkit::gear(name = "api-contracts-grpc-consumer", capabilities = [rest])]
 #[toolkit::consumes(

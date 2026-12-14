@@ -1,0 +1,495 @@
+//! `clients.consumes.<dep>.transport` and the endpoint rules of client entries
+//! (contract-binding ADR-0004, "Client entries", #5752): the entry picks among
+//! the transports a wire fn compiled in, readiness follows the pick, a
+//! co-located provider still wins, and a transport no registration of the
+//! dependency compiled in fails start-up with the entry's path.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::host_runtime_wiring_tests::{Journal, Spec, config, hub_with, registry};
+use super::{DbOptions, HostRuntime};
+use crate::client_hub::ClientHub;
+use crate::config::ConfigProvider;
+use crate::discovery::{
+    ConsumerRegistration, EndpointResolver, RemoteTransport, WireInput, WireOutcome,
+};
+use crate::registry::RegistryError;
+use crate::runtime::PREPARATION_GATE;
+
+const PARCEL_GRPC: &str = "parcel.v1.ParcelApi";
+
+/// The consumed contract: its client records what it was built from.
+trait Parcel: Send + Sync {
+    fn client(&self) -> &ParcelClient;
+}
+
+struct ParcelClient {
+    transport: Option<RemoteTransport>,
+    resolver: Option<Arc<dyn EndpointResolver>>,
+}
+
+impl Parcel for ParcelClient {
+    fn client(&self) -> &ParcelClient {
+        self
+    }
+}
+
+/// The body `#[toolkit::consumes]` emits for a contract that compiled in
+/// `compiled`, defaulting to `default`.
+fn wire_parcel(
+    hub: &ClientHub,
+    input: WireInput,
+    compiled: &[RemoteTransport],
+    default: RemoteTransport,
+) -> anyhow::Result<WireOutcome> {
+    let transport = input.select_transport(compiled, default);
+    if hub.try_get_local::<dyn Parcel>().is_some() {
+        return Ok(WireOutcome::Local);
+    }
+    if hub.has_provided_proxy::<dyn Parcel>() {
+        return Ok(WireOutcome::Provided);
+    }
+    if hub.has_remote_proxy::<dyn Parcel>() {
+        anyhow::bail!("consumed twice");
+    }
+    hub.register_remote_proxy::<dyn Parcel>(Arc::new(ParcelClient {
+        transport: Some(transport),
+        resolver: Some(input.resolver),
+    }));
+    Ok(match transport {
+        RemoteTransport::Rest => WireOutcome::Remote,
+        RemoteTransport::Grpc => WireOutcome::RemoteGrpc {
+            service: PARCEL_GRPC,
+        },
+    })
+}
+
+/// `transports = [rest, grpc]`, REST by default.
+fn wire_both(hub: &ClientHub, input: WireInput) -> anyhow::Result<WireOutcome> {
+    wire_parcel(
+        hub,
+        input,
+        &[RemoteTransport::Rest, RemoteTransport::Grpc],
+        RemoteTransport::Rest,
+    )
+}
+
+/// REST only, as without `transports`.
+fn wire_rest_only(hub: &ClientHub, input: WireInput) -> anyhow::Result<WireOutcome> {
+    wire_parcel(hub, input, &[RemoteTransport::Rest], RemoteTransport::Rest)
+}
+
+/// A second contract of the same dependency, REST only. The test client type
+/// is shared, so it goes into another view to get past the duplicate check.
+fn wire_other_rest_only(hub: &ClientHub, input: WireInput) -> anyhow::Result<WireOutcome> {
+    let view = hub.for_gear(format!("{}-other", hub.owner().unwrap_or("sdk")));
+    wire_rest_only(&view, input)
+}
+
+static A_BOTH: ConsumerRegistration = ConsumerRegistration {
+    owner_gear: "a",
+    dep_gear: "parcel",
+    wire: wire_both,
+};
+
+static B_BOTH: ConsumerRegistration = ConsumerRegistration {
+    owner_gear: "b",
+    dep_gear: "parcel",
+    wire: wire_both,
+};
+
+static A_REST_ONLY: ConsumerRegistration = ConsumerRegistration {
+    owner_gear: "a",
+    dep_gear: "parcel",
+    wire: wire_rest_only,
+};
+
+static A_OTHER_REST_ONLY: ConsumerRegistration = ConsumerRegistration {
+    owner_gear: "a",
+    dep_gear: "parcel",
+    wire: wire_other_rest_only,
+};
+
+/// A runtime hosting consumer gears `a` and `b`; `parcel` is remote.
+fn runtime(cfg: Arc<dyn ConfigProvider>) -> HostRuntime {
+    let journal = Arc::new(Journal::default());
+    HostRuntime::new(
+        registry(&[Spec::app("a"), Spec::app("b")], &[], &journal),
+        cfg,
+        DbOptions::None,
+        hub_with(&journal),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+        None,
+    )
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "callers build the entries inline"
+)]
+fn entries(a: serde_json::Value, b: serde_json::Value) -> Arc<dyn ConfigProvider> {
+    config(serde_json::json!({
+        "a": { "clients": { "consumes": { "parcel": a } } },
+        "b": { "clients": { "consumes": { "parcel": b } } },
+    }))
+}
+
+fn client_of(runtime: &HostRuntime, gear: &str) -> Arc<dyn Parcel> {
+    runtime
+        .client_hub
+        .for_gear(gear)
+        .get::<dyn Parcel>()
+        .unwrap()
+}
+
+fn parcel_unresolved(runtime: &HostRuntime) -> bool {
+    runtime
+        .dep_checker
+        .unresolved_deps()
+        .contains(&"parcel".to_owned())
+}
+
+/// Collects formatted log lines.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    /// Run `f` with WARN logs captured, and return them.
+    fn warnings(f: impl FnOnce()) -> String {
+        let captured = Self::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish();
+        crate::test_tracing::keep_interest_shared();
+        tracing::subscriber::with_default(subscriber, f);
+        String::from_utf8(captured.0.lock().clone()).unwrap()
+    }
+}
+
+/// Without an entry `transport` the code's default applies; with one, each
+/// value builds that transport's client, and readiness probes its target.
+#[tokio::test]
+async fn the_entry_picks_the_transport_and_readiness_follows() {
+    let runtime = runtime(entries(
+        serde_json::json!({ "transport": "grpc" }),
+        serde_json::json!({ "timeout": "1s" }),
+    ));
+    let outcomes = runtime
+        .wire_consumer_registrations(&[&A_BOTH, &B_BOTH])
+        .unwrap();
+
+    assert_eq!(
+        outcomes,
+        [
+            WireOutcome::RemoteGrpc {
+                service: PARCEL_GRPC
+            },
+            WireOutcome::Remote
+        ]
+    );
+    assert_eq!(
+        client_of(&runtime, "a").client().transport,
+        Some(RemoteTransport::Grpc)
+    );
+    assert_eq!(
+        client_of(&runtime, "b").client().transport,
+        Some(RemoteTransport::Rest),
+        "no entry transport keeps the code's default"
+    );
+    runtime.check_client_transports().unwrap();
+}
+
+/// Two consumers of one provider with different transports get different
+/// clients, whichever wires first, and the dep waits for both targets.
+#[tokio::test]
+async fn two_consumers_of_one_provider_pick_their_own_transports() {
+    let (runtime, gears) = {
+        let runtime = runtime(entries(
+            serde_json::json!({ "transport": "grpc" }),
+            serde_json::json!({ "transport": "rest" }),
+        ));
+        let gears = Arc::new(crate::runtime::GearManager::new());
+        runtime
+            .client_hub
+            .register::<dyn crate::DirectoryClient>(Arc::new(
+                crate::directory::test_support::ManagerDirectoryClient::new(Arc::clone(&gears)),
+            ));
+        (runtime, gears)
+    };
+    runtime
+        .wire_consumer_registrations(&[&B_BOTH, &A_BOTH])
+        .unwrap();
+    let (a, b) = (client_of(&runtime, "a"), client_of(&runtime, "b"));
+    assert!(!Arc::ptr_eq(&a, &b));
+    assert_eq!(a.client().transport, Some(RemoteTransport::Grpc));
+    assert_eq!(b.client().transport, Some(RemoteTransport::Rest));
+
+    // The gRPC service alone does not satisfy the REST consumer.
+    gears
+        .register_instance(Arc::new(
+            crate::runtime::GearInstance::new("parcel", Uuid::new_v4())
+                .with_grpc_service(PARCEL_GRPC, crate::runtime::Endpoint::http("parcel", 50051)),
+        ))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(parcel_unresolved(&runtime), "the REST consumer still waits");
+
+    gears
+        .register_instance(Arc::new(
+            crate::runtime::GearInstance::new("parcel", Uuid::new_v4())
+                .with_rest_endpoint(crate::runtime::Endpoint::http("parcel", 8080)),
+        ))
+        .unwrap();
+    super::host_runtime_wiring_tests::until("both targets resolved", || {
+        runtime.dep_checker.unresolved_deps() == [PREPARATION_GATE]
+    })
+    .await;
+    runtime.cancel.cancel();
+}
+
+/// `endpoint` is the address of the transport in use, also one picked in
+/// config: a gRPC client gets it and the dep needs no probe.
+#[tokio::test]
+async fn endpoint_is_the_address_of_the_picked_transport() {
+    let runtime = runtime(entries(
+        serde_json::json!({ "transport": "grpc", "endpoint": "http://parcel:50051" }),
+        serde_json::json!({}),
+    ));
+    runtime.wire_consumer_registrations(&[&A_BOTH]).unwrap();
+
+    assert!(
+        !parcel_unresolved(&runtime),
+        "a static endpoint needs no probe"
+    );
+    let a = client_of(&runtime, "a");
+    let resolver = a.client().resolver.as_ref().unwrap();
+    assert_eq!(
+        resolver
+            .resolve_grpc_endpoint(PARCEL_GRPC)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("http://parcel:50051")
+    );
+}
+
+/// A transport the contract did not compile in fails start-up with the
+/// entry's path.
+#[tokio::test]
+async fn a_transport_not_compiled_in_is_an_error_naming_the_entry() {
+    let runtime = runtime(entries(
+        serde_json::json!({ "transport": "grpc" }),
+        serde_json::json!({}),
+    ));
+    let outcomes = runtime
+        .wire_consumer_registrations(&[&A_REST_ONLY])
+        .unwrap();
+    assert_eq!(outcomes, [WireOutcome::Remote], "the contract keeps REST");
+
+    let err = runtime.check_client_transports().unwrap_err();
+    assert!(
+        matches!(err, RegistryError::ProxyWiring { gear: "a", .. }),
+        "{err:?}"
+    );
+    let msg = format!("{:#}", anyhow::Error::from(err));
+    assert!(
+        msg.contains("gears.a.clients.consumes.parcel.transport: `grpc` is not compiled in"),
+        "{msg}"
+    );
+}
+
+/// A gear that consumes one dep over a REST-only contract and a contract
+/// compiled for both: the entry's `grpc` applies to the second, the first
+/// keeps REST, and start-up goes on.
+#[tokio::test]
+async fn the_entry_applies_to_the_contracts_that_compiled_it_in() {
+    let runtime = runtime(entries(
+        serde_json::json!({ "transport": "grpc", "grpc_endpoint": "http://parcel:50051" }),
+        serde_json::json!({}),
+    ));
+    let outcomes = runtime
+        .wire_consumer_registrations(&[&A_OTHER_REST_ONLY, &A_BOTH])
+        .unwrap();
+
+    assert_eq!(
+        outcomes,
+        [
+            WireOutcome::Remote,
+            WireOutcome::RemoteGrpc {
+                service: PARCEL_GRPC
+            }
+        ]
+    );
+    runtime.check_client_transports().unwrap();
+}
+
+/// A co-located provider wins over an explicit transport and endpoint, which
+/// are reported as having no effect; the transport is still checked.
+#[tokio::test]
+async fn a_local_provider_wins_over_an_explicit_transport() {
+    let runtime = runtime(entries(
+        serde_json::json!({ "transport": "grpc", "endpoint": "http://parcel:50051" }),
+        serde_json::json!({}),
+    ));
+    runtime
+        .client_hub
+        .register::<dyn Parcel>(Arc::new(ParcelClient {
+            transport: None,
+            resolver: None,
+        }));
+
+    let logs = Captured::warnings(|| {
+        let outcomes = runtime.wire_consumer_registrations(&[&A_BOTH]).unwrap();
+        assert_eq!(outcomes, [WireOutcome::Local]);
+    });
+
+    assert!(!parcel_unresolved(&runtime));
+    assert_eq!(client_of(&runtime, "a").client().transport, None);
+    assert!(
+        logs.contains(
+            "gears.a.clients.consumes.parcel: `parcel` is in this process and its local client \
+             is used"
+        ),
+        "{logs}"
+    );
+    runtime.check_client_transports().unwrap();
+
+    // Not compiled in is an error also when the local client wins.
+    let runtime = self::runtime(entries(
+        serde_json::json!({ "transport": "grpc" }),
+        serde_json::json!({}),
+    ));
+    runtime
+        .client_hub
+        .register::<dyn Parcel>(Arc::new(ParcelClient {
+            transport: None,
+            resolver: None,
+        }));
+    runtime
+        .wire_consumer_registrations(&[&A_REST_ONLY])
+        .unwrap();
+    assert!(runtime.check_client_transports().is_err());
+}
+
+/// The co-located provider set `clients.provides.<contract>.transport`: every
+/// consumer gets its one process-wide client, builds none, and the dep is
+/// resolved (the client has a static endpoint).
+#[tokio::test]
+async fn consumers_use_the_client_of_a_provides_entry() {
+    let runtime = runtime(entries(
+        serde_json::json!({ "transport": "grpc" }),
+        serde_json::json!({}),
+    ));
+    let provided: Arc<dyn Parcel> = Arc::new(ParcelClient {
+        transport: None,
+        resolver: None,
+    });
+    runtime
+        .client_hub
+        .for_gear("parcel")
+        .register_provided_proxy::<dyn Parcel>(Arc::clone(&provided));
+
+    let logs = Captured::warnings(|| {
+        let outcomes = runtime
+            .wire_consumer_registrations(&[&A_BOTH, &B_BOTH])
+            .unwrap();
+        assert_eq!(outcomes, [WireOutcome::Provided, WireOutcome::Provided]);
+    });
+
+    assert!(!parcel_unresolved(&runtime));
+    for gear in ["a", "b"] {
+        assert!(Arc::ptr_eq(&client_of(&runtime, gear), &provided), "{gear}");
+        assert!(
+            !runtime
+                .client_hub
+                .for_gear(gear)
+                .has_remote_proxy::<dyn Parcel>()
+        );
+    }
+    assert!(
+        logs.contains("gears.a.clients.consumes.parcel: `parcel` is in this process and the client of its `clients.provides` entry is used"),
+        "{logs}"
+    );
+    assert!(!logs.contains("gears.b.clients.consumes.parcel"), "{logs}");
+}
+
+/// `grpc_endpoint` next to `endpoint` is reported as deprecated, once per
+/// entry; either key alone is not.
+#[tokio::test]
+async fn grpc_endpoint_next_to_endpoint_is_deprecated() {
+    let runtime = runtime(entries(
+        serde_json::json!({
+            "endpoint": "http://parcel:8080",
+            "grpc_endpoint": "http://parcel:50051"
+        }),
+        serde_json::json!({ "grpc_endpoint": "http://parcel:50051" }),
+    ));
+    let logs = Captured::warnings(|| {
+        runtime
+            .wire_consumer_registrations(&[&A_OTHER_REST_ONLY, &A_BOTH, &B_BOTH])
+            .unwrap();
+    });
+
+    let line = "gears.a.clients.consumes.parcel.grpc_endpoint is deprecated";
+    assert_eq!(logs.matches(line).count(), 1, "{logs}");
+    assert!(
+        !logs.contains("gears.b.clients.consumes.parcel.grpc_endpoint"),
+        "{logs}"
+    );
+}
+
+/// The check runs at start-up, after every registration is wired: the
+/// process fails to start, naming the entry.
+#[tokio::test]
+async fn start_up_fails_for_a_transport_not_compiled_in() {
+    static CONSUMER_REST_ONLY: ConsumerRegistration = ConsumerRegistration {
+        owner_gear: "consumer",
+        dep_gear: "parcel",
+        wire: wire_rest_only,
+    };
+    let journal = Arc::new(Journal::default());
+    let regs = vec![&CONSUMER_REST_ONLY];
+    let runtime = HostRuntime::new(
+        registry(&[Spec::app("consumer")], &regs, &journal),
+        config(serde_json::json!({
+            "consumer": { "clients": { "consumes": { "parcel": { "transport": "grpc" } } } }
+        })),
+        DbOptions::None,
+        hub_with(&journal),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+        None,
+    )
+    .with_shutdown_deadline(Duration::from_secs(2))
+    .with_consumer_registrations(regs);
+
+    let err = tokio::time::timeout(Duration::from_secs(10), runtime.run_gear_phases())
+        .await
+        .expect("start-up must fail, not hang")
+        .expect_err("start-up must fail");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("gears.consumer.clients.consumes.parcel.transport"),
+        "{msg}"
+    );
+}

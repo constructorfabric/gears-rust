@@ -13,12 +13,23 @@
 //! it resolves the gRPC service name from the directory and calls it over a
 //! lazily connecting channel. `transport = rest` is the default.
 //!
+//! `transports = [rest, grpc]` (top level, or on an entry) compiles a resolving
+//! client for each listed transport, and the consumer's
+//! `clients.consumes.<dep>.transport` picks one at boot; `transport =` stays
+//! the default and must be listed. Without `transports` only `transport` is
+//! compiled in. An entry's `transport` that a contract did not compile in
+//! leaves that contract on its default; start-up fails when no contract of the
+//! dependency compiled it in (contract-binding ADR-0004, "Client entries").
+//! `resolving_client` names one client, so it takes one transport.
+//!
 //! Applied on the **gear struct** (alongside `#[toolkit::gear]`). Emits a
 //! non-capturing `fn` plus an `inventory::submit!` of a
 //! [`toolkit::discovery::ConsumerRegistration`] that the runtime's proxy-wiring
 //! phase replays at startup. The wiring closure:
 //!   1. short-circuits if a compile-time (local) impl is already in the
-//!      `ClientHub` — a co-located provider wins;
+//!      `ClientHub` — a co-located provider wins — or if the co-located
+//!      provider registered a process-wide remote client through
+//!      `clients.provides.<contract>.transport` (`WireOutcome::Provided`);
 //!   2. otherwise registers a directory-resolving REST or gRPC client under the
 //!      contract trait, which lazily resolves the provider endpoint per call.
 //!
@@ -42,8 +53,8 @@
 //! **Requirements on the consuming crate.** The emission is unconditional, so
 //! the crate needs a `toolkit` dependency (for `ClientHub`, `discovery` and the
 //! `inventory` re-export) and its contract SDK built with `rest-client` (or
-//! `grpc-client` for `transport = grpc`), which is what makes the resolving
-//! client exist. A missing SDK feature is
+//! `grpc-client` for `transport = grpc`, both for `transports = [rest, grpc]`),
+//! which is what makes the resolving client exist. A missing SDK feature is
 //! a hard `cannot find type` error rather than silently-dropped wiring; this
 //! attribute used to sit behind a `directory-rest-client` feature evaluated in
 //! the consuming crate, which turned a forgotten feature into a gear that
@@ -99,8 +110,11 @@ pub struct ConsumedContract {
     /// level** as the base contract trait. Set this explicitly when the base
     /// trait and its projection live in different submodules.
     pub resolving_client: Option<Path>,
-    /// Transport the client talks to the provider over.
+    /// Default transport of the client: the code's `transport =`.
     pub transport: Transport,
+    /// Transports compiled in, `transport` among them; the consumer's
+    /// `clients.consumes.<dep>.transport` picks one at boot.
+    pub transports: Vec<Transport>,
 }
 
 /// The transport of a consumed contract's client.
@@ -111,6 +125,51 @@ pub enum Transport {
     Rest,
     /// `<Contract>GrpcResolvingClient`, resolved by gRPC service name.
     Grpc,
+}
+
+impl Transport {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Rest => "rest",
+            Self::Grpc => "grpc",
+        }
+    }
+
+    /// `::toolkit::discovery::RemoteTransport::<Variant>`.
+    fn runtime_value(self) -> TokenStream {
+        match self {
+            Self::Rest => quote! { ::toolkit::discovery::RemoteTransport::Rest },
+            Self::Grpc => quote! { ::toolkit::discovery::RemoteTransport::Grpc },
+        }
+    }
+}
+
+/// `transports = [rest, grpc]`: a non-empty list of distinct transports.
+fn expr_into_transports(value: &syn::Expr, key: &syn::Ident) -> SynResult<Vec<Transport>> {
+    let syn::Expr::Array(array) = value else {
+        return Err(syn::Error::new_spanned(
+            value,
+            format!("`{key}` is a list: `{key} = [rest, grpc]`"),
+        ));
+    };
+    if array.elems.is_empty() {
+        return Err(syn::Error::new_spanned(
+            value,
+            format!("`{key}` lists no transports"),
+        ));
+    }
+    let mut out = Vec::with_capacity(array.elems.len());
+    for elem in &array.elems {
+        let transport = expr_into_transport(elem, key)?;
+        if out.contains(&transport) {
+            return Err(syn::Error::new_spanned(
+                elem,
+                format!("`{key}` lists `{}` more than once", transport.name()),
+            ));
+        }
+        out.push(transport);
+    }
+    Ok(out)
 }
 
 fn expr_into_transport(value: &syn::Expr, key: &syn::Ident) -> SynResult<Transport> {
@@ -139,10 +198,12 @@ impl Parse for ConsumesAttr {
         let mut from: Option<String> = None;
         let mut resolving_client: Option<Path> = None;
         let mut transport = Transport::default();
+        let mut transports: Option<Vec<Transport>> = None;
         for kv in &args.rest {
             match kv.key.to_string().as_str() {
                 "from" => from = Some(expr_into_string(kv.value.clone(), &kv.key)?),
                 "transport" => transport = expr_into_transport(&kv.value, &kv.key)?,
+                "transports" => transports = Some(expr_into_transports(&kv.value, &kv.key)?),
                 "resolving_client" => {
                     args.check_per_contract_key(&kv.key)?;
                     resolving_client = Some(expr_into_path(kv.value.clone(), &kv.key)?);
@@ -162,10 +223,14 @@ impl Parse for ConsumesAttr {
             let mut entry_from = from.clone();
             let mut entry_resolving_client = resolving_client.clone();
             let mut entry_transport = transport;
+            let mut entry_transports = transports.clone();
             for kv in &entry.opts {
                 match kv.key.to_string().as_str() {
                     "from" => entry_from = Some(expr_into_string(kv.value.clone(), &kv.key)?),
                     "transport" => entry_transport = expr_into_transport(&kv.value, &kv.key)?,
+                    "transports" => {
+                        entry_transports = Some(expr_into_transports(&kv.value, &kv.key)?);
+                    }
                     "resolving_client" => {
                         entry_resolving_client = Some(expr_into_path(kv.value.clone(), &kv.key)?);
                     }
@@ -183,11 +248,30 @@ impl Parse for ConsumesAttr {
                     "missing required arg `from = \"provider-gear-name\"`",
                 )
             })?;
+            let entry_transports = entry_transports.unwrap_or_else(|| vec![entry_transport]);
+            if !entry_transports.contains(&entry_transport) {
+                return Err(args.error_at(
+                    entry,
+                    format!(
+                        "the default transport `{}` is not in `transports`; \
+                         list it or set `transport =` to one of them",
+                        entry_transport.name()
+                    ),
+                ));
+            }
+            if entry_resolving_client.is_some() && entry_transports.len() > 1 {
+                return Err(args.error_at(
+                    entry,
+                    "`resolving_client` names one client, so it takes one transport; \
+                     drop it or list one transport in `transports`",
+                ));
+            }
             contracts.push(ConsumedContract {
                 contract: entry.path.clone(),
                 from,
                 resolving_client: entry_resolving_client,
                 transport: entry_transport,
+                transports: entry_transports,
             });
         }
         Ok(Self { contracts })
@@ -294,37 +378,36 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
         .ok_or_else(|| syn::Error::new_spanned(contract_path, "`contract` path is empty"))?;
     let from = &attr.from;
 
-    // Default resolving-client path: `<parent>::<Contract>RestResolvingClient`
-    // (or `GrpcResolvingClient`), mirroring how `#[toolkit::rest_contract]` and
-    // `#[toolkit::grpc_contract]` name it: the REST projection of `PaymentApi` is
-    // `PaymentApiRest`, whose resolving client is `PaymentApiRestResolvingClient`.
-    // The SDK re-exports it at the same level as the base contract trait.
-    let suffix = match attr.transport {
-        Transport::Rest => "RestResolvingClient",
-        Transport::Grpc => "GrpcResolvingClient",
-    };
-    let resolving_client_path = if let Some(p) = &attr.resolving_client {
-        p.clone()
-    } else {
-        let parent = parent_module(contract_path)?;
-        append_segment(&parent, &format_ident!("{contract_ident}{suffix}"))
-    };
-    // What the runtime probes for readiness: the provider's REST endpoint, or
-    // the gRPC service the client resolves.
-    let remote = match attr.transport {
-        Transport::Rest => quote! { ::toolkit::discovery::WireOutcome::Remote },
-        Transport::Grpc => quote! {
-            ::toolkit::discovery::WireOutcome::RemoteGrpc {
-                service: #resolving_client_path::GRPC_SERVICE,
-            }
-        },
-    };
-
     let wire_fn = format_ident!(
         "__toolkit_wire_{}_from_{}",
         contract_ident.to_string().to_snake_case(),
         from.replace(['-', '.'], "_"),
     );
+
+    // One arm per compiled transport; the default's is the catch-all, so the
+    // match is total whatever `select_transport` returns.
+    let compiled: Vec<TokenStream> = attr.transports.iter().map(|t| t.runtime_value()).collect();
+    let default_value = attr.transport.runtime_value();
+    let mut arms = Vec::with_capacity(attr.transports.len());
+    for &transport in attr.transports.iter().filter(|t| **t != attr.transport) {
+        let pattern = transport.runtime_value();
+        let body = transport_body(attr, transport, &contract_ident, owner_gear)?;
+        arms.push(quote! { #pattern => { #body } });
+    }
+    let default_body = transport_body(attr, attr.transport, &contract_ident, owner_gear)?;
+    let dispatch = if arms.is_empty() {
+        quote! {
+            let _ = __transport;
+            #default_body
+        }
+    } else {
+        quote! {
+            match __transport {
+                #(#arms)*
+                _ => { #default_body }
+            }
+        }
+    };
 
     Ok(quote! {
         #[doc(hidden)]
@@ -333,6 +416,11 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
             __hub: &::toolkit::ClientHub,
             __input: ::toolkit::discovery::WireInput,
         ) -> ::anyhow::Result<::toolkit::discovery::WireOutcome> {
+            // The entry's `transport` among the compiled ones, else the code's
+            // default. Picked for either binding, so an entry asking for a
+            // transport no contract compiled in fails at boot also when a
+            // co-located provider wins (ADR-0004, "Client entries").
+            let __transport = __input.select_transport(&[#(#compiled),*], #default_value);
             let ::toolkit::discovery::WireInput {
                 resolver: __resolver,
                 tuning: __tuning,
@@ -349,77 +437,10 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
             // process-wide proxy, which is not a local impl and must not mark
             // the dependency resolved.
             let __local = __hub.try_get_local::<dyn #contract_path>().is_some();
-            // The SDK parses the entry's `options` for either binding, before
-            // any early return, so an invalid block fails at boot also when a
-            // co-located provider wins (ADR-0004, "Client entries").
             let __config_path = __config_path.unwrap_or_else(|| {
                 ::std::concat!("gears.", #owner_gear, ".clients.consumes.", #from).to_owned()
             });
-            let __client_options = ::toolkit::discovery::ClientOptions::new(
-                __options.as_ref(),
-                if __local {
-                    ::toolkit::discovery::Binding::Local
-                } else {
-                    ::toolkit::discovery::Binding::Remote
-                },
-                &__config_path,
-            )
-            .with_read_flag(&__options_read);
-            let __options_set = !__client_options.is_empty();
-            let __options = <#resolving_client_path as ::toolkit::discovery::ConsumedClient>::parse_options(
-                &__client_options,
-            )
-            .map_err(|__e| {
-                ::anyhow::anyhow!(
-                    "gear `{}` consumes `{}` from `{}`: invalid `{}.options`: {}",
-                    #owner_gear,
-                    ::std::stringify!(#contract_path),
-                    #from,
-                    __config_path,
-                    __e,
-                )
-            })?;
-            if __local {
-                return ::std::result::Result::Ok(::toolkit::discovery::WireOutcome::Local);
-            }
-            // This view already holds a proxy for the contract. In a gear's view
-            // that means a second `#[consumes]` of the same contract, which would
-            // silently share the first one's provider and settings. In the
-            // process-wide hub (owner not a gear here) reuse it as before; this
-            // consumer's options then configure nothing, so say so.
-            if __hub.has_remote_proxy::<dyn #contract_path>() {
-                if let ::std::option::Option::Some(__owner) = __hub.owner() {
-                    return ::std::result::Result::Err(::anyhow::anyhow!(
-                        "gear `{}` declares #[toolkit::consumes] for `{}` more than once \
-                         (from = \"{}\"); a gear gets one client per contract",
-                        __owner,
-                        ::std::stringify!(#contract_path),
-                        #from,
-                    ));
-                }
-                if __options_set {
-                    ::toolkit::discovery::warn_options_ignored_by_shared_proxy(
-                        #owner_gear,
-                        ::std::stringify!(#contract_path),
-                        #from,
-                        &__config_path,
-                    );
-                }
-                return ::std::result::Result::Ok(#remote);
-            }
-            // Otherwise register the directory-resolving client. The tuning
-            // is prepared by the runtime's proxy-wiring phase from the consumer's
-            // `clients.consumes.<dep>` config and carries the process's platform-plane
-            // credential source, so platform-plane methods attach
-            // `X-ToolKit-Internal-Token` (`cpt-cf-adr-two-plane-auth`).
-            let __client = <#resolving_client_path as ::toolkit::discovery::ConsumedClient>::build(
-                __resolver,
-                #from,
-                __tuning,
-                __options,
-            );
-            __hub.register_remote_proxy::<dyn #contract_path>(::std::sync::Arc::new(__client));
-            ::std::result::Result::Ok(#remote)
+            #dispatch
         }
 
         ::toolkit::inventory::submit! {
@@ -429,6 +450,120 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
                 wire: #wire_fn,
             }
         }
+    })
+}
+
+/// The wire fn's body for one compiled transport: the options parsed by that
+/// transport's resolving client, the local and provided short-circuits, and
+/// the client built over it.
+fn transport_body(
+    attr: &ConsumedContract,
+    transport: Transport,
+    contract_ident: &syn::Ident,
+    owner_gear: &str,
+) -> SynResult<TokenStream> {
+    let contract_path = &attr.contract;
+    let from = &attr.from;
+    // Default resolving-client path: `<parent>::<Contract>RestResolvingClient`
+    // (or `GrpcResolvingClient`), mirroring how `#[toolkit::rest_contract]` and
+    // `#[toolkit::grpc_contract]` name it: the REST projection of `PaymentApi` is
+    // `PaymentApiRest`, whose resolving client is `PaymentApiRestResolvingClient`.
+    // The SDK re-exports it at the same level as the base contract trait.
+    let suffix = match transport {
+        Transport::Rest => "RestResolvingClient",
+        Transport::Grpc => "GrpcResolvingClient",
+    };
+    let resolving_client_path = if let Some(p) = &attr.resolving_client {
+        p.clone()
+    } else {
+        let parent = parent_module(contract_path)?;
+        append_segment(&parent, &format_ident!("{contract_ident}{suffix}"))
+    };
+    // What the runtime probes for readiness: the provider's REST endpoint, or
+    // the gRPC service the client resolves.
+    let remote = match transport {
+        Transport::Rest => quote! { ::toolkit::discovery::WireOutcome::Remote },
+        Transport::Grpc => quote! {
+            ::toolkit::discovery::WireOutcome::RemoteGrpc {
+                service: #resolving_client_path::GRPC_SERVICE,
+            }
+        },
+    };
+    Ok(quote! {
+        // The SDK parses the entry's `options` for either binding, before
+        // any early return, so an invalid block fails at boot also when a
+        // co-located provider wins (ADR-0004, "Client entries").
+        let __client_options = ::toolkit::discovery::ClientOptions::new(
+            __options.as_ref(),
+            if __local {
+                ::toolkit::discovery::Binding::Local
+            } else {
+                ::toolkit::discovery::Binding::Remote
+            },
+            &__config_path,
+        )
+        .with_read_flag(&__options_read);
+        let __options_set = !__client_options.is_empty();
+        let __options = <#resolving_client_path as ::toolkit::discovery::ConsumedClient>::parse_options(
+            &__client_options,
+        )
+        .map_err(|__e| {
+            ::anyhow::anyhow!(
+                "gear `{}` consumes `{}` from `{}`: invalid `{}.options`: {}",
+                #owner_gear,
+                ::std::stringify!(#contract_path),
+                #from,
+                __config_path,
+                __e,
+            )
+        })?;
+        if __local {
+            return ::std::result::Result::Ok(::toolkit::discovery::WireOutcome::Local);
+        }
+        // The co-located provider serves the contract elsewhere and
+        // registered its process-wide client (`clients.provides`): every
+        // consumer uses it, none builds its own.
+        if __hub.has_provided_proxy::<dyn #contract_path>() {
+            return ::std::result::Result::Ok(::toolkit::discovery::WireOutcome::Provided);
+        }
+        // This view already holds a proxy for the contract. In a gear's view
+        // that means a second `#[consumes]` of the same contract, which would
+        // silently share the first one's provider and settings. In the
+        // process-wide hub (owner not a gear here) reuse it as before; this
+        // consumer's options then configure nothing, so say so.
+        if __hub.has_remote_proxy::<dyn #contract_path>() {
+            if let ::std::option::Option::Some(__owner) = __hub.owner() {
+                return ::std::result::Result::Err(::anyhow::anyhow!(
+                    "gear `{}` declares #[toolkit::consumes] for `{}` more than once \
+                     (from = \"{}\"); a gear gets one client per contract",
+                    __owner,
+                    ::std::stringify!(#contract_path),
+                    #from,
+                ));
+            }
+            if __options_set {
+                ::toolkit::discovery::warn_options_ignored_by_shared_proxy(
+                    #owner_gear,
+                    ::std::stringify!(#contract_path),
+                    #from,
+                    &__config_path,
+                );
+            }
+            return ::std::result::Result::Ok(#remote);
+        }
+        // Otherwise register the directory-resolving client. The tuning
+        // is prepared by the runtime's proxy-wiring phase from the consumer's
+        // `clients.consumes.<dep>` config and carries the process's platform-plane
+        // credential source, so platform-plane methods attach
+        // `X-ToolKit-Internal-Token` (`cpt-cf-adr-two-plane-auth`).
+        let __client = <#resolving_client_path as ::toolkit::discovery::ConsumedClient>::build(
+            __resolver,
+            #from,
+            __tuning,
+            __options,
+        );
+        __hub.register_remote_proxy::<dyn #contract_path>(::std::sync::Arc::new(__client));
+        ::std::result::Result::Ok(#remote)
     })
 }
 
@@ -626,6 +761,115 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("`transport` is `rest` or `grpc`"), "{err}");
+    }
+
+    /// `transports = [rest, grpc]` compiles both resolving clients, one arm
+    /// each, and asks the input which one to build, defaulting to `transport`.
+    #[test]
+    fn transports_compiles_a_client_per_transport() {
+        let out = expand_with(
+            r#"contract = sdk::Api, from = "billing", transports = [rest, grpc], transport = grpc"#,
+        )
+        .unwrap();
+        assert!(
+            out.contains("__input . select_transport (& [:: toolkit :: discovery :: RemoteTransport :: Rest , :: toolkit :: discovery :: RemoteTransport :: Grpc] , :: toolkit :: discovery :: RemoteTransport :: Grpc)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("< sdk :: ApiRestResolvingClient as :: toolkit :: discovery :: ConsumedClient > :: build"),
+            "{out}"
+        );
+        assert!(
+            out.contains("< sdk :: ApiGrpcResolvingClient as :: toolkit :: discovery :: ConsumedClient > :: build"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "match __transport { :: toolkit :: discovery :: RemoteTransport :: Rest =>"
+            ),
+            "the non-default transport has its own arm: {out}"
+        );
+        assert!(out.contains("WireOutcome :: Remote"), "{out}");
+        assert!(out.contains("WireOutcome :: RemoteGrpc"), "{out}");
+    }
+
+    /// Without `transports` only the code's transport is compiled in, and the
+    /// input is still asked, so an entry's transport can be checked.
+    #[test]
+    fn without_transports_only_the_default_is_compiled() {
+        let out = expand_with(r#"contract = sdk::Api, from = "billing""#).unwrap();
+        assert!(
+            out.contains("select_transport (& [:: toolkit :: discovery :: RemoteTransport :: Rest] , :: toolkit :: discovery :: RemoteTransport :: Rest)"),
+            "{out}"
+        );
+        assert!(!out.contains("match __transport"), "{out}");
+        assert!(!out.contains("GrpcResolvingClient"), "{out}");
+    }
+
+    /// The transport is picked before the local short-circuit, and a client
+    /// the co-located provider registered through `clients.provides` is used
+    /// before the consumer builds its own.
+    #[test]
+    fn the_transport_is_picked_before_the_short_circuits() {
+        let out = expand_with(r#"contract = sdk::Api, from = "billing""#).unwrap();
+        let select = out.find("select_transport").expect(&out);
+        let local = out.find("WireOutcome :: Local").expect(&out);
+        let provided = out
+            .find("__hub . has_provided_proxy :: < dyn sdk :: Api > ()")
+            .expect(&out);
+        let build = out.find(":: build").expect(&out);
+        assert!(
+            select < local && local < provided && provided < build,
+            "{out}"
+        );
+        assert!(out.contains("WireOutcome :: Provided"), "{out}");
+    }
+
+    #[test]
+    fn an_entry_sets_its_own_transports() {
+        let out = expand_with(
+            r#"from = "b", transports = [rest, grpc], contract = [sdk::Both, sdk::Plain(transports = [rest])]"#,
+        )
+        .unwrap();
+        assert!(out.contains("sdk :: BothGrpcResolvingClient"), "{out}");
+        assert!(!out.contains("sdk :: PlainGrpcResolvingClient"), "{out}");
+    }
+
+    #[test]
+    fn transports_errors() {
+        for (attr, expected) in [
+            (
+                r#"contract = sdk::Api, from = "b", transports = [grpc]"#,
+                "the default transport `rest` is not in `transports`",
+            ),
+            (
+                r#"contract = sdk::Api, from = "b", transports = [rest], transport = grpc"#,
+                "the default transport `grpc` is not in `transports`",
+            ),
+            (
+                r#"contract = sdk::Api, from = "b", transports = [rest, rest]"#,
+                "`transports` lists `rest` more than once",
+            ),
+            (
+                r#"contract = sdk::Api, from = "b", transports = []"#,
+                "`transports` lists no transports",
+            ),
+            (
+                r#"contract = sdk::Api, from = "b", transports = rest"#,
+                "`transports` is a list",
+            ),
+            (
+                r#"contract = sdk::Api, from = "b", transports = [rest, soap]"#,
+                "`transports` is `rest` or `grpc`",
+            ),
+            (
+                r#"contract = sdk::Api, from = "b", transports = [rest, grpc], resolving_client = x::C"#,
+                "`resolving_client` names one client",
+            ),
+        ] {
+            let err = expand_with(attr).expect_err(attr);
+            assert!(err.to_string().contains(expected), "{attr}: {err}");
+        }
     }
 
     #[test]
