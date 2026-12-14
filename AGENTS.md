@@ -10,33 +10,35 @@ ALWAYS resolve and enforce prerequisites of skills/workflows/commands BEFORE app
 
 ## Layout
 
-- `libs/` — ToolKit and shared crates (`cf-gears-toolkit-*` and a few others).
-- `gears/system/<name>/` — platform gears (api-gateway, authn/authz resolvers, types-registry, ...); `gears/<name>/` — service gears (some grouped, e.g. `gears/bss/<name>/`). Crates are mostly `cf-gears-<name>` and `cf-gears-<name>-sdk`; directories are kebab-case.
-- `apps/` — servers (`cf-gears-example-server`); `examples/` — reference gears, `examples/toolkit/users-info` is the canonical one.
-- `testing/e2e/` — Python E2E suites; `tools/` — scripts, xtask, fuzz.
-- Directories with their own `AGENTS.md`: `libs/`, `gears/`, `docs/`, `testing/e2e/`, `tools/`.
+The tree changes; list it yourself (`ls`, `cargo metadata`). This section holds only what the tree does not say.
+
+- `libs/` — ToolKit and shared crates. They are published to crates.io and every gear depends on them.
+- `gears/` — the gears; `gears/system/` holds the platform gears. A gear is a gear crate plus, usually, an `-sdk` crate that is its public API. Directories are kebab-case.
+- `apps/` — binaries that compose gears into a server; `examples/` — reference gears. `examples/toolkit/users-info` is the canonical one.
+- `testing/e2e/` — Python E2E suites; `tools/` — the scripts and helper crates behind the make targets.
+- A directory may have its own `AGENTS.md`. Read it before you work in that directory or below it.
 
 ## Commands
 
-All through make; `make help` lists targets and parameters.
+All through make. `make help` lists every target and its parameters; trust it over any list in a document.
 
-- `make fmt | clippy | test GEAR=<name>` — the gear and its SDK (`test` adds every crate that depends on them). Without `GEAR`: the whole workspace.
-- `make build` — the example server (release); `make build GEAR=<name>` — that gear's crates.
+- `GEAR=<name>` scopes `fmt`, `clippy`, `test` and `build` to one gear and its SDK; `test` also runs every crate that depends on them. Without `GEAR` they cover the workspace, and `build` builds the example server (release).
 - `make gear-ci GEAR=<name>` — what gear-scoped CI runs (fmt, clippy, test).
 - `make dylint` — architecture lints (`cargo gears lint`).
-- `make check` — fmt, clippy, tests, link check, security and architecture lints for the workspace. When adding or renaming crates also run `make check-release-config check-packaging-metadata validate-gear-names`; CI runs them, `make check` does not.
-- Windows: `python tools/scripts/ci.py <target>` covers a subset of targets with no `GEAR` scoping (`tools/AGENTS.md`).
+- `make check` — the local quality gate for the workspace; its prerequisites are on the `check:` line in `gears-rust.mk`. CI runs more than it does: when adding or renaming crates also run `make check-release-config check-packaging-metadata validate-gear-names`.
+- Windows: `python tools/scripts/ci.py <command>` covers part of the targets, with no `GEAR` scoping; `--help` lists the commands.
 
 ## Rules CI enforces
 
 - Workspace lints in the root `Cargo.toml`: clippy `pedantic` is deny; no `unwrap`/`expect` outside tests; `unsafe_code` forbidden; `non_ascii_literal` deny, so no em-dashes or curly quotes in string literals. `clippy.toml` disallows raw SeaORM execution methods; use the secure query builders.
-- Published crates must build on the MSRV (`rust-version` in the root `Cargo.toml`), which is older than the toolchain in `rust-toolchain.toml`.
 - Unused dependencies are caught in CI only by the nightly cargo-shear run (`shear-nightly.yml`), after merge. Remove a dependency when you remove its last use, and run `make shear` (nightly toolchain, cargo-shear) before opening the PR.
 
 ## Conventions
 
 - Commits are signed off (`git commit -s`, DCO) and use `<type>(<scope>): <imperative summary>`; types are in `CONTRIBUTING.md` §2.8.
-- Unit tests go in sibling `*_tests.rs` files (`docs/toolkit_unified_system/12_unit_testing.md`).
+- Unit tests go in sibling `*_tests.rs` files (`docs/toolkit_unified_system/12_unit_testing.md`). A few older modules, some of them in `users-info`, use another layout; do not copy it.
+- Published crates must build on the MSRV (`rust-version` in the root `Cargo.toml`), which is older than the toolchain in `rust-toolchain.toml`. No CI job builds on the MSRV, and clippy flags only standard-library APIs that are newer than it, so do not use newer language features.
+- Do not copy lists into these files (directories, gears, targets, lanes). Name the command or file that owns the list.
 
 ## Where to read more
 

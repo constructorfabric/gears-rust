@@ -28,7 +28,7 @@ Ask the user (one message, not a wall of questions) or infer from the task or de
 1. **Gear name** (kebab-case, e.g. `file-storage`)
 2. **Purpose** — what does this gear do?
 3. **Capabilities needed** — which apply: `db`, `rest`, `stateful`?
-4. **Dependencies** — does it depend on other gears? (e.g. `authz-resolver`, declared as `deps = [authz_resolver]` or `#[toolkit::consumes(...)]`)
+4. **Dependencies** — does it depend on other gears? (e.g. `authz-resolver`; declared with `#[toolkit::consumes(...)]`, or with `deps = [...]` only for a co-located gear whose client `init()` needs)
 5. **SDK needed?** — will other gears consume its API?
 
 Use the answers to determine which docs to load next.
