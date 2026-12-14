@@ -9,7 +9,10 @@ date: 2026-12-13
 
 **Implementation status**: TLS-1 implemented (bundles, reload, the REST client and the client-side mode checks).
 TLS-2a implemented (the `oop_http` TLS listener, the probe-router split, the `https` advertised URI, the listener-side
-mode checks of `oop_http`, the handshake audit event and metrics). Start-up still refuses `native` and `mesh`; see
+mode checks of `oop_http`, the handshake audit event and metrics). TLS-2b implemented (api-gateway's internal listener
+with `internal_bind_addr`, `internal_advertise_uri` and `internal_tls`, the edge/internal route split from the
+visibility axis with the `internal_routes_on_edge` switch for the secure profile, the internal advertised URI in the
+directory, and the listener-side checks of the internal listener). Start-up still refuses `native` and `mesh`; see
 [Implementation plan](#implementation-plan).
 
 ## Table of Contents
@@ -244,14 +247,19 @@ therefore gains an optional second listener, the internal listener (`internal_bi
   other platform-plane routes. No edge route is mounted on it.
 * The split is made at composition. ToolKit's REST composition marks each route as edge or internal: the REST
   projections of contracts that Flight Control provides to other processes and the platform-plane routes are
-  internal. Internal routes are mounted on the internal router.
+  internal. Internal routes are mounted on the internal router. As implemented (TLS-2b), the mark is the existing
+  visibility axis: a route is internal when its operation is not exposed (`OperationSpec::is_internal`), which
+  covers every platform-plane route and every contract projection that keeps its default (not exposed). Both
+  listeners serve one router with one middleware stack, and a gate answers 404 for the routes a listener does not
+  serve.
 * Directory entries for those contracts advertise `internal_advertise_uri`, so workers that resolve through the
   directory move to the internal listener without configuration changes.
 * It is an inter-process listener: it counts in the mode check and the secure-profile check like `oop_http` and
   grpc-hub, so under the secure profile it runs with `client_auth: required`.
 * Under the secure profile, internal routes are not mounted on the edge router when the internal listener is
   configured, so they are not reachable on the edge listener. Outside the secure profile they stay on the edge
-  listener too, so workers with a static endpoint keep working during the rollout.
+  listener too, so workers with a static endpoint keep working during the rollout. The switch is api-gateway's
+  `internal_routes_on_edge` (default `true`); the secure profile sets it to `false`.
 * The edge listener (`bind_addr`) stays outside this ADR. External clients and edge TLS are ADR-0007's; Mode A (the
   built-in edge) and Mode B (an external gateway) keep working unchanged. Kubelet probes keep using the edge
   listener's `/healthz` and `/readyz`, as the Flight Control chart does today

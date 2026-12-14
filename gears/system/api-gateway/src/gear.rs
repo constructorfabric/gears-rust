@@ -42,6 +42,9 @@ use toolkit_security::constants::{DEFAULT_SUBJECT_ID, DEFAULT_TENANT_ID};
 use toolkit_security::{DynInternalAuthenticator, InternalAuthConfig, SecurityContext};
 use toolkit_transport_grpc::InternalAuthInterceptor;
 
+use crate::internal_listener::{
+    InternalListenerSettings, InternalSocket, RouteSurfaces, route_surface_gate, serve_internal,
+};
 use crate::middleware;
 use crate::router_cache::RouterCache;
 use crate::web;
@@ -99,6 +102,10 @@ pub struct ApiGateway {
     /// bundle and the transport rules of `tls.between_processes`.
     client_tls: Mutex<Option<toolkit_contract::runtime::tls::ClientTlsContext>>,
 
+    /// The internal listener (`internal_bind_addr`, ADR-0013), resolved and
+    /// checked at `init`; `None` without one.
+    internal_listener: Mutex<Option<InternalListenerSettings>>,
+
     /// Base URL other pods use to reach this gateway, published once the main
     /// listener binds (from `serve`). Read by the runtime's directory-register
     /// phase (via `ApiGatewayCapability::bound_endpoint`) to advertise in-process
@@ -127,6 +134,7 @@ impl Default for ApiGateway {
             proxy_registry: Arc::new(toolkit_gateway::ProxyRegistry::new()),
             proxy_credential: Mutex::new(None),
             client_tls: Mutex::new(None),
+            internal_listener: Mutex::new(None),
             bound_endpoint: OnceLock::new(),
             bootstrap: bootstrap::BootstrapServer::default(),
         }
@@ -149,6 +157,18 @@ impl ApiGateway {
         // missing or unparseable, rather than crashing later in serve() after other gears
         // have started.
         Self::health_bind_addr(&cfg)?;
+        // The internal listener (ADR-0013): its settings, its TLS and the
+        // listener-side rules of `tls.between_processes`, before anything binds.
+        cfg.validate_internal_listener()
+            .map_err(|e| anyhow::anyhow!(e))?;
+        let client_tls = ctx.client_tls();
+        let prefix = if cfg.internal_bind_addr.is_some() {
+            Self::normalize_prefix_path(&cfg.prefix_path)?
+        } else {
+            String::new()
+        };
+        *self.internal_listener.lock() =
+            InternalListenerSettings::resolve(&cfg, client_tls.as_ref(), &prefix)?;
         // Fail fast on an enabled reverse proxy with no directory_endpoint, rather than
         // starting a proxy that silently serves 404 for every out-of-process route.
         cfg.gateway_proxy
@@ -161,7 +181,7 @@ impl ApiGateway {
         // Fail fast on a zero request timeout, which would 504 every request.
         cfg.defaults.validate().map_err(|e| anyhow::anyhow!(e))?;
         self.config.store(Arc::new(cfg.clone()));
-        *self.client_tls.lock() = ctx.client_tls();
+        *self.client_tls.lock() = client_tls;
 
         debug!(
             "Effective api_gateway configuration:\n{:#?}",
@@ -224,6 +244,27 @@ impl ApiGateway {
         } else {
             Router::new().nest(prefix, router)
         }
+    }
+
+    /// With the internal listener configured, layer the edge/internal route
+    /// gate (ADR-0013) over `router`: the internal listener serves only
+    /// internal routes, and the edge refuses them with
+    /// `internal_routes_on_edge: false`. Unchanged without the internal
+    /// listener. Apply after the middleware stack and before
+    /// [`apply_prefix`](Self::apply_prefix), so the gate sees the declared
+    /// route template.
+    fn gate_route_surfaces(&self, router: Router, config: &ApiGatewayConfig) -> Router {
+        if config.internal_bind_addr.is_none() {
+            return router;
+        }
+        let specs: Vec<toolkit::api::OperationSpec> = self
+            .openapi_registry
+            .operation_specs
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect();
+        let surfaces = RouteSurfaces::from_specs(&specs, config.internal_routes_on_edge);
+        router.layer(from_fn_with_state(surfaces, route_surface_gate))
     }
 
     /// Standalone health-probe router (`/health`, `/healthz`, `/readyz`): all public, no
@@ -299,6 +340,7 @@ impl ApiGateway {
             proxy_registry: Arc::new(toolkit_gateway::ProxyRegistry::new()),
             proxy_credential: Mutex::new(None),
             client_tls: Mutex::new(None),
+            internal_listener: Mutex::new(None),
             bound_endpoint: OnceLock::new(),
             bootstrap: bootstrap::BootstrapServer::default(),
         }
@@ -801,6 +843,7 @@ impl ApiGateway {
         }
 
         let (router, pruner) = self.apply_middleware_stack(router, authn_client, false)?;
+        let router = self.gate_route_surfaces(router, &config);
 
         let prefix = Self::normalize_prefix_path(&config.prefix_path)?;
         let router = Self::apply_prefix(router, &prefix);
@@ -935,7 +978,16 @@ impl ApiGateway {
         let bound_addr = listener.local_addr().unwrap_or(addr);
         tracing::info!("HTTP server bound on {}", bound_addr);
 
-        self.publish_bound_endpoint(&cfg, bound_addr);
+        // The internal listener (ADR-0013) is advertised in the directory in
+        // place of the edge.
+        let internal = self.bind_internal_listener().await?;
+        let internal_socket = if let Some((socket, advertised)) = internal {
+            self.publish_endpoint(advertised);
+            Some(socket)
+        } else {
+            self.publish_bound_endpoint(&cfg, bound_addr);
+            None
+        };
 
         // Bind the separate health listener (if `serve` = separate|both) BEFORE signalling
         // ready, so readiness reflects every listener the pod must accept traffic on.
@@ -951,23 +1003,46 @@ impl ApiGateway {
 
         ready.notify(); // Starting -> Running
 
+        let internal_server =
+            internal_socket.map(|socket| serve_internal(socket, router.clone(), cancel.clone()));
         let main_server = axum::serve(
             listener,
             router.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(Self::shutdown_signal(cancel.clone(), "HTTP server"));
 
-        // Both listeners share the runtime cancellation token, so shutdown fans out to both.
-        if let Some((health_listener, health_router)) = health_bound {
-            let health_server = axum::serve(health_listener, health_router.into_make_service())
-                .with_graceful_shutdown(Self::shutdown_signal(cancel, "health server"));
-            tokio::try_join!(
-                async { main_server.await.map_err(|e| anyhow::anyhow!(e)) },
-                async { health_server.await.map_err(|e| anyhow::anyhow!(e)) },
-            )?;
-            Ok(())
-        } else {
-            main_server.await.map_err(|e| anyhow::anyhow!(e))
+        // All listeners share the runtime cancellation token, so shutdown fans out to each.
+        let health_server = health_bound.map(|(health_listener, health_router)| {
+            axum::serve(health_listener, health_router.into_make_service())
+                .with_graceful_shutdown(Self::shutdown_signal(cancel, "health server"))
+        });
+        tokio::try_join!(
+            async { main_server.await.map_err(|e| anyhow::anyhow!(e)) },
+            async {
+                match health_server {
+                    Some(server) => server.await.map_err(|e| anyhow::anyhow!(e)),
+                    None => Ok(()),
+                }
+            },
+            async {
+                match internal_server {
+                    Some(server) => server.await,
+                    None => Ok(()),
+                }
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Bind the internal listener, if configured; returns it with the URI to
+    /// advertise in the directory.
+    async fn bind_internal_listener(
+        &self,
+    ) -> anyhow::Result<Option<(InternalSocket, Option<String>)>> {
+        let settings = self.internal_listener.lock().clone();
+        match settings {
+            Some(settings) => settings.bind().await.map(Some),
+            None => Ok(None),
         }
     }
 
@@ -980,7 +1055,14 @@ impl ApiGateway {
     /// [`resolve_advertised_endpoint`](Self::resolve_advertised_endpoint);
     /// nothing is published when it returns `None`. Write-once.
     fn publish_bound_endpoint(&self, cfg: &ApiGatewayConfig, bound_addr: SocketAddr) {
-        let Some(advertised) = Self::resolve_advertised_endpoint(cfg, bound_addr) else {
+        self.publish_endpoint(Self::resolve_advertised_endpoint(cfg, bound_addr));
+    }
+
+    /// Publish `advertised` for directory registration (read through
+    /// `ApiGatewayCapability::bound_endpoint`); nothing when `None`.
+    /// Write-once.
+    fn publish_endpoint(&self, advertised: Option<String>) {
+        let Some(advertised) = advertised else {
             return;
         };
         // Write-once: a second publish means `serve` ran twice, a lifecycle bug.
@@ -1405,6 +1487,9 @@ impl ApiGateway {
         // which owns the lifecycle CancellationToken needed to bound the
         // background prune task.
         *self.throttle_key_pruner.lock() = Some(pruner);
+        // One stacked router for both listeners: the gate decides what each
+        // serves, so a route has the same auth layers on either.
+        router = self.gate_route_surfaces(router, &config);
 
         let prefix = Self::normalize_prefix_path(&config.prefix_path)?;
         router = Self::apply_prefix(router, &prefix);
@@ -1466,14 +1551,27 @@ impl toolkit::contracts::ApiGatewayCapability for ApiGateway {
                 Duration::from_millis(cfg.healthcheck_timeout_ms),
             ));
         }
+        let probes = self.gate_route_surfaces(probes, &cfg);
         let prefix = Self::normalize_prefix_path(&cfg.prefix_path)?;
         self.bootstrap.publish(Self::apply_prefix(probes, &prefix));
         let addr = Self::parse_bind_address(&cfg.bind_addr)?;
         let listener = tokio::net::TcpListener::bind(addr).await?;
         let bound = listener.local_addr()?;
         let health_bound = self.bind_health_listener(&cfg).await?;
-        self.bootstrap.start(listener, health_bound, &cancel)?;
-        self.publish_bound_endpoint(&cfg, bound);
+        // The internal listener serves from this stage on, so workers reach
+        // the system routes (types-registry, GTS publication) on it.
+        let internal = self.bind_internal_listener().await?;
+        let internal_advertised = internal.as_ref().map(|(_, advertised)| advertised.clone());
+        self.bootstrap.start(
+            listener,
+            health_bound,
+            internal.map(|(socket, _)| socket),
+            &cancel,
+        )?;
+        match internal_advertised {
+            Some(advertised) => self.publish_endpoint(advertised),
+            None => self.publish_bound_endpoint(&cfg, bound),
+        }
         Ok(Some(base))
     }
 

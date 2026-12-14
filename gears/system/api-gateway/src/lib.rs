@@ -15,6 +15,8 @@ mod assets;
 mod config;
 /// CORS layer construction from [`CorsConfig`].
 mod cors;
+/// Flight Control's internal listener and the edge/internal route split (ADR-0013).
+mod internal_listener;
 /// HTTP middleware stack: auth, throttling, metrics, access logging and related layers.
 pub mod middleware;
 mod proxy;

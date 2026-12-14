@@ -1,0 +1,350 @@
+//! Flight Control's internal listener (ADR-0013,
+//! `cpt-cf-adr-encryption-between-processes`, "Flight Control internal
+//! listener").
+//!
+//! The edge listener (`bind_addr`) serves external clients; the optional
+//! internal listener (`internal_bind_addr`) serves the routes other processes
+//! call, over TLS from `internal_tls` when set. Both serve one router, built
+//! once with one middleware stack, so the auth layers of a route are the same
+//! on either listener. Which routes a listener serves is decided per request
+//! by [`route_surface_gate`]:
+//!
+//! - A route is *internal* when its operation is not exposed
+//!   ([`OperationSpec::is_internal`]): every platform-plane route, and every
+//!   route not marked `.exposed()`, such as the types-registry routes and
+//!   the REST projection of authz-resolver.
+//! - The internal listener serves internal routes only: no `/docs`,
+//!   `/openapi.json`, health probe, exposed route or reverse-proxy fallback.
+//! - The edge listener serves everything, as before, unless
+//!   `internal_routes_on_edge: false` (set by the secure installation
+//!   profile); it then answers 404 for internal routes.
+//!
+//! The listener a request arrived on travels as the [`ListenerSurface`]
+//! request extension, inserted by the internal listener's service; a request
+//! without it came in on the edge.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use anyhow::Context as _;
+use axum::extract::{MatchedPath, Request, State};
+use axum::http::{Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse as _, Response};
+use axum::{Extension, Router};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use toolkit::api::OperationSpec;
+use toolkit::bootstrap::tls::{
+    API_GATEWAY_INTERNAL_LISTENER, ListenerTlsCheck, build_listener_tls,
+    check_internal_listener_configured, check_listener_tls,
+};
+use toolkit::runtime::{TlsListener, TlsListenerOptions, TlsMakeService};
+use toolkit_contract::runtime::tls::ClientTlsContext;
+use toolkit_security::tls::{BetweenProcesses, ServerTls};
+
+use crate::config::ApiGatewayConfig;
+
+/// The `listener` label of the internal listener's TLS handshake audit
+/// events and metric.
+pub const INTERNAL_LISTENER_NAME: &str = "api_gateway_internal";
+
+/// The listener a request arrived on (request extension).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenerSurface {
+    /// The internal listener (`internal_bind_addr`).
+    Internal,
+}
+
+/// Which listener serves which route; the state of [`route_surface_gate`].
+#[derive(Debug, Clone)]
+pub struct RouteSurfaces {
+    /// Route template (unprefixed, as declared) → method → internal.
+    routes: Arc<HashMap<String, HashMap<Method, bool>>>,
+    /// Whether the edge keeps serving internal routes
+    /// (`internal_routes_on_edge`).
+    edge_serves_internal: bool,
+}
+
+impl RouteSurfaces {
+    /// Classify the operations of `specs`.
+    pub fn from_specs<'a>(
+        specs: impl IntoIterator<Item = &'a OperationSpec>,
+        edge_serves_internal: bool,
+    ) -> Self {
+        let mut routes: HashMap<String, HashMap<Method, bool>> = HashMap::new();
+        for spec in specs {
+            routes
+                .entry(spec.path.clone())
+                .or_default()
+                .insert(spec.method.clone(), spec.is_internal());
+        }
+        Self {
+            routes: Arc::new(routes),
+            edge_serves_internal,
+        }
+    }
+
+    /// Whether `method` on `template` is internal; `None` when no operation
+    /// declares it. An undeclared `HEAD` is the declared `GET`, as axum
+    /// answers it.
+    fn internal(&self, method: &Method, template: &str) -> Option<bool> {
+        let methods = self.routes.get(template)?;
+        methods.get(method).copied().or_else(|| {
+            (*method == Method::HEAD)
+                .then(|| methods.get(&Method::GET).copied())
+                .flatten()
+        })
+    }
+
+    /// Whether the internal listener serves `method` on `template`: an
+    /// internal operation only.
+    fn internal_serves(&self, method: &Method, template: Option<&str>) -> bool {
+        template.is_some_and(|template| self.internal(method, template) == Some(true))
+    }
+
+    /// Whether the edge listener serves `method` on `template`. With
+    /// `internal_routes_on_edge: false` it refuses an internal operation, and
+    /// any other method of a template whose operations are all internal, so a
+    /// 405 does not reveal the route.
+    fn edge_serves(&self, method: &Method, template: Option<&str>) -> bool {
+        if self.edge_serves_internal {
+            return true;
+        }
+        let Some(template) = template else {
+            // Not a declared route: a gateway route or the proxy fallback.
+            return true;
+        };
+        match self.internal(method, template) {
+            Some(internal) => !internal,
+            None => !self
+                .routes
+                .get(template)
+                .is_some_and(|methods| methods.values().all(|internal| *internal)),
+        }
+    }
+}
+
+/// Answer 404 for a route the listener the request arrived on does not
+/// serve; see the module docs. Layered on the routed router, before the
+/// `prefix_path` nesting, so the matched route is the declared template.
+pub async fn route_surface_gate(
+    State(surfaces): State<RouteSurfaces>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let template = request
+        .extensions()
+        .get::<MatchedPath>()
+        .is_some()
+        .then(|| crate::middleware::auth::policy_path(&request));
+    let internal =
+        request.extensions().get::<ListenerSurface>() == Some(&ListenerSurface::Internal);
+    let served = if internal {
+        surfaces.internal_serves(request.method(), template.as_deref())
+    } else {
+        surfaces.edge_serves(request.method(), template.as_deref())
+    };
+    if served {
+        return next.run(request).await;
+    }
+    tracing::debug!(
+        method = %request.method(),
+        path = %request.uri().path(),
+        listener = if internal { "internal" } else { "edge" },
+        "route not served on this listener"
+    );
+    StatusCode::NOT_FOUND.into_response()
+}
+
+/// The internal listener's settings, resolved and checked at `init`.
+#[derive(Clone)]
+pub struct InternalListenerSettings {
+    addr: SocketAddr,
+    tls: Option<Arc<ServerTls>>,
+    explicit_advertise: Option<String>,
+    prefix: String,
+}
+
+impl std::fmt::Debug for InternalListenerSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InternalListenerSettings")
+            .field("addr", &self.addr)
+            .field("tls", &self.tls.as_ref().map(|tls| tls.bundle().name()))
+            .field("explicit_advertise", &self.explicit_advertise)
+            .field("prefix", &self.prefix)
+            .finish()
+    }
+}
+
+impl InternalListenerSettings {
+    /// Resolve the internal listener of `cfg` against the process TLS
+    /// settings, and apply the listener-side rules of ADR-0013 to it and its
+    /// advertised URI. `prefix` is the normalized `prefix_path`.
+    ///
+    /// # Errors
+    /// `native` without the internal listener, an invalid
+    /// `internal_bind_addr`, an `internal_tls` that cannot be built, or a
+    /// broken listener or advertise rule. Messages name the setting.
+    pub fn resolve(
+        cfg: &ApiGatewayConfig,
+        tls_context: Option<&ClientTlsContext>,
+        prefix: &str,
+    ) -> anyhow::Result<Option<Self>> {
+        let mode = tls_context.map_or(BetweenProcesses::None, ClientTlsContext::mode);
+        check_internal_listener_configured(mode, cfg.internal_bind_addr.is_some())?;
+        let Some(raw) = cfg.internal_bind_addr.as_deref() else {
+            return Ok(None);
+        };
+        let addr: SocketAddr = raw.parse().map_err(|e| {
+            anyhow::anyhow!(
+                "{}: invalid bind address '{raw}': {e}",
+                API_GATEWAY_INTERNAL_LISTENER.listen_addr
+            )
+        })?;
+        let tls = build_listener_tls(
+            API_GATEWAY_INTERNAL_LISTENER.tls,
+            cfg.internal_tls.as_ref(),
+            tls_context,
+        )?;
+        let settings = Self {
+            addr,
+            tls,
+            explicit_advertise: cfg.internal_advertise_uri.clone(),
+            prefix: prefix.to_owned(),
+        };
+        check_listener_tls(
+            &API_GATEWAY_INTERNAL_LISTENER,
+            &ListenerTlsCheck {
+                mode,
+                listen_addr: addr,
+                advertise_uri: &settings.advertise_uri(addr),
+                advertise_explicit: settings.explicit_advertise.is_some(),
+                tls: settings.tls.as_deref(),
+            },
+        )?;
+        Ok(Some(settings))
+    }
+
+    /// The advertised URI: `internal_advertise_uri` verbatim, or the bound
+    /// address with the prefix, `https` with TLS.
+    fn advertise_uri(&self, bound: SocketAddr) -> String {
+        self.explicit_advertise.clone().unwrap_or_else(|| {
+            let scheme = if self.tls.is_some() { "https" } else { "http" };
+            format!("{scheme}://{bound}{}", self.prefix)
+        })
+    }
+
+    /// Bind the listener. Returns it with the URI to advertise in the
+    /// directory, `None` for an unspecified bind without
+    /// `internal_advertise_uri` (not routable; `native` refuses it at
+    /// `init`).
+    ///
+    /// # Errors
+    /// The address cannot be bound.
+    pub async fn bind(&self) -> anyhow::Result<(InternalSocket, Option<String>)> {
+        let tcp = TcpListener::bind(self.addr).await.with_context(|| {
+            format!(
+                "{}: cannot bind {}",
+                API_GATEWAY_INTERNAL_LISTENER.listen_addr, self.addr
+            )
+        })?;
+        let bound = tcp.local_addr()?;
+        let advertised = self.advertised(bound);
+        log_bound(bound, self.tls.as_ref());
+        let socket = if let Some(tls) = &self.tls {
+            InternalSocket::Tls(TlsListener::new(
+                tcp,
+                Arc::clone(tls),
+                &TlsListenerOptions::new(INTERNAL_LISTENER_NAME),
+            )?)
+        } else {
+            InternalSocket::Plain(tcp)
+        };
+        Ok((socket, advertised))
+    }
+
+    /// The URI to advertise for a listener bound to `bound`; `None` (logged)
+    /// for an unspecified bind without `internal_advertise_uri`.
+    fn advertised(&self, bound: SocketAddr) -> Option<String> {
+        if self.explicit_advertise.is_none() && bound.ip().is_unspecified() {
+            tracing::warn!(
+                bound_addr = %bound,
+                "internal listener bound on a wildcard address with no `internal_advertise_uri`; \
+                 skipping directory registration endpoint (set `internal_advertise_uri`)"
+            );
+            return None;
+        }
+        Some(self.advertise_uri(bound))
+    }
+}
+
+fn log_bound(bound: SocketAddr, tls: Option<&Arc<ServerTls>>) {
+    if let Some(tls) = tls {
+        tracing::info!(
+            addr = %bound,
+            bundle = tls.bundle().name(),
+            client_auth = %tls.client_auth(),
+            fips = tls.fips(),
+            "API gateway internal listener bound with TLS"
+        );
+    } else {
+        tracing::info!(addr = %bound, "API gateway internal listener bound");
+    }
+}
+
+/// A bound internal listener: plaintext, or TLS (`internal_tls`).
+pub enum InternalSocket {
+    Plain(TcpListener),
+    Tls(TlsListener),
+}
+
+/// Serve `router` on the internal listener until `shutdown`; every request
+/// carries [`ListenerSurface::Internal`].
+///
+/// # Errors
+/// The server fails, or the TLS accept loop stopped (the listener then
+/// accepts nothing more).
+pub async fn serve_internal(
+    socket: InternalSocket,
+    router: Router,
+    shutdown: CancellationToken,
+) -> anyhow::Result<()> {
+    let router = router.layer(Extension(ListenerSurface::Internal));
+    match socket {
+        InternalSocket::Plain(listener) => axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown.cancelled_owned())
+        .await
+        .map_err(anyhow::Error::from),
+        InternalSocket::Tls(listener) => {
+            let failure = listener.failure();
+            let stop = {
+                let failure = failure.clone();
+                async move {
+                    tokio::select! {
+                        () = shutdown.cancelled() => {}
+                        () = failure.cancelled() => {}
+                    }
+                }
+            };
+            let result = axum::serve(listener, TlsMakeService::new(router))
+                .with_graceful_shutdown(stop)
+                .await;
+            if failure.is_cancelled() {
+                anyhow::bail!(
+                    "the API gateway internal TLS listener stopped accepting connections"
+                );
+            }
+            result.map_err(anyhow::Error::from)
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "internal_listener_tests.rs"]
+mod tests;

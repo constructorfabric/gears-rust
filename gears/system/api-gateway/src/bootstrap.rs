@@ -1,4 +1,5 @@
-//! One listener serves probes, system routes, then the complete API.
+//! One listener serves probes, system routes, then the complete API; the
+//! optional internal listener serves the internal routes of the same routers.
 //! Each router receives its auth layers before publication.
 
 use std::sync::{Arc, OnceLock};
@@ -32,11 +33,14 @@ impl BootstrapServer {
         self.cancel.get()
     }
 
-    /// Serve the bound main and optional health listeners on the published router.
+    /// Serve the bound main, optional health and optional internal listeners
+    /// on the published router. The internal listener serves only the
+    /// internal routes of each published router (ADR-0013).
     pub(super) fn start(
         &self,
         listener: TcpListener,
         health_bound: Option<(TcpListener, Router)>,
+        internal: Option<crate::internal_listener::InternalSocket>,
         cancel: &CancellationToken,
     ) -> anyhow::Result<()> {
         let live = Arc::clone(&self.routes);
@@ -49,18 +53,33 @@ impl BootstrapServer {
             .set(stop.clone())
             .map_err(|_| anyhow::anyhow!("REST bootstrap already started"))?;
         let task = tokio::spawn(async move {
+            let internal = internal.map(|socket| {
+                crate::internal_listener::serve_internal(socket, outer.clone(), stop.clone())
+            });
             let main = axum::serve(
                 listener,
                 outer.into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
             .with_graceful_shutdown(stop.clone().cancelled_owned());
-            if let Some((listener, router)) = health_bound {
-                let health = axum::serve(listener, router.into_make_service())
-                    .with_graceful_shutdown(stop.cancelled_owned());
-                tokio::try_join!(main.into_future(), health.into_future())?;
-            } else {
-                main.await?;
-            }
+            let health = health_bound.map(|(listener, router)| {
+                axum::serve(listener, router.into_make_service())
+                    .with_graceful_shutdown(stop.cancelled_owned())
+            });
+            tokio::try_join!(
+                async { main.await.map_err(anyhow::Error::from) },
+                async {
+                    match health {
+                        Some(health) => health.await.map_err(anyhow::Error::from),
+                        None => Ok(()),
+                    }
+                },
+                async {
+                    match internal {
+                        Some(internal) => internal.await,
+                        None => Ok(()),
+                    }
+                },
+            )?;
             Ok(())
         });
         *self.task.lock() = Some(tokio_util::task::AbortOnDropHandle::new(task));

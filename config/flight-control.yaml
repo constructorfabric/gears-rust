@@ -39,6 +39,16 @@ gears:
       # Without it, REST-host registration is skipped and boot stalls ~5s.
       # Loopback is right for local/dev; in K8s set this to the pod's Service DNS.
       advertise_uri: "http://127.0.0.1:8087"
+      # Optional internal listener for the routes workers call (types-registry,
+      # GTS publication, platform-plane routes; ADR-0013). Off here. When set,
+      # the directory advertises internal_advertise_uri instead of advertise_uri,
+      # and internal_tls takes a bundle from the top-level `tls.bundles`:
+      # internal_bind_addr: "0.0.0.0:8443"
+      # internal_advertise_uri: "https://flight-control-internal.gears.svc.cluster.local:8443"
+      # internal_tls:
+      #   bundle: internal
+      #   client_auth: required        # none | optional | required
+      # internal_routes_on_edge: true  # false drops internal routes from bind_addr
       enable_docs: true
       cors_enabled: false
       openapi:
