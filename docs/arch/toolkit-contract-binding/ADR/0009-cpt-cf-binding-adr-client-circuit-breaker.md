@@ -1,6 +1,6 @@
 ---
 status: accepted
-date: 2026-11-06
+date: 2026-12-14
 ---
 
 # Client-Side Circuit Breaker in Generated Contract Clients
@@ -33,6 +33,12 @@ decision: [toolkit ADR-0005](../../../adrs/toolkit/0005-toolkit-client-circuit-b
 (`cpt-toolkit-adr-client-circuit-breaker`). This ADR records how the generated contract clients use
 it: where the contract declares anything, what counts as a failure for a contract call, how state is
 kept per endpoint, and how it is configured per dependency.
+
+Scope. Issue #5561 asked for three mechanisms: a circuit breaker, a retry budget, and deadline
+propagation. This ADR decides the circuit breaker only. The retry budget (retries as a share of
+traffic across call layers) and deadline propagation (passing the remaining time downstream) are
+not decided here and are deferred to gears-platform-next. For Platform 1.0 the bound on a remote
+call is the per-attempt deadline described in [Deadlines](#deadlines).
 
 Note on numbering: `docs/arch/toolkit-oop/ADR/` also has an ADR-0009
 (`cpt-cf-adr-instance-addressable-discovery`). Cross references to either use the `cpt-` id.
@@ -94,9 +100,9 @@ longer taken from the backend's budget, and an attempt that never arrives is sti
 
 | Outcome | REST | gRPC |
 |---------|------|------|
-| **Failure** | connect, TLS and transport errors; transport timeout; proxy refused the `CONNECT` tunnel; 502/503/504 without `application/problem+json` | any channel error (connect, reset, per-call timeout); trailers-only `UNAVAILABLE` or `DEADLINE_EXCEEDED` without `x-toolkit-problem-bin` |
+| **Failure** | connect, TLS and transport errors; transport timeout or deadline (`HttpError::Timeout`, `HttpError::DeadlineExceeded`); proxy refused the `CONNECT` tunnel; 502/503/504 without `application/problem+json` | any channel error (connect, reset, per-call timeout); trailers-only `UNAVAILABLE` or `DEADLINE_EXCEEDED` without `x-toolkit-problem-bin` |
 | **Success** (the provider answered) | every other response, including a canonical Problem with status 503, 429 and 500 | every other response, including a canonical Problem and `RESOURCE_EXHAUSTED` |
-| **Not seen or not counted** | `Overloaded` (shed by the client's own limiter before the attempt), credential errors, a misconfigured proxy or its `407`, `Unresolved` (no endpoint, no client yet), cancelled calls | `Unresolved`, cancelled calls |
+| **Not seen or not counted** | `Overloaded` (shed by the client's own limiter before the attempt), credential errors, a misconfigured proxy or its `407`, `Unresolved` (no endpoint, no client yet), cancelled calls | `Unresolved`, credential errors (metadata is attached before the channel), cancelled calls |
 
 A request marked `#[circuit_breaker(skip)]` bypasses the breaker on both transports.
 
@@ -105,20 +111,46 @@ A request marked `#[circuit_breaker(skip)]` bypasses the breaker on both transpo
 An open breaker fails the attempt with `TransportError::CircuitOpen { retry_after }` without touching
 the network. It is **not transient**: an in-call retry loop or a stream reconnect stops at once
 instead of being refused again. It maps to canonical `ServiceUnavailable` with `retry_after` (whole
-seconds, at least 1), which the REST server renders as a 503 Problem with `Retry-After`. A caller one
+seconds, rounded down, at least 1), which the REST server renders as a 503 Problem with `Retry-After`. A caller one
 hop further up sees a Problem and counts it as an answer, so the breakers do not cascade.
+
+### Deadlines
+
+Every generated client has a per-attempt deadline, `ClientConfig::timeout`: 30 s by default
+(`ClientConfig::new`), set per client with the `timeout` tuning key. It bounds one attempt, timed
+from the attempt's arrival at the transport; time spent before that (auth, the client's queue) is
+not counted against it. It does not bound the logical call: there is no whole-call budget across
+the attempts and backoff delays of a `#[retryable]` call.
+
+* **REST**: the `toolkit-http` timeout layer, set to `timeout`, bounds the wait for response
+  headers, so a timed-out attempt reaches the breaker as a timeout. The outer timer of
+  `send_unary` (`timeout` plus the 50 ms grace above) also bounds the body. A stream open is
+  bounded the same way; stream items are bounded by `stream_idle_timeout` (60 s by default).
+* **gRPC**: `configured_endpoint` sets tonic's `Endpoint::timeout` to `timeout` for `connect` and
+  `connect_lazy` (the constructor the `<Contract>GrpcResolvingClient` uses). The channel enforces it per call, up to the response headers; it is not sent to
+  the server as `grpc-timeout`. A fired deadline is a channel error, so the breaker counts it, and
+  `map_call_status` maps it to `TransportError::Timeout`. A channel passed to `new` keeps the
+  timeout its builder set. Nothing bounds the call after the response headers: neither the
+  unary response message nor server-stream items have a deadline (`stream_idle_timeout` is
+  REST-only); HTTP/2 keepalive (30 s interval, 10 s timeout) detects only a dead peer.
+
+Not decided here, deferred to gears-platform-next: a retry budget, a whole-call budget, and
+deadline propagation (the remaining time sent downstream, for gRPC as `grpc-timeout`).
 
 ### State per endpoint
 
 * A `DirectoryResolvingClient` (`<Contract>RestResolvingClient`, `<Contract>GrpcResolvingClient`)
-  keeps one client per endpoint URI, up to 16, each with its own breaker named `<gear>@<uri>`. The
-  directory's round-robin reuses them instead of rebuilding clients and resetting breakers.
+  keeps one client per endpoint URI, up to 16, each with its own breaker named `<gear>@<uri>`,
+  where `<gear>` is the providing gear (`ResolveTarget::gear`). The directory's round-robin reuses
+  them instead of rebuilding clients and resetting breakers. A static `endpoint` override in
+  `clients.consumes` (ADR-0004) is still a resolving client, with a fixed resolver, so it gets a
+  breaker named `<gear>@<endpoint>` too.
 * An attempt classified as a failure calls `EndpointResolver::invalidate(target)`, at most once per
   second per endpoint, so the next call asks the directory again instead of waiting out the
-  resolver's cache TTL (1.5 s). When the directory has no live endpoint, all cached clients and their
-  breakers are dropped.
+  resolver's cache TTL (1.5 s). When the directory has no live endpoint, or the lookup itself fails,
+  all cached clients and their breakers are dropped.
 * A client wired by `#[toolkit::provides]` (`clients.provides`, one static endpoint) has one breaker,
-  named `<gear>:<Contract>`.
+  named `<gear>:<Contract>`, where `<gear>` is the gear whose config wires the client.
 
 ### Contract surface: `#[circuit_breaker(skip)]`
 
@@ -154,12 +186,33 @@ gears:
 defaults; `{ enabled: false }` turns the breaker off for that client. An
 invalid value fails config parsing, which is a boot error.
 
+**Turning it off under a service mesh.** Where the mesh already ejects failing endpoints (Envoy or
+Istio outlier detection), set `circuit_breaker: { enabled: false }` in `clients.defaults` for every
+client of a gear, or per entry. There is no process-wide switch; each gear's `clients` section is
+set. With `enabled: false` the REST client gets no breaker in its attempt slot, and the gRPC
+channel gets a pass-through breaker that neither counts nor rejects. The endpoint-failure hook
+differs: on REST it goes with the breaker, so a failing endpoint is looked up again only after
+the resolver's cache TTL; the gRPC pass-through layer still classifies attempts and runs the hook.
+
 **On by default.** Every client built through wiring gets a breaker: `#[toolkit::consumes]` and
 `#[toolkit::provides]`, REST and gRPC, and any `<Contract>…ResolvingClient` built by hand.
 `ClientConfig::new()` has none; `ClientConfig::with_circuit_breaker` adds one.
 
 The split between contract and config follows Resilience4j; per-endpoint state follows Envoy
 outlier detection. The comparison with other libraries is in toolkit ADR-0005.
+
+### Observability
+
+Generated clients attach no `CircuitBreakerObserver`, so they export no
+`resilience.circuit_breaker.*` metrics (toolkit ADR-0005, *Observability*). State changes are
+logged by `toolkit-resilience` through `tracing`, with the breaker name in the `breaker` field:
+`warn` "circuit breaker opened" (with `open_for`), `debug` "circuit breaker half-open", `info`
+"circuit breaker closed". A refused call surfaces as `ServiceUnavailable` with the detail "circuit
+breaker open: recent calls to the provider failed".
+
+The per-endpoint names (`<gear>@<uri>`) suit logs and rejections. As a metric attribute a name
+that carries a resolved address grows with every redeploy (toolkit ADR-0005, *Consequences*), so
+exporting breaker metrics from generated clients needs a bounded name first. That is a follow-up.
 
 ### Consequences
 
@@ -173,6 +226,8 @@ outlier detection. The comparison with other libraries is in toolkit ADR-0005.
   otherwise their timeouts open the breaker.
 * Counting is per attempt: a `#[retryable]` call that makes three attempts against a dead endpoint
   records three failures.
+* A failed directory lookup drops the cached clients, so their breakers start closed again on
+  the next resolved call.
 * Hand-written clients do not get a breaker. cluster-sdk's gRPC client (one channel for four
   services) can add `CircuitBreakerLayer` to its channel later.
 * A gRPC status sent in trailers after the response headers (a server-streaming error, or a server
@@ -229,6 +284,13 @@ outlier detection. The comparison with other libraries is in toolkit ADR-0005.
   [`0008-cpt-cf-binding-adr-grpc-projection.md`](./0008-cpt-cf-binding-adr-grpc-projection.md):
   the generated gRPC client and its channel.
 * Integration: `libs/toolkit-contract/src/runtime/breaker.rs`, `src/grpc/mod.rs`
-  (`GrpcChannel`, `guard_channel`, `GrpcEndpointFailure`), `src/runtime/client.rs`
-  (`send_unary`, `map_send_error`), `src/runtime/resolving.rs`, `src/wiring.rs`
-  (`ClientTuning::circuit_breaker`).
+  (`GrpcChannel`, `guard_channel`, `GrpcEndpointFailure`, `configured_endpoint`,
+  `map_call_status`), `src/runtime/client.rs` (`send_unary`, `map_send_error`),
+  `src/runtime/config.rs` (`ClientConfig::timeout`), `src/runtime/resolving.rs`, `src/wiring.rs`
+  (`ClientTuning::circuit_breaker`, `ClientTuning::circuit_breaker_for`);
+  `libs/toolkit/src/clients_config.rs` (the `clients` section and the `defaults` merge).
+* Follow-ups, not part of this decision:
+  * retry budget and deadline propagation (#5561), deferred to gears-platform-next;
+  * breaker metrics for generated clients, under a bounded name;
+  * a bound for gRPC calls after the response headers (the unary message, server-stream items);
+  * the same endpoint-failure hook on REST and gRPC when the breaker is off.

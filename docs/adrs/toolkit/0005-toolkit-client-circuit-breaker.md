@@ -1,7 +1,7 @@
 ---
 description: "A client-side circuit breaker in a small own crate, `toolkit-resilience`, used as a tower layer that sees every attempt below retry, for REST and gRPC clients alike."
 status: accepted
-date: 2026-11-06
+date: 2026-12-14
 ---
 
 # Own client-side circuit breaker in `toolkit-resilience`, counted per attempt below retry
@@ -86,7 +86,7 @@ takes a `Permit` with `try_acquire` and records an `Outcome` on it: `Success`, `
 * A permit dropped without an outcome (a cancelled call, a local error before the request left) counts for nothing and returns its half-open slot.
 * An outcome recorded after the breaker changed state is ignored: a call that started before the breaker opened says nothing about the backend now.
 * The closed-state check is lock-free, through an atomic mirror of the state.
-* State changes are logged: `warn` on open, `info` on close.
+* State changes are logged through `tracing`, with the breaker name in the `breaker` field: `warn` "circuit breaker opened", `debug` "circuit breaker half-open", `info` "circuit breaker closed".
 
 ### Tower Layer
 
@@ -166,6 +166,10 @@ An open breaker's rejection is not transient: a retry loop stops at once instead
 again for each attempt. Counting is per attempt, so a call that makes three attempts against a dead
 backend records three failures, and the breaker opens sooner.
 
+A retry budget across call layers and deadline propagation are not part of this decision; they are
+deferred to gears-platform-next (#5561). The per-attempt deadline of the generated clients is
+described in `cpt-cf-binding-adr-client-circuit-breaker`, *Deadlines*.
+
 ### Configuration and Defaults
 
 `CircuitBreakerConfig`:
@@ -208,7 +212,7 @@ directory again, so a short open period with one probe recovers sooner at little
 * Good, because every pattern's metrics follow one naming scheme, and consumers with their own metrics plug in through observers.
 * Bad, because the platform maintains the code: a few hundred lines plus tests.
 * Breaker state is per process and per breaker; nothing is shared across replicas.
-* The breaker name is the metric attribute, so names must come from configuration. A name per resolved endpoint address (for example `gear@ip:port`) grows the series with every redeploy.
+* The breaker name is the metric attribute, so names must come from configuration. A name per resolved endpoint address (for example `gear@ip:port`) grows the series with every redeploy. Generated contract clients name their breakers per endpoint for logs and rejections and attach no metrics observer (`cpt-cf-binding-adr-client-circuit-breaker`, *Observability*).
 * A layer sees what reaches it as a response head or an error. A gRPC status sent in trailers after the response headers, or a stream that fails after its head, is not classified.
 
 ### Confirmation
@@ -236,7 +240,8 @@ directory again, so a short open period with one probe recovers sooner at little
 
 * Follow-ups:
   * metric names for the next patterns (retry, bulkhead), added with their implementations;
-  * steering calls away from an endpoint whose breaker is open, instead of failing them fast.
+  * steering calls away from an endpoint whose breaker is open, instead of failing them fast;
+  * retry budget and deadline propagation (#5561), deferred to gears-platform-next.
 * Code: `libs/toolkit-resilience` (`README.md`, `src/circuit_breaker/`, `src/metrics/`); `libs/toolkit-http/src/builder.rs` (`with_attempt_layer`).
 
 ## Traceability
