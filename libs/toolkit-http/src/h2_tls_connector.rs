@@ -77,7 +77,7 @@ struct Current {
     generation: u64,
     https: Https,
     /// A newer generation whose config could not be built: logged and
-    /// counted once, retried on each new connection.
+    /// counted once, not built again.
     failed: Option<u64>,
 }
 
@@ -136,37 +136,54 @@ impl H2TlsConnector {
 }
 
 impl BundleSource {
-    /// The connector of the bundle's current generation, built on first use.
+    /// The connector of the bundle's current generation, built once, on the
+    /// first connection that sees it.
+    ///
     /// A generation whose config cannot be built keeps the previous one; the
-    /// failure is logged and counted on the bundle once per generation.
+    /// failure is logged and counted on the bundle once, and that generation
+    /// is not built again: the next reload brings the next attempt. The
+    /// build runs outside the lock, which is held only to read and swap.
     fn connector(&self) -> Https {
         let material = self.bundle.current();
         let generation = material.generation();
-        // Each field is replaced whole, so a poisoned lock still holds a
-        // usable connector.
-        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
-        if current.generation != generation {
-            match bundle_config(&material, self.fallback_roots.as_ref(), self.min_version) {
-                Ok(config) => {
-                    current.https = h2_https(self.tcp.clone(), config);
-                    current.generation = generation;
-                    current.failed = None;
-                }
-                Err(err) if current.failed != Some(generation) => {
-                    current.failed = Some(generation);
-                    self.bundle.record_failure();
-                    tracing::error!(
-                        bundle = self.bundle.name(),
-                        generation,
-                        error = %err,
-                        "cannot build an HTTP/2 TLS client config for the reloaded bundle; \
-                         new connections keep the previous material"
-                    );
-                }
-                Err(_) => {}
+        {
+            let current = self.lock_current();
+            if current.generation >= generation || current.failed == Some(generation) {
+                return current.https.clone();
+            }
+        }
+        let built = bundle_config(&material, self.fallback_roots.as_ref(), self.min_version);
+        let mut current = self.lock_current();
+        // Another connection may have settled this generation meanwhile;
+        // generations only grow.
+        if current.generation >= generation || current.failed == Some(generation) {
+            return current.https.clone();
+        }
+        match built {
+            Ok(config) => {
+                current.https = h2_https(self.tcp.clone(), config);
+                current.generation = generation;
+                current.failed = None;
+            }
+            Err(err) => {
+                current.failed = Some(generation);
+                self.bundle.record_failure();
+                tracing::error!(
+                    bundle = self.bundle.name(),
+                    generation,
+                    error = %err,
+                    "cannot build an HTTP/2 TLS client config for the reloaded bundle; \
+                     new connections keep the previous material until the next reload"
+                );
             }
         }
         current.https.clone()
+    }
+
+    /// Each field is replaced whole, so a poisoned lock still holds a usable
+    /// connector.
+    fn lock_current(&self) -> std::sync::MutexGuard<'_, Current> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

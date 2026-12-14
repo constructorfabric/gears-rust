@@ -272,12 +272,13 @@ pub fn check_tls(config: &crate::runtime::config::ClientConfig) -> Result<(), Tr
 }
 
 /// The tonic endpoint for `config`: per-call timeout, connect timeout and
-/// HTTP/2 keepalive. It carries no TLS: connect it through [`lazy_channel`]
-/// or [`connect_channel`], which add the TLS connector for `https`.
+/// HTTP/2 keepalive. It carries no TLS, so it stays private: channels are
+/// built by [`lazy_channel`] and [`connect_channel`], which add the TLS
+/// connector for `https`.
 ///
 /// # Errors
 /// [`TransportError::Network`] for an invalid URI.
-pub fn configured_endpoint(
+fn configured_endpoint(
     config: &crate::runtime::config::ClientConfig,
 ) -> Result<tonic::transport::Endpoint, TransportError> {
     Ok(
