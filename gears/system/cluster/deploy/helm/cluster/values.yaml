@@ -1,3 +1,13 @@
+# Deployment prerequisites (the chart does not create them):
+#  - Release name must be `cluster`: the Directory only lets a ServiceAccount register a
+#    gear whose name equals the account's name
+#    (gears/system/service-discovery/src/domain/authz.rs).
+#  - Secret `cluster-db` with key `password`, and a PostgreSQL database `cluster`
+#    (host `cluster-postgres`).
+#  - Flight Control for Directory registration.
+#  - Optional: enable networkPolicy to restrict the coordination port (50051) to platform
+#    namespaces, and pdb. A preStop delay needs toolkit-common support (not available yet).
+
 # One replica until the cross-replica failover suite lands (DESIGN section 3.15, Profile 3);
 # leases are store-owned, so a transiently doubled pod during a rollout is harmless.
 replicaCount: 1
@@ -72,6 +82,17 @@ extraEnvFrom: []
 # Optional chart-managed Secrets (templates/secrets.yaml); extraEnv can also reference
 # existing Secrets.
 secrets: []
+# networkPolicy and pdb are opt-in, off by default; pdb takes minAvailable or maxUnavailable.
+# Enabling networkPolicy denies all ingress to the pod except what `networkPolicy.ingress`
+# allows, so supply those rules first: the gRPC port from platform namespaces, and
+# the HTTP port (probes) if the CNI also filters kubelet traffic.
+# Egress stays open unless `networkPolicy.egress` has rules (or `policyTypes` lists Egress);
+# it is then denied except for those rules, which must cover DNS, PostgreSQL, the
+# Kubernetes API server (TokenReview) and the Directory.
+networkPolicy:
+  enabled: false
+pdb:
+  enabled: false
 extraVolumes: []
 extraVolumeMounts: []
 podLabels: {}
@@ -122,8 +143,8 @@ config:
         config:
           profiles:
             # The event broker's profile. leader_election and lock ride the SDK defaults over
-            # this cache; bind `provider: k8s` for native Lease election after granting the
-            # ServiceAccount Lease access.
+            # this cache; `provider: k8s` additionally needs an image built with the `k8s` feature
+            # and Lease access for the ServiceAccount.
             event-broker:
               cache:
                 provider: postgres

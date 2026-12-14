@@ -78,7 +78,7 @@ components:
       buildArgs:
         - GEAR_PACKAGE=cf-gears-cluster
         - GEAR_BIN=cluster-oop
-        - GEAR_FEATURES=k8s-auth k8s
+        - GEAR_FEATURES=k8s-auth
         - GEAR_CONFIG=config/oop-cluster.yaml
         - GEAR_PORT=9100
 

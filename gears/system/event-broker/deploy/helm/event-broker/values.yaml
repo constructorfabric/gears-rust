@@ -1,3 +1,16 @@
+# Deployment prerequisites (the chart does not create them):
+#  - Release name must be `event-broker`: the Directory only lets a ServiceAccount register
+#    a gear whose name equals the account's name
+#    (gears/system/service-discovery/src/domain/authz.rs).
+#  - Secret `event-broker-db` with keys `password` and `log-url`, and PostgreSQL databases
+#    `event_broker` and the event log.
+#  - The cluster unit (`cluster:50051`) and Flight Control (types-registry on 8087).
+#  - The AuthZ plane unit at `authz-plane:8082` (authz-resolver; not yet shipped, #6289).
+#    The broker reports ready with a static authz endpoint even if it is unreachable, so a
+#    green /readyz does not prove authorization works.
+#  - Override the OIDC placeholders below (`idp.example.com` issuer, discovery and JWKS
+#    URLs, audience); with them unchanged no token validates.
+
 replicaCount: 1
 
 image:
@@ -76,6 +89,18 @@ extraEnvFrom: []
 # Optional chart-managed Secrets (templates/secrets.yaml); extraEnv can also reference
 # existing Secrets.
 secrets: []
+# networkPolicy and pdb are opt-in, off by default; pdb takes minAvailable or maxUnavailable.
+# Enabling networkPolicy denies all ingress to the pod except what `networkPolicy.ingress`
+# allows, so supply those rules first: the HTTP port from the API gateway and the
+# calling gears.
+# Egress stays open unless `networkPolicy.egress` has rules (or `policyTypes` lists Egress);
+# it is then denied except for those rules, which must cover DNS, both
+# PostgreSQL databases, the Kubernetes API server (TokenReview), the Directory, the cluster
+# unit, types-registry, authz-resolver and the OIDC provider.
+networkPolicy:
+  enabled: false
+pdb:
+  enabled: false
 extraVolumes: []
 extraVolumeMounts: []
 podLabels: {}

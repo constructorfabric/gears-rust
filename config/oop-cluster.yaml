@@ -6,8 +6,12 @@
 # The Helm chart gears/system/cluster/deploy/helm/cluster mounts an equivalent ConfigMap over
 # /app/config/gear.yaml.
 #
-# The image is built with `--features "k8s-auth k8s"`: `k8s-auth` validates platform-plane
-# tokens with TokenReview, `k8s` links the native Kubernetes providers.
+# The image is built with `--features "k8s-auth"` to validate platform-plane tokens with
+# TokenReview. No profile here binds `provider: k8s`, so the native Kubernetes providers
+# (feature `k8s`) are not linked; add that feature to the image to use them.
+#
+# Prerequisite: release/gear name `cluster` (the Directory's ServiceAccount-name rule,
+# gears/system/service-discovery/src/domain/authz.rs).
 #
 # Secrets are never written here. The PostgreSQL connection string has no password: the
 # driver (sqlx) then takes it from the `PGPASSWORD` environment variable, which the chart
@@ -59,5 +63,5 @@ gears:
             provider: postgres
             connection_string: "postgres://cluster@cluster-postgres:5432/cluster"
           # leader_election and lock omitted: both ride the SDK default backends over this
-          # profile's cache. Bind `provider: k8s` for native Lease election once the pod's
-          # ServiceAccount is granted Lease access.
+          # profile's cache. Native Lease election (`provider: k8s`) needs an image built with
+          # the `k8s` feature and Lease access for the pod's ServiceAccount.

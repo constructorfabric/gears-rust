@@ -1,7 +1,13 @@
-{{/* Optional NetworkPolicy (opt-in). Rules are operator-supplied; no default-deny. */}}
+{{/*
+Optional NetworkPolicy (opt-in) with operator-supplied rules. A direction in policyTypes is
+denied except for its rules. Without an explicit policyTypes the Kubernetes default applies:
+Ingress always, Egress only when egress rules are given, so ingress-only rules do not cut off
+outbound traffic (DNS, database, API server).
+*/}}
 {{- define "toolkit-common.networkPolicy" -}}
 {{- $np := .Values.networkPolicy | default dict -}}
 {{- if $np.enabled -}}
+{{- $defaultTypes := ternary (list "Ingress" "Egress") (list "Ingress") (not (empty $np.egress)) -}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -13,7 +19,7 @@ spec:
     matchLabels:
       {{- include "toolkit-common.selectorLabels" . | nindent 6 }}
   policyTypes:
-    {{- toYaml ($np.policyTypes | default (list "Ingress" "Egress")) | nindent 4 }}
+    {{- toYaml ($np.policyTypes | default $defaultTypes) | nindent 4 }}
   {{- with $np.ingress }}
   ingress:
     {{- toYaml . | nindent 4 }}

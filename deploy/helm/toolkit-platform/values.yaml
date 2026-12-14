@@ -52,6 +52,11 @@ api-contracts-consumer:
     pullPolicy: IfNotPresent
   directoryEndpoint: "http://flight-control:50051"
 
+# event-broker and cluster: 0.1.0 is a placeholder like the entries above (the crate versions
+# are 0.5.2 and 0.4.x; flight-control and hello pin 0.1.0 against 0.1.10 and 0.1.9 too).
+# Replace each with an already-published image version before enabling; the standalone
+# charts get their tag stamped by the release pipeline. Release names must stay
+# `event-broker` and `cluster` (fullnameOverride below).
 event-broker:
   enabled: false
   fullnameOverride: event-broker
