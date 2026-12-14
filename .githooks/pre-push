@@ -187,6 +187,15 @@ ${l#* }"; nsel=$((nsel + 1)) ;;
         fi
     fi
 
+    # CFS artifacts (in pre-push, not pre-commit: ~5 s on every docs edit). `cfs validate` only: `make cfs-validate`
+    # runs `cfs init --yes` first, which rewrites files. Checks the working tree, so only when the push is HEAD.
+    if [ -n "$tree_ok" ] \
+        && printf '%s\n' "$changed" | grep -Eq '^(\.cf-studio/|\.cf-studio-kit\.toml$|studio-kit-gears/.*\.md$|docs/.*\.md$|gears/.*/docs/.*\.md$|libs/.*/docs/.*\.md$)' \
+        && need cfs cfs; then
+        step cfs
+        cfs validate || fail cfs "run: cfs validate and fix the reported artifacts"
+    fi
+
     # plain perl (ships with macOS, Linux and Git for Windows), same script as CI
     if need forbidden-words "perl JSON::PP"; then
         step forbidden-words

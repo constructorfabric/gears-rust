@@ -31,7 +31,7 @@ tool rustfmt "pre-commit: rustfmt"
 tool clippy "pre-push: clippy"
 tool cargo-gears "pre-push: dylint"
 tool lychee "pre-commit: Markdown links"
-tool cfs "pre-commit: CFS artifacts"
+tool cfs "pre-push: CFS artifacts"
 tool "perl JSON::PP" "pre-commit, pre-push: forbidden words"
 tool jq "pre-push: clippy only on changed packages; without it the whole workspace" optional
 

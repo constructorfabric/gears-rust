@@ -251,7 +251,7 @@ mkrepo f3; git -C "$r" config --local gears.hooks true
 mkdir -p "$r/docs"; echo hi > "$r/docs/a.md"; git -C "$r" add .
 : > "$STUB_LOG"
 hook "$r" pre-commit
-assert "docs change runs cfs validate" grep -qx 'cfs validate' "$STUB_LOG"
+assert "pre-commit: docs change does not run cfs (pre-push does)" test -z "$(grep 'cfs validate' "$STUB_LOG")"
 
 mkrepo f4; git -C "$r" config --local gears.hooks true
 printf 'a\r\nb\r\n' > "$r/crlf.txt"; git -C "$r" add crlf.txt
@@ -597,6 +597,7 @@ assert "pre-push: names the missing target" grep -qx 'docs/sub/index.md: docs/ne
 git -C "$r" add docs/new.html; git -C "$r" commit -qm target --no-verify
 push "$(head_sha)"
 assert "pre-push: target committed later passes" test -z "$(grep 'FAILED' "$T/out")"
+assert "pre-push: docs change runs cfs validate" grep -qx 'cfs validate' "$STUB_LOG"
 unset STUB_LYCHEE_DUMP
 
 [ "$nfail" = 0 ] || { echo "$nfail case(s) failed"; exit 1; }

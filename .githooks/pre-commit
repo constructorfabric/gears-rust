@@ -42,15 +42,8 @@ if [ -n "$rs" ] && need rustfmt rustfmt; then
     fmt_check || fail rustfmt "run: cargo fmt"
 fi
 
-# cfs and lychee below judge the working-tree copy by design: link targets and CFS artifacts
-# are whole-tree properties; CI checks the commit.
-# CFS: `cfs validate` only. `make cfs-validate` runs `cfs init --yes` first,
-# which rewrites files and must not happen mid-commit.
-cfs=$(pick '^(\.cf-studio/|\.cf-studio-kit\.toml$|studio-kit-gears/.*\.md$|docs/.*\.md$|gears/.*/docs/.*\.md$|libs/.*/docs/.*\.md$)')
-if [ -n "$cfs" ] && need cfs cfs; then
-    step cfs
-    cfs validate || fail cfs "run: cfs validate and fix the reported artifacts"
-fi
+# lychee below judges the working-tree copy by design: link targets are a whole-tree property;
+# CI checks the commit. (CFS artifacts are checked in pre-push: `cfs validate` takes ~5 s.)
 
 # Markdown links, offline (lychee). Checked: the staged .md files, plus the tracked .md files that mention
 # a file this commit deletes or renames away (removing gears/llm-gateway/docs broke the untouched
