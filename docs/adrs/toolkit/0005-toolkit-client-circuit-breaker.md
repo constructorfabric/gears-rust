@@ -147,13 +147,14 @@ metrics takes no OpenTelemetry dependency. The exporter (OTLP) is the applicatio
 The breaker sees each attempt, below retry:
 
 * **REST.** `toolkit-http` has an attempt-layer slot, `HttpClientBuilder::with_attempt_layer`, at `Retry → Auth → Attempt → ErrorMapping → Timeout`. It runs after credentials are attached, so a failure to get a token is not taken for a backend failure. It runs above the timeout, so a timed-out attempt reaches it as a timeout.
-* **gRPC.** The layer wraps the tonic channel, under tonic's own call handling.
+* **gRPC.** The layer wraps the tonic channel, under tonic's own call handling. Generated contract clients put their attempt deadline between the two, so a timed-out attempt reaches the breaker as an error.
 
 A caller's own timer around an attempt must not fire before the transport timeout, or the breaker
 sees a dropped permit instead of a timeout. The contract runtime's `send_unary` and stream open
 start their outer timer when the attempt reaches the attempt layer, not when the call starts, and
 give it a 50 ms grace over the transport timeout. Auth and queueing before the transport do not
-eat into the grace.
+eat into the grace. The generated gRPC client gives the channel and its outer timer one deadline
+per attempt, for a unary call and for a stream open, and the outer timer the same grace on top.
 
 ### Breaker and Retry
 
@@ -166,9 +167,10 @@ An open breaker's rejection is not transient: a retry loop stops at once instead
 again for each attempt. Counting is per attempt, so a call that makes three attempts against a dead
 backend records three failures, and the breaker opens sooner.
 
-A retry budget across call layers and deadline propagation are not part of this decision; they are
-deferred to gears-platform-next (#5561). The per-attempt deadline of the generated clients is
-described in `cpt-cf-binding-adr-client-circuit-breaker`, *Deadlines*.
+A retry budget across call layers is not part of this decision; it is deferred to
+gears-platform-next (#5561). Deadline propagation is not part of it either. The per-attempt
+deadline of the generated clients is described in `cpt-cf-binding-adr-client-circuit-breaker`,
+*Deadlines*.
 
 ### Configuration and Defaults
 
@@ -212,7 +214,7 @@ directory again, so a short open period with one probe recovers sooner at little
 * Good, because every pattern's metrics follow one naming scheme, and consumers with their own metrics plug in through observers.
 * Bad, because the platform maintains the code: a few hundred lines plus tests.
 * Breaker state is per process and per breaker; nothing is shared across replicas.
-* The breaker name is the metric attribute, so names must come from configuration. A name per resolved endpoint address (for example `gear@ip:port`) grows the series with every redeploy. Generated contract clients name their breakers per endpoint for logs and rejections and attach no metrics observer (`cpt-cf-binding-adr-client-circuit-breaker`, *Observability*).
+* The breaker name is the metric attribute, so names must come from configuration. A name per resolved endpoint address (for example `gear@ip:port`) grows the series with every redeploy. Generated contract clients attach no metrics observer (`cpt-cf-binding-adr-client-circuit-breaker`, *Observability*): a directory-resolving client names one breaker per endpoint (`<provider>@<uri>`), which suits logs and rejections only; a `#[toolkit::provides]` client has one breaker under the bounded name `<gear>:<Contract>`.
 * A layer sees what reaches it as a response head or an error. A gRPC status sent in trailers after the response headers, or a stream that fails after its head, is not classified.
 
 ### Confirmation
@@ -241,7 +243,8 @@ directory again, so a short open period with one probe recovers sooner at little
 * Follow-ups:
   * metric names for the next patterns (retry, bulkhead), added with their implementations;
   * steering calls away from an endpoint whose breaker is open, instead of failing them fast;
-  * retry budget and deadline propagation (#5561), deferred to gears-platform-next.
+  * retry budget, deferred to gears-platform-next (#5561);
+  * deadline propagation, which needs its own decision.
 * Code: `libs/toolkit-resilience` (`README.md`, `src/circuit_breaker/`, `src/metrics/`); `libs/toolkit-http/src/builder.rs` (`with_attempt_layer`).
 
 ## Traceability
