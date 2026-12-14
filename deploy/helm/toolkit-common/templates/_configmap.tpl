@@ -9,6 +9,6 @@ metadata:
     {{- include "toolkit-common.labels" . | nindent 4 }}
 data:
   {{ .Values.config.fileName }}: |
-    {{- tpl (toYaml .Values.config.data) . | nindent 4 }}
+    {{- tpl (include "toolkit-common.configData" .) . | nindent 4 }}
 {{- end -}}
 {{- end -}}

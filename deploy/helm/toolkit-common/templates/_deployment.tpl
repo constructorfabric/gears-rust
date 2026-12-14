@@ -5,6 +5,9 @@
 {{- $otel := get $global "opentelemetry" | default dict -}}
 {{- $registry := $global.imageRegistry | default .Values.image.registry | default "" -}}
 {{- $renderedSecrets := include "toolkit-common.secrets" . | trim -}}
+{{- $tlsOn := include "toolkit-common.tls.on" . -}}
+{{- $probePort := include "toolkit-common.tls.probePort" . -}}
+{{- $probeTarget := ternary "probe" "http" (not (empty $probePort)) -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -70,6 +73,16 @@ spec:
               containerPort: {{ .Values.grpc.port }}
               protocol: TCP
             {{- end }}
+            {{- if $probePort }}
+            - name: probe
+              containerPort: {{ $probePort }}
+              protocol: TCP
+            {{- end }}
+            {{- if include "toolkit-common.tls.internal" . }}
+            - name: internal
+              containerPort: {{ .Values.tls.internalListener.port }}
+              protocol: TCP
+            {{- end }}
           env:
             - name: POD_NAME
               valueFrom:
@@ -114,20 +127,25 @@ spec:
               mountPath: {{ .Values.saToken.mountPath }}
               readOnly: true
             {{- end }}
+            {{- if $tlsOn }}
+            - name: tls
+              mountPath: {{ include "toolkit-common.tls.mountPath" . }}
+              readOnly: true
+            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
           livenessProbe:
             httpGet:
               path: {{ .Values.probes.liveness.path }}
-              port: http
+              port: {{ $probeTarget }}
             initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
             periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
             failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
           readinessProbe:
             httpGet:
               path: {{ .Values.probes.readiness.path }}
-              port: http
+              port: {{ $probeTarget }}
             initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
             periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
             failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
@@ -147,6 +165,11 @@ spec:
                   path: {{ .Values.saToken.fileName }}
                   audience: {{ .Values.saToken.audience }}
                   expirationSeconds: {{ .Values.saToken.expirationSeconds }}
+        {{- end }}
+        {{- if $tlsOn }}
+        - name: tls
+          secret:
+            secretName: {{ include "toolkit-common.tls.secretName" . }}
         {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}

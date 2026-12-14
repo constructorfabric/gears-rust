@@ -49,6 +49,60 @@ saToken:
   fileName: token
   expirationSeconds: 3600
 
+# Native TLS/mTLS between processes (ADR-0013). Off by default: with these values the chart renders
+# exactly as it did before they existed. Install guide: docs/arch/toolkit-oop/guides/TLS_INSTALL.md
+tls:
+  enabled: false                # mount the certificate Secret, render `tls.bundles` and `tls.client`
+  listeners: true               # false: bundle and clients only, listeners stay plaintext (rollout step 1)
+  betweenProcesses: none        # none | native | mesh (`native` needs enabled: true, `mesh` forbids it)
+  mesh: ""                      # the declared mesh (istio, linkerd, ...); required with `mesh`
+  clientAuth: required          # none | optional | required; use `optional` while rolling out
+  reloadInterval: 30s           # how often the process re-reads the mounted files
+  secretName: ""                # an existing Secret; empty with certManager.enabled -> <fullname>-tls
+  secretKeys:                   # key names inside the Secret
+    certificate: tls.crt
+    privateKey: tls.key
+    ca: ca.crt                  # cert-manager fills ca.crt for CA, Vault and Venafi issuers; see the guide
+  certManager:
+    enabled: false              # create a cert-manager Certificate for the Secret
+    issuerRef:                  # the operator's issuer; never defaulted. The CA must be dedicated to Gears.
+      name: ""
+      kind: Issuer              # Issuer | ClusterIssuer
+      group: cert-manager.io
+    duration: 168h              # short-lived: there is no revocation list
+    renewBefore: 48h
+    privateKey:
+      algorithm: ECDSA
+      size: 256
+  clusterDomain: cluster.local
+  extraDnsNames: []             # more names peers dial (for example per-instance names)
+  ipAddresses: []
+  probePort: 0                  # Flight Control's probes stay on the edge listener
+  internalListener:             # the listener other processes call (ADR-0013); only with TLS on
+    enabled: true
+    port: 8443
+  # Merged over the rendered config when TLS is on. grpc-hub serves TLS and advertises its Service
+  # DNS name; the reverse proxy reaches it through the Service (loopback http would not speak TLS).
+  config:
+    gears:
+      api-gateway:
+        config:
+          internal_bind_addr: "0.0.0.0:{{ .Values.tls.internalListener.port }}"
+          internal_advertise_uri: 'https://{{ include "toolkit-common.fullname" . }}-internal:{{ .Values.tls.internalListener.port }}'
+          internal_tls:
+            bundle: internal
+            client_auth: "{{ .Values.tls.clientAuth }}"
+          # Set to false once every worker uses the internal listener (the secure profile requires it).
+          internal_routes_on_edge: true
+          gateway_proxy:
+            directory_endpoint: 'https://{{ include "toolkit-common.fullname" . }}:{{ .Values.grpc.port }}'
+      grpc-hub:
+        config:
+          advertise_addr: '{{ include "toolkit-common.fullname" . }}:{{ .Values.grpc.port }}'
+          tls:
+            bundle: internal
+            client_auth: "{{ .Values.tls.clientAuth }}"
+
 probes:
   liveness:
     path: /healthz
