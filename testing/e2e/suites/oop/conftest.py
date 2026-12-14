@@ -466,10 +466,16 @@ def cluster(tmp_path_factory):
         *tls_ports,
     ):
         if _port_in_use(port):
-            pytest.skip(
+            message = (
                 f"port {port} already in use — another server is running; "
                 f"stop it or set OOP_E2E_SKIP=1"
             )
+            # In CI, and in the TLS variant, which CI runs right after the
+            # loopback suite on the same ports, a busy port fails the run: a
+            # skip would pass the step with no test run.
+            if TLS or os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+                pytest.fail(message)
+            pytest.skip(message)
 
     _ensure_built()
     if TLS:
