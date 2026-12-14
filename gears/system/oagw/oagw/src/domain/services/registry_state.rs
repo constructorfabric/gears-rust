@@ -5,7 +5,8 @@
 //! A pod whose generation is older than the stored one writes nothing. A
 //! pod whose registry content hashes to the stored hash writes nothing (it
 //! claims its newer generation, if any). Otherwise one pod takes the lease,
-//! claiming its generation in the same statement, and reconciles; the others
+//! claiming its generation in the same statement, reads the registry again
+//! and reconciles that read; the others
 //! poll until the hash matches, a newer generation appears or the lease
 //! frees. The hash is recorded only after a clean run.
 
@@ -512,19 +513,94 @@ fn state_failed(what: &str, e: impl std::fmt::Display) -> anyhow::Error {
     anyhow::anyhow!("Failed to {what} the registry state: {e}")
 }
 
+/// The registry content one run reconciles: the instances and, when one
+/// names no tenant, the root tenant.
+#[domain_model]
+#[derive(Debug, Clone)]
+pub(crate) struct RegistryInputs {
+    /// The registry upstream instances.
+    pub(crate) upstreams: Vec<ProvisionedUpstream>,
+    /// The registry route instances.
+    pub(crate) routes: Vec<ProvisionedRoute>,
+    /// The root tenant, resolved only when an instance names no tenant.
+    pub(crate) root_tenant_id: Option<Uuid>,
+}
+
+impl RegistryInputs {
+    /// The [`content_hash`] of these inputs.
+    fn hash(&self) -> anyhow::Result<String> {
+        content_hash(&self.upstreams, &self.routes, self.root_tenant_id)
+    }
+}
+
+/// Reads the registry content. A gated run reads it twice: before the gate,
+/// to compare its hash with the stored one, and again once it holds the
+/// lease, so it never applies content read before another pod applied
+/// newer content.
+#[async_trait]
+pub(crate) trait InputSource: Send + Sync {
+    /// The registry content now. Reads only, so a dropped call leaves
+    /// nothing behind.
+    async fn load(&self) -> anyhow::Result<RegistryInputs>;
+}
+
+#[cfg(test)]
+impl RegistryInputs {
+    /// Fixed content, for a source that reads the same every time.
+    pub(crate) fn fixed(
+        upstreams: &[ProvisionedUpstream],
+        routes: &[ProvisionedRoute],
+        root_tenant_id: Option<Uuid>,
+    ) -> Self {
+        Self {
+            upstreams: upstreams.to_vec(),
+            routes: routes.to_vec(),
+            root_tenant_id,
+        }
+    }
+}
+
+/// Fixed content, read the same every time.
+#[cfg(test)]
+#[async_trait]
+impl InputSource for RegistryInputs {
+    async fn load(&self) -> anyhow::Result<RegistryInputs> {
+        Ok(self.clone())
+    }
+}
+
+/// Releases this pod's lease, best effort: the TTL frees it if this fails
+/// too.
+async fn release(gate: &Gate) {
+    match bounded(
+        "releasing the registry lease",
+        gate.state.finish(gate.owner, None),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => warn!(error = %e, "Failed to release the registry lease"),
+        Err(timeout) => warn!(error = %timeout, "Failed to release the registry lease"),
+    }
+}
+
 /// One gated run: the gate (see the module doc), then, holding the lease,
-/// the reconcile, then the finish. Only an infrastructure error returns
-/// `Err`; the lease is released on the way out, except after a timeout.
+/// the content read again, the reconcile and the finish. Only an
+/// infrastructure error returns `Err`; the lease is released on the way
+/// out, except after a timeout of the reconcile.
 pub(crate) async fn gated_reconcile(
     gate: &Gate,
     cp: &dyn RegistryProvisioner,
     metrics: &dyn OagwMetricsPort,
     cancel: &CancellationToken,
-    upstreams: &[ProvisionedUpstream],
-    routes: &[ProvisionedRoute],
-    root_tenant_id: Option<Uuid>,
+    source: &dyn InputSource,
 ) -> anyhow::Result<RunOutcome> {
-    let hash = content_hash(upstreams, routes, root_tenant_id)?;
+    // Each call of a load is bounded, and a stop does not wait for them.
+    // Only the hash is kept: the reconcile uses the read under the lease.
+    let hash = tokio::select! {
+        () = cancel.cancelled() => return Ok(RunOutcome::Cancelled),
+        inputs = source.load() => inputs?.hash()?,
+    };
     let mut waited = false;
     let acquired_at = loop {
         let stored = bounded("reading the registry state", gate.state.read())
@@ -574,21 +650,52 @@ pub(crate) async fn gated_reconcile(
         }
     };
 
+    // Read the content again under the lease: the first read may predate
+    // content another pod applied while this one waited, and applying it
+    // would revert theirs. Pods hold the lease one at a time, so this read
+    // comes after every earlier holder's.
+    let reread = tokio::select! {
+        () = cancel.cancelled() => {
+            release(gate).await;
+            return Ok(RunOutcome::Cancelled);
+        }
+        inputs = source.load() => inputs.and_then(|inputs| Ok((inputs.hash()?, inputs))),
+    };
+    let (hash, inputs) = match reread {
+        Ok(reread) => reread,
+        Err(e) => {
+            // Nothing was written: the lease can go at once, even after a
+            // timeout.
+            release(gate).await;
+            return Err(e);
+        }
+    };
+
     let control = LeaseControl {
         gate,
         cancel,
         renewed_at: parking_lot::Mutex::new(acquired_at),
     };
-    let mut counts = match reconcile_registry(
-        cp,
-        metrics,
-        &control,
-        upstreams,
-        routes,
-        root_tenant_id,
-    )
-    .await
-    {
+    let run = async {
+        // The read may have used most of the TTL: renew when due, so the
+        // reconcile's own reads start on a fresh lease.
+        if !control.before_write().await? {
+            return Ok(ProvisioningCounts {
+                stopped: true,
+                ..ProvisioningCounts::default()
+            });
+        }
+        reconcile_registry(
+            cp,
+            metrics,
+            &control,
+            &inputs.upstreams,
+            &inputs.routes,
+            inputs.root_tenant_id,
+        )
+        .await
+    };
+    let mut counts = match run.await {
         Ok(counts) => counts,
         Err(e) if e.is::<CallTimedOut>() => {
             // See `CallTimedOut`.
@@ -599,19 +706,7 @@ pub(crate) async fn gated_reconcile(
             return Err(e);
         }
         Err(e) => {
-            // Best effort: the TTL frees the lease if this fails too.
-            match bounded(
-                "releasing the registry lease",
-                gate.state.finish(gate.owner, None),
-            )
-            .await
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(release)) => {
-                    warn!(error = %release, "Failed to release the registry lease")
-                }
-                Err(timeout) => warn!(error = %timeout, "Failed to release the registry lease"),
-            }
+            release(gate).await;
             return Err(e);
         }
     };
