@@ -304,7 +304,7 @@ pub use client::MyGearGrpcClient;
 
 // Wiring helpers
 mod wiring;
-pub use wiring::{wire_client, build_client};
+pub use wiring::wire_client;
 
 /// Service name for discovery
 pub const SERVICE_NAME: &str = "my_gear.v1.MyGearService";
@@ -351,47 +351,63 @@ pub enum MyGearError {
 
 ### gRPC Client (in SDK)
 
+`MyGearApi` takes no `SecurityContext`, so it is a platform-plane contract: every call must carry the
+process's platform credential (`x-toolkit-internal-token`), or a hub that authenticates the platform plane
+refuses it (see [Gear registration with gRPC](#gear-registration-with-grpc)). The generated client does this
+for you when the contract's methods take `#[secctx] ctx: &PlatformSecurityContext`: the
+`#[toolkit::consumes]` wiring puts the process credential into the client's `ClientConfig`. A hand-written
+client wraps its channel in `InternalAuthInterceptor`, as the directory client
+(`libs/system-sdks/sdks/directory/src/grpc/client.rs`) and `cluster-sdk` (`src/client/remote.rs`) do:
+
 ```rust
 // my_gear-sdk/src/client.rs
-use crate::{api::MyGearApi, proto};
+use crate::api::{Input, MyGearApi, MyGearError, Output};
+use crate::proto::{self, my_gear_service_client::MyGearServiceClient};
 use async_trait::async_trait;
-use toolkit_transport_grpc::client::{GrpcClient, GrpcClientExt};
+use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
+use toolkit_transport_grpc::InternalAuthInterceptor;
+
+/// Every request on this channel carries the platform credential.
+type AuthedChannel = InterceptedService<Channel, InternalAuthInterceptor>;
 
 pub struct MyGearGrpcClient {
-    inner: GrpcClient<proto::my_gear_service_client::MyGearServiceClient<Channel>>,
+    inner: MyGearServiceClient<AuthedChannel>,
 }
 
 impl MyGearGrpcClient {
-    pub fn new(channel: Channel) -> Self {
+    pub fn new(channel: Channel, interceptor: InternalAuthInterceptor) -> Self {
         Self {
-            inner: GrpcClient::new(proto::my_gear_service_client::MyGearServiceClient::new(channel)),
+            inner: MyGearServiceClient::with_interceptor(channel, interceptor),
         }
     }
 }
 
 #[async_trait]
 impl MyGearApi for MyGearGrpcClient {
-    async fn do_something(&self, input: crate::api::Input) -> Result<crate::api::Output, crate::api::MyGearError> {
+    async fn do_something(&self, input: Input) -> Result<Output, MyGearError> {
         let request = proto::DoSomethingRequest {
             id: Some(input.id.to_string()),
             message: input.message,
         };
 
-        // A tenant-plane method also takes the caller's `SecurityContext` and sends its bearer:
+        // A tenant-plane client is built over a plain `Channel` instead (one plane per request: no
+        // platform credential), takes the caller's `SecurityContext` and sends its bearer:
         // let mut request = tonic::Request::new(request);
         // toolkit_transport_grpc::attach_bearer(request.metadata_mut(), &ctx)?;
         // Never `attach_secctx`: the receiver could not verify it.
         let response = self
             .inner
-            .call(|client| async move { client.do_something(request).await })
+            .clone()
+            .do_something(request)
             .await
-            .map_err(|e| crate::api::MyGearError::Internal)?;
+            .map_err(|_| MyGearError::Internal)?
+            .into_inner();
 
-        Ok(crate::api::Output {
+        Ok(Output {
             result: response.result,
             timestamp: chrono::DateTime::parse_from_rfc3339(&response.timestamp)
-                .map_err(|_| crate::api::MyGearError::Internal)?
+                .map_err(|_| MyGearError::Internal)?
                 .with_timezone(&chrono::Utc),
         })
     }
@@ -402,33 +418,30 @@ impl MyGearApi for MyGearGrpcClient {
 
 ```rust
 // my_gear-sdk/src/wiring.rs
+use std::sync::Arc;
+
 use crate::{MyGearApi, MyGearGrpcClient, SERVICE_NAME};
-use toolkit_transport_grpc::client::{connect_with_stack, connect_with_retry};
 use tonic::transport::Channel;
+use toolkit_contract::runtime::config::InternalTokenProvider;
+use toolkit_contract::runtime::platform_credential::internal_auth_interceptor;
+use toolkit_transport_grpc::client::{GrpcClientConfig, connect_lazy};
 
-/// Wire a gRPC client with default stack
-pub async fn wire_client(endpoint: &str) -> Result<Box<dyn MyGearApi>, Box<dyn std::error::Error>> {
-    let channel = connect_with_stack(endpoint).await?;
-    let client = MyGearGrpcClient::new(channel);
-    Ok(Box::new(client))
-}
-
-/// Wire a gRPC client with retry logic
-pub async fn build_client(
+/// Build the client over a lazy channel. `internal_token_provider` is the process's platform
+/// credential source; `None` (Profile 1) attaches nothing.
+pub fn wire_client(
     endpoint: &str,
-    max_retries: u32,
-    retry_delay: std::time::Duration,
-) -> Result<Box<dyn MyGearApi>, Box<dyn std::error::Error>> {
-    let channel = connect_with_retry(endpoint, max_retries, retry_delay).await?;
-    let client = MyGearGrpcClient::new(channel);
-    Ok(Box::new(client))
-}
-
-/// Get service name for discovery
-pub fn service_name() -> &'static str {
-    SERVICE_NAME
+    internal_token_provider: Option<&InternalTokenProvider>,
+) -> anyhow::Result<Arc<dyn MyGearApi>> {
+    let channel: Channel = connect_lazy(endpoint, &GrpcClientConfig::new(SERVICE_NAME))?;
+    let interceptor = internal_auth_interceptor(internal_token_provider, "my_gear");
+    Ok(Arc::new(MyGearGrpcClient::new(channel, interceptor)))
 }
 ```
+
+The provider comes from the runtime, not from gear code: the SDK registers a `ConsumerRegistration`
+whose wire function receives a `ClientTuning` with `internal_token_provider` set (see
+`gears/system/cluster/cluster-sdk/src/wiring.rs`). `GearCtx::internal_token_provider` is wiring-only; a gear
+does not read the process credential itself.
 
 ## Gear Implementation
 
@@ -522,36 +535,26 @@ impl GrpcServiceCapability for MyGear {
 }
 ```
 
-`MyGearApi` takes no `SecurityContext`, so this service is platform-plane: serve it from a hub with
-`internal_auth_enforcement: required` (the default), whose layer authenticates every caller's platform
-credential. A tenant-plane service instead takes the caller's identity from its bearer: build the server
-with `.with_authenticator(...)`, read the `AuthNResolverClient` from `ctx`, and serve it as in
-[Provider](#provider) above.
+`MyGearApi` takes no `SecurityContext`, so this service is platform-plane. Serve it from a hub with
+`internal_auth` configured and `internal_auth_enforcement: required` (the default): the hub's layer then
+refuses every call without a valid platform credential, so the client must attach one (see
+[gRPC Client](#grpc-client-in-sdk)). `required` authenticates only when `internal_auth` is set. Without it
+the hub builds a pass-through layer and serves every call unauthenticated, whatever the enforcement; it
+allows this only on a loopback, UDS or named-pipe listener, unless `allow_unauthenticated_tcp` is set
+(development only, never production). A tenant-plane service instead takes the caller's identity from its
+bearer: build the server with `.with_authenticator(...)`, read the `AuthNResolverClient` from `ctx`, and
+serve it as in [Provider](#provider) above.
 
 > The in-process client is registered separately: with `#[toolkit::provides]`, or explicitly in `init()` with `ctx.client_hub().register::<dyn my_gear_sdk::MyGearApi>(client)`.
 
-## Client Registration (in gear)
+## Client Registration
 
-### Register both local and remote clients
-
-```rust
-// In gear's init()
-async fn register_clients(&self, ctx: &GearCtx) -> anyhow::Result<()> {
-    // Try local client first
-    if let Ok(local_client) = ctx.client_hub().try_get::<dyn my_gear_sdk::MyGearApi>() {
-        ctx.client_hub().register::<dyn my_gear_sdk::MyGearApi>(local_client);
-        return Ok(());
-    }
-
-    // Fall back to remote client. Prefer `#[toolkit::consumes(..., transport = grpc)]`, which resolves
-    // the endpoint from the directory; a fixed address is for hand-written clients only.
-    let endpoint = "http://127.0.0.1:50051";
-    let remote_client = my_gear_sdk::wire_client(endpoint).await?;
-    ctx.client_hub().register::<dyn my_gear_sdk::MyGearApi>(remote_client);
-
-    Ok(())
-}
-```
+A consumer gets the remote client from wiring, not from its own `init()`. With
+`#[toolkit::consumes(..., transport = grpc)]` the runtime registers the generated client unless a local
+implementation is in the hub. A hand-written client is registered by the SDK's own `ConsumerRegistration`
+wire function: it returns early when `hub.try_get_local::<dyn MyGearApi>()` finds the local implementation,
+and otherwise calls `wire_client(endpoint, tuning.internal_token_provider.as_ref())` and registers the result
+(`gears/system/cluster/cluster-sdk/src/wiring.rs` is the reference).
 
 ## Testing OoP gears
 
@@ -565,7 +568,8 @@ async fn test_grpc_client() {
     let server_addr = mock_server.start().await;
 
     // Create client
-    let client = my_gear_sdk::wire_client(&format!("http://{}", server_addr)).await.unwrap();
+    // No platform credential: the mock server does not check one.
+    let client = my_gear_sdk::wire_client(&format!("http://{}", server_addr), None).unwrap();
 
     // Test API
     let input = Input {
@@ -588,6 +592,7 @@ async fn test_grpc_client() {
 - [ ] Define `.proto` file and generate gRPC stubs in SDK.
 - [ ] Implement gRPC server in gear crate.
 - [ ] Use `toolkit_transport_grpc::client` utilities for connections.
-- [ ] Register both local and remote clients in gear.
+- [ ] A platform-plane client attaches the platform credential (`InternalAuthInterceptor`, or `PlatformSecurityContext` methods on a generated client); a tenant-plane client attaches only the bearer.
+- [ ] Register the remote client through wiring (`#[toolkit::consumes]`, or the SDK's `ConsumerRegistration`), with the local implementation taking precedence.
 - [ ] Use `CancellationToken` for coordinated shutdown.
 - [ ] Test with mock gRPC servers, including a call without a bearer and one with a forged `x-secctx-bin`.

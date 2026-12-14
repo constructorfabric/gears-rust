@@ -130,8 +130,8 @@ application code remains deployment-agnostic. ToolKit Distributed Gears bring th
 ### 3.1 Gear-Specific Environment Constraints
 
 - OoP Workers MUST run on Linux, macOS, or Windows. K8s Native profile requires Linux containers.
-- On-premise single-host communication uses UDS (Unix) or named pipes (Windows). Multi-host communication uses TCP and
-  requires mTLS (P2).
+- On-premise single-host communication uses loopback TCP; UDS and named pipes are not built ([ADR-0001 amendment 2026-12-13](ADR/0001-cpt-cf-adr-deployment-profiles.md#amendment-2026-12-13-the-profile-2-host-need-not-be-flight-control)).
+  Multi-host communication uses TCP; mTLS (P2) is not built. The transport of each call is in [DESIGN § 3.11](DESIGN.md#311-transport-per-scenario).
 - K8s Native profile requires Kubernetes 1.26+ with DNS-based service discovery.
 - The built-in api-gateway is Axum-based and runs inside the Flight Control process. External gateways are configured via
   the GatewayProvider abstraction.
@@ -161,8 +161,8 @@ application code remains deployment-agnostic. ToolKit Distributed Gears bring th
 
 **Priority 2:**
 
-- Deployment Profile 2 (Self-Hosted): OoP Workers over UDS/pipes, bootstrap-token platform
-  auth) and multi-node on-premise (mTLS). Deferred from P1 — the platform-plane `BootstrapToken` / `MtlsIdentity`
+- Deployment Profile 2 (Self-Hosted): the bootstrap-token platform auth and multi-node on-premise mTLS. Workers
+  run over loopback TCP today, not UDS or pipes ([ADR-0001 amendment 2026-12-13](ADR/0001-cpt-cf-adr-deployment-profiles.md#amendment-2026-12-13-the-profile-2-host-need-not-be-flight-control)). Deferred from P1 — the platform-plane `BootstrapToken` / `MtlsIdentity`
   credential variants are defined for forward-compatibility but are not validated/wired in P1 (which targets Profile 1 +
   Profile 3)
 - Multi-gear OoP Workers (bundled binaries running several gears in one process)
@@ -371,7 +371,8 @@ of `PlatformSecurityContext` — it is only another way to populate it, dispatch
   `PlatformSecurityContext` with the SPIFFE variant of the tenant-less, method-agnostic `PlatformIdentity` enum
   (`ServiceAccount` from phase 1, `Spiffe { trust_domain, name, version }` added here from the X.509 SAN
   `spiffe://<trust_domain>/gear/<gear>/<version>`; `#[non_exhaustive]` for future methods).
-- **Profile 2 (single-node)**: ephemeral bootstrap token, or plain UDS when all gears share one uid.
+- **Profile 2 (single-node)**: ephemeral bootstrap token (not built). Today a spawned worker sends the `shared_secret`
+  credential when the hub sets `internal_auth`, and none to a loopback hub without it ([DESIGN § 3.11](DESIGN.md#311-transport-per-scenario), row 2).
 
 Gear developers MUST NOT implement internal auth logic. The `InternalCredential` abstraction (`attach_internal_auth`
 / `validate_internal_auth`) is managed entirely by the ToolKit runtime; the SA token and the mTLS identity are two

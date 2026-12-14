@@ -162,7 +162,8 @@ A request carries one of two auth planes:
   in-process AuthN resolver, and rebuilds the `SecurityContext` from the result. A provider binary therefore links
   `authn-resolver` and an AuthN plugin (see `api-contracts/src/registered_gears.rs`; the example's
   `static-authn-plugin` is for tests and examples, not production). A provider that declares tenant
-  routes and has no authenticator refuses to start.
+  routes and has no authenticator refuses to start, unless `oop_http.auth_disabled` is set. That setting runs every
+  tenant route as the default tenant without checking a bearer: development only, never production.
 - **Platform plane** (no tenant: directory registration, GTS publication, authorization evaluation): the process
   sends its workload credential in `X-ToolKit-Internal-Token`, configured in `oop_http.internal_auth`.
 
@@ -201,6 +202,10 @@ TOOLKIT_DIRECTORY_ENDPOINT=http://127.0.0.1:50051 \
 curl http://127.0.0.1:8087/hello/v1/ping   # through the edge
 curl http://127.0.0.1:9091/hello/v1/ping   # directly
 ```
+
+`config/oop-flight-control.yaml` sets no `internal_auth` on grpc-hub, so its loopback directory accepts a
+registration from any local process without a platform credential. That suits one development host only. A hub that
+other hosts reach configures `internal_auth`; it refuses to start on a non-loopback address without it.
 
 Kubernetes runs the same binary as a pod, with a cluster-reachable directory endpoint and `advertise_uri`.
 
@@ -273,8 +278,11 @@ pub struct ApiContractsGrpcConsumer;
 ```
 
 :::caution[Tenant-plane gRPC is same-host only]
-grpc-hub checks only the platform plane. Its default enforcement, `required`, refuses a tenant-plane call, which
-carries the bearer and no platform token. A hub that serves a tenant-plane service today runs
+grpc-hub checks only the platform plane, and only when `internal_auth` is configured. Without `internal_auth` the
+hub authenticates nothing, whatever the enforcement, and refuses to start on a non-loopback TCP address unless
+`allow_unauthenticated_tcp` is set; the walkthrough's `config/oop-flight-control.yaml` is such a hub, on loopback, so
+any local process can register with its directory. With `internal_auth`, the default enforcement, `required`, refuses
+a tenant-plane call, which carries the bearer and no platform token. A hub that serves a tenant-plane service today runs
 `internal_auth_enforcement: permissive` (`config/oop-api-contracts.yaml`), and grpc-hub accepts that only on a
 loopback, UDS or named-pipe listener, unless `allow_unauthenticated_tcp` is set (development only, never production). Between nodes, tenant-plane calls use REST until grpc-hub selects the
 plane per method (#5927). Platform-plane services (the directory, cluster coordination) stay on hubs with `required`.

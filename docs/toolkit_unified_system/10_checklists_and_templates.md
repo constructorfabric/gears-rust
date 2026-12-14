@@ -297,7 +297,7 @@ scenario: [Transport per Scenario](../arch/toolkit-oop/DESIGN.md#311-transport-p
 - [ ] Contract in the `*-sdk` crate (`#[toolkit::contract]`) with a REST projection (`#[toolkit::rest_contract]`)
 - [ ] Provider declares `#[toolkit::provides]`; consumers declare `#[toolkit::consumes]`
 - [ ] OoP binary boots with `run_oop_with_options`; config has an `oop_http` section
-- [ ] Tenant-plane calls carry only the bearer; the provider links a `BearerAuthenticator` (it refuses to start with tenant routes and none)
+- [ ] Tenant-plane calls carry only the bearer; the provider links a `BearerAuthenticator` (it refuses to start with tenant routes and none, unless `oop_http.auth_disabled` is set: development only, never production, as every tenant route then runs as the default tenant)
 - [ ] Never send `x-secctx-bin` (`attach_secctx`) to another process
 - [ ] gRPC only as an opt-in projection (`#[toolkit::grpc_contract]`), served through grpc-hub (`GrpcServiceCapability`), never an own tonic server
 - [ ] Hand-written gRPC clients use `toolkit_transport_grpc::client` utilities and `attach_bearer`
@@ -306,11 +306,15 @@ scenario: [Transport per Scenario](../arch/toolkit-oop/DESIGN.md#311-transport-p
 ### SDK wiring template (hand-written gRPC client)
 
 ```rust
-// In SDK crate
-pub async fn wire_client(endpoint: &str) -> Result<Box<dyn MyGearApi>, Box<dyn std::error::Error>> {
-    let channel = connect_with_stack(endpoint).await?;
-    let client = MyGearGrpcClient::new(channel);
-    Ok(Box::new(client))
+// In SDK crate. A platform-plane client attaches the process credential through the interceptor;
+// the runtime passes `internal_token_provider` to the SDK's wiring (09_oop_grpc_sdk_pattern.md).
+pub fn wire_client(
+    endpoint: &str,
+    internal_token_provider: Option<&InternalTokenProvider>,
+) -> anyhow::Result<Arc<dyn MyGearApi>> {
+    let channel: Channel = connect_lazy(endpoint, &GrpcClientConfig::new(SERVICE_NAME))?;
+    let interceptor = internal_auth_interceptor(internal_token_provider, "my_gear");
+    Ok(Arc::new(MyGearGrpcClient::new(channel, interceptor)))
 }
 ```
 
