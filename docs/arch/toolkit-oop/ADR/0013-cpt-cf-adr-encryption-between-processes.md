@@ -14,8 +14,9 @@ with `internal_bind_addr`, `internal_advertise_uri` and `internal_tls`, the edge
 visibility axis with the `internal_routes_on_edge` switch for the secure profile, the internal advertised URI in the
 directory, and the listener-side checks of the internal listener). TLS-3 implemented (gRPC client and server TLS,
 grpc-hub's listener and `https` endpoints, the directory client; see [TLS-3 implementation
-status](#tls-3-implementation-status)). Start-up still refuses `native` and `mesh`; see
-[Implementation plan](#implementation-plan).
+status](#tls-3-implementation-status)). Start-up accepts `native` and `mesh`: the checks of both modes are in
+place. Remaining: TLS-4 (Helm and cert-manager wiring, the TLS variant of the e2e OoP suite, the install guide and
+the secure-profile check); see [Implementation plan](#implementation-plan).
 
 ## Table of Contents
 
@@ -590,10 +591,10 @@ Tracked in #6470 under epic #6226. Four pull requests:
 4. **TLS-4** — Helm and cert-manager wiring, the TLS variant of the e2e OoP suite, the install guide and the
    secure-profile check for #6292.
 
-Until the checks of a mode exist, start-up refuses that mode, so `native` and `mesh` are never accepted without being
-enforced. The checks of both modes are complete with TLS-3, which adds the last of them (grpc-hub's listener, the
-directory client and the cluster client); TLS-3 lifts the refusal of `native` and `mesh`. The secure-profile check
-follows in TLS-4.
+Until the checks of a mode existed, start-up refused that mode, so `native` and `mesh` were never accepted without
+being enforced. The checks of both modes were complete with TLS-2b (Flight Control's internal listener) and TLS-3
+(grpc-hub's listener, the directory client and the cluster client); start-up accepts both since TLS-3. The
+secure-profile check follows in TLS-4.
 
 #### TLS-3 implementation status
 
@@ -630,9 +631,8 @@ Implemented: gRPC client and server TLS on the TLS-1 rustls configuration, witho
 * **No tonic TLS features.** `tools/scripts/check_tonic_tls.py` (CI step "No tonic TLS features") fails when any
   tonic TLS feature, `_tls-any` included, is resolved with every feature of every workspace member enabled.
 
-Start-up still refuses `native` and `mesh` (`ProcessTls::refuse_unenforced_mode` in `load_process_tls`,
-`libs/toolkit/src/bootstrap/tls.rs`); the refusal is lifted once TLS-2b (api-gateway's internal listener) adds the
-last listener check.
+With TLS-2b in place, TLS-3 lifts the start-up refusal of `native` and `mesh` (`load_process_tls`,
+`libs/toolkit/src/bootstrap/tls.rs`).
 
 ### Follow-up document changes
 

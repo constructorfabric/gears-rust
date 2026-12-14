@@ -99,18 +99,6 @@ impl ProcessTls {
         crate::clients_config::check_client_tls(config, gears, &self.context)
     }
 
-    /// Refuse `native` and `mesh` until every check of the mode exists
-    /// (ADR-0013 "Implementation plan"): the client checks and the checks of
-    /// the `oop_http` listener ([`check_oop_listener`]) exist; Flight
-    /// Control's internal listener and gRPC follow, and TLS-3 lifts this
-    /// refusal.
-    ///
-    /// # Errors
-    /// The mode is `native` or `mesh`.
-    pub fn refuse_unenforced_mode(&self) -> Result<()> {
-        refuse_unenforced_mode(self.mode)
-    }
-
     /// The inter-process protection mode.
     #[must_use]
     pub fn mode(&self) -> BetweenProcesses {
@@ -167,18 +155,6 @@ fn mesh_fips_warning(mode: BetweenProcesses, fips_build: bool) -> Option<&'stati
          require TLS by default, and the encryption of inter-process traffic is done by the \
          mesh, outside this binary's FIPS boundary",
     )
-}
-
-fn refuse_unenforced_mode(mode: BetweenProcesses) -> Result<()> {
-    match mode {
-        BetweenProcesses::None => Ok(()),
-        mode => anyhow::bail!(
-            "tls.between_processes: `{mode}` is not enforced yet: the client checks and the \
-             `oop_http` listener checks exist, but the checks of Flight Control's internal \
-             listener and of gRPC arrive in later steps of #6470, and start-up refuses a mode \
-             it cannot enforce (ADR-0013). Use `none` until then"
-        ),
-    }
 }
 
 #[cfg(feature = "otel")]
@@ -436,15 +412,15 @@ fn check_listener(names: &ListenerSettings, check: &OopListenerCheck<'_>) -> Res
     Ok(())
 }
 
-/// Load the process TLS settings and apply the staging refusal, with the
-/// error context every entry point shares.
+/// Load the process TLS settings, with the error context every entry point
+/// shares. Every mode is accepted: the client checks, and the listener checks
+/// of `oop_http`, Flight Control's internal listener and grpc-hub, enforce
+/// `native` and `mesh` (ADR-0013 "Implementation plan").
 ///
 /// # Errors
-/// See [`ProcessTls::load`] and [`ProcessTls::refuse_unenforced_mode`].
+/// See [`ProcessTls::load`].
 pub(crate) fn load_process_tls(config: &AppConfig) -> Result<ProcessTls> {
-    let tls = ProcessTls::load(config).context("TLS settings (tls, gears.*.clients.*.tls)")?;
-    tls.refuse_unenforced_mode()?;
-    Ok(tls)
+    ProcessTls::load(config).context("TLS settings (tls, gears.*.clients.*.tls)")
 }
 
 /// The config paths of an inter-process listener's settings, named in

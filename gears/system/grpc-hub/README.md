@@ -106,7 +106,7 @@ gears:
   `advertise_addr` host, or else the bound IP (`127.0.0.1` / `[::1]` for an unspecified bind).
 - Start-up errors: an undefined bundle, a bundle without `certificate`/`private_key`,
   `client_auth: optional | required` with a bundle without `ca`, and `tls` on a UDS or named-pipe
-  listener. Under `between_processes: native` (once start-up accepts it), a listener not bound
+  listener. Under `between_processes: native`, a listener not bound
   to loopback needs `tls` and an `advertise_addr` whose host is a SAN of the leaf, and a
   plaintext listener may advertise only a loopback IP literal. Under `mesh`, `tls` on a listener
   not bound to loopback is refused. Otherwise an `advertise_addr` host that is not a SAN of the

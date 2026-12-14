@@ -66,14 +66,13 @@ gears:
 
 The decision of record is
 [ADR-0013](../arch/toolkit-oop/ADR/0013-cpt-cf-adr-encryption-between-processes.md)
-(`cpt-cf-adr-encryption-between-processes`). Implemented so far: TLS bundles, their reload,
-the REST client and the client-side checks of each mode (TLS-1 of #6470), and the TLS listener
-of `oop_http` with its listener-side checks (TLS-2a; see
-[TLS on the OoP listener](#tls-on-the-oop-listener-oop_httptls)), and gRPC client and server
-TLS (TLS-3; see [gRPC over TLS](#grpc-over-tls)). Flight Control's internal listener follows,
-so start-up refuses `native` and `mesh` until its checks exist; use `none` with a bundle to
-serve `oop_http` and grpc-hub over TLS and to give REST and gRPC clients a private CA and a
-client certificate today.
+(`cpt-cf-adr-encryption-between-processes`). Implemented: TLS bundles, their reload, the REST
+client and the client-side checks of each mode (TLS-1 of #6470), the TLS listener of
+`oop_http` with its listener-side checks (TLS-2a; see
+[TLS on the OoP listener](#tls-on-the-oop-listener-oop_httptls)), Flight Control's internal
+listener (TLS-2b), and gRPC client and server TLS (TLS-3; see [gRPC over TLS](#grpc-over-tls)).
+Start-up accepts all three modes. Helm and cert-manager wiring, the TLS e2e suite and the
+secure-profile check follow in TLS-4.
 
 Each process reads its own `tls` section; an OoP child does not take it from the host.
 
@@ -102,7 +101,7 @@ gears:
 
 | Key | Meaning |
 |-----|---------|
-| `tls.between_processes` | `none`: no declaration, clients follow `require_tls` and the build default. `native`: every inter-process REST client requires TLS and has a bundle with `ca`. `mesh`: you declare that a mesh protects the hops. The process cannot verify this: an unset `require_tls` is `false`, also in a FIPS build, so a client then accepts a plaintext `http` endpoint, and a missing or partly deployed mesh leaves that hop unencrypted without an error. A FIPS build logs that the channel is outside its FIPS boundary. Declare `mesh` only when its mTLS, peer identity included, is enforced on every hop the gears dial; prefer `native` where you cannot confirm that, or where the channel must stay inside the FIPS boundary. |
+| `tls.between_processes` | `none`: no declaration, clients follow `require_tls` and the build default. `native`: every inter-process client, REST and gRPC, requires TLS and has a bundle with `ca`. `mesh`: you declare that a mesh protects the hops. The process cannot verify this: an unset `require_tls` is `false`, also in a FIPS build, so a client then accepts a plaintext `http` endpoint, and a missing or partly deployed mesh leaves that hop unencrypted without an error. A FIPS build logs that the channel is outside its FIPS boundary. Declare `mesh` only when its mTLS, peer identity included, is enforced on every hop the gears dial; prefer `native` where you cannot confirm that, or where the channel must stay inside the FIPS boundary. |
 | `tls.mesh` | The declared mesh. Required, and non-empty, with `mesh`; ignored with a warning otherwise. |
 | `tls.bundles.<name>` | A named bundle. `certificate` and `private_key` go together (the identity presented for mTLS); `ca` replaces the WebPKI roots and any `tls_roots`. A bundle needs an identity, a `ca`, or both. |
 | `tls.client.bundle` | The bundle of every inter-process client that names none, including clients wired through the directory, the edge reverse proxy, the `OpenAPI` spec fetcher and the `publish-gts` job. |
@@ -164,7 +163,7 @@ oop_http:
   start-up logs a warning, since probes without a client certificate fail on the TLS listener.
 - The default `advertise_uri` is `https://…`; an explicit `http://` one is a start-up error. An
   `https` advertise without `oop_http.tls` (an external TLS terminator) stays accepted.
-- Mode rules, checked at start-up (they take effect once `native` and `mesh` are accepted):
+- Mode rules, checked at start-up:
   under `native`, a listener not bound to loopback needs `oop_http.tls`, any advertised URI that
   is not `https` is refused unless its host is a loopback IP literal, and a listener bound to
   `0.0.0.0`, `::` or another non-loopback IP needs an explicit `advertise_uri` whose host
