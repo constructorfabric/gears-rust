@@ -3,8 +3,10 @@
 PATH="$HOME/.local/bin:$PATH"
 # Hooks started by an IDE or GUI git client do not read the shell profile, so cargo, `cargo install`
 # binaries and Homebrew tools may be missing from PATH. Append their usual places (appending keeps
-# whatever is already on PATH first); doctor.sh reports what was added.
+# whatever is already on PATH first); doctor.sh reports what was added. GEARS_HOOKS_NO_PATH_FALLBACK=1
+# turns it off (the hook tests hide tools with a restricted PATH).
 path_added=""
+[ -n "${GEARS_HOOKS_NO_PATH_FALLBACK:-}" ] ||
 for d in "${CARGO_HOME:-$HOME/.cargo}/bin" /opt/homebrew/opt/rustup/bin /usr/local/opt/rustup/bin \
     /opt/homebrew/bin /usr/local/bin; do
     [ -d "$d" ] || continue

@@ -349,9 +349,10 @@ nojq() {
         tp=$(PATH=$real_path command -v "$t") &&
             printf '#!/bin/sh\nexec "%s" "$@"\n' "$tp" > "$T/nojq/$t" && chmod +x "$T/nojq/$t"
     done
-    saved_path=$PATH; PATH="$T/stubs:$T/nojq"
+    # Homebrew dirs (CI macOS runners keep jq there) must not come back through the hooks' PATH fallback
+    saved_path=$PATH; PATH="$T/stubs:$T/nojq"; GEARS_HOOKS_NO_PATH_FALLBACK=1; export GEARS_HOOKS_NO_PATH_FALLBACK
     "$@"
-    PATH=$saved_path
+    PATH=$saved_path; unset GEARS_HOOKS_NO_PATH_FALLBACK
 }
 if [ -z "$have_jq" ]; then
     for c in "change outside the workspace is skipped" "change in pk also checks dependents" \
