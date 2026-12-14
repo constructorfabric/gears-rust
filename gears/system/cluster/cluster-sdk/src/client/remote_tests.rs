@@ -72,6 +72,18 @@ fn an_invalid_endpoint_is_the_only_construction_failure() {
     );
 }
 
+/// tonic has no TLS on this channel: an `https` endpoint is refused rather
+/// than dialled in cleartext with the platform credential (ADR-0013).
+#[test]
+fn an_https_endpoint_is_refused_until_the_channel_has_tls() {
+    let err = RemoteClusterClient::connect_lazy("https://cluster.platform.svc:9090", None)
+        .expect_err("no plaintext channel to an https endpoint");
+    assert!(
+        matches!(err, ClusterError::InvalidConfig { ref reason } if reason.contains("no TLS connector")),
+        "expected InvalidConfig, got: {err}"
+    );
+}
+
 #[test]
 fn the_sync_accessors_fail_safe_before_a_descriptor_is_fetched() {
     // The accessors read the descriptor cache and cannot fetch (DESIGN section

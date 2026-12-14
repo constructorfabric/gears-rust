@@ -169,6 +169,29 @@ fn build_endpoint(
     Ok(endpoint)
 }
 
+/// Refuse an `https` URI for a channel built without a TLS connector.
+///
+/// tonic is built without its TLS features (ADR-0013); its own connector
+/// dials an `https` URI in plaintext h2c, so the request headers, bearer and
+/// platform credentials included, would leave in cleartext before the server
+/// refused the handshake. TLS goes through [`connect_lazy_with_connector`] /
+/// [`connect_with_connector`] with `toolkit_http::H2TlsConnector`.
+///
+/// # Errors
+/// `uri` has the `https` scheme (case-insensitive, surrounding whitespace
+/// ignored).
+pub fn refuse_https_without_tls(uri: &str) -> anyhow::Result<()> {
+    let scheme = uri.trim().split_once("://").map(|(scheme, _)| scheme);
+    if scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("https")) {
+        anyhow::bail!(
+            "gRPC client: `{}` is https, and this channel has no TLS connector; refusing it \
+             rather than sending h2c in cleartext (connect through a TLS connector)",
+            uri.trim()
+        );
+    }
+    Ok(())
+}
+
 /// Connect to a gRPC service with the configured transport stack.
 ///
 /// This function establishes a connection with:
@@ -205,7 +228,8 @@ fn build_endpoint(
 /// ```
 ///
 /// # Errors
-/// Returns an error if the connection cannot be established.
+/// Returns an error if the connection cannot be established, or for an
+/// `https` URI ([`refuse_https_without_tls`]).
 pub async fn connect_with_stack<TClient>(
     uri: impl Into<String>,
     cfg: &GrpcClientConfig,
@@ -214,6 +238,7 @@ where
     TClient: From<Channel>,
 {
     let uri_string = uri.into();
+    refuse_https_without_tls(&uri_string)?;
     let span = tracing::debug_span!(
         "grpc_connect",
         service = cfg.service_name,
@@ -260,8 +285,9 @@ where
 ///
 /// # Errors
 /// Returns an error if called outside a Tokio runtime context, or if `uri` is
-/// not a valid endpoint (parse failure). It never errors for an unreachable
-/// peer — that is deferred to the first RPC.
+/// not a valid endpoint (parse failure), or for an `https` URI
+/// ([`refuse_https_without_tls`]). It never errors for an unreachable peer —
+/// that is deferred to the first RPC.
 pub fn connect_lazy<TClient>(
     uri: impl Into<String>,
     cfg: &GrpcClientConfig,
@@ -279,6 +305,7 @@ where
     }
 
     let uri_string = uri.into();
+    refuse_https_without_tls(&uri_string)?;
     let endpoint = build_endpoint(uri_string, cfg)?;
     let channel = endpoint.connect_lazy();
 
@@ -324,7 +351,8 @@ where
 /// ```
 ///
 /// # Errors
-/// Returns an error if the connection fails after all retry attempts.
+/// Returns an error if the connection fails after all retry attempts, or at
+/// once for an `https` URI ([`refuse_https_without_tls`]).
 pub async fn connect_with_retry<TClient>(
     uri: impl Into<String>,
     cfg: &GrpcClientConfig,
@@ -335,6 +363,7 @@ where
     use anyhow::Context as _;
 
     let uri_string = uri.into();
+    refuse_https_without_tls(&uri_string)?;
     let uri_ref: &str = uri_string.as_str();
     let mut attempt: u32 = 0;
     let action = || {
@@ -475,6 +504,30 @@ where
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    /// The connector-less paths refuse `https` before any connection; plain
+    /// `http` still builds.
+    #[tokio::test]
+    async fn https_without_a_tls_connector_is_refused() {
+        let cfg = GrpcClientConfig::new("test").with_max_retries(3);
+        for uri in ["https://127.0.0.1:1", " HTTPS://svc:50051"] {
+            assert!(refuse_https_without_tls(uri).is_err(), "{uri}");
+            let lazy = connect_lazy::<Channel>(uri, &cfg).unwrap_err().to_string();
+            assert!(lazy.contains("no TLS connector"), "{lazy}");
+            let eager = connect_with_stack::<Channel>(uri, &cfg).await.unwrap_err();
+            assert!(eager.to_string().contains("no TLS connector"), "{eager}");
+            let started = std::time::Instant::now();
+            let retried = connect_with_retry::<Channel>(uri, &cfg).await.unwrap_err();
+            assert!(
+                format!("{retried:#}").contains("no TLS connector"),
+                "{retried:#}"
+            );
+            assert!(started.elapsed() < Duration::from_millis(50), "not retried");
+        }
+        assert!(refuse_https_without_tls("http://127.0.0.1:1").is_ok());
+        assert!(refuse_https_without_tls("unix:///run/hub.sock").is_ok());
+        assert!(connect_lazy::<Channel>("http://127.0.0.1:1", &cfg).is_ok());
+    }
 
     #[test]
     fn test_default_config() {

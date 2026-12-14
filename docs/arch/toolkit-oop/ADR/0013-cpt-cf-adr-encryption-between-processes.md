@@ -616,6 +616,9 @@ Implemented: gRPC client and server TLS on the TLS-1 rustls configuration, witho
   `mesh`; under `native`, a listener not bound to loopback without `tls`, without an `advertise_addr` host, or whose
   advertise host is not a SAN of the leaf; under `native`, a plaintext loopback listener that advertises a host that
   is not a loopback IP literal. With `tls` in any mode, an advertise host must be a SAN of the leaf.
+* **Channels without the TLS connector** (`toolkit_transport_grpc::client::connect*` without a connector, the
+  directory SDK's own constructors, cluster-sdk's remote client) refuse an `https` URI
+  (`refuse_https_without_tls`) instead of sending h2c in cleartext; moving them onto the connector is follow-up work.
 * **No tonic TLS features.** `tools/scripts/check_tonic_tls.py` (CI step "No tonic TLS features") fails when any
   tonic TLS feature, `_tls-any` included, is resolved with every feature of every workspace member enabled.
 

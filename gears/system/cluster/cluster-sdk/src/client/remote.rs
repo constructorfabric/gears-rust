@@ -132,20 +132,13 @@ const INVALIDATE_DEBOUNCE: Duration = Duration::from_secs(1);
 /// [`ClusterError::InvalidConfig`] if `endpoint` is not a usable URI or is an
 /// `https://` address.
 fn lazy_channel(endpoint: &str) -> Result<Channel, ClusterError> {
-    // The channel has no TLS connector: an `https://` address would parse here
-    // and then fail every RPC at connect, so refuse it where it is named.
-    if endpoint
-        .trim_start()
-        .get(..8)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
-    {
-        return Err(ClusterError::InvalidConfig {
-            reason: format!(
-                "cluster endpoint `{endpoint}` uses https, and the cluster client supports \
-                 only plaintext `http://` addresses"
-            ),
-        });
-    }
+    // tonic has no TLS here: an `https` endpoint would get h2c, with the
+    // platform credential, in cleartext (ADR-0013).
+    toolkit_transport_grpc::client::refuse_https_without_tls(endpoint).map_err(|err| {
+        ClusterError::InvalidConfig {
+            reason: format!("cluster endpoint: {err}"),
+        }
+    })?;
     Ok(Endpoint::from_shared(endpoint.to_owned())
         .map_err(|err| ClusterError::InvalidConfig {
             reason: format!("cluster endpoint `{endpoint}` is not a valid URI: {err}"),
@@ -440,9 +433,10 @@ impl RemoteClusterClient {
     /// attaches nothing.
     ///
     /// # Errors
-    /// [`ClusterError::InvalidConfig`] if `endpoint` is not a usable URI, or is an
-    /// `https://` address: the channel carries no TLS connector. That is the
-    /// only failure mode there is: everything after parsing is lazy.
+    /// [`ClusterError::InvalidConfig`] if `endpoint` is not a usable URI, or is
+    /// `https` (no TLS on this channel yet; refused rather than sent in
+    /// cleartext). That is the only failure mode there is: everything after
+    /// parsing is lazy.
     pub fn connect_lazy(
         endpoint: &str,
         internal_token_provider: Option<&InternalTokenProvider>,
