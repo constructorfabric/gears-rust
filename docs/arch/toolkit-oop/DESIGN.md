@@ -87,6 +87,7 @@ application gears run out-of-process. The architecture is built on four pillars:
 | `cpt-cf-adr-edge-architecture`      | Two named edge modes (embedded api-gateway, external gateway) with a vendor-independent internal contract |
 | `cpt-cf-adr-optional-service-discovery` | Directory registration optional at runtime; static `clients.consumes.<dep>.endpoint` as the fallback. The static endpoint override already works; the `discovery: none` mode and optional registration are not implemented yet |
 | `cpt-cf-adr-directory-persistence-and-replication` | Instance leases and drain reporting (built); shared storage backends and replicated Flight Control (not built) |
+| `cpt-cf-adr-encryption-between-processes` | Inter-process channels are protected by native TLS/mTLS (named bundles, off by default) or a declared service mesh |
 
 ### 1.3 Architecture Layers
 
@@ -327,8 +328,24 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
       that previously started with no explicit `advertise_uri` on a `0.0.0.0` bind now fails. Production and
       multi-host Profile 2 / Profile 3 must set a routable `advertise_uri` (prefer a stable DNS name). Single-host
       / local-dev must set `oop_http.allow_loopback_advertise: true` (or a routable `advertise_uri`). Profile 1
-      (in-process) and single-node Profile 2 over UDS never reach this check. There are no checked-in `oop_http`
-      configs in this repo; Helm values and local scripts that start an OoP gear on loopback need the opt-out.
+      (in-process) and single-node Profile 2 over UDS never reach this check. The checked-in `config/oop-*.yaml`
+      configs, Helm values and local scripts that start an OoP gear on loopback need the opt-out.
+- **Serve the main listener over TLS** when `oop_http.tls` is set (`bundle`, `client_auth: none | optional |
+  required`; cpt-cf-adr-encryption-between-processes). The listener runs tokio-rustls on the process rustls provider,
+  each handshake in its own task under a 10 s timeout, with the server config of the bundle's current generation, so a
+  rotated certificate reaches new connections while open ones keep theirs. The verified client chain is kept as the
+  request extension `PeerCertificates` (not used for authorization). With TLS set:
+    - the plaintext `probe_bind_addr` sidecar serves only `/healthz`, `/readyz` and `/health`;
+      `/.well-known/openapi.json` and `/openapi.json` are served on the TLS listener only;
+    - the default `advertise_uri` is `https://…` and an explicit `http://` one is a start-up error (an `https`
+      advertise without listener TLS stays accepted, for an external terminator);
+    - handshake failures close the connection, are counted (`toolkit.tls.handshake.failures`, by `listener` and
+      `reason`) and emit a rate-limited audit event (ADR-0013 "Failure behaviour").
+  The listener-side mode checks (TLS present under `native` and absent under `mesh` on a listener not bound to
+  loopback; under `native` an `https` advertised URI unless it is a loopback IP literal, and an explicit advertised
+  host that matches a SAN of the leaf for a non-loopback bind) are implemented in
+  `libs/toolkit/src/bootstrap/tls.rs`; start-up refuses `native` and `mesh` until the remaining checks exist
+  (TLS-2b, TLS-3 of #6470).
 - **Custom readiness checks**: readiness reuses the framework's standard healthcheck mechanism, so a gear expresses
   readiness once and it is honored identically whether the gear is hosted in-process by `api-gateway` or run OoP. A
   gear returns **one composite healthcheck** from its REST capability:

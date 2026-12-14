@@ -8,7 +8,9 @@ date: 2026-12-13
 **ID**: `cpt-cf-adr-encryption-between-processes`
 
 **Implementation status**: TLS-1 implemented (bundles, reload, the REST client and the client-side mode checks).
-Start-up still refuses `native` and `mesh`; see [Implementation plan](#implementation-plan).
+TLS-2a implemented (the `oop_http` TLS listener, the probe-router split, the `https` advertised URI, the listener-side
+mode checks of `oop_http`, the handshake audit event and metrics). Start-up still refuses `native` and `mesh`; see
+[Implementation plan](#implementation-plan).
 
 ## Table of Contents
 
@@ -53,7 +55,7 @@ deploy around the processes.
 This ADR decides how traffic between Gears processes is encrypted for 1.0: by ToolKit itself, by a service mesh, or by
 either (#6288).
 
-Implementation: tracked in #6470 under epic #6226; not implemented yet.
+Implementation: tracked in #6470 under epic #6226; partly implemented, see the implementation status above.
 
 ### Scope
 
@@ -350,7 +352,8 @@ notifications, works the same on Linux, macOS and Windows and with the atomic sy
   fails on bad ones. The reload failure counter staying flat is not enough: it also stays flat while the new files have
   not reached the process.
 * The remaining validity of each loaded leaf is exported as a metric, so an expiry is alerted on before peers start
-  refusing handshakes.
+  refusing handshakes: the gauge `toolkit.tls.bundle.leaf_remaining_validity` (unit `s`, negative once expired,
+  attribute `bundle`), next to the counter `toolkit.tls.bundle.reload_failures`.
 
 ### Failure behaviour
 
@@ -364,8 +367,26 @@ notifications, works the same on Linux, macOS and Windows and with the atomic sy
 * **Handshake failures** (no or untrusted client certificate, wrong server name, protocol mismatch) close the
   connection, are counted per listener and reason, and emit an audit event, as SECURITY.md §15 requirement 9 requires
   for TLS handshake failures. The event carries at least the listener, the peer address and the failure reason, and is
-  rate-limited; its exact shape is fixed in TLS-2 (REST) and TLS-3 (gRPC). The handshake runs with a timeout off the
-  accept loop, so a slow client cannot block accepts.
+  rate-limited. The handshake runs with a timeout off the accept loop (10 s from the TCP accept), so a slow client
+  cannot block accepts. The shape below is fixed by TLS-2a for REST listeners (`TlsListener`,
+  `libs/toolkit/src/runtime/tls_listener.rs`); TLS-2b and TLS-3 reuse it for the internal listener and grpc-hub.
+  * **Event**: a `tracing` event at `WARN` level on the target `toolkit::tls::audit`, message `TLS handshake failed`,
+    with the fields `event = "tls_handshake_failed"`, `listener` (`oop_http`; low cardinality), `local_addr`,
+    `peer_addr` (IP and port), `bundle` (the listener's bundle name), `reason` (below), `detail` (the rustls or I/O
+    error text; never key material) and `suppressed` (events dropped by the rate limit since the previous event of this
+    listener). The log pipeline routes the target to audit storage.
+  * **Rate limit**: at most 10 events per listener in a fixed 10 s window; further failures in the window are not
+    emitted but counted, and the count is reported in `suppressed` of the next emitted event. Not keyed by peer, so
+    a flood from many addresses cannot grow state. The metric counts every failure.
+  * **Reasons**: `timeout`, `not_tls` (the first bytes were not a TLS `ClientHello`, for example plaintext HTTP),
+    `no_client_certificate`, `untrusted_client_certificate` (a certificate that does not verify against the bundle's
+    `ca`: another CA, expired, wrong usage), `peer_rejected_server_certificate` (the client sent an alert such as
+    `bad_certificate` or `unknown_ca`, which includes a server name that matches no SAN), `protocol_mismatch` (no
+    common version, cipher suite or ALPN protocol), `connection_closed` (reset or EOF during the handshake) and
+    `other`. A connection closed or reset before a complete `ClientHello` (`closed_before_hello`: TCP health checks,
+    port scans) is counted but not audited, since no TLS handshake took place.
+  * **Metric**: the counter `toolkit.tls.handshake.failures` (scope `toolkit.tls`, attributes `listener` and
+    `reason`), exported with the `otel` feature.
 * **Mode contradictions** (`tls` on a listener under `mesh`, a non-`https` advertised URI that is not loopback under
   `native`, an explicit `require_tls: false` under `native`, Flight Control without its internal listener under
   `native`) are start-up errors. A loopback advertised URI is exempt from the `https` rule.
@@ -540,7 +561,10 @@ Tracked in #6470 under epic #6226. Four pull requests:
 
 1. **TLS-1** — bundles, reload, the REST client and the client-side mode checks.
 2. **TLS-2** — server TLS for `oop_serve`, Flight Control's internal listener with the edge/internal route split,
-   the probe-router split, the listener-side mode checks for these listeners and handshake audit events.
+   the probe-router split, the listener-side mode checks for these listeners and handshake audit events. Landed in
+   two parts: **TLS-2a** for `oop_serve` (the TLS listener, the probe-router split, the advertised scheme, the
+   `oop_http` mode checks, the audit event and metrics) and **TLS-2b** for Flight Control's internal listener and
+   the edge/internal route split.
 3. **TLS-3** — gRPC client and server TLS on the same rustls config, grpc-hub's two `http://` sites, and the
    connector and mode checks of the two clients that build their own channel: the directory client and cluster-sdk's
    `RemoteClusterClient`.

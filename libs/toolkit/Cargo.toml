@@ -84,6 +84,8 @@ bootstrap = [
     "dep:secrecy",
     # Polling reload of the process TLS bundles (ADR-0013).
     "toolkit-security/tls-reload",
+    # The TLS listener of `oop_http.tls` (ADR-0013).
+    "dep:tokio-rustls",
 ]
 
 [dependencies]
@@ -130,6 +132,9 @@ toolkit-utils = { workspace = true, features = ["humantime-serde"] }
 # the always-compiled canonical-error path, independent of the `otel` feature.
 toolkit-trace-context = { workspace = true }
 rustls = { workspace = true }
+# Server-side TLS of the OoP listener (bootstrap feature, ADR-0013). Uses the
+# process rustls provider; its `aws-lc-rs` feature only names rustls' own.
+tokio-rustls = { workspace = true, optional = true }
 
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -185,6 +190,10 @@ nix = { version = "0.31", default-features = false, features = ["signal"] }
 [dev-dependencies]
 # A CA and leaf certificates for the TLS bundle tests of `bootstrap::tls`.
 rcgen = { workspace = true }
+# A TLS-1 REST client with a bundle, and raw TLS clients, against the OoP
+# TLS listener.
+toolkit-http = { workspace = true }
+tokio-rustls = { workspace = true }
 # A platform credential in the deployment publication tests.
 secrecy = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

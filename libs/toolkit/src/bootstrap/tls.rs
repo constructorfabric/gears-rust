@@ -1,15 +1,20 @@
 //! The process's TLS settings at start-up (ADR-0013,
 //! `cpt-cf-adr-encryption-between-processes`): load the bundles of `tls`,
 //! check every configured client against the inter-process mode, and start
-//! the bundle reloaders.
+//! the bundle reloaders; build the server TLS of `oop_http.tls` and check the
+//! listener and its advertised URI against the mode.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use tokio_util::sync::CancellationToken;
 use toolkit_contract::runtime::tls::ClientTlsContext;
-use toolkit_security::tls::{BetweenProcesses, TlsBundle, TlsBundleSpec};
+use toolkit_security::tls::{
+    BetweenProcesses, ListenerTlsConfig, ServerTls, TlsBundle, TlsBundleSpec,
+    is_loopback_ip_literal,
+};
 
 use super::config::{AppConfig, TlsConfig};
 
@@ -95,8 +100,10 @@ impl ProcessTls {
     }
 
     /// Refuse `native` and `mesh` until every check of the mode exists
-    /// (ADR-0013 "Implementation plan"): the server-side checks arrive with
-    /// TLS-2 and gRPC with TLS-3, which lifts this refusal.
+    /// (ADR-0013 "Implementation plan"): the client checks and the checks of
+    /// the `oop_http` listener ([`check_oop_listener`]) exist; Flight
+    /// Control's internal listener and gRPC follow, and TLS-3 lifts this
+    /// refusal.
     ///
     /// # Errors
     /// The mode is `native` or `mesh`.
@@ -118,14 +125,16 @@ impl ProcessTls {
 
     /// Poll every bundle with a non-zero `reload_interval` until `cancel`,
     /// and, with `otel`, export the reload failures of each bundle as the
-    /// counter `toolkit.tls.bundle.reload_failures`.
+    /// counter `toolkit.tls.bundle.reload_failures` and the remaining
+    /// validity of each leaf as the gauge
+    /// `toolkit.tls.bundle.leaf_remaining_validity`.
     pub fn spawn_reloaders(&self, cancel: &CancellationToken) {
         for bundle in self.context.bundles().values() {
             let stop = cancel.clone().cancelled_owned();
             tokio::spawn(Arc::clone(bundle).watch(stop));
         }
         #[cfg(feature = "otel")]
-        register_reload_failure_metric(&self.context);
+        register_bundle_metrics(&self.context);
     }
 }
 
@@ -164,15 +173,16 @@ fn refuse_unenforced_mode(mode: BetweenProcesses) -> Result<()> {
     match mode {
         BetweenProcesses::None => Ok(()),
         mode => anyhow::bail!(
-            "tls.between_processes: `{mode}` is not enforced yet: the client-side checks exist, \
-             but the listener and gRPC checks arrive in later steps of #6470, and start-up \
-             refuses a mode it cannot enforce (ADR-0013). Use `none` until then"
+            "tls.between_processes: `{mode}` is not enforced yet: the client checks and the \
+             `oop_http` listener checks exist, but the checks of Flight Control's internal \
+             listener and of gRPC arrive in later steps of #6470, and start-up refuses a mode \
+             it cannot enforce (ADR-0013). Use `none` until then"
         ),
     }
 }
 
 #[cfg(feature = "otel")]
-fn register_reload_failure_metric(context: &ClientTlsContext) {
+fn register_bundle_metrics(context: &ClientTlsContext) {
     use opentelemetry::KeyValue;
 
     if context.bundles().is_empty() {
@@ -181,6 +191,33 @@ fn register_reload_failure_metric(context: &ClientTlsContext) {
     let scope = opentelemetry::InstrumentationScope::builder("toolkit.tls").build();
     let meter = opentelemetry::global::meter_with_scope(scope);
     let bundles: Vec<Arc<TlsBundle>> = context.bundles().values().cloned().collect();
+    let identities: Vec<Arc<TlsBundle>> = bundles
+        .iter()
+        .filter(|bundle| bundle.has_identity())
+        .cloned()
+        .collect();
+    if !identities.is_empty() {
+        // Negative once the leaf has expired. Read from the material in use,
+        // so a reload is reflected at the next collection.
+        let _gauge: opentelemetry::metrics::ObservableGauge<f64> = meter
+            .f64_observable_gauge("toolkit.tls.bundle.leaf_remaining_validity")
+            .with_unit("s")
+            .with_description(
+                "Seconds until the leaf certificate of a TLS bundle expires (negative when expired)",
+            )
+            .with_callback(move |observer| {
+                let now = std::time::SystemTime::now();
+                for bundle in &identities {
+                    if let Some(remaining) = leaf_remaining_seconds(&bundle.current(), now) {
+                        observer.observe(
+                            remaining,
+                            &[KeyValue::new("bundle", bundle.name().to_owned())],
+                        );
+                    }
+                }
+            })
+            .build();
+    }
     // The SDK keeps the callback registered for the meter provider's lifetime;
     // the handle itself holds nothing.
     let _counter: opentelemetry::metrics::ObservableCounter<u64> = meter
@@ -195,6 +232,193 @@ fn register_reload_failure_metric(context: &ClientTlsContext) {
             }
         })
         .build();
+}
+
+/// Seconds from `now` until the leaf of `material` expires; negative once it
+/// has. `None` without an identity.
+#[cfg_attr(not(feature = "otel"), allow(dead_code))]
+fn leaf_remaining_seconds(
+    material: &toolkit_security::tls::TlsMaterial,
+    now: std::time::SystemTime,
+) -> Option<f64> {
+    let not_after = material.leaf_not_after()?;
+    Some(match not_after.duration_since(now) {
+        Ok(left) => left.as_secs_f64(),
+        Err(past) => -past.duration().as_secs_f64(),
+    })
+}
+
+/// The server TLS of `oop_http.tls` from the process bundles.
+///
+/// # Errors
+/// The bundle is not defined, has no identity, has no `ca` for
+/// `client_auth: optional | required`, or the provider cannot build the
+/// server config. The message names `oop_http.tls`.
+pub(crate) fn oop_listener_tls(
+    tls: Option<&ListenerTlsConfig>,
+    context: Option<&ClientTlsContext>,
+) -> Result<Option<Arc<ServerTls>>> {
+    listener_tls("oop_http.tls", tls, context)
+}
+
+/// The server TLS of a listener's `tls` block (at config path `setting`).
+fn listener_tls(
+    setting: &str,
+    tls: Option<&ListenerTlsConfig>,
+    context: Option<&ClientTlsContext>,
+) -> Result<Option<Arc<ServerTls>>> {
+    let Some(tls) = tls else {
+        return Ok(None);
+    };
+    let bundle = context
+        .and_then(|context| context.bundle(&tls.bundle))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{setting}.bundle: TLS bundle `{}` is not defined in tls.bundles",
+                tls.bundle
+            )
+        })?;
+    // HTTP/1.1 only: axum's `http2` feature is not enabled for ToolKit, and a
+    // client that offers h2 then settles on HTTP/1.1.
+    let server = ServerTls::new(
+        Arc::clone(bundle),
+        tls.client_auth,
+        vec![b"http/1.1".to_vec()],
+    )
+    .map_err(|e| anyhow::anyhow!("{setting}: {e}"))?;
+    Ok(Some(Arc::new(server)))
+}
+
+/// What [`check_oop_listener`] checks.
+#[derive(Debug)]
+pub(crate) struct OopListenerCheck<'a> {
+    /// The inter-process protection mode.
+    pub mode: BetweenProcesses,
+    /// The address the listener binds.
+    pub listen_addr: SocketAddr,
+    /// The advertised URI: explicit, or derived from the bind.
+    pub advertise_uri: &'a str,
+    /// Whether `advertise_uri` was configured rather than derived.
+    pub advertise_explicit: bool,
+    /// The listener's server TLS.
+    pub tls: Option<&'a ServerTls>,
+}
+
+/// The listener-side rules of ADR-0013 for `oop_http`:
+///
+/// - With `oop_http.tls`, an `http` advertised URI is refused.
+/// - `native`: a listener not bound to a loopback address has `oop_http.tls`;
+///   an advertised URI that is not `https` is refused unless its host is a
+///   loopback IP literal; a listener bound to an unspecified or non-loopback
+///   IP needs an explicit `advertise_uri` whose host matches a SAN of the
+///   bundle's leaf.
+/// - `mesh`: a listener not bound to a loopback address has no
+///   `oop_http.tls` (no double encryption).
+///
+/// A listener bound to a loopback address is exempt from the mode rules.
+/// Outside `native`, an advertised host that matches no SAN only warns.
+///
+/// # Errors
+/// The first rule broken, naming the config path.
+pub(crate) fn check_oop_listener(check: &OopListenerCheck<'_>) -> Result<()> {
+    check_listener(
+        &ListenerSettings {
+            tls: "oop_http.tls",
+            advertise_uri: "oop_http.advertise_uri",
+            listen_addr: "oop_http.listen_addr",
+        },
+        check,
+    )
+}
+
+/// The config paths of one listener's settings, for messages.
+struct ListenerSettings {
+    tls: &'static str,
+    advertise_uri: &'static str,
+    listen_addr: &'static str,
+}
+
+fn check_listener(names: &ListenerSettings, check: &OopListenerCheck<'_>) -> Result<()> {
+    let uri = url::Url::parse(check.advertise_uri)
+        .with_context(|| format!("{}: not a valid URL", names.advertise_uri))?;
+    let https = uri.scheme() == "https";
+    let host = uri.host_str().unwrap_or_default();
+    let loopback_bind = check.listen_addr.ip().is_loopback();
+
+    if check.tls.is_some() && !https {
+        anyhow::bail!(
+            "{}: `{}` is not https, but the listener serves TLS ({} is set); advertise an \
+             https URI or leave advertise_uri unset",
+            names.advertise_uri,
+            check.advertise_uri,
+            names.tls
+        );
+    }
+    match check.mode {
+        BetweenProcesses::Native => {
+            if check.tls.is_none() && !loopback_bind {
+                anyhow::bail!(
+                    "{}: `tls.between_processes: native` requires TLS on a listener that is not \
+                     bound to a loopback address ({} is {})",
+                    names.tls,
+                    names.listen_addr,
+                    check.listen_addr
+                );
+            }
+            if !https && !is_loopback_ip_literal(host) {
+                anyhow::bail!(
+                    "{}: `{}` is not https; under `tls.between_processes: native` only a \
+                     loopback IP literal may be advertised without TLS",
+                    names.advertise_uri,
+                    check.advertise_uri
+                );
+            }
+            if !loopback_bind {
+                if !check.advertise_explicit {
+                    anyhow::bail!(
+                        "{}: must be set under `tls.between_processes: native` when the listener \
+                         is bound to {} (not loopback): the URI derived from the bind address is \
+                         refused; advertise a host that a SAN of the certificate names",
+                        names.advertise_uri,
+                        check.listen_addr
+                    );
+                }
+                if let Some(tls) = check.tls
+                    && !tls.bundle().current().leaf_matches_host(host)
+                {
+                    anyhow::bail!(
+                        "{}: host `{host}` matches no SAN of the leaf certificate of TLS bundle \
+                         `{}`; clients dialling it would refuse the handshake",
+                        names.advertise_uri,
+                        tls.bundle().name()
+                    );
+                }
+            }
+        }
+        BetweenProcesses::Mesh => {
+            if check.tls.is_some() && !loopback_bind {
+                anyhow::bail!(
+                    "{}: must not be set under `tls.between_processes: mesh`: the mesh already \
+                     encrypts inter-process traffic (no double encryption)",
+                    names.tls
+                );
+            }
+        }
+        BetweenProcesses::None => {}
+    }
+    if check.mode != BetweenProcesses::Native
+        && let Some(tls) = check.tls
+        && !tls.bundle().current().leaf_matches_host(host)
+    {
+        tracing::warn!(
+            advertise_uri = check.advertise_uri,
+            bundle = tls.bundle().name(),
+            "{}: the advertised host matches no SAN of the TLS leaf certificate; clients \
+             verifying the server name will refuse the handshake",
+            names.advertise_uri
+        );
+    }
+    Ok(())
 }
 
 /// Load the process TLS settings and apply the staging refusal, with the

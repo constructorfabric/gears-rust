@@ -303,3 +303,314 @@ async fn reloaders_stop_on_cancel() {
     cancel.cancel();
     tokio::task::yield_now().await;
 }
+
+/// The listener side of `oop_http` (ADR-0013): building the server TLS from
+/// `oop_http.tls` and the rules for the listener and its advertised URI.
+mod oop_listener {
+    use toolkit_security::tls::{ClientAuth, TlsBundle};
+
+    use super::*;
+    use crate::runtime::tls_test_pki::TestPki;
+
+    /// `full` (identity and `ca`), `no_ca` (identity only) and `trust`
+    /// (`ca` only), under `mode`.
+    fn context(pki: &TestPki, mode: BetweenProcesses) -> ClientTlsContext {
+        let mut bundles = BTreeMap::new();
+        bundles.insert("full".to_owned(), pki.server_bundle(true));
+        bundles.insert("no_ca".to_owned(), pki.server_bundle(false));
+        let trust: Arc<TlsBundle> = pki.client_bundle(None);
+        bundles.insert("trust".to_owned(), trust);
+        ClientTlsContext::new(mode, bundles, None).unwrap()
+    }
+
+    fn listener(bundle: &str, client_auth: ClientAuth) -> ListenerTlsConfig {
+        serde_json::from_value(serde_json::json!({
+            "bundle": bundle,
+            "client_auth": client_auth,
+        }))
+        .unwrap()
+    }
+
+    fn tls_err(pki: &TestPki, bundle: &str, client_auth: ClientAuth) -> String {
+        let context = context(pki, BetweenProcesses::None);
+        format!(
+            "{:#}",
+            oop_listener_tls(Some(&listener(bundle, client_auth)), Some(&context)).unwrap_err()
+        )
+    }
+
+    #[test]
+    fn builds_the_server_tls_of_the_named_bundle() {
+        let pki = TestPki::new();
+        let context = context(&pki, BetweenProcesses::None);
+        assert!(oop_listener_tls(None, Some(&context)).unwrap().is_none());
+        for mode in [ClientAuth::None, ClientAuth::Optional, ClientAuth::Required] {
+            let tls = oop_listener_tls(Some(&listener("full", mode)), Some(&context))
+                .unwrap()
+                .unwrap();
+            assert_eq!(tls.client_auth(), mode);
+            assert_eq!(tls.bundle().name(), "server");
+            assert_eq!(tls.config().alpn_protocols, vec![b"http/1.1".to_vec()]);
+        }
+        oop_listener_tls(Some(&listener("no_ca", ClientAuth::None)), Some(&context)).unwrap();
+    }
+
+    #[test]
+    fn refuses_an_unknown_bundle() {
+        let pki = TestPki::new();
+        let err = tls_err(&pki, "nope", ClientAuth::None);
+        assert!(
+            err.contains("oop_http.tls.bundle: TLS bundle `nope` is not defined"),
+            "{err}"
+        );
+        let without_context =
+            oop_listener_tls(Some(&listener("full", ClientAuth::None)), None).unwrap_err();
+        assert!(without_context.to_string().contains("is not defined"));
+    }
+
+    #[test]
+    fn refuses_client_auth_without_ca_and_a_bundle_without_identity() {
+        let pki = TestPki::new();
+        for mode in [ClientAuth::Optional, ClientAuth::Required] {
+            let err = tls_err(&pki, "no_ca", mode);
+            assert!(err.starts_with("oop_http.tls: "), "{err}");
+            assert!(err.contains(&format!("client_auth: {mode}")), "{err}");
+            assert!(err.contains("`ca`"), "{err}");
+        }
+        let err = tls_err(&pki, "trust", ClientAuth::None);
+        assert!(
+            err.contains("has no `certificate` and `private_key`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn oop_http_tls_has_a_closed_shape() {
+        let parse = |tls: &str| {
+            parse(&format!(
+                "oop_http:\n  listen_addr: \"127.0.0.1:0\"\n  tls:\n{tls}"
+            ))
+        };
+        let config = parse("    bundle: internal\n    client_auth: required\n").unwrap();
+        let tls = config.oop_http.unwrap().tls.unwrap();
+        assert_eq!(tls.bundle, "internal");
+        assert_eq!(tls.client_auth, ClientAuth::Required);
+        assert!(parse("    bundle: internal\n    min_version: tls13\n").is_err());
+        assert!(parse("    bundle: internal\n    client_auth: need\n").is_err());
+        assert!(parse("    client_auth: none\n").is_err());
+    }
+
+    struct Case<'a> {
+        mode: BetweenProcesses,
+        listen: &'a str,
+        advertise: &'a str,
+        explicit: bool,
+        tls: bool,
+    }
+
+    fn check(pki: &TestPki, case: &Case<'_>) -> Result<()> {
+        let server = case.tls.then(|| pki.server_tls(ClientAuth::Required));
+        check_oop_listener(&OopListenerCheck {
+            mode: case.mode,
+            listen_addr: case.listen.parse().unwrap(),
+            advertise_uri: case.advertise,
+            advertise_explicit: case.explicit,
+            tls: server.as_deref(),
+        })
+    }
+
+    fn refused(pki: &TestPki, case: &Case<'_>, needle: &str) {
+        let err = format!("{:#}", check(pki, case).unwrap_err());
+        assert!(err.contains(needle), "expected `{needle}` in: {err}");
+    }
+
+    const NONE: BetweenProcesses = BetweenProcesses::None;
+    const NATIVE: BetweenProcesses = BetweenProcesses::Native;
+    const MESH: BetweenProcesses = BetweenProcesses::Mesh;
+
+    #[test]
+    fn an_http_advertise_with_tls_is_refused_in_every_mode() {
+        let pki = TestPki::new();
+        for mode in [NONE, NATIVE, MESH] {
+            let case = Case {
+                mode,
+                listen: "127.0.0.1:8443",
+                advertise: "http://127.0.0.1:8443",
+                explicit: true,
+                tls: true,
+            };
+            refused(
+                &pki,
+                &case,
+                "oop_http.advertise_uri: `http://127.0.0.1:8443` is not https",
+            );
+        }
+    }
+
+    #[test]
+    fn outside_native_https_without_tls_and_tls_with_https_are_accepted() {
+        let pki = TestPki::new();
+        let cases = [
+            // An external TLS terminator in front of a plaintext listener.
+            Case {
+                mode: NONE,
+                listen: "0.0.0.0:8080",
+                advertise: "https://orders.gears.svc",
+                explicit: true,
+                tls: false,
+            },
+            Case {
+                mode: NONE,
+                listen: "0.0.0.0:8443",
+                advertise: "https://orders.gears.svc:8443",
+                explicit: true,
+                tls: true,
+            },
+            // A SAN mismatch outside `native` only warns.
+            Case {
+                mode: NONE,
+                listen: "0.0.0.0:8443",
+                advertise: "https://other.gears.svc:8443",
+                explicit: true,
+                tls: true,
+            },
+            Case {
+                mode: MESH,
+                listen: "0.0.0.0:8080",
+                advertise: "http://orders.gears.svc:8080",
+                explicit: true,
+                tls: false,
+            },
+            // A loopback-only listener is exempt from the mode rules.
+            Case {
+                mode: MESH,
+                listen: "127.0.0.1:8443",
+                advertise: "https://127.0.0.1:8443",
+                explicit: false,
+                tls: true,
+            },
+        ];
+        for case in &cases {
+            check(&pki, case).unwrap_or_else(|e| panic!("{} {}: {e:#}", case.mode, case.advertise));
+        }
+    }
+
+    #[test]
+    fn mesh_refuses_tls_on_a_routable_listener() {
+        let pki = TestPki::new();
+        let case = Case {
+            mode: MESH,
+            listen: "0.0.0.0:8443",
+            advertise: "https://orders.gears.svc:8443",
+            explicit: true,
+            tls: true,
+        };
+        refused(
+            &pki,
+            &case,
+            "oop_http.tls: must not be set under `tls.between_processes: mesh`",
+        );
+    }
+
+    #[test]
+    fn native_requires_tls_on_a_routable_listener() {
+        let pki = TestPki::new();
+        let case = Case {
+            mode: NATIVE,
+            listen: "0.0.0.0:8080",
+            advertise: "https://orders.gears.svc:8080",
+            explicit: true,
+            tls: false,
+        };
+        refused(
+            &pki,
+            &case,
+            "oop_http.tls: `tls.between_processes: native` requires TLS",
+        );
+    }
+
+    #[test]
+    fn native_exempts_only_a_loopback_ip_literal_advertise() {
+        let pki = TestPki::new();
+        for advertise in [
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "https://orders.gears.svc",
+        ] {
+            let case = Case {
+                mode: NATIVE,
+                listen: "127.0.0.1:8080",
+                advertise,
+                explicit: true,
+                tls: false,
+            };
+            check(&pki, &case).unwrap_or_else(|e| panic!("{advertise}: {e:#}"));
+        }
+        let case = Case {
+            mode: NATIVE,
+            listen: "127.0.0.1:8080",
+            advertise: "http://localhost:8080",
+            explicit: true,
+            tls: false,
+        };
+        refused(
+            &pki,
+            &case,
+            "only a loopback IP literal may be advertised without TLS",
+        );
+    }
+
+    #[test]
+    fn native_needs_an_explicit_advertise_matching_a_san_for_a_routable_bind() {
+        let pki = TestPki::new();
+        for listen in ["0.0.0.0:8443", "[::]:8443", "10.0.0.5:8443"] {
+            // The URI derived from the bind address is refused.
+            let derived = Case {
+                mode: NATIVE,
+                listen,
+                advertise: "https://127.0.0.1:8443",
+                explicit: false,
+                tls: true,
+            };
+            refused(&pki, &derived, "oop_http.advertise_uri: must be set");
+        }
+        let matching = Case {
+            mode: NATIVE,
+            listen: "0.0.0.0:8443",
+            advertise: "https://orders.gears.svc:8443",
+            explicit: true,
+            tls: true,
+        };
+        check(&pki, &matching).unwrap();
+        let mismatch = Case {
+            advertise: "https://billing.gears.svc:8443",
+            ..matching
+        };
+        refused(
+            &pki,
+            &mismatch,
+            "matches no SAN of the leaf certificate of TLS bundle `server`",
+        );
+        // A loopback bind under `native` may use the derived https URI.
+        let loopback = Case {
+            mode: NATIVE,
+            listen: "127.0.0.1:8443",
+            advertise: "https://127.0.0.1:8443",
+            explicit: false,
+            tls: true,
+        };
+        check(&pki, &loopback).unwrap();
+    }
+
+    #[test]
+    fn leaf_remaining_validity_is_negative_after_expiry() {
+        let pki = TestPki::new();
+        let material = pki.server_bundle(true).current();
+        let not_after = material.leaf_not_after().unwrap();
+        let before = not_after - std::time::Duration::from_secs(60);
+        let after = not_after + std::time::Duration::from_secs(30);
+        assert!((leaf_remaining_seconds(&material, before).unwrap() - 60.0).abs() < 1e-6);
+        assert!((leaf_remaining_seconds(&material, after).unwrap() + 30.0).abs() < 1e-6);
+        assert!(leaf_remaining_seconds(&pki.client_bundle(None).current(), before).is_none());
+    }
+}
