@@ -1983,8 +1983,9 @@ routes other processes call (cpt-cf-adr-encryption-between-processes, "Flight Co
   the access log and metrics layers, and outside CORS, limits and auth, answers 404 for a route the listener does not
   serve, keyed on the matched route template. The auth layers of a route are therefore the same on both listeners.
   A listener that refuses routes answers a path that matches no route through the same gate, so a refused route and
-  an unknown path look the same; the exception is the edge with the reverse proxy, whose unknown paths go through
-  authentication to the proxy.
+  an unknown path look the same. Known gap: on the edge with the reverse proxy, unknown paths go through
+  authentication to the proxy, so any caller tells them from refused routes by status (no credentials) or by the
+  problem detail (with credentials).
   `trusted_proxy_hops` is the edge's: on the internal listener the client address is the peer address.
 - **Edge.** Serves every route by default (`internal_routes_on_edge: true`), so workers with a static endpoint keep
   working during the rollout. The secure installation profile sets `internal_routes_on_edge: false`; the edge then

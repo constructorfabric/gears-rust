@@ -63,10 +63,12 @@ gears:
   start-up), with or without credentials, so a listener does not reveal the
   routes it refuses; the answer passes the access log and metrics. On the
   edge this means that with `internal_routes_on_edge: false` an unknown path
-  is a 404 before authentication. With `gateway_proxy` enabled, unknown paths
-  on the edge still go through authentication to the proxy, so there an
-  unauthenticated caller can tell a refused route (404) from an unknown path
-  (401).
+  is a 404 before authentication. Known gap: with `gateway_proxy` enabled
+  (as in the Flight Control chart), unknown paths on the edge still go
+  through authentication to the proxy, so any caller can tell a refused route
+  from an unknown path there: by status without credentials (404 against
+  401), by the problem detail with them ("Not Found" against the proxy's "no
+  upstream route registered").
 - `trusted_proxy_hops` applies to the edge only: on the internal listener the
   client address (`ClientIp`, IP throttling keys) is the peer address, and
   forwarding headers are ignored.

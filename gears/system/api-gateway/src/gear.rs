@@ -240,7 +240,7 @@ impl ApiGateway {
     /// Auth matching is keyed on unprefixed `OperationBuilder` paths, so the caller must
     /// apply `router`'s middleware before this strips/adds the prefix via `nest()`.
     /// With the internal listener configured, give `router` its own fallback
-    /// unless it has one: `nest` hands a path under `prefix_path` that matches
+    /// (callers skip this when the reverse-proxy fallback is mounted): `nest` hands a path under `prefix_path` that matches
     /// no route to the inner fallback only when it is explicit, and the route
     /// gate must see that request to answer it as it answers a refused route.
     /// Its response (404, or `503` starting) is the one the router gives
