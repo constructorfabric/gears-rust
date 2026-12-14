@@ -1,0 +1,63 @@
+# Cluster deployable unit (Profile 3, Kubernetes): the `cluster-oop` binary serving the cache,
+# lock, leader-election and profile services on the grpc-hub port and the probes on the HTTP
+# port (gears/system/cluster/docs/DESIGN.md section 3.15).
+#
+# This is the default baked into the image (deploy/docker/oop-gear.Dockerfile, GEAR_CONFIG).
+# The Helm chart gears/system/cluster/deploy/helm/cluster mounts an equivalent ConfigMap over
+# /app/config/gear.yaml.
+#
+# The image is built with `--features "k8s-auth k8s"`: `k8s-auth` validates platform-plane
+# tokens with TokenReview, `k8s` links the native Kubernetes providers.
+#
+# Secrets are never written here. The PostgreSQL connection string has no password: the
+# driver (sqlx) then takes it from the `PGPASSWORD` environment variable, which the chart
+# sets from a Kubernetes Secret. The value is used as is; do not URL-encode it. A profile on
+# another database with a different password must carry that password in its own URL,
+# percent-encoded; a password in the URL takes precedence over `PGPASSWORD`.
+#
+# Run:
+#   PGPASSWORD=... TOOLKIT_DIRECTORY_ENDPOINT=http://flight-control:50051 \
+#     cluster-oop --config config/oop-cluster.yaml
+
+server:
+  home_dir: "/app/data"
+
+logging:
+  default:
+    console_level: info
+    console_format: json
+
+oop_http:
+  listen_addr: "0.0.0.0:9100"
+  advertise_uri: "http://cluster:9100"
+  internal_auth:
+    provider: kube
+    verify:
+      audiences: ["toolkit-internal"]
+    present:
+      token_path: /var/run/secrets/tokens/toolkit-internal/token
+
+gears:
+  # A process that links the cluster gear must configure the hub that serves its services.
+  grpc-hub:
+    config:
+      listen_addr: "0.0.0.0:50051"
+      advertise_addr: "cluster"
+      # Platform plane only: the coordination port is not for tenants.
+      internal_auth:
+        provider: kube
+        verify:
+          audiences: ["toolkit-internal"]
+      internal_auth_enforcement: required
+
+  cluster:
+    config:
+      profiles:
+        # The event broker's profile (gears/system/event-broker/event-broker/src/domain/cluster.rs).
+        event-broker:
+          cache:
+            provider: postgres
+            connection_string: "postgres://cluster@cluster-postgres:5432/cluster"
+          # leader_election and lock omitted: both ride the SDK default backends over this
+          # profile's cache. Bind `provider: k8s` for native Lease election once the pod's
+          # ServiceAccount is granted Lease access.

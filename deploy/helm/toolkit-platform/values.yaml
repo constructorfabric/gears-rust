@@ -51,3 +51,23 @@ api-contracts-consumer:
     tag: "0.1.0"
     pullPolicy: IfNotPresent
   directoryEndpoint: "http://flight-control:50051"
+
+event-broker:
+  enabled: false
+  fullnameOverride: event-broker
+  image:
+    registry: ghcr.io
+    repository: constructorfabric/event-broker
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  directoryEndpoint: "http://flight-control:50051"
+
+cluster:
+  enabled: false
+  fullnameOverride: cluster
+  image:
+    registry: ghcr.io
+    repository: constructorfabric/cluster
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  directoryEndpoint: "http://flight-control:50051"

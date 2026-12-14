@@ -1,0 +1,123 @@
+# Event Broker deployable unit (Profile 3, Kubernetes): standalone mode, the gear's own
+# PostgreSQL database, the event log on the PostgreSQL backend, coordination through the
+# separate cluster unit, and tenant JWTs authenticated in this process by the OIDC plugin.
+#
+# This is the default baked into the image (deploy/docker/oop-gear.Dockerfile,
+# GEAR_CONFIG). The Helm chart gears/system/event-broker/deploy/helm/event-broker mounts an
+# equivalent ConfigMap over /app/config/gear.yaml. Adjust hosts, issuers and audiences there.
+#
+# The image is built with `--features "k8s-auth oidc-authn"`. Without `oidc-authn` the
+# process serves no tenant route and refuses to start (#5764); the static-authn plugin in
+# `accept_all` mode is a test fixture and is not part of this unit.
+#
+# Secrets are never written here. They arrive as environment variables that this file
+# references with `${VAR}`; the chart sets them from Kubernetes Secrets:
+#   EB_DB_PASSWORD      gear metadata database; a separate field, so not URL-encoded
+#   EB_LOG_DB_URL       event-log database URL, password included (percent-encoded)
+#
+# Run the offline check (needs the same environment variables):
+#   cf-gears-event-broker-server --config config/oop-event-broker.yaml check
+# Run:
+#   TOOLKIT_DIRECTORY_ENDPOINT=http://flight-control:50051 \
+#     cf-gears-event-broker-server --config config/oop-event-broker.yaml run
+
+server:
+  home_dir: "/app/data"
+
+logging:
+  default:
+    console_level: info
+    console_format: json
+
+oop_http:
+  listen_addr: "0.0.0.0:9099"
+  advertise_uri: "http://event-broker:9099"
+  # The broker refuses `true`: tenant routes need an authenticator.
+  auth_disabled: false
+  request_limits:
+    body_limit_bytes: 16777216
+    request_timeout: 30s
+  # Platform plane: the caller's projected ServiceAccount token is checked with a
+  # TokenReview, and the process presents its own on outbound calls.
+  internal_auth:
+    provider: kube
+    verify:
+      audiences: ["toolkit-internal"]
+    present:
+      token_path: /var/run/secrets/tokens/toolkit-internal/token
+
+gears:
+  # The cluster unit (config/oop-cluster.yaml) serves cache, lock and leader election.
+  cluster-sdk:
+    clients:
+      consumes:
+        cluster:
+          grpc_endpoint: "http://cluster:50051"
+
+  event-broker:
+    # Static endpoints, so start-up does not depend on a Directory lookup.
+    clients:
+      consumes:
+        types-registry:
+          endpoint: "http://flight-control:8087"
+        # The AuthZ plane process (authz-resolver, tenant-resolver, resource-group).
+        authz-resolver:
+          endpoint: "http://authz-plane:8082"
+    # The gear's own database: cursors, consumer groups, producers, the specification
+    # cache and the ingest outbox.
+    database:
+      engine: postgres
+      host: event-broker-postgres
+      port: 5432
+      user: event_broker
+      dbname: event_broker
+      password: "${EB_DB_PASSWORD}"
+    config:
+      mode: standalone
+      process:
+        cluster:
+          mode: remote
+      backends:
+        # The event log, on the PostgreSQL backend plugin.
+        main:
+          type: "gts.cf.core.events.backend.v1~cf.core.backend.postgres.v1~"
+          url: "${EB_LOG_DB_URL}"
+      backend_routing:
+        "gts.cf.core.events.topic.v1~": main
+      topics:
+        "gts.cf.core.events.topic.v1~": {}
+
+  # Tenant JWT authentication in this process (linked by the `oidc-authn` feature).
+  authn-resolver:
+    clients:
+      consumes:
+        types-registry:
+          endpoint: "http://flight-control:8087"
+    config:
+      vendor: "constructorfabric"
+
+  oidc-authn-plugin:
+    clients:
+      consumes:
+        types-registry:
+          endpoint: "http://flight-control:8087"
+    config:
+      vendor: "constructorfabric"
+      jwt:
+        clock_skew_leeway: 60s
+        require_audience: true
+        expected_audience: ["event-broker"]
+        trusted_issuers:
+          # Replace with the deployment's identity provider.
+          - issuer: "https://idp.example.com/realms/platform"
+            discovery_url: "https://idp.example.com/realms/platform"
+        claim_mapping:
+          subject_id: sub
+          subject_tenant_id: tenant_id
+          subject_type: sub_type
+          token_scopes: scope
+      http_client:
+        request_timeout: 5s
+      s2s_oauth:
+        discovery_url: "https://idp.example.com/realms/platform"
+        default_subject_type: "gts.cf.core.security.subject_user.v1~"

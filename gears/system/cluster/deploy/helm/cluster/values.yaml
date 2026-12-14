@@ -1,0 +1,130 @@
+# One replica until the cross-replica failover suite lands (DESIGN section 3.15, Profile 3);
+# leases are store-owned, so a transiently doubled pod during a rollout is harmless.
+replicaCount: 1
+
+image:
+  registry: ghcr.io
+  repository: constructorfabric/cluster
+  tag: "0.0.0"   # placeholder; the release pipeline stamps the real version
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  automount: true
+  annotations: {}
+
+command: ["/app/gear"]
+args: ["--config", "/app/config/gear.yaml"]
+
+service:
+  type: ClusterIP
+  port: 9100
+
+grpc:
+  enabled: true
+  port: 50051
+
+# DirectoryService gRPC endpoint.
+directoryEndpoint: "http://flight-control:50051"
+
+# Projected token for platform-plane authentication.
+saToken:
+  enabled: true
+  audience: toolkit-internal
+  mountPath: /var/run/secrets/tokens/toolkit-internal
+  fileName: token
+  expirationSeconds: 3600
+
+probes:
+  liveness:
+    path: /healthz
+    initialDelaySeconds: 3
+    periodSeconds: 10
+    failureThreshold: 3
+  readiness:
+    path: /readyz
+    initialDelaySeconds: 2
+    periodSeconds: 5
+    failureThreshold: 6
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+# Secrets are referenced from existing Kubernetes Secrets; none is rendered here.
+extraEnv:
+  # Password of the PostgreSQL database behind the cache provider, as is (not URL-encoded).
+  # The driver reads PGPASSWORD because the connection string below has no password.
+  - name: PGPASSWORD
+    valueFrom:
+      secretKeyRef:
+        name: cluster-db
+        key: password
+extraEnvFrom: []
+# Optional chart-managed Secrets (templates/secrets.yaml); extraEnv can also reference
+# existing Secrets.
+secrets: []
+extraVolumes: []
+extraVolumeMounts: []
+podLabels: {}
+podAnnotations: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: false
+  capabilities:
+    drop: ["ALL"]
+nodeSelector: {}
+affinity: {}
+tolerations: []
+
+config:
+  mountPath: /app/config/gear.yaml
+  fileName: gear.yaml
+  data:
+    server:
+      home_dir: "/app/data"
+    logging:
+      default:
+        console_format: "json"
+        console_level: info
+    oop_http:
+      listen_addr: "0.0.0.0:{{ .Values.service.port }}"
+      advertise_uri: 'http://{{ include "toolkit-common.fullname" . }}:{{ .Values.service.port }}'
+      internal_auth:
+        provider: kube
+        verify:
+          audiences: ["toolkit-internal"]
+        present:
+          token_path: '{{ .Values.saToken.mountPath }}/{{ .Values.saToken.fileName }}'
+    gears:
+      # A process that links the cluster gear must configure the hub that serves its services.
+      grpc-hub:
+        config:
+          listen_addr: "0.0.0.0:{{ .Values.grpc.port }}"
+          advertise_addr: '{{ include "toolkit-common.fullname" . }}'
+          internal_auth:
+            provider: kube
+            verify:
+              audiences: ["toolkit-internal"]
+          internal_auth_enforcement: required
+      cluster:
+        config:
+          profiles:
+            # The event broker's profile. leader_election and lock ride the SDK defaults over
+            # this cache; bind `provider: k8s` for native Lease election after granting the
+            # ServiceAccount Lease access.
+            event-broker:
+              cache:
+                provider: postgres
+                connection_string: "postgres://cluster@cluster-postgres:5432/cluster"
