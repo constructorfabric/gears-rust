@@ -563,7 +563,8 @@ unit tests and manual integration setups.
   transport; an unknown transport is a compile error.
 * Runtime tests (`host_runtime.rs`): a gRPC dep resolves only when its service is published (a REST
   endpoint of the gear does not count); a dep consumed over both transports waits for both;
-  `grpc_endpoint` pins only the gRPC client; one `endpoint` for both transports is a boot error.
+  `grpc_endpoint` pins only the gRPC client; one `endpoint` for both transports is a boot error,
+  also when the two transports are wired in different batches (`host_runtime_transport_tests.rs`).
 * Integration tests (`api-contracts`): `grpc_consumer_runtime.rs` runs a gRPC consumer through the
   `HostRuntime` phases against a provider published by a gRPC hub; `grpc_resolving.rs` covers
   eventual readiness, a provider that moved, the breaker, per-major routing and `Unimplemented`.
@@ -839,7 +840,12 @@ gears:
   wired, the runtime fails (`check_client_transports`) for an entry whose `transport` no registration
   of the (gear, dependency) pair compiled in, also when a co-located provider won. A contract compiled
   for one transport keeps it when the entry asks for another, so the error comes only when no contract
-  of the pair compiled the value in.
+  of the pair compiled the value in. An entry `transport` of a dependency the gear wires no
+  registration of has no effect: the runtime logs a `warn!` naming its config path, once per entry,
+  after the last start-up wiring. What wiring shows about a pair is accumulated over every wiring
+  batch of start-up (`check_client_entries` in `libs/toolkit/src/runtime/host_runtime.rs`): one pair
+  can be wired in several, such as an application gear's clients of a system provider after the
+  system group and its GTS publication before its `init`.
   **Duty of a hand-written wire fn:** call `WireInput::report_compiled(&[...])` with its fixed
   transport (or `select_transport` if it picks), before any early return, the local short-circuit
   included. A wire fn that omits it never reports its transport compiled in, so an entry `transport`
@@ -873,10 +879,11 @@ gears:
   in config. Only a gear that consumes the dep over both transports at once (per-contract
   `transport =` in code) needs the pair: `endpoint` for REST and `grpc_endpoint` for gRPC, and
   `endpoint` alone stays a boot error (the both-transports check in the same file).
-  *As implemented in #5752:* the `warn!` fires once per entry when both keys are set, except when
-  the gear wired the dependency over both REST and gRPC in the same wiring batch, which needs the
-  pair. `grpc_endpoint` alone, or with a picked `transport: rest`, is accepted without a warning or
-  an error, as before.
+  *As implemented in #5752:* the `warn!` fires once per entry, after the last start-up wiring, when
+  both keys are set, except when the gear wired the dependency over both REST and gRPC, in any
+  wiring batches, which needs the pair. The both-transports check also counts every batch, and fails
+  in the batch that wires the second transport. `grpc_endpoint` alone, or with a picked
+  `transport: rest`, is accepted without a warning or an error, as before.
 * Every entry, its transport knobs and its `options` are parsed and validated at boot, also when a
   co-located provider wins, so a typo fails in a single-process run. Errors name the consuming gear,
   the dependency and the full config path. Existing entries stay valid.
@@ -915,7 +922,7 @@ provided) and the local client with `register`, as before. The consumer's wire f
 GTS-publication wire fn, check `has_provided_proxy` right after the local short-circuit and return
 `WireOutcome::Provided`, building nothing. A plain process-wide proxy (`ClientRegistration::remote`
 from a composition) is not "provided" and keeps its former treatment. In the first two rows the
-`warn!` fires once per entry and names the keys the entry sets itself that have no effect:
+`warn!` fires once per entry, whichever wiring batches wire its contracts, and names the keys the entry sets itself that have no effect:
 `transport`, `endpoint`, `grpc_endpoint`, tuning knobs such as `timeout` and `require_tls`, and a
 non-empty `options` block; keys inherited from `clients.defaults` are not reported.
 

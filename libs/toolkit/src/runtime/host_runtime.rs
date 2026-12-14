@@ -241,10 +241,16 @@ pub struct HostRuntime {
     /// `(owner, dep)` client entries whose `options` block a client read
     /// during wiring; see [`Self::warn_unread_client_options`].
     options_read: parking_lot::Mutex<HashSet<(&'static str, &'static str)>>,
-    /// The `transport` of each wired `(owner, dep)` client entry that sets one,
-    /// and whether a registration of the pair compiled it in; see
-    /// [`Self::check_client_transports`].
-    client_transports: parking_lot::Mutex<ClientTransports>,
+    /// What wiring showed about each wired `(owner, dep)` pair and its client
+    /// entry, accumulated over every wiring batch of start-up: one pair can be
+    /// wired in several (an application gear's clients of a system provider
+    /// after the system group, its GTS publication before its `init`); see
+    /// [`Self::check_client_entries`].
+    client_pairs: parking_lot::Mutex<ClientPairs>,
+    /// `(owner, dep)` client entries already reported as having no effect
+    /// because the provider is in the process: one line per entry, whichever
+    /// batches wire its contracts.
+    ineffective_reported: parking_lot::Mutex<HashSet<(&'static str, &'static str)>>,
     /// Whether the missing `DirectoryClient` was already reported: wiring
     /// runs in one batch per gear, and one error is enough.
     no_directory_reported: std::sync::atomic::AtomicBool,
@@ -357,7 +363,8 @@ impl HostRuntime {
             start_called: parking_lot::Mutex::new(HashSet::new()),
             wired: parking_lot::Mutex::new(HashSet::new()),
             options_read: parking_lot::Mutex::new(HashSet::new()),
-            client_transports: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
+            client_pairs: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
+            ineffective_reported: parking_lot::Mutex::new(HashSet::new()),
             no_directory_reported: std::sync::atomic::AtomicBool::new(false),
             wiring_logged: std::sync::atomic::AtomicBool::new(false),
             directory_resolver: parking_lot::Mutex::new(None),
@@ -829,52 +836,106 @@ impl HostRuntime {
         }
     }
 
-    /// Record what wiring `reg` showed about its entry, and warn once per
-    /// entry and batch when a provider in the process makes the entry's own
-    /// keys (`transport`, endpoints, tuning knobs, non-empty `options`) have
-    /// no effect (contract-binding ADR-0004, "Client entries").
-    fn note_entry<'a>(
+    /// Warn once per entry when a provider in the process makes the entry's
+    /// own keys (`transport`, endpoints, tuning knobs, non-empty `options`)
+    /// have no effect (contract-binding ADR-0004, "Client entries").
+    fn warn_ineffective_entry(
         &self,
-        reg: &'a crate::discovery::ConsumerRegistration,
-        notes: &EntryNotes<'_>,
+        reg: &crate::discovery::ConsumerRegistration,
+        own_keys: &[String],
         outcome: crate::discovery::WireOutcome,
-        warned: &mut HashSet<(&'a str, &'a str, &'static str)>,
     ) {
         let (owner, dep) = (reg.owner_gear, reg.dep_gear);
-        if let Some(transport) = notes.transport {
-            self.client_transports
-                .lock()
-                .entry((owner, dep))
-                .or_insert((transport, false))
-                .1 |= notes.transport_compiled;
-        }
         let binding = match outcome {
             crate::discovery::WireOutcome::Local => "its local client",
             crate::discovery::WireOutcome::Provided => "the client of its `clients.provides` entry",
             _ => return,
         };
-        if !notes.own_keys.is_empty() && warned.insert((owner, dep, "in-process")) {
+        if !own_keys.is_empty() && self.ineffective_reported.lock().insert((owner, dep)) {
             tracing::warn!(
                 owner,
                 dep,
-                ignored = ?notes.own_keys,
+                ignored = ?own_keys,
                 "gears.{owner}.clients.consumes.{dep}: `{dep}` is in this process and {binding} \
                  is used; the entry's keys have no effect: {}",
-                notes.own_keys.join(", "),
+                own_keys.join(", "),
             );
         }
     }
 
-    /// After start-up wiring, fail for a `clients.consumes.<dep>.transport` no
-    /// registration of the dependency compiled in (contract-binding ADR-0004,
-    /// "Client entries"). A contract that compiled in one transport keeps it
-    /// when the entry asks for another, so the entry is checked against every
-    /// registration of the pair, not each one. Entries of pairs that wired
-    /// nothing are not checked.
+    /// After the last start-up wiring, the checks of client entries that need
+    /// every registration of a pair wired, whichever batches wired them
+    /// (contract-binding ADR-0004, "Client entries"): warn for a deprecated
+    /// `grpc_endpoint` and for a `transport` of a dependency the gear never
+    /// wires, then fail for a `transport` not compiled in. Each warning is
+    /// logged once per entry.
+    fn check_client_entries(&self) -> Result<(), RegistryError> {
+        self.warn_deprecated_grpc_endpoints();
+        self.warn_unwired_client_transports();
+        self.check_client_transports()
+    }
+
+    /// `grpc_endpoint` next to `endpoint` is deprecated: `endpoint` is the
+    /// address of the transport in use. Not for a gear that wired the dep
+    /// over REST and gRPC, which needs the pair.
+    fn warn_deprecated_grpc_endpoints(&self) {
+        for (&(owner, dep), seen) in self.client_pairs.lock().iter() {
+            if seen.both_endpoints() && !(seen.rest && seen.grpc) {
+                tracing::warn!(
+                    owner,
+                    dep,
+                    "gears.{owner}.clients.consumes.{dep}.grpc_endpoint is deprecated: `endpoint` \
+                     is the address of the transport in use; the pair is needed only by a gear \
+                     that consumes `{dep}` over REST and gRPC at once",
+                );
+            }
+        }
+    }
+
+    /// Warn for each gear's `clients.consumes.<dep>.transport` of a dependency
+    /// the gear wired no registration of: it picks no client.
+    fn warn_unwired_client_transports(&self) {
+        let pairs = self.client_pairs.lock();
+        for gear in self.registry.gears() {
+            let Some(entries) = self
+                .gears_cfg
+                .get_gear_config(gear.name)
+                .and_then(|entry| entry.get(crate::clients_config::CLIENTS_KEY))
+                .and_then(|clients| clients.get("consumes"))
+                .and_then(serde_json::Value::as_object)
+            else {
+                continue;
+            };
+            for (dep, entry) in entries {
+                let unwired = entry.get("transport").is_some_and(|t| !t.is_null())
+                    && !pairs
+                        .keys()
+                        .any(|&(owner, wired)| owner == gear.name && wired == dep);
+                if unwired {
+                    tracing::warn!(
+                        gear = gear.name,
+                        dep = dep.as_str(),
+                        "gears.{}.clients.consumes.{dep}.transport has no effect: the gear \
+                         consumes no contract from `{dep}`",
+                        gear.name,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Fail for a `clients.consumes.<dep>.transport` no registration of the
+    /// dependency compiled in (contract-binding ADR-0004, "Client entries").
+    /// A contract that compiled in one transport keeps it when the entry asks
+    /// for another, so the entry is checked against every registration of the
+    /// pair, not each one. Entries of pairs that wired nothing are not checked.
     fn check_client_transports(&self) -> Result<(), RegistryError> {
-        let transports = self.client_transports.lock();
-        let Some(((owner, dep), (transport, _))) =
-            transports.iter().find(|(_, (_, compiled))| !compiled)
+        let pairs = self.client_pairs.lock();
+        let Some(((owner, dep), transport)) =
+            pairs.iter().find_map(|(pair, seen)| match seen.transport {
+                Some((transport, false)) => Some((*pair, transport)),
+                _ => None,
+            })
         else {
             return Ok(());
         };
@@ -978,13 +1039,6 @@ impl HostRuntime {
         let mut resolved_now: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         let mut probes: std::collections::BTreeMap<&str, std::collections::BTreeSet<Probe>> =
             std::collections::BTreeMap::new();
-        let mut transports_by_pair: std::collections::HashMap<(&str, &str), PairTransports> =
-            std::collections::HashMap::new();
-        // `(owner, dep, what)` already warned about in this batch: one line
-        // per entry, not one per contract.
-        let mut warned: HashSet<(&str, &str, &str)> = HashSet::new();
-        // `(owner, dep)` entries that set `endpoint` and `grpc_endpoint`.
-        let mut both_endpoints: HashSet<(&str, &str)> = HashSet::new();
         for reg in regs {
             // The consumer's `clients.consumes.<dep>` entry (if any): the
             // static-endpoint overrides, the transport, the options and the
@@ -997,9 +1051,6 @@ impl HostRuntime {
                 mut tuning,
                 own_keys,
             } = ConsumerEntry::read(self.gears_cfg.as_ref(), reg)?;
-            if rest_override.is_some() && grpc_override.is_some() {
-                both_endpoints.insert((reg.owner_gear, reg.dep_gear));
-            }
             let grpc_ignored_knobs = tuning.grpc_ignored_knobs();
 
             // Thread the process's platform-plane credential onto the tuning so
@@ -1067,17 +1118,7 @@ impl HostRuntime {
                     .lock()
                     .insert((reg.owner_gear, reg.dep_gear));
             }
-            self.note_entry(
-                reg,
-                &EntryNotes {
-                    transport,
-                    transport_compiled: transport_compiled
-                        .load(std::sync::atomic::Ordering::Relaxed),
-                    own_keys: &own_keys,
-                },
-                outcome,
-                &mut warned,
-            );
+            self.warn_ineffective_entry(reg, &own_keys, outcome);
             self.dep_checker.register_dep(reg.dep_gear.to_owned());
             let in_process_owner = known_gears.contains(reg.owner_gear);
             match outcome {
@@ -1122,11 +1163,22 @@ impl HostRuntime {
                 }
             }
             warn_grpc_ignored_knobs(reg, outcome, &grpc_ignored_knobs);
-            let seen = transports_by_pair
-                .entry((reg.owner_gear, reg.dep_gear))
-                .or_default();
-            seen.record(outcome, rest_override.is_some() && grpc_override.is_none());
+            // Checked against every batch so far: one pair can be wired over
+            // gRPC in one batch and over REST in a later one.
+            let mut pairs = self.client_pairs.lock();
+            let seen = pairs.entry((reg.owner_gear, reg.dep_gear)).or_default();
+            seen.record(
+                outcome,
+                (rest_override.is_some(), grpc_override.is_some()),
+                transport.map(|transport| {
+                    (
+                        transport,
+                        transport_compiled.load(std::sync::atomic::Ordering::Relaxed),
+                    )
+                }),
+            );
             seen.check(reg)?;
+            drop(pairs);
             tracing::debug!(
                 owner = reg.owner_gear,
                 dep = reg.dep_gear,
@@ -1136,7 +1188,6 @@ impl HostRuntime {
             outcomes.push(outcome);
         }
 
-        warn_deprecated_grpc_endpoints(&both_endpoints, &transports_by_pair);
         self.record_targets(&probes, &resolved_now, resolver, have_directory);
         Ok(outcomes)
     }
@@ -2476,7 +2527,7 @@ impl HostRuntime {
         // Every registration has had its point by now; anything left (none
         // with a complete plan) is wired before `post_init`, as before.
         self.wire_consumer_registrations(&regs)?;
-        self.check_client_transports()?;
+        self.check_client_entries()?;
         self.run_legacy_finalization().await?;
         self.run_post_init_phase_for(&app).await?;
 
@@ -2782,7 +2833,7 @@ impl HostRuntime {
         // Every registration has had its point by now; anything left (none
         // with a complete plan) is wired before `post_init`, as before.
         self.wire_consumer_registrations(&regs)?;
-        self.check_client_transports()?;
+        self.check_client_entries()?;
         self.run_legacy_finalization().await?;
         self.run_post_init_phase_for(&app).await?;
         self.run_grpc_late_phase(&mut grpc_seen).await?;
@@ -2906,22 +2957,6 @@ impl WiringPlan {
     }
 }
 
-/// What one wiring showed about its consumer entry; see
-/// [`HostRuntime::note_entry`].
-struct EntryNotes<'a> {
-    transport: Option<toolkit_contract::wiring::RemoteTransport>,
-    transport_compiled: bool,
-    /// The keys the entry sets itself; see [`ConsumerEntry::own_keys`].
-    own_keys: &'a [String],
-}
-
-/// `(owner, dep)` client entries that set `transport`: the value, and whether
-/// a registration of the pair compiled it in.
-type ClientTransports = std::collections::BTreeMap<
-    (&'static str, &'static str),
-    (toolkit_contract::wiring::RemoteTransport, bool),
->;
-
 /// The parts of a consumer's `clients.consumes.<dep>` entry the proxy-wiring
 /// phase acts on (all empty when the entry is absent).
 #[derive(Default)]
@@ -2993,28 +3028,53 @@ impl ConsumerEntry {
     }
 }
 
-/// The transports one gear consumes one dep over, and whether its
-/// `clients.consumes.<dep>` sets only `endpoint`.
+/// What wiring showed about one `(owner, dep)` pair, over every batch; see
+/// [`HostRuntime::check_client_entries`].
+type ClientPairs = std::collections::BTreeMap<(&'static str, &'static str), PairTransports>;
+
+/// The transports one gear consumes one dep over, which endpoints its
+/// `clients.consumes.<dep>` sets, and its `transport`, if any, with whether a
+/// registration of the pair compiled it in.
 #[derive(Default)]
 struct PairTransports {
     rest: bool,
     grpc: bool,
-    only_endpoint: bool,
+    /// Whether the entry sets `(endpoint, grpc_endpoint)`.
+    endpoints: (bool, bool),
+    /// The entry's `transport`, and whether a registration compiled it in.
+    transport: Option<(toolkit_contract::wiring::RemoteTransport, bool)>,
 }
 
 impl PairTransports {
-    fn record(&mut self, outcome: crate::discovery::WireOutcome, only_endpoint: bool) {
+    /// Add one registration's wiring: its outcome, whether the entry sets
+    /// `(endpoint, grpc_endpoint)`, and the entry `transport` with whether
+    /// the wire fn compiled it in.
+    fn record(
+        &mut self,
+        outcome: crate::discovery::WireOutcome,
+        endpoints: (bool, bool),
+        transport: Option<(toolkit_contract::wiring::RemoteTransport, bool)>,
+    ) {
         match outcome {
             crate::discovery::WireOutcome::Remote => self.rest = true,
             crate::discovery::WireOutcome::RemoteGrpc { .. } => self.grpc = true,
             crate::discovery::WireOutcome::Local | crate::discovery::WireOutcome::Provided => {}
         }
-        self.only_endpoint = only_endpoint;
+        self.endpoints = endpoints;
+        if let Some((transport, compiled)) = transport {
+            let seen_compiled = self.transport.is_some_and(|(_, seen)| seen);
+            self.transport = Some((transport, seen_compiled || compiled));
+        }
+    }
+
+    /// The entry sets `endpoint` and `grpc_endpoint`.
+    fn both_endpoints(&self) -> bool {
+        self.endpoints == (true, true)
     }
 
     /// One `endpoint` cannot serve a gear's REST and gRPC clients of a dep.
     fn check(&self, reg: &crate::discovery::ConsumerRegistration) -> Result<(), RegistryError> {
-        if self.rest && self.grpc && self.only_endpoint {
+        if self.rest && self.grpc && self.endpoints == (true, false) {
             return Err(RegistryError::ProxyWiring {
                 gear: reg.owner_gear,
                 source: anyhow::anyhow!(
@@ -3028,31 +3088,6 @@ impl PairTransports {
             });
         }
         Ok(())
-    }
-}
-
-/// `grpc_endpoint` next to `endpoint` is deprecated: `endpoint` is the
-/// address of the transport in use. Not for a gear that wired the dep over
-/// REST and gRPC in this batch, which needs the pair (ADR-0004, "Client
-/// entries").
-fn warn_deprecated_grpc_endpoints(
-    both_endpoints: &HashSet<(&str, &str)>,
-    transports_by_pair: &std::collections::HashMap<(&str, &str), PairTransports>,
-) {
-    for &(owner, dep) in both_endpoints {
-        if transports_by_pair
-            .get(&(owner, dep))
-            .is_some_and(|seen| seen.rest && seen.grpc)
-        {
-            continue;
-        }
-        tracing::warn!(
-            owner,
-            dep,
-            "gears.{owner}.clients.consumes.{dep}.grpc_endpoint is deprecated: `endpoint` is the \
-             address of the transport in use; the pair is needed only by a gear that consumes \
-             `{dep}` over REST and gRPC at once",
-        );
     }
 }
 

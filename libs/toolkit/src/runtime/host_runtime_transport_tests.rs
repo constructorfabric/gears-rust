@@ -432,8 +432,9 @@ async fn consumers_use_the_client_of_a_provides_entry() {
     assert!(!logs.contains("gears.b.clients.consumes.parcel"), "{logs}");
 }
 
-/// `grpc_endpoint` next to `endpoint` is reported as deprecated, once per
-/// entry; either key alone is not.
+/// `grpc_endpoint` next to `endpoint` is reported as deprecated after the
+/// last wiring, once per entry also when its contracts are wired in two
+/// batches; either key alone is not.
 #[tokio::test]
 async fn grpc_endpoint_next_to_endpoint_is_deprecated() {
     let runtime = runtime(entries(
@@ -445,8 +446,10 @@ async fn grpc_endpoint_next_to_endpoint_is_deprecated() {
     ));
     let logs = Captured::warnings(|| {
         runtime
-            .wire_consumer_registrations(&[&A_OTHER_REST_ONLY, &A_BOTH, &B_BOTH])
+            .wire_consumer_registrations(&[&A_OTHER_REST_ONLY, &B_BOTH])
             .unwrap();
+        runtime.wire_consumer_registrations(&[&A_BOTH]).unwrap();
+        runtime.check_client_entries().unwrap();
     });
 
     let line = "gears.a.clients.consumes.parcel.grpc_endpoint is deprecated";
@@ -593,8 +596,110 @@ async fn both_endpoints_are_not_deprecated_for_a_gear_on_both_transports() {
                 }
             ]
         );
+        runtime.check_client_entries().unwrap();
     });
     assert!(!logs.contains("grpc_endpoint is deprecated"), "{logs}");
+}
+
+/// gRPC only, as `#[toolkit::consumes(transport = grpc)]`.
+fn wire_grpc_only(hub: &ClientHub, input: WireInput) -> anyhow::Result<WireOutcome> {
+    wire_parcel(hub, input, &[RemoteTransport::Grpc], RemoteTransport::Grpc)
+}
+
+static A_GRPC_ONLY: ConsumerRegistration = ConsumerRegistration {
+    owner_gear: "a",
+    dep_gear: "parcel",
+    wire: wire_grpc_only,
+};
+
+/// One pair wired in two batches, as an application gear's gRPC client of a
+/// system provider (after the system group) and its REST GTS publication
+/// (before its `init`): the pair is judged on both batches.
+#[tokio::test]
+async fn a_pair_wired_in_two_batches_is_checked_on_both() {
+    // `endpoint` alone cannot serve the gRPC client of the first batch and
+    // the REST client of the second.
+    let runtime = runtime(entries(
+        serde_json::json!({ "endpoint": "http://parcel:8080" }),
+        serde_json::json!({}),
+    ));
+    runtime
+        .wire_consumer_registrations(&[&A_GRPC_ONLY])
+        .unwrap();
+    let err = runtime
+        .wire_untracked(&[&A_OTHER_REST_ONLY])
+        .expect_err("one endpoint for both transports across batches must fail");
+    assert!(
+        matches!(err, RegistryError::ProxyWiring { gear: "a", .. }),
+        "{err:?}"
+    );
+    let msg = format!("{:#}", anyhow::Error::from(err));
+    assert!(
+        msg.contains("consumes 'parcel' over both REST and gRPC"),
+        "{msg}"
+    );
+
+    // With the pair the gear needs, `grpc_endpoint` is not reported as
+    // deprecated, though each batch saw one transport.
+    let runtime = self::runtime(entries(
+        serde_json::json!({
+            "endpoint": "http://parcel:8080",
+            "grpc_endpoint": "http://parcel:50051"
+        }),
+        serde_json::json!({}),
+    ));
+    let logs = Captured::warnings(|| {
+        runtime
+            .wire_consumer_registrations(&[&A_GRPC_ONLY])
+            .unwrap();
+        runtime.wire_untracked(&[&A_OTHER_REST_ONLY]).unwrap();
+        runtime.check_client_entries().unwrap();
+    });
+    assert!(!logs.contains("grpc_endpoint is deprecated"), "{logs}");
+}
+
+/// The no-effect warning of an entry is logged once, also when the pair's
+/// contracts are wired in two batches.
+#[tokio::test]
+async fn a_local_provider_is_reported_once_per_entry_across_batches() {
+    let runtime = runtime(entries(
+        serde_json::json!({ "timeout": "1s" }),
+        serde_json::json!({}),
+    ));
+    runtime
+        .client_hub
+        .register::<dyn Parcel>(Arc::new(ParcelClient::default()));
+    let logs = Captured::warnings(|| {
+        runtime.wire_consumer_registrations(&[&A_BOTH]).unwrap();
+        runtime.wire_untracked(&[&A_BOTH]).unwrap();
+    });
+    assert_eq!(
+        logs.matches("gears.a.clients.consumes.parcel: `parcel` is in this process")
+            .count(),
+        1,
+        "{logs}"
+    );
+}
+
+/// An entry `transport` of a dependency the gear wires no registration of
+/// picks nothing: a warning names it, once; a wired one is not reported.
+#[tokio::test]
+async fn a_transport_of_a_dependency_never_wired_is_reported() {
+    let runtime = runtime(entries(
+        serde_json::json!({ "transport": "grpc" }),
+        serde_json::json!({ "transport": "grpc" }),
+    ));
+    let logs = Captured::warnings(|| {
+        runtime.wire_consumer_registrations(&[&A_BOTH]).unwrap();
+        runtime.check_client_entries().unwrap();
+    });
+    let line = "gears.b.clients.consumes.parcel.transport has no effect: the gear consumes no \
+                contract from `parcel`";
+    assert_eq!(logs.matches(line).count(), 1, "{logs}");
+    assert!(
+        !logs.contains("gears.a.clients.consumes.parcel.transport has no effect"),
+        "{logs}"
+    );
 }
 
 /// A provider gear whose `init` does what `#[toolkit::provides]` generates:
