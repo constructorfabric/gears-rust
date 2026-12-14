@@ -65,7 +65,7 @@ tls:
 
 What the chart then does:
 
-- creates a `Certificate` (ECDSA P-256, usages server auth and client auth, `rotationPolicy: Always`) whose
+- creates a `Certificate` (ECDSA P-256, usages digital signature, server auth and client auth, `rotationPolicy: Always`) whose
   `dnsNames` are the Service name and its `.<ns>`, `.<ns>.svc` and `.<ns>.svc.<clusterDomain>` forms (Flight Control
   also covers `<name>-internal`); add per-instance names with `tls.extraDnsNames`;
 - mounts the Secret read-only at `/etc/gears/tls` (keys `tls.crt`, `tls.key`, `ca.crt`; file mode `0440`, with
@@ -180,7 +180,7 @@ the change up by polling; it needs no signal and no restart.
 
 1. Issue one leaf per host or process. SANs must cover every host name or IP address that peers dial: the host
    in `advertise_uri` (Profile 2: the host or IP address), `internal_advertise_uri` and grpc-hub's `advertise_addr`.
-   Include the usages server auth and client auth. Use an ECDSA P-256 or RSA key; a FIPS build accepts only what
+   Include the key usage digital signature and the extended usages server auth and client auth. Use an ECDSA P-256 or RSA key; a FIPS build accepts only what
    its provider accepts.
 2. Put `tls.crt` (leaf first, then intermediates), `tls.key` and `ca.crt` in one directory, for example
    `/etc/gears/tls`, readable by the service user only (`0750` directory, `0640` key, owner `root`, group `gears`,
