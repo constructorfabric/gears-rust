@@ -107,7 +107,7 @@ $p"
     if [ -n "$tree_ok" ] && [ -z "$ws" ] && [ -n "$pkgs" ]; then
         reason=""
         if ! have jq; then
-            reason="jq not found (install: brew install jq / apt install jq)"
+            reason="jq not found (install: $(install_hint jq))"
         elif ! meta=$(cargo metadata --format-version 1 --locked --offline --all-features 2>/dev/null) ||
             ! out=$(printf '%s\n' "$meta" | jq -r --arg names "$pkgs" "$SELECT_JQ"); then
             reason="cargo metadata failed"
@@ -131,7 +131,7 @@ ${l#* }"; nsel=$((nsel + 1)) ;;
 
     # clippy also surfaces compile errors; flags mirror CI (CLIPPY_FLAGS in .gears-dna/gears.mk)
     if [ -n "$tree_ok" ] && { [ -n "$sel" ] || [ -n "$ws" ] || [ -n "$unknown" ]; } \
-        && need clippy clippy "rustup component add clippy"; then
+        && need clippy cargo && need clippy clippy; then
         if [ -n "$ws" ] || [ -n "$unknown" ]; then
             step clippy
             cargo clippy --workspace --all-targets --all-features -- -D warnings -D clippy::perf ||
@@ -152,7 +152,7 @@ ${l#* }"; nsel=$((nsel + 1)) ;;
     # also lints OAGW with -F cluster: do that when OAGW is affected (or unknown, from its changed files).
     if [ -n "$tree_ok" ] \
         && printf '%s\n' "$changed" | grep -Eq '(\.rs|(^|/)Cargo\.toml)$|^(Cargo\.lock|clippy\.toml|rust-toolchain\.toml|\.cargo/config(\.toml)?)$' \
-        && need dylint cargo-gears "cargo install --locked cargo-gears"; then
+        && need dylint cargo-gears; then
         step dylint
         cargo gears lint --dylint || fail dylint "run: cargo gears lint --dylint (everything: make dylint)"
         oagw=""
@@ -171,12 +171,26 @@ ${l#* }"; nsel=$((nsel + 1)) ;;
         fi
     fi
 
-    # the script needs jq, bash >= 4 (mapfile) and grep -P; macOS ships bash 3.2 and BSD grep
-    if need forbidden-words jq "brew install jq / apt install jq" \
-        && need forbidden-words "bash>=4" "brew install bash" \
-        && need forbidden-words "grep -P" "brew install grep"; then
+    # Markdown links must point at files in the pushed commit (pre-commit only warns: a target may come
+    # in a later commit). Reads the .md files from the working tree, so only when the push is HEAD.
+    mdp=$(printf '%s\n' "$changed" | grep '\.md$' | grep -v '^docs/web-docs/' || true)
+    if [ -n "$tree_ok" ] && [ -n "$mdp" ] && need md-links lychee; then
+        set --
+        for f in $mdp; do [ ! -f "$f" ] || set -- "$@" "$f"; done
+        if [ $# -gt 0 ]; then
+            step md-links
+            bad=$(git -c core.quotePath=false ls-tree -r --name-only "$sha" | missing_link_targets "$@")
+            if [ -n "$bad" ]; then
+                printf 'links to files that are not in the pushed commit (untracked or ignored):\n%s\n' "$bad"
+                fail md-links "git add and commit the linked files, or fix the links"
+            fi
+        fi
+    fi
+
+    # plain perl (ships with macOS, Linux and Git for Windows), same script as CI
+    if need forbidden-words "perl JSON::PP"; then
         step forbidden-words
-        .github/scripts/check-forbidden-words.sh "$base" "$sha" ||
+        perl .github/scripts/check-forbidden-words.pl "$base" "$sha" ||
             fail forbidden-words "remove the forbidden words reported above"
     fi
 }
