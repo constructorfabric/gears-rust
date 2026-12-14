@@ -135,7 +135,6 @@ pub struct ExternallyManagedDirectoryPresence;
 ])]
 #[toolkit::gear(
     name = "event-broker",
-    deps = [],
     capabilities = [db, rest, stateful],
     lifecycle(entry = "serve", stop_timeout = "30s"),
     gts_publication(crates = [event_broker_sdk]),

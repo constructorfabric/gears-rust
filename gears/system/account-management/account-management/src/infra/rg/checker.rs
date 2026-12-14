@@ -4,7 +4,7 @@
 //! from `ClientHub`.
 //!
 //! Production binding for the soft-delete ownership probe (DESIGN §3.5):
-//! `resource-group` is a hard `deps` of AM, so this checker is always
+//! `resource-group` is a hard `after` edge of AM, so this checker is always
 //! the one wired in production. The placeholder
 //! [`crate::domain::tenant::resource_checker::InertResourceOwnershipChecker`]
 //! is reserved for unit tests.

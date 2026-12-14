@@ -7,7 +7,7 @@
 //! third generic parameter through `TenantService<R, P>`.
 //!
 //! Production binds [`crate::infra::rg::RgResourceOwnershipChecker`] —
-//! `resource-group` is a hard `deps` of AM, so the production wiring
+//! `resource-group` is a hard `after` edge of AM, so the production wiring
 //! always has a real client. [`InertResourceOwnershipChecker`] (always
 //! returns `0`) is kept for unit tests only.
 
@@ -42,7 +42,7 @@ pub trait ResourceOwnershipChecker: Send + Sync {
 
 /// No-op checker — always reports zero ownership. Reserved for unit
 /// tests; not bound in production. AM declares `resource-group` as a
-/// hard `deps` and the gear entry-point fail-closes `init` when no
+/// hard `after` edge and the gear entry-point fail-closes `init` when no
 /// `ResourceGroupClient` resolves from `ClientHub`, so the
 /// `RgResourceOwnershipChecker`-backed probe is always wired in
 /// production.

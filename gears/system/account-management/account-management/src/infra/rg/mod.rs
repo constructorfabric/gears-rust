@@ -6,7 +6,7 @@
 //!
 //! The `ClientHub` binding is wired in the AM gear entry-point
 //! ([`crate::gear::AccountManagementGear`]): `resource-group` is
-//! declared in `#[toolkit::gear(deps = [...])]`, so the runtime
+//! declared in `#[toolkit::gear(after = [...])]`, so the runtime
 //! guarantees its init runs first; the entry-point hard-resolves
 //! `resource_group_sdk::ResourceGroupClient` and propagates a fatal
 //! error from `init` if the client cannot be obtained — soft-delete

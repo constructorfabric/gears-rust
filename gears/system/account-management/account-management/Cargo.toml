@@ -87,7 +87,7 @@ tokio-util = { workspace = true }
 
 anyhow = { workspace = true }
 
-authz-resolver-sdk = { workspace = true }
+authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
 
 [features]
 # Gates the Postgres-backed real-DB integration tests. Disabled by
