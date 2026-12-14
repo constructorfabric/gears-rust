@@ -118,8 +118,8 @@ missing_link_targets() {
             mlt_sub=""
             for mlt_s in $mlt_subs; do case $mlt_p in "$mlt_s" | "$mlt_s"/*) mlt_sub=1 ;; esac; done
             [ -z "$mlt_sub" ] || continue
-            # a file in the list, or a directory with one
-            printf '%s\n' "$mlt_paths" | awk -v p="$mlt_p" '$0 == p || index($0, p "/") == 1 { f = 1; exit } END { exit !f }' ||
+            # a file in the list, or a directory with one (awk reads to the end: no SIGPIPE noise from printf)
+            printf '%s\n' "$mlt_paths" | awk -v p="$mlt_p" '$0 == p || index($0, p "/") == 1 { f = 1 } END { exit !f }' ||
                 echo "$mlt_f: $mlt_p"
         done
     done
