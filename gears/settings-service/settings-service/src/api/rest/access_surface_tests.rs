@@ -195,6 +195,53 @@ async fn recording_and_clearing_are_both_conditional() {
     );
 }
 
+#[tokio::test]
+async fn a_set_and_a_clear_over_the_routes_each_evict_the_descendants_cached_value() {
+    // The eviction is the handler's own step after its transaction: a route
+    // that stored the change and skipped it would answer the same.
+    let h = RestHarness::new().await;
+    h.inner.declare("proxy", "cascading", json!(true)).await;
+    let (a, b, root) = (h.inner.tree.a, h.inner.tree.b, h.inner.tree.root);
+    let key = h.inner.key("proxy");
+    let uri = format!("{}?tenant={a}", permissions(&h, "proxy"));
+    let warm = || async {
+        h.inner
+            .resolve("proxy", crate::domain::resolution::ScopeTarget::Tenant(b))
+            .await
+            .expect("resolves");
+        assert!(
+            h.inner.cache.get(key.as_str(), b).is_some(),
+            "the descendant's value is cached before the change"
+        );
+    };
+
+    warm().await;
+    let answer = h
+        .send(
+            "PUT",
+            &uri,
+            Some(json!({ "access": "read_only" })),
+            Some("absent"),
+            root,
+        )
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert!(
+        h.inner.cache.get(key.as_str(), b).is_none(),
+        "the set evicted it"
+    );
+    let stored_tag = answer.etag.expect("the stored row's tag");
+
+    // Cached again, so the clear has something of its own to evict.
+    warm().await;
+    let answer = h.send("DELETE", &uri, None, Some(&stored_tag), root).await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert!(
+        h.inner.cache.get(key.as_str(), b).is_none(),
+        "the clear evicted it"
+    );
+}
+
 // ── The strictest value on the chain ─────────────────────────────────────────
 
 #[tokio::test]

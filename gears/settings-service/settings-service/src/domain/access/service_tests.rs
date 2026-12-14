@@ -787,3 +787,63 @@ async fn a_hierarchy_lookup_inside_a_transaction_is_refused_by_the_connection_gu
     let outside = h.base.hierarchy.chain(tenant).await.expect("resolves");
     assert_eq!(outside.last(), Some(&tenant));
 }
+
+#[tokio::test]
+async fn a_restriction_set_and_a_clear_each_evict_the_descendants_cached_value() {
+    // What the REST handler does around its transaction: the change, then the
+    // local eviction. That neither reaches the broker is pinned where a broker
+    // is wired — the replica suite drives both routes over a recording one.
+    let h = Harness::new().await;
+    let d = h
+        .base
+        .declare("strict", scope_class::CASCADING, json!(false))
+        .await;
+    let t = &h.base.tree;
+    let conn = h.base.db.conn().expect("connection");
+    h.base.set(d, t.root, json!(true)).await;
+    let key = h.key("strict");
+    let warm = || async {
+        h.base
+            .resolve("strict", ScopeTarget::Tenant(t.b))
+            .await
+            .expect("resolves");
+        assert!(
+            h.base.cache.get(key.as_str(), t.b).is_some(),
+            "the descendant's value is cached before the change"
+        );
+    };
+
+    warm().await;
+    h.set(
+        &conn,
+        &actor(t.root),
+        &key,
+        t.a,
+        TenantAccess::ReadOnly,
+        Some(ABSENT_RESTRICTION_TAG),
+    )
+    .await
+    .expect("sets");
+    h.service.evict(&key, t.a).await.expect("evicts");
+    assert!(
+        h.base.cache.get(key.as_str(), t.b).is_none(),
+        "the set evicted it"
+    );
+
+    // Cached again, so the clear has something of its own to evict.
+    warm().await;
+    let tag = h
+        .service
+        .read(&conn, &actor(t.root), &key, t.a)
+        .await
+        .expect("reads")
+        .etag;
+    h.clear(&conn, &actor(t.root), &key, t.a, Some(tag.as_str()))
+        .await
+        .expect("clears");
+    h.service.evict(&key, t.a).await.expect("evicts");
+    assert!(
+        h.base.cache.get(key.as_str(), t.b).is_none(),
+        "and so did the clear"
+    );
+}
