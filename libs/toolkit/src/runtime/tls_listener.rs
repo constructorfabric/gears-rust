@@ -1,14 +1,17 @@
 //! TLS listener for inter-process HTTP servers (ADR-0013,
 //! `cpt-cf-adr-encryption-between-processes`).
 //!
-//! [`TlsListener`] wraps a bound `TcpListener` and is served with
-//! `axum::serve` like a plain one. A background task accepts TCP
+//! [`TlsIncoming`] wraps a bound `TcpListener`. A background task accepts TCP
 //! connections and runs each TLS handshake in its own task, under a timeout,
 //! so a client that never completes its handshake holds only its own task:
 //! accepts and other handshakes go on. At most
 //! [`DEFAULT_MAX_HANDSHAKES`] handshakes run at once; a connection beyond
-//! that is closed at once (`overloaded`). Completed connections are handed
-//! to `axum::serve` through a channel.
+//! that is closed at once (`overloaded`). Completed connections wait in a
+//! channel until the server takes them ([`TlsIncoming::poll_accept`]).
+//!
+//! [`TlsListener`] serves a [`TlsIncoming`] with `axum::serve` like a plain
+//! `TcpListener`; other servers (grpc-hub's tonic server) poll the
+//! [`TlsIncoming`] directly.
 //!
 //! Each handshake uses the server config of the bundle's current generation
 //! ([`ServerTls::config`]), chosen after the `ClientHello` arrives: a
@@ -26,8 +29,10 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -57,7 +62,7 @@ const AUDIT_EVENTS_PER_WINDOW: u32 = 10;
 /// The rate-limit window of handshake audit events.
 const AUDIT_WINDOW: Duration = Duration::from_secs(10);
 
-/// Completed handshakes waiting for `axum::serve` to take them.
+/// Completed handshakes waiting for the server to take them.
 const READY_QUEUE: usize = 64;
 
 /// Why a TLS handshake failed: the `reason` of the audit event and the
@@ -211,16 +216,19 @@ impl TlsListenerOptions {
     }
 }
 
-type Accepted = (TlsStream<TcpStream>, SocketAddr);
+/// A completed TLS connection and the peer's address.
+pub type Accepted = (TlsStream<TcpStream>, SocketAddr);
 
-/// A TLS listener for `axum::serve`; see the module docs.
+/// The accept side of a TLS listener: completed TLS connections of a bound
+/// `TcpListener`; see the module docs. [`TlsListener`] serves one with
+/// `axum::serve`; another server polls [`poll_accept`](Self::poll_accept).
 ///
 /// If the accept loop ends while the listener is in use (it only ends on its
-/// own by panicking), [`accept`](axum::serve::Listener::accept) logs an error
-/// and cancels [`failure`](Self::failure); the server should watch that
-/// token, stop serving and report an error, since this listener will never
-/// yield another connection.
-pub struct TlsListener {
+/// own by panicking), [`poll_accept`](Self::poll_accept) logs an error,
+/// cancels [`failure`](Self::failure) and stays pending: the server should
+/// watch that token, stop serving and report an error, since no connection
+/// will come any more. It must not treat the end as a clean shutdown.
+pub struct TlsIncoming {
     ready: mpsc::Receiver<Accepted>,
     local_addr: SocketAddr,
     /// The accept loop; taken once it has ended.
@@ -230,18 +238,19 @@ pub struct TlsListener {
     _stop: DropGuard,
 }
 
-impl fmt::Debug for TlsListener {
+impl fmt::Debug for TlsIncoming {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TlsListener")
+        f.debug_struct("TlsIncoming")
             .field("local_addr", &self.local_addr)
             .field("failed", &self.failure.is_cancelled())
             .finish_non_exhaustive()
     }
 }
 
-impl TlsListener {
+impl TlsIncoming {
     /// Serve TLS on `tcp` with `tls`. Spawns the accept loop on the current
-    /// runtime; it stops when the listener is dropped.
+    /// runtime; it stops, with every pending handshake, when this value is
+    /// dropped.
     ///
     /// # Errors
     /// The local address of `tcp` cannot be read.
@@ -285,11 +294,44 @@ impl TlsListener {
         }
     }
 
+    /// The bound address.
+    #[must_use]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
     /// Cancelled when the accept loop has ended unexpectedly: no connection
     /// will be accepted any more.
     #[must_use]
     pub fn failure(&self) -> CancellationToken {
         self.failure.clone()
+    }
+
+    /// The next completed connection.
+    ///
+    /// Cancel-safe: a completed handshake stays in the channel until a poll
+    /// takes it, and the accept loop's handle is polled by reference, not
+    /// consumed. Once the accept loop has ended this logs it, cancels
+    /// [`failure`](Self::failure) and returns `Pending` for good.
+    pub fn poll_accept(&mut self, cx: &mut Context<'_>) -> Poll<Accepted> {
+        loop {
+            let Some(accept_loop) = self.accept_loop.as_mut() else {
+                // The loop is gone; the server stops on `failure`.
+                return Poll::Pending;
+            };
+            // Completed handshakes first, so none is lost to a loop that
+            // ended after handing it over.
+            let outcome = match self.ready.poll_recv(cx) {
+                Poll::Ready(Some(accepted)) => return Poll::Ready(accepted),
+                // Every sender is gone: the loop and its handshakes ended.
+                Poll::Ready(None) => None,
+                Poll::Pending => match Pin::new(accept_loop).poll(cx) {
+                    Poll::Ready(outcome) => Some(outcome),
+                    Poll::Pending => return Poll::Pending,
+                },
+            };
+            self.accept_loop_ended(outcome);
+        }
     }
 
     /// Record that the accept loop ended; `outcome` is its join result.
@@ -311,34 +353,68 @@ impl TlsListener {
     }
 }
 
+/// A TLS listener for `axum::serve`: a [`TlsIncoming`]; see the module docs.
+///
+/// If the accept loop ends while the listener is in use (it only ends on its
+/// own by panicking), [`accept`](axum::serve::Listener::accept) logs an error
+/// and cancels [`failure`](Self::failure); the server should watch that
+/// token, stop serving and report an error, since this listener will never
+/// yield another connection.
+#[derive(Debug)]
+pub struct TlsListener {
+    incoming: TlsIncoming,
+}
+
+impl TlsListener {
+    /// Serve TLS on `tcp` with `tls`. Spawns the accept loop on the current
+    /// runtime; it stops when the listener is dropped.
+    ///
+    /// # Errors
+    /// The local address of `tcp` cannot be read.
+    pub fn new(
+        tcp: TcpListener,
+        tls: Arc<ServerTls>,
+        options: &TlsListenerOptions,
+    ) -> io::Result<Self> {
+        TlsIncoming::new(tcp, tls, options).map(Self::from)
+    }
+
+    #[cfg(test)]
+    fn from_parts(
+        ready: mpsc::Receiver<Accepted>,
+        local_addr: SocketAddr,
+        accept_loop: tokio::task::JoinHandle<()>,
+        stop: CancellationToken,
+    ) -> Self {
+        TlsIncoming::from_parts(ready, local_addr, accept_loop, stop).into()
+    }
+
+    /// Cancelled when the accept loop has ended unexpectedly: no connection
+    /// will be accepted any more.
+    #[must_use]
+    pub fn failure(&self) -> CancellationToken {
+        self.incoming.failure()
+    }
+}
+
+impl From<TlsIncoming> for TlsListener {
+    fn from(incoming: TlsIncoming) -> Self {
+        Self { incoming }
+    }
+}
+
 impl axum::serve::Listener for TlsListener {
     type Io = TlsStream<TcpStream>;
     type Addr = SocketAddr;
 
-    /// Cancel-safe: dropping the future loses no connection. A completed
-    /// handshake stays in the channel until the next call, and polling the
-    /// accept loop's handle by reference does not consume it.
+    /// Cancel-safe: dropping the future loses no connection
+    /// ([`TlsIncoming::poll_accept`]).
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            let Some(accept_loop) = self.accept_loop.as_mut() else {
-                // The loop is gone; the server stops on `failure`.
-                return std::future::pending().await;
-            };
-            let outcome = tokio::select! {
-                biased;
-                accepted = self.ready.recv() => match accepted {
-                    Some(accepted) => return accepted,
-                    // Every sender is gone: the loop and its handshakes ended.
-                    None => None,
-                },
-                outcome = accept_loop => Some(outcome),
-            };
-            self.accept_loop_ended(outcome);
-        }
+        std::future::poll_fn(|cx| self.incoming.poll_accept(cx)).await
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
-        Ok(self.local_addr)
+        Ok(self.incoming.local_addr())
     }
 }
 
