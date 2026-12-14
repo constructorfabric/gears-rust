@@ -3,9 +3,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use credstore_sdk::test_util::MockCredStoreClient;
-use credstore_sdk::{CredStoreClientV1, CredStoreError, GetSecretResponse, SecretRef};
+use credstore_sdk::{
+    CredStoreClientV2, Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition,
+    Secret, SecretListItem, SecretRef, TenantId, Validator, WritePrecondition,
+};
 use github_mirror_sdk::CredentialRef;
 use tokio::sync::Semaphore;
+use toolkit_canonical_errors::{CanonicalError, resource_error};
+use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::SecurityContext;
 use toolkit_utils::SecretString;
 use uuid::Uuid;
@@ -24,7 +29,7 @@ fn settings() -> ClientSettings {
     }
 }
 
-fn clients_over(store: impl CredStoreClientV1 + 'static, capacity: usize) -> CredentialClients {
+fn clients_over(store: impl CredStoreClientV2 + 'static, capacity: usize) -> CredentialClients {
     CredentialClients::new(
         Arc::new(store),
         settings(),
@@ -56,17 +61,88 @@ fn store(secrets: &[(&str, &str)]) -> MockCredStoreClient {
     )
 }
 
+#[resource_error(toolkit_gts::gts_id!("cf.core.credstore.credential.v1~"))]
+struct CredentialScope;
+
+fn denied() -> CanonicalError {
+    CredentialScope::permission_denied()
+        .with_reason(credstore_sdk::reason::permission_denied::ACCESS_DENIED)
+        .create()
+}
+
 /// A store that refuses the caller.
 struct RefusingStore;
 
 #[async_trait]
-impl CredStoreClientV1 for RefusingStore {
-    async fn get(
+impl CredStoreClientV2 for RefusingStore {
+    async fn get_record(
         &self,
         _ctx: &SecurityContext,
         _key: &SecretRef,
-    ) -> Result<Option<GetSecretResponse>, CredStoreError> {
-        Err(CredStoreError::AccessDenied)
+    ) -> Result<Option<Credential>, CanonicalError> {
+        Err(denied())
+    }
+
+    async fn get_secret(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+    ) -> Result<Option<Secret>, CanonicalError> {
+        Err(denied())
+    }
+
+    async fn get_secret_within(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _bound: TenantId,
+    ) -> Result<Option<Secret>, CanonicalError> {
+        Err(denied())
+    }
+
+    async fn put(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _write: CredentialWrite,
+        _precondition: PutPrecondition,
+    ) -> Result<PutOutcome, CanonicalError> {
+        Err(denied())
+    }
+
+    async fn patch(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _patch: CredentialPatch,
+        _precondition: WritePrecondition,
+    ) -> Result<Validator, CanonicalError> {
+        Err(denied())
+    }
+
+    async fn delete(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _precondition: WritePrecondition,
+    ) -> Result<(), CanonicalError> {
+        Err(denied())
+    }
+
+    async fn list(
+        &self,
+        _ctx: &SecurityContext,
+        _query: &ODataQuery,
+    ) -> Result<Page<Credential>, CanonicalError> {
+        Err(denied())
+    }
+
+    async fn list_secrets(
+        &self,
+        _ctx: &SecurityContext,
+        _query: &ODataQuery,
+    ) -> Result<Page<SecretListItem>, CanonicalError> {
+        Err(denied())
     }
 }
 

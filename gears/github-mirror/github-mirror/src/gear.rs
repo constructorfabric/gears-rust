@@ -11,7 +11,7 @@ use toolkit::{Gear, GearCtx, Healthcheck, HealthcheckResult, RestApiCapability};
 use tracing::{info, warn};
 
 use authz_resolver_sdk::{AuthZResolverApi, PolicyEnforcer};
-use credstore_sdk::CredStoreClientV1;
+use credstore_sdk::CredStoreClientV2;
 use github_mirror_sdk::GithubMirrorClientV1;
 
 use crate::api::rest::routes;
@@ -134,7 +134,7 @@ impl Gear for GithubMirrorGear {
         // it is there; without it such a sync is refused.
         let credentials = ctx
             .client_hub()
-            .get::<dyn CredStoreClientV1>()
+            .get::<dyn CredStoreClientV2>()
             .ok()
             .map(|credstore| {
                 Arc::new(CredentialClients::new(

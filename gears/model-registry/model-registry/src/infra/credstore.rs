@@ -1,16 +1,16 @@
 //! [`SecretRefSource`] over the `CredStore` v2 client (DESIGN §3.5 Credential
 //! Ownership), bounded by `credstore_deadline_ms`.
 //!
-//! The client is looked up per call: the v2 gear is not registered in the
-//! server until the credstore v2 switch (`gears/credstore/v2/plan.md`), and
-//! until then every write that binds a new `secret_ref` fails closed as
-//! dependency unavailable.
+//! The client is looked up per call. `credstore` is in the gear's `deps`, so
+//! the client is registered before the gear starts; if it is absent anyway,
+//! every write that binds a new `secret_ref` fails closed as dependency
+//! unavailable.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use credstore_v2_sdk::{CredStoreClientV2, Credential, CredentialStatus, SecretRef};
+use credstore_sdk::{CredStoreClientV2, Credential, CredentialStatus, SecretRef};
 use model_registry_sdk::field;
 use toolkit::ClientHub;
 use toolkit_canonical_errors::CanonicalError;

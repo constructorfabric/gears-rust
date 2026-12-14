@@ -10,42 +10,59 @@ use crate::domain::test_support::{NoopMetrics, StubCredStore, keycloak_cfg};
 use crate::infra::kc_http::ReqwestKcTransport;
 use async_trait::async_trait;
 use credstore_sdk::{
-    CredStoreClientV1, CredStoreError, GetSecretResponse, SecretRef, SecretValue, SharingMode,
-    TenantId, WritePrecondition,
+    CredStoreClientV2, Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition,
+    Secret, SecretListItem, SecretRef, SecretValidator, SecretValue, TenantId, Validator,
+    WritePrecondition,
 };
 use parking_lot::Mutex as StdMutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// Stub that hands back one canned response per `get` call. `GetSecretResponse`
+/// Stub that hands back one canned response per `get_secret` call. `Secret`
 /// is not `Clone`, so we `take()` from a `Mutex<Option<_>>`.
 #[domain_model]
 #[derive(Default)]
 struct StubOnce {
-    response: StdMutex<Option<GetSecretResponse>>,
+    response: StdMutex<Option<Secret>>,
 }
 
 #[async_trait]
-impl CredStoreClientV1 for StubOnce {
-    async fn create(
+impl CredStoreClientV2 for StubOnce {
+    async fn get_secret_within(
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-        value: SecretValue,
-        sharing: SharingMode,
-    ) -> Result<(), CredStoreError> {
-        self.put(ctx, key, value, sharing, WritePrecondition::Exists)
-            .await
+        _bound: TenantId,
+    ) -> Result<Option<Secret>, CanonicalError> {
+        self.get_secret(ctx, key).await
     }
 
-    async fn get(
+    async fn list_secrets(
+        &self,
+        _ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<SecretListItem>, CanonicalError> {
+        Ok(Page::empty(query.limit.unwrap_or(0)))
+    }
+
+    async fn get_record(
         &self,
         _ctx: &SecurityContext,
         _key: &SecretRef,
-    ) -> Result<Option<GetSecretResponse>, CredStoreError> {
+    ) -> Result<Option<Credential>, CanonicalError> {
+        Ok(None)
+    }
+
+    async fn get_secret(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+    ) -> Result<Option<Secret>, CanonicalError> {
         Ok(self.response.lock().take())
     }
 
@@ -53,11 +70,29 @@ impl CredStoreClientV1 for StubOnce {
         &self,
         _ctx: &SecurityContext,
         _key: &SecretRef,
-        _value: SecretValue,
-        _sharing: SharingMode,
+        _write: CredentialWrite,
+        _precondition: PutPrecondition,
+    ) -> Result<PutOutcome, CanonicalError> {
+        Ok(PutOutcome {
+            created: true,
+            validator: Validator {
+                id: Uuid::nil(),
+                version: 1,
+            },
+        })
+    }
+
+    async fn patch(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _patch: CredentialPatch,
         _precondition: WritePrecondition,
-    ) -> Result<(), CredStoreError> {
-        Ok(())
+    ) -> Result<Validator, CanonicalError> {
+        Ok(Validator {
+            id: Uuid::nil(),
+            version: 1,
+        })
     }
 
     async fn delete(
@@ -65,8 +100,16 @@ impl CredStoreClientV1 for StubOnce {
         _ctx: &SecurityContext,
         _key: &SecretRef,
         _precondition: WritePrecondition,
-    ) -> Result<(), CredStoreError> {
+    ) -> Result<(), CanonicalError> {
         Ok(())
+    }
+
+    async fn list(
+        &self,
+        _ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<Credential>, CanonicalError> {
+        Ok(Page::empty(query.limit.unwrap_or(0)))
     }
 }
 
@@ -87,7 +130,7 @@ fn default_transport() -> Arc<dyn KcTransport> {
 }
 
 fn factory_for_cfg(cfg: KeycloakConfig) -> KeycloakAdminClientFactory {
-    let stub: Arc<dyn CredStoreClientV1> = Arc::new(StubCredStore);
+    let stub: Arc<dyn CredStoreClientV2> = Arc::new(StubCredStore);
     let reader = CredStoreReader::new(Arc::clone(&stub), build_system_ctx(Uuid::nil()));
     KeycloakAdminClientFactory::new(cfg, default_transport(), reader, Arc::new(NoopMetrics))
 }
@@ -132,15 +175,15 @@ async fn factory_with_tls_ca_bundle_ref_loads_bundle() {
     // CredStore stub returns a fresh self-signed PEM under any ref id.
     let pem = make_test_ca_pem();
     let stub = Arc::new(StubOnce {
-        response: StdMutex::new(Some(GetSecretResponse {
-            value: SecretValue::from(pem.as_str()),
-            id: uuid::Uuid::nil(),
+        response: StdMutex::new(Some(Secret {
+            reference: SecretRef::new("platform-ca-bundle").expect("valid SecretRef"),
             secret_type: String::new(),
             expires_at: None,
-            owner_tenant_id: TenantId::nil(),
-            sharing: SharingMode::Tenant,
-            is_inherited: false,
-            version: 1,
+            secret: SecretValue::from(pem.as_str()),
+            validator: SecretValidator::Strong(Validator {
+                id: Uuid::nil(),
+                version: 1,
+            }),
         })),
     });
     let reader = CredStoreReader::new(stub, build_system_ctx(Uuid::nil()));
@@ -158,7 +201,7 @@ async fn factory_with_tls_ca_bundle_ref_loads_bundle() {
 #[tokio::test]
 async fn factory_with_missing_tls_ca_bundle_ref_fails_init() {
     // CredStore returns Ok(None) — the ref is absent.
-    let stub: Arc<dyn CredStoreClientV1> = Arc::new(StubCredStore);
+    let stub: Arc<dyn CredStoreClientV2> = Arc::new(StubCredStore);
     let reader = CredStoreReader::new(stub, build_system_ctx(Uuid::nil()));
     let mut cfg = keycloak_cfg("https://kc.example/auth");
     cfg.tls_ca_bundle_ref = Some("platform-ca-bundle".into());
@@ -185,15 +228,15 @@ async fn factory_with_invalid_tls_ca_bundle_fails_init() {
     let bad_pem =
         "-----BEGIN CERTIFICATE-----\nnot-valid-base64-content!!!\n-----END CERTIFICATE-----\n";
     let stub = Arc::new(StubOnce {
-        response: StdMutex::new(Some(GetSecretResponse {
-            value: SecretValue::from(bad_pem),
-            id: uuid::Uuid::nil(),
+        response: StdMutex::new(Some(Secret {
+            reference: SecretRef::new("platform-ca-bundle").expect("valid SecretRef"),
             secret_type: String::new(),
             expires_at: None,
-            owner_tenant_id: TenantId::nil(),
-            sharing: SharingMode::Tenant,
-            is_inherited: false,
-            version: 1,
+            secret: SecretValue::from(bad_pem),
+            validator: SecretValidator::Strong(Validator {
+                id: Uuid::nil(),
+                version: 1,
+            }),
         })),
     });
     let reader = CredStoreReader::new(stub, build_system_ctx(Uuid::nil()));
@@ -729,7 +772,7 @@ fn factory_with_metrics(
     server: &MockServer,
     metrics: Arc<dyn KcAdminMetricsPort>,
 ) -> KeycloakAdminClientFactory {
-    let stub: Arc<dyn CredStoreClientV1> = Arc::new(StubCredStore);
+    let stub: Arc<dyn CredStoreClientV2> = Arc::new(StubCredStore);
     let reader = CredStoreReader::new(stub, build_system_ctx(Uuid::nil()));
     KeycloakAdminClientFactory::new(
         keycloak_cfg(&server.uri()),

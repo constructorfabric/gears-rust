@@ -36,10 +36,10 @@ types-registry-sdk = { workspace = true }
 tenant-resolver = { workspace = true }
 authz-resolver = { workspace = true }
 types-registry = { workspace = true }
-# CredStore v2 SDK: `CredStoreClientV2::get_record` for the secret_ref ownership
-# check (DESIGN §4 Credential Binding). A path dependency until the v2 switch
-# (gears/credstore/v2/plan.md).
-credstore-v2-sdk = { package = "cf-gears-credstore-v2-sdk", path = "../../credstore/v2/credstore-sdk" }
+# CredStore SDK: `CredStoreClientV2::get_record` for the secret_ref ownership
+# check (DESIGN §4 Credential Binding).
+credstore-sdk = { workspace = true }
+credstore = { workspace = true }
 
 # Toolkit framework
 toolkit = { workspace = true }

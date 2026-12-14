@@ -1,6 +1,9 @@
 suite: model-registry
 features:
   - model-registry
+  # The gear declares `credstore` in its deps; the static plugin backs it.
+  - credstore
+  - static-credstore
   - static-tenants
   - static-authn
   - static-authz
@@ -11,3 +14,5 @@ env:
 clean_home: true
 config_gears:
   - model-registry
+  - credstore
+  - static-credstore-plugin

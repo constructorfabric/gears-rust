@@ -52,8 +52,9 @@ use cf_gears_settings_service::infra::mutation_lock::{
 };
 use cf_gears_settings_service::infra::value_writes::{BatchChange, PausePoint};
 use credstore_sdk::{
-    CredStoreClientV1, CredStoreError, GetSecretResponse, SecretRef, SecretType, SecretValue,
-    SharingMode, TenantId as StoreTenantId, WriteOptions, WritePrecondition,
+    CredStoreClientV2, Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition,
+    Secret, SecretListItem, SecretRef, SecretType, SecretValidator, SecretValue, SecretWrite,
+    TenantId as StoreTenantId, Validator, WritePrecondition,
 };
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement, Value as SeaValue};
 use secrecy::SecretString;
@@ -65,8 +66,10 @@ use tenant_resolver_sdk::TenantResolverClient;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use toolkit::{ClientHub, Gear, GearCtx};
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::SecurityContext;
 use types_registry_sdk::TypesRegistryClient;
 use uuid::Uuid;
@@ -279,65 +282,82 @@ struct MemoryCredStore {
 }
 
 impl MemoryCredStore {
-    fn response(value: Vec<u8>) -> GetSecretResponse {
-        GetSecretResponse {
-            value: SecretValue::new(value),
+    fn validator() -> Validator {
+        Validator {
             id: Uuid::nil(),
-            owner_tenant_id: StoreTenantId::nil(),
-            sharing: SharingMode::default(),
-            is_inherited: false,
             version: 1,
-            secret_type: SecretType::generic().gts_id().to_owned(),
-            expires_at: None,
         }
     }
 }
 
 #[async_trait]
-impl CredStoreClientV1 for MemoryCredStore {
-    async fn get(
+impl CredStoreClientV2 for MemoryCredStore {
+    async fn get_record(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+    ) -> Result<Option<Credential>, CanonicalError> {
+        unreachable!("the gear reads no credential record")
+    }
+
+    async fn get_secret(
         &self,
         _ctx: &SecurityContext,
         key: &SecretRef,
-    ) -> Result<Option<GetSecretResponse>, CredStoreError> {
+    ) -> Result<Option<Secret>, CanonicalError> {
         Ok(self
             .entries
             .lock()
             .unwrap()
             .get(key.as_ref())
             .cloned()
-            .map(Self::response))
+            .map(|value| Secret {
+                reference: key.clone(),
+                secret_type: SecretType::generic().gts_id().to_owned(),
+                expires_at: None,
+                secret: SecretValue::new(value),
+                validator: SecretValidator::Strong(Self::validator()),
+            }))
     }
 
-    async fn put_opts(
+    async fn get_secret_within(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _bound: StoreTenantId,
+    ) -> Result<Option<Secret>, CanonicalError> {
+        unreachable!("the gear reads no secret within a bound")
+    }
+
+    async fn put(
         &self,
         _ctx: &SecurityContext,
         key: &SecretRef,
-        value: SecretValue,
-        _sharing: SharingMode,
+        write: CredentialWrite,
+        _precondition: PutPrecondition,
+    ) -> Result<PutOutcome, CanonicalError> {
+        let SecretWrite::Set(value) = write.secret else {
+            unreachable!("the gear always writes a value")
+        };
+        let replaced = self
+            .entries
+            .lock()
+            .unwrap()
+            .insert(key.as_ref().to_owned(), value.as_bytes().to_vec());
+        Ok(PutOutcome {
+            created: replaced.is_none(),
+            validator: Self::validator(),
+        })
+    }
+
+    async fn patch(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _patch: CredentialPatch,
         _precondition: WritePrecondition,
-        _opts: WriteOptions,
-    ) -> Result<(), CredStoreError> {
-        self.entries
-            .lock()
-            .unwrap()
-            .insert(key.as_ref().to_owned(), value.as_bytes().to_vec());
-        Ok(())
-    }
-
-    async fn create_opts(
-        &self,
-        _ctx: &SecurityContext,
-        key: &SecretRef,
-        value: SecretValue,
-        _sharing: SharingMode,
-        _opts: WriteOptions,
-    ) -> Result<(), CredStoreError> {
-        self.entries
-            .lock()
-            .unwrap()
-            .insert(key.as_ref().to_owned(), value.as_bytes().to_vec());
-        Ok(())
+    ) -> Result<Validator, CanonicalError> {
+        unreachable!("the gear patches no credential")
     }
 
     async fn delete(
@@ -345,9 +365,25 @@ impl CredStoreClientV1 for MemoryCredStore {
         _ctx: &SecurityContext,
         key: &SecretRef,
         _precondition: WritePrecondition,
-    ) -> Result<(), CredStoreError> {
+    ) -> Result<(), CanonicalError> {
         self.entries.lock().unwrap().remove(key.as_ref());
         Ok(())
+    }
+
+    async fn list(
+        &self,
+        _ctx: &SecurityContext,
+        _query: &ODataQuery,
+    ) -> Result<Page<Credential>, CanonicalError> {
+        unreachable!("the gear lists no credentials")
+    }
+
+    async fn list_secrets(
+        &self,
+        _ctx: &SecurityContext,
+        _query: &ODataQuery,
+    ) -> Result<Page<SecretListItem>, CanonicalError> {
+        unreachable!("the gear lists no secrets")
     }
 }
 
@@ -381,8 +417,8 @@ impl Replica {
             Arc::clone(&platform.registry) as Arc<dyn TypesRegistryClient>
         );
         support::platform::install_platform_registry(&hub);
-        hub.register::<dyn CredStoreClientV1>(
-            Arc::clone(&platform.store) as Arc<dyn CredStoreClientV1>
+        hub.register::<dyn CredStoreClientV2>(
+            Arc::clone(&platform.store) as Arc<dyn CredStoreClientV2>
         );
         hub.register::<dyn TenantResolverClient>(Arc::new(THREE_LEVELS));
         hub.register::<dyn authz_resolver_sdk::AuthZResolverApi>(Arc::new(AllowAll));

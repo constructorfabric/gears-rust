@@ -1102,32 +1102,32 @@ async fn credstore_source_errors_name_the_key_only() {
 #[tokio::test]
 async fn credstore_source_errors_follow_the_credential_mapping() {
     use crate::domain::test_support::ErroringCredStore;
-    use credstore_sdk::CredStoreError;
+    use crate::domain::test_support::cs_error;
     use std::time::Duration;
-    type MakeError = fn() -> CredStoreError;
+    use toolkit_canonical_errors::CanonicalError;
+    type MakeError = fn() -> CanonicalError;
 
-    let cases: [(MakeError, &str); 7] = [
-        (|| CredStoreError::NotFound, "secret not found"),
-        (|| CredStoreError::AccessDenied, "access denied"),
+    let cases: [(MakeError, &str); 8] = [
+        (cs_error::not_found, "secret not found"),
+        (cs_error::secret_expired, "secret expired"),
+        (cs_error::permission_denied, "access denied"),
         (
-            || CredStoreError::InvalidSecretRef {
-                reason: "bad aws-akid".into(),
-            },
+            || cs_error::invalid_ref("bad aws-akid"),
             "invalid secret reference",
         ),
         (
-            || CredStoreError::Internal("store failed reading aws-akid".into()),
+            || cs_error::internal("store failed reading aws-akid"),
             "unavailable, no hint",
         ),
         (
-            || CredStoreError::ServiceUnavailable {
-                detail: "aws-akid: backend down".into(),
-                retry_after: Some(Duration::from_secs(7)),
-            },
+            || cs_error::unavailable("aws-akid: backend down", Some(Duration::from_secs(7))),
             "unavailable, 7s",
         ),
-        (|| CredStoreError::NoPluginAvailable, "unavailable, no hint"),
-        (|| CredStoreError::Conflict, "internal"),
+        (
+            || cs_error::unavailable("no storage plugin registered", None),
+            "unavailable, no hint",
+        ),
+        (cs_error::already_exists, "internal"),
     ];
     for (error, expected) in cases {
         let source = CredStoreCredentialSource::new(Arc::new(ErroringCredStore(error)));

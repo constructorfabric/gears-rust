@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
 use async_trait::async_trait;
-use credstore_sdk::{CredStoreClientV1, CredStoreError, SecretRef, SharingMode};
+use credstore_sdk::{CredStoreClientV2, CredStoreError, SecretRef, SharingMode};
 use github_mirror_sdk::CredentialRef;
 use tokio::sync::Semaphore;
 use toolkit_security::SecurityContext;
@@ -51,7 +51,7 @@ struct Kept {
 /// client while any sync holds it, so the token keeps one controller.
 /// Only a client nobody holds any more is forgotten.
 pub struct CredentialClients {
-    credstore: Arc<dyn CredStoreClientV1>,
+    credstore: Arc<dyn CredStoreClientV2>,
     settings: ClientSettings,
     capacity: NonZeroUsize,
     clients: Mutex<Clients>,
@@ -111,7 +111,7 @@ impl Clients {
 impl CredentialClients {
     #[must_use]
     pub fn new(
-        credstore: Arc<dyn CredStoreClientV1>,
+        credstore: Arc<dyn CredStoreClientV2>,
         settings: ClientSettings,
         capacity: NonZeroUsize,
     ) -> Self {
@@ -139,7 +139,8 @@ impl CredentialClients {
         self.clients.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Read the secret `reference` names, as `ctx`.
+    /// Read the secret `reference` names, as `ctx`: the record first, for its
+    /// sharing mode (the value does not carry it), then the value.
     async fn token(
         &self,
         ctx: &SecurityContext,
@@ -149,19 +150,20 @@ impl CredentialClients {
             field: "credential_key".to_owned(),
             message: format!("not a credential-store key: {e}"),
         })?;
-        let found = self
+        let no_secret = || DomainError::Validation {
+            field: "credential_key".to_owned(),
+            message: format!(
+                "the credential store holds no secret `{}` the caller can read",
+                reference.key
+            ),
+        };
+        let record = self
             .credstore
-            .get(ctx, &key)
+            .get_record(ctx, &key)
             .await
-            .map_err(|e| store_error(&reference.key, &e))?
-            .ok_or_else(|| DomainError::Validation {
-                field: "credential_key".to_owned(),
-                message: format!(
-                    "the credential store holds no secret `{}` the caller can read",
-                    reference.key
-                ),
-            })?;
-        if matches!(found.sharing, SharingMode::Private) {
+            .map_err(|e| store_error(&reference.key, &CredStoreError::from(e)))?
+            .ok_or_else(no_secret)?;
+        if matches!(record.sharing, SharingMode::Private) {
             return Err(DomainError::Validation {
                 field: "credential_key".to_owned(),
                 message: format!(
@@ -170,7 +172,13 @@ impl CredentialClients {
                 ),
             });
         }
-        let token = std::str::from_utf8(found.value.as_bytes())
+        let found = self
+            .credstore
+            .get_secret(ctx, &key)
+            .await
+            .map_err(|e| store_error(&reference.key, &CredStoreError::from(e)))?
+            .ok_or_else(no_secret)?;
+        let token = std::str::from_utf8(found.secret.as_bytes())
             .ok()
             .filter(|token| !token.is_empty())
             .ok_or_else(|| DomainError::Validation {
@@ -221,9 +229,13 @@ impl CredentialClients {
 /// no secret value, and is redacted on the way out regardless.
 fn store_error(key: &str, error: &CredStoreError) -> DomainError {
     match error {
-        CredStoreError::AccessDenied => {
+        CredStoreError::PermissionDenied => {
             DomainError::Forbidden(format!("the caller may not read the credential `{key}`"))
         }
+        CredStoreError::SecretExpired => DomainError::Validation {
+            field: "credential_key".to_owned(),
+            message: format!("the secret `{key}` has expired"),
+        },
         CredStoreError::NotFound => DomainError::Validation {
             field: "credential_key".to_owned(),
             message: format!("the credential store holds no secret `{key}` the caller can read"),
