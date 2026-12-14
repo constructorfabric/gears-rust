@@ -91,8 +91,9 @@ gears:
 ```
 
 - The TLS listener of `oop_http` (`toolkit::runtime::TlsIncoming`, tokio-rustls on the process
-  rustls provider), here with ALPN `h2` only, so a client that offers no `h2` is refused; tonic's
-  own TLS features stay off. Each handshake runs in its own task with a 10 s timeout, so a client that never finishes its
+  rustls provider), here with ALPN `h2` only: a client that offers ALPN protocols without `h2` is
+  refused during the handshake, and one that offers no ALPN at all completes it and then fails
+  at HTTP/2. tonic's own TLS features stay off. Each handshake runs in its own task with a 10 s timeout, so a client that never finishes its
   handshake does not hold up accepts; at most 1024 handshakes run at once, and a connection
   beyond that is closed at once. A rotated bundle applies to new connections; open ones keep
   theirs.

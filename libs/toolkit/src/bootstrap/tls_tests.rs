@@ -620,6 +620,23 @@ mod oop_listener {
         check(&pki, &loopback).unwrap();
     }
 
+    /// A loopback bind under `native` is exempt from the SAN rule, but a
+    /// mismatch still warns, as it does outside `native`.
+    #[test]
+    #[tracing_test::traced_test]
+    fn native_loopback_san_mismatch_warns() {
+        let pki = TestPki::new();
+        let case = Case {
+            mode: NATIVE,
+            listen: "127.0.0.1:8443",
+            advertise: "https://billing.gears.svc:8443",
+            explicit: true,
+            tls: true,
+        };
+        check(&pki, &case).unwrap();
+        assert!(logs_contain("matches no SAN of the TLS leaf certificate"));
+    }
+
     #[test]
     fn leaf_remaining_validity_is_negative_after_expiry() {
         let pki = TestPki::new();

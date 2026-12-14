@@ -307,7 +307,8 @@ pub(crate) struct OopListenerCheck<'a> {
 ///   `oop_http.tls` (no double encryption).
 ///
 /// A listener bound to a loopback address is exempt from the mode rules.
-/// Outside `native`, an advertised host that matches no SAN only warns.
+/// Elsewhere (outside `native`, or a loopback bind under `native`) an
+/// advertised host that matches no SAN only warns.
 ///
 /// # Errors
 /// The first rule broken, naming the config path.
@@ -397,8 +398,9 @@ fn check_listener(names: &ListenerSettings, check: &OopListenerCheck<'_>) -> Res
         }
         BetweenProcesses::None => {}
     }
-    if check.mode != BetweenProcesses::Native
-        && let Some(tls) = check.tls
+    // Under `native` a non-loopback bind already refused a mismatch above;
+    // every other case (any mode with a loopback bind, `none`, `mesh`) warns.
+    if let Some(tls) = check.tls
         && !tls.bundle().current().leaf_matches_host(host)
     {
         tracing::warn!(
