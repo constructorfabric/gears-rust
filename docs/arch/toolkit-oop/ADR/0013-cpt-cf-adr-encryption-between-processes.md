@@ -15,8 +15,9 @@ visibility axis with the `internal_routes_on_edge` switch for the secure profile
 directory, and the listener-side checks of the internal listener). TLS-3 implemented (gRPC client and server TLS,
 grpc-hub's listener and `https` endpoints, the directory client; see [TLS-3 implementation
 status](#tls-3-implementation-status)). Start-up accepts `native` and `mesh`: the checks of both modes are in
-place. Remaining: TLS-4 (Helm and cert-manager wiring, the TLS variant of the e2e OoP suite, the install guide and
-the secure-profile check); see [Implementation plan](#implementation-plan).
+place. TLS-4a implemented (the secure-profile check behind `tls.secure_profile`, the TLS variant of the e2e OoP
+suite; see [TLS-4a implementation status](#tls-4a-implementation-status)). Remaining: TLS-4b (Helm and cert-manager
+wiring, the install guide); see [Implementation plan](#implementation-plan).
 
 ## Table of Contents
 
@@ -469,7 +470,12 @@ profile:
   operator obligations.
 
 Flight Control's internal listener is part of this check, and with it configured the internal routes are not
-mounted on the edge listener. The edge listener, which stays with ADR-0007, and the datastore clients are not part of
+mounted on the edge listener.
+
+As implemented (TLS-4a), the profile is the process setting `tls.secure_profile`, `false` by default; #6292 turns
+it on. ToolKit has no installation-profile mechanism yet, so the switch is the call site the profile will use, and
+an existing installation keeps starting unchanged until it opts in. With the switch on, the profile overrides
+api-gateway's `internal_routes_on_edge: true`. The edge listener, which stays with ADR-0007, and the datastore clients are not part of
 the check. Where TLS ends is then stated by the
 configuration itself: at each Gears process under `native`, at each mesh proxy under `mesh`.
 
@@ -589,12 +595,13 @@ Tracked in #6470 under epic #6226. Four pull requests:
    connector and mode checks of the two clients that build their own channel: the directory client and cluster-sdk's
    `RemoteClusterClient`.
 4. **TLS-4** — Helm and cert-manager wiring, the TLS variant of the e2e OoP suite, the install guide and the
-   secure-profile check for #6292.
+   secure-profile check for #6292. In two parts: **TLS-4a** for the secure-profile check and the e2e TLS variant,
+   **TLS-4b** for the charts and the install guide.
 
 Until the checks of a mode existed, start-up refused that mode, so `native` and `mesh` were never accepted without
 being enforced. The checks of both modes were complete with TLS-2b (Flight Control's internal listener) and TLS-3
 (grpc-hub's listener, the directory client and the cluster client); start-up accepts both since TLS-3. The
-secure-profile check follows in TLS-4.
+secure-profile check came with TLS-4a.
 
 #### TLS-3 implementation status
 
@@ -646,6 +653,36 @@ Implemented: gRPC client and server TLS on the TLS-1 rustls configuration, witho
 
 With TLS-2b in place, TLS-3 lifts the start-up refusal of `native` and `mesh` (`load_process_tls`,
 `libs/toolkit/src/bootstrap/tls.rs`).
+
+#### TLS-4a implementation status
+
+Implemented: the secure-profile check and the TLS variant of the e2e OoP suite.
+
+* **Switch.** `tls.secure_profile` (`TlsConfig`, `libs/toolkit/src/bootstrap/config/mod.rs`), default `false`.
+  `ProcessTls::load` runs `check_secure_profile` (`libs/toolkit/src/bootstrap/tls.rs`) and records the setting on
+  `ClientTlsContext` (`with_secure_profile`), so every client and listener of the process sees it.
+* **Listeners.** One rule, `toolkit_security::tls::secure_profile_listener_violation`
+  (`libs/toolkit-security/src/tls/profile.rs`), applied to `oop_http`, api-gateway's internal listener and
+  grpc-hub's TCP listener: `client_auth: optional` is refused in every mode; under `none` a listener not bound to
+  loopback is refused; under `native` a listener not bound to loopback needs `client_auth: required`. A loopback,
+  UDS or named-pipe listener is exempt, as for the mode checks.
+* **Clients.** Under `native` the default bundle (`tls.client.bundle`) and every bundle a client names must carry
+  `certificate`, `private_key` and `ca`. Under `none` every inter-process client is local-only
+  (`TlsRequirement::LocalOnly`, `TransportSecurity::LoopbackOnly`): plaintext and TLS alike are refused at connect
+  time unless the endpoint is a loopback IP literal, a UDS or a named pipe, since directory-resolved endpoints are
+  not known at start-up. `localhost` by name is refused here too, as for the loopback exemption.
+* **Edge.** api-gateway drops the internal routes from the edge listener under the profile, whatever
+  `internal_routes_on_edge` says.
+* **E2E.** `make e2e-oop-tls` (CI step "Run OoP (native mTLS) E2E tests") runs the e2e OoP suite with
+  `config/oop-*-tls.yaml`: `between_processes: native`, `client_auth: required` on every inter-process listener,
+  `tls.secure_profile` on, a PKI generated at test time (`testing/e2e/suites/oop/tls_pki.py`). The REST and gRPC
+  contract calls, edge routing and directory registration of the suite travel over mTLS; `test_tls.py` adds the
+  handshake refusals and their audit events, the probe listener, the internal listener and the edge 404, the
+  `https` endpoints in the directory, and a worker calling Flight Control's types-registry over the internal
+  listener (`api-contracts-consumer-oop publish-gts`, GTS publication).
+
+Not covered by [Confirmation](#confirmation): the authn-resolver remote role over the internal listener, since no
+remote authn-resolver client exists yet; a worker calls Flight Control only through the GTS publication job.
 
 ### Follow-up document changes
 
