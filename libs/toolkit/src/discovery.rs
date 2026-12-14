@@ -334,6 +334,27 @@ pub struct ConsumerRegistration {
 /// what it is built from.
 pub type WireFn = fn(&ClientHub, WireInput) -> anyhow::Result<WireOutcome>;
 
+/// Log that `owner_gear`'s non-empty `<config_path>.options` are ignored: the
+/// hub has no owning gear, so its one process-wide proxy for `contract` from
+/// `dep_gear` was already built from another consumer's options. Called by the
+/// `#[toolkit::consumes]` and `gts_publication` wire fns.
+#[doc(hidden)]
+pub fn warn_options_ignored_by_shared_proxy(
+    owner_gear: &str,
+    contract: &str,
+    dep_gear: &str,
+    config_path: &str,
+) {
+    tracing::warn!(
+        gear = owner_gear,
+        contract,
+        dep = dep_gear,
+        path = %format_args!("{config_path}.options"),
+        "the client options are ignored: the process-wide client for this contract was \
+         already built from another consumer's options"
+    );
+}
+
 /// What a [`WireFn`] builds its client from (contract-binding ADR-0004,
 /// amendment of 2026-12-13).
 ///

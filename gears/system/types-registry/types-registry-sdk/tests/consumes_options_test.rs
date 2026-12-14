@@ -459,6 +459,72 @@ async fn a_co_located_registry_still_validates_the_options() {
     );
 }
 
+/// Resolves nothing: the shared-proxy test only builds clients.
+struct NoEndpoint;
+
+#[async_trait]
+impl toolkit::discovery::EndpointResolver for NoEndpoint {
+    async fn resolve_endpoint(
+        &self,
+        _gear: &str,
+    ) -> Result<Option<String>, toolkit::discovery::ResolveError> {
+        Ok(None)
+    }
+}
+
+/// Run `owner`'s generated wire fns for the registry on `hub` with `options`.
+fn wire_directly(hub: &ClientHub, owner: &str, options: &Value) {
+    let path = format!("gears.{owner}.clients.consumes.types-registry");
+    let mut wired = 0;
+    for registration in toolkit::inventory::iter::<toolkit::discovery::ConsumerRegistration> {
+        if registration.owner_gear != owner || registration.dep_gear != "types-registry" {
+            continue;
+        }
+        let input = toolkit::discovery::WireInput::new(
+            Arc::new(NoEndpoint),
+            toolkit_contract::wiring::ClientTuning::default(),
+        )
+        .with_options(options.clone())
+        .with_config_path(path.clone());
+        (registration.wire)(hub, input).expect("valid options wire");
+        wired += 1;
+    }
+    assert_eq!(wired, 2, "{owner} consumes both contracts");
+}
+
+/// A hub without an owning gear keeps one process-wide proxy per contract: a
+/// second consumer reuses the first one's client, and a warning says its own
+/// non-empty options are ignored. Empty options are not warned about.
+#[test]
+fn a_shared_proxy_warns_that_a_later_consumers_options_are_ignored() {
+    let logs = Captured::default();
+    let writer = logs.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish(),
+    );
+    let hub = ClientHub::new();
+    assert!(hub.owner().is_none());
+    wire_directly(&hub, ALPHA, &json!({ "cache": { "max_entries": 1 } }));
+    wire_directly(&hub, BETA, &json!({ "cache": {} }));
+    wire_directly(&hub, BETA, &json!({ "cache": { "max_size_bytes": "1MB" } }));
+
+    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        logs.matches("the client options are ignored").count(),
+        2,
+        "one warning per contract, for the non-empty block only: {logs}"
+    );
+    assert!(
+        logs.contains("gears.beta-consumer.clients.consumes.types-registry.options"),
+        "{logs}"
+    );
+    assert!(!logs.contains("gears.alpha-consumer"), "{logs}");
+}
+
 /// Collects formatted log lines.
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);

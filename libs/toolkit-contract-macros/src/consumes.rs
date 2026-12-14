@@ -355,17 +355,19 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
             let __config_path = __config_path.unwrap_or_else(|| {
                 ::std::concat!("gears.", #owner_gear, ".clients.consumes.", #from).to_owned()
             });
+            let __client_options = ::toolkit::discovery::ClientOptions::new(
+                __options.as_ref(),
+                if __local {
+                    ::toolkit::discovery::Binding::Local
+                } else {
+                    ::toolkit::discovery::Binding::Remote
+                },
+                &__config_path,
+            )
+            .with_read_flag(&__options_read);
+            let __options_set = !__client_options.is_empty();
             let __options = <#resolving_client_path as ::toolkit::discovery::ConsumedClient>::parse_options(
-                &::toolkit::discovery::ClientOptions::new(
-                    __options.as_ref(),
-                    if __local {
-                        ::toolkit::discovery::Binding::Local
-                    } else {
-                        ::toolkit::discovery::Binding::Remote
-                    },
-                    &__config_path,
-                )
-                .with_read_flag(&__options_read),
+                &__client_options,
             )
             .map_err(|__e| {
                 ::anyhow::anyhow!(
@@ -383,7 +385,8 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
             // This view already holds a proxy for the contract. In a gear's view
             // that means a second `#[consumes]` of the same contract, which would
             // silently share the first one's provider and settings. In the
-            // process-wide hub (owner not a gear here) reuse it as before.
+            // process-wide hub (owner not a gear here) reuse it as before; this
+            // consumer's options then configure nothing, so say so.
             if __hub.has_remote_proxy::<dyn #contract_path>() {
                 if let ::std::option::Option::Some(__owner) = __hub.owner() {
                     return ::std::result::Result::Err(::anyhow::anyhow!(
@@ -393,6 +396,14 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
                         ::std::stringify!(#contract_path),
                         #from,
                     ));
+                }
+                if __options_set {
+                    ::toolkit::discovery::warn_options_ignored_by_shared_proxy(
+                        #owner_gear,
+                        ::std::stringify!(#contract_path),
+                        #from,
+                        &__config_path,
+                    );
                 }
                 return ::std::result::Result::Ok(#remote);
             }

@@ -842,9 +842,13 @@ gears:
   unread: one entry serves every contract of the dependency, so a client without a schema cannot
   tell another SDK's option from a typo. Validation is the job of the SDK that owns a schema; the
   Types Registry SDK is the first (`options.cache`). `wrap_local` is not implemented: a local
-  binding gets the provider's shared client, and an SDK whose options would matter there validates
-  them and warns that they are not applied. A per-consumer local slot in `ClientHub`, which
-  `wrap_local` needs, is a follow-up.
+  binding gets the shared client already registered for the contract (the co-located provider's
+  local client, or any other `ClientHub::register` registration, such as a remote
+  `clients.provides` wiring), and an SDK whose options would matter there validates them and warns
+  that they are not applied. A per-consumer local slot in `ClientHub`, which `wrap_local` needs,
+  is a follow-up. When the owner is not a registered gear, every consumer shares one
+  process-wide proxy: the first builds it, and a later consumer's non-empty `options` are logged
+  with a `warn!` as ignored.
 * `endpoint` is the static address of the transport in use for the dep, including a transport
   picked in config from `transports = [rest, grpc]`.
 * `grpc_endpoint` is deprecated, and a `warn!` names the entry when both keys are set. For a gRPC

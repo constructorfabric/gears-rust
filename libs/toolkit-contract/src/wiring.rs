@@ -248,7 +248,11 @@ where
 ///
 /// Must be an object; a bare `<dep>: "http://host"` string (the old shape) is
 /// rejected at parse time — use the `endpoint` field.
+///
+/// `#[non_exhaustive]`: outside this crate, get one by deserializing an entry
+/// or from [`Default`], then set the public fields.
 #[derive(Clone, Debug, Default, Deserialize)]
+#[non_exhaustive]
 pub struct ConsumerWiring {
     /// Static-endpoint override (ADR-0004 dev/test escape hatch): when set, the
     /// dep is wired to this fixed endpoint instead of being discovered. Rejected

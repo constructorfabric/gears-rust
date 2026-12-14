@@ -9,9 +9,12 @@
 //!
 //! - [`Binding::Remote`]: the wire fn builds the consumer's own resolving
 //!   client with [`ConsumedClient::build`] from the parsed options.
-//! - [`Binding::Local`]: a co-located provider won. The options are still
-//!   parsed, so a mistake fails in a single-process run too, but the consumer
-//!   gets the provider's shared local client. Wrapping that client per consumer
+//! - [`Binding::Local`]: a client for the contract is already registered in
+//!   the process, usually the co-located provider's local client, but also any
+//!   other shared registration (`ClientHub::register`, for example a remote
+//!   `clients.provides` wiring). The options are still parsed, so a mistake
+//!   fails in a single-process run too, but the consumer gets that shared
+//!   client. Wrapping that client per consumer
 //!   (`wrap_local`, #6106) is not implemented: an SDK whose options would
 //!   matter for a local binding should say so, for example with a `warn!`.
 //!
@@ -37,8 +40,10 @@ use crate::wiring::ClientTuning;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Binding {
-    /// The provider is in the process and registered its local client: the
-    /// consumer gets that shared client.
+    /// A client for the contract is registered in the process and shared by
+    /// every gear: usually the co-located provider's local client, but any
+    /// shared registration counts, also a REST client a remote
+    /// `clients.provides` wiring registered. The consumer gets that client.
     Local,
     /// The consumer gets its own resolving client for a provider elsewhere.
     Remote,

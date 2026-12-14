@@ -72,6 +72,28 @@ fn each_set_key_overrides_one_default() {
     );
 }
 
+/// `max_size_bytes` takes the provider's `local_client.cache` shapes: an
+/// integer byte count or a `ByteSize` string.
+#[test]
+fn max_size_bytes_takes_an_integer_or_a_size_string() {
+    for (value, bytes) in [
+        (json!(4096), 4096),
+        (json!("4096"), 4096),
+        (json!("256KB"), 256 * 1024),
+        (json!("64MB"), 64 * 1024 * 1024),
+        (json!("1 GiB"), 1024 * 1024 * 1024),
+    ] {
+        let settings = parse(Some(&json!({ "cache": { "max_size_bytes": value } })))
+            .unwrap_or_else(|e| panic!("{value}: {e}"));
+        assert_eq!(settings.max_size_bytes, bytes, "for {value}");
+    }
+    for bad in [json!("1TB"), json!("1.5MB"), json!("MB"), json!(-1)] {
+        let err = parse(Some(&json!({ "cache": { "max_size_bytes": bad } })))
+            .expect_err(&bad.to_string());
+        assert!(!err.is_empty(), "{bad}");
+    }
+}
+
 #[test]
 fn unknown_keys_and_wrong_types_are_rejected() {
     for (value, expected) in [

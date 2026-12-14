@@ -74,17 +74,20 @@ gears:
             cache:
               freshness_window: "10s"  # default 30s; "0s" revalidates every snapshot read
               max_entries: 2048        # default 16384; 0 disables snapshot retention
-              max_size_bytes: 33554432 # integer bytes; default 64 MiB
+              max_size_bytes: "32MB"   # or integer bytes; default 64 MiB
               max_identity_entries: 0  # default 16384
 ```
 
 Every key is optional and overrides one `CacheSettings` default
-(`TypesRegistryClientOptions`); both clients build their own cache from the block.
+(`TypesRegistryClientOptions`); both clients build their own cache from the block. The keys
+and value shapes are those of the registry's `local_client.cache`: `max_size_bytes` takes an
+integer byte count or a `ByteSize` string (`"256KB"`, `"64MB"`, `"1GiB"`; all units binary).
 Unknown keys and wrong types fail startup, naming the gear, the dependency and the path
 `gears.<gear>.clients.consumes.types-registry.options`. The block is validated also where
-the registry is linked, but not applied there: the consumer gets the registry's shared
-local client, whose cache `gears.types-registry.config.local_client.cache` configures, and
-a warning names the unapplied block.
+the registry is linked, but not applied there: the consumer gets the client already
+registered in the process, normally the registry's shared local client, whose cache
+`gears.types-registry.config.local_client.cache` configures, and a warning names the
+unapplied block.
 
 The `otel` feature adds trace propagation and RED client metrics to both clients.
 

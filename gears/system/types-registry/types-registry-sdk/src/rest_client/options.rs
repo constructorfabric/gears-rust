@@ -14,16 +14,20 @@
 //!             cache:
 //!               freshness_window: "10s"
 //!               max_entries: 2048
+//!               max_size_bytes: "32MB"
 //! ```
 //!
 //! Every key is optional and overrides one [`CacheSettings`] default; unknown
 //! keys and wrong types are boot errors. One block serves both clients
 //! (platform and tenant), and each of them builds its own cache from it.
 //!
-//! With a co-located registry the consumer gets the registry's shared local
-//! client, whose cache is configured on the provider
-//! (`gears.types-registry.config.local_client.cache`). The block is then
-//! still validated, not applied, and a warning names it.
+//! With a [`Binding::Local`] binding the consumer gets the client already
+//! registered in the process for the contract instead of building its own:
+//! the co-located registry's local client, whose cache is configured on the
+//! provider (`gears.types-registry.config.local_client.cache`), or a client
+//! another gear registered (a remote `clients.provides` wiring, a test
+//! double), configured where it is built. The block is then still validated,
+//! not applied, and a warning names it.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -39,6 +43,7 @@ use toolkit_contract::wiring::ClientTuning;
 use super::resolving::{
     PlatformTypesRegistryApiRestResolvingClient, TypesRegistryApiRestResolvingClient,
 };
+use crate::ByteSize;
 use crate::cache::CacheSettings;
 
 /// The `options` block of a consumer's `types-registry` client entry.
@@ -49,10 +54,9 @@ pub struct TypesRegistryClientOptions {
     pub cache: CacheOptions,
 }
 
-/// `options.cache`: overrides of [`CacheSettings`], key by key. The keys and
-/// their meaning are those of the provider's `local_client.cache`, except that
-/// `max_size_bytes` is a plain integer byte count here, not a size string
-/// such as `"64MB"`.
+/// `options.cache`: overrides of [`CacheSettings`], key by key. The keys, their
+/// meaning and their value shapes are those of the provider's
+/// `local_client.cache`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct CacheOptions {
@@ -60,8 +64,9 @@ pub struct CacheOptions {
     /// revalidates every snapshot read.
     #[serde(with = "toolkit_utils::humantime_serde::option")]
     pub freshness_window: Option<Duration>,
-    /// [`CacheSettings::max_size_bytes`], as an integer number of bytes.
-    pub max_size_bytes: Option<usize>,
+    /// [`CacheSettings::max_size_bytes`], as an integer number of bytes or a
+    /// [`ByteSize`] string such as `"64MB"`.
+    pub max_size_bytes: Option<ByteSize>,
     /// [`CacheSettings::max_entries`]; zero disables snapshot retention.
     pub max_entries: Option<usize>,
     /// [`CacheSettings::max_identity_entries`].
@@ -79,7 +84,10 @@ impl TypesRegistryClientOptions {
                 .cache
                 .freshness_window
                 .unwrap_or(defaults.freshness_window),
-            max_size_bytes: self.cache.max_size_bytes.unwrap_or(defaults.max_size_bytes),
+            max_size_bytes: self
+                .cache
+                .max_size_bytes
+                .map_or(defaults.max_size_bytes, ByteSize::bytes),
             max_entries: self.cache.max_entries.unwrap_or(defaults.max_entries),
             max_identity_entries: self
                 .cache
@@ -100,6 +108,11 @@ impl TypesRegistryClientOptions {
 /// The cache settings of `options`, warning when a local binding leaves a
 /// non-empty block unapplied: once per entry and process, although both
 /// clients parse the block.
+///
+/// `WARNED` is process-wide, not per runtime: a second runtime in the same
+/// process (another test of one test binary) that wires the same config path
+/// logs no warning. A test that asserts the warning uses a config path no
+/// other test of its binary wires locally.
 fn cache_settings(options: &ClientOptions<'_>) -> Result<CacheSettings, ClientOptionsError> {
     static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
     let parsed = TypesRegistryClientOptions::parse(options)?;
@@ -112,9 +125,11 @@ fn cache_settings(options: &ClientOptions<'_>) -> Result<CacheSettings, ClientOp
     {
         tracing::warn!(
             path = %format_args!("{}.options", options.config_path()),
-            "types-registry is co-located: the client options are valid but not applied; \
-             its local client's cache is configured by \
-             `gears.types-registry.config.local_client.cache`"
+            "the client options are valid but not applied: the consumer gets the \
+             types-registry client already registered in this process, not one built \
+             from these options; the co-located registry's local client is configured \
+             by `gears.types-registry.config.local_client.cache`, any other registered \
+             client where it is built"
         );
     }
     Ok(parsed.cache_settings())

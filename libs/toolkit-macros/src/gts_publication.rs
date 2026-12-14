@@ -270,17 +270,19 @@ pub fn expand(cfg: &GtsPublicationCfg, ident: &Ident, name: &LitStr) -> TokenStr
             let config_path = config_path.unwrap_or_else(|| {
                 ::std::format!("gears.{}.clients.consumes.{}", #name, #publisher::PROVIDER)
             });
+            let client_options = ::toolkit::discovery::ClientOptions::new(
+                options.as_ref(),
+                if local {
+                    ::toolkit::discovery::Binding::Local
+                } else {
+                    ::toolkit::discovery::Binding::Remote
+                },
+                &config_path,
+            )
+            .with_read_flag(&options_read);
+            let options_set = !client_options.is_empty();
             let options = <#publisher::ResolvingClient as ::toolkit::discovery::ConsumedClient>::parse_options(
-                &::toolkit::discovery::ClientOptions::new(
-                    options.as_ref(),
-                    if local {
-                        ::toolkit::discovery::Binding::Local
-                    } else {
-                        ::toolkit::discovery::Binding::Remote
-                    },
-                    &config_path,
-                )
-                .with_read_flag(&options_read),
+                &client_options,
             )
             .map_err(|e| {
                 ::anyhow::anyhow!(
@@ -295,6 +297,16 @@ pub fn expand(cfg: &GtsPublicationCfg, ident: &Ident, name: &LitStr) -> TokenStr
                 return ::core::result::Result::Ok(::toolkit::discovery::WireOutcome::Local);
             }
             if hub.has_remote_proxy::<#publisher::Registry>() {
+                // Without an owning gear the proxy is process-wide and was
+                // built from another consumer's options.
+                if options_set && hub.owner().is_none() {
+                    ::toolkit::discovery::warn_options_ignored_by_shared_proxy(
+                        #name,
+                        ::std::stringify!(#publisher::Registry),
+                        #publisher::PROVIDER,
+                        &config_path,
+                    );
+                }
                 return ::core::result::Result::Ok(::toolkit::discovery::WireOutcome::Remote);
             }
             let client = <#publisher::ResolvingClient as ::toolkit::discovery::ConsumedClient>::build(

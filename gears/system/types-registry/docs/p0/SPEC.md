@@ -1582,7 +1582,7 @@ gears:
 The four old `local_client.cache.{type_schemas,instances}.{capacity,ttl}` keys configure the legacy cache until T38. After removal, one release accepts and ignores them with a warning naming the new snapshot settings.
 
 Each published local client has its own snapshot budget. Remote resolving clients use SDK defaults above endpoint resolution (30 s, 64 MiB, 16 384 snapshots and 16 384 platform identities). Use `with_cache_settings` to override these limits or set both entry limits to zero to disable retention. For other clients use `CachedPlatformTypesRegistry::new` or `CachedTypesRegistry::new`.
-Under `#[toolkit::consumes]` each consumer sets them in `gears.<gear>.clients.consumes.types-registry.options.cache` (same key names, `max_size_bytes` as an integer byte count); see the SDK README. A co-located registry validates that block but serves its local client, configured here.
+Under `#[toolkit::consumes]` each consumer sets them in `gears.<gear>.clients.consumes.types-registry.options.cache` (same key names and value shapes, the `ByteSize` type shared with this block); see the SDK README. A co-located registry validates that block but serves its local client, configured here.
 Use `gears.<gear>.clients.provides` and `clients.consumes` for transport and static endpoints.
 
 `ctx.config_or_default()` makes absent config and `config: {}` equivalent to these
