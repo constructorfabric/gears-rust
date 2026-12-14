@@ -57,15 +57,20 @@ fi
 # docs/GEARS.md, and every PR based on that main went red).
 gone=$(git -c core.quotePath=false diff --cached --name-status -M --diff-filter=DR | awk -F '\t' '{print $2}')
 linkers=""
-# Candidates by text, not by parsing every .md: in the same directory the bare file name; elsewhere
-# "<parent dir>/<name>", which relative links from other directories contain.
-for g in $gone; do
-    case $g in */*) dir=${g%/*} ;; *) dir=. ;; esac
-    linkers="$linkers
-$(git -c core.quotePath=false grep --cached -l -F -e "${g##*/}" -- "$dir/*.md" 2>/dev/null || true)"
-    [ "$dir" = . ] || linkers="$linkers
-$(git -c core.quotePath=false grep --cached -l -F -e "${dir##*/}/${g##*/}" -- '*.md' 2>/dev/null || true)"
-done
+# Candidates by text, not by parsing every .md, in two git grep calls whatever the number of deleted files:
+# "<parent dir>/<name>", which relative links from other directories contain, anywhere; the bare name in
+# the .md files of the deleted files' own directories (a few extra matches only cost lychee time).
+if [ -n "$gone" ]; then
+    pats=$(printf '%s\n' "$gone" | awk -F/ 'NF > 1 { print $(NF-1) "/" $NF }' | sort -u)
+    names=$(printf '%s\n' "$gone" | awk -F/ '{ print $NF }' | sort -u)
+    set --
+    for d in $(printf '%s\n' "$gone" | awk -F/ '{ if (NF > 1) { sub("/[^/]*$", ""); print } else print "." }' | sort -u); do
+        set -- "$@" "$d/*.md"
+    done
+    linkers=$(printf '%s\n' "$names" | git -c core.quotePath=false grep --cached -l -F -f - -- "$@" 2>/dev/null || true)
+    [ -z "$pats" ] || linkers="$linkers
+$(printf '%s\n' "$pats" | git -c core.quotePath=false grep --cached -l -F -f - -- '*.md' 2>/dev/null || true)"
+fi
 md=""
 for f in $(printf '%s\n%s\n' "$(pick '\.md$')" "$linkers" | grep -v -e '^$' -e '^docs/web-docs/' | sort -u); do
     [ ! -f "$f" ] || md="$md
