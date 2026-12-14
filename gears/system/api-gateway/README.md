@@ -58,8 +58,15 @@ gears:
   attached yet with the same retryable `503` starting response as the edge.
 - Both listeners serve one router with one middleware stack, so an internal
   route has the same tenant and platform auth layers on either listener; a
-  client certificate is not a platform identity. A refused route is a 404
-  that passes the access log and metrics.
+  client certificate is not a platform identity. A refused route gets the
+  same answer as a path that matches no route (404, or `503` during
+  start-up), with or without credentials, so a listener does not reveal the
+  routes it refuses; the answer passes the access log and metrics. On the
+  edge this means that with `internal_routes_on_edge: false` an unknown path
+  is a 404 before authentication. With `gateway_proxy` enabled, unknown paths
+  on the edge still go through authentication to the proxy, so there an
+  unauthenticated caller can tell a refused route (404) from an unknown path
+  (401).
 - `trusted_proxy_hops` applies to the edge only: on the internal listener the
   client address (`ClientIp`, IP throttling keys) is the peer address, and
   forwarding headers are ignored.

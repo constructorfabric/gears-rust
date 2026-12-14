@@ -63,10 +63,10 @@ fn spec(method: Method, path: &str, exposed: bool, auth: toolkit::api::RouteAuth
 }
 
 fn surfaces(edge_serves_internal: bool) -> RouteSurfaces {
-    surfaces_at(edge_serves_internal, false)
+    surfaces_with(edge_serves_internal, false)
 }
 
-fn surfaces_at(edge_serves_internal: bool, startup: bool) -> RouteSurfaces {
+fn surfaces_with(edge_serves_internal: bool, proxy_fallback: bool) -> RouteSurfaces {
     use toolkit::api::RouteAuth::{Anonymous, Authenticated, Platform};
     let specs = [
         spec(Method::GET, "/a", false, Authenticated),
@@ -74,22 +74,14 @@ fn surfaces_at(edge_serves_internal: bool, startup: bool) -> RouteSurfaces {
         spec(Method::GET, "/b", true, Anonymous),
         spec(Method::POST, "/b", false, Authenticated),
     ];
-    RouteSurfaces::from_specs(&specs, edge_serves_internal, startup)
-}
-
-#[test]
-fn a_startup_router_lets_unmatched_internal_requests_reach_its_503() {
-    let s = surfaces_at(true, true);
-    assert!(
-        s.internal_serves(&Method::GET, None),
-        "unmatched: the 503 fallback"
-    );
-    assert!(s.internal_serves(&Method::GET, Some("/a")));
-    assert!(!s.internal_serves(&Method::GET, Some("/b")), "exposed");
-    assert!(
-        !s.internal_serves(&Method::GET, Some("/healthz")),
-        "a probe"
-    );
+    RouteSurfaces::from_specs(
+        &specs,
+        GatedRouter {
+            edge_serves_internal,
+            proxy_fallback,
+            refusal: not_found,
+        },
+    )
 }
 
 #[test]
@@ -140,9 +132,12 @@ fn the_edge_refuses_internal_routes_when_told_to() {
     );
     // A route with an exposed method keeps the 405 of an undeclared one.
     assert!(s.edge_serves(&Method::DELETE, Some("/b")));
-    // Gateway routes and the proxy fallback are not operations.
+    // Gateway routes are not operations.
     assert!(s.edge_serves(&Method::GET, Some("/docs")));
-    assert!(s.edge_serves(&Method::GET, None));
+    // A path that matches no route is refused as a refused route is, unless
+    // the reverse proxy answers it.
+    assert!(!s.edge_serves(&Method::GET, None));
+    assert!(surfaces_with(false, true).edge_serves(&Method::GET, None));
 }
 
 // ---------- configuration ----------
@@ -857,32 +852,26 @@ async fn the_internal_listener_answers_503_during_start_up() {
             (
                 response.status(),
                 response.headers().get("retry-after").cloned(),
+                response.headers().get("content-type").cloned(),
             )
         }
     };
 
-    // Probes only.
-    let (code, retry) = starting(PLATFORM_PATH).await;
+    // Probes only. A probe, which the internal listener does not serve, is
+    // answered as a route that is not attached yet.
+    let (code, retry, _) = starting(PLATFORM_PATH).await;
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
     assert!(retry.is_some(), "Retry-After");
-    assert_eq!(
-        starting("/healthz").await.0,
-        StatusCode::NOT_FOUND,
-        "no probe"
-    );
+    assert_eq!(starting("/healthz").await, starting(PLATFORM_PATH).await);
 
     // System routes attached, application routes not yet.
     gw.init(&ctx).await.unwrap();
     gw.rest_finalize_bootstrap(&ctx, base, Arc::clone(&health))
         .unwrap();
-    let (code, retry) = starting(TENANT_PATH).await;
+    let (code, retry, _) = starting(TENANT_PATH).await;
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
     assert!(retry.is_some(), "Retry-After");
-    assert_eq!(
-        starting("/healthz").await.0,
-        StatusCode::NOT_FOUND,
-        "no probe"
-    );
+    assert_eq!(starting("/healthz").await, starting(TENANT_PATH).await);
 
     gw.rest_shutdown_bootstrap().await.unwrap();
 }
@@ -1038,4 +1027,104 @@ async fn the_internal_listener_does_not_proxy() {
         StatusCode::OK
     );
     running.stop().await;
+}
+
+/// What a caller can compare between two responses: the status, the header
+/// names, the content type and the body, without the per-request `trace_id`
+/// and the request path in `instance`.
+async fn shape(
+    response: axum::response::Response,
+) -> (StatusCode, Vec<String>, Option<String>, serde_json::Value) {
+    let status = response.status();
+    let mut names: Vec<String> = response
+        .headers()
+        .keys()
+        .map(|name| name.as_str().to_owned())
+        .filter(|name| name != "content-length" && name != "date")
+        .collect();
+    names.sort();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .map(|v| v.to_str().unwrap().to_owned());
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        let mut body: serde_json::Value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into()));
+        if let Some(object) = body.as_object_mut() {
+            object.remove("trace_id");
+            object.remove("instance");
+        }
+        body
+    };
+    (status, names, content_type, body)
+}
+
+impl Running {
+    /// A request to the final router as it arrives on `listener`.
+    async fn on(
+        &self,
+        listener: Option<ListenerSurface>,
+        path: &str,
+        bearer: bool,
+    ) -> axum::response::Response {
+        let mut request = Request::builder().uri(path);
+        if bearer {
+            request = request.header("authorization", format!("Bearer {BEARER}"));
+        }
+        let mut request = request.body(Body::empty()).unwrap();
+        if let Some(listener) = listener {
+            request.extensions_mut().insert(listener);
+        }
+        self.edge.clone().oneshot(request).await.unwrap()
+    }
+}
+
+/// A refused route and a path that matches no route get the same answer, so
+/// a listener does not reveal the routes it refuses: on the edge with
+/// `internal_routes_on_edge: false` and on the internal listener, with and
+/// without `prefix_path`, with and without credentials.
+#[tokio::test]
+async fn a_refused_route_looks_like_an_unknown_path() {
+    for prefix in ["", "/cf"] {
+        let config = gateway_config(&json!({
+            "prefix_path": prefix,
+            "internal_routes_on_edge": false,
+        }));
+        let running = Running::start(config, None).await;
+        let at = |path: &str| format!("{prefix}{path}");
+        for (listener, refused) in [
+            (None, TENANT_PATH),
+            (None, PLATFORM_PATH),
+            (Some(ListenerSurface::Internal), EXPOSED_PATH),
+        ] {
+            for bearer in [true, false] {
+                let refused = shape(running.on(listener, &at(refused), bearer).await).await;
+                let unknown = shape(running.on(listener, &at("/fc/v1/nope"), bearer).await).await;
+                assert_eq!(
+                    refused.0,
+                    StatusCode::NOT_FOUND,
+                    "{prefix} {listener:?} {bearer}"
+                );
+                assert_eq!(refused, unknown, "{prefix} {listener:?} bearer {bearer}");
+            }
+        }
+        // The served routes still answer.
+        assert_eq!(
+            running.on(None, &at(EXPOSED_PATH), false).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            running
+                .on(Some(ListenerSurface::Internal), &at(TENANT_PATH), true)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        running.stop().await;
+    }
 }

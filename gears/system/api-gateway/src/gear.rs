@@ -43,7 +43,8 @@ use toolkit_security::{DynInternalAuthenticator, InternalAuthConfig, SecurityCon
 use toolkit_transport_grpc::InternalAuthInterceptor;
 
 use crate::internal_listener::{
-    InternalListenerSettings, InternalSocket, RouteSurfaces, route_surface_gate, serve_internal,
+    GatedRouter, InternalListenerSettings, InternalSocket, RouteSurfaces, route_surface_gate,
+    serve_internal,
 };
 use crate::middleware;
 use crate::router_cache::RouterCache;
@@ -238,6 +239,26 @@ impl ApiGateway {
     ///
     /// Auth matching is keyed on unprefixed `OperationBuilder` paths, so the caller must
     /// apply `router`'s middleware before this strips/adds the prefix via `nest()`.
+    /// With the internal listener configured, give `router` its own fallback
+    /// unless it has one: `nest` hands a path under `prefix_path` that matches
+    /// no route to the inner fallback only when it is explicit, and the route
+    /// gate must see that request to answer it as it answers a refused route.
+    /// Its response (404, or `503` starting) is the one the router gives
+    /// without the internal listener.
+    fn mount_unmatched_fallback(
+        router: Router,
+        config: &ApiGatewayConfig,
+        startup: bool,
+    ) -> Router {
+        if config.internal_bind_addr.is_none() {
+            router
+        } else if startup {
+            router.fallback(|| async { bootstrap::starting_response() })
+        } else {
+            router.fallback(|| async { crate::internal_listener::not_found() })
+        }
+    }
+
     fn apply_prefix(router: Router, prefix: &str) -> Router {
         if prefix.is_empty() {
             router
@@ -250,10 +271,10 @@ impl ApiGateway {
     /// gate (ADR-0013) over `router`: the internal listener serves only
     /// internal routes, and the edge refuses them with
     /// `internal_routes_on_edge: false`. Unchanged without the internal
-    /// listener. `startup` marks a start-up router, whose unmatched requests
-    /// reach its `503` starting response on the internal listener too. Apply
-    /// before [`apply_prefix`](Self::apply_prefix), so the gate sees the
-    /// declared route template.
+    /// listener. `startup` marks a start-up router, whose refusals are its
+    /// `503` starting response. Apply before
+    /// [`apply_prefix`](Self::apply_prefix), so the gate sees the declared
+    /// route template.
     fn gate_route_surfaces(
         &self,
         router: Router,
@@ -269,7 +290,18 @@ impl ApiGateway {
             .iter()
             .map(|entry| entry.value().clone())
             .collect();
-        let surfaces = RouteSurfaces::from_specs(&specs, config.internal_routes_on_edge, startup);
+        let surfaces = RouteSurfaces::from_specs(
+            &specs,
+            GatedRouter {
+                edge_serves_internal: config.internal_routes_on_edge,
+                proxy_fallback: config.gateway_proxy.enabled && !startup,
+                refusal: if startup {
+                    bootstrap::starting_response
+                } else {
+                    crate::internal_listener::not_found
+                },
+            },
+        );
         router.layer(from_fn_with_state(surfaces, route_surface_gate))
     }
 
@@ -853,6 +885,8 @@ impl ApiGateway {
         // default/fallback path too, for when `rest_finalize` produced no stored router.
         if config.gateway_proxy.enabled {
             router = self.mount_proxy_fallback(router)?;
+        } else {
+            router = Self::mount_unmatched_fallback(router, &config, false);
         }
 
         let (router, pruner) = self.apply_middleware_stack(router, authn_client, false)?;
@@ -1485,6 +1519,8 @@ impl ApiGateway {
         // same auth / tracing / error-mapping layers as native routes.
         if config.gateway_proxy.enabled && !bootstrap {
             router = self.mount_proxy_fallback(router)?;
+        } else {
+            router = Self::mount_unmatched_fallback(router, &config, bootstrap);
         }
 
         // Middleware on the main router before nesting (auth matching keyed on

@@ -251,7 +251,7 @@ therefore gains an optional second listener, the internal listener (`internal_bi
   visibility axis: a route is internal when its operation is not exposed (`OperationSpec::is_internal`), which
   covers every platform-plane route and every contract projection that keeps its default (not exposed). Both
   listeners serve one router with one middleware stack, and a gate answers 404 for the routes a listener does not
-  serve. During start-up a route that is not attached yet gets the same retryable `503` on both listeners. The
+  serve, the same answer it gives a path that matches no route. During start-up a route that is not attached yet gets the same retryable `503` on both listeners. The
   edge's `trusted_proxy_hops` does not apply to the internal listener: the client address there is the peer
   address.
 * Directory entries for those contracts advertise `internal_advertise_uri`, so workers that resolve through the

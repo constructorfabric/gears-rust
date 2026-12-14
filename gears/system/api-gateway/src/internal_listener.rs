@@ -18,9 +18,13 @@
 //! - The edge listener serves everything, as before, unless
 //!   `internal_routes_on_edge: false` (set by the secure installation
 //!   profile); it then answers 404 for internal routes.
-//! - During start-up, a request on the internal listener that matches no
-//!   route yet gets the router's retryable `503` starting response, as on the
-//!   edge; once the final router is published it gets 404.
+//! - A listener that refuses routes (the internal listener; the edge with
+//!   `internal_routes_on_edge: false`) answers a refused route and a path
+//!   that matches no route with the same response, from the gate: 404, or
+//!   during start-up the retryable `503` starting response the edge gives for
+//!   a route that is not attached yet. The router gets its own fallback so a
+//!   path under `prefix_path` reaches the gate too. On the edge with the
+//!   reverse proxy, unmatched requests still go to the proxy.
 //!
 //! The listener a request arrived on travels as the [`ListenerSurface`]
 //! request extension, inserted by the internal listener's service; a request
@@ -69,27 +73,39 @@ pub fn arrived_internal<B>(request: &axum::http::Request<B>) -> bool {
     request.extensions().get::<ListenerSurface>() == Some(&ListenerSurface::Internal)
 }
 
+/// The router a [`RouteSurfaces`] gate is layered on.
+#[derive(Debug, Clone, Copy)]
+pub struct GatedRouter {
+    /// Whether the edge keeps serving internal routes
+    /// (`internal_routes_on_edge`).
+    pub edge_serves_internal: bool,
+    /// The reverse-proxy fallback answers unmatched requests on the edge.
+    pub proxy_fallback: bool,
+    /// The response to a refused route: the one the router gives a path that
+    /// matches no route. [`not_found`] in the final router; in a start-up
+    /// router the retryable `503` starting response, so a worker retries
+    /// instead of taking a `404` for a route that is not attached yet.
+    pub refusal: fn() -> Response,
+}
+
+/// A bare 404, which the canonical error layer turns into a problem.
+pub fn not_found() -> Response {
+    StatusCode::NOT_FOUND.into_response()
+}
+
 /// Which listener serves which route; the state of [`route_surface_gate`].
 #[derive(Debug, Clone)]
 pub struct RouteSurfaces {
     /// Route template (unprefixed, as declared) → method → internal.
     routes: Arc<HashMap<String, HashMap<Method, bool>>>,
-    /// Whether the edge keeps serving internal routes
-    /// (`internal_routes_on_edge`).
-    edge_serves_internal: bool,
-    /// A start-up router (probes, then system routes): a request that matches
-    /// no route reaches the router's `503` starting response on the internal
-    /// listener too, so a worker retries instead of taking a `404` for a
-    /// route that is not attached yet.
-    startup: bool,
+    router: GatedRouter,
 }
 
 impl RouteSurfaces {
     /// Classify the operations of `specs`.
     pub fn from_specs<'a>(
         specs: impl IntoIterator<Item = &'a OperationSpec>,
-        edge_serves_internal: bool,
-        startup: bool,
+        gated: GatedRouter,
     ) -> Self {
         let mut routes: HashMap<String, HashMap<Method, bool>> = HashMap::new();
         for spec in specs {
@@ -100,8 +116,7 @@ impl RouteSurfaces {
         }
         Self {
             routes: Arc::new(routes),
-            edge_serves_internal,
-            startup,
+            router: gated,
         }
     }
 
@@ -118,26 +133,24 @@ impl RouteSurfaces {
     }
 
     /// Whether the internal listener serves `method` on `template`: an
-    /// internal operation only, and, in a start-up router, a request that
-    /// matches no route (answered `503` starting).
+    /// internal operation only. A request that matches no route is refused
+    /// too, so the gate answers it exactly as it answers a refused route.
     fn internal_serves(&self, method: &Method, template: Option<&str>) -> bool {
-        match template {
-            Some(template) => self.internal(method, template) == Some(true),
-            None => self.startup,
-        }
+        template.is_some_and(|template| self.internal(method, template) == Some(true))
     }
 
     /// Whether the edge listener serves `method` on `template`. With
     /// `internal_routes_on_edge: false` it refuses an internal operation, and
     /// any other method of a template whose operations are all internal, so a
-    /// 405 does not reveal the route.
+    /// 405 does not reveal the route; and a request that matches no route,
+    /// unless the reverse proxy answers those, so the gate answers it exactly
+    /// as it answers a refused route.
     fn edge_serves(&self, method: &Method, template: Option<&str>) -> bool {
-        if self.edge_serves_internal {
+        if self.router.edge_serves_internal {
             return true;
         }
         let Some(template) = template else {
-            // Not a declared route: a gateway route or the proxy fallback.
-            return true;
+            return self.router.proxy_fallback;
         };
         match self.internal(method, template) {
             Some(internal) => !internal,
@@ -149,10 +162,11 @@ impl RouteSurfaces {
     }
 }
 
-/// Answer 404 for a route the listener the request arrived on does not
-/// serve; see the module docs. Layered on the routed router inside the
-/// access log and metrics layers, before the `prefix_path` nesting, so the
-/// matched route is the declared template.
+/// Refuse a route the listener the request arrived on does not serve, with
+/// the response it gives a path that matches no route: 404, or `503`
+/// starting in a start-up router. See the module docs. Layered on the routed
+/// router inside the access log and metrics layers, before the `prefix_path`
+/// nesting, so the matched route is the declared template.
 pub async fn route_surface_gate(
     State(surfaces): State<RouteSurfaces>,
     request: Request,
@@ -178,7 +192,7 @@ pub async fn route_surface_gate(
         listener = if internal { "internal" } else { "edge" },
         "route not served on this listener"
     );
-    StatusCode::NOT_FOUND.into_response()
+    (surfaces.router.refusal)()
 }
 
 /// The internal listener's settings, resolved and checked at `init`.
