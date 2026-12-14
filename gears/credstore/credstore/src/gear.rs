@@ -29,11 +29,14 @@ use crate::infra::storage::repo_impl::SecretRepoImpl;
 use crate::infra::tenant_resolver::TenantResolverDir;
 use crate::infra::types_registry::GtsSecretTypeResolver;
 
-// `deps = [credstore]` ensures consumers such as `oagw` find its client during `init`.
+// Consumers such as `oagw` find this gear's client during `init` because they name
+// `credstore` in their own `after` or `deps`; this gear declares no ordering on them.
+// `types-registry` is a `system` gear and always starts first; `after` orders this
+// gear behind the tenant resolver.
 #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::gear(
     name = "credstore",
-    deps = [tenant_resolver, types_registry],
+    after = ["tenant-resolver"],
     capabilities = [db, rest, stateful],
     lifecycle(entry = "serve", stop_timeout = "30s", await_ready)
 )]
@@ -133,7 +136,7 @@ impl Gear for CredStoreGear {
 
         // Fail-closed: without the types-registry client no secret type can
         // be resolved, so credstore must not come up (types-registry is a
-        // hard `deps` and initializes first).
+        // `system` gear and initializes first).
         let registry = ctx
             .client_hub()
             .get::<dyn TypesRegistryClient>()

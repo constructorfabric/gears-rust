@@ -39,12 +39,13 @@ use crate::infra::storage::repo_impl::SecretRepoImpl;
 use crate::infra::tenant_resolver::TenantResolverDir;
 use crate::infra::types_registry::GtsSecretTypeResolver;
 
-// `deps = [credstore-v2]` ensures consumers such as `oagw` find its client during `init`.
+// Consumers such as `oagw` find this gear's client during `init` because they name
+// `credstore-v2` in their own `after` or `deps`; this gear declares no ordering on them.
 #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "credstore-v2",
-    deps = [tenant_resolver],
+    after = ["tenant-resolver"],
     gts_publication(crates = [crate, credstore_sdk]),
     capabilities = [db, rest, stateful],
     lifecycle(entry = "serve", stop_timeout = "30s", await_ready)
@@ -138,7 +139,7 @@ impl Gear for CredStoreGear {
         info!("types-registry client resolved from client hub; secret-type resolver wired");
 
         // Audit (`cpt-cf-credstore-nfr-audit`): the event broker is a
-        // non-blocking dependency. It is deliberately NOT in `deps` and its
+        // non-blocking dependency. It is deliberately NOT in `after` and its
         // client is resolved per event, so credstore starts and works with
         // the broker absent; every dropped event is counted instead. The
         // audit topic and event type are published with the other

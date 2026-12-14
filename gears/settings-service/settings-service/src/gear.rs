@@ -47,9 +47,9 @@ use crate::log_text::LogSafe;
 /// Holds what initialization resolves, so later phases can hang services off it
 /// without changing the startup contract.
 ///
-/// `deps` names only the gears whose clients this service resolves during its
-/// **own** init — the types registry and the credential store —
-/// because a `deps` entry is an ordering claim that a gear
+/// `after` names only the gear whose client this service resolves during its
+/// **own** init — the credential store (the types registry is a `system` gear
+/// and always starts first) — because an ordering edge is a claim that a gear
 /// reading settings during *its* init could turn into an unsortable cycle
 /// (DESIGN.md §4.9). Everything else is consumed: the authorization resolver is
 /// declared below and wired by the runtime right before init (a remote proxy
@@ -69,7 +69,7 @@ pub type ConcreteResolver = crate::domain::resolution::ValueResolver<
 #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::gear(
     name = "settings-service",
-    deps = [types_registry, credstore],
+    after = ["credstore"],
     capabilities = [db, rest, stateful],
     lifecycle(entry = "serve", stop_timeout = "30s", await_ready),
     gts_publication(crates = [crate, settings_service_sdk])
@@ -953,7 +953,8 @@ impl Gear for SettingsService {
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
 
         // @cpt-begin:cpt-cf-settings-service-algo-gear-foundation-gear-init:p1:inst-gf-init-6
-        // The client called during our own init, and therefore a `deps` entry:
+        // The client called during our own init, and therefore a start-up
+        // ordering claim (`types-registry` is a `system` gear, so it starts first):
         // the type validator and the setting-type registrar built below call the
         // registry, so it must already be up. The gear's own GTS declarations are
         // not part of that: the runtime publishes them before any `init`. A
@@ -1097,7 +1098,7 @@ impl Gear for SettingsService {
                 ctx.client_hub(),
                 &config.step_up,
             )?);
-        // `credstore` is in `deps`, so its client is available here.
+        // `credstore` is in `after`, so its client is available here.
         let credstore = ctx
             .client_hub()
             .get::<dyn credstore_sdk::CredStoreClientV1>()
