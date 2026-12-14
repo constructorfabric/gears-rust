@@ -109,20 +109,22 @@ missing_link_targets() {
     mlt_root=$(git rev-parse --show-toplevel)
     case $mlt_root in /*) mlt_pre="file://$mlt_root/" ;; *) mlt_pre="file:///$mlt_root/" ;; esac  # Git Bash: C:/...
     mlt_subs=$(git ls-files -s | awk '$1 == 160000 {print $4}')
-    mlt_paths=$(cat)
+    mlt_list=$(mktemp) || return 0
+    cat > "$mlt_list"
+    # One process per .md file and one awk at the end, nothing per link: a doc can have hundreds.
     for mlt_f in "$@"; do
-        for mlt_u in $(lychee --dump --offline --no-progress --config lychee.toml "$mlt_f" 2>/dev/null); do
-            case $mlt_u in "$mlt_pre"*) ;; *) continue ;; esac
-            mlt_p=${mlt_u#"$mlt_pre"}; mlt_p=${mlt_p%%#*}; mlt_p=$(printf '%s' "$mlt_p" | sed 's/%20/ /g')
-            [ -e "$mlt_p" ] || continue  # missing altogether: lychee reports it
-            mlt_sub=""
-            for mlt_s in $mlt_subs; do case $mlt_p in "$mlt_s" | "$mlt_s"/*) mlt_sub=1 ;; esac; done
-            [ -z "$mlt_sub" ] || continue
-            # a file in the list, or a directory with one (awk reads to the end: no SIGPIPE noise from printf)
-            printf '%s\n' "$mlt_paths" | awk -v p="$mlt_p" '$0 == p || index($0, p "/") == 1 { f = 1 } END { exit !f }' ||
-                echo "$mlt_f: $mlt_p"
-        done
-    done
+        lychee --dump --offline --no-progress --config lychee.toml "$mlt_f" 2>/dev/null |
+            awk -v pre="$mlt_pre" -v f="$mlt_f" 'index($0, pre) == 1 {
+                p = substr($0, length(pre) + 1); sub(/#.*/, "", p); gsub(/%20/, " ", p); print f "\t" p }'
+    done | while IFS='	' read -r mlt_f mlt_p; do
+        [ -e "$mlt_p" ] || continue  # missing altogether: lychee reports it
+        for mlt_s in $mlt_subs; do case $mlt_p in "$mlt_s" | "$mlt_s"/*) continue 2 ;; esac; done
+        printf '%s\t%s\n' "$mlt_f" "$mlt_p"
+    done | awk -F '\t' '
+        # the list: every path and each of its parent directories
+        NR == FNR { t[$0] = 1; n = split($0, a, "/"); d = a[1]; for (i = 2; i <= n; i++) { t[d] = 1; d = d "/" a[i] }; next }
+        !(($2 in t) || (($2 "/") in t) || seen[$0]++) { print $1 ": " $2 }' "$mlt_list" -
+    rm -f "$mlt_list"
 }
 
 # step <check>: announces a check; follow with `cmd || fail <check> <fix hint>`.

@@ -510,12 +510,14 @@ assert "pre-commit: unstaged forbidden word ignored" test "$rc" = 0
 
 # ---- lib.sh: need(), opt-out, PATH fallback ----
 mkrepo lb
+HOOK_CMD=commit  # read by lib.sh's fail()
 # lib_run <function>: runs the function in $r with lib.sh sourced; output in $T/out, status in $rc.
 lib_run() {
     rc=0
-    (cd "$r" && HOOK_CMD=commit && . .githooks/lib.sh && "$1") > "$T/out" 2>&1 || rc=$?
+    (cd "$r" && . .githooks/lib.sh && "$1") > "$T/out" 2>&1 || rc=$?
 }
 # need_case <check> [<tool>]: calls need and prints its status and the hook's failed flag.
+# shellcheck disable=SC2031 # $failed is set by the lib.sh sourced in lib_run's subshell, where this runs
 need_case() { n_rc=0; need "$@" || n_rc=$?; echo "rc=$n_rc failed=$failed"; }
 t_missing() { need_case x no-such-tool-1; }
 t_present() { need_case x sh; }
