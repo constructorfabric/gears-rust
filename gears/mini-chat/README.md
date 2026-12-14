@@ -55,14 +55,20 @@ Config file: **`config/mini-chat.yaml`**
 
 #### Setting up Azure OpenAI credentials
 
-Export two environment variables before starting the server:
+Export the host before starting the server, then write the API key through the credstore API (the static credstore plugin keeps values in memory and takes none from configuration, so repeat the write after every restart):
 
 ```bash
-export AZURE_OPENAI_API_KEY="<your-api-key>"
 export AZURE_OPENAI_API_HOST="<your-resource>.openai.azure.com"
 ```
 
-The config references these via `${AZURE_OPENAI_API_KEY}` and `${AZURE_OPENAI_API_HOST}` — no need to edit the YAML for basic setup.
+```bash
+read -s -p 'azure key: ' KEY && printf '{"type":"gts.cf.core.credstore.credential.v1~cf.core.credstore.generic.v1~","sharing":"tenant","secret":"%s"}' "$KEY" \
+  | curl -X PUT http://127.0.0.1:8087/credstore/v1/credentials/azure-openai-key \
+      -H 'Authorization: Bearer dev' -H 'content-type: application/json' \
+      -H 'If-None-Match: *' -d @-
+```
+
+The config references the host via `${AZURE_OPENAI_API_HOST}` and the key by the credential name `azure-openai-key` (`secret_ref`), so there is no need to edit the YAML for basic setup. When the `PUT` answers `409` (the record is left from an earlier run), send `If-Match: *` instead of `If-None-Match: *`.
 
 #### Per-tenant provider overrides (optional)
 
