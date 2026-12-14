@@ -64,6 +64,25 @@ impl ResolvingClient {
     }
 }
 
+impl toolkit::discovery::ConsumedClient for ResolvingClient {
+    type Options = toolkit::discovery::NoClientOptions;
+
+    fn parse_options(
+        options: &toolkit::discovery::ClientOptions<'_>,
+    ) -> Result<Self::Options, toolkit::discovery::ClientOptionsError> {
+        toolkit::discovery::NoClientOptions::accept(options)
+    }
+
+    fn build(
+        resolver: Arc<dyn toolkit::discovery::EndpointResolver>,
+        provider: &'static str,
+        tuning: toolkit::contract_support::wiring::ClientTuning,
+        _options: Self::Options,
+    ) -> Self {
+        Self::new(resolver, provider, tuning)
+    }
+}
+
 #[async_trait::async_trait]
 impl FakeRegistryApi for ResolvingClient {
     async fn register(

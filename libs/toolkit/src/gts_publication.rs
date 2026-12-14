@@ -37,7 +37,7 @@
 //! ```ignore
 //! pub type Registry = dyn SomeRegistryApi;          // client-hub key
 //! pub const PROVIDER: &str = "provider-gear";       // directory name
-//! pub use some::ResolvingClient;                    // ::new(resolver, PROVIDER, tuning)
+//! pub use some::ResolvingClient;                    // impl toolkit::discovery::ConsumedClient
 //! pub struct Publication<'a> { /* ... */ }
 //! impl<'a> Publication<'a> {
 //!     pub fn from_manifest(

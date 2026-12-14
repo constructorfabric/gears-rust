@@ -1073,6 +1073,31 @@ fn generate_resolving_client_struct(
                 Self { __inner: ::std::sync::Arc::new(__inner) }
             }
         }
+
+        /// What `#[toolkit::consumes]` registers: no client options of its
+        /// own, so the entry's `options` block is accepted and not read.
+        #[cfg(feature = "grpc-client")]
+        impl #support::runtime::client_options::ConsumedClient for #resolving_ident {
+            type Options = #support::runtime::client_options::NoClientOptions;
+
+            fn parse_options(
+                options: &#support::runtime::client_options::ClientOptions<'_>,
+            ) -> ::std::result::Result<
+                Self::Options,
+                #support::runtime::client_options::ClientOptionsError,
+            > {
+                #support::runtime::client_options::NoClientOptions::accept(options)
+            }
+
+            fn build(
+                resolver: ::std::sync::Arc<dyn #support::runtime::resolving::EndpointResolver>,
+                from_gear: &'static str,
+                tuning: #support::wiring::ClientTuning,
+                _options: Self::Options,
+            ) -> Self {
+                Self::new(resolver, from_gear, tuning)
+            }
+        }
     }
 }
 

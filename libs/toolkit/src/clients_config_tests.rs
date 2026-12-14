@@ -155,6 +155,52 @@ fn nested_settings_reject_unknown_keys() {
 }
 
 #[test]
+fn a_consumes_entry_keeps_its_options_unparsed() {
+    let gear = clients(&json!({
+        "defaults": { "timeout": "5s" },
+        "consumes": { "billing": { "options": { "cache": { "max_entries": 8, "anything": [1] } } } }
+    }));
+    let wiring = consumer_wiring(&gear, "orders", "billing")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        wiring.options,
+        Some(json!({ "cache": { "max_entries": 8, "anything": [1] } })),
+        "the SDK, not the reader, checks the block"
+    );
+    assert_eq!(wiring.tuning.timeout, Some(Duration::from_secs(5)));
+
+    let none = consumer_wiring(&gear, "orders", "shipping")
+        .unwrap()
+        .unwrap();
+    assert_eq!(none.options, None, "defaults carry no options");
+}
+
+#[test]
+fn options_are_rejected_outside_a_consumes_entry() {
+    let err = error(consumer_wiring(
+        &clients(&json!({ "defaults": { "options": {} } })),
+        "orders",
+        "billing",
+    ));
+    assert!(
+        err.contains("gears.orders.clients.defaults.options: unknown key"),
+        "{err}"
+    );
+    let err = error(provided_wiring(
+        &clients(
+            &json!({ "provides": { "payment_api": { "transport": "rest", "endpoint": "http://p:1", "options": {} } } }),
+        ),
+        "orders",
+        "payment_api",
+    ));
+    assert!(
+        err.contains("gears.orders.clients.provides.payment_api.options: unknown key"),
+        "{err}"
+    );
+}
+
+#[test]
 fn an_endpoint_or_transport_in_defaults_is_rejected() {
     for key in ["endpoint", "grpc_endpoint", "transport"] {
         let gear = clients(&json!({ "defaults": { key: "http://x:1" } }));

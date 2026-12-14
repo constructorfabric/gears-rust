@@ -237,6 +237,7 @@ where
 ///       max_concurrent_requests: 256
 ///       # endpoint: "http://..."        # optional; omit to keep discovery
 ///       # grpc_endpoint: "http://..."   # optional; for gRPC clients of this dep
+///       # options: { ... }              # optional; schema owned by the contract's SDK
 /// ```
 ///
 /// Unlike [`ClientWiring`] there is **no** `transport` tag: the transport is
@@ -259,6 +260,12 @@ pub struct ConsumerWiring {
     /// gRPC). Validated like `endpoint`.
     #[serde(default, deserialize_with = "deserialize_optional_endpoint")]
     pub grpc_endpoint: Option<String>,
+    /// Client options (`clients.consumes.<dep>.options`): owned by the SDK of
+    /// the consumed contract, which parses and validates them
+    /// (`runtime::client_options::ConsumedClient`, feature `runtime-client`).
+    /// Kept unparsed here; `None` when the entry has no `options`.
+    #[serde(default)]
+    pub options: Option<serde_json::Value>,
     /// Client tuning, flattened into the same map as `endpoint`.
     #[serde(default, flatten)]
     pub tuning: ClientTuning,
@@ -414,5 +421,25 @@ mod tests {
                 .expect("omitted endpoint keeps discovery");
         assert_eq!(no_endpoint.endpoint, None);
         assert_eq!(no_endpoint.tuning.max_concurrent_requests, Some(1));
+    }
+
+    /// `options` is kept as an unparsed block next to the flattened tuning; it
+    /// is not mistaken for a tuning key, and an entry without it has none.
+    #[test]
+    fn consumer_wiring_keeps_options_unparsed() {
+        let wiring: ConsumerWiring = serde_json::from_value(serde_json::json!({
+            "timeout": "2s",
+            "options": { "cache": { "max_entries": 8 } }
+        }))
+        .expect("options next to tuning must parse");
+        assert_eq!(
+            wiring.options,
+            Some(serde_json::json!({ "cache": { "max_entries": 8 } }))
+        );
+        assert_eq!(wiring.tuning.timeout, Some(Duration::from_secs(2)));
+
+        let none: ConsumerWiring =
+            serde_json::from_value(serde_json::json!({ "timeout": "2s" })).expect("no options");
+        assert_eq!(none.options, None);
     }
 }

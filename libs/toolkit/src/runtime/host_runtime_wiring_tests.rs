@@ -35,6 +35,8 @@ pub(super) struct Journal {
     entries: Mutex<Vec<String>>,
     /// Config paths the wire fn received.
     config_paths: Mutex<Vec<Option<String>>>,
+    /// Client options the wire fn received.
+    options: Mutex<Vec<Option<serde_json::Value>>>,
 }
 
 impl Journal {
@@ -97,6 +99,7 @@ impl Widget for RemoteWidget {
 pub(super) fn wire_widget(hub: &ClientHub, input: WireInput) -> anyhow::Result<WireOutcome> {
     let journal = hub.get::<Journal>()?;
     journal.config_paths.lock().push(input.config_path);
+    journal.options.lock().push(input.options);
     let owner = hub.owner().unwrap_or("sdk").to_owned();
     if hub.try_get_local::<dyn Widget>().is_some() {
         journal.push(format!("wire:{owner}:local"));
@@ -419,6 +422,46 @@ async fn a_co_located_provider_is_local_in_its_consumers_init() {
         [Some("gears.consumer.clients.consumes.provider".to_owned())],
         "the wire fn gets the entry's config path"
     );
+}
+
+/// The entry's `options` reach the wire fn unparsed, for a local binding as
+/// for a remote one; an entry without them passes none (#6106).
+#[tokio::test]
+async fn the_wire_fn_gets_the_entrys_options_for_either_binding() {
+    let options = serde_json::json!({ "cache": { "max_entries": 8 } });
+    let cfg = || {
+        config(serde_json::json!({
+            "consumer": { "clients": { "consumes": {
+                "provider": { "options": options },
+                "remote": { "timeout": "1s" },
+            } } }
+        }))
+    };
+
+    let gears = [
+        Spec::app("consumer").consumer(),
+        Spec::app("provider").provider(),
+    ];
+    let (journal, _) = start(&gears, vec![&CONSUMER_OF_PROVIDER], cfg()).await;
+    assert!(
+        journal.has("wire:consumer:local"),
+        "{:?}",
+        journal.entries()
+    );
+    assert_eq!(*journal.options.lock(), [Some(options.clone())]);
+
+    let (journal, _) = start(
+        &[Spec::app("consumer").consumer()],
+        vec![&CONSUMER_OF_REMOTE],
+        cfg(),
+    )
+    .await;
+    assert!(
+        journal.has("wire:consumer:remote"),
+        "{:?}",
+        journal.entries()
+    );
+    assert_eq!(*journal.options.lock(), [None], "the entry sets no options");
 }
 
 /// The same in the system group.

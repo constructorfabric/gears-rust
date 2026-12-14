@@ -41,7 +41,8 @@ The uncached `TypesRegistryApiRestClient` uses the same read models, projections
 
 `#[toolkit::consumes]` uses `PlatformTypesRegistryApiRestResolvingClient` and `TypesRegistryApiRestResolvingClient`. Cache hits skip directory lookup and HTTP.
 Forwarded calls resolve the current endpoint or return `ServiceUnavailable`.
-`new` uses SDK defaults. Use `with_cache_settings` to override them.
+`new` uses SDK defaults. Use `with_cache_settings` to override them, or, under
+`#[toolkit::consumes]`, the consumer's client options (below).
 Set both entry limits to zero to disable retention. The
 `rest-server` feature supplies `platform_types_registry_api_rest_http_binding` and
 `types_registry_api_rest_http_binding`, the descriptors `#[toolkit::provides]` validates
@@ -59,6 +60,31 @@ without the registry in its process declares, beside `#[toolkit::gear]`:
 with this SDK's `rest-client` feature. Where the registry is linked, its local clients win;
 elsewhere the resolving clients are wired right before the consumer's `init` and resolve the
 registry per call, so a remote consumer must not call the registry from its own `init()`.
+
+Each consumer configures the cache of its own resolving clients in its client entry:
+
+```yaml
+gears:
+  my-gear:
+    clients:
+      consumes:
+        types-registry:
+          timeout: "5s"                # transport tuning
+          options:
+            cache:
+              freshness_window: "10s"  # default 30s; "0s" revalidates every snapshot read
+              max_entries: 2048        # default 16384; 0 disables snapshot retention
+              max_size_bytes: 33554432 # default 64 MiB
+              max_identity_entries: 0  # default 16384
+```
+
+Every key is optional and overrides one `CacheSettings` default
+(`TypesRegistryClientOptions`); both clients build their own cache from the block.
+Unknown keys and wrong types fail startup, naming the gear, the dependency and the path
+`gears.<gear>.clients.consumes.types-registry.options`. The block is validated also where
+the registry is linked, but not applied there: the consumer gets the registry's shared
+local client, whose cache `gears.types-registry.config.local_client.cache` configures, and
+a warning names the unapplied block.
 
 The `otel` feature adds trace propagation and RED client metrics to both clients.
 

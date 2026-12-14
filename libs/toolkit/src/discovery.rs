@@ -22,6 +22,9 @@ use crate::client_hub::ClientHub;
 /// Re-export so the `#[toolkit::consumes]`-generated wire fn can name the
 /// resolver type as `toolkit::discovery::EndpointResolver` without the consuming
 /// gear crate needing a direct `toolkit-contract` dependency.
+pub use toolkit_contract::runtime::client_options::{
+    Binding, ClientOptions, ClientOptionsError, ConsumedClient, NoClientOptions,
+};
 pub use toolkit_contract::runtime::resolving::{EndpointResolver, ResolveError, ResolveTarget};
 
 /// Adapts the service [`DirectoryClient`] into the contract-layer
@@ -347,8 +350,10 @@ pub struct WireInput {
     /// carrying the process's platform-plane credential source.
     pub tuning: toolkit_contract::wiring::ClientTuning,
     /// The SDK-owned client options of the entry
-    /// (`clients.consumes.<dep>.options`), unparsed; the SDK validates them.
-    /// The runtime does not load this key yet (#6106), so it is `None`.
+    /// (`clients.consumes.<dep>.options`), unparsed; `None` when the entry
+    /// has none. A `#[toolkit::consumes]` wire fn hands them to the resolving
+    /// client's [`ConsumedClient`] impl, which parses and validates them for
+    /// either binding.
     pub options: Option<serde_json::Value>,
     /// Config path of the consumer's entry,
     /// `gears.<owner>.clients.consumes.<dep>`, for error messages. `None` when

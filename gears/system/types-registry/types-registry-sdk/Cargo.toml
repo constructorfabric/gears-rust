@@ -24,7 +24,7 @@ default = []
 # In-memory clients and fixtures for consumer tests.
 test-util = ["dep:toolkit"]
 # Both REST clients and their private wire DTOs.
-rest-client = ["dep:serde", "dep:toolkit-http", "dep:bytes", "dep:secrecy", "toolkit-contract/rest-client"]
+rest-client = ["dep:serde", "dep:toolkit-http", "dep:bytes", "dep:secrecy", "dep:toolkit-utils", "toolkit-contract/rest-client"]
 # The HTTP binding descriptors `#[toolkit::provides(transports = [.., rest])]` validates.
 rest-server = []
 # W3C trace propagation and RED client metrics on the REST client, as a generated one has.
@@ -34,6 +34,11 @@ otel = ["rest-client", "toolkit-contract/otel"]
 [[test]]
 name = "consumes_remote_test"
 required-features = ["rest-client"]
+
+# Client options of `#[toolkit::consumes]`; a co-located registry from `test-util`.
+[[test]]
+name = "consumes_options_test"
+required-features = ["rest-client", "test-util"]
 
 [dependencies]
 # API errors and client-side validation.
@@ -72,6 +77,8 @@ serde = { workspace = true, optional = true }
 toolkit-http = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 secrecy = { workspace = true, optional = true }
+# Durations in the client options `#[toolkit::consumes]` passes (`rest-client`).
+toolkit-utils = { workspace = true, features = ["humantime-serde"], optional = true }
 
 # Test doubles only (`test-util`).
 toolkit = { workspace = true, optional = true }

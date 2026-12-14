@@ -61,9 +61,9 @@ pub use rest_binding::{
 };
 #[cfg(feature = "rest-client")]
 pub use rest_client::{
-    PLATFORM_BASE_PATH, PlatformTypesRegistryApiRestClient,
+    CacheOptions, PLATFORM_BASE_PATH, PlatformTypesRegistryApiRestClient,
     PlatformTypesRegistryApiRestResolvingClient, TENANT_BASE_PATH, TypesRegistryApiRestClient,
-    TypesRegistryApiRestResolvingClient,
+    TypesRegistryApiRestResolvingClient, TypesRegistryClientOptions,
 };
 
 // Legacy API and model re-exports.

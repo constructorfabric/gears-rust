@@ -877,18 +877,20 @@ impl HostRuntime {
             // Read the consumer's `clients.consumes.<dep>` entry (if any) and
             // split it into the optional static-endpoint overrides and the
             // per-deployment `ClientTuning` (timeout/retry/pool/breaker).
-            let (rest_override, grpc_override, mut tuning) =
+            let (rest_override, grpc_override, options, mut tuning) =
                 match read_consumer_wiring(self.gears_cfg.as_ref(), reg.owner_gear, reg.dep_gear)
                     .map_err(|source| RegistryError::ProxyWiring {
                         gear: reg.owner_gear,
                         source,
                     })? {
-                    Some(wiring) => {
+                    Some(mut wiring) => {
                         let grpc = wiring.grpc_endpoint.clone();
+                        let options = wiring.options.take();
                         let (endpoint, tuning) = wiring.into_parts();
-                        (endpoint, grpc, tuning)
+                        (endpoint, grpc, options, tuning)
                     }
                     None => (
+                        None,
                         None,
                         None,
                         toolkit_contract::wiring::ClientTuning::default(),
@@ -937,9 +939,16 @@ impl HostRuntime {
             } else {
                 Arc::clone(&self.client_hub)
             };
-            let input = crate::discovery::WireInput::new(reg_resolver, tuning).with_config_path(
-                format!("gears.{}.clients.consumes.{}", reg.owner_gear, reg.dep_gear),
-            );
+            // The SDK-owned `options` go to the wire fn unparsed, for every
+            // binding: the SDK validates them also when a local provider wins.
+            let mut input = crate::discovery::WireInput::new(reg_resolver, tuning)
+                .with_config_path(format!(
+                    "gears.{}.clients.consumes.{}",
+                    reg.owner_gear, reg.dep_gear
+                ));
+            if let Some(options) = options {
+                input = input.with_options(options);
+            }
             let outcome = (reg.wire)(&hub, input).map_err(|source| RegistryError::ProxyWiring {
                 gear: reg.owner_gear,
                 source,
