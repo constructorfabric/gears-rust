@@ -16,13 +16,16 @@
 //! `x-secctx-bin` value (`attach_secctx`) is unsigned and carries no bearer, so
 //! the provider must not act on it, whoever sends it.
 //!
-//! `required` is the hub default and the only mode it accepts off loopback,
-//! unless `allow_unauthenticated_tcp` is set (development only, never
-//! production). `permissive` is the mode a loopback hub serving tenant-plane
+//! `required` is the hub default. With `internal_auth` set, it is the only
+//! mode the hub accepts off loopback, unless `allow_unauthenticated_tcp` is set
+//! (development only, never production). `permissive` is the mode a loopback hub serving tenant-plane
 //! services runs today (`config/oop-api-contracts.yaml`).
 //!
 //! `hub_layer` mirrors grpc-hub's private `assemble_auth_layer`
-//! (`gears/system/grpc-hub/src/gear.rs`).
+//! (`gears/system/grpc-hub/src/gear.rs`) for a hub with `internal_auth` set.
+//! Calling it directly would need a new public item on the published
+//! `cf-gears-grpc-hub` crate. Without `internal_auth` the hub builds a
+//! pass-through layer instead, whatever the enforcement.
 
 #![cfg(feature = "grpc-client")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -30,7 +33,7 @@
 #![cfg_attr(coverage_nightly, coverage(off))]
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use api_contracts_sdk::contract::PaymentApi;
@@ -48,14 +51,17 @@ use cf_api_contracts::domain::service::PaymentDomainService;
 use futures_util::StreamExt as _;
 use secrecy::SecretString;
 use tonic::Code;
+use tonic::metadata::MetadataMap;
+use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
 use toolkit_contract::runtime::config::{ClientConfig, RetryConfig};
+use toolkit_security::constants::INTERNAL_TOKEN_HEADER;
 use toolkit_security::{
     DynBearerAuthenticator, DynInternalAuthenticator, SecurityContext,
     SharedSecretInternalAuthenticator,
 };
 use toolkit_transport_grpc::{
-    DEFAULT_EXEMPT_PREFIXES, InternalAuthEnforcement, InternalAuthGrpcLayer,
+    DEFAULT_EXEMPT_PREFIXES, InternalAuthEnforcement, InternalAuthGrpcLayer, SECCTX_METADATA_KEY,
     attach_internal_token_grpc, attach_secctx,
 };
 use uuid::Uuid;
@@ -120,10 +126,24 @@ fn hub_layer(
     }
 }
 
+/// The metadata of every request that reached the service.
+type Seen = Arc<Mutex<Vec<MetadataMap>>>;
+
 /// Serve `PaymentApi` behind `layer`, with the bearer authenticator the guides
 /// show. Returns the address and the domain store, to see whose data a call
 /// touched.
 async fn serve(layer: InternalAuthGrpcLayer) -> (SocketAddr, Arc<PaymentDomainService>) {
+    let (addr, domain, _seen) = serve_recording(layer).await;
+    (addr, domain)
+}
+
+/// [`serve`], also recording the metadata of each request that passes the
+/// hub's layer.
+async fn serve_recording(
+    layer: InternalAuthGrpcLayer,
+) -> (SocketAddr, Arc<PaymentDomainService>, Seen) {
+    let seen: Seen = Arc::default();
+    let record = Arc::clone(&seen);
     let domain = Arc::new(PaymentDomainService::new());
     let authn: Arc<dyn AuthNResolverClient> = Arc::new(StaticResolver);
     let svc = PaymentApiGrpcService::new(Arc::clone(&domain))
@@ -131,6 +151,10 @@ async fn serve(layer: InternalAuthGrpcLayer) -> (SocketAddr, Arc<PaymentDomainSe
             AuthNResolverBearerAuthenticator::new(authn),
         ))
         .into_server();
+    let svc = InterceptedService::new(svc, move |request: tonic::Request<()>| {
+        record.lock().unwrap().push(request.metadata().clone());
+        Ok(request)
+    });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -143,7 +167,7 @@ async fn serve(layer: InternalAuthGrpcLayer) -> (SocketAddr, Arc<PaymentDomainSe
                 .await,
         );
     });
-    (addr, domain)
+    (addr, domain, seen)
 }
 
 /// What a caller puts on the wire.
@@ -291,6 +315,11 @@ async fn required_hub_refuses_a_bearer_only_tenant_call() {
         ),
         "{err:?}"
     );
+    // The hub's layer refused it, not the service.
+    assert!(
+        format!("{err:?}").contains("missing internal token"),
+        "{err:?}"
+    );
     assert_eq!(payments_of(&domain, TENANT_A).await, 0);
 }
 
@@ -378,7 +407,8 @@ async fn permissive_hub_refuses_an_invalid_bearer() {
 /// context.
 #[tokio::test]
 async fn permissive_hub_accepts_a_valid_bearer_from_the_generated_client() {
-    let (addr, domain) = serve(hub_layer(InternalAuthEnforcement::Permissive, None)).await;
+    let (addr, domain, seen) =
+        serve_recording(hub_layer(InternalAuthEnforcement::Permissive, None)).await;
 
     PaymentApi::charge(
         &generated_client(addr),
@@ -390,6 +420,46 @@ async fn permissive_hub_accepts_a_valid_bearer_from_the_generated_client() {
 
     assert_eq!(payments_of(&domain, TENANT_A).await, 1);
     assert_eq!(payments_of(&domain, TENANT_B).await, 0);
+
+    // On the wire: the bearer, and neither an `x-secctx-bin` context nor a
+    // platform token.
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let meta = &seen[0];
+    assert_eq!(
+        meta.get("authorization").and_then(|v| v.to_str().ok()),
+        Some("Bearer tenant-a")
+    );
+    assert!(meta.get_bin(SECCTX_METADATA_KEY).is_none(), "{meta:?}");
+    assert!(meta.get(INTERNAL_TOKEN_HEADER).is_none(), "{meta:?}");
+}
+
+/// `permissive` lets only an absent platform token through: a present but
+/// invalid one is refused by the layer, even next to a valid bearer.
+#[tokio::test]
+async fn permissive_hub_refuses_an_invalid_platform_token_next_to_a_valid_bearer() {
+    let (addr, domain) = serve(hub_layer(InternalAuthEnforcement::Permissive, None)).await;
+
+    let mut request = tonic::Request::new(stubs::ChargeRequest::from(ChargeRequest::new(
+        100,
+        "USD",
+        "identity test",
+    )));
+    let meta = request.metadata_mut();
+    attach_internal_token_grpc(meta, &SecretString::from("not-the-platform-secret")).unwrap();
+    meta.insert("authorization", "Bearer tenant-a".parse().unwrap());
+    let mut client: PaymentApiClient<Channel> = PaymentApiClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    let status = assert_unauthenticated(
+        client.charge(request).await.map(drop),
+        "an invalid platform token",
+    );
+
+    assert_eq!(status.message(), "invalid internal token");
+    assert_eq!(reason(&status), None);
+    assert_eq!(payments_of(&domain, TENANT_A).await, 0);
 }
 
 /// A valid bearer plus a forged `x-secctx-bin`: the forged tenant is ignored.
