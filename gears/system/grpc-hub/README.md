@@ -90,8 +90,9 @@ gears:
         client_auth: required     # none (default) | optional | required (need `ca`)
 ```
 
-- tokio-rustls on the process rustls provider, ALPN `h2`; tonic's own TLS features stay off.
-  Each handshake runs in its own task with a 10 s timeout, so a client that never finishes its
+- The TLS listener of `oop_http` (`toolkit::runtime::TlsIncoming`, tokio-rustls on the process
+  rustls provider), here with ALPN `h2` only, so a client that offers no `h2` is refused; tonic's
+  own TLS features stay off. Each handshake runs in its own task with a 10 s timeout, so a client that never finishes its
   handshake does not hold up accepts; at most 1024 handshakes run at once, and a connection
   beyond that is closed at once. A rotated bundle applies to new connections; open ones keep
   theirs.
@@ -104,12 +105,12 @@ gears:
   Profile 2 children (`TOOLKIT_DIRECTORY_ENDPOINT`) are `https://`. The bound endpoint uses the
   `advertise_addr` host, or else the bound IP (`127.0.0.1` / `[::1]` for an unspecified bind).
 - Start-up errors: an undefined bundle, a bundle without `certificate`/`private_key`,
-  `client_auth: optional | required` with a bundle without `ca`, `tls` on a UDS or named-pipe
-  listener, and an `advertise_addr` host that is not a SAN of the leaf. Under
-  `between_processes: native` (once start-up accepts it), a listener not bound to loopback needs
-  `tls` and an `advertise_addr`, and a plaintext loopback listener may advertise only a loopback
-  IP literal. Under `mesh`, `tls` is refused. A listener on loopback, a UDS or a named pipe is
-  exempt.
+  `client_auth: optional | required` with a bundle without `ca`, and `tls` on a UDS or named-pipe
+  listener. Under `between_processes: native` (once start-up accepts it), a listener not bound
+  to loopback needs `tls` and an `advertise_addr` whose host is a SAN of the leaf, and a
+  plaintext listener may advertise only a loopback IP literal. Under `mesh`, `tls` on a listener
+  not bound to loopback is refused. Otherwise an `advertise_addr` host that is not a SAN of the
+  leaf is logged as a warning. These are the rules of the `oop_http` listener.
 - A failed handshake closes the connection, counts in `toolkit.tls.handshake.failures`
   (attributes `listener = grpc_hub`, `reason`) and emits a rate-limited audit event on the
   tracing target `toolkit::tls::audit`; the fields and reasons are in ADR-0013 "Failure

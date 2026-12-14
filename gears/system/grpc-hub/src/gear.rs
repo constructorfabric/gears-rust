@@ -350,7 +350,7 @@ impl Default for GrpcHub {
             attempt_timeout: std::time::Duration::from_secs(5),
             installed: parking_lot::Mutex::new(Vec::new()),
             server_tls: OnceLock::new(),
-            handshake_timeout: crate::tls::DEFAULT_HANDSHAKE_TIMEOUT,
+            handshake_timeout: toolkit::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
         }
     }
 }
@@ -487,7 +487,7 @@ impl GrpcHub {
                             tls.bundle
                         )
                     })?;
-                crate::tls::ServerTls::new(Arc::clone(bundle), tls.client_auth)
+                crate::tls::server_tls(Arc::clone(bundle), tls.client_auth)
                     .map(Arc::new)
                     .map_err(|e| anyhow::anyhow!("grpc-hub tls: {e:#}"))
             })
@@ -507,7 +507,7 @@ impl GrpcHub {
         if let Some(server_tls) = server_tls {
             if let (None, Some(addr)) = (self.advertise_addr.get(), self.listen_addr_tcp()) {
                 let host = bound_ip_host(addr).to_string();
-                if !server_tls.leaf_matches_host(&host) {
+                if !server_tls.bundle().current().leaf_matches_host(&host) {
                     tracing::warn!(
                         bundle = server_tls.bundle().name(),
                         host = %host,
@@ -1021,13 +1021,26 @@ impl GrpcHub {
         let late = late.map(|r| (r, endpoint));
         if let Some(tls) = tls {
             let incoming = crate::tls::TlsIncoming::new(listener, tls, self.handshake_timeout)?;
-            let server = Server::builder().layer(layer).serve_with_incoming_shutdown(
+            // tonic ends serving cleanly when its incoming stream ends, so a
+            // dead accept loop is reported here, through the failure token,
+            // as an error (the stream itself stays pending).
+            let failure = incoming.failure();
+            // Boxed: the tonic server future is large, and it is wrapped here.
+            let serving = Box::pin(Server::builder().layer(layer).serve_with_incoming_shutdown(
                 routes.clone(),
                 incoming,
                 async move {
                     shutdown.cancelled().await;
                 },
-            );
+            ));
+            let server = async move {
+                tokio::select! {
+                    served = serving => served.map_err(std::io::Error::other),
+                    () = failure.cancelled() => Err(std::io::Error::other(
+                        "grpc-hub TLS accept loop ended; the listener accepts no more connections",
+                    )),
+                }
+            };
             return self
                 .serve_beside_registration(server, retry, late, &cancel)
                 .await;
@@ -3616,7 +3629,7 @@ mod tests {
         let hub = GrpcHub::default();
         hub.server_tls
             .set(Arc::new(
-                crate::tls::ServerTls::new(pki.server_bundle(), crate::tls::ClientAuth::Required)
+                crate::tls::server_tls(pki.server_bundle(), crate::tls::ClientAuth::Required)
                     .unwrap(),
             ))
             .unwrap();

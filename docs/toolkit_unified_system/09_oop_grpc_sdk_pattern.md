@@ -69,9 +69,10 @@ The decision of record is
 (`cpt-cf-adr-encryption-between-processes`). Implemented so far: TLS bundles, their reload,
 the REST client and the client-side checks of each mode (TLS-1 of #6470), and the TLS listener
 of `oop_http` with its listener-side checks (TLS-2a; see
-[TLS on the OoP listener](#tls-on-the-oop-listener-oop_httptls)). Flight Control's internal
-listener and gRPC follow, so start-up refuses `native` and `mesh` until those checks exist; use
-`none` with a bundle to serve `oop_http` over TLS and to give REST clients a private CA and a
+[TLS on the OoP listener](#tls-on-the-oop-listener-oop_httptls)), and gRPC client and server
+TLS (TLS-3; see [gRPC over TLS](#grpc-over-tls)). Flight Control's internal listener follows,
+so start-up refuses `native` and `mesh` until its checks exist; use `none` with a bundle to
+serve `oop_http` and grpc-hub over TLS and to give REST and gRPC clients a private CA and a
 client certificate today.
 
 Each process reads its own `tls` section; an OoP child does not take it from the host.
@@ -397,7 +398,8 @@ gRPC uses the rustls configuration of [`tls`](#tls-between-processes-tls) (ADR-0
   an `http` directory endpoint is refused before any connection, unless its host is a loopback
   IP literal (`localhost` by name is refused), a UDS or a named pipe.
 - **Server.** grpc-hub serves TLS on its TCP listener from `grpc-hub.config.tls` (`bundle`,
-  `client_auth`), the same block shape as `oop_http.tls`; with it, the endpoints the hub
+  `client_auth`), the same block shape, listener machinery and mode rules as `oop_http.tls`,
+  with ALPN `h2` only; with it, the endpoints the hub
   registers and hands to Profile 2 children are `https`. Configuration, mode checks and the
   handshake audit: [grpc-hub README](../../gears/system/grpc-hub/README.md#tls).
 

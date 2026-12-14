@@ -12,7 +12,9 @@ TLS-2a implemented (the `oop_http` TLS listener, the probe-router split, the `ht
 mode checks of `oop_http`, the handshake audit event and metrics). TLS-2b implemented (api-gateway's internal listener
 with `internal_bind_addr`, `internal_advertise_uri` and `internal_tls`, the edge/internal route split from the
 visibility axis with the `internal_routes_on_edge` switch for the secure profile, the internal advertised URI in the
-directory, and the listener-side checks of the internal listener). Start-up still refuses `native` and `mesh`; see
+directory, and the listener-side checks of the internal listener). TLS-3 implemented (gRPC client and server TLS,
+grpc-hub's listener and `https` endpoints, the directory client; see [TLS-3 implementation
+status](#tls-3-implementation-status)). Start-up still refuses `native` and `mesh`; see
 [Implementation plan](#implementation-plan).
 
 ## Table of Contents
@@ -203,7 +205,9 @@ Rules:
   `*.<headless-service>.<namespace>.svc.cluster.local`), and the host or IP in `advertise_uri` in Profile 2.
 * Under `native`, a listener bound to `0.0.0.0`, `::` or a bare IP address that is not loopback needs an explicit
   advertised URI (`oop_http.advertise_uri`, `internal_advertise_uri`, grpc-hub's advertise address) whose host
-  matches a SAN of its certificate; the URI derived from an unspecified bind is refused. grpc-hub's bound endpoint
+  matches a SAN of its certificate; the URI derived from an unspecified bind is refused. Elsewhere (outside
+  `native`, or a listener bound to loopback) an advertised host with `tls` that matches no SAN is logged as a
+  warning, not refused. grpc-hub's bound endpoint
   handed to Profile 2 children (`set_bound_endpoint`) uses its advertise host when one is set; when it falls back to
   the bound address, that address is loopback in the Profile 2 single-host case and therefore exempt (see
   [Exemptions](#exemptions)), and a non-loopback bind under `native` requires the explicit advertise host.
@@ -605,17 +609,21 @@ Implemented: gRPC client and server TLS on the TLS-1 rustls configuration, witho
   `libs/toolkit/src/bootstrap/directory_client.rs`, and api-gateway's REST-proxy directory channel): `https` uses the
   default bundle; under `native`, an `http` endpoint is refused before any connection unless its host is a loopback
   IP literal, a UDS or a named pipe (`localhost` by name is refused).
-* **grpc-hub listener.** `grpc-hub.config.tls` (`bundle`, `client_auth`) serves TLS on the TCP listener through a
-  tokio-rustls acceptor, ALPN `h2`. Each handshake runs in its own task with a 10 s timeout, at most 1024 at once
-  (`overloaded` beyond that), with the server config of the bundle's current generation. Failed handshakes use the
-  audit event, reasons and metric of [Failure behaviour](#failure-behaviour) with `listener = "grpc_hub"`. The
+* **grpc-hub listener.** `grpc-hub.config.tls` (`bundle`, `client_auth`) serves TLS on the TCP listener, ALPN `h2`,
+  on the listener machinery TLS-2a built for `oop_http`: `toolkit_security::tls::ServerTls` (one server config per
+  bundle generation) and `toolkit::runtime::TlsIncoming` (feature `tls-listener`: the accept loop, each handshake in
+  its own task with a 10 s timeout, at most 1024 at once, the failure metric and the audit event of [Failure
+  behaviour](#failure-behaviour), here with `listener = "grpc_hub"`). grpc-hub adds only tonic's incoming stream, a
+  local `Connected` newtype, and its mode checks. A dead accept loop fails grpc-hub's serve with an error rather than
+  ending it cleanly. The
   verified client chain reaches services as the request extension `grpc_hub::TlsConnectInfo` (not used for
   authorization). With `tls` set, both endpoints the hub writes are `https`; the bound endpoint passed to Profile 2
   children uses the advertise host, or the bound IP (loopback for an unspecified bind).
-* **grpc-hub mode checks** (start-up errors): `tls` on a UDS or named-pipe listener in every mode; `tls` under
-  `mesh`; under `native`, a listener not bound to loopback without `tls`, without an `advertise_addr` host, or whose
-  advertise host is not a SAN of the leaf; under `native`, a plaintext loopback listener that advertises a host that
-  is not a loopback IP literal. With `tls` in any mode, an advertise host must be a SAN of the leaf.
+* **grpc-hub mode checks**, the rules of the `oop_http` listener (start-up errors): `tls` on a UDS or named-pipe
+  listener in every mode; under `mesh`, `tls` on a listener not bound to loopback; under `native`, a listener not
+  bound to loopback without `tls`, without an `advertise_addr` host, or whose advertise host is not a SAN of the
+  leaf; under `native`, a plaintext listener that advertises a host that is not a loopback IP literal. A SAN
+  mismatch outside those cases is a warning (see [TLS bundles](#tls-bundles)).
 * **Channels without the TLS connector** (`toolkit_transport_grpc::client::connect*` without a connector, the
   directory SDK's own constructors, cluster-sdk's remote client) refuse an `https` URI
   (`refuse_https_without_tls`) instead of sending h2c in cleartext; moving them onto the connector is follow-up work.
@@ -623,7 +631,8 @@ Implemented: gRPC client and server TLS on the TLS-1 rustls configuration, witho
   tonic TLS feature, `_tls-any` included, is resolved with every feature of every workspace member enabled.
 
 Start-up still refuses `native` and `mesh` (`ProcessTls::refuse_unenforced_mode` in `load_process_tls`,
-`libs/toolkit/src/bootstrap/tls.rs`); the refusal is lifted once TLS-2a and TLS-3 are combined.
+`libs/toolkit/src/bootstrap/tls.rs`); the refusal is lifted once TLS-2b (api-gateway's internal listener) adds the
+last listener check.
 
 ### Follow-up document changes
 

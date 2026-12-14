@@ -1,20 +1,25 @@
-//! TLS on grpc-hub's TCP listener: client authentication, the contract gRPC
-//! client end to end, rotation, the handshake timeout, the mode checks.
+//! TLS on grpc-hub's TCP listener: client authentication, ALPN, the contract
+//! gRPC client and a Profile 2 child end to end, rotation, the handshake
+//! timeout, the mode checks. The shared machinery (config builds per
+//! generation, failure reasons, audit rate limit, the handshake cap) is tested
+//! with `ToolKit`'s TLS listener and `toolkit_security::tls::ServerTls`.
 
 use std::convert::Infallible;
 use std::future::{Ready, ready};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, SerialNumber};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use rustls::pki_types::ServerName;
+use rustls::sign::CertifiedKey;
+use tokio::io::AsyncReadExt;
 use tonic::body::Body;
 use tonic::server::NamedService;
 use toolkit::contracts::GrpcHubCapability as _;
 use toolkit::lifecycle::ReadySignal;
 use toolkit::runtime::{GearInstallers, GrpcInstallerData};
-use toolkit_security::tls::{ReloadOutcome, TlsBundleSpec};
+use toolkit_security::tls::{ReloadOutcome, TlsBundle, TlsBundleSpec};
 use toolkit_transport_grpc::InternalAuthGrpcLayer;
 
 use super::*;
@@ -140,7 +145,7 @@ impl tower::Service<http::Request<Body>> for Echo {
             .get::<TlsConnectInfo>()
             .and_then(|info| info.peer_certificates.clone())
         {
-            Some(chain) => format!("peer:{}", chain.len()).into_bytes(),
+            Some(peer) => format!("peer:{}", peer.chain().len()).into_bytes(),
             None => b"anon".to_vec(),
         };
         Box::pin(async move {
@@ -216,7 +221,12 @@ struct TlsHub {
 
 impl TlsHub {
     async fn start(server: Arc<TlsBundle>, client_auth: ClientAuth) -> Self {
-        Self::start_with_timeout(server, client_auth, DEFAULT_HANDSHAKE_TIMEOUT).await
+        Self::start_with_timeout(
+            server,
+            client_auth,
+            toolkit::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
+        )
+        .await
     }
 
     async fn start_with_timeout(
@@ -234,7 +244,7 @@ impl TlsHub {
             .unwrap();
         assert!(
             hub.server_tls
-                .set(Arc::new(ServerTls::new(server, client_auth).unwrap()))
+                .set(Arc::new(server_tls(server, client_auth).unwrap()))
                 .is_ok()
         );
         let hub = Arc::new(hub);
@@ -393,9 +403,14 @@ async fn a_plaintext_client_is_not_served() {
 
 // --- Handshake failures --------------------------------------------------------
 
-/// A raw TLS client config: trusts `ca`, presents `identity` when given,
-/// offers ALPN `h2`.
+/// A raw TLS client: trusts the bundle's `ca`, presents its identity when it
+/// has one, offers ALPN `h2`.
 fn raw_client(bundle: &TlsBundle) -> tokio_rustls::TlsConnector {
+    raw_client_with_alpn(bundle, vec![b"h2".to_vec()])
+}
+
+/// [`raw_client`] offering the ALPN protocols `alpn`.
+fn raw_client_with_alpn(bundle: &TlsBundle, alpn: Vec<Vec<u8>>) -> tokio_rustls::TlsConnector {
     let material = bundle.current();
     let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(bundle.provider()))
         .with_safe_default_protocol_versions()
@@ -405,7 +420,7 @@ fn raw_client(bundle: &TlsBundle) -> tokio_rustls::TlsConnector {
         Some(key) => builder.with_client_cert_resolver(Arc::new(ClientIdentity(Arc::clone(key)))),
         None => builder.with_no_client_auth(),
     };
-    config.alpn_protocols = vec![b"h2".to_vec()];
+    config.alpn_protocols = alpn;
     tokio_rustls::TlsConnector::from(Arc::new(config))
 }
 
@@ -427,98 +442,70 @@ impl rustls::client::ResolvesClientCert for ClientIdentity {
     }
 }
 
-/// The handshake of one connection from `client` to a listener with `tls`,
-/// as the accept loop runs it.
-async fn server_handshake(
-    tls: &ServerTls,
-    client: impl FnOnce(TcpStream) -> tokio::task::JoinHandle<()>,
-) -> Result<TlsStream<TcpStream>, (HandshakeFailure, io::Error)> {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let client_task = client(TcpStream::connect(addr).await.unwrap());
-    let (stream, _) = listener.accept().await.unwrap();
-    let outcome = handshake(stream, tls).await;
-    client_task.abort();
-    outcome
-}
-
-fn tls_client(
-    connector: tokio_rustls::TlsConnector,
-) -> impl FnOnce(TcpStream) -> tokio::task::JoinHandle<()> {
-    move |tcp| {
-        tokio::spawn(async move {
-            let name = ServerName::try_from("localhost").unwrap();
-            if let Ok(mut stream) = connector.connect(name, tcp).await {
-                let mut buf = [0u8; 1];
-                drop(stream.read(&mut buf).await);
-            }
-        })
-    }
-}
-
-/// The reason of each refused handshake, as the audit event and the metric
-/// report it.
+/// grpc-hub offers ALPN `h2` only: a client that offers only other
+/// protocols is refused during the handshake (`protocol_mismatch`), one
+/// that offers `h2` among others gets `h2`.
 #[tokio::test]
-async fn handshake_failures_are_classified() {
+async fn a_client_without_h2_alpn_is_refused() {
     let pki = Pki::new("installation");
-    let foreign = Pki::new("foreign");
-    let required = ServerTls::new(pki.server_bundle(), ClientAuth::Required).unwrap();
+    let client = pki.client_bundle();
+    let hub = TlsHub::start(pki.server_bundle(), ClientAuth::Required).await;
+    let localhost = || ServerName::try_from("localhost").unwrap();
 
-    let no_cert = server_handshake(&required, tls_client(raw_client(&pki.anonymous_bundle())))
-        .await
-        .unwrap_err();
-    assert_eq!(no_cert.0, HandshakeFailure::NoClientCertificate);
+    let http1 = raw_client_with_alpn(&client, vec![b"http/1.1".to_vec()]);
+    let tcp = TcpStream::connect(hub.addr()).await.unwrap();
+    let refused = http1.connect(localhost(), tcp).await;
+    assert!(refused.is_err(), "no common ALPN protocol");
 
-    let foreign_cert = server_handshake(
-        &required,
-        tls_client(raw_client(&foreign_client_bundle(&foreign, &pki))),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(foreign_cert.0, HandshakeFailure::UntrustedClientCertificate);
-
-    let plaintext = server_handshake(&required, |mut tcp| {
-        tokio::spawn(async move {
-            // The HTTP/2 connection preface of an h2c client.
-            drop(tcp.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await);
-            let mut buf = [0u8; 1];
-            drop(tcp.read(&mut buf).await);
-        })
-    })
-    .await
-    .unwrap_err();
-    assert_eq!(plaintext.0, HandshakeFailure::NotTls);
-
-    let closed = server_handshake(&required, |tcp| tokio::spawn(async move { drop(tcp) }))
-        .await
-        .unwrap_err();
-    assert_eq!(closed.0, HandshakeFailure::ClosedBeforeHello);
-    assert!(!closed.0.is_audited());
-
-    let ok = server_handshake(&required, tls_client(raw_client(&pki.client_bundle())))
-        .await
-        .unwrap();
-    assert_eq!(ok.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+    let both = raw_client_with_alpn(&client, vec![b"http/1.1".to_vec(), b"h2".to_vec()]);
+    let tcp = TcpStream::connect(hub.addr()).await.unwrap();
+    let stream = both.connect(localhost(), tcp).await.unwrap();
+    assert_eq!(stream.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+    assert_eq!(hub.calls.load(Ordering::SeqCst), 0);
+    hub.stop().await;
 }
 
-/// The audit event of a refused handshake is rate limited per reason and
-/// window.
-#[test]
-fn audit_events_are_rate_limited() {
-    let audit = HandshakeAudit::new(LISTENER, "127.0.0.1:1".parse().unwrap(), "b".to_owned());
-    let start = Instant::now();
-    let flood = HandshakeFailure::NotTls;
-    for _ in 0..AUDIT_EVENTS_PER_WINDOW {
-        assert_eq!(audit.admit(flood, start), Some(0));
-    }
-    assert_eq!(audit.admit(flood, start), None);
-    assert_eq!(audit.admit(flood, start), None);
-    // A flood of one reason does not hide another.
-    assert_eq!(
-        audit.admit(HandshakeFailure::UntrustedClientCertificate, start),
-        Some(0)
+/// A Profile 2 child dials the bound endpoint its host hands it
+/// (`TOOLKIT_DIRECTORY_ENDPOINT`, from `GrpcHubCapability::bound_endpoint`)
+/// with its own process TLS: `tls.between_processes: native` and its own
+/// `tls.client.bundle`, through the directory client's connector
+/// (`ClientTlsContext::directory_connector`). The hub sees the child's
+/// certificate.
+#[tokio::test]
+async fn a_profile_2_child_reaches_the_tls_hub_with_its_own_bundle() {
+    use toolkit::contract_support::runtime::tls::ClientTlsContext;
+
+    let pki = Pki::new("installation");
+    let hub = TlsHub::start(pki.server_bundle(), ClientAuth::Required).await;
+    let child_endpoint = hub.endpoint.clone();
+    assert!(
+        child_endpoint.starts_with("https://127.0.0.1:"),
+        "{child_endpoint}"
     );
-    assert_eq!(audit.admit(flood, start + AUDIT_WINDOW), Some(2));
+
+    let child = ClientTlsContext::new(
+        BetweenProcesses::Native,
+        std::collections::BTreeMap::from([("internal".to_owned(), pki.client_bundle())]),
+        Some("internal"),
+    )
+    .unwrap();
+    let connector = child
+        .directory_connector(&child_endpoint)
+        .unwrap()
+        .expect("an https endpoint gets the TLS connector");
+    let channel = toolkit_transport_grpc::client::connect_lazy_with_connector(
+        child_endpoint.clone(),
+        &toolkit_transport_grpc::client::GrpcClientConfig::new("directory"),
+        connector,
+    )
+    .unwrap();
+    assert_eq!(echo(channel).await.unwrap(), "peer:1");
+
+    // Without the hub's TLS the same child refuses the plaintext endpoint
+    // before dialling: `localhost` by name is not exempt.
+    let plaintext = child_endpoint.replace("https://127.0.0.1", "http://localhost");
+    assert!(child.directory_connector(&plaintext).is_err());
+    hub.stop().await;
 }
 
 // --- Rotation and the handshake timeout ----------------------------------------
@@ -605,12 +592,14 @@ fn facts<'a>(
     }
 }
 
+/// grpc-hub's listener rules match the `oop_http` listener's
+/// (`check_listener` in `toolkit::bootstrap::tls`).
 #[test]
 fn mode_checks() {
     use BetweenProcesses::{Mesh, Native, None as Plain};
 
     let pki = Pki::new("installation");
-    let tls = ServerTls::new(pki.server_bundle(), ClientAuth::Required).unwrap();
+    let tls = server_tls(pki.server_bundle(), ClientAuth::Required).unwrap();
     let tls = Some(&tls);
     let ok = |mode, facts: ListenerFacts<'_>| check_mode(mode, &facts).unwrap();
     let err =
@@ -621,14 +610,20 @@ fn mode_checks() {
         assert!(err(mode, facts(None, tls, None)).contains("TCP listen_addr only"));
         ok(mode, facts(None, None, None));
     }
-    // `none`: anything goes.
+    // `none`: no mode rule; a SAN mismatch only warns.
     ok(
         Plain,
         facts(Some("0.0.0.0:50051"), None, Some("hub.example")),
     );
     ok(Plain, facts(Some("0.0.0.0:50051"), tls, None));
-    // `mesh`: no TLS on the listener.
+    ok(
+        Plain,
+        facts(Some("0.0.0.0:50051"), tls, Some("hub.example")),
+    );
+    // `mesh`: no TLS on a listener that is not loopback; on loopback it is
+    // exempt.
     assert!(err(Mesh, facts(Some("0.0.0.0:50051"), tls, Some("localhost"))).contains("mesh"));
+    ok(Mesh, facts(Some("127.0.0.1:50051"), tls, None));
     ok(
         Mesh,
         facts(Some("0.0.0.0:50051"), None, Some("hub.example")),
@@ -640,14 +635,13 @@ fn mode_checks() {
         );
         assert!(err(Native, facts(Some(bind), tls, None)).contains("set advertise_addr"));
         assert!(
-            err(Native, facts(Some(bind), tls, Some("hub.example")))
-                .contains("subject alternative name")
+            err(Native, facts(Some(bind), tls, Some("hub.example"))).contains("matches no SAN")
         );
         ok(Native, facts(Some(bind), tls, Some("localhost")));
         ok(Native, facts(Some(bind), tls, Some("127.0.0.1")));
     }
     // `native`, loopback bind: exempt, unless it advertises a host in
-    // plaintext.
+    // plaintext; a SAN mismatch only warns there.
     ok(Native, facts(Some("127.0.0.1:50051"), None, None));
     ok(
         Native,
@@ -662,32 +656,10 @@ fn mode_checks() {
     );
     ok(Native, facts(Some("127.0.0.1:50051"), tls, None));
     ok(Native, facts(Some("[::1]:50051"), tls, Some("localhost")));
-}
-
-#[test]
-fn server_tls_needs_an_identity_and_a_ca_for_client_auth() {
-    let pki = Pki::new("installation");
-    let anonymous = pki.anonymous_bundle();
-    assert!(
-        format!(
-            "{:#}",
-            ServerTls::new(anonymous, ClientAuth::None).unwrap_err()
-        )
-        .contains("server identity")
+    ok(
+        Native,
+        facts(Some("127.0.0.1:50051"), tls, Some("hub.example")),
     );
-    pki.write_leaf("noca", &["localhost"], 3);
-    let spec = TlsBundleSpec::new(Some(pki.path("noca.crt")), Some(pki.path("noca.key")), None);
-    let without_ca = TlsBundle::load("noca", spec).unwrap();
-    assert!(ServerTls::new(Arc::clone(&without_ca), ClientAuth::None).is_ok());
-    for client_auth in [ClientAuth::Optional, ClientAuth::Required] {
-        assert!(
-            format!(
-                "{:#}",
-                ServerTls::new(Arc::clone(&without_ca), client_auth).unwrap_err()
-            )
-            .contains("has none")
-        );
-    }
 }
 
 #[test]

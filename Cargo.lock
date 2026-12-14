@@ -3260,7 +3260,6 @@ dependencies = [
  "cf-gears-toolkit-transport-grpc",
  "http",
  "inventory",
- "opentelemetry",
  "parking_lot",
  "rcgen",
  "rustix",
