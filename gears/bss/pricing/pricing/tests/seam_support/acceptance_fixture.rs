@@ -253,6 +253,18 @@ impl bss_pricing_sdk::meter_semantics::UsageMeterSemanticsV1 for MeterHook {
         }
         self.provider.resolve(ctx, meter).await
     }
+    async fn resolve_in(
+        &self,
+        ctx: &SecurityContext,
+        tenant: uuid::Uuid,
+        meter: bss_pricing_sdk::terms::MeterRef,
+    ) -> Result<
+        bss_pricing_sdk::meter_semantics::MeterSemantics,
+        toolkit_canonical_errors::CanonicalError,
+    > {
+        self.provider.tenants.lock().unwrap().push(tenant);
+        self.resolve(ctx, meter).await
+    }
 }
 
 pub async fn schedule_replacement(f: &AcceptanceFixture) -> (uuid::Uuid, uuid::Uuid) {

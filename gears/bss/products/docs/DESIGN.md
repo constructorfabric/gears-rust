@@ -400,7 +400,8 @@ Permissions deny by default: `products:read` covers scoped reads, `products:auth
 reference mutations, the draft delete, the usage-type picker and orphan recovery, `products:submit` lifecycle proposals and withdrawal,
 `products:approve` decisions, and `products:settings` approval-policy writes and reads. A derived usage type is the
 resource `derived_usage_type` with one permission, `author`, for its two writes; its reads take `sku:read` (P-D-231, O-3). `sku:service_read`
-is a platform service principal's read of SKU heads in another tenant through the in-process registry (P-D-283). Reference operations also
+is a platform service principal's read in another tenant's catalog: SKU heads through the in-process registry (P-D-283), a SKU
+through `ProductsClient::get_sku` (P-D-284) and a derived meter through `UsageMeterSemanticsV1::resolve_in` (P-D-285). Reference operations also
 check the authenticated owner gear; operator force-release requires explicit operator authorization and
 reason. SoD and submitter checks apply in the domain regardless of grants (spec §6, §7.3).
 
@@ -509,7 +510,7 @@ the source declares this gear's system actors to it (P-D-262, approvals AP-D-11)
 platform's error layer, so the grant, the replay endpoint and the answer's bytes are the door's. A `sku_change` or
 `sku_retire` unit's impact is pricing's `SkuUsage` of its SKU, from ONE `SkuUsageV1::usage` call per page, null when
 the port refuses, cannot answer or is absent; never `usage_sets`. A kind products does not record, and any `book_id`,
-are an empty page and zero counts, after `state` has been accepted (P-D-252). An unknown state is the list door's 400.
+are an empty page and zero counts, after `state` has been accepted (P-D-252). An unknown state is the list door's 400. The inbox's `q` (approvals AP-D-12) is a condition of the page's and the counts' one statement, so both keep the same units: a string value of the unit's snapshot contains it, case-insensitively, the text matched literally (`bss_approval::search::snapshot_contains`); this gear's own list and counts doors take no `q`. Products has no escalation: every unit's `escalates_at` is null, so the inbox's `escalates_at` order of its units is their `(submitted_at, id)` order and the source serves both sorts with the same page.
 
 ### 3.6 Interactions & Sequences
 

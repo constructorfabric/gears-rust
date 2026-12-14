@@ -89,7 +89,7 @@ impl ApprovalSourceV1 for Fake {
                 .filter(|unit| keeps(unit, &q.narrowing))
                 .cloned()
                 .collect();
-            let (units, has_more) = page_after(&kept, q.order, q.limit, q.after);
+            let (units, has_more) = page_after(&kept, q.sort, q.order, q.limit, q.after);
             Ok(SourcePage { units, has_more })
         })();
         std::future::ready(result).await
@@ -181,7 +181,25 @@ fn keeps(unit: &InboxUnit, narrowing: &SourceNarrowing) -> bool {
     {
         return false;
     }
+    if let Some(q) = &narrowing.q
+        && !snapshot_has(&unit.snapshot, &q.to_lowercase())
+    {
+        return false;
+    }
     true
+}
+
+/// Whether a string value of `value`, at any depth, contains `needle` (already lower-case): the
+/// meaning of `q` a real source implements in its storage.
+fn snapshot_has(value: &serde_json::Value, needle: &str) -> bool {
+    match value {
+        serde_json::Value::String(text) => text.to_lowercase().contains(needle),
+        serde_json::Value::Array(items) => items.iter().any(|item| snapshot_has(item, needle)),
+        serde_json::Value::Object(fields) => {
+            fields.values().any(|field| snapshot_has(field, needle))
+        }
+        _ => false,
+    }
 }
 
 fn register(name: &str, fake: Arc<Fake>, hub: &ClientHub) {
@@ -1459,4 +1477,270 @@ async fn a_restored_source_resumes_after_its_last_visible_unit() {
             uri = format!("/bss-approvals/v1/approval-units?limit=1&cursor={cursor}");
         }
     }
+}
+
+// ------------------------------------------------------------------ AP-D-12 search and escalation
+
+/// The JSON body of a GET that must answer `expected`.
+async fn get_json(app: &Router, uri: &str, expected: StatusCode) -> serde_json::Value {
+    let (status, _, body) = bytes(call(app, "GET", uri, b"", true).await).await;
+    assert_eq!(
+        status,
+        expected,
+        "{uri}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    serde_json::from_slice(&body).unwrap()
+}
+
+/// The field-violation reasons of a refusal body.
+fn violation_reasons(body: &serde_json::Value) -> Vec<String> {
+    body["context"]["field_violations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|violation| violation["reason"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test]
+async fn q_is_trimmed_an_empty_one_is_absent_and_a_long_one_is_refused() {
+    let mut gold = test_support::unit("pricing", 1, 1);
+    gold.snapshot = serde_json::json!({"plan": {"name": "Gold Plan"}});
+    let mut silver = test_support::unit("pricing", 2, 2);
+    silver.snapshot = serde_json::json!({"plan": {"name": "Silver"}, "gold": 1});
+    let pricing = Arc::new(Fake::serving(vec![gold, silver]));
+    let app = inbox(&["pricing"], &[("pricing", pricing.clone())]);
+    let units = "/bss-approvals/v1/approval-units";
+
+    // Trimmed before it reaches the source; a key named `gold` is not a match.
+    let page = get_json(&app, &format!("{units}?q=%20gOLD%20"), StatusCode::OK).await;
+    let ids: Vec<&str> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![Uuid::from_u128(1).to_string()]);
+    let asked = pricing.last_page.lock().unwrap().clone().unwrap();
+    assert_eq!(asked.narrowing.q.as_deref(), Some("gOLD"));
+    let counts = get_json(
+        &app,
+        &format!("{units}/counts?q=%20gOLD%20"),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(counts["total"], 1);
+
+    // Blank is absent: every unit, and the source is asked with no `q`.
+    let page = get_json(&app, &format!("{units}?q=%20%20"), StatusCode::OK).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    let asked = pricing.last_page.lock().unwrap().clone().unwrap();
+    assert_eq!(asked.narrowing.q, None);
+    let counts = get_json(&app, &format!("{units}/counts?q="), StatusCode::OK).await;
+    assert_eq!(counts["total"], 2);
+
+    // Longer than the limit, after trimming: 400 on the list and on the counts.
+    let long = "a".repeat(crate::domain::query::MAX_Q_CHARS + 1);
+    for uri in [
+        format!("{units}?q={long}"),
+        format!("{units}/counts?q={long}"),
+    ] {
+        let body = get_json(&app, &uri, StatusCode::BAD_REQUEST).await;
+        assert_eq!(
+            violation_reasons(&body),
+            vec!["INVALID_QUERY_PARAMS".to_owned()],
+            "{uri}"
+        );
+    }
+    let exact = "a".repeat(crate::domain::query::MAX_Q_CHARS);
+    get_json(&app, &format!("{units}?q=%20{exact}%20"), StatusCode::OK).await;
+
+    // A NUL character is refused the same way, on the list and on the counts.
+    for uri in [
+        format!("{units}?q=a%00b"),
+        format!("{units}/counts?q=a%00b"),
+    ] {
+        let body = get_json(&app, &uri, StatusCode::BAD_REQUEST).await;
+        assert_eq!(
+            violation_reasons(&body),
+            vec!["INVALID_QUERY_PARAMS".to_owned()],
+            "{uri}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_continuation_must_repeat_q() {
+    let units_of = |source: &str| {
+        (1_u8..=3)
+            .map(|id| {
+                let mut unit = test_support::unit(source, i64::from(id), u128::from(id));
+                unit.snapshot = serde_json::json!({"note": format!("match {id}")});
+                unit
+            })
+            .collect::<Vec<_>>()
+    };
+    let pricing = Arc::new(Fake::serving(units_of("pricing")));
+    let app = inbox(&["pricing"], &[("pricing", pricing)]);
+    let units = "/bss-approvals/v1/approval-units";
+    let first = get_json(&app, &format!("{units}?q=match&limit=1"), StatusCode::OK).await;
+    let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+    let next = get_json(
+        &app,
+        &format!("{units}?q=match&limit=1&cursor={cursor}"),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(next["items"].as_array().unwrap().len(), 1);
+    let body = get_json(
+        &app,
+        &format!("{units}?limit=1&cursor={cursor}"),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(violation_reasons(&body), vec!["FILTER_MISMATCH".to_owned()]);
+}
+
+#[tokio::test]
+async fn orderby_escalates_at_is_accepted_and_an_unknown_field_is_still_refused() {
+    let mut soon = test_support::unit("orders", 1, 1);
+    soon.escalates_at = Some(test_support::at(100));
+    let mut later = test_support::unit("orders", 2, 2);
+    later.escalates_at = Some(test_support::at(200));
+    let never = test_support::unit("pricing", 3, 3);
+    let orders = Arc::new(Fake::serving(vec![soon, later]));
+    let pricing = Arc::new(Fake::serving(vec![never]));
+    let app = inbox(
+        &["orders", "pricing"],
+        &[("orders", orders.clone()), ("pricing", pricing.clone())],
+    );
+    let units = "/bss-approvals/v1/approval-units";
+    for (orderby, expected) in [
+        ("escalates_at", [1, 2, 3]),
+        ("escalates_at%20asc", [1, 2, 3]),
+        ("escalates_at%20desc", [2, 1, 3]),
+    ] {
+        let page = get_json(&app, &format!("{units}?$orderby={orderby}"), StatusCode::OK).await;
+        let ids: Vec<String> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect();
+        let expected: Vec<String> = expected
+            .iter()
+            .map(|id| Uuid::from_u128(*id).to_string())
+            .collect();
+        assert_eq!(ids, expected, "{orderby}");
+        for fake in [&orders, &pricing] {
+            let asked = fake.last_page.lock().unwrap().clone().unwrap();
+            assert_eq!(asked.sort, bss_approvals_sdk::SortField::EscalatesAt);
+        }
+    }
+    // The cursor carries the sort into the continuation.
+    let first = get_json(
+        &app,
+        &format!("{units}?$orderby=escalates_at%20desc&limit=1"),
+        StatusCode::OK,
+    )
+    .await;
+    let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+    let next = get_json(
+        &app,
+        &format!("{units}?limit=1&cursor={cursor}"),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(next["items"][0]["id"], Uuid::from_u128(1).to_string());
+    let asked = orders.last_page.lock().unwrap().clone().unwrap();
+    assert_eq!(asked.sort, bss_approvals_sdk::SortField::EscalatesAt);
+    assert_eq!(asked.order, bss_approvals_sdk::Order::Desc);
+
+    for orderby in ["id%20desc", "decided_at", "escalates_at%20sideways"] {
+        let (status, _, body) = bytes(
+            call(
+                &app,
+                "GET",
+                &format!("{units}?$orderby={orderby}"),
+                b"",
+                true,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{orderby}");
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains("INVALID_ORDERBY"), "{orderby}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn escalates_at_is_on_the_wire_and_null_when_the_source_has_none() {
+    let mut escalating = test_support::unit("orders", 1, 1);
+    escalating.escalates_at = Some(test_support::at(1_800_000_000));
+    let plain = test_support::unit("pricing", 2, 2);
+    let app = inbox(
+        &["orders", "pricing"],
+        &[
+            ("orders", Arc::new(Fake::serving(vec![escalating]))),
+            ("pricing", Arc::new(Fake::serving(vec![plain]))),
+        ],
+    );
+    let units = "/bss-approvals/v1/approval-units";
+    let page = get_json(
+        &app,
+        &format!("{units}?$orderby=submitted_at%20asc"),
+        StatusCode::OK,
+    )
+    .await;
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items[0]["escalates_at"], "2027-01-15T08:00:00Z");
+    assert!(items[1].as_object().unwrap().contains_key("escalates_at"));
+    assert_eq!(items[1]["escalates_at"], serde_json::Value::Null);
+    let card = get_json(
+        &app,
+        &format!("{units}/{}", Uuid::from_u128(1)),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(card["escalates_at"], "2027-01-15T08:00:00Z");
+}
+
+#[tokio::test]
+async fn the_spec_declares_q_and_the_escalates_at_order() {
+    let registry = OpenApiRegistryImpl::new();
+    let _router = router(
+        Arc::new(ApiState::new(Vec::new(), Arc::new(ClientHub::new()))),
+        &registry,
+    );
+    let spec = registry
+        .build_openapi(&OpenApiInfo::default())
+        .expect("openapi");
+    let json = serde_json::to_value(&spec).unwrap();
+    for path in [
+        "/bss-approvals/v1/approval-units",
+        "/bss-approvals/v1/approval-units/counts",
+    ] {
+        let q = json["paths"][path]["get"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|param| param["name"] == "q" && param["in"] == "query")
+            .unwrap_or_else(|| panic!("{path}: q"));
+        // Every refusal of `q` is in the contract: the length limit and the NUL character.
+        let described = q["description"].as_str().unwrap_or_default();
+        assert!(described.contains("200 characters"), "{path}: {described}");
+        assert!(described.contains("NUL"), "{path}: {described}");
+        let operation = json["paths"][path]["get"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            operation.contains("INVALID_QUERY_PARAMS") && operation.contains("NUL"),
+            "{path}: {operation}"
+        );
+    }
+    let list = json["paths"]["/bss-approvals/v1/approval-units"]["get"].to_string();
+    assert!(list.contains("escalates_at desc"), "{list}");
+    assert!(list.contains("submitted_at asc"), "{list}");
 }

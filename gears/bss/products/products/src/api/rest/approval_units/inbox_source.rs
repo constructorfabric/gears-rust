@@ -5,8 +5,15 @@
 //!   narrowing. Its keyset is a `CursorV1` this source builds from the inbox's
 //!   `(submitted_at, id)` key with the pager's own codec, so the predicate is the pager's column
 //!   compare (P-D-227), never a second one.
-//! - **The counts** are the counts door's handler: one grouped statement on the plain
-//!   connection, never in the list's serializable transaction (the phase 9 review's R32).
+//! - **The counts** are the counts door's read ([`super::counted`]): one grouped statement on the
+//!   plain connection, never in the list's serializable transaction (the phase 9 review's R32).
+//! - **The search** (`q`, approvals AP-D-12) is a condition of those same two statements, the
+//!   list filter's `text`, so the page and the counts keep the same units.
+//! - **The sort.** Products has no escalation: every unit's `escalates_at` is null (the door's
+//!   unit carries none, so [`InboxUnit::from_door`] reads it as null). Under
+//!   `SortField::EscalatesAt` every key is therefore null, and the inbox's order of null keys is
+//!   `(submitted_at, id)` in the asked direction, which is this source's one keyset. Both sorts
+//!   are served by the same page.
 //! - **The card** is the card door's read before its names; a miss inside the tenant is `None`.
 //!   Its `impact_live`, the live SKU head, is the inbox's `subject_live`. The inbox names the
 //!   card's actors itself, so one inbox card read makes one lookup (AP-D-11, P-D-262).
@@ -44,6 +51,7 @@ use uuid::Uuid;
 
 use super::{ApiState, UnitCountsQuery, require_authenticated};
 use crate::domain::approvals::ApprovalKind;
+use crate::infra::storage::repo::UnitListFilter;
 use crate::infra::storage::repo::{UnitListField, UnitListMapping, submission_order};
 
 /// The name this source is registered under in `ClientHub` (`ClientScope`).
@@ -153,17 +161,6 @@ fn keyset_cursor(after: SortKey, dir: SortDir) -> Result<CursorV1, CanonicalErro
     })
 }
 
-/// The JSON a door answered.
-async fn door_json(response: Response) -> Result<serde_json::Value, CanonicalError> {
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .map_err(|e| {
-            CanonicalError::internal(format!("bss-products: a door's body did not read: {e}"))
-                .create()
-        })?;
-    serde_json::from_slice(&bytes).map_err(|e| not_inbox(&e))
-}
-
 fn not_inbox(error: &serde_json::Error) -> CanonicalError {
     CanonicalError::internal(format!(
         "bss-products: a door's answer does not read as the inbox's: {error}"
@@ -189,11 +186,16 @@ impl ApprovalSourceV1 for ProductsApprovalSource {
         // The read grant and the two flag grants are asked at once (one PDP round trip).
         let (scope, approve_scope, submit_scope) =
             super::unit_read_scopes(&self.enforcer, &ctx).await?;
-        let filter = super::narrowing(
-            q.narrowing.state.as_deref(),
-            q.narrowing.kind.as_deref(),
-            q.narrowing.ref_id,
-        )?;
+        let filter = UnitListFilter {
+            text: q.narrowing.q.clone(),
+            ..super::narrowing(
+                q.narrowing.state.as_deref(),
+                q.narrowing.kind.as_deref(),
+                q.narrowing.ref_id,
+            )?
+        };
+        // `q.sort` is not read: every products unit's `escalates_at` is null, so the
+        // `escalates_at` order of its units is their `(submitted_at, id)` order (module docs).
         let direction = match q.order {
             Order::Asc => SortDir::Asc,
             Order::Desc => SortDir::Desc,
@@ -239,18 +241,22 @@ impl ApprovalSourceV1 for ProductsApprovalSource {
         if foreign(n) {
             return Ok(SourceCounts::default());
         }
-        let response = super::counts(
-            Extension(self.state.clone()),
-            Extension(self.enforcer.clone()),
+        let counted = super::counted(
+            &self.state,
+            &self.enforcer,
             Some(Extension(ctx.clone())),
             Ok(Query(UnitCountsQuery {
                 state: n.state.clone(),
                 kind: n.kind.clone(),
                 ref_id: n.ref_id,
             })),
+            n.q.clone(),
         )
         .await?;
-        serde_json::from_value(door_json(response).await?).map_err(|e| not_inbox(&e))
+        // The door's counts body, read as the inbox's: the same bytes the door would answer.
+        serde_json::to_value(counted)
+            .and_then(serde_json::from_value)
+            .map_err(|e| not_inbox(&e))
     }
 
     fn system_actors(&self) -> &[Uuid] {

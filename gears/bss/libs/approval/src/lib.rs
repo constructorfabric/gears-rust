@@ -9,6 +9,7 @@ pub mod engine;
 pub mod hash;
 pub mod model;
 mod rules;
+pub mod search;
 pub mod store;
 pub mod subject;
 
