@@ -992,6 +992,9 @@ async fn build_oop_serve_options(
         .map(toolkit_contract::runtime::tls::ClientTlsContext::mode)
         .unwrap_or_default();
     let server_tls = super::tls::oop_listener_tls(cfg.tls.as_ref(), tls)?;
+    if let Some(warning) = super::tls::probe_warning(server_tls.as_deref(), probe_bind_addr) {
+        tracing::warn!("{warning}");
+    }
     let advertise_uri = cfg
         .advertise_uri
         .clone()

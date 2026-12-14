@@ -332,7 +332,7 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
       configs, Helm values and local scripts that start an OoP gear on loopback need the opt-out.
 - **Serve the main listener over TLS** when `oop_http.tls` is set (`bundle`, `client_auth: none | optional |
   required`; cpt-cf-adr-encryption-between-processes). The listener runs tokio-rustls on the process rustls provider,
-  each handshake in its own task under a 10 s timeout, with the server config of the bundle's current generation, so a
+  each handshake in its own task under a 10 s timeout (at most 1024 at once), with the server config of the bundle's current generation, so a
   rotated certificate reaches new connections while open ones keep theirs. The verified client chain is kept as the
   request extension `PeerCertificates` (not used for authorization). With TLS set:
     - the plaintext `probe_bind_addr` sidecar serves only `/healthz`, `/readyz` and `/health`;

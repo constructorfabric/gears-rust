@@ -108,6 +108,8 @@ pub struct ServerTls {
     client_auth: ClientAuth,
     alpn: Vec<Vec<u8>>,
     current: Mutex<Current>,
+    #[cfg(test)]
+    test_hooks: TestHooks,
 }
 
 /// The config in use and the generation it was built from.
@@ -164,6 +166,8 @@ impl ServerTls {
                 failed: None,
             }),
             bundle,
+            #[cfg(test)]
+            test_hooks: TestHooks::default(),
         })
     }
 
@@ -186,42 +190,84 @@ impl ServerTls {
     }
 
     /// The config for a new handshake: the one of the bundle's current
-    /// generation, built on first use.
+    /// generation, built once, on the first handshake that sees it.
     ///
     /// If the config of a new generation cannot be built, new handshakes keep
-    /// the previous one; the failure is logged and counted on the bundle once
-    /// per generation and the build is retried on each new handshake until it
-    /// succeeds or a newer generation arrives.
+    /// the previous one; the failure is logged and counted on the bundle once,
+    /// and that generation is not built again: the next reload of the bundle
+    /// brings the next attempt. The build runs outside the lock, so other
+    /// handshakes are not held up by it.
     #[must_use]
     pub fn config(&self) -> Arc<rustls::ServerConfig> {
         let material = self.bundle.current();
         let generation = material.generation();
-        // Each field is replaced whole, so a poisoned lock still holds a
-        // usable config.
-        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
-        if current.generation != generation {
-            match build_server_config(&self.bundle, &material, self.client_auth, &self.alpn) {
-                Ok(config) => {
-                    current.config = config;
-                    current.generation = generation;
-                    current.failed = None;
-                }
-                Err(err) if current.failed != Some(generation) => {
-                    current.failed = Some(generation);
-                    self.bundle.record_failure();
-                    tracing::error!(
-                        bundle = self.bundle.name(),
-                        generation,
-                        error = %err,
-                        "cannot build a TLS server config for the reloaded bundle; \
-                         new handshakes keep the previous material"
-                    );
-                }
-                Err(_) => {}
+        {
+            // Each field is replaced whole, so a poisoned lock still holds a
+            // usable config.
+            let current = self.lock_current();
+            if current.generation >= generation || current.failed == Some(generation) {
+                return Arc::clone(&current.config);
+            }
+        }
+        let built = self.build(&material);
+        let mut current = self.lock_current();
+        // Another handshake may have settled this generation meanwhile;
+        // generations only grow.
+        if current.generation >= generation || current.failed == Some(generation) {
+            return Arc::clone(&current.config);
+        }
+        match built {
+            Ok(config) => {
+                current.config = config;
+                current.generation = generation;
+                current.failed = None;
+            }
+            Err(err) => {
+                current.failed = Some(generation);
+                self.bundle.record_failure();
+                tracing::error!(
+                    bundle = self.bundle.name(),
+                    generation,
+                    error = %err,
+                    "cannot build a TLS server config for the reloaded bundle; \
+                     new handshakes keep the previous material until the next reload"
+                );
             }
         }
         Arc::clone(&current.config)
     }
+
+    fn lock_current(&self) -> std::sync::MutexGuard<'_, Current> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn build(&self, material: &TlsMaterial) -> Result<Arc<rustls::ServerConfig>, ServerTlsError> {
+        #[cfg(test)]
+        {
+            self.test_hooks
+                .builds
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self
+                .test_hooks
+                .fail
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(ServerTlsError::Build {
+                    bundle: self.bundle.name().to_owned(),
+                    reason: "injected by a test".to_owned(),
+                });
+            }
+        }
+        build_server_config(&self.bundle, material, self.client_auth, &self.alpn)
+    }
+}
+
+/// Lets unit tests count config builds and make them fail.
+#[cfg(test)]
+#[derive(Default)]
+struct TestHooks {
+    builds: std::sync::atomic::AtomicU64,
+    fail: std::sync::atomic::AtomicBool,
 }
 
 /// Serves one fixed identity.

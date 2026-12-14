@@ -12,7 +12,7 @@ use anyhow::{Context as _, Result};
 use tokio_util::sync::CancellationToken;
 use toolkit_contract::runtime::tls::ClientTlsContext;
 use toolkit_security::tls::{
-    BetweenProcesses, ListenerTlsConfig, ServerTls, TlsBundle, TlsBundleSpec,
+    BetweenProcesses, ClientAuth, ListenerTlsConfig, ServerTls, TlsBundle, TlsBundleSpec,
     is_loopback_ip_literal,
 };
 
@@ -287,6 +287,21 @@ fn listener_tls(
     )
     .map_err(|e| anyhow::anyhow!("{setting}: {e}"))?;
     Ok(Some(Arc::new(server)))
+}
+
+/// The start-up warning for a TLS listener with `client_auth: required`
+/// and no plaintext probe listener: kubelet `httpGet` probes cannot present
+/// a client certificate, so they would fail on the TLS listener.
+pub(crate) fn probe_warning(
+    tls: Option<&ServerTls>,
+    probe_bind_addr: Option<SocketAddr>,
+) -> Option<&'static str> {
+    let required = tls.is_some_and(|tls| tls.client_auth() == ClientAuth::Required);
+    (required && probe_bind_addr.is_none()).then_some(
+        "oop_http.tls has client_auth: required and oop_http.probe_bind_addr is not set: probes \
+         that present no client certificate (kubelet httpGet) fail on the TLS listener; set \
+         probe_bind_addr and point the probes at it",
+    )
 }
 
 /// What [`check_oop_listener`] checks.

@@ -868,12 +868,24 @@ async fn serve_loop(
         None => None,
     };
 
-    // Main server: graceful shutdown waits for cancellation, then drains.
+    // A TLS listener whose accept loop died accepts nothing more: stop
+    // serving and fail, rather than look alive.
+    let listener_failure = match &listener {
+        MainListener::Plain(_) => CancellationToken::new(),
+        MainListener::Tls(listener) => listener.failure(),
+    };
+
+    // Main server: graceful shutdown waits for cancellation (or a listener
+    // failure), then drains.
     let shutdown = {
         let cancel = cancel.clone();
         let guard = drain_guard.clone();
+        let failure = listener_failure.clone();
         async move {
-            cancel.cancelled().await;
+            tokio::select! {
+                () = cancel.cancelled() => {}
+                () = failure.cancelled() => {}
+            }
             // Drain step 1/2: flip readiness to 503 and start rejecting new work.
             guard.begin_drain();
             tracing::info!("OoP HTTP server draining (graceful shutdown)");
@@ -905,6 +917,13 @@ async fn serve_loop(
         }
     }
 
+    if listener_failure.is_cancelled() {
+        // Shut the process down: the gear can no longer be reached.
+        cancel.cancel();
+        return Err(anyhow::anyhow!(
+            "the OoP TLS listener stopped accepting connections"
+        ));
+    }
     result
 }
 

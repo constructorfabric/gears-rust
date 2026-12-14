@@ -368,22 +368,26 @@ notifications, works the same on Linux, macOS and Windows and with the atomic sy
   connection, are counted per listener and reason, and emit an audit event, as SECURITY.md §15 requirement 9 requires
   for TLS handshake failures. The event carries at least the listener, the peer address and the failure reason, and is
   rate-limited. The handshake runs with a timeout off the accept loop (10 s from the TCP accept), so a slow client
-  cannot block accepts. The shape below is fixed by TLS-2a for REST listeners (`TlsListener`,
+  cannot block accepts. At most 1024 handshakes run at once per listener; a connection accepted beyond that is closed
+  at once, without a handshake, and counted as `overloaded`. Both values are constants for now; an optional
+  `handshake_timeout` and cap on the shared listener `tls` block are a possible follow-up. The shape below is fixed by TLS-2a for REST listeners (`TlsListener`,
   `libs/toolkit/src/runtime/tls_listener.rs`); TLS-2b and TLS-3 reuse it for the internal listener and grpc-hub.
   * **Event**: a `tracing` event at `WARN` level on the target `toolkit::tls::audit`, message `TLS handshake failed`,
     with the fields `event = "tls_handshake_failed"`, `listener` (`oop_http`; low cardinality), `local_addr`,
     `peer_addr` (IP and port), `bundle` (the listener's bundle name), `reason` (below), `detail` (the rustls or I/O
     error text; never key material) and `suppressed` (events dropped by the rate limit since the previous event of this
     listener). The log pipeline routes the target to audit storage.
-  * **Rate limit**: at most 10 events per listener in a fixed 10 s window; further failures in the window are not
-    emitted but counted, and the count is reported in `suppressed` of the next emitted event. Not keyed by peer, so
-    a flood from many addresses cannot grow state. The metric counts every failure.
+  * **Rate limit**: at most 10 events per listener and reason in a fixed 10 s window; further failures of that reason
+    in the window are not emitted but counted, and the count is reported in `suppressed` of the next emitted event of
+    that reason. Per reason, so a flood of one kind (`not_tls` from a scanner) cannot hide an
+    `untrusted_client_certificate`; not keyed by peer, so a flood from many addresses cannot grow state. The metric
+    counts every failure.
   * **Reasons**: `timeout`, `not_tls` (the first bytes were not a TLS `ClientHello`, for example plaintext HTTP),
     `no_client_certificate`, `untrusted_client_certificate` (a certificate that does not verify against the bundle's
     `ca`: another CA, expired, wrong usage), `peer_rejected_server_certificate` (the client sent an alert such as
     `bad_certificate` or `unknown_ca`, which includes a server name that matches no SAN), `protocol_mismatch` (no
-    common version, cipher suite or ALPN protocol), `connection_closed` (reset or EOF during the handshake) and
-    `other`. A connection closed or reset before a complete `ClientHello` (`closed_before_hello`: TCP health checks,
+    common version, cipher suite or ALPN protocol), `connection_closed` (reset or EOF during the handshake),
+    `overloaded` (the cap on handshakes in flight was reached) and `other`. A connection closed or reset before a complete `ClientHello` (`closed_before_hello`: TCP health checks,
     port scans) is counted but not audited, since no TLS handshake took place.
   * **Metric**: the counter `toolkit.tls.handshake.failures` (scope `toolkit.tls`, attributes `listener` and
     `reason`), exported with the `otel` feature.

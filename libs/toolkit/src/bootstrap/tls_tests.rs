@@ -613,4 +613,16 @@ mod oop_listener {
         assert!((leaf_remaining_seconds(&material, after).unwrap() + 30.0).abs() < 1e-6);
         assert!(leaf_remaining_seconds(&pki.client_bundle(None).current(), before).is_none());
     }
+
+    #[test]
+    fn warns_when_required_client_auth_has_no_probe_listener() {
+        let pki = TestPki::new();
+        let probe: SocketAddr = "127.0.0.1:8081".parse().unwrap();
+        let required = pki.server_tls(ClientAuth::Required);
+        let optional = pki.server_tls(ClientAuth::Optional);
+        assert!(probe_warning(Some(&required), None).is_some());
+        assert!(probe_warning(Some(&required), Some(probe)).is_none());
+        assert!(probe_warning(Some(&optional), None).is_none());
+        assert!(probe_warning(None, None).is_none());
+    }
 }

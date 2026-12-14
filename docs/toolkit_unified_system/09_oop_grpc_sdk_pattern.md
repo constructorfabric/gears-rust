@@ -149,7 +149,8 @@ oop_http:
 
 - The main listener serves TLS through tokio-rustls on the process rustls provider (HTTP/1.1;
   ALPN offers `http/1.1`). Each handshake runs in its own task with a 10 s timeout, so a client
-  that never finishes its handshake does not hold up accepts. Each new handshake uses the
+  that never finishes its handshake does not hold up accepts; at most 1024 handshakes run at once,
+  and a connection beyond that is closed at once (`overloaded`). Each new handshake uses the
   bundle's current material; open connections keep theirs.
 - `client_auth: optional` verifies a client certificate when one is presented (a foreign-CA one
   is still refused); `required` refuses a connection without a certificate from the bundle's
@@ -158,7 +159,8 @@ oop_http:
   `ConnectInfo<SocketAddr>`.
 - The plaintext probe sidecar serves only `/healthz`, `/readyz` and `/health`;
   `/.well-known/openapi.json` and `/openapi.json` are served on the TLS listener only. Point
-  kubelet probes at `probe_bind_addr`.
+  kubelet probes at `probe_bind_addr`; with `client_auth: required` and no `probe_bind_addr`,
+  start-up logs a warning, since probes without a client certificate fail on the TLS listener.
 - The default `advertise_uri` is `https://…`; an explicit `http://` one is a start-up error. An
   `https` advertise without `oop_http.tls` (an external TLS terminator) stays accepted.
 - Mode rules, checked at start-up (they take effect once `native` and `mesh` are accepted):
@@ -173,7 +175,7 @@ oop_http:
   listener says whether it does.
 - A failed handshake closes the connection, counts in `toolkit.tls.handshake.failures`
   (attributes `listener`, `reason`, with `otel`) and emits an audit event on the tracing target
-  `toolkit::tls::audit`, rate-limited per listener. The event fields and the reasons are listed in
+  `toolkit::tls::audit`, rate-limited per listener and reason. The event fields and the reasons are listed in
   ADR-0013 "Failure behaviour".
 
 ## OoP Bootstrap Library

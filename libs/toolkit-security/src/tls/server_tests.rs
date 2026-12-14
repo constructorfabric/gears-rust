@@ -153,3 +153,50 @@ fn client_auth_parses_lowercase() {
             .is_err()
     );
 }
+
+#[test]
+fn a_failed_build_keeps_the_old_config_and_is_not_retried_per_handshake() {
+    use std::sync::atomic::Ordering;
+
+    let pki = Pki::new();
+    let bundle = pki.bundle(true, true);
+    let tls = ServerTls::new(Arc::clone(&bundle), ClientAuth::Required, Vec::new()).unwrap();
+    let before = tls.config();
+    assert_eq!(
+        tls.test_hooks.builds.load(Ordering::SeqCst),
+        0,
+        "built in new()"
+    );
+
+    tls.test_hooks.fail.store(true, Ordering::SeqCst);
+    pki.write_leaf(&["rotated.gears.svc"], &[]);
+    assert!(matches!(
+        bundle.reload_if_changed(SystemTime::now()),
+        ReloadOutcome::Reloaded { generation: 2 }
+    ));
+    for _ in 0..5 {
+        assert!(Arc::ptr_eq(&before, &tls.config()), "the old config stays");
+    }
+    assert_eq!(
+        tls.test_hooks.builds.load(Ordering::SeqCst),
+        1,
+        "built once"
+    );
+    assert_eq!(bundle.reload_failures(), 1, "counted once");
+
+    // The failed generation is not retried; the next reload is.
+    tls.test_hooks.fail.store(false, Ordering::SeqCst);
+    assert!(Arc::ptr_eq(&before, &tls.config()));
+    pki.write_leaf(&["again.gears.svc"], &[]);
+    assert!(matches!(
+        bundle.reload_if_changed(SystemTime::now()),
+        ReloadOutcome::Reloaded { generation: 3 }
+    ));
+    let after = tls.config();
+    assert!(!Arc::ptr_eq(&before, &after));
+    assert!(
+        Arc::ptr_eq(&after, &tls.config()),
+        "built once per generation"
+    );
+    assert_eq!(tls.test_hooks.builds.load(Ordering::SeqCst), 2);
+}

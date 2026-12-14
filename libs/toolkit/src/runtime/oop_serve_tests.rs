@@ -2521,4 +2521,28 @@ mod tls {
         }
         stop(server, &cancel).await;
     }
+
+    #[tokio::test]
+    async fn a_dead_tls_accept_loop_fails_the_server_and_cancels_the_process() {
+        let (listener, _tx) =
+            crate::runtime::tls_listener::tests::listener_with_loop(tokio::spawn(async {
+                panic!("accept loop bug")
+            }));
+        let cancel = CancellationToken::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_loop(
+                MainListener::Tls(listener),
+                Router::new(),
+                DrainGuard::new(readiness(Vec::<String>::new())),
+                None,
+                Duration::from_millis(100),
+                cancel.clone(),
+            ),
+        )
+        .await
+        .expect("the serve loop ends");
+        assert!(result.is_err(), "{result:?}");
+        assert!(cancel.is_cancelled(), "the process is told to shut down");
+    }
 }
