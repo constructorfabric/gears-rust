@@ -106,9 +106,9 @@ const STREAM_BUFFER_SWEEP_PERIOD: Duration = Duration::from_mins(5);
 /// [`Gear::init`] runs. All runtime handles live behind a
 /// [`OnceLock`] that is populated inside `init()` once the
 /// `GearCtx` is available.
+#[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::gear(
     name = "chat-engine",
-    deps = [authz_resolver],
     capabilities = [db, rest, stateful],
     client = chat_engine_sdk::ChatEngineBackendPlugin,
     ctor = ChatEngineModule::new(),

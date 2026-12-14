@@ -36,9 +36,9 @@ pub(crate) type ConcreteAppServices =
     AppServices<OrmUsersRepository, OrmCitiesRepository, OrmAddressesRepository>;
 
 /// Main gear struct with DDD-light layout and proper `ClientHub` integration
+#[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::gear(
     name = "users-info",
-    deps = [authz_resolver],
     capabilities = [db, rest]
 )]
 pub struct UsersInfo {

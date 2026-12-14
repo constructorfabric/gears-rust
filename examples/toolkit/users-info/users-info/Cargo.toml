@@ -22,7 +22,7 @@ integration = []    # gate integration tests
 users-info-sdk = { path = "../users-info-sdk", features = ["odata"] }
 
 # AuthZ resolver for authorization (PEP flow)
-authz-resolver-sdk = { workspace = true }
+authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
 
 # Core dependencies
 anyhow = { workspace = true }

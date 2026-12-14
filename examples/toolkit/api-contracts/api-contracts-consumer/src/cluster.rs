@@ -12,10 +12,8 @@
 //! coordination domain rather than to this gear's name; deriving the profile
 //! from the ident would yield `audit-profile` and bind nothing.
 //!
-//! Deliberately **no `deps = [cluster]`** on the gear. `deps` still re-exports
-//! the named crate (until #6285 step 2c), so declaring it would link the cluster
-//! gear into every binary that contains this consumer, including an
-//! out-of-process one that must not run cluster. Nothing is lost: the cluster gear declares the `system` capability
+//! Deliberately **no `deps = [cluster]`** or `after = ["cluster"]` on the gear:
+//! the edge is not needed. Nothing is lost: the cluster gear declares the `system` capability
 //! and therefore starts before any application consumer, and readiness gating
 //! comes from cluster-sdk's own `ConsumerRegistration::dep_gear`. The reasoning
 //! is written out in `cluster/tests/consumer_wiring.rs:71-90`.

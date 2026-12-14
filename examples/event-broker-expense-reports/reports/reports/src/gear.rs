@@ -134,7 +134,7 @@ const REPLICA_ID_VARIABLE: &str = "REPLICA_ID";
 #[toolkit::gear(
     name = "reports",
     capabilities = [db, rest, stateful],
-    deps = [authn_resolver],
+    after = ["authn-resolver"],
     gts_publication(crates = [reports_sdk]),
     lifecycle(entry = "serve", stop_timeout = "30s")
 )]

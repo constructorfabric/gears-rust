@@ -35,9 +35,9 @@ const MEMORY_ID: &str = "memory";
 ///
 /// Owns the metadata DB and the REST surface (`/api/file-storage/v1`). Content never
 /// transits this gear (signed URLs against the sidecar), and it runs no background worker.
+#[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::gear(
     name = "file-storage",
-    deps = [authz_resolver],
     capabilities = [db, rest]
 )]
 pub struct FileStorageGear {
