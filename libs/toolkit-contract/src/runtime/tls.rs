@@ -175,6 +175,42 @@ impl ClientTlsContext {
         }
     }
 
+    /// The TLS connector of a gRPC client to the `DirectoryService` at
+    /// `endpoint` (`TOOLKIT_DIRECTORY_ENDPOINT`, api-gateway's
+    /// `gateway_proxy.directory_endpoint`), checked against the mode before
+    /// any channel exists, so no credential is sent to a refused endpoint:
+    ///
+    /// - `https`: a connector on the default client bundle
+    ///   (`tls.client.bundle`), or the `WebPKI` roots without one.
+    /// - anything else: `None` (tonic's own connector). Under `native` only a
+    ///   loopback IP literal, a UDS or a named pipe is allowed; a host name,
+    ///   `localhost` included, is refused (ADR-0013 "Exemptions").
+    ///
+    /// # Errors
+    /// The endpoint is refused under `native`, or the TLS config cannot be
+    /// built from the bundle.
+    pub fn directory_connector(
+        &self,
+        endpoint: &str,
+    ) -> Result<Option<toolkit_http::H2TlsConnector>, String> {
+        if crate::runtime::config::is_https(endpoint) {
+            return toolkit_http::H2TlsConnector::new(self.default_bundle.clone(), None)
+                .map(Some)
+                .map_err(|e| format!("directory client: cannot build the TLS config: {e}"));
+        }
+        if self.mode == BetweenProcesses::Native
+            && !toolkit_security::tls::is_local_endpoint(endpoint)
+        {
+            return Err(format!(
+                "directory endpoint {endpoint}: tls.between_processes is native, so the \
+                 directory must be dialled over https, or in plaintext only at a loopback IP \
+                 literal, a UDS or a named pipe (a host name, localhost included, gets no \
+                 exemption)"
+            ));
+        }
+        Ok(None)
+    }
+
     /// Configure `builder` for a process-level inter-process client that has
     /// no per-client settings (the edge reverse proxy, the `OpenAPI` spec
     /// fetcher): the default bundle, and the transport of this mode.

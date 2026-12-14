@@ -226,9 +226,76 @@ fn tls_is_a_known_tuning_key_and_rejects_unknown_subkeys() {
     let t: ClientTuning =
         serde_json::from_value(serde_json::json!({ "tls": { "bundle": "internal" } })).unwrap();
     assert_eq!(t.tls_bundle_name(), Some("internal"));
-    assert!(t.grpc_ignored_knobs().contains(&"tls"));
+    // gRPC clients apply `tls` too (TLS-3).
+    assert!(!t.grpc_ignored_knobs().contains(&"tls"));
     assert!(
         serde_json::from_value::<ClientTuning>(serde_json::json!({ "tls": { "bundel": "x" } }))
             .is_err()
     );
+}
+
+/// The directory client's connector (TLS-3): `https` gets the default
+/// bundle in every mode; plaintext is refused under `native` unless the
+/// endpoint is a loopback IP literal, a UDS or a named pipe.
+#[tokio::test]
+async fn directory_connector_follows_the_mode() {
+    let f = fixture();
+    for mode in [
+        BetweenProcesses::None,
+        BetweenProcesses::Native,
+        BetweenProcesses::Mesh,
+    ] {
+        let ctx = context(&f, mode, Some("internal"));
+        assert!(
+            ctx.directory_connector("https://directory.gears.svc:50051")
+                .unwrap()
+                .is_some(),
+            "{mode}"
+        );
+        assert!(
+            ctx.directory_connector("http://127.0.0.1:50051")
+                .unwrap()
+                .is_none()
+        );
+        let host = ctx.directory_connector("http://localhost:50051");
+        if mode == BetweenProcesses::Native {
+            assert!(host.unwrap_err().contains("native"));
+        } else {
+            assert!(host.unwrap().is_none(), "{mode}");
+        }
+    }
+    let native = context(&f, BetweenProcesses::Native, Some("internal"));
+    for local in ["unix:///run/gears/hub.sock", "http://[::1]:50051"] {
+        assert!(
+            native.directory_connector(local).unwrap().is_none(),
+            "{local}"
+        );
+    }
+    assert!(
+        native
+            .directory_connector("http://directory.gears.svc:50051")
+            .is_err()
+    );
+}
+
+/// A gRPC client applies the TLS bundle of its tuning (TLS-3): `apply_to`
+/// puts it on the config, and `lazy_channel` builds an `https` channel with
+/// it while a plaintext host is refused under `native`.
+#[cfg(feature = "grpc-client")]
+#[tokio::test]
+async fn grpc_client_applies_the_bundle_and_the_mode() {
+    let f = fixture();
+    let native = context(&f, BetweenProcesses::Native, Some("internal"));
+    let tuning = ClientTuning::default().with_client_tls(Some(native));
+    let https = tuning.apply_to("https://orders.gears.svc:50051");
+    assert_eq!(
+        https.tls_bundle.as_ref().map(|b| b.name()),
+        Some("internal")
+    );
+    assert!(crate::grpc::lazy_channel(&https).is_ok());
+    let err = crate::grpc::lazy_channel(&tuning.apply_to("http://localhost:50051"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("native"), "{err}");
+    assert!(crate::grpc::lazy_channel(&tuning.apply_to("http://127.0.0.1:50051")).is_ok());
 }

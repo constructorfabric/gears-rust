@@ -402,6 +402,56 @@ where
     })
 }
 
+/// [`connect_lazy`] through `connector` instead of tonic's TCP connector:
+/// the endpoint settings of `cfg` (timeouts, keepalive) and a channel that
+/// connects on first use. For a TLS connector such as `toolkit-http`'s
+/// `H2TlsConnector` (ADR-0013); tonic's own TLS features stay off. Not for
+/// `unix:` endpoints, which tonic's own connector handles.
+///
+/// # Errors
+/// Outside a Tokio runtime, or for an invalid `uri`; never for an
+/// unreachable peer.
+pub fn connect_lazy_with_connector<C>(
+    uri: impl Into<String>,
+    cfg: &GrpcClientConfig,
+    connector: C,
+) -> anyhow::Result<Channel>
+where
+    C: tower::Service<http::Uri> + Send + 'static,
+    C::Response: hyper::rt::Read + hyper::rt::Write + Send + Unpin,
+    C::Future: Send,
+    tonic::codegen::StdError: From<C::Error> + Send,
+{
+    if tokio::runtime::Handle::try_current().is_err() {
+        anyhow::bail!(
+            "connect_lazy_with_connector for '{}' must be called within a Tokio runtime context",
+            cfg.service_name
+        );
+    }
+    let endpoint = build_endpoint(uri.into(), cfg)?;
+    Ok(endpoint.connect_with_connector_lazy(connector))
+}
+
+/// One eager connection attempt through `connector`, with the endpoint
+/// settings of `cfg`. See [`connect_lazy_with_connector`].
+///
+/// # Errors
+/// An invalid `uri`, or the connection (including the TLS handshake) fails.
+pub async fn connect_with_connector<C>(
+    uri: impl Into<String>,
+    cfg: &GrpcClientConfig,
+    connector: C,
+) -> anyhow::Result<Channel>
+where
+    C: tower::Service<http::Uri> + Send + 'static,
+    C::Response: hyper::rt::Read + hyper::rt::Write + Send + Unpin,
+    C::Future: Send,
+    tonic::codegen::StdError: From<C::Error> + Send,
+{
+    let endpoint = build_endpoint(uri.into(), cfg)?;
+    Ok(endpoint.connect_with_connector(connector).await?)
+}
+
 /// Simple connection helper without custom configuration.
 ///
 /// Uses default configuration with the provided service name.

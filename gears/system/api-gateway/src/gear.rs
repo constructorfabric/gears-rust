@@ -182,6 +182,18 @@ impl ApiGateway {
         // Fail fast on a zero request timeout, which would 504 every request.
         cfg.defaults.validate().map_err(|e| anyhow::anyhow!(e))?;
         self.config.store(Arc::new(cfg.clone()));
+        // The directory endpoint against `tls.between_processes` (ADR-0013):
+        // under `native` a plaintext host is refused here, at init, instead of
+        // being retried behind a ready gateway.
+        if cfg.gateway_proxy.enabled
+            && let Some(endpoint) = cfg.gateway_proxy.directory_endpoint.as_deref()
+        {
+            client_tls
+                .clone()
+                .unwrap_or_default()
+                .directory_connector(endpoint)
+                .map_err(|e| anyhow::anyhow!("gateway_proxy: {e}"))?;
+        }
         *self.client_tls.lock() = client_tls;
 
         debug!(
@@ -1229,7 +1241,9 @@ impl ApiGateway {
         }
 
         let interval = Duration::from_secs(cfg.sync_interval_secs);
-        if let Some(directory) = Self::connect_with_backoff(&cfg, credential, &cancel).await {
+        if let Some(directory) =
+            Self::connect_with_backoff(&cfg, credential, client_tls.as_ref(), &cancel).await
+        {
             // Drive the sync loop through the `GatewayProvider` trait so the
             // edge is pluggable (built-in reverse proxy here; a Kong/Tyk adapter
             // for Mode B). The built-in provider writes into the shared registry
@@ -1269,6 +1283,7 @@ impl ApiGateway {
     async fn connect_with_backoff(
         cfg: &GatewayProxyConfig,
         credential: Option<InternalAuthInterceptor>,
+        client_tls: Option<&toolkit_contract::runtime::tls::ClientTlsContext>,
         cancel: &CancellationToken,
     ) -> Option<Arc<dyn DirectoryClient>> {
         const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
@@ -1276,7 +1291,7 @@ impl ApiGateway {
 
         let mut backoff = INITIAL_BACKOFF;
         loop {
-            match Self::connect_directory(cfg, credential.clone()).await {
+            match Self::connect_directory(cfg, credential.clone(), client_tls).await {
                 Ok(directory) => return Some(directory),
                 Err(err) => tracing::warn!(
                     error = %err,
@@ -1302,18 +1317,40 @@ impl ApiGateway {
     }
 
     /// Connect to the `DirectoryService`, attaching `interceptor` (the
-    /// platform-plane credential) when there is one.
+    /// platform-plane credential) when there is one. An `https` endpoint
+    /// connects over TLS with the process client bundle (ADR-0013); a
+    /// plaintext one the mode refuses was already refused at `init`, and is
+    /// refused again here before any connection.
     ///
     /// # Errors
-    /// Returns an error if `directory_endpoint` is unset or the connection fails.
+    /// Returns an error if `directory_endpoint` is unset, the TLS mode refuses
+    /// it, or the connection fails.
     async fn connect_directory(
         cfg: &GatewayProxyConfig,
         interceptor: Option<InternalAuthInterceptor>,
+        client_tls: Option<&toolkit_contract::runtime::tls::ClientTlsContext>,
     ) -> anyhow::Result<Arc<dyn DirectoryClient>> {
         let endpoint = cfg.directory_endpoint.clone().ok_or_else(|| {
             anyhow::anyhow!("gateway_proxy.enabled but directory_endpoint is unset")
         })?;
 
+        let connector = client_tls
+            .cloned()
+            .unwrap_or_default()
+            .directory_connector(&endpoint)
+            .map_err(anyhow::Error::msg)?;
+        if let Some(connector) = connector {
+            let channel = toolkit_transport_grpc::client::connect_with_connector(
+                endpoint,
+                &toolkit_transport_grpc::client::GrpcClientConfig::new("directory"),
+                connector,
+            )
+            .await?;
+            let interceptor = interceptor.unwrap_or_else(InternalAuthInterceptor::disabled);
+            return Ok(Arc::new(
+                DirectoryGrpcClient::from_channel_with_interceptor(channel, interceptor),
+            ));
+        }
         let client = match interceptor {
             Some(interceptor) => {
                 DirectoryGrpcClient::connect_with_interceptor(endpoint.clone(), interceptor).await?
@@ -2201,7 +2238,7 @@ mod tests {
             directory_endpoint: None,
             ..Default::default()
         };
-        let err = ApiGateway::connect_directory(&cfg, None)
+        let err = ApiGateway::connect_directory(&cfg, None, None)
             .await
             .err()
             .expect("missing directory_endpoint must error");
@@ -2237,10 +2274,39 @@ mod tests {
             interceptor.is_some(),
             "internal_auth must yield a credential"
         );
-        let result = ApiGateway::connect_directory(&cfg, interceptor).await;
+        let result = ApiGateway::connect_directory(&cfg, interceptor, None).await;
         assert!(
             result.is_err(),
             "connect must fail against an unreachable directory endpoint"
+        );
+    }
+
+    /// Under `tls.between_processes: native` a plaintext directory endpoint
+    /// named by host is refused before any connection (ADR-0013); a loopback
+    /// IP literal is exempt.
+    #[tokio::test]
+    async fn connect_directory_refuses_plaintext_host_under_native() {
+        let native = toolkit_contract::runtime::tls::ClientTlsContext::new(
+            toolkit_security::tls::BetweenProcesses::Native,
+            std::collections::BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let cfg = GatewayProxyConfig {
+            enabled: true,
+            directory_endpoint: Some("http://localhost:1".to_owned()),
+            ..Default::default()
+        };
+        let err = ApiGateway::connect_directory(&cfg, None, Some(&native))
+            .await
+            .err()
+            .expect("a plaintext host must be refused under native");
+        assert!(err.to_string().contains("native"), "{err}");
+        assert!(
+            native
+                .directory_connector("http://127.0.0.1:1")
+                .unwrap()
+                .is_none()
         );
     }
 

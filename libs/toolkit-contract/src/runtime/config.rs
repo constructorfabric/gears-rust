@@ -243,7 +243,7 @@ pub struct ClientConfig {
     /// certificate is presented when the server asks for one; each new
     /// connection uses the bundle's current material. `None` keeps
     /// `toolkit-http`'s defaults (`WebPKI` roots, no client certificate). REST
-    /// only for now: the gRPC client gets TLS in a later step.
+    /// and gRPC (`https` endpoints) alike.
     pub tls_bundle: Option<Arc<toolkit_security::tls::TlsBundle>>,
 
     /// With [`require_tls`](Self::require_tls), still allow plaintext to a

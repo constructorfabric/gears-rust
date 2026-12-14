@@ -707,7 +707,8 @@ impl Prepared {
             .as_ref()
             .and_then(|cfg| cfg.internal_auth.as_ref());
         info!("Creating directory service client (lazy connect) for {endpoint}");
-        let (directory, provider) = build_directory_client(endpoint, auth, &self.cancel).await?;
+        let (directory, provider) =
+            build_directory_client(endpoint, auth, &self.client_tls, &self.cancel).await?;
         info!("Directory service client ready (will connect on first use)");
         let directory: Arc<dyn DirectoryClient> = Arc::new(directory);
         let init_deadline = self.config.server.init_deadline();
@@ -1090,16 +1091,19 @@ async fn build_internal_authenticator(
 async fn build_directory_client(
     directory_endpoint: &str,
     internal_auth_cfg: Option<&toolkit_security::InternalAuthConfig>,
+    tls: &toolkit_contract::runtime::tls::ClientTlsContext,
     cancel: &CancellationToken,
 ) -> Result<(
     DirectoryGrpcClient,
     Option<toolkit_contract::runtime::config::InternalTokenProvider>,
 )> {
     // Validate the endpoint up front — before any credential-source work — so a
-    // malformed endpoint is reported ahead of a credential failure. The lazy
-    // client performs no connection, only URI validation; it is reused as-is on
-    // the no-credential path.
-    let client = DirectoryGrpcClient::connect_lazy(directory_endpoint)?;
+    // malformed endpoint, or one the TLS mode refuses (ADR-0013), is reported
+    // ahead of a credential failure and no credential is ever built for it.
+    // The lazy client performs no connection, only URI validation; it is
+    // reused as-is on the no-credential path.
+    let disabled = toolkit_transport_grpc::InternalAuthInterceptor::disabled();
+    let client = super::directory_client::lazy_directory_client(directory_endpoint, tls, disabled)?;
 
     let Some(cfg) = internal_auth_cfg else {
         return Ok((client, None));
@@ -1115,7 +1119,7 @@ async fn build_directory_client(
     // Rebuild with the interceptor attached (it must be set at construction);
     // the endpoint was already validated above.
     let client =
-        DirectoryGrpcClient::connect_lazy_with_interceptor(directory_endpoint, interceptor)?;
+        super::directory_client::lazy_directory_client(directory_endpoint, tls, interceptor)?;
     Ok((client, Some(provider)))
 }
 

@@ -5453,6 +5453,7 @@ dependencies = [
  "cf-gears-toolkit-security",
  "futures-util",
  "http",
+ "hyper",
  "parking_lot",
  "secrecy",
  "serde",

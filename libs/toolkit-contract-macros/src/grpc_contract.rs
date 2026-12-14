@@ -449,9 +449,10 @@ fn generate_client_struct(model: &GrpcContractModel, support: &TokenStream) -> T
             ///
             /// # Errors
             ///
-            /// Returns a `TransportError` for an invalid endpoint, an `https`
-            /// endpoint (no TLS support yet), a plaintext endpoint under
-            /// `require_tls`, or a call outside a Tokio runtime.
+            /// Returns a `TransportError` for an invalid endpoint, a plaintext
+            /// endpoint under `require_tls`, a TLS config that cannot be
+            /// built, or a call outside a Tokio runtime. An `https` endpoint
+            /// connects over TLS with the config's TLS bundle.
             pub fn connect_lazy(
                 config: #support::runtime::config::ClientConfig,
             ) -> ::std::result::Result<
@@ -474,14 +475,11 @@ fn generate_client_struct(model: &GrpcContractModel, support: &TokenStream) -> T
                 Self,
                 #support::runtime::transport_error::TransportError,
             > {
-                // Refuses an `https` endpoint (tonic has no TLS here and would
-                // send it in plaintext) and, under `require_tls`, a plaintext
-                // one, so the platform credential never goes over cleartext h2c
-                // (`cpt-cf-adr-two-plane-auth`).
-                #support::grpc::check_tls(&config)?;
-                let endpoint = #support::grpc::configured_endpoint(&config)?;
-                let channel = endpoint.connect().await
-                    .map_err(|e| #support::runtime::transport_error::TransportError::network(e))?;
+                // Refuses a plaintext endpoint under `require_tls`, so the
+                // platform credential never goes over cleartext h2c
+                // (`cpt-cf-adr-two-plane-auth`), and connects an `https` one
+                // over TLS (ADR-0013).
+                let channel = #support::grpc::connect_channel(&config).await?;
                 Ok(Self::new(channel, config))
             }
         }

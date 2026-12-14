@@ -89,6 +89,8 @@ jobs:
               - '.cargo/**'
               - 'tools/scripts/check_crypto_facade.py'
               - 'tools/scripts/tests/test_crypto_facade.py'
+              - 'tools/scripts/check_tonic_tls.py'
+              - 'tools/scripts/tests/test_tonic_tls.py'
               # Input to `make check-release-config` in the repo-checks job: a config-only
               # edit must still get the release configuration validated.
               - 'release-plz.toml'
@@ -275,6 +277,13 @@ jobs:
         run: |
           python3 tools/scripts/check_crypto_facade.py
           python3 -m unittest discover -s tools/scripts/tests -p test_crypto_facade.py
+
+      # gRPC TLS uses the rustls configuration of ADR-0013 (hyper-rustls on the
+      # client, tokio-rustls on the server); tonic's own TLS features stay off.
+      - name: No tonic TLS features
+        run: |
+          python3 tools/scripts/check_tonic_tls.py
+          python3 -m unittest discover -s tools/scripts/tests -p test_tonic_tls.py
 
       # The wrapper turns compiler/lint errors into annotations titled by
       # their code (E0308, DE0904, clippy::...) when the command fails.
