@@ -568,11 +568,11 @@ async fn rotation_reaches_new_connections_and_keeps_open_ones() {
 #[tokio::test]
 async fn a_stalled_handshake_does_not_block_accepts() {
     let pki = Pki::new("installation");
-    let timeout = Duration::from_millis(500);
+    let timeout = Duration::from_secs(3);
     let hub = TlsHub::start_with_timeout(pki.server_bundle(), ClientAuth::Required, timeout).await;
 
-    let mut stalled = TcpStream::connect(hub.addr()).await.unwrap();
     let started = Instant::now();
+    let mut stalled = TcpStream::connect(hub.addr()).await.unwrap();
     let reply = echo(contract_channel(&hub.endpoint, pki.client_bundle()))
         .await
         .unwrap();
