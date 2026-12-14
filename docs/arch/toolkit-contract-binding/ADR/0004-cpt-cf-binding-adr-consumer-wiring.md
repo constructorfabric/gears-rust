@@ -839,8 +839,13 @@ gears:
   wired, the runtime fails (`check_client_transports`) for an entry whose `transport` no registration
   of the (gear, dependency) pair compiled in, also when a co-located provider won. A contract compiled
   for one transport keeps it when the entry asks for another, so the error comes only when no contract
-  of the pair compiled the value in. Hand-written wire fns report their fixed transport with
-  `WireInput::report_compiled`: GTS-publication registry clients `rest`, cluster-sdk `grpc`.
+  of the pair compiled the value in.
+  **Duty of a hand-written wire fn:** call `WireInput::report_compiled(&[...])` with its fixed
+  transport (or `select_transport` if it picks), before any early return, the local short-circuit
+  included. A wire fn that omits it never reports its transport compiled in, so an entry `transport`
+  for its dependency fails start-up as "not compiled in" unless another registration of the pair
+  reports it; without an entry `transport` nothing changes. In this repository the GTS-publication
+  registry clients report `rest` and cluster-sdk reports `grpc`.
 * `options` is always passed to the SDK together with the binding kind, local or remote. The SDK
   parses it and decides whether it applies to a local binding, for example by wrapping the local
   client per consumer (`wrap_local`, proposed in the
@@ -868,9 +873,10 @@ gears:
   in config. Only a gear that consumes the dep over both transports at once (per-contract
   `transport =` in code) needs the pair: `endpoint` for REST and `grpc_endpoint` for gRPC, and
   `endpoint` alone stays a boot error (the both-transports check in the same file).
-  *As implemented in #5752:* the `warn!` fires once per entry whenever both keys are set, also for a
-  gear that needs the pair. `grpc_endpoint` alone, or with a picked `transport: rest`, is accepted
-  without a warning or an error, as before.
+  *As implemented in #5752:* the `warn!` fires once per entry when both keys are set, except when
+  the gear wired the dependency over both REST and gRPC in the same wiring batch, which needs the
+  pair. `grpc_endpoint` alone, or with a picked `transport: rest`, is accepted without a warning or
+  an error, as before.
 * Every entry, its transport knobs and its `options` are parsed and validated at boot, also when a
   co-located provider wins, so a typo fails in a single-process run. Errors name the consuming gear,
   the dependency and the full config path. Existing entries stay valid.
@@ -905,13 +911,20 @@ consumer can silently bypass the provider-side choice.
 
 *As implemented in #5752:* `#[toolkit::provides]` registers a REST or gRPC client with
 `ClientHub::register_provided_proxy` (process-wide, whichever view registers it, and marked as
-provided) and the local client with `register`, as before. The consumer's wire fn checks
-`has_provided_proxy` right after its local short-circuit and returns `WireOutcome::Provided`, building
-nothing. This ADR does not say how readiness treats the first row; the runtime marks the dependency
-resolved at wiring time, as for a static `endpoint`, because the provided client always has the static
-`endpoint` of its `clients.provides` entry. A plain process-wide proxy (`ClientRegistration::remote`
-from a composition) is not "provided" and keeps its former treatment. The `warn!` of the first two
-rows fires once per entry when it sets `transport`, `endpoint` or `grpc_endpoint`.
+provided) and the local client with `register`, as before. The consumer's wire fn, and the
+GTS-publication wire fn, check `has_provided_proxy` right after the local short-circuit and return
+`WireOutcome::Provided`, building nothing. A plain process-wide proxy (`ClientRegistration::remote`
+from a composition) is not "provided" and keeps its former treatment. In the first two rows the
+`warn!` fires once per entry and names the keys the entry sets itself that have no effect:
+`transport`, `endpoint`, `grpc_endpoint`, tuning knobs such as `timeout` and `require_tls`, and a
+non-empty `options` block; keys inherited from `clients.defaults` are not reported.
+
+**Amended 2026-12-14 (#5752): readiness of the first row.** A `WireOutcome::Provided` dependency is resolved at
+wiring time, exactly like a consumer's static `endpoint`: the provided client always has the static
+`endpoint` of its `clients.provides.<contract>` entry, and no directory lookup could change where it
+goes. To make that safe, the `endpoint` of a `rest` or `grpc` provides entry is validated as an
+absolute URI (scheme and host) at boot, like a consumer's `endpoint`; anything else is a boot error
+naming `gears.<gear>.clients.provides.<contract>.endpoint`. Probing static addresses is left open.
 
 ### Consequences of the amendment
 
@@ -937,8 +950,12 @@ rows fires once per entry when it sets `transport`, `endpoint` or `grpc_endpoint
   (`consumes.rs`, trybuild `consumes_transports*`); runtime tests for the pick and its readiness, two
   consumers of one provider on different transports, `endpoint` for a picked gRPC client, a transport
   not compiled in failing start-up, the per-pair rule, a local provider winning over an explicit
-  transport, consumers of a `clients.provides` client, and the `grpc_endpoint` deprecation
-  (`host_runtime_transport_tests.rs`); the real `PaymentApi` SDK on both transports and a
+  transport, the no-effect warning for the entry's own keys, independent tuning of two consumers,
+  consumers of a `clients.provides` client (also a provider gear and its consumer through the full
+  start-up, and an invalid provides `endpoint` failing it), and the `grpc_endpoint` deprecation and
+  its exception (`host_runtime_transport_tests.rs`); provides `endpoint` validation
+  (`wiring.rs`, `wiring_tests.rs`); the GTS-publication wire fn using a provided registry client
+  (trybuild `gts_publication_publisher_consuming_its_registry`); the real `PaymentApi` SDK on both transports and a
   `clients.provides` provider (`api-contracts/tests/consumes_transport.rs`), and a `HostRuntime` run
   whose entry picks gRPC with `endpoint` and calls a tonic server
   (`api-contracts/tests/consumes_transport_runtime.rs`).
