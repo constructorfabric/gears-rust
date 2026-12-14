@@ -427,7 +427,7 @@ arch_status_svg_update: py-env
 
 # -------- Tests --------
 
-.PHONY: test-no-macros test-macros test-db test-integration test-graph-storage test-graph-storage-pg test-cluster-k8s coverage-cluster-k8s test-durable-execution-pg coverage-durable-execution-pg test-eb-pg test-eb-sqlite test-eb-mysql test-eb-mariadb test-eb-kafka test-github-mirror-db test-fips
+.PHONY: test-no-macros test-macros test-registered-gears test-db test-integration test-graph-storage test-graph-storage-pg test-cluster-k8s coverage-cluster-k8s test-durable-execution-pg coverage-durable-execution-pg test-eb-pg test-eb-sqlite test-eb-mysql test-eb-mariadb test-eb-kafka test-github-mirror-db test-fips
 
 # Run the workspace tests except the macro test crates (CI test job)
 test-no-macros: install-tools
@@ -440,6 +440,18 @@ test-macros: install-tools
 	$(call nextest_run,macros-db,-p cf-gears-toolkit-db-macros)
 	$(call nextest_run,macros-toolkit,-p cf-gears-toolkit-macros-tests)
 	$(call nextest_run,macros-gts-lto,-p cf-gears-toolkit-gts-macros --test release_lto --run-ignored ignored-only)
+
+# Run the registered-gear snapshots under the feature sets the default-feature workspace run
+# does not build: the example server with the EXAMPLE_SERVER_FEATURES preset, and the
+# test-flight-control core profile (contract-binding ADR-0004, "No forced linking").
+# The preset comes from `cargo gears ls features`, so an empty one is an error, not a
+# silent default-feature run.
+test-registered-gears: install-tools
+	$(call print_target_banner)
+	@test -n "$(EXAMPLE_SERVER_FEATURES)" \
+		|| { echo "EXAMPLE_SERVER_FEATURES is empty: is cargo-gears on PATH?" >&2; exit 1; }
+	$(call nextest_run,registered-gears-example-server,-p cf-gears-example-server $(EXAMPLE_SERVER_FEATURE_ARGS) -E 'test(registered_gears)')
+	$(call nextest_run,registered-gears-test-flight-control,-p test-flight-control --features core --bins -E 'test(the_binary_links_exactly_the_core_gears)')
 
 ## Run the graph-storage gear's database-free suites
 ## Unit tests, the in-memory conformance lane, the domain-service and REST

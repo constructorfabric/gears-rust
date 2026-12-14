@@ -783,9 +783,12 @@ code uses them, and a binary that relied on the re-export links those gears itse
 server's features now enable the features of the gears they need, for example `mini-chat` enables
 `oagw` and `oagw` enables `credstore`). The snapshot is a `#[test]` beside each binary's
 `registered_gears.rs` that compares the sorted names from `GearRegistry::discover_and_build` with
-the expected list (`registered_gears_tests.rs` in the example server, Flight Control, github-mirror
-CLI and `cluster-oop`; `composition_tests.rs` in event-broker-server; `authn_bridge_tests.rs` in
-test-flight-control).
+the expected list. The platform binaries have one: `registered_gears_tests.rs` in the example
+server, Flight Control, github-mirror CLI and `cluster-oop`; `composition_tests.rs` in
+event-broker-server; `authn_bridge_tests.rs` in test-flight-control. `make test-registered-gears`
+runs the example server's under its feature preset and test-flight-control's under `core` in CI.
+The example binaries (the OoP examples under `examples/`, built only with `oop_module`, and
+users-info-server) have no snapshot yet: they rely on their explicit `registered_gears.rs` alone.
 
 ### Migration of `deps`
 
