@@ -60,8 +60,11 @@ gears:
   route has the same tenant and platform auth layers on either listener; a
   client certificate is not a platform identity. A refused route gets the
   same answer as a path that matches no route (404, or `503` during
-  start-up), with or without credentials, so a listener does not reveal the
-  routes it refuses; the answer passes the access log and metrics. On the
+  start-up), with or without credentials, so the answer itself does not
+  tell a refused route from an unknown path; it passes the access log and
+  metrics. This hides nothing that is secret: the edge `/openapi.json` and
+  `/docs` list every registered operation, internal ones included, whatever
+  `internal_routes_on_edge` says. On the
   edge this means that with `internal_routes_on_edge: false` an unknown path
   is a 404 before authentication. Known gap: with `gateway_proxy` enabled
   (as in the Flight Control chart), unknown paths on the edge still go
