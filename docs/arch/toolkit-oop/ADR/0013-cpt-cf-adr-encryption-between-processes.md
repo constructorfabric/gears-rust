@@ -251,7 +251,9 @@ therefore gains an optional second listener, the internal listener (`internal_bi
   visibility axis: a route is internal when its operation is not exposed (`OperationSpec::is_internal`), which
   covers every platform-plane route and every contract projection that keeps its default (not exposed). Both
   listeners serve one router with one middleware stack, and a gate answers 404 for the routes a listener does not
-  serve.
+  serve. During start-up a route that is not attached yet gets the same retryable `503` on both listeners. The
+  edge's `trusted_proxy_hops` does not apply to the internal listener: the client address there is the peer
+  address.
 * Directory entries for those contracts advertise `internal_advertise_uri`, so workers that resolve through the
   directory move to the internal listener without configuration changes.
 * It is an inter-process listener: it counts in the mode check and the secure-profile check like `oop_http` and
@@ -259,7 +261,8 @@ therefore gains an optional second listener, the internal listener (`internal_bi
 * Under the secure profile, internal routes are not mounted on the edge router when the internal listener is
   configured, so they are not reachable on the edge listener. Outside the secure profile they stay on the edge
   listener too, so workers with a static endpoint keep working during the rollout. The switch is api-gateway's
-  `internal_routes_on_edge` (default `true`); the secure profile sets it to `false`.
+  `internal_routes_on_edge` (default `true`); the secure profile sets it to `false`. Internal routes include
+  service-discovery's `/service-discovery/v1/gears`, which then answers 404 on the edge.
 * The edge listener (`bind_addr`) stays outside this ADR. External clients and edge TLS are ADR-0007's; Mode A (the
   built-in edge) and Mode B (an external gateway) keep working unchanged. Kubelet probes keep using the edge
   listener's `/healthz` and `/readyz`, as the Flight Control chart does today
@@ -400,8 +403,8 @@ notifications, works the same on Linux, macOS and Windows and with the atomic sy
   * **Metric**: the counter `toolkit.tls.handshake.failures` (scope `toolkit.tls`, attributes `listener` and
     `reason`), exported with the `otel` feature.
 * **Mode contradictions** (`tls` on a listener under `mesh`, a non-`https` advertised URI that is not loopback under
-  `native`, an explicit `require_tls: false` under `native`, Flight Control without its internal listener under
-  `native`) are start-up errors. A loopback advertised URI is exempt from the `https` rule.
+  `native`, an explicit `require_tls: false` under `native`, a process running api-gateway without its internal
+  listener under `native`) are start-up errors. A loopback advertised URI is exempt from the `https` rule.
 
 ### FIPS behaviour
 

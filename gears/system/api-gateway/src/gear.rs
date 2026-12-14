@@ -250,10 +250,16 @@ impl ApiGateway {
     /// gate (ADR-0013) over `router`: the internal listener serves only
     /// internal routes, and the edge refuses them with
     /// `internal_routes_on_edge: false`. Unchanged without the internal
-    /// listener. Apply after the middleware stack and before
-    /// [`apply_prefix`](Self::apply_prefix), so the gate sees the declared
-    /// route template.
-    fn gate_route_surfaces(&self, router: Router, config: &ApiGatewayConfig) -> Router {
+    /// listener. `startup` marks a start-up router, whose unmatched requests
+    /// reach its `503` starting response on the internal listener too. Apply
+    /// before [`apply_prefix`](Self::apply_prefix), so the gate sees the
+    /// declared route template.
+    fn gate_route_surfaces(
+        &self,
+        router: Router,
+        config: &ApiGatewayConfig,
+        startup: bool,
+    ) -> Router {
         if config.internal_bind_addr.is_none() {
             return router;
         }
@@ -263,7 +269,7 @@ impl ApiGateway {
             .iter()
             .map(|entry| entry.value().clone())
             .collect();
-        let surfaces = RouteSurfaces::from_specs(&specs, config.internal_routes_on_edge);
+        let surfaces = RouteSurfaces::from_specs(&specs, config.internal_routes_on_edge, startup);
         router.layer(from_fn_with_state(surfaces, route_surface_gate))
     }
 
@@ -697,6 +703,13 @@ impl ApiGateway {
         // 5) CatchPanic (converts panics to 500 before metrics sees them)
         router = router.layer(CatchPanicLayer::new());
 
+        // 4.8) Edge/internal route gate (ADR-0013), with the internal listener
+        // only: one stacked router serves both listeners, and the gate decides
+        // what each serves, so a route has the same auth layers on either. Its
+        // 404 passes the access log and metrics below; it runs before CORS,
+        // limits and auth, so a refused route shows nothing of its policy.
+        router = self.gate_route_surfaces(router, &config, bootstrap);
+
         // 4.5) Canonical error middleware — fills trace_id / instance on
         // application/problem+json bodies and logs WARN/ERROR. Sits inside
         // http_metrics so metrics observe the canonical-final body, and
@@ -843,7 +856,6 @@ impl ApiGateway {
         }
 
         let (router, pruner) = self.apply_middleware_stack(router, authn_client, false)?;
-        let router = self.gate_route_surfaces(router, &config);
 
         let prefix = Self::normalize_prefix_path(&config.prefix_path)?;
         let router = Self::apply_prefix(router, &prefix);
@@ -982,7 +994,7 @@ impl ApiGateway {
         // place of the edge.
         let internal = self.bind_internal_listener().await?;
         let internal_socket = if let Some((socket, advertised)) = internal {
-            self.publish_endpoint(advertised);
+            self.publish_endpoint(Some(advertised));
             Some(socket)
         } else {
             self.publish_bound_endpoint(&cfg, bound_addr);
@@ -1036,9 +1048,7 @@ impl ApiGateway {
 
     /// Bind the internal listener, if configured; returns it with the URI to
     /// advertise in the directory.
-    async fn bind_internal_listener(
-        &self,
-    ) -> anyhow::Result<Option<(InternalSocket, Option<String>)>> {
+    async fn bind_internal_listener(&self) -> anyhow::Result<Option<(InternalSocket, String)>> {
         let settings = self.internal_listener.lock().clone();
         match settings {
             Some(settings) => settings.bind().await.map(Some),
@@ -1487,9 +1497,6 @@ impl ApiGateway {
         // which owns the lifecycle CancellationToken needed to bound the
         // background prune task.
         *self.throttle_key_pruner.lock() = Some(pruner);
-        // One stacked router for both listeners: the gate decides what each
-        // serves, so a route has the same auth layers on either.
-        router = self.gate_route_surfaces(router, &config);
 
         let prefix = Self::normalize_prefix_path(&config.prefix_path)?;
         router = Self::apply_prefix(router, &prefix);
@@ -1551,7 +1558,7 @@ impl toolkit::contracts::ApiGatewayCapability for ApiGateway {
                 Duration::from_millis(cfg.healthcheck_timeout_ms),
             ));
         }
-        let probes = self.gate_route_surfaces(probes, &cfg);
+        let probes = self.gate_route_surfaces(probes, &cfg, true);
         let prefix = Self::normalize_prefix_path(&cfg.prefix_path)?;
         self.bootstrap.publish(Self::apply_prefix(probes, &prefix));
         let addr = Self::parse_bind_address(&cfg.bind_addr)?;
@@ -1569,7 +1576,7 @@ impl toolkit::contracts::ApiGatewayCapability for ApiGateway {
             &cancel,
         )?;
         match internal_advertised {
-            Some(advertised) => self.publish_endpoint(advertised),
+            Some(advertised) => self.publish_endpoint(Some(advertised)),
             None => self.publish_bound_endpoint(&cfg, bound),
         }
         Ok(Some(base))

@@ -42,7 +42,8 @@ gears:
       # Optional internal listener for the routes workers call (types-registry,
       # GTS publication, platform-plane routes; ADR-0013). Off here. When set,
       # the directory advertises internal_advertise_uri instead of advertise_uri,
-      # and internal_tls takes a bundle from the top-level `tls.bundles`:
+      # (required with a wildcard internal_bind_addr), and internal_tls takes a
+      # bundle from the top-level `tls.bundles`:
       # internal_bind_addr: "0.0.0.0:8443"
       # internal_advertise_uri: "https://flight-control-internal.gears.svc.cluster.local:8443"
       # internal_tls:

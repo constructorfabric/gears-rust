@@ -18,10 +18,14 @@
 //! - The edge listener serves everything, as before, unless
 //!   `internal_routes_on_edge: false` (set by the secure installation
 //!   profile); it then answers 404 for internal routes.
+//! - During start-up, a request on the internal listener that matches no
+//!   route yet gets the router's retryable `503` starting response, as on the
+//!   edge; once the final router is published it gets 404.
 //!
 //! The listener a request arrived on travels as the [`ListenerSurface`]
 //! request extension, inserted by the internal listener's service; a request
-//! without it came in on the edge.
+//! without it came in on the edge. On the internal listener the client
+//! address is the peer address: `trusted_proxy_hops` is the edge's.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -57,6 +61,14 @@ pub enum ListenerSurface {
     Internal,
 }
 
+/// Whether `request` arrived on the internal listener. No reverse proxy
+/// stands in front of it, so its forwarding headers are the caller's own and
+/// the client address is the peer address (`trusted_proxy_hops` is the
+/// edge's).
+pub fn arrived_internal<B>(request: &axum::http::Request<B>) -> bool {
+    request.extensions().get::<ListenerSurface>() == Some(&ListenerSurface::Internal)
+}
+
 /// Which listener serves which route; the state of [`route_surface_gate`].
 #[derive(Debug, Clone)]
 pub struct RouteSurfaces {
@@ -65,6 +77,11 @@ pub struct RouteSurfaces {
     /// Whether the edge keeps serving internal routes
     /// (`internal_routes_on_edge`).
     edge_serves_internal: bool,
+    /// A start-up router (probes, then system routes): a request that matches
+    /// no route reaches the router's `503` starting response on the internal
+    /// listener too, so a worker retries instead of taking a `404` for a
+    /// route that is not attached yet.
+    startup: bool,
 }
 
 impl RouteSurfaces {
@@ -72,6 +89,7 @@ impl RouteSurfaces {
     pub fn from_specs<'a>(
         specs: impl IntoIterator<Item = &'a OperationSpec>,
         edge_serves_internal: bool,
+        startup: bool,
     ) -> Self {
         let mut routes: HashMap<String, HashMap<Method, bool>> = HashMap::new();
         for spec in specs {
@@ -83,6 +101,7 @@ impl RouteSurfaces {
         Self {
             routes: Arc::new(routes),
             edge_serves_internal,
+            startup,
         }
     }
 
@@ -99,9 +118,13 @@ impl RouteSurfaces {
     }
 
     /// Whether the internal listener serves `method` on `template`: an
-    /// internal operation only.
+    /// internal operation only, and, in a start-up router, a request that
+    /// matches no route (answered `503` starting).
     fn internal_serves(&self, method: &Method, template: Option<&str>) -> bool {
-        template.is_some_and(|template| self.internal(method, template) == Some(true))
+        match template {
+            Some(template) => self.internal(method, template) == Some(true),
+            None => self.startup,
+        }
     }
 
     /// Whether the edge listener serves `method` on `template`. With
@@ -127,8 +150,9 @@ impl RouteSurfaces {
 }
 
 /// Answer 404 for a route the listener the request arrived on does not
-/// serve; see the module docs. Layered on the routed router, before the
-/// `prefix_path` nesting, so the matched route is the declared template.
+/// serve; see the module docs. Layered on the routed router inside the
+/// access log and metrics layers, before the `prefix_path` nesting, so the
+/// matched route is the declared template.
 pub async fn route_surface_gate(
     State(surfaces): State<RouteSurfaces>,
     request: Request,
@@ -139,8 +163,7 @@ pub async fn route_surface_gate(
         .get::<MatchedPath>()
         .is_some()
         .then(|| crate::middleware::auth::policy_path(&request));
-    let internal =
-        request.extensions().get::<ListenerSurface>() == Some(&ListenerSurface::Internal);
+    let internal = arrived_internal(&request);
     let served = if internal {
         surfaces.internal_serves(request.method(), template.as_deref())
     } else {
@@ -224,6 +247,15 @@ impl InternalListenerSettings {
                 tls: settings.tls.as_deref(),
             },
         )?;
+        if addr.ip().is_unspecified() && settings.explicit_advertise.is_none() {
+            anyhow::bail!(
+                "{}: must be set when {} is an unspecified address ({addr}): the gears this \
+                 gateway hosts are advertised in the service directory at the internal \
+                 listener, and an unspecified address is not routable",
+                API_GATEWAY_INTERNAL_LISTENER.advertise_uri,
+                API_GATEWAY_INTERNAL_LISTENER.listen_addr
+            );
+        }
         Ok(Some(settings))
     }
 
@@ -237,13 +269,11 @@ impl InternalListenerSettings {
     }
 
     /// Bind the listener. Returns it with the URI to advertise in the
-    /// directory, `None` for an unspecified bind without
-    /// `internal_advertise_uri` (not routable; `native` refuses it at
-    /// `init`).
+    /// directory.
     ///
     /// # Errors
     /// The address cannot be bound.
-    pub async fn bind(&self) -> anyhow::Result<(InternalSocket, Option<String>)> {
+    pub async fn bind(&self) -> anyhow::Result<(InternalSocket, String)> {
         let tcp = TcpListener::bind(self.addr).await.with_context(|| {
             format!(
                 "{}: cannot bind {}",
@@ -251,7 +281,7 @@ impl InternalListenerSettings {
             )
         })?;
         let bound = tcp.local_addr()?;
-        let advertised = self.advertised(bound);
+        let advertised = self.advertise_uri(bound);
         log_bound(bound, self.tls.as_ref());
         let socket = if let Some(tls) = &self.tls {
             InternalSocket::Tls(TlsListener::new(
@@ -263,20 +293,6 @@ impl InternalListenerSettings {
             InternalSocket::Plain(tcp)
         };
         Ok((socket, advertised))
-    }
-
-    /// The URI to advertise for a listener bound to `bound`; `None` (logged)
-    /// for an unspecified bind without `internal_advertise_uri`.
-    fn advertised(&self, bound: SocketAddr) -> Option<String> {
-        if self.explicit_advertise.is_none() && bound.ip().is_unspecified() {
-            tracing::warn!(
-                bound_addr = %bound,
-                "internal listener bound on a wildcard address with no `internal_advertise_uri`; \
-                 skipping directory registration endpoint (set `internal_advertise_uri`)"
-            );
-            return None;
-        }
-        Some(self.advertise_uri(bound))
     }
 }
 

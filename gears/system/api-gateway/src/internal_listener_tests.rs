@@ -63,6 +63,10 @@ fn spec(method: Method, path: &str, exposed: bool, auth: toolkit::api::RouteAuth
 }
 
 fn surfaces(edge_serves_internal: bool) -> RouteSurfaces {
+    surfaces_at(edge_serves_internal, false)
+}
+
+fn surfaces_at(edge_serves_internal: bool, startup: bool) -> RouteSurfaces {
     use toolkit::api::RouteAuth::{Anonymous, Authenticated, Platform};
     let specs = [
         spec(Method::GET, "/a", false, Authenticated),
@@ -70,7 +74,22 @@ fn surfaces(edge_serves_internal: bool) -> RouteSurfaces {
         spec(Method::GET, "/b", true, Anonymous),
         spec(Method::POST, "/b", false, Authenticated),
     ];
-    RouteSurfaces::from_specs(&specs, edge_serves_internal)
+    RouteSurfaces::from_specs(&specs, edge_serves_internal, startup)
+}
+
+#[test]
+fn a_startup_router_lets_unmatched_internal_requests_reach_its_503() {
+    let s = surfaces_at(true, true);
+    assert!(
+        s.internal_serves(&Method::GET, None),
+        "unmatched: the 503 fallback"
+    );
+    assert!(s.internal_serves(&Method::GET, Some("/a")));
+    assert!(!s.internal_serves(&Method::GET, Some("/b")), "exposed");
+    assert!(
+        !s.internal_serves(&Method::GET, Some("/healthz")),
+        "a probe"
+    );
 }
 
 #[test]
@@ -404,8 +423,21 @@ async fn gear_ctx(config: serde_json::Value, tls: Option<ClientTlsContext>) -> G
     .unwrap()
 }
 
-/// An internal tenant route, an internal platform route and an exposed route.
+const IP_PATH: &str = "/fc/v1/ip";
+
+/// An internal tenant route, an internal platform route, an exposed route and
+/// an internal anonymous route that reports the resolved client address.
 fn register_routes(router: Router, gw: &ApiGateway) -> Router {
+    let router = OperationBuilder::get(IP_PATH)
+        .operation_id("fc.ip")
+        .anonymous()
+        .handler(
+            |ip: Option<axum::Extension<toolkit::http::ClientIp>>| async move {
+                ip.map_or_else(|| "none".to_owned(), |ip| ip.0.0.to_string())
+            },
+        )
+        .text_response(StatusCode::OK, "OK", "text/plain")
+        .register(router, gw);
     let router = OperationBuilder::get(TENANT_PATH)
         .operation_id("fc.tenant")
         .authenticated()
@@ -453,6 +485,18 @@ impl Running {
         let edge = gw.rest_finalize(&ctx, router, health).unwrap();
         let endpoint = gw.bound_endpoint().expect("internal endpoint published");
         Self { gw, edge, endpoint }
+    }
+
+    async fn edge_get(&self, path: &str, headers: &[(&str, &str)]) -> axum::response::Response {
+        let mut request = Request::builder().uri(path);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        self.edge
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
     }
 
     async fn edge_status(&self, path: &str, bearer: Option<&str>) -> StatusCode {
@@ -783,4 +827,215 @@ async fn a_plaintext_internal_listener_serves_internal_routes() {
 
     cancel.cancel();
     serve.await.unwrap().unwrap();
+}
+
+/// A worker calling Flight Control while it restarts gets the retryable 503
+/// starting response from the internal listener, as from the edge, and not a
+/// 404 for a route that is not attached yet.
+#[tokio::test]
+async fn the_internal_listener_answers_503_during_start_up() {
+    let config = gateway_config(&json!({}));
+    let ctx = gear_ctx(config, None).await;
+    let gw = Arc::new(ApiGateway::default());
+    let health = Arc::new(RestHealthcheckRegistry::new());
+    let base = gw
+        .rest_bootstrap(&ctx, Arc::clone(&health), CancellationToken::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let endpoint = gw.bound_endpoint().unwrap();
+    let client = toolkit_http::HttpClientBuilder::new()
+        .retry(None)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let starting = |path: &'static str| {
+        let client = client.clone();
+        let url = format!("{endpoint}{path}");
+        async move {
+            let response = client.get(&url).send().await.unwrap();
+            (
+                response.status(),
+                response.headers().get("retry-after").cloned(),
+            )
+        }
+    };
+
+    // Probes only.
+    let (code, retry) = starting(PLATFORM_PATH).await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(retry.is_some(), "Retry-After");
+    assert_eq!(
+        starting("/healthz").await.0,
+        StatusCode::NOT_FOUND,
+        "no probe"
+    );
+
+    // System routes attached, application routes not yet.
+    gw.init(&ctx).await.unwrap();
+    gw.rest_finalize_bootstrap(&ctx, base, Arc::clone(&health))
+        .unwrap();
+    let (code, retry) = starting(TENANT_PATH).await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(retry.is_some(), "Retry-After");
+    assert_eq!(
+        starting("/healthz").await.0,
+        StatusCode::NOT_FOUND,
+        "no probe"
+    );
+
+    gw.rest_shutdown_bootstrap().await.unwrap();
+}
+
+/// `trusted_proxy_hops` is the edge's: a caller reaching the internal
+/// listener directly cannot pick its client address (and IP throttle bucket)
+/// with forwarding headers.
+#[tokio::test]
+async fn the_internal_listener_ignores_forwarding_headers() {
+    let config = gateway_config(&json!({"trusted_proxy_hops": 1}));
+    let running = Running::start(config, None).await;
+    let client = toolkit_http::HttpClientBuilder::new()
+        .retry(None)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let mut request = client.get(&format!("{}{IP_PATH}", running.endpoint));
+    for (name, value) in [
+        ("x-forwarded-for", "203.0.113.7"),
+        ("x-real-ip", "203.0.113.8"),
+        ("forwarded", "for=203.0.113.9"),
+    ] {
+        request = request.header(name, value);
+    }
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.text().await.unwrap(), "127.0.0.1");
+
+    // The edge, behind its one trusted proxy, still takes the forwarded address.
+    let edge = running
+        .edge_get(IP_PATH, &[("x-forwarded-for", "203.0.113.7")])
+        .await;
+    let body = axum::body::to_bytes(edge.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], b"203.0.113.7");
+    running.stop().await;
+}
+
+#[test]
+fn an_unspecified_internal_bind_needs_an_advertised_uri() {
+    let cfg: ApiGatewayConfig = serde_json::from_value(json!({
+        "bind_addr": "127.0.0.1:0",
+        "internal_bind_addr": "0.0.0.0:8443",
+    }))
+    .unwrap();
+    for mode in [BetweenProcesses::None, BetweenProcesses::Mesh] {
+        let context = ClientTlsContext::new(mode, BTreeMap::new(), None).unwrap();
+        let err = InternalListenerSettings::resolve(&cfg, Some(&context), "").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("api-gateway.config.internal_advertise_uri: must be set"),
+            "{mode}: {err}"
+        );
+    }
+    let cfg: ApiGatewayConfig = serde_json::from_value(json!({
+        "bind_addr": "127.0.0.1:0",
+        "internal_bind_addr": "0.0.0.0:8443",
+        "internal_advertise_uri": "http://fc-internal:8443",
+    }))
+    .unwrap();
+    assert!(
+        InternalListenerSettings::resolve(&cfg, None, "")
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// With `prefix_path`, both listeners serve under it and the edge still drops
+/// the internal routes when told to.
+#[tokio::test]
+async fn the_route_split_holds_under_a_prefix() {
+    let config = gateway_config(&json!({"prefix_path": "/cf", "internal_routes_on_edge": false}));
+    let running = Running::start(config, None).await;
+    assert!(running.endpoint.ends_with("/cf"), "{}", running.endpoint);
+    let edge = |path: &'static str| running.edge_status(path, Some(BEARER));
+    assert_eq!(edge("/cf/fc/v1/tenant").await, StatusCode::NOT_FOUND);
+    assert_eq!(edge("/cf/fc/v1/exposed").await, StatusCode::OK);
+    assert_eq!(edge("/cf/healthz").await, StatusCode::OK);
+    let client = toolkit_http::HttpClientBuilder::new()
+        .retry(None)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let bearer = format!("Bearer {BEARER}");
+    let on_internal = |path: &'static str| {
+        let url = format!("{}{path}", running.endpoint);
+        let client = client.clone();
+        let bearer = bearer.clone();
+        async move {
+            status(&client, &url, &[("authorization", &bearer)])
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(on_internal(TENANT_PATH).await, StatusCode::OK);
+    assert_eq!(on_internal(EXPOSED_PATH).await, StatusCode::NOT_FOUND);
+    running.stop().await;
+}
+
+/// With the reverse proxy on, unmatched requests reach the proxy fallback on
+/// the edge only; the internal listener never proxies.
+#[tokio::test]
+async fn the_internal_listener_does_not_proxy() {
+    let config = gateway_config(&json!({
+        "gateway_proxy": {"enabled": true, "directory_endpoint": "http://127.0.0.1:1"},
+    }));
+    let running = Running::start(config, None).await;
+    let edge = running
+        .edge_get(
+            "/orders/v1/orders",
+            &[("authorization", &format!("Bearer {BEARER}"))],
+        )
+        .await;
+    assert_eq!(edge.status(), StatusCode::NOT_FOUND);
+    let body = axum::body::to_bytes(edge.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&body).contains("no upstream route registered"),
+        "the proxy fallback answers on the edge"
+    );
+    let client = toolkit_http::HttpClientBuilder::new()
+        .retry(None)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let internal = client
+        .get(&format!("{}/orders/v1/orders", running.endpoint))
+        .header("authorization", &format!("Bearer {BEARER}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(internal.status(), StatusCode::NOT_FOUND);
+    let body = match internal.text().await {
+        Ok(body) => body,
+        Err(toolkit_http::HttpError::HttpStatus { body_preview, .. }) => body_preview,
+        Err(other) => panic!("{other}"),
+    };
+    assert!(
+        !body.contains("no upstream route registered"),
+        "the gate answers on the internal listener, not the proxy: {body}"
+    );
+    // Internal routes are served beside the proxy.
+    assert_eq!(
+        status(
+            &client,
+            &format!("{}{PLATFORM_PATH}", running.endpoint),
+            &[(INTERNAL_HEADER, INTERNAL_SECRET)]
+        )
+        .await
+        .unwrap(),
+        StatusCode::OK
+    );
+    running.stop().await;
 }

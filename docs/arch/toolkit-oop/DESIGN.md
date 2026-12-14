@@ -1976,23 +1976,26 @@ api-gateway serves the edge listener (`bind_addr`) and, when `internal_bind_addr
 routes other processes call (cpt-cf-adr-encryption-between-processes, "Flight Control internal listener"):
 
 - **Classification.** A route is internal when its operation is not exposed (`OperationSpec::is_internal`): every
-  platform-plane route and every route without `.exposed()`, which covers the types-registry routes, GTS publication
-  and the REST projection of a co-hosted authz-resolver. Gateway routes (`/docs`, `/openapi.json`, the health probes),
+  platform-plane route and every route without `.exposed()`, which covers the types-registry routes, GTS publication,
+  `/service-discovery/v1/gears` and the REST projection of a co-hosted authz-resolver. Gateway routes (`/docs`, `/openapi.json`, the health probes),
   exposed routes and the reverse-proxy fallback are edge routes.
-- **One router, two surfaces.** Both listeners serve the router built once with one middleware stack; a gate layered
-  before the `prefix_path` nesting answers 404 for a route the listener does not serve, keyed on the matched route
-  template. The auth layers of a route are therefore the same on both listeners.
+- **One router, two surfaces.** Both listeners serve the router built once with one middleware stack; a gate inside
+  the access log and metrics layers, and outside CORS, limits and auth, answers 404 for a route the listener does not
+  serve, keyed on the matched route template. The auth layers of a route are therefore the same on both listeners.
+  `trusted_proxy_hops` is the edge's: on the internal listener the client address is the peer address.
 - **Edge.** Serves every route by default (`internal_routes_on_edge: true`), so workers with a static endpoint keep
   working during the rollout. The secure installation profile sets `internal_routes_on_edge: false`; the edge then
   answers 404 for internal routes. The edge listener, its TLS and its `/healthz`/`/readyz` probes stay outside
   ADR-0013 (ADR-0007).
 - **Internal listener.** Plaintext, or TLS from `internal_tls` (the shape of `oop_http.tls`) on the same TLS listener
-  as `oop_http`, with the handshake audit event labelled `api_gateway_internal`. It serves from the system-routes stage
-  of start-up, so workers reach types-registry during GTS publication.
+  as `oop_http`, with the handshake audit event labelled `api_gateway_internal`. It is bound with the edge at the
+  start of start-up and serves the system routes from the system-routes stage, so workers reach types-registry during
+  GTS publication; until a route is attached it answers the retryable `503` starting response, as the edge does.
 - **Directory.** The REST providers linked into Flight Control are advertised at `internal_advertise_uri` (or the URI
-  derived from the bound address, `https` with TLS) instead of the edge's `advertise_uri`.
+  derived from the bound address, `https` with TLS) instead of the edge's `advertise_uri`. An unspecified
+  `internal_bind_addr` without `internal_advertise_uri` is a start-up error.
 - **Checks.** `internal_advertise_uri` follows the `oop_http.advertise_uri` rules, and the listener-side `native` and
-  `mesh` checks apply; under `native` Flight Control without its internal listener is refused.
+  `mesh` checks apply; under `native` a process that runs api-gateway without its internal listener is refused.
 
 ##### One directory per installation
 

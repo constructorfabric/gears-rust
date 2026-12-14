@@ -50,25 +50,34 @@ gears:
 - **Internal routes** are the operations that are not exposed
   (`OperationSpec::is_internal`: no `.exposed()`, and every
   `.platform_authenticated()` route), such as the types-registry routes and
-  the REST projection of a co-hosted authz-resolver. The internal listener
-  serves only these: `/docs`, `/openapi.json`, the health probes, exposed
-  routes and the reverse proxy answer 404 there.
+  the REST projection of a co-hosted authz-resolver. In Flight Control this
+  includes `/service-discovery/v1/gears`, which the edge stops serving with
+  `internal_routes_on_edge: false`. The internal listener serves only these:
+  `/docs`, `/openapi.json`, the health probes, exposed routes and the reverse
+  proxy answer 404 there. During start-up it answers a route that is not
+  attached yet with the same retryable `503` starting response as the edge.
 - Both listeners serve one router with one middleware stack, so an internal
   route has the same tenant and platform auth layers on either listener; a
-  client certificate is not a platform identity.
+  client certificate is not a platform identity. A refused route is a 404
+  that passes the access log and metrics.
+- `trusted_proxy_hops` applies to the edge only: on the internal listener the
+  client address (`ClientIp`, IP throttling keys) is the peer address, and
+  forwarding headers are ignored.
 - The edge keeps serving the internal routes by default, so workers with a
   static edge endpoint keep working during the rollout. With
   `internal_routes_on_edge: false` the edge answers 404 for them, before auth.
 - The service directory advertises `internal_advertise_uri` for the gears the
   gateway hosts, in place of `advertise_uri`. Unset, it is derived from the
-  bound address and `prefix_path`, `https` when `internal_tls` is set; an
-  unspecified bind without it is not advertised.
+  bound address and `prefix_path`, `https` when `internal_tls` is set. An
+  unspecified `internal_bind_addr` (`0.0.0.0`, `::`) without it is a start-up
+  error.
 - `internal_advertise_uri` follows the rules of `oop_http.advertise_uri`: an
   `http` URI with `internal_tls` is refused; under
   `tls.between_processes: native` the listener needs `internal_tls` unless it
   is bound to loopback, a non-loopback advertised URI must be `https`, and a
   non-loopback bind needs an explicit URI whose host a certificate SAN names.
-  Under `native`, a gateway without `internal_bind_addr` is refused.
+  Under `native`, every process that runs api-gateway needs
+  `internal_bind_addr`.
 - `internal_advertise_uri`, `internal_tls` and `internal_routes_on_edge: false`
   without `internal_bind_addr` are start-up errors.
 - TLS handshake failures are audited and counted with

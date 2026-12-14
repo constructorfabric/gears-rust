@@ -526,19 +526,21 @@ pub fn check_listener_tls(
     )
 }
 
-/// Under `native`, Flight Control's REST host must serve the routes other
-/// processes call on its internal listener (ADR-0013 "Modes"): the edge
-/// listener is outside ADR-0013 and may stay plaintext, so without the
-/// internal listener those calls would not be encrypted.
+/// Under `native`, an api-gateway host (Flight Control, or any process that
+/// runs api-gateway) must serve the routes other processes call on its
+/// internal listener (ADR-0013 "Modes"): the edge listener is outside
+/// ADR-0013 and may stay plaintext, so without the internal listener those
+/// calls would not be encrypted.
 ///
 /// # Errors
 /// The mode is `native` and the internal listener is not configured.
 pub fn check_internal_listener_configured(mode: BetweenProcesses, configured: bool) -> Result<()> {
     if mode == BetweenProcesses::Native && !configured {
         anyhow::bail!(
-            "{}: `tls.between_processes: native` requires Flight Control's internal listener: \
-             the routes other processes call are served there with TLS, while the edge \
-             listener (bind_addr) is outside the inter-process checks",
+            "{}: `tls.between_processes: native` requires api-gateway's internal listener in \
+             every process that runs api-gateway: other processes call the routes it hosts \
+             there, with TLS, while the edge listener (bind_addr) is outside the \
+             inter-process checks",
             API_GATEWAY_INTERNAL_LISTENER.listen_addr
         );
     }
