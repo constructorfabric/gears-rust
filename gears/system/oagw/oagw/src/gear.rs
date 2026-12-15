@@ -71,7 +71,7 @@ pub struct AppState {
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "oagw",
-    deps = [credstore, tenant_resolver],
+    after = ["credstore", "tenant-resolver"],
     capabilities = [db, rest, stateful],
     gts_publication(crates = [crate]),
 )]

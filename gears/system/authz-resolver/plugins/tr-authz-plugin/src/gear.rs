@@ -30,7 +30,7 @@ const INSTANCE_SEGMENT: &str = "cf.builtin.tr_authz_resolver.plugin.v1";
 /// it is admitted; `init` binds the scoped client to the admitted instance.
 #[toolkit::gear(
     name = "tr-authz-plugin",
-    deps = [tenant_resolver],
+    after = ["tenant-resolver"],
     gts_publication(entities = Self::plugin_instance),
 )]
 pub struct TrAuthZPlugin {

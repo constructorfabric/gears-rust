@@ -4,8 +4,9 @@
 //! from `ClientHub`.
 //!
 //! Production binding for the soft-delete ownership probe (DESIGN §3.5):
-//! `resource-group` is a hard `deps` of AM, so this checker is always
-//! the one wired in production. The placeholder
+//! AM's `init` fails closed when no `ResourceGroupClient` resolves, so this
+//! checker is always the one wired in production (`after = ["resource-group"]`
+//! only orders start-up). The placeholder
 //! [`crate::domain::tenant::resource_checker::InertResourceOwnershipChecker`]
 //! is reserved for unit tests.
 //!

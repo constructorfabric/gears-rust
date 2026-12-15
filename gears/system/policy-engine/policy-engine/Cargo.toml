@@ -27,7 +27,7 @@ toolkit-policy-evaluation = { workspace = true }
 # Platform SDKs
 tenant-resolver-sdk = { workspace = true }
 types-registry-sdk = { workspace = true, features = ["rest-client"] }
-authz-resolver-sdk = { workspace = true }
+authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
 
 # ToolKit dependencies
 toolkit = { workspace = true }

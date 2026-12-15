@@ -30,7 +30,7 @@ const INSTANCE_SEGMENT: &str = "cf.builtin.rg_tenant_resolver.plugin.v1";
 /// scoped client to the admitted instance.
 #[toolkit::gear(
     name = "rg-tr-plugin",
-    deps = [resource_group],
+    after = ["resource-group"],
     gts_publication(entities = Self::plugin_instance),
 )]
 pub struct RgTrPlugin {

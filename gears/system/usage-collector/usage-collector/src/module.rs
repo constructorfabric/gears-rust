@@ -45,9 +45,9 @@ use crate::domain::{Service, UsageCollectorLocalClient};
 /// client otherwise. It is read only to select the storage plugin, lazily, on
 /// the first dispatch.
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::gear(
     name = "usage-collector",
-    deps = [authz_resolver],
     capabilities = [rest, stateful],
     lifecycle(entry = "serve", stop_timeout = "30s"),
     gts_publication(crates = [crate, usage_collector_sdk]),

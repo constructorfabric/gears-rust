@@ -77,9 +77,9 @@ pub const RESOLVER_PLUGIN_SEGMENT: &str = "cf.core.quota_enforcement.plugin.v1";
 // @cpt-dod:cpt-cf-quota-enforcement-dod-workspace-crates:p1
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
 #[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::gear(
     name = "quota-enforcement",
-    deps = [authz_resolver],
     capabilities = [rest, stateful],
     lifecycle(entry = "serve", stop_timeout = "30s", await_ready),
     gts_publication(crates = [quota_enforcement_sdk], entities = Self::resolver_plugin_instance),

@@ -103,9 +103,10 @@ const TR_PLUGIN_SEGMENT: &str = "cf.builtin.account_management_tenant_resolver.p
 // tick.
 
 #[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::gear(
     name = "account-management",
-    deps = [authz_resolver, resource_group, tenant_resolver],
+    after = ["resource-group", "tenant-resolver"],
     capabilities = [db, rest, stateful],
     lifecycle(entry = "serve", stop_timeout = "30s", await_ready),
     gts_publication(
@@ -709,7 +710,7 @@ impl Gear for AccountManagementGear {
         // Every IdP plugin instance is admitted to the managed
         // registry before any application `init` (the GTS barrier),
         // but each plugin binds its scoped client in its own `init`,
-        // which may run after AM's: there is no `deps` edge to the
+        // which may run after AM's: there is no ordering edge to the
         // selected plugin. So resolution happens later, on first need
         // (the bootstrap saga or an API call) — symmetric with how
         // `authn-resolver` uses `GtsPluginSelector::get_or_init`.
@@ -767,8 +768,8 @@ impl Gear for AccountManagementGear {
 
         // FEATURE 2.3 follow-up — hard-resolve the Resource Group
         // client for the soft-delete `tenant_has_resources` probe.
-        // resource-group is declared in `deps` so the runtime guarantees
-        // init ordering, and the probe is load-bearing for soft-delete
+        // AM declares `after = ["resource-group"]` so the runtime starts
+        // resource-group first, and the probe is load-bearing for soft-delete
         // safety (DESIGN §3.5): a missing client would silently admit
         // soft-delete on tenants that still own RG rows, which is
         // contract-broken rather than degraded — so we fail closed at

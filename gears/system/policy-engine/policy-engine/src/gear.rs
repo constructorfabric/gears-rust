@@ -55,9 +55,10 @@ struct Wired {
 /// The policy-engine gear.
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
 #[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::gear(
     name = "policy-engine",
-    deps = [tenant_resolver, authz_resolver],
+    after = ["tenant-resolver"],
     capabilities = [db, rest],
     gts_publication(crates = [policy_engine_sdk], entities = Self::plugin_instance),
 )]
