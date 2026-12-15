@@ -2,6 +2,7 @@
 description: "AuthN Resolver plugins own shared S2S token caches and coordinate issuance for callers on one resolver replica."
 status: accepted
 date: 2026-12-14
+decision-makers: Constructor Fabric Steering Committee
 ---
 
 # Let plugins own shared S2S token caching

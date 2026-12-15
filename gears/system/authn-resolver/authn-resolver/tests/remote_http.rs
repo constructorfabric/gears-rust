@@ -303,6 +303,37 @@ async fn backend_failures_are_neutral_problems_on_both_operations() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_plugin_successes_are_refused_before_sending_credentials() {
+    let mock = Arc::new(MockAuthNResolver::new());
+    let past = identity(Uuid::from_u128(51)).with_expires_at(time::UtcDateTime::UNIX_EPOCH);
+    let policy = CachePolicy::MaxAge(std::time::Duration::from_secs(60));
+    mock.authenticate_returns(Ok(AuthenticationOutcome::Authenticated(
+        AuthenticationResult::new(past.clone(), policy).with_access_token(SENTINEL),
+    )));
+    mock.exchange_returns(Ok(ClientCredentialsOutcome::Issued(
+        ClientCredentialsResult::new(past, policy).with_access_token(SENTINEL),
+    )));
+    let resolver = serve(&mock).await;
+
+    let inbound = remote_fixture::post(
+        &resolver.base_url,
+        AUTHENTICATE,
+        TOKEN,
+        &body_for(AUTHENTICATE),
+    )
+    .await;
+    assert!(inbound.status == 200 && no_store(&inbound));
+    assert!(
+        inbound.body == Some(json!({"outcome": "rejected", "reason": "expired"})),
+        "authenticate should return only an expiry rejection"
+    );
+
+    let s2s = remote_fixture::post(&resolver.base_url, EXCHANGE, TOKEN, &body_for(EXCHANGE)).await;
+    assert!(s2s.is_problem(503) && no_store(&s2s));
+    assert!(!s2s.mentions(SENTINEL));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unusable_success_is_a_500_on_both_operations() {
     let mock = Arc::new(MockAuthNResolver::new());
     mock.authenticate_returns(Ok(AuthenticationOutcome::Authenticated(

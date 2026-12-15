@@ -45,7 +45,8 @@ const DISCOVERY_BUDGET: Duration = Duration::from_secs(30);
 /// Discovers plugins via types-registry and delegates authentication calls.
 /// Both bindings validate requests, normalise backend errors
 /// ([`normalize_backend_error`]) and reject nil subjects or tenants as
-/// `Internal`. Log only categories and rejection reasons.
+/// `Internal`. Both check known expiry before returning a plugin success.
+/// Log only categories and rejection reasons.
 ///
 /// The selection is process-wide, so it is read on the platform plane: no tenant
 /// credential is needed — or available — to find the plugin that validates one.
@@ -250,6 +251,11 @@ impl Service {
                 }) {
                     result.access_token = None;
                 }
+                if expired(&result.security_context) {
+                    let rejection = Rejection::new(RejectionReason::Expired);
+                    log_rejection(OP, &rejection);
+                    return Ok(AuthenticationOutcome::Rejected(rejection));
+                }
                 Ok(AuthenticationOutcome::Authenticated(result))
             }
             Ok(AuthenticationOutcome::Rejected(rejection)) => {
@@ -267,8 +273,9 @@ impl Service {
     ///
     /// `InvalidArgument` for an empty `client_id` or `client_secret`, or a
     /// `client_id` outside printable ASCII (RFC 6749 `VSCHAR`);
-    /// `ServiceUnavailable` when no plugin is available; a normalised backend
-    /// error otherwise (`Unimplemented` when the plugin has no exchange).
+    /// `ServiceUnavailable` when no plugin is available or the issued token
+    /// has already expired. Backend errors are normalised (`Unimplemented`
+    /// when the plugin has no exchange).
     /// Rejected credentials are `Ok(Rejected)`.
     #[tracing::instrument(skip_all, fields(client_id = tracing::field::Empty, fresh = req.fresh))]
     pub async fn exchange_client_credentials(
@@ -317,6 +324,12 @@ impl Service {
                     .is_some_and(authn_resolver_sdk::WireSecret::is_empty)
                 {
                     return Err(unusable(OP));
+                }
+                if expired(&result.security_context) {
+                    tracing::warn!(operation = OP, "the issued token expired before delivery");
+                    return Err(CanonicalError::service_unavailable()
+                        .with_detail("the issued token expired before delivery")
+                        .create());
                 }
                 Ok(ClientCredentialsOutcome::Issued(result))
             }
@@ -387,6 +400,13 @@ fn checked_identity(
     } else {
         Err(unusable(operation))
     }
+}
+
+/// A credential can expire between plugin validation and delivery.
+fn expired(identity: &WireSecurityContext) -> bool {
+    identity
+        .expires_at
+        .is_some_and(|at| at <= time::UtcDateTime::now())
 }
 
 /// Registry availability failures map to retryable `TypesRegistryUnavailable` (503);

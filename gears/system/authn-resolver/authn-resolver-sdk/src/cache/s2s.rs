@@ -19,8 +19,10 @@
 //!
 //! Forced and conditional loads set the entry aside. Each key keeps one
 //! generation floor: the latest forced or conditional load, or the latest
-//! settled load. Older loads cannot update the entry or accept new callers. An outage (`ServiceUnavailable` or
-//! `DeadlineExceeded`) keeps a live entry or restores it. So does any error
+//! settled load. Older loads cannot update the entry or accept new callers.
+//! They deliver live tokens to their original callers with `NoStore`.
+//! An outage (`ServiceUnavailable` or `DeadlineExceeded`) keeps a live
+//! entry or restores it. So does any error
 //! of a background refresh: it says nothing against the token in hand. A
 //! rejection and every other failure drop it.
 //!
@@ -1057,13 +1059,9 @@ fn record(
     } else {
         outcome
     };
-    let reuse = match (&outcome, started) {
-        (Ok(ClientCredentialsOutcome::Issued(result)), Some(started)) => {
-            reuse_of(result, started, settings)
-        }
-        _ => None,
-    };
-    let delivery = |outcome| Delivery {
+    // Superseded loads can answer their original waiters, but only the
+    // current generation may grant permission to reuse a token.
+    let delivery = |outcome, reuse| Delivery {
         id,
         outcome,
         reuse,
@@ -1071,11 +1069,11 @@ fn record(
         hold: None,
     };
     if id <= state.recovered_through {
-        return (delivery(outcome), false, None);
+        return (delivery(outcome, None), false, None);
     }
     state.running = state.running.saturating_sub(1);
     let Some(loads) = state.loads.get_mut(key) else {
-        return (delivery(outcome), false, None);
+        return (delivery(outcome, None), false, None);
     };
     let (kind, basis) = loads
         .flights
@@ -1105,9 +1103,15 @@ fn record(
                 .is_some_and(|entry| !entry.ended(now));
         }
         state.forget_if_idle(key);
-        return (delivery(outcome), tracked, failed);
+        return (delivery(outcome, None), tracked, failed);
     }
     loads.floor = id;
+    let reuse = match (&outcome, started) {
+        (Ok(ClientCredentialsOutcome::Issued(result)), Some(started)) => {
+            reuse_of(result, started, settings)
+        }
+        _ => None,
+    };
     let background = kind == Some(Kind::Background);
     let failure = match &outcome {
         Ok(ClientCredentialsOutcome::Issued(result)) => {
@@ -1164,7 +1168,7 @@ fn record(
         failed.retained = state.stores.entries.contains(key);
     }
     state.forget_if_idle(key);
-    (delivery(outcome), tracked, failed)
+    (delivery(outcome, reuse), tracked, failed)
 }
 
 /// How long a success may be reused: `min(started + MaxAge, started +

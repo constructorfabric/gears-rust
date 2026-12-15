@@ -680,10 +680,9 @@ async fn a_late_older_load_does_not_resurrect_a_closed_entry() {
     let old = spawn_exchange(&cache, request()).await;
     let forced = spawn_exchange(&cache, request().with_fresh(true)).await;
     fake.release(1);
-    assert!(
-        token(old.await.unwrap()) == 1,
-        "the credential is the expected one"
-    );
+    let original = old.await.unwrap();
+    assert_eq!(policy(&original), CachePolicy::NoStore);
+    assert_eq!(token(original), 1);
     let between = spawn_exchange(&cache, request()).await;
     fake.release(1);
 
@@ -1388,14 +1387,29 @@ async fn a_late_older_success_after_a_newer_rejection_is_fenced() {
     let cache = Arc::new(cached(&fake, &AuthNClientOptions::default(), time));
 
     let old = spawn_exchange(&cache, request()).await;
+    // A replacement request joins the plain load before the forced rejection.
+    let conditional = spawn_exchange(&cache, replacing("tok-2")).await;
+    assert_eq!(fake.mock.exchange_call_count(), 1);
     let forced = cache
         .exchange_client_credentials(ctx(), request().with_fresh(true))
         .await;
     assert!(matches!(forced, Ok(ClientCredentialsOutcome::Rejected(_))));
     fake.release(1);
+    let original = old.await.unwrap();
+    // The original caller can finish its call, but must not cache the superseded token.
+    assert_eq!(policy(&original), CachePolicy::NoStore);
+    assert_eq!(token(original), 1, "its own caller still gets it");
     assert!(
-        token(old.await.unwrap()) == 1,
-        "its own caller still gets it"
+        matches!(
+            within(conditional).await.unwrap(),
+            Ok(ClientCredentialsOutcome::Rejected(_))
+        ),
+        "the conditional caller must not take the superseded token as a replacement"
+    );
+    assert_eq!(
+        fake.mock.exchange_call_count(),
+        2,
+        "the rejection still applies"
     );
 
     let next = cache.exchange_client_credentials(ctx(), request()).await;
@@ -2416,11 +2430,9 @@ async fn a_load_pending_across_a_poison_recovery_is_fenced() {
     );
 
     fake.release(1);
-    assert_eq!(
-        token(within(before).await.unwrap()),
-        1,
-        "the old load answers its caller"
-    );
+    let original = within(before).await.unwrap();
+    assert_eq!(policy(&original), CachePolicy::NoStore);
+    assert_eq!(token(original), 1, "the old load answers its caller");
     let joined = spawn_exchange(&cache, request()).await;
     assert_eq!(fake.mock.exchange_call_count(), 2, "joined the newer load");
 

@@ -564,10 +564,44 @@ and the plugin's caches per resolver replica.
 
 - [ ] `p2` - **ID**: `cpt-cf-authn-resolver-topology-in-process-and-remote`
 
-| Topology | How the consumer gets the client | Caches in the path |
-|----------|----------------------------------|--------------------|
-| In process | The host runs the resolver gear; ClientHub returns `LocalClient` | Any caches the plugin keeps |
-| Remote | The host has no resolver; `consumes` resolves the dedicated resolver through the directory | SDK cache per consuming gear, then any caches the plugin keeps on that replica |
+**Choosing a deployment topology.** Both topologies expose the same authentication contract. Vendors choose
+the deployment model that best fits their infrastructure, operational requirements and IdP constraints.
+
+| Aspect | Embedded resolver (in process) | Dedicated resolver (remote) |
+|---|---|---|
+| Deployment | Each host runs the resolver and plugin. There is no separate AuthN service to operate. | Operators deploy, monitor and maintain a separate AuthN service. |
+| Consumer binding | ClientHub returns `LocalClient`. | On a host without a local resolver, `consumes` resolves the dedicated resolver through the directory. |
+| Plugin updates | Rebuild, test and roll out every host that bundles the plugin. | For wire-compatible changes, rebuild, test and roll out only the resolver. Consumer binaries need no plugin dependencies. |
+| Latency | No network hop between consumer and resolver. | The SDK serves eligible hits locally. Inbound misses and fresh validations require a network call. |
+| Availability | A local resolver failure affects its host. The plugin may still need the IdP to fetch keys or issue tokens. | If all replicas are unreachable, every consumer relying on them can be affected. Eligible cache hits still work. Required remote bearer checks fail with `503`. |
+| Scaling | Resolver capacity scales with the hosts. | Scale the resolver independently. Each additional replica has its own plugin cache and can increase IdP traffic. |
+| Resource usage | Each host loads the plugin and maintains its own plugin caches. | Consumers share plugin resources per replica. Each consuming gear using directory resolution also maintains its own SDK cache. |
+| IdP traffic | Each host performs discovery, key retrieval and token issuance as needed. | Consumers of one replica can share discovery, signing keys and S2S issuance when the plugin supports it. |
+| IdP access | Each host needs the plugin configuration and any required IdP connectivity. | Only resolver hosts need plugin configuration and IdP connectivity. Consumers retain their own S2S credentials. |
+| Credential transport | Credentials stay in process on the consumer-to-resolver hop. | The remote hop requires workload authentication and protected transport for bearer tokens, client secrets and issued tokens. |
+| S2S renewal | No SDK background renewal. | Directory-resolving clients support background renewal with S2S caching enabled. |
+| Traffic controls | Each host manages its own IdP traffic. | A resolver can coordinate work across consumers. Issuance rate limits remain [deferred](#46-deferred). |
+| Revocation | Each host depends on its local plugin's view and caches. | Consumers depend on the selected replica's view and their own reuse window. |
+
+None of the [included plugins](#42-rules-for-plugins) checks revocation online in either topology.
+[Shared S2S issuance](#43-guarantees-and-their-limits) is coordinated per replica, with no fleet-wide bound.
+
+**Prefer an embedded resolver when**
+
+- Minimising authentication latency and network dependencies is a priority.
+- Hosts must keep authenticating independently of a shared resolver service.
+- The deployment has few hosts or the plugin rarely permits result reuse (`NoStore`).
+- Operating an additional service would introduce disproportionate complexity.
+
+**Prefer a dedicated resolver when**
+
+- Many hosts use the same identity provider integration.
+- Independent plugin deployment and centralised configuration are important.
+- Sharing IdP work or restricting direct IdP access to resolver hosts is desirable.
+- Independent scaling or SDK-managed early S2S renewal is required.
+
+Check [Known limitations](#45-known-limitations) before choosing. The current `api-gateway`, `orders` and
+`mini-chat` gears require a local resolver. The example dedicated binary bundles only the development plugin.
 
 **Cache scope.** The directory-resolving SDK client avoids a network call when it can reuse a result
 (section 4.1). The resolver service delegates both operations without storing results. The OIDC plugin shares
@@ -601,21 +635,6 @@ and coordinates requests to the IdP for each set of credentials and scopes (sect
   Clients allow plaintext by default.
 - A tenant-serving host without a resolver publishes the bearer adapter in a bridge gear's `post_init`,
   after proxy wiring and before middleware attachment. See the [bridge example](../../../../examples/toolkit/api-contracts/api-contracts-consumer/src/authn_bridge.rs).
-
-**Why run a dedicated resolver.** Both topologies give a consumer the same contract; the choice is an operator's.
-
-| | In process | Remote (dedicated resolver) |
-|---|------------|-----------------------------|
-| Fixing or changing the vendor integration | Every host that bundles the plugin is rebuilt, tested and rolled out | A wire-compatible plugin change is rebuilt, tested and rolled out with the resolver alone; consumer binaries carry no plugin dependencies |
-| IdP work | Each process keeps its own plugin caches and issues its own S2S tokens | Consumers of a resolver replica share the plugin's caches; with OIDC: discovery, signing keys and S2S issuance |
-| Access to the IdP | Every host needs network access to the IdP and the plugin's configuration | Only the resolver does. A consumer still holds its own S2S client credentials |
-| Shared controls | Each host manages its own IdP traffic | A dedicated resolver can coordinate work across its consumers. Issuance rate limits remain deferred (section 4.6). |
-| Revocation | Each host depends on its local plugin's view | Consumers share a replica's view, subject to the reuse window. No included plugin checks revocation online (section 4.2). |
-| Cost | Each host bundles the plugin | An SDK miss requires a workload-authenticated call. If the resolver is unreachable, required bearer checks fail with `503`. |
-
-In process fits one or a few hosts, plugins whose results cannot be reused (`NoStore`) and hosts that must keep
-validating when the network to a resolver is down; a plugin may still need the IdP to fetch keys or issue tokens.
-Remote fits many hosts behind the same vendor integration. S2S issuance is coordinated per replica (section 4.3).
 
 ## 4. Additional context
 
@@ -660,7 +679,7 @@ whose reuse lifetime ran out in transit is still delivered to the callers of tha
 **Shared loads.** Compatible requests for one key share a load. Waiters that joined before the policy was
 known receive the result even with `NoStore`. A subsequent call loads again. Cancelling one caller leaves the
 load running for others. A late response cannot overwrite a newer result.
-An inbound load superseded by a fresh check or cache reset still answers its waiters with `NoStore`.
+An inbound or S2S load superseded by a newer check or cache reset can only deliver a result with `NoStore`.
 The resolver and SDK clear reuse permission on S2S rejections. Only exchange backoff can repeat them.
 
 **Kinds of load.**
@@ -747,8 +766,10 @@ with 20 s remaining and stores nothing. Section 4.5 describes the planned near-e
 
 **All plugins**
 
-- Return `expires_at` when known (including JWT `exp`). Check validity before returning a success. The
-  in-process binding relies on this check. Omit an unknown expiry and choose `MaxAge` conservatively.
+- Return `expires_at` when known (including JWT `exp`). Check validity before returning a success.
+  The resolver rechecks known expiry before delivery on both bindings. An expired bearer yields
+  `Rejected(expired)` with `NoStore`, and an expired issuance yields `ServiceUnavailable`.
+  Omit an unknown expiry and choose `MaxAge` conservatively.
 - The plugin sets `CachePolicy` for each result whether or not it stores the result itself. A plugin without a
   result cache runs the operation on every call it receives, including exchanges with `fresh` or a token digest.
 - An explicit credential refusal is `Rejected`. A missing or malformed IdP response is an error.
@@ -836,7 +857,6 @@ immediately. A miss behind a conditional recovery waits (section 4.1).
 - **Gears bound to a local resolver.** api-gateway, orders and mini-chat declare `deps = [authn_resolver]` and so
   always run with a resolver in their own process; they cannot use a remote one until gear ordering is derived from
   `consumes` (section 4.6).
-- **Adoption.** No production code uses the replay after a downstream `401` or the bridge gear yet.
 - **Workload permissions.** Any authenticated workload can check any bearer and submit any client ID.
   The SDK's backoff only affects callers using that cache. The server has no per-caller limit (section 4.6).
 - **First-party scopes.** The OIDC plugin maps a first-party client to unrestricted scopes on every hop, whatever

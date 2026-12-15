@@ -52,6 +52,9 @@ toolkit-macros = { workspace = true }
 # Leaf crate for DynBearerAuthenticator (avoids depending on the bootstrap-gated toolkit runtime).
 toolkit-security = { workspace = true }
 
+# Check known credential expiry at the resolver boundary.
+time = { workspace = true }
+
 # REST hosting of the contract (`register_rest`).
 axum = { workspace = true }
 
@@ -86,7 +89,6 @@ static-authn-plugin = { workspace = true }
 toolkit = { workspace = true, features = ["test-support", "bootstrap"] }
 tokio-util = { workspace = true }
 secrecy = { workspace = true }
-time = { workspace = true }
 authn-resolver-sdk = { workspace = true, features = ["test-util"] }
 tracing-test = { workspace = true }
 uuid = { workspace = true }

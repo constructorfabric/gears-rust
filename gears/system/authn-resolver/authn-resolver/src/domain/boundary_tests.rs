@@ -337,3 +337,28 @@ async fn no_plugin_is_service_unavailable() {
         "{err:?}"
     );
 }
+
+#[tokio::test]
+async fn an_expired_plugin_identity_is_rejected_at_delivery() {
+    let plugin = Arc::new(MockAuthNResolver::new());
+    let past = identity().with_expires_at(time::UtcDateTime::UNIX_EPOCH);
+    plugin.authenticate_returns(Ok(MockAuthNResolver::authenticated(past)));
+    let service = service_over(&plugin);
+    assert!(matches!(
+        authenticate(&service, "test").await,
+        Ok(AuthenticationOutcome::Rejected(r))
+            if r.reason == RejectionReason::Expired && r.cache == CachePolicy::NoStore
+    ));
+}
+
+#[tokio::test]
+async fn an_expired_plugin_issuance_is_unavailable_at_delivery() {
+    let plugin = Arc::new(MockAuthNResolver::new());
+    let past = identity().with_expires_at(time::UtcDateTime::UNIX_EPOCH);
+    plugin.exchange_returns(Ok(MockAuthNResolver::issued(past, "test")));
+    let service = service_over(&plugin);
+    assert!(matches!(
+        exchange(&service).await,
+        Err(CanonicalError::ServiceUnavailable { .. })
+    ));
+}

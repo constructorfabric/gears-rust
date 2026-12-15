@@ -601,7 +601,9 @@ and blocks direct access to the resolver's port.
 
 ## 11. Assumptions
 
-- The main production topology is a dedicated resolver, possibly replicated, serving many consumer pods.
+- Both embedded and dedicated resolvers are supported production deployment models. Vendors choose the
+  [topology](./DESIGN.md#38-deployment-topology) according to their operational requirements, subject to
+  [current packaging and consumer constraints](./DESIGN.md#45-known-limitations).
 - Plugins run in the resolver's process.
 - Breaking wire changes require coordinated deployment of the resolver and its consumers. Additive changes do not.
 
