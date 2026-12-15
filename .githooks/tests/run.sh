@@ -597,7 +597,7 @@ for t in git sed head awk cat uname dirname; do
     printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v "$t")" > "$T/minbin/$t"
 done
 chmod +x "$T/minbin/"*
-# shellcheck disable=SC2123 # the restricted PATH is the point
+# shellcheck disable=SC2123,SC2030 # the restricted PATH is the point, and it must stay inside this subshell
 (cd "$r" && CARGO_HOME="$T/ch" PATH="$T/minbin" && . .githooks/lib.sh && command -v cargo) > "$T/out" 2>&1 || rc=$?
 assert "lib: cargo found via CARGO_HOME/bin when not on PATH" grep -qx "$T/ch/bin/cargo" "$T/out"
 
@@ -700,6 +700,7 @@ if [ -z "$real_lychee" ]; then
     skip "md-links (real lychee): 7 cases" "lychee not installed"
 else
     mkdir -p "$T/reallychee"; ln -sf "$real_lychee" "$T/reallychee/lychee" 2>/dev/null || cp "$real_lychee" "$T/reallychee/lychee"
+    # shellcheck disable=SC2031 # the restricted PATH above lived in a subshell; this is the outer PATH
     PATH="$T/reallychee:$PATH"
     # mlrepo: repo $r with docs/doc.md -> a.md, README.md -> dir/only.md's dir and "image one.png", on main;
     # then branch feat
