@@ -530,19 +530,21 @@ git -C "$r" config diff.interHunkContext 10
 fw_run "$real_path" HEAD~1 HEAD
 git -C "$r" config --unset diff.interHunkContext
 assert "forbidden-words: diff.interHunkContext does not shift files and lines" grep -q '^::error file=ij.txt,line=1::' "$T/out"
-# a path is a workflow command property: "," and ":" are escaped, and a newline cannot start a new command
-echo "fix""me" > "$r/c,d:e.txt"; git -C "$r" add -A; git -C "$r" commit -qm comma
+# a path is a workflow command property: "," and ":" are escaped, and a newline cannot start a new command.
+# The names go into the index only: Windows file systems refuse ":" and newlines, and the check reads commits.
+# fw_commit_path <name>: commits a file <name> holding a forbidden word without touching the disk
+fw_commit_path() {
+    fw_blob=$(echo "fix""me" | git -C "$r" hash-object -w --stdin)
+    git -C "$r" update-index --add --cacheinfo "100644,$fw_blob,$1"
+    git -C "$r" commit -qm odd-name
+}
+fw_commit_path 'c,d:e.txt'
 fw_run "$real_path" HEAD~1 HEAD
 assert "forbidden-words: comma and colon in a path are escaped" grep -q '^::error file=c%2Cd%3Ae.txt,line=1::' "$T/out"
-nl_name=$(printf 'n\n::warning::x.txt')
-if (echo "fix""me" > "$r/$nl_name") 2>/dev/null; then
-    git -C "$r" add -A; git -C "$r" commit -qm nl
-    fw_run "$real_path" HEAD~1 HEAD
-    assert "forbidden-words: newline in a path stays in one command" grep -q '^::error file=n%0A%3A%3Awarning%3A%3Ax.txt,line=1::' "$T/out"
-    assert "forbidden-words: newline in a path starts no command" test -z "$(grep '^::warning' "$T/out")"
-else
-    skip "forbidden-words: newline in a path" "the file system refuses the name"
-fi
+fw_commit_path "$(printf 'n\n::warning::x.txt')"
+fw_run "$real_path" HEAD~1 HEAD
+assert "forbidden-words: newline in a path stays in one command" grep -q '^::error file=n%0A%3A%3Awarning%3A%3Ax.txt,line=1::' "$T/out"
+assert "forbidden-words: newline in a path starts no command" test -z "$(grep '^::warning' "$T/out")"
 
 # ---- pre-commit: forbidden words in staged added lines ----
 mkrepo fc; git -C "$r" config --local gears.hooks true
