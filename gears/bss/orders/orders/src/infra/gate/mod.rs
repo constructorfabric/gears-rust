@@ -343,7 +343,7 @@ impl GatePorts {
     /// here.
     ///
     /// # Errors
-    /// `gate.commercial_identities` is configured but no `AuthNResolverApi` is published;
+    /// A configured seller has invalid service credentials or no `AuthNResolverApi` is published;
     /// with the feature, a missing, unreadable or invalid fixture.
     pub fn from_hub(
         hub: &toolkit::ClientHub,

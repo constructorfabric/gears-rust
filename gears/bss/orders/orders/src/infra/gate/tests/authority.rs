@@ -36,7 +36,7 @@ fn identity(seller: Uuid) -> CommercialIdentityConfig {
 #[tokio::test]
 async fn service_context_is_the_exchanged_principal_of_the_configured_seller() {
     let resolver = fake_resolver(SERVICE, SELLER);
-    let authority = AuthnAuthority::new(resolver.clone(), &[identity(SELLER)]);
+    let authority = commercial_authority(Some(resolver.clone()), &[identity(SELLER)]).unwrap();
     let ctx = authority.service_context(SELLER).await.unwrap();
     assert_eq!(ctx.subject_id(), SERVICE);
     assert_eq!(ctx.subject_tenant_id(), SELLER);
@@ -60,7 +60,7 @@ async fn service_context_is_the_exchanged_principal_of_the_configured_seller() {
 #[tokio::test]
 async fn an_unconfigured_seller_is_not_provisioned_and_never_exchanges() {
     let resolver = fake_resolver(SERVICE, SELLER);
-    let authority = AuthnAuthority::new(resolver.clone(), &[identity(SELLER)]);
+    let authority = commercial_authority(Some(resolver.clone()), &[identity(SELLER)]).unwrap();
     let other = Uuid::from_u128(0x0e);
     assert!(matches!(
         authority.service_context(other).await,
@@ -104,19 +104,19 @@ async fn exchange_failures_are_typed() {
     let rejected = resolver_answering(Ok(MockAuthNResolver::credentials_rejected(
         RejectionReason::InvalidClient,
     )));
-    let authority = AuthnAuthority::new(rejected, &[identity(SELLER)]);
+    let authority = commercial_authority(Some(rejected), &[identity(SELLER)]).unwrap();
     assert!(matches!(
         authority.service_context(SELLER).await,
         Err(AuthorityError::Rejected(RejectionReason::InvalidClient))
     ));
     let internal = resolver_answering(Err(CanonicalError::internal("bad").create()));
-    let authority = AuthnAuthority::new(internal, &[identity(SELLER)]);
+    let authority = commercial_authority(Some(internal), &[identity(SELLER)]).unwrap();
     assert!(matches!(
         authority.service_context(SELLER).await,
         Err(AuthorityError::Exchange(CanonicalError::Internal { .. }))
     ));
     let down = resolver_answering(Err(CanonicalError::service_unavailable().create()));
-    let authority = AuthnAuthority::new(down, &[identity(SELLER)]);
+    let authority = commercial_authority(Some(down), &[identity(SELLER)]).unwrap();
     assert!(matches!(
         authority.service_context(SELLER).await,
         Err(AuthorityError::Unavailable)
@@ -126,7 +126,7 @@ async fn exchange_failures_are_typed() {
         "the resolver gave up",
     )
     .create()));
-    let authority = AuthnAuthority::new(late, &[identity(SELLER)]);
+    let authority = commercial_authority(Some(late), &[identity(SELLER)]).unwrap();
     assert!(matches!(
         authority.service_context(SELLER).await,
         Err(AuthorityError::Unavailable)
@@ -165,18 +165,32 @@ async fn the_catalog_binding_bounds_its_authority_at_the_budget_deadline() {
 #[tokio::test]
 async fn every_call_exchanges_and_no_context_is_cached() {
     let resolver = fake_resolver(SERVICE, SELLER);
-    let authority = AuthnAuthority::new(resolver.clone(), &[identity(SELLER)]);
+    let mut id = identity(SELLER);
+    id.scopes = vec![
+        "products.read".into(),
+        "pricing.read".into(),
+        "products.read".into(),
+    ];
+    let authority = commercial_authority(Some(resolver.clone()), &[id]).unwrap();
     authority.service_context(SELLER).await.unwrap();
     authority.service_context(SELLER).await.unwrap();
-    assert_eq!(resolver.exchange_call_count(), 2);
+    let calls = resolver.exchange_calls();
+    assert_eq!(calls.len(), 2);
+    let first = calls[0].scopes.as_ref().unwrap().as_slice();
+    let second = calls[1].scopes.as_ref().unwrap().as_slice();
+    assert_eq!(first, ["pricing.read", "products.read"]);
+    assert!(
+        std::ptr::eq(first, second),
+        "exchanges share the parsed scopes"
+    );
 }
 
 #[test]
 fn debug_never_prints_the_secret() {
-    let resolver = fake_resolver(SERVICE, SELLER);
+    let resolver: Arc<dyn authn_resolver_sdk::AuthNResolverApi> = fake_resolver(SERVICE, SELLER);
     let mut id = identity(SELLER);
     id.client_secret = secrecy::SecretString::from("hunter2");
-    let text = format!("{:?}", AuthnAuthority::new(resolver, &[id]));
+    let text = format!("{:?}", AuthnAuthority::new(&resolver, &[id]).unwrap());
     assert!(!text.contains("hunter2"), "{text}");
 }
 
@@ -186,13 +200,13 @@ fn debug_never_prints_the_secret() {
 #[tokio::test]
 async fn an_exchanged_principal_outside_the_seller_or_not_a_service_is_misprovisioned() {
     let elsewhere = fake_resolver(SERVICE, Uuid::from_u128(0x40e));
-    let authority = AuthnAuthority::new(elsewhere, &[identity(SELLER)]);
+    let authority = commercial_authority(Some(elsewhere), &[identity(SELLER)]).unwrap();
     assert!(matches!(
         authority.service_context(SELLER).await,
         Err(AuthorityError::Misprovisioned)
     ));
     let untyped = fake_resolver_typed(SERVICE, SELLER, None);
-    let authority = AuthnAuthority::new(untyped, &[identity(SELLER)]);
+    let authority = commercial_authority(Some(untyped), &[identity(SELLER)]).unwrap();
     assert!(matches!(
         authority.service_context(SELLER).await,
         Err(AuthorityError::Misprovisioned)
@@ -209,5 +223,59 @@ fn scopes_validate_through_the_scope_set() {
     config.commercial_identities = vec![bad];
     let error = config.validate().unwrap_err().to_string();
     assert!(error.contains("scope"), "{error}");
-    assert!(identity(SELLER).scope_set().unwrap().is_some());
+    let resolver = fake_resolver(SERVICE, SELLER);
+    let error = commercial_authority(Some(resolver.clone()), &config.commercial_identities)
+        .err()
+        .expect("bad scope must fail startup")
+        .to_string();
+    assert!(error.contains("index 0"), "{error}");
+    assert!(!error.contains("has space"));
+    assert_eq!(resolver.exchange_call_count(), 0);
+}
+
+#[test]
+fn invalid_sdk_credentials_name_only_the_seller_and_rule_at_startup() {
+    let resolver = fake_resolver(SERVICE, SELLER);
+    let mut bad = identity(SELLER);
+    bad.client_id = "bad\nclient".into();
+    bad.client_secret = secrecy::SecretString::from("secret-sentinel");
+    let error = commercial_authority(Some(resolver.clone()), &[bad])
+        .err()
+        .expect("invalid client id must fail startup")
+        .to_string();
+    assert!(error.contains(&format!("gate.commercial_identities[{SELLER}]")));
+    assert!(error.contains("client_id"));
+    assert!(!error.contains("bad") && !error.contains("secret-sentinel"));
+    assert_eq!(resolver.exchange_call_count(), 0);
+}
+
+#[tokio::test]
+async fn each_seller_uses_its_own_service_credentials() {
+    let other = Uuid::from_u128(0x0e);
+    let mut second = identity(other);
+    second.client_id = "another-client".into();
+    second.scopes.clear();
+    let resolver = Arc::new(MockAuthNResolver::new());
+    resolver.on_exchange(move |req| {
+        let seller = match req.client_id.as_str() {
+            "orders-gate" => SELLER,
+            "another-client" => other,
+            _ => panic!("unexpected seller credentials"),
+        };
+        let principal = authn_resolver_sdk::WireSecurityContext::new(SERVICE, seller, Vec::new())
+            .with_subject_type(crate::infra::gate::authority::SERVICE_SUBJECT_TYPE);
+        Ok(MockAuthNResolver::issued(principal, "service-token"))
+    });
+    let authority =
+        commercial_authority(Some(resolver.clone()), &[identity(SELLER), second]).unwrap();
+    for seller in [other, SELLER] {
+        let ctx = authority.service_context(seller).await.unwrap();
+        assert_eq!(ctx.subject_tenant_id(), seller);
+    }
+    let calls = resolver.exchange_calls();
+    assert!(calls[0].scopes.is_none());
+    assert_eq!(
+        calls[1].scopes.as_ref().unwrap().as_slice(),
+        ["pricing.read"]
+    );
 }

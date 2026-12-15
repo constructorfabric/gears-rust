@@ -14,8 +14,8 @@ use crate::domain::gate::ports::{GatePort, PortAnswer, Unavailable};
 use crate::domain::gate::pricing_map::{LineCatalogRequest, ReadFailure, SelectedItem};
 use crate::infra::gate::GatePorts;
 use crate::infra::gate::authority::{
-    AUTHORITY_EXCHANGE_DEADLINE, AuthnAuthority, CommercialAuthority, DeadlineAuthority,
-    NotProvisioned, WarnOnce,
+    AUTHORITY_EXCHANGE_DEADLINE, CommercialAuthority, DeadlineAuthority, NotProvisioned, WarnOnce,
+    commercial_authority,
 };
 use crate::infra::gate::budget::{Budget, RunBudget};
 use crate::infra::gate::pricing_read::{
@@ -95,7 +95,7 @@ fn authority_over(resolver: Arc<MockAuthNResolver>) -> Arc<dyn CommercialAuthori
     // The principal's home tenant is not the seller: the catalog must still be the seller's.
     // Production wraps the authority once in `CatalogBinding::new`; the double does the same.
     Arc::new(DeadlineAuthority::new(
-        Arc::new(AuthnAuthority::new(resolver, &[identity])),
+        commercial_authority(Some(resolver), &[identity]).unwrap(),
         AUTHORITY_EXCHANGE_DEADLINE,
     ))
 }
@@ -363,7 +363,7 @@ fn counted_authority() -> (Arc<MockAuthNResolver>, Arc<dyn CommercialAuthority>)
         client_secret: secrecy::SecretString::from("x"),
         scopes: Vec::new(),
     };
-    let authority = Arc::new(AuthnAuthority::new(resolver.clone(), &[identity]));
+    let authority = commercial_authority(Some(resolver.clone()), &[identity]).unwrap();
     (resolver, authority)
 }
 

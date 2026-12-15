@@ -387,16 +387,18 @@ pub fn pricing_catalog(
     seller: Uuid,
     budget: std::sync::Arc<crate::infra::gate::budget::Budget>,
 ) -> crate::infra::gate::pricing_read::PricingCatalogReads {
-    use crate::infra::gate::authority::{AuthnAuthority, CommercialAuthority};
+    use crate::infra::gate::authority::commercial_authority;
     let identity = crate::config::CommercialIdentityConfig {
         seller_tenant_id: seller,
         client_id: "orders-gate".to_owned(),
         client_secret: secrecy::SecretString::from("x"),
         scopes: Vec::new(),
     };
-    let authority: std::sync::Arc<dyn CommercialAuthority> = std::sync::Arc::new(
-        AuthnAuthority::new(fake_resolver(Uuid::from_u128(0x0bd5), seller), &[identity]),
-    );
+    let authority = commercial_authority(
+        Some(fake_resolver(Uuid::from_u128(0x0bd5), seller)),
+        &[identity],
+    )
+    .unwrap();
     crate::infra::gate::pricing_read::PricingCatalogReads::new(
         pricing,
         std::sync::Arc::new(FakeProducts::default()),
