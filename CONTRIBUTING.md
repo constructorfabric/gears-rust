@@ -117,22 +117,16 @@ Runtime configuration is YAML-driven: each gear reads its settings under `gears:
 
 #### Gear dependencies and `cargo-shear`
 
-When a gear declares dependencies via `#[gear(deps = [...])]`, the dep entries are
-**crate identifiers** (snake_case). The runtime gear name is derived by replacing
-underscores with hyphens (`authn_resolver` → `"authn-resolver"`), matching the
-convention that `lib-name == gear-name` across the workspace.
-
-The macro generates hidden `pub use` re-exports that force the linker to keep each
-dependency's `inventory::submit!` registration alive. Because these re-exports only
-exist in macro-expanded code, `cargo-shear` cannot see them and will flag the
-dependency crates as unused.
-
-**When adding a new gear dependency**, add the crate name to the
-`[workspace.metadata.cargo-shear] ignored` list in the workspace `Cargo.toml`.
+`#[gear(deps = [...])]` is the legacy ordering list (crate identifiers, `authn_resolver` →
+`"authn-resolver"`); new code uses `#[toolkit::consumes]` or `after = ["..."]`. None of them links
+the other gear: a binary contains exactly the gears its `registered_gears.rs` names with
+`use <crate> as _;`, so a binary keeps a snapshot test of its registered gears
+(contract-binding ADR-0004, "No forced linking"). A gear crate therefore needs no dependency on
+the crates its `deps` name, and `cargo-shear` needs no `ignored` entry for them.
 
 `cargo-shear` does not run on pull requests — the scan takes about an hour, so it
-runs once nightly (`.github/workflows/shear-nightly.yml`). Forgetting the `ignored`
-entry therefore breaks `main` after your PR merges rather than failing your PR. The
+runs once nightly (`.github/workflows/shear-nightly.yml`). An unused dependency
+therefore breaks `main` after your PR merges rather than failing your PR. The
 nightly opens a tracking issue quoting the offending package and dependency, and
 closes it once a later run passes.
 

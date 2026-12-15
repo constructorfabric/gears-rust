@@ -59,7 +59,6 @@ axum = { workspace = true, features = ["macros"] }
 http = { workspace = true }
 
 toolkit = { workspace = true }
-authz-resolver = { workspace = true }
 authz-resolver-sdk = { workspace = true }
 # Offboarding asks the platform whether a tenant is marked deleted before it
 # fences it; the resolver is looked up when that is asked, not at boot.

@@ -667,12 +667,10 @@ fn parse_lifecycle_list(list: &MetaList) -> syn::Result<LcGearCfg> {
 /// (`tools/scripts/check_deps_ratchet.py`) stops `deps` entries from growing.
 /// A name may not be in both `deps` and `after`.
 ///
-/// Until #6285 step 2c, `deps` still generates hidden `pub use` re-exports so
-/// the linker keeps each dependency's `inventory::submit!` registration alive.
-/// Because these re-exports only exist in macro-expanded code, `cargo-shear`
-/// cannot see them and will flag the dependency crates as unused: such a crate
-/// must be in the `[workspace.metadata.cargo-shear] ignored` list in the
-/// workspace `Cargo.toml`.
+/// Neither `deps` nor `after` links the named gear: a binary contains exactly
+/// the gears it links itself (`use <crate> as _;` in its `registered_gears.rs`),
+/// so a gear crate needs no dependency on the crates its `deps` name
+/// (contract-binding ADR-0004, "No forced linking").
 #[proc_macro_attribute]
 #[allow(clippy::too_many_lines)]
 pub fn gear(attr: TokenStream, item: TokenStream) -> TokenStream {
@@ -698,7 +696,7 @@ pub fn gear(attr: TokenStream, item: TokenStream) -> TokenStream {
     let name_lit = LitStr::new(&name_owned, Span::call_site());
     // Soft ordering targets: `after` names, then `deps` crate identifiers
     // mapped to gear names (authn_resolver -> "authn-resolver"). During the
-    // migration `deps` means `after`; only `deps` keeps its re-export below.
+    // migration `deps` means `after`, and neither links the named gear.
     let order_lits: Vec<LitStr> = after_lits
         .into_iter()
         .chain(
@@ -1014,30 +1012,12 @@ pub fn gear(attr: TokenStream, item: TokenStream) -> TokenStream {
         }
     };
 
-    // Generate re-exports for gear dependencies so their `inventory::submit!`
-    // registrations survive linking when this gear is pulled in transitively.
-    // Only `deps` does this; `after` links nothing. Removed by #6285 step 2c.
-    let dep_reexports: Vec<_> = deps_idents
-        .iter()
-        .map(|crate_ident| {
-            let alias_ident = format_ident!("_gear_dep_{}", crate_ident);
-            quote! {
-                #[cfg(not(test))]
-                #[doc(hidden)]
-                pub use ::#crate_ident as #alias_ident;
-            }
-        })
-        .collect();
-
     // Final expansion:
     let expanded = quote! {
         #input
 
         // Compile-time capability assertions (better errors if trait impls are missing)
         #(#cap_asserts)*
-
-        // Re-export gear dependencies to force-link their inventory registrations
-        #(#dep_reexports)*
 
         // Registrator that targets the *builder*, not the final registry
         #[doc(hidden)]

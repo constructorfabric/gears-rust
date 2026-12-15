@@ -57,8 +57,7 @@ sea-orm-migration = { workspace = true }
 toolkit-db-macros = { workspace = true }
 event-broker-sdk = { workspace = true, features = ["db", "outbox"] }
 tenant-resolver-sdk = { workspace = true }
-# Required gear dependencies (D-200): the platform root-tenant source and the real broker.
-tenant-resolver = { workspace = true }
+# Required gear dependency (D-200): the real broker.
 event-broker = { workspace = true }
 time = { workspace = true }
 toolkit-security = { workspace = true }
@@ -72,13 +71,8 @@ toolkit-canonical-errors = { workspace = true }
 # seller identity into the SecurityContext the gate presents to Pricing and Products. No workspace
 # entry exists; path form as mini-chat, settings-service and api-gateway declare it.
 authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.47", path = "../../../system/authn-resolver/authn-resolver-sdk" }
-# The `deps = [authn_resolver]` gear-macro edge re-exports `::authn_resolver`, so the gear crate
-# must be a direct dependency (init ordering, D-194; not used in code), as mini-chat and
-# api-gateway declare it.
-authn-resolver = { workspace = true }
 # Bounded concurrent SKU reads (`buffer_unordered` up to the run bulkhead).
 futures = { workspace = true }
-authz-resolver = { workspace = true }
 authz-resolver-sdk = { workspace = true }
 # The publisher `gts_publication(...)` uses (local when co-located, REST otherwise).
 types-registry-sdk = { workspace = true, features = ["rest-client"] }

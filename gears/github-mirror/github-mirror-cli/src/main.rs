@@ -1,6 +1,8 @@
 /// The command implementations, configuration loading and output formatting.
 mod app;
 mod registered_gears;
+#[cfg(test)]
+mod registered_gears_tests;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

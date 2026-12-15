@@ -133,11 +133,11 @@ configs and `make e2e-am-remote` are deferred to T41. See [the P0 spec](../docs/
 ## Publishing from a gear
 
 A gear publishes the documents it owns from its own `init()` through the in-process
-platform API, then reads them back. Its `Cargo.toml` depends on this SDK and on the
-registry gear crate, `cf-gears-types-registry`: `deps = [types_registry]` re-exports that
-crate to keep its registration linked, and orders the two `init()` calls.
+platform API, then reads them back. Its `Cargo.toml` depends on this SDK only:
+`deps = [types_registry]` orders the two `init()` calls when the registry runs in the same
+process, and links nothing. The host binary links the registry gear itself (#6285 step 2c).
 
-Ordinary gears can omit the registry dependency: the registry initializes in the system gear group first.
+Ordinary gears can omit `deps = [types_registry]`: the registry initializes in the system gear group first.
 The host must then link a database-backed registry or consumer init fails.
 This consumer-migration branch moves
 AM and AuthZ/TR publishers onto this local-only path. AM request-path reads use
@@ -146,8 +146,6 @@ contract and publish in `post_init`. T41/T42 retain full remote publication and
 readiness work; the remaining legacy consumers move in T38.
 
 ```rust,no_run
-# // This doctest cannot depend on the registry gear; stand the SDK in for it.
-# pub extern crate types_registry_sdk as types_registry;
 use toolkit::{Gear, GearCtx};
 use toolkit_security::PlatformSecurityContext;
 use types_registry_sdk::{

@@ -1,4 +1,6 @@
 mod registered_gears;
+#[cfg(test)]
+mod registered_gears_tests;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};

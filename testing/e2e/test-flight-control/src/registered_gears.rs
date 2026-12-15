@@ -1,6 +1,6 @@
 #[cfg(feature = "http-host")]
 use api_gateway as _;
-#[cfg(feature = "authn")]
+#[cfg(any(feature = "authn", feature = "http-host"))]
 use authn_resolver as _;
 #[cfg(feature = "authz-hierarchy")]
 use authz_resolver as _;

@@ -80,9 +80,7 @@ utoipa = { workspace = true }
 types-registry-sdk = { workspace = true, features = ["rest-client"] }
 authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
 tenant-resolver-sdk = { workspace = true }
-tenant-resolver = { workspace = true }
 credstore-sdk = { workspace = true }
-credstore = { workspace = true }
 # The proxy cache's change log (ADR-0020), with the `cluster` feature. The SDK
 # only: no `deps = [cluster]` edge and no cluster gear dependency.
 cluster-sdk = { workspace = true, optional = true }

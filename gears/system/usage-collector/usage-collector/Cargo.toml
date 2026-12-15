@@ -23,7 +23,6 @@ usage-collector-sdk = { workspace = true }
 # lets the runtime wire a remote registry when none runs in this process.
 types-registry-sdk = { workspace = true, features = ["rest-client"] }
 authz-resolver-sdk = { workspace = true }
-authz-resolver = { workspace = true }
 
 anyhow = { workspace = true }
 async-trait = { workspace = true }

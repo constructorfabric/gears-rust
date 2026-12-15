@@ -31,7 +31,9 @@ event-broker = ["core", "authz-hierarchy", "eb-test-policy"]
 event-broker-remote-cluster = ["event-broker", "cluster"]
 registry = ["dep:types-registry", "dep:toolkit-db"]
 directory = ["dep:service-discovery"]
-http-host = ["dep:api-gateway"]
+# api-gateway starts after grpc-hub and authn-resolver, so the HTTP host links
+# both (`deps` and `after` link nothing).
+http-host = ["dep:api-gateway", "grpc-host", "dep:authn-resolver"]
 grpc-host = ["dep:grpc_hub"]
 authn = ["dep:authn-resolver", "dep:static-authn-plugin"]
 fixture-authn = [

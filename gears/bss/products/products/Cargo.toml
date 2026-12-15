@@ -106,13 +106,8 @@ toolkit-canonical-errors = { workspace = true }
 # Holds the per-process runtime populated in `init()`.
 arc-swap = { workspace = true }
 
-# Declared in `#[toolkit::gear(deps = [authz_resolver])]`: the PEP the
-# authoring surfaces will gate through starting Phase 4. The gear
-# implementation is referenced through the macro expansion only; the SDK crate
-# is the contract `init()` resolves from `ClientHub`.
-authz-resolver = { workspace = true }
-# The gear the registry orders this one after: its client is read at init.
-usage-collector = { workspace = true }
+# The PEP the authoring surfaces will gate through starting Phase 4: the
+# contract `init()` resolves from `ClientHub`.
 authz-resolver-sdk = { workspace = true }
 # `gts_publication(...)` publishes through the registry SDK's publisher, over
 # the platform client (local when co-located, REST otherwise).

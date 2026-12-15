@@ -33,7 +33,6 @@ parking_lot = { workspace = true }
 quota-enforcement-sdk = { workspace = true, features = ["rest-client", "rest-server"] }
 quota-resolver-sdk = { workspace = true }
 authz-resolver-sdk = { workspace = true }
-authz-resolver = { workspace = true }
 # The registry is consumed (`#[toolkit::consumes]`), never linked: `rest-client`
 # lets the runtime wire a remote registry when none runs in this process.
 types-registry-sdk = { workspace = true, features = ["rest-client"] }

@@ -450,6 +450,18 @@ jobs:
         if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-macros
 
+      # `make test-registered-gears` reads the example server's feature preset with
+      # `cargo gears ls features`.
+      - name: Install cargo-gears
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        uses: ./.github/actions/cargo-gears
+        with:
+          version: ${{ env.CARGO_GEARS_VERSION }}
+
+      - name: Registered-gear snapshots (example server preset, test-flight-control core)
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        run: tools/scripts/with_rust_annotations.sh make test-registered-gears
+
       - name: Test users_info with Postgres (integration)
         if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=users-info-pg

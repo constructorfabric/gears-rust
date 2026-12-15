@@ -29,7 +29,6 @@ construct-sdk = { package = "cf-gears-construct-sdk", version = "0.2.6", path = 
 
 # AuthZ resolver for authorization (PEP flow)
 authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.8.1", path = "../../../gears/system/authz-resolver/authz-resolver-sdk" }
-authz-resolver = { workspace = true }
 
 # Tenant settings (the personalization default for new subjects)
 settings-service-sdk = { workspace = true }
@@ -53,7 +52,6 @@ tenant-resolver-sdk = { workspace = true }
 
 # Record types: the types registry resolves a record's type and base types
 types-registry-sdk = { workspace = true }
-types-registry = { workspace = true }
 jsonschema = { workspace = true }
 
 anyhow = { workspace = true }

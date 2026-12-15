@@ -20,8 +20,13 @@ github-mirror = ["dep:github_mirror", "credstore"]
 simple-user-settings = ["dep:simple_user_settings"]
 nodes-registry = ["dep:nodes_registry"]
 resource-group = ["dep:resource_group"]
-grpc-hub = ["dep:grpc_hub"]
-oagw = ["dep:api_egress"]
+# grpc-hub is always linked: api-gateway, which every build links, hosts gRPC
+# services through it. The feature stays so the features below can name it.
+grpc-hub = []
+# A feature enables the features of the gears its gear starts after or calls in
+# process, so that `registered_gears.rs` links them: `deps` and `after` link
+# nothing (contract-binding ADR-0004, "No forced linking").
+oagw = ["dep:api_egress", "credstore"]
 # OAGW with the cluster gear in the same process (plus grpc-hub, which cluster
 # requires), needed on a database for the proxy configuration cache (ADR-0020);
 # `oagw` alone runs OAGW in memory only.
@@ -43,13 +48,13 @@ static-authn = ["dep:static-authn-plugin"]
 static-authz = ["dep:static-authz-plugin"]
 static-license = ["dep:static-license-plugin"]
 tr-authz = ["dep:tr-authz-plugin"]
-tenant-resolver-rg = ["dep:rg-tr-plugin"]
+tenant-resolver-rg = ["dep:rg-tr-plugin", "resource-group"]
 static-credstore = ["credstore", "dep:static-credstore-plugin"]
-mini-chat = ["dep:mini-chat"]
+mini-chat = ["dep:mini-chat", "oagw"]
 chat-engine = ["dep:chat-engine"]
 k8s = ["mini-chat/k8s", "chat-engine?/k8s"]
 otel = ["toolkit/otel"]
-account-management = ["dep:account_management"]
+account-management = ["dep:account_management", "resource-group"]
 static-idp = ["dep:static-idp-plugin"]
 file-storage = ["dep:file_storage"]
 # The FX rate-provider subsystem: the core gear + its source plugins. Independent
@@ -63,7 +68,7 @@ bss-rate-provider = [
     "dep:bss_rate_provider_ecb_plugin",
     "dep:bss_rate_provider_http_json_plugin",
 ]
-bss-ledger = ["dep:bss_ledger"]
+bss-ledger = ["dep:bss_ledger", "account-management"]
 model-registry = ["dep:model_registry"]
 usage-collector = ["dep:usage_collector"]
 # A storage backend brings its host: usage-collector publishes the plugin spec
@@ -86,7 +91,7 @@ quota-enforcement = [
 # Content-based file type detection in file-parser (see that crate's `magika`
 # feature doc comment for what it pulls in).
 magika = ["file_parser/magika"]
-bss-products = ["dep:bss_products"]
+bss-products = ["dep:bss_products", "usage-collector"]
 # Orders requires the Event Broker gear (D-200) and the plugins its standalone deployment
 # resolves: the standalone cluster cache and the SQLite event-log backend. Event Broker
 # consumes the cluster gear through `cluster-sdk` with no `deps` edge, so a host that runs EB
@@ -116,7 +121,7 @@ toolkit = { workspace = true, features = ["bootstrap"] }
 # System gears
 api_gateway = { package = "cf-gears-api-gateway", path = "../../gears/system/api-gateway" }
 api_egress = { package = "cf-gears-oagw", path = "../../gears/system/oagw/oagw", optional = true }
-grpc_hub = { package = "cf-gears-grpc-hub", path = "../../gears/system/grpc-hub", optional = true }
+grpc_hub = { package = "cf-gears-grpc-hub", path = "../../gears/system/grpc-hub" }
 service_discovery = { package = "cf-gears-service-discovery", path = "../../gears/system/service-discovery" }
 types_registry = { package = "cf-gears-types-registry", path = "../../gears/system/types-registry/types-registry" }
 tenant-resolver = { package = "cf-gears-tenant-resolver", path = "../../gears/system/tenant-resolver/tenant-resolver" }

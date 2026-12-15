@@ -26,9 +26,7 @@ integration = ["toolkit-db/pg", "toolkit-db/mysql"]
 github-mirror-sdk = { package = "cf-gears-github-mirror-sdk", version = "0.4.1", path = "../github-mirror-sdk" }
 
 authz-resolver-sdk = { workspace = true }
-authz-resolver = { workspace = true }
 credstore-sdk = { workspace = true }
-credstore = { workspace = true }
 
 anyhow = { workspace = true }
 async-trait = { workspace = true }
