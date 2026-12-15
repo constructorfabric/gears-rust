@@ -76,7 +76,7 @@ gears:
     config:
       vendor: constructorfabric  # selects the plugin: this vendor, lowest priority
       rest:
-        enabled: false        # true: the dedicated remote AuthN role (below)
+        enabled: false        # true: enable the remote AuthN role (below)
         max_body_bytes: 65536 # per request, both routes; at most 1 MiB; with REST
                               # enabled at least 32801 (the largest accepted bearer
                               # as the SDK clients encode it)
@@ -105,8 +105,9 @@ from the outer auth middleware carries no credentials and is not covered. The pr
 is never echoed back.
 
 It also advertises itself in the directory under `authn-resolver`, so consumers without a local
-resolver reach it through `AuthNResolverApiRestResolvingClient`. With `rest.enabled: false` (the
-default, as for a resolver embedded in another host) it mounts no route and is not advertised.
+resolver reach it through `AuthNResolverApiRestResolvingClient`. A dedicated process or Flight Control
+can host the [remote role](../docs/DESIGN.md#38-deployment-topology). With `rest.enabled: false`
+(the default), the resolver mounts no routes and makes no directory announcement.
 A `clients.provides` REST wiring of its own contract is refused at boot: the routes would call
 themselves.
 

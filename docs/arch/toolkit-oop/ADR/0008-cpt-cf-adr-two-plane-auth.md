@@ -76,7 +76,7 @@ for.
   `access_token` the AuthN plugin exchanged it for when the plugin supplied one. The header is not re-encoded into an
   envelope.
 * Every hop **re-validates** the token via `AuthNResolverApi::authenticate()` and reconstructs `SecurityContext` from
-  the validated claims: in process (~0.5 ms with cached JWKS), or through the dedicated resolver when the host has
+  the validated claims: in process (~0.5 ms with cached JWKS), or through the remote resolver when the host has
   none (see [Remote AuthN topology](#remote-authn-topology)). There is no fast path that skips validation; reuse of a
   validated result is bounded as described there.
 * **`x-secctx-bin` is dropped from the HTTP propagation contract.** The IdP signature authenticates the JWT passed
@@ -87,13 +87,18 @@ for.
 
 ### Remote AuthN topology
 
-*Added 2026-12 with the AuthN resolver contract rework ([design](../../../../gears/system/authn-resolver/docs/DESIGN.md)); the decision above
-is unchanged.*
+*Amendment, December 2026.* This section defines the default worker binding and the optional remote role.
 
-* **Per-hop validation.** A host without the resolver gear consumes `AuthNResolverApi` from `authn-resolver`
-  (`#[toolkit::consumes]`) and reaches the one resolver instance that plays the remote AuthN role
-  (`rest.enabled: true`) through the directory. Embedded resolvers are not advertised. Each hop still validates the
-  bearer it received — over the network instead of in process; a gear never trusts a context it did not validate.
+* **Worker binding.** Production OoP workers with tenant routes use embedded OIDC by default.
+  They link `authn-resolver` and `oidc-authn-plugin` and validate bearers in process. Workers built
+  without a local resolver use the remote option ([#6273](https://github.com/constructorfabric/gears-rust/issues/6273)).
+* **Resolver host.** The operator may enable `rest.enabled: true` on Flight Control's embedded resolver
+  or on a dedicated deployment. Only the chosen deployment advertises `authn-resolver` and serves
+  the internal routes. Flight Control must retain its local binding and enforce workload authentication
+  even on a shared edge listener. [#6287](https://github.com/constructorfabric/gears-rust/issues/6287)
+  tracks verification of this [deployment](../../../../gears/system/authn-resolver/docs/DESIGN.md#38-deployment-topology).
+* **Per-hop validation.** A worker without the resolver gear consumes `AuthNResolverApi` from `authn-resolver`
+  through the directory. Each hop validates the bearer it received.
   The host publishes the SDK's bearer adapter over that client (`publish_bearer_authenticator`), and its tenant-plane
   middleware calls it. A rejection is a 401; an unreachable or timed-out resolver is a 503 — never a 401, never
   anonymous.
@@ -103,9 +108,9 @@ is unchanged.*
   refused (`401 MIXED_CREDENTIALS`).
 * **Transport security of the AuthN hop.** The body carries bearer tokens, client secrets and issued access tokens.
   Deployment requirement: TLS with server certificate verification on the whole path, or an explicitly trusted mesh
-  with mTLS or trusted TLS termination. Outside such a mesh a consumer sets `require_tls: true` on its
-  `authn-resolver` client, which then refuses a plaintext endpoint before sending anything. The platform default is
-  not changed.
+  with mTLS or trusted TLS termination. AuthN REST clients refuse plaintext endpoints by default. A trusted
+  mesh exposing an HTTP endpoint to the client requires an explicit `require_tls: false` on that dependency.
+  Other contracts keep the platform default.
 * **Caching window vs revocation window.** The remote client caches results, because every hop would otherwise pay a
   network call. Reuse is bounded by the plugin's cache policy, the SDK's ceiling and the credential's expiry; no layer
   extends it. This is a caching window, not a revocation guarantee, and `fresh` is not an online revocation check. The
@@ -215,7 +220,7 @@ method to the `Authorization` carrier.
   (Profile 1), where the process boundary is the trust root.
 * **Every OoP host that serves tenant-plane routes needs a tenant bearer authenticator.** The resolver-backed one (the
   AuthN SDK's adapter) needs an `AuthNResolverApi` client in the host's ClientHub: an embedded resolver (stateless,
-  JWKS-cached), or a client of the dedicated resolver with the SDK cache (see
+  JWKS-cached), or a client of the remote resolver with the SDK cache (see
   [Remote AuthN topology](#remote-authn-topology)). An authenticator injected directly runs without it; hosts that
   serve only platform-plane routes need none.
 * **Platform-plane endpoints carry a `PlatformSecurityContext` (no tenant subject)** and SHOULD be served on a distinct
@@ -273,7 +278,7 @@ method to the `Authorization` carrier.
 ### Developer experience
 
 Middleware handles tenant-plane re-validation and attaches platform credentials without extra gear code.
-Each receiving host validates the JWT locally or delegates validation to the dedicated resolver over the protected
+Each receiving host validates the JWT locally or delegates validation to the remote resolver over the protected
 AuthN hop. In both cases the validator checks the IdP signature.
 
 ### Relationship to the platform-plane ADR

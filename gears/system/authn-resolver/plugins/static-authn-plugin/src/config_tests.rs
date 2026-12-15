@@ -12,7 +12,7 @@ fn configured(token: &str) -> StaticAuthNPluginConfig {
             client_id: "demo-worker".to_owned(),
             client_secret: SecretString::from("${STATIC_AUTHN_TEST_S2S_SECRET}"),
             identity: IdentityConfig::default(),
-            bearer_token: Some(SecretString::from("${STATIC_AUTHN_TEST_BEARER}")),
+            bearer_token: SecretString::from("${STATIC_AUTHN_TEST_BEARER}"),
         }],
         ..StaticAuthNPluginConfig::accept_all()
     }
@@ -40,12 +40,7 @@ fn token_and_s2s_credentials_expand_from_environment() {
                 "the credential is the expected one"
             );
             assert!(
-                config.s2s_credentials[0]
-                    .bearer_token
-                    .as_ref()
-                    .unwrap()
-                    .expose_secret()
-                    == "expanded-bearer",
+                config.s2s_credentials[0].bearer_token.expose_secret() == "expanded-bearer",
                 "the credential is the expected one"
             );
             let debug = format!("{config:?}");

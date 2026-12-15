@@ -41,3 +41,7 @@ gears:
 
   authn-bridge:
     config: {}
+    clients:
+      consumes:
+        authn-resolver:
+          require_tls: false  # Loopback only. The local resolver serves HTTP.

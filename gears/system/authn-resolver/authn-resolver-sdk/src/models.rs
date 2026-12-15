@@ -578,44 +578,39 @@ pub struct ClientCredentialsResult {
     /// How long this result may be reused.
     #[schema(value_type = WireCachePolicy)]
     pub cache: CachePolicy,
-    /// The issued access token; absent when the plugin issues none (static
-    /// plugin without a configured bearer).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = Option<String>)]
-    pub access_token: Option<WireSecret>,
+    /// The nonempty bearer issued for subsequent service calls.
+    #[schema(value_type = String, min_length = 1)]
+    pub access_token: WireSecret,
 }
 
 impl ClientCredentialsResult {
-    /// An issued result without an access token.
+    /// An issued service identity and its bearer.
     #[must_use]
-    pub fn new(security_context: WireSecurityContext, cache: CachePolicy) -> Self {
+    pub fn new(
+        security_context: WireSecurityContext,
+        cache: CachePolicy,
+        access_token: impl Into<WireSecret>,
+    ) -> Self {
         Self {
             security_context,
             cache,
-            access_token: None,
+            access_token: access_token.into(),
         }
     }
 
-    /// Carry the issued access token.
-    #[must_use]
-    pub fn with_access_token(mut self, access_token: impl Into<WireSecret>) -> Self {
-        self.access_token = Some(access_token.into());
-        self
-    }
-
-    /// The [`SecurityContext`] for this result, with the issued access token as
-    /// its bearer (none when no token was issued).
-    ///
-    /// A plugin may issue no token (the static development plugin without a
-    /// configured one). Such a context authenticates no hop: a caller that
-    /// sends it downstream checks its bearer first.
+    /// Build the [`SecurityContext`] with the issued bearer.
     ///
     /// # Errors
     ///
-    /// See [`WireSecurityContext::to_security_context`].
+    /// `Internal` if the token is empty or the identity cannot be converted.
     pub fn security_context(&self) -> Result<SecurityContext, CanonicalError> {
+        if self.access_token.is_empty() {
+            return Err(
+                CanonicalError::internal("the AuthN resolver issued an empty token").create(),
+            );
+        }
         self.security_context
-            .to_security_context(self.access_token.as_ref().map(WireSecret::as_secret))
+            .to_security_context(Some(self.access_token.as_secret()))
     }
 }
 
@@ -624,10 +619,7 @@ impl fmt::Debug for ClientCredentialsResult {
         f.debug_struct("ClientCredentialsResult")
             .field("security_context", &self.security_context)
             .field("cache", &self.cache)
-            .field(
-                "access_token",
-                &self.access_token.as_ref().map(|_| "[REDACTED]"),
-            )
+            .field("access_token", &self.access_token)
             .finish_non_exhaustive()
     }
 }

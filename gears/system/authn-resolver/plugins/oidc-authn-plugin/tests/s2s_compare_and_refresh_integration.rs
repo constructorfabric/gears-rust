@@ -199,13 +199,9 @@ impl Issued {
 /// The issued bearer. A failure prints the outcome, whose secrets are redacted.
 fn token(outcome: Outcome) -> Issued {
     match outcome {
-        Ok(ClientCredentialsOutcome::Issued(result)) => Issued(
-            result
-                .access_token
-                .expect("an issued token")
-                .expose_secret()
-                .to_owned(),
-        ),
+        Ok(ClientCredentialsOutcome::Issued(result)) => {
+            Issued(result.access_token.expose_secret().to_owned())
+        }
         other => panic!("expected Issued, got {other:?}"),
     }
 }
@@ -461,12 +457,7 @@ async fn granted_scopes(
     let Ok(ClientCredentialsOutcome::Issued(issued)) = exchange(&plugin, request).await else {
         panic!("issued");
     };
-    let token = issued
-        .access_token
-        .as_ref()
-        .expect("an issued token")
-        .expose_secret()
-        .to_owned();
+    let token = issued.access_token.expose_secret().to_owned();
     let Ok(AuthenticationOutcome::Authenticated(authenticated)) =
         AuthNResolverPluginBackend::authenticate(
             &*plugin,

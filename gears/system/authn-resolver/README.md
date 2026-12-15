@@ -50,11 +50,11 @@ catalogue and the REST surface: [resolver README](authn-resolver/README.md).
   ClientHub; every call reaches the plugin, which decides what it reuses.
 - **Remote.** A host without the resolver declares
   `#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]`
-  and resolves the dedicated resolver (`rest.enabled: true`) through the directory; the
+  and discovers the remote resolver (`rest.enabled: true`) through the directory. The
   SDK caches results per the plugin's cache policy. `publish_bearer_authenticator`
   makes that client the host's bearer authenticator. The e2e suite
   [`testing/e2e/suites/authn_resolver`](../../../testing/e2e/suites/authn_resolver/)
-  runs this topology.
+  runs this topology with a dedicated resolver process.
 
 ## Usage with API Gateway
 

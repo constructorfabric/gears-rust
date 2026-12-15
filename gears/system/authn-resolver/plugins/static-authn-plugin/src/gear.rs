@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 use anyhow::Context as _;
 use async_trait::async_trait;
 use authn_resolver_sdk::{AuthNResolverPluginBackend, AuthNResolverPluginSpecV1};
+use secrecy::ExposeSecret;
 use toolkit::Gear;
 use toolkit::context::GearCtx;
 use toolkit::gts::PluginV1;
@@ -54,7 +55,15 @@ impl Gear for StaticAuthNPlugin {
         // No fallback to `accept_all`: a missing section or `mode` fails here.
         let cfg: StaticAuthNPluginConfig = ctx
             .config_expanded()
-            .context("the static AuthN plugin needs a configuration with an explicit `mode`")?;
+            .context("invalid static AuthN plugin configuration")?;
+        for (index, mapping) in cfg.s2s_credentials.iter().enumerate() {
+            // HTTP bearer extraction trims outer whitespace and rejects it inside the token.
+            let token = mapping.bearer_token.expose_secret();
+            anyhow::ensure!(
+                !token.is_empty() && !token.contains(char::is_whitespace),
+                "s2s_credentials[{index}].bearer_token must be nonempty and contain no whitespace"
+            );
+        }
         if matches!(cfg.mode, crate::config::AuthNMode::AcceptAll) {
             tracing::warn!(
                 "Static AuthN plugin is running in `accept_all` mode - \

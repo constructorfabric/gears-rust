@@ -31,8 +31,7 @@ fn request() -> ClientCredentialsRequest {
 fn issued(token: &str, valid_for: Duration) -> Loaded {
     let identity = WireSecurityContext::new(Uuid::from_u128(1), Uuid::from_u128(2), vec![]);
     Loaded::Issued(Issued {
-        result: ClientCredentialsResult::new(identity, CachePolicy::NoStore)
-            .with_access_token(token),
+        result: ClientCredentialsResult::new(identity, CachePolicy::NoStore, token),
         valid_until: Instant::now() + valid_for,
     })
 }
@@ -114,12 +113,7 @@ async fn call(
 
 fn token(outcome: &ClientCredentialsOutcome) -> String {
     match outcome {
-        ClientCredentialsOutcome::Issued(result) => result
-            .access_token
-            .as_ref()
-            .expect("an access token")
-            .expose_secret()
-            .to_owned(),
+        ClientCredentialsOutcome::Issued(result) => result.access_token.expose_secret().to_owned(),
         other => panic!("expected Issued, got {other:?}"),
     }
 }
@@ -544,8 +538,7 @@ fn expiring(token: &str, valid_for: Duration, wall: &TestWall) -> Loaded {
     let identity = WireSecurityContext::new(Uuid::from_u128(1), Uuid::from_u128(2), vec![])
         .with_expires_at(wall.now() + valid_for);
     Loaded::Issued(Issued {
-        result: ClientCredentialsResult::new(identity, CachePolicy::NoStore)
-            .with_access_token(token),
+        result: ClientCredentialsResult::new(identity, CachePolicy::NoStore, token),
         valid_until: Instant::now() + valid_for,
     })
 }
@@ -788,8 +781,7 @@ async fn a_validity_that_ran_out_before_storing_is_never_restarted() {
             let identity = WireSecurityContext::new(Uuid::from_u128(1), Uuid::from_u128(2), vec![])
                 .with_expires_at(issued_at_wall + HOUR);
             let issued = Issued {
-                result: ClientCredentialsResult::new(identity, CachePolicy::NoStore)
-                    .with_access_token("late"),
+                result: ClientCredentialsResult::new(identity, CachePolicy::NoStore, "late"),
                 valid_until: Instant::now() + Duration::from_secs(2),
             };
             // Scheduling and the cache lock take longer than the validity.

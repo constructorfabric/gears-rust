@@ -471,9 +471,13 @@ gears:
             subject_id: "33333333-6a88-4768-9dfc-6bcd5187d9ed"
             subject_tenant_id: "00000000-df51-5b42-9538-d2b56b7ee953"
             token_scopes: ["*"]
+        # Match the default identity of the Mini Chat S2S mapping below.
+        - token: "mini-chat-dev-s2s-token"
+          identity: {}
       s2s_credentials:
         - client_id: "mini-chat"
           client_secret: "mini-chat-dev-secret"
+          bearer_token: "mini-chat-dev-s2s-token"
 
   static-authz-plugin:
     config:

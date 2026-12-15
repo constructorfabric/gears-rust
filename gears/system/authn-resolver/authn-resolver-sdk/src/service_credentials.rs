@@ -146,7 +146,7 @@ pub enum ServiceCredentialsError {
     #[error("the client credentials exchange failed")]
     Call(#[source] CanonicalError),
     /// No replacement for the rejected bearer: the resolver returned the same
-    /// token or none. Do not replay the failed call.
+    /// token. Do not replay the failed call.
     #[error("no replacement for the rejected service token")]
     StillRejected,
     /// The rejected context carries no bearer, so there is nothing to replace.
@@ -188,14 +188,13 @@ impl ServiceCredentials {
 
     /// The gear's security context, from an exchange through the resolver.
     ///
-    /// Its bearer is the issued access token, absent when the plugin issued
-    /// none (the static development plugin without a configured token).
-    /// Check it before sending the context to another process.
+    /// A successful exchange always supplies the service bearer.
     ///
     /// # Errors
     ///
     /// [`ServiceCredentialsError::Rejected`] when the `IdP` refused the
-    /// credentials, [`ServiceCredentialsError::Call`] when the exchange failed.
+    /// credentials, [`ServiceCredentialsError::Call`] when the exchange failed
+    /// or returned an unusable result.
     pub async fn security_context(&self) -> Result<SecurityContext, ServiceCredentialsError> {
         self.exchange(self.request()).await
     }
@@ -207,7 +206,7 @@ impl ServiceCredentials {
     ///
     /// [`ServiceCredentialsError::NoRejectedBearer`] skips exchange if `rejected`
     /// has no bearer. [`ServiceCredentialsError::StillRejected`] means the new
-    /// bearer is missing, empty or unchanged. See also [`Self::security_context`].
+    /// bearer is unchanged. See also [`Self::security_context`].
     pub async fn refreshed_security_context(
         &self,
         rejected: &SecurityContext,
@@ -218,13 +217,11 @@ impl ServiceCredentials {
         let request = self.request().replacing(rejected_bearer);
         let replacement = self.exchange(request).await?;
         match replacement.bearer_token() {
-            // An empty bearer is no replacement, whatever the binding.
             Some(bearer)
-                if !bearer.expose_secret().is_empty()
-                    && !toolkit_security::crypto::constant_time_eq(
-                        bearer.expose_secret().as_bytes(),
-                        rejected_bearer.expose_secret().as_bytes(),
-                    ) =>
+                if !toolkit_security::crypto::constant_time_eq(
+                    bearer.expose_secret().as_bytes(),
+                    rejected_bearer.expose_secret().as_bytes(),
+                ) =>
             {
                 Ok(replacement)
             }

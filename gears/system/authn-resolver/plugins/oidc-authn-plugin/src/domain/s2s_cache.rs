@@ -97,11 +97,9 @@ impl CallKind {
     fn served_by(self, entry: &StoredToken) -> bool {
         match self {
             Self::Plain => true,
-            Self::Conditional(replace) => entry
-                .result
-                .access_token
-                .as_ref()
-                .is_some_and(|token| TokenSha256::of(token.expose_secret()) != replace),
+            Self::Conditional(replace) => {
+                TokenSha256::of(entry.result.access_token.expose_secret()) != replace
+            }
             Self::Forced => false,
         }
     }

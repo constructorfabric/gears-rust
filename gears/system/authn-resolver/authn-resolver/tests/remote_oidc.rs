@@ -34,7 +34,7 @@ async fn exchange(api: &Arc<dyn AuthNResolverApi>, request: ClientCredentialsReq
         .await
     {
         Ok(ClientCredentialsOutcome::Issued(result)) => Some((
-            result.access_token.as_ref()?.expose_secret().to_owned(),
+            result.access_token.expose_secret().to_owned(),
             result.security_context.expires_at,
         )),
         _ => None,

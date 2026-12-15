@@ -85,7 +85,8 @@ fn with_runtime_secret() -> Value {
         "mode": "static_tokens",
         "s2s_credentials": [{
             "client_id": "svc",
-            "client_secret": "${CF_GEARS_TEST_UNSET_STATIC_AUTHN_SECRET}"
+            "client_secret": "${CF_GEARS_TEST_UNSET_STATIC_AUTHN_SECRET}",
+            "bearer_token": "service-token"
         }]
     })
 }
@@ -115,6 +116,40 @@ async fn init_refuses_an_unexpanded_runtime_secret() {
         "{err:#}"
     );
     assert!(!bound(&ctx.client_hub()));
+}
+
+#[tokio::test]
+async fn init_refuses_missing_empty_or_whitespace_in_s2s_bearers_before_binding() {
+    for (case, token) in [
+        ("missing", None),
+        ("empty", Some("")),
+        ("blank", Some("   ")),
+        ("leading space", Some(" token")),
+        ("trailing space", Some("token ")),
+        ("internal tab", Some("to\tken")),
+    ] {
+        let mut config = with_runtime_secret();
+        let mapping = &mut config["s2s_credentials"][0];
+        mapping["client_secret"] = json!("service-secret");
+        if let Some(token) = token {
+            mapping["bearer_token"] = json!(token);
+        } else {
+            mapping.as_object_mut().unwrap().remove("bearer_token");
+        }
+        let ctx = ctx(&config, Some(manifest(&config)));
+        let err = StaticAuthNPlugin::default().init(&ctx).await.unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("bearer_token"),
+            "{case}: missing field name"
+        );
+        assert!(!message.contains("mode"), "{case}: unrelated mode error");
+        assert!(
+            !message.contains("service-secret"),
+            "{case}: secret exposed"
+        );
+        assert!(!bound(&ctx.client_hub()));
+    }
 }
 
 #[tokio::test]
@@ -179,7 +214,10 @@ async fn init_refuses_a_missing_section() {
 
     let err = StaticAuthNPlugin::default().init(&ctx).await.unwrap_err();
 
-    assert!(format!("{err:#}").contains("explicit `mode`"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("static-authn-plugin"),
+        "{err:#}"
+    );
     assert!(!bound(&ctx.client_hub()));
 }
 
@@ -191,7 +229,10 @@ async fn init_refuses_a_missing_mode() {
 
     let err = StaticAuthNPlugin::default().init(&ctx).await.unwrap_err();
 
-    assert!(format!("{err:#}").contains("explicit `mode`"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("missing field `mode`"),
+        "{err:#}"
+    );
     assert!(!bound(&ctx.client_hub()));
 }
 

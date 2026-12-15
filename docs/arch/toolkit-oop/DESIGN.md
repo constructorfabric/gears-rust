@@ -70,7 +70,7 @@ application gears run out-of-process. The architecture is built on four pillars:
 | NFR ID                            | NFR Summary                  | Allocated To                                               | Design Response                                                                           | Verification Approach                                            |
 |-----------------------------------|------------------------------|------------------------------------------------------------|-------------------------------------------------------------------------------------------|------------------------------------------------------------------|
 | `cpt-cf-nfr-oop-latency`          | OoP call overhead < 5 ms p95 (localhost; 10 ms k8s) | `toolkit-http`, OoP HTTP server                             | Connection pooling in `toolkit-http`; Axum's zero-copy routing; UDS transport on same-host | Automated benchmark: 1000 echo requests, measure p95             |
-| `cpt-cf-nfr-per-hop-revalidation`  | Validate JWT at each hop (~0.5 ms locally with cached JWKS) | `api-gateway` authn + OoP `security_context_middleware` | Each hop uses a local resolver or a dedicated resolver over a protected channel (cpt-cf-adr-two-plane-auth). | Latency benchmark + forged-signature rejection test + plaintext refusal with `require_tls` |
+| `cpt-cf-nfr-per-hop-revalidation`  | Validate JWT at each hop (~0.5 ms locally with cached JWKS) | `api-gateway` authn + OoP `security_context_middleware` | Each hop uses a local resolver or a remote resolver over a protected channel (cpt-cf-adr-two-plane-auth). | Latency benchmark + forged-signature rejection test + plaintext refusal with `require_tls` |
 | `cpt-cf-nfr-graceful-degradation` | Unavailable OoP → 503        | Generated REST client, `toolkit-http`                       | `toolkit-http` timeout + connection error → mapped to 503 Problem response                 | Integration test: stop target, assert 503                        |
 
 #### Key ADRs
@@ -1990,7 +1990,7 @@ Flight Control itself.** OoP gears register with Flight Control's directory and 
 | grpc-hub | gRPC transport for the directory + platform-plane RPCs | Stateless. | Hosts the DirectoryService gRPC endpoint. |
 | api-gateway | Edge + REST host: reverse-proxies exposed OoP routes and co-hosts the other control-plane gears' REST routes (directory, types-registry) on one HTTP server | No DB; in-memory route table populated from directory registrations. | Built-in edge in Profile 2 and Profile 3 Mode A; in Mode B an external gateway (Kong/Tyk) replaces the edge. |
 | types-registry | GTS catalogue | Database-backed admission and reads; the legacy in-memory catalogue remains during migration. | System startup prepares registry seeds; application GTS publication waits for admission before application `init`. Legacy finalization runs after application `init`. |
-| authn-resolver | Edge JWT validation (bearer token → tenant `SecurityContext`) | No DB; JWKS cache only. | Stateless. Runs at the edge here and also embeds in each OoP pod for per-hop re-validation. |
+| authn-resolver | Edge JWT validation (bearer token → tenant `SecurityContext`) | No DB; JWKS cache only. | Flight Control uses the local binding and can explicitly enable the remote role for workers without a local resolver. |
 
 ##### One directory per installation
 

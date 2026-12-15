@@ -62,9 +62,9 @@ in the directory on each call that reaches the network. `#[consumes]` also regis
 dependency: a host without a local resolver is ready only once an `authn-resolver` endpoint
 resolves.
 
-Only a dedicated resolver is reachable: one with `rest.enabled: true` serves
-`/authn-resolver/v1` and advertises itself in the directory. A resolver embedded in another host
-(`rest.enabled: false`, the default) is neither.
+Only a resolver with `rest.enabled: true` serves `/authn-resolver/v1` and advertises itself in the
+directory. The operator can enable this role on Flight Control or a dedicated deployment.
+Local callers keep using the in-process binding. The role is off by default.
 
 | Client | Endpoint | Cache |
 |---|---|---|
@@ -168,13 +168,15 @@ joining an existing exchange still proceed.
 
 ### Transport security
 
-The hop carries presented bearers, client secrets and issued tokens. The OoP resolver serves
-plain HTTP: it has no TLS listener. TLS comes only from a terminator in front of it (an ingress
-or a mesh sidecar) with certificate verification, or the hop stays inside a trusted mesh that
-encrypts it. `require_tls` is off by default outside FIPS builds (on in FIPS builds), since a
-mesh-encrypted hop presents an `http://` endpoint. With it on and an `http://` endpoint advertised,
-readiness still passes (it checks only that an endpoint resolves), but every call fails before
-sending. To refuse a plaintext endpoint, set `require_tls` for the consumed gear:
+Both AuthN REST clients require HTTPS by default. Requests carry bearer tokens or client
+credentials, including `client_secret`. An HTTP endpoint fails at client construction, before
+any bytes are sent. For a directory client this happens when a call needs the endpoint.
+Readiness checks only that the directory returns an endpoint, so it can still pass.
+
+The OoP resolver serves HTTP. Use a TLS terminator with server certificate verification
+or a trusted mesh that authenticates both peers, encrypts traffic and blocks direct access
+to the resolver. When the mesh exposes an `http://` endpoint to the client, or for local
+loopback tests, explicitly allow HTTP on the consumer:
 
 ```yaml
 gears:
@@ -182,13 +184,11 @@ gears:
     clients:
       consumes:
         authn-resolver:
-          require_tls: true
+          require_tls: false
 ```
 
-The client then refuses an `http://` endpoint before sending anything. The fixed-endpoint
-`AuthNResolverApiRestClient` takes the same `require_tls` in its `ClientConfig`. In production,
-every consumer of a remote resolver sets it, unless a mesh authenticates both peers, encrypts the
-hop and blocks direct access to the resolver's port.
+For manual clients, use `ClientTuning { require_tls: Some(false), ..Default::default() }`
+for directory resolution or `ClientConfig::new(url).with_require_tls(false)` for a fixed endpoint.
 
 ## Authenticating a token
 
@@ -278,14 +278,11 @@ let credentials = ServiceCredentials::new(hub.get::<dyn AuthNResolverApi>()?, &c
 // For each operation, include credential acquisition in the original deadline.
 let deadline = tokio::time::Instant::now() + CALL_BUDGET;
 let ctx = timeout_at(deadline, credentials.security_context()).await??;
-if ctx.bearer_token().is_none() {
-    anyhow::bail!("the resolver issued no access token for the remote call");
-}
 let response = timeout_at(deadline, call_downstream(&ctx)).await??;
 // Replay only when the downstream refused *this hop's bearer* before executing anything.
 if response.rejected_this_bearer_before_execution() {
     // At most one replay, inside the same deadline. `StillRejected` means the resolver
-    // returned the same token or none: do not replay, fail the call.
+    // returned the same token. Stop without replaying the call.
     let replacement = timeout_at(
         deadline,
         credentials.refreshed_security_context(&ctx),
@@ -341,16 +338,12 @@ Use `AuthNResolverApi::exchange_client_credentials` directly when you need the r
 `exchange_client_credentials` issues a token at the IdP, so it is never retried automatically.
 Rejected credentials are `Ok(ClientCredentialsOutcome::Rejected)` (`InvalidClient`,
 `InvalidScope`, `UnauthorizedClient`); a plugin that does not support the exchange answers
-`Unimplemented`. A success is `Issued(ClientCredentialsResult)`. Its context comes from
-`result.security_context()?`, whose bearer is the issued `access_token` — a plugin may issue none
-(static without a configured token), so check the bearer before sending it downstream:
+`Unimplemented`. Every `Issued(ClientCredentialsResult)` must include a nonempty `access_token`.
+`result.security_context()?` carries it as the service bearer. A missing or null field fails
+decoding, and the resolver and SDK reject an empty token.
 
-```rust,ignore
-let ctx = result.security_context()?;
-let Some(bearer) = ctx.bearer_token() else {
-    anyhow::bail!("the resolver issued no access token");
-};
-```
+Plugin authors pass the bearer directly to `ClientCredentialsResult::new(identity, cache, token)`.
+For the static development plugin, set `bearer_token` on each `s2s_credentials` entry.
 
 - `.with_fresh(true)` bypasses result reuse. The OIDC plugin makes an issuance attempt, which
   concurrent callers may share; the static plugin returns its configured token. It does not

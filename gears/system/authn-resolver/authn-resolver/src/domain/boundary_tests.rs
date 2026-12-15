@@ -266,25 +266,13 @@ async fn a_nil_subject_or_tenant_success_is_internal() {
     }
 }
 
-/// An issued but empty bearer is an unusable success; an absent one is a supported issuance.
 #[tokio::test]
-async fn an_empty_issued_token_is_internal_and_an_absent_one_passes() {
+async fn an_empty_issued_token_is_internal() {
     let plugin = Arc::new(MockAuthNResolver::new());
     plugin.exchange_returns(Ok(MockAuthNResolver::issued(identity(), "")));
     let service = service_over(&plugin);
     let err = exchange(&service).await.unwrap_err();
     assert!(matches!(err, CanonicalError::Internal { .. }), "{err:?}");
-
-    plugin.exchange_returns(Ok(ClientCredentialsOutcome::Issued(
-        authn_resolver_sdk::ClientCredentialsResult::new(
-            identity(),
-            authn_resolver_sdk::CachePolicy::NoStore,
-        ),
-    )));
-    assert!(
-        matches!(exchange(&service).await, Ok(ClientCredentialsOutcome::Issued(result)) if result.access_token.is_none()),
-        "an issuance without a token passes"
-    );
 }
 
 #[traced_test]

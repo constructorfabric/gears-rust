@@ -24,14 +24,18 @@ Provides a simple, config-driven authentication mechanism so that the platform c
 `mode` is required and has no default: a missing plugin section or `mode` fails
 startup, so an unconfigured plugin never accepts every token.
 
-For S2S exchange, matching credentials return the configured `bearer_token`, if any,
-with `NoStore`. Requests with `replace_if_token_sha256` can therefore receive the same bearer.
+Each `s2s_credentials` entry requires a nonempty `bearer_token` with no whitespace. The plugin
+checks this at startup after environment expansion. Matching credentials return that exact string
+as `access_token` with `NoStore`. The plugin cannot rotate it on a replacement request.
+
+A receiving plugin in `static_tokens` mode also needs a `tokens` entry for the same bearer
+and identity. In `accept_all` mode every nonempty bearer maps to `default_identity`.
 
 ## Configuration
 
 ```yaml
 gears:
-  static_authn_plugin:
+  static-authn-plugin:
     config:
       vendor: "constructorfabric"
       priority: 100
@@ -59,6 +63,12 @@ value is never expanded again.
       tokens:
         - token: "${E2E_ADMIN_TOKEN}"
           identity: { subject_id: "...", subject_tenant_id: "...", token_scopes: ["*"] }
+        - token: "${WORKER_BEARER}"
+          identity: {}
+      s2s_credentials:
+        - client_id: "worker"
+          client_secret: "${WORKER_SECRET}"
+          bearer_token: "${WORKER_BEARER}"
 ```
 
 ## Feature Flag

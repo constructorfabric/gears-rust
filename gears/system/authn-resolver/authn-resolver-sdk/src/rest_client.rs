@@ -24,7 +24,7 @@ use crate::contract::AuthNResolverApi;
 use crate::error::{Rejection, RejectionReason};
 use crate::models::{
     AuthenticationOutcome, AuthenticationRequest, ClientCredentialsOutcome,
-    ClientCredentialsRequest, WireSecret,
+    ClientCredentialsRequest,
 };
 use crate::options::{AuthNClientOptions, AuthNClientOptionsError};
 
@@ -141,12 +141,7 @@ pub fn usable_issuance(
         ClientCredentialsOutcome::Issued(result) if !result.security_context.is_usable() => {
             Err(unusable_identity())
         }
-        ClientCredentialsOutcome::Issued(result)
-            if result
-                .access_token
-                .as_ref()
-                .is_some_and(WireSecret::is_empty) =>
-        {
+        ClientCredentialsOutcome::Issued(result) if result.access_token.is_empty() => {
             Err(CanonicalError::internal("the AuthN resolver issued an empty token").create())
         }
         // An older or third-party resolver may send an inbound policy on
@@ -230,11 +225,13 @@ pub struct AuthNResolverApiRestClient {
 }
 
 impl AuthNResolverApiRestClient {
-    /// A client for the endpoint in `config`.
+    /// A client for the endpoint in `config`. Requires HTTPS unless the caller
+    /// explicitly sets `ClientConfig::with_require_tls(false)`.
     ///
     /// # Errors
     ///
-    /// Whatever building the `toolkit-http` client returns.
+    /// A plaintext endpoint without that opt-out returns `HttpError::InvalidScheme`.
+    /// Other errors come from building the `toolkit-http` client.
     pub fn new(config: ClientConfig) -> Result<Self, toolkit_http::HttpError> {
         Ok(Self {
             inner: Transport::new(config)?,
@@ -272,6 +269,7 @@ impl AuthNResolverApi for AuthNResolverApiRestClient {
 
 /// Directory-resolved [`AuthNResolverApi`] with a per-client SDK cache
 /// (authn-resolver DESIGN §4.1). `#[toolkit::consumes]` uses default options.
+/// Requires HTTPS unless `ClientTuning::require_tls` is explicitly `Some(false)`.
 /// Errors are normalised and unusable identities rejected before caching.
 pub struct AuthNResolverApiRestResolvingClient {
     inner: CachedAuthNResolver,

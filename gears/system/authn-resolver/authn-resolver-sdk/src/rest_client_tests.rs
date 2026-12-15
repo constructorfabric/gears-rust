@@ -221,10 +221,11 @@ mod delivery {
     #[test]
     fn a_token_expired_in_transit_is_not_delivered() {
         let outcome = |expires_at| {
-            ClientCredentialsOutcome::Issued(
-                ClientCredentialsResult::new(identity(expires_at), CachePolicy::NoStore)
-                    .with_access_token("tok"),
-            )
+            ClientCredentialsOutcome::Issued(ClientCredentialsResult::new(
+                identity(expires_at),
+                CachePolicy::NoStore,
+                "tok",
+            ))
         };
         assert!(matches!(
             delivered_issuance(outcome(now()), at_once()),
@@ -253,35 +254,30 @@ mod delivery {
         ));
         assert!(matches!(
             delivered_issuance(
-                ClientCredentialsOutcome::Issued(
-                    ClientCredentialsResult::new(identity(expires_at), CachePolicy::NoStore)
-                        .with_access_token("tok"),
-                ),
+                ClientCredentialsOutcome::Issued(ClientCredentialsResult::new(
+                    identity(expires_at),
+                    CachePolicy::NoStore,
+                    "tok"
+                ),),
                 rewound(),
             ),
             Err(toolkit_canonical_errors::CanonicalError::ServiceUnavailable { .. })
         ));
     }
 
-    /// C-16: an issued but empty token is no credential; an absent one is a
-    /// supported outcome.
     #[test]
     fn an_empty_issued_token_is_not_usable() {
-        let issued = |token: Option<&str>| {
-            let result = ClientCredentialsResult::new(
+        let issued = |token: &str| {
+            ClientCredentialsOutcome::Issued(ClientCredentialsResult::new(
                 identity(now() + time::Duration::hours(1)),
                 CachePolicy::NoStore,
-            );
-            ClientCredentialsOutcome::Issued(match token {
-                Some(token) => result.with_access_token(token),
-                None => result,
-            })
+                token,
+            ))
         };
         assert!(matches!(
-            usable_issuance(issued(Some(""))),
+            usable_issuance(issued("")),
             Err(toolkit_canonical_errors::CanonicalError::Internal { .. })
         ));
-        assert!(usable_issuance(issued(None)).is_ok());
-        assert!(usable_issuance(issued(Some("tok"))).is_ok());
+        assert!(usable_issuance(issued("tok")).is_ok());
     }
 }

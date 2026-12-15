@@ -1,6 +1,6 @@
 //! `api-contracts-consumer` worker with remote tenant authentication (`oop_remote_authn`).
 //!
-//! `authn-bridge` resolves the dedicated resolver through the directory.
+//! `authn-bridge` finds the remote resolver through the directory.
 //! `GET /api-contracts-consumer/v1/whoami` returns the subject and tenant
 //! from the worker's security context without a downstream call.
 

@@ -594,7 +594,7 @@ The [AuthN Resolver PRD](../../../gears/system/authn-resolver/docs/PRD.md) and
 This section lists what the rest of the platform relies on.
 
 - **Topologies.** A host that runs the resolver gear uses its local client. A host without one consumes
-  `AuthNResolverApi` from the dedicated resolver, found through the directory. Every hop validates the bearer it
+  `AuthNResolverApi` from the remote resolver, found through the directory. Every hop validates the bearer it
   received ([ADR-0008](../toolkit-oop/ADR/0008-cpt-cf-adr-two-plane-auth.md#remote-authn-topology)). When a
   required resolver call times out or cannot connect, the receiving gear returns `503`, never `401` or anonymous access.
 - **Result reuse.** The resolver service stores no results. The plugin grants reuse per result through `CachePolicy`. The
@@ -1806,12 +1806,12 @@ Platform gears communicate with each other outside the context of an HTTP reques
 
 A gear presents its OAuth2 credentials (`client_id`, `client_secret`, optional `scopes`) to AuthN Resolver.
 The plugin exchanges them with the vendor's IdP. `Issued(ClientCredentialsResult)` carries the validated identity,
-the issued `access_token` and its `CachePolicy`. Production exchanges require a nonempty bearer. The v1 wire format
-allows omission for the static development plugin. Refused credentials yield `Rejected` with a reason.
+the required nonempty `access_token` and its `CachePolicy`. The static development plugin returns the
+configured `bearer_token`. Refused credentials yield `Rejected` with a reason.
 
 `ServiceCredentials` builds the service context. After a downstream `401` attributable to the bearer,
-`refreshed_security_context(&rejected)` checks for a different token. A missing or unchanged replacement
-gives `StillRejected`. The caller decides whether to [replay the failed call](../../../gears/system/authn-resolver/docs/PRD.md#recovery-after-a-downstream-rejection).
+`refreshed_security_context(&rejected)` checks for a different token. An unchanged token gives
+`StillRejected`. A malformed response fails the exchange. The caller decides whether to [replay the failed call](../../../gears/system/authn-resolver/docs/PRD.md#recovery-after-a-downstream-rejection).
 
 ### How It Works
 

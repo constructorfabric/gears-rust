@@ -96,14 +96,22 @@ fn clients(endpoint: &str) -> [(&'static str, Arc<dyn AuthNResolverApi>); 2] {
     [
         (
             "fixed",
-            Arc::new(AuthNResolverApiRestClient::new(ClientConfig::new(endpoint)).expect("client")),
+            Arc::new(
+                AuthNResolverApiRestClient::new(
+                    ClientConfig::new(endpoint).with_require_tls(false),
+                )
+                .expect("client"),
+            ),
         ),
         (
             "resolving",
             Arc::new(AuthNResolverApiRestResolvingClient::new(
                 Arc::new(Fixed(endpoint.to_owned())),
                 "authn-resolver",
-                ClientTuning::default(),
+                ClientTuning {
+                    require_tls: Some(false),
+                    ..ClientTuning::default()
+                },
             )),
         ),
     ]

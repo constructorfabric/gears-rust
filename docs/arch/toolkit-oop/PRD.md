@@ -245,7 +245,7 @@ claims. `x-secctx-bin` MUST
 NOT be used over HTTP. `encode_bin` / `decode_bin` remain only for in-process gRPC metadata (Profile 1).
 
 - **Rationale**: The IdP signature lets the validator detect a forged JWT from an upstream gear. Local validation
-  takes ~0.5 ms with cached JWKS. A host that delegates validation also relies on the dedicated resolver and the
+  takes ~0.5 ms with cached JWKS. A host that delegates validation also relies on the remote resolver and the
   protected channel carrying its verdict (ADR-0008).
 - **Actors**: `cpt-cf-actor-oop-worker`, `cpt-cf-actor-flight-control`
 
@@ -555,7 +555,7 @@ and under 10 ms at p95 within a k8s cluster.
 - [ ] `p1` - **ID**: `cpt-cf-nfr-per-hop-revalidation`
 
 The bearer MUST be validated at every hop through `AuthNResolverApi::authenticate()`. With the resolver in process this
-is a local check (~0.5 ms with cached JWKS). A host without a local resolver calls the dedicated resolver over the
+is a local check (~0.5 ms with cached JWKS). A host without a local resolver calls the remote resolver over the
 network; its SDK cache may answer for the result's reuse window — the earliest of the plugin's `MaxAge`, the SDK
 `max_ttl` and `expires_at` — with the result of a full validation of the same token. That window is a documented
 caching window, not a trust shortcut: no layer extends it, a token is never accepted without having been validated,
@@ -563,7 +563,7 @@ and an unreachable resolver is a 503, never a 401 and never anonymous. The IdP s
 With remote validation, tenant integrity also depends on the resolver and the integrity and authenticity of its
 response. The AuthN hop MUST use TLS with server certificate verification over the whole path or an explicitly
 trusted mesh as specified in [ADR-0008](ADR/0008-cpt-cf-adr-two-plane-auth.md#remote-authn-topology).
-Outside such a mesh, set `require_tls: true` on the AuthN client. Non-FIPS builds allow plaintext by default.
+AuthN REST clients require HTTPS by default. Only a trusted mesh may justify `require_tls: false` in production.
 `PeerAuthenticated` (platform plane) never substitutes for tenant-plane validation.
 
 - **Threshold**: ≤ ~0.5 ms per hop with warm JWKS cache; ≤ 1 ms for a typical 2-hop chain (budget: 5 ms p95).

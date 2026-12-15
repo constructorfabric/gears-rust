@@ -3,9 +3,9 @@
     clippy::unwrap_used,
     reason = "integration tests: a failed fixture or assertion step is a test failure"
 )]
-//! Boot embedded and dedicated resolvers on production `OoP` hosts with one
-//! recording directory. Only the dedicated resolver advertises, serves
-//! `AuthN` routes and receives consumer calls.
+//! Boot two resolvers on production `OoP` hosts with one recording directory.
+//! Only the resolver with `rest.enabled: true` advertises, serves `AuthN`
+//! routes and receives remote consumer calls.
 
 mod remote_fixture;
 
@@ -145,8 +145,7 @@ async fn the_static_plugin_answers_both_operations_remotely() {
     let bearer_matches = matches!(
         &issued,
         Ok(ClientCredentialsOutcome::Issued(result))
-            if result.access_token.as_ref().map(authn_resolver_sdk::WireSecret::expose_secret)
-                == Some(remote_fixture::STATIC_S2S_TOKEN)
+            if result.access_token.expose_secret() == remote_fixture::STATIC_S2S_TOKEN
     );
     assert!(
         bearer_matches,

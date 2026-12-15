@@ -86,8 +86,6 @@ fn ctx(gear: &str, config: &Value, hub: &Arc<ClientHub>) -> GearCtx {
 pub enum Backend {
     /// The static plugin gear: one user token, one S2S client (see the `STATIC_*` consts).
     Static,
-    /// The static plugin gear with this config (see [`static_config`]).
-    StaticWith(Value),
     /// The OIDC plugin (see [`idp::MockIdp::plugin`]).
     Oidc(Arc<oidc_authn_plugin::authenticate::OidcAuthNPlugin>),
     /// Any backend, e.g. `MockAuthNResolver` or [`Delayed`].
@@ -189,7 +187,11 @@ impl AuthNResolverPluginBackend for Counting {
 }
 
 /// The static plugin config of [`Backend::Static`].
-pub fn static_config() -> Value {
+fn static_config() -> Value {
+    let service = json!({
+        "subject_id": Uuid::from_u128(21),
+        "subject_tenant_id": Uuid::from_u128(22),
+    });
     json!({
         "vendor": "cf",
         "priority": 1,
@@ -201,15 +203,15 @@ pub fn static_config() -> Value {
                 "subject_tenant_id": Uuid::from_u128(12),
                 "token_scopes": ["read"],
             }
+        }, {
+            "token": STATIC_S2S_TOKEN,
+            "identity": service,
         }],
         "s2s_credentials": [{
             "client_id": STATIC_CLIENT_ID,
             "client_secret": STATIC_CLIENT_SECRET,
             "bearer_token": STATIC_S2S_TOKEN,
-            "identity": {
-                "subject_id": Uuid::from_u128(21),
-                "subject_tenant_id": Uuid::from_u128(22),
-            }
+            "identity": service
         }]
     })
 }
@@ -220,11 +222,8 @@ async fn platform(backend: Backend) -> Arc<ClientHub> {
     let registry = Arc::new(MockTypesRegistry::new());
     registry.install(&hub);
     let scoped = match backend {
-        Backend::Static | Backend::StaticWith(_) => {
-            let config = match backend {
-                Backend::StaticWith(config) => config,
-                _ => static_config(),
-            };
+        Backend::Static => {
+            let config = static_config();
             let manifest = StaticAuthNPlugin::default()
                 .descriptor()
                 .build_gts_manifest(&FixedConfig(json!({ "config": config.clone() })))
@@ -490,13 +489,21 @@ fn internal_token() -> InternalTokenProvider {
     })
 }
 
+/// The loopback resolver fixture serves HTTP.
+pub fn loopback_tuning() -> ClientTuning {
+    ClientTuning {
+        require_tls: Some(false),
+        ..ClientTuning::default()
+    }
+}
+
 /// A resolving client of its own (its own SDK cache) through `directory`: defaults, or
 /// `options`.
 pub fn resolving(
     directory: &Arc<Directory>,
     options: Option<&AuthNClientOptions>,
 ) -> Arc<dyn AuthNResolverApi> {
-    resolving_tuned(directory, ClientTuning::default(), options)
+    resolving_tuned(directory, loopback_tuning(), options)
 }
 
 /// A resolving client with transport `tuning` (the fixture's workload credential added)
@@ -526,7 +533,7 @@ pub fn resolving_with_timeout(
 ) -> Arc<dyn AuthNResolverApi> {
     let tuning = ClientTuning {
         timeout: Some(timeout),
-        ..ClientTuning::default()
+        ..loopback_tuning()
     };
     resolving_tuned(directory, tuning, None)
 }
@@ -537,7 +544,7 @@ pub fn resolving_at(
     options: &AuthNClientOptions,
     time: &authn_resolver_sdk::cache::CacheTime,
 ) -> Arc<dyn AuthNResolverApi> {
-    resolving_tuned_at(directory, ClientTuning::default(), options, time)
+    resolving_tuned_at(directory, loopback_tuning(), options, time)
 }
 
 /// [`resolving_at`] with transport `tuning` (the fixture's workload credential added).
@@ -559,7 +566,9 @@ pub fn resolving_tuned_at(
 
 /// The fixed-endpoint (uncached) client on `base_url`.
 pub fn fixed(base_url: &str) -> Arc<dyn AuthNResolverApi> {
-    let config = ClientConfig::new(base_url).with_internal_token_provider(Some(internal_token()));
+    let config = ClientConfig::new(base_url)
+        .with_require_tls(false)
+        .with_internal_token_provider(Some(internal_token()));
     Arc::new(AuthNResolverApiRestClient::new(config).expect("a client"))
 }
 
@@ -609,7 +618,10 @@ pub async fn consumer(directory: &Arc<Directory>) -> Consumer {
         registry,
         Arc::new(HostConfig(HashMap::from([(
             CONSUMER.to_owned(),
-            json!({ "config": {} }),
+            json!({
+                "config": {},
+                "clients": { "consumes": { (GEAR): { "require_tls": false } } }
+            }),
         )]))),
         DbOptions::None,
         Arc::clone(&hub),

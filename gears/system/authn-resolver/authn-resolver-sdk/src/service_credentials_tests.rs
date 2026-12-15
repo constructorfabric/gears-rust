@@ -216,7 +216,7 @@ async fn refresh_reports_the_rejected_token_and_returns_a_distinct_one() {
 }
 
 #[tokio::test]
-async fn refresh_returning_the_same_token_or_none_is_still_rejected() {
+async fn refresh_returning_the_same_token_is_still_rejected() {
     let mock = Arc::new(MockAuthNResolver::new());
     mock.exchange_returns(Ok(MockAuthNResolver::issued(identity(), "token-A")));
     let err = credentials(&mock)
@@ -224,30 +224,26 @@ async fn refresh_returning_the_same_token_or_none_is_still_rejected() {
         .await
         .unwrap_err();
     assert!(matches!(err, ServiceCredentialsError::StillRejected));
+}
 
-    mock.exchange_returns(Ok(ClientCredentialsOutcome::Issued(
-        crate::models::ClientCredentialsResult::new(
-            identity(),
-            crate::models::CachePolicy::NoStore,
-        ),
-    )));
-    let err = credentials(&mock)
-        .refreshed_security_context(&context_with_bearer("token-A"))
-        .await
-        .unwrap_err();
-    assert!(matches!(err, ServiceCredentialsError::StillRejected));
-
-    // C-16: an empty bearer (an in-process plugin, unfiltered) is no
-    // replacement either.
+#[tokio::test]
+async fn an_empty_bearer_fails_both_initial_exchange_and_refresh() {
+    let mock = Arc::new(MockAuthNResolver::new());
     mock.exchange_returns(Ok(MockAuthNResolver::issued(identity(), "")));
-    let err = credentials(&mock)
-        .refreshed_security_context(&context_with_bearer("token-A"))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, ServiceCredentialsError::StillRejected),
-        "an empty bearer is never replayed"
-    );
+    let creds = credentials(&mock);
+    for outcome in [
+        creds.security_context().await,
+        creds
+            .refreshed_security_context(&context_with_bearer("token-A"))
+            .await,
+    ] {
+        assert!(matches!(
+            outcome,
+            Err(ServiceCredentialsError::Call(
+                CanonicalError::Internal { .. }
+            ))
+        ));
+    }
 }
 
 #[tokio::test]

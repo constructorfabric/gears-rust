@@ -150,11 +150,9 @@ pub struct S2sCredentialMapping {
     /// When omitted, uses the default identity (`DEFAULT_SUBJECT_ID` / `DEFAULT_TENANT_ID`).
     #[serde(default)]
     pub identity: IdentityConfig,
-    /// Bearer token to attach to the `SecurityContext` after a successful S2S exchange.
-    /// When `None`, no token is set on the resulting context (redacted in `Debug` output).
-    #[serde(default)]
+    /// Nonempty bearer issued for this service after a successful exchange.
     #[expand_vars]
-    pub bearer_token: Option<SecretString>,
+    pub bearer_token: SecretString,
 }
 
 impl std::fmt::Debug for S2sCredentialMapping {
@@ -163,10 +161,7 @@ impl std::fmt::Debug for S2sCredentialMapping {
             .field("client_id", &self.client_id)
             .field("client_secret", &"[REDACTED]")
             .field("identity", &self.identity)
-            .field(
-                "bearer_token",
-                &self.bearer_token.as_ref().map_or("None", |_| "[REDACTED]"),
-            )
+            .field("bearer_token", &"[REDACTED]")
             .finish()
     }
 }

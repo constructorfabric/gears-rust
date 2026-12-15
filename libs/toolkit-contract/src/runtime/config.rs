@@ -185,6 +185,9 @@ pub struct ClientConfig {
     /// Set this when a resolved endpoint may cross an untrusted network. Read by
     /// both the REST and gRPC transports.
     pub require_tls: bool,
+    // Preserve an explicit opt-out through ClientTuning::apply_to. A client
+    // with a stricter default cannot infer it from the effective bool.
+    plaintext_opt_in: bool,
     /// Maximum *idle* keep-alive connections retained **per upstream host**
     /// (active in-flight requests are not capped). Defaults to 128; raise via
     /// [`ClientTuning`](crate::wiring::ClientTuning) for higher concurrency.
@@ -251,6 +254,7 @@ impl ClientConfig {
             retry: RetryConfig::default(),
             stream_reconnect: ReconnectConfig::default(),
             require_tls: default_require_tls(),
+            plaintext_opt_in: false,
             // `build_default_http_client` always sets these on the builder, so
             // toolkit-http's own defaults (32/90s/100) never apply here.
             pool_max_idle_per_host: 128,
@@ -299,6 +303,18 @@ impl ClientConfig {
     #[must_use]
     pub fn with_require_tls(mut self, require_tls: bool) -> Self {
         self.require_tls = require_tls;
+        self.plaintext_opt_in = !require_tls;
+        self
+    }
+
+    /// Require TLS for this client unless the caller explicitly opted into
+    /// HTTP with `with_require_tls(false)` or the equivalent wiring setting.
+    /// Assigning the public `require_tls` field alone cannot express that opt-out.
+    #[must_use]
+    pub fn with_tls_required_by_default(mut self) -> Self {
+        if !self.plaintext_opt_in {
+            self.require_tls = true;
+        }
         self
     }
 
@@ -595,6 +611,22 @@ mod tests {
                 "require_tls must default to true in a FIPS build"
             );
         }
+    }
+
+    #[test]
+    fn stricter_tls_default_preserves_an_explicit_opt_out() {
+        let config = ClientConfig::new("http://svc");
+        assert!(config.clone().with_tls_required_by_default().require_tls);
+        let allowed = config
+            .with_require_tls(false)
+            .with_tls_required_by_default();
+        assert!(!allowed.require_tls);
+        assert!(
+            allowed
+                .with_require_tls(true)
+                .with_tls_required_by_default()
+                .require_tls
+        );
     }
 
     #[test]

@@ -196,7 +196,7 @@ struct Entry {
     /// The load that produced it.
     id: u64,
     result: ClientCredentialsResult,
-    token: Option<TokenDigest>,
+    token: TokenDigest,
     reuse: Deadline,
     expiry: Option<Deadline>,
     /// The jittered background refresh point.
@@ -247,7 +247,7 @@ struct Backoff {
 /// even if the entry is evicted meanwhile.
 #[derive(Clone, Copy)]
 struct Basis {
-    token: Option<TokenDigest>,
+    token: TokenDigest,
     reuse: Deadline,
 }
 
@@ -709,7 +709,7 @@ impl S2sCache {
                     else {
                         return hand_out(outcome, reuse, now);
                     };
-                    let replacement = digest_of(result).is_some_and(|token| token != rejected)
+                    let replacement = digest_of(result) != rejected
                         && reuse.is_some_and(|reuse| reuse.is_live(now));
                     if replacement {
                         return hand_out(outcome, reuse, now);
@@ -799,7 +799,7 @@ impl S2sCache {
                 if let Some(entry) = state
                     .stores
                     .live_entry(key, now)
-                    .filter(|entry| entry.token.is_some_and(|token| token != rejected))
+                    .filter(|entry| entry.token != rejected)
                 {
                     return Step::Done(hit(entry, now));
                 }
@@ -918,7 +918,7 @@ fn launch(
             .with_fresh(kind.raises_floor());
     request.replace_if_token_sha256 = match kind {
         Kind::Conditional(rejected) => Some(rejected),
-        Kind::Background => basis.and_then(|basis| basis.token),
+        Kind::Background => basis.map(|basis| basis.token),
         Kind::Ordinary | Kind::Forced => None,
     };
     Launch {
@@ -1216,11 +1216,8 @@ fn expired_token() -> CanonicalError {
         .create()
 }
 
-fn digest_of(result: &ClientCredentialsResult) -> Option<TokenDigest> {
-    result
-        .access_token
-        .as_ref()
-        .map(|token| TokenSha256::of(token.expose_secret()))
+fn digest_of(result: &ClientCredentialsResult) -> TokenDigest {
+    TokenSha256::of(result.access_token.expose_secret())
 }
 
 fn hit(entry: &Entry, now: Now) -> Outcome {

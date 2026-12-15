@@ -1,5 +1,5 @@
 ---
-description: "Product requirements for the AuthN Resolver gear: token authentication and client-credentials exchange for gears, in process and through a dedicated resolver."
+description: "Product requirements for the AuthN Resolver gear: token authentication and client-credentials exchange for gears, in process and through a remote resolver."
 ---
 
 # PRD — AuthN Resolver
@@ -53,7 +53,7 @@ with the subject, tenant and scopes used by the
 [platform authorization model](../../../../docs/arch/authorization/DESIGN.md).
 
 Plugin authors integrate each IdP once for all gears. Operators can run the resolver in each host or deploy
-a [dedicated resolver](./DESIGN.md#38-deployment-topology) to share IdP work and update compatible plugins
+a [remote resolver](./DESIGN.md#38-deployment-topology) to share IdP work and update compatible plugins
 without rebuilding consumers.
 
 ### 1.2 Background / Problem Statement
@@ -89,11 +89,11 @@ locks out legitimate users. Treating it as a success admits unauthenticated call
 | Reuse window | The time during which a previous result may satisfy another request. |
 | Safety margin | Time reserved before expiry for the caller to use an S2S token. It limits reuse, without guaranteeing that much time on every delivery. |
 | Retry delay | After an S2S failure or rejection, the caching client temporarily suppresses exchanges for the same credentials and scopes. |
-| Resolver replica | One running instance of a dedicated resolver. |
+| Resolver replica | One running instance of the resolver. |
 | Shared S2S issuance | Consumers using the same client id, secret and scopes on one resolver replica can use the same issued token. |
 | Cache policy | The plugin's statement, per result, of whether and for how long it may be reused. |
 | S2S | Service-to-service: a gear acting as itself with a token obtained from client credentials. |
-| Remote AuthN role | A dedicated resolver instance that serves the contract to other processes. |
+| Remote AuthN role | An explicitly enabled capability to serve the contract to other processes. |
 | Caching client | A remote consumer using the directory-resolved SDK client with reuse enabled for the operation. |
 | Workload credential | The platform credential by which one process authenticates to another. |
 
@@ -105,7 +105,7 @@ locks out legitimate users. Treating it as a success admits unauthenticated call
 
 **ID**: `cpt-cf-authn-resolver-actor-operator`
 
-- **Role**: Deploys the resolver in process or as a dedicated instance and configures the plugin and the transport.
+- **Role**: Selects the resolver host, enables remote access when needed and configures the plugin and transport.
 - **Needs**: A clear statement of the reuse and revocation windows and of the transport requirements of the AuthN hop.
 
 #### Plugin author
@@ -144,7 +144,7 @@ and the [authorization design](../../../../docs/arch/authorization/DESIGN.md).
 ### 3.1 Gear-Specific Environment Constraints
 
 - The gear runs on the platform plane: its callers are gears and workloads, never end users.
-- A dedicated resolver needs the service directory for discovery and workload credentials for its callers.
+- A remote resolver needs the service directory for discovery and workload credentials for its callers.
 - Production deployments must identify the protection for every remote hop, either verified TLS or a trusted
   mesh meeting the [transport security requirement](#transport-security-of-the-authn-hop).
 - The gear and SDK keep only per-process, in-memory state.
@@ -155,7 +155,7 @@ and the [authorization design](../../../../docs/arch/authorization/DESIGN.md).
 
 - Authentication of a bearer token and exchange of client credentials through one consumer contract.
 - Plugin selection and delegation.
-- In-process and remote operation, including the dedicated remote AuthN role.
+- In-process and remote operation, including the remote AuthN role.
 - Reuse of results by remote consumers, shared S2S issuance and renewal ahead of expiry.
 - Helpers for consumers: service credentials, the bearer authenticator, a shared test double.
 
@@ -194,11 +194,11 @@ downstream bearer. Otherwise the `SecurityContext` carries the presented bearer.
 - [ ] `p1` - **ID**: `cpt-cf-authn-resolver-fr-client-credentials`
 
 The system **MUST** exchange a client ID, secret and optional scopes for a service identity and reuse policy,
-or report a rejection or call failure. On success in production, the system **MUST** supply a valid, nonempty
+or report a rejection or call failure. On success, the system **MUST** supply a valid, nonempty
 access token. A gear **MUST** be able to use configured credentials without managing token storage or renewal.
 
-- **Rationale**: Background jobs need a bearer to call other gears. Verify each production plugin directly
-  because the [v1 contract permits omission](./DESIGN.md#45-known-limitations) for development.
+- **Rationale**: Background jobs need a bearer to call other gears. The same guarantee applies to local
+  and remote exchanges so a caller can forward the service identity across processes.
 - **Actors**: `cpt-cf-authn-resolver-actor-consumer-gear`, `cpt-cf-authn-resolver-actor-plugin`, `cpt-cf-authn-resolver-actor-idp`
 
 #### A rejection is an outcome
@@ -235,15 +235,19 @@ fresh validation. The plugin's policy sets an upper limit on reuse. Neither path
 - **Rationale**: The deployment shape must not leak into consumer code.
 - **Actors**: `cpt-cf-authn-resolver-actor-consumer-gear`, `cpt-cf-authn-resolver-actor-operator`
 
-#### Dedicated remote AuthN role
+#### Remote AuthN role
 
 - [ ] `p1` - **ID**: `cpt-cf-authn-resolver-fr-remote-role`
 
-The remote role **MUST** be off by default. The system **MUST NOT** serve remote clients unless explicitly enabled.
-Its internal routes **MUST** authenticate the calling workload separately from the token being checked.
-A resolver embedded in another host **MUST NOT** be reachable or discoverable as a remote resolver.
+The remote role **MUST** be off by default. Until explicitly enabled, a resolver **MUST NOT** mount its
+internal REST routes or advertise itself in the directory. An operator **MAY** enable the role on a dedicated
+resolver or on a resolver embedded in another host, including Flight Control.
 
-- **Rationale**: A resolver embedded in an edge host must not become an authentication oracle at that edge.
+Both routes **MUST** authenticate the calling workload independently of the bearer or client credentials in
+the request body, even when they share a listener with public routes. Local callers **MUST** retain their
+in-process binding.
+
+- **Rationale**: Hosting a resolver for local use must never grant remote access by itself.
 - **Actors**: `cpt-cf-authn-resolver-actor-operator`
 
 #### Bearer authenticator for hosts
@@ -430,11 +434,11 @@ The system **MUST** allow new optional data in requests and results without brea
 
 - [ ] `p1` - **ID**: `cpt-cf-authn-resolver-nfr-transport-security`
 
-The system **MUST** let consumers refuse plaintext endpoints. Production deployments **MUST** protect each hop
+AuthN REST clients **MUST** refuse plaintext endpoints by default. Production deployments **MUST** protect each hop
 with `require_tls` and server certificate verification or a mesh that authenticates both peers, encrypts traffic
 and blocks direct access to the resolver's port.
 
-- **Threshold**: With TLS required, both REST clients refuse plaintext endpoints before sending a request body.
+- **Threshold**: Both REST clients refuse plaintext by default and with explicit `require_tls: true` before sending a request body.
 - **Rationale**: Requests carry bearer tokens or client secrets. Responses can carry issued tokens.
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation for how this is realized
 
@@ -571,7 +575,7 @@ and blocks direct access to the resolver's port.
 
 **S2S issuance and recovery**
 
-- [ ] Successful production exchanges supply a nonempty bearer.
+- [ ] All successful exchanges supply a nonempty bearer.
 - [ ] With shared issuance, two pods renewing the same token for identical credentials and scopes on one replica
   receive the same replacement from one IdP issuance in a successful refresh cycle.
 - [ ] Downstream bearer rejection permits at most one caller-initiated replay with a different token within
@@ -579,10 +583,12 @@ and blocks direct access to the resolver's port.
 
 **Remote access and security**
 
-- [ ] Only the dedicated role advertises and serves internal REST routes.
+- [ ] With the remote role off, the resolver mounts no routes and makes no directory announcement.
+- [ ] With the role explicitly enabled, a dedicated or embedded resolver serves authenticated workloads and
+  advertises as `authn-resolver`. Local callers continue to use the in-process binding.
 - [ ] Workload authentication failure prevents delegation. During inbound validation, the receiving HTTP gear
   maps the resolver's workload `401` to `500`.
-- [ ] Both REST clients with `require_tls` refuse plaintext endpoints before sending a request body.
+- [ ] Both REST clients refuse plaintext by default and with `require_tls: true` before sending a request body.
 - [ ] A synthetic secret is absent from every tested diagnostic channel.
 
 **Planned acceptance for `cpt-cf-authn-resolver-fr-s2s-near-expiry-delivery` (outside v1)**
@@ -601,8 +607,7 @@ and blocks direct access to the resolver's port.
 
 ## 11. Assumptions
 
-- Both embedded and dedicated resolvers are supported production deployment models. Vendors choose the
-  [topology](./DESIGN.md#38-deployment-topology) according to their operational requirements, subject to
+- Operators choose a [deployment topology](./DESIGN.md#38-deployment-topology) subject to
   [current packaging and consumer constraints](./DESIGN.md#45-known-limitations).
 - Plugins run in the resolver's process.
 - Breaking wire changes require coordinated deployment of the resolver and its consumers. Additive changes do not.
@@ -612,10 +617,10 @@ and blocks direct access to the resolver's port.
 | Risk | Impact | Mitigation |
 |------|--------|------------|
 | A revoked bearer remains usable | Delayed revocation | Limit reuse (OIDC default 30 s). A locally validated JWT can still pass until expiry. Use short lifetimes or a plugin with online checks. |
-| All dedicated replicas become unreachable | Calls requiring remote validation fail | Deploy multiple replicas and serve eligible cached results within their reuse window |
+| All remote resolver replicas become unreachable | Calls requiring remote validation fail | Deploy multiple replicas and serve eligible cached results within their reuse window |
 | Replicas each issue their own S2S token | IdP rate limits under scale-out | Per-replica sharing now; a fleet-wide limit is deferred |
 | A token arrives close to expiry | The next hop can reject it in transit | Configure longer token lifetimes. One conditional replacement for ordinary remote calls is pending (§5.3). |
-| A consumer reaches a remote resolver over plaintext | Bearer tokens, client secrets and issued tokens exposed on the network | TLS or a mesh is a production requirement (`cpt-cf-authn-resolver-nfr-transport-security`); `require_tls` refuses a plaintext endpoint; the platform default stays permissive |
+| A consumer reaches a remote resolver over plaintext | Bearer tokens, client secrets and issued tokens exposed on the network | TLS or a mesh is a production requirement (`cpt-cf-authn-resolver-nfr-transport-security`); AuthN clients require HTTPS by default |
 | Workload authentication grants access to both routes | A workload can submit tokens or test client credentials for any client ID | Keep routes internal and the remote role off by default. Per-caller authorization and limits are deferred (#6440, #6441). |
 
 ## 13. Open Questions

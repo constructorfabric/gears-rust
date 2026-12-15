@@ -69,8 +69,7 @@ fn every_secret_holder_redacts_its_secrets_in_debug() {
         ),
         format!(
             "{:?}",
-            ClientCredentialsResult::new(identity(), CachePolicy::NoStore)
-                .with_access_token(SECRET)
+            ClientCredentialsResult::new(identity(), CachePolicy::NoStore, SECRET)
         ),
         format!(
             "{:?}",
@@ -357,10 +356,10 @@ fn authenticate_result_uses_the_access_token_when_present() {
 }
 
 #[test]
-fn client_credentials_result_carries_the_issued_token_or_none() {
-    let none = ClientCredentialsResult::new(identity(), CachePolicy::NoStore);
-    assert!(none.security_context().unwrap().bearer_token().is_none());
-    let issued = none.with_access_token("issued");
+fn client_credentials_result_requires_a_nonempty_bearer() {
+    let empty = ClientCredentialsResult::new(identity(), CachePolicy::NoStore, "");
+    assert!(empty.security_context().is_err());
+    let issued = ClientCredentialsResult::new(identity(), CachePolicy::NoStore, "issued");
     assert!(
         issued
             .security_context()
@@ -406,9 +405,11 @@ fn authentication_outcome_golden_json() {
 
 #[test]
 fn client_credentials_outcome_golden_json() {
-    let issued = ClientCredentialsOutcome::Issued(
-        ClientCredentialsResult::new(identity(), CachePolicy::NoStore).with_access_token("at"),
-    );
+    let issued = ClientCredentialsOutcome::Issued(ClientCredentialsResult::new(
+        identity(),
+        CachePolicy::NoStore,
+        "at",
+    ));
     assert!(
         to_json(&issued)
             == json!({
@@ -419,11 +420,11 @@ fn client_credentials_outcome_golden_json() {
             }),
         "the credential is the expected one"
     );
-    let without = ClientCredentialsOutcome::Issued(ClientCredentialsResult::new(
-        identity(),
-        CachePolicy::NoStore,
-    ));
-    assert!(to_json(&without).get("access_token").is_none());
+    let mut invalid = to_json(&issued);
+    invalid.as_object_mut().unwrap().remove("access_token");
+    assert!(serde_json::from_value::<ClientCredentialsOutcome>(invalid.clone()).is_err());
+    invalid["access_token"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<ClientCredentialsOutcome>(invalid).is_err());
 
     for (reason, wire) in [
         (RejectionReason::InvalidClient, "invalid_client"),
@@ -591,6 +592,27 @@ fn openapi_secrets_are_strings_and_fresh_defaults_to_false() {
             .as_array()
             .unwrap()
             .contains(&json!("replace_if_token_sha256"))
+    );
+}
+
+#[test]
+fn openapi_requires_an_access_token_only_for_issuance() {
+    let issued = schema_of::<ClientCredentialsResult>();
+    let token = &issued["properties"]["access_token"];
+    assert_eq!(token["type"], json!("string"));
+    assert_eq!(token["minLength"], json!(1));
+    assert!(
+        issued["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("access_token"))
+    );
+    let authenticated = schema_of::<AuthenticationResult>();
+    assert!(
+        !authenticated["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("access_token"))
     );
 }
 

@@ -175,7 +175,7 @@ fn svc_tenant() -> Uuid {
     Uuid::parse_str("dddddddd-dddd-dddd-dddd-dddddddddddd").unwrap()
 }
 
-fn s2s_config(bearer_token: Option<&str>) -> StaticAuthNPluginConfig {
+fn s2s_config() -> StaticAuthNPluginConfig {
     StaticAuthNPluginConfig {
         s2s_credentials: vec![S2sCredentialMapping {
             client_id: "my-service".to_owned(),
@@ -186,7 +186,7 @@ fn s2s_config(bearer_token: Option<&str>) -> StaticAuthNPluginConfig {
                 token_scopes: vec!["platform.internal".to_owned()],
                 subject_type: Some("service".to_owned()),
             },
-            bearer_token: bearer_token.map(|t| SecretString::from(t.to_owned())),
+            bearer_token: SecretString::from("s2s-issued-token"),
         }],
         ..default_config()
     }
@@ -194,15 +194,11 @@ fn s2s_config(bearer_token: Option<&str>) -> StaticAuthNPluginConfig {
 
 #[test]
 fn test_exchange_s2s_with_bearer_token() {
-    let service = Service::from_config(&s2s_config(Some("s2s-issued-token")));
+    let service = Service::from_config(&s2s_config());
     let request = ClientCredentialsRequest::new("my-service", "my-secret");
     let result = issued(&service, &request);
     assert!(
-        result
-            .access_token
-            .as_ref()
-            .map(authn_resolver_sdk::WireSecret::expose_secret)
-            == Some("s2s-issued-token"),
+        result.access_token.expose_secret() == "s2s-issued-token",
         "the credential is the expected one"
     );
     let ctx = result.security_context().unwrap();
@@ -217,23 +213,8 @@ fn test_exchange_s2s_with_bearer_token() {
 }
 
 #[test]
-fn s2s_exchange_returns_identity_for_valid_credentials() {
-    let service = Service::from_config(&s2s_config(None));
-    let request = ClientCredentialsRequest::new("my-service", "my-secret");
-    let result = issued(&service, &request);
-    assert!(result.access_token.is_none());
-    let ctx = result.security_context().unwrap();
-    assert_eq!(ctx.subject_id(), svc_id());
-    assert_eq!(ctx.subject_tenant_id(), svc_tenant());
-    assert_eq!(ctx.token_scopes(), &["platform.internal"]);
-    assert_eq!(ctx.subject_type(), Some("service"));
-    // No configured bearer: no token in the SecurityContext.
-    assert!(ctx.bearer_token().is_none());
-}
-
-#[test]
 fn s2s_exchange_rejects_wrong_secret() {
-    let service = Service::from_config(&s2s_config(None));
+    let service = Service::from_config(&s2s_config());
     // `my-secret` is configured: a different length, the same length, a
     // prefix, an extension, and one differing only in its last byte.
     for secret in [
@@ -253,7 +234,7 @@ fn s2s_exchange_rejects_wrong_secret() {
 
 #[test]
 fn s2s_exchange_rejects_unknown_client_id() {
-    let service = Service::from_config(&s2s_config(None));
+    let service = Service::from_config(&s2s_config());
     assert_invalid_client(
         &service.exchange_client_credentials(&ClientCredentialsRequest::new(
             "unknown-service",

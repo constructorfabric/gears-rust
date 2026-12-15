@@ -311,7 +311,7 @@ async fn expired_plugin_successes_are_refused_before_sending_credentials() {
         AuthenticationResult::new(past.clone(), policy).with_access_token(SENTINEL),
     )));
     mock.exchange_returns(Ok(ClientCredentialsOutcome::Issued(
-        ClientCredentialsResult::new(past, policy).with_access_token(SENTINEL),
+        ClientCredentialsResult::new(past, policy, SENTINEL),
     )));
     let resolver = serve(&mock).await;
 
@@ -340,8 +340,7 @@ async fn an_unusable_success_is_a_500_on_both_operations() {
         AuthenticationResult::new(identity(Uuid::nil()), CachePolicy::NoStore),
     )));
     mock.exchange_returns(Ok(ClientCredentialsOutcome::Issued(
-        ClientCredentialsResult::new(identity(Uuid::nil()), CachePolicy::NoStore)
-            .with_access_token("http-unusable"),
+        ClientCredentialsResult::new(identity(Uuid::nil()), CachePolicy::NoStore, "http-unusable"),
     )));
     let resolver = serve(&mock).await;
 

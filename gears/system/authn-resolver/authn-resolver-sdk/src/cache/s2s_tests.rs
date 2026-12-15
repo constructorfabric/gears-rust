@@ -64,9 +64,11 @@ fn issued_as(
     identity: crate::models::WireSecurityContext,
     policy: CachePolicy,
 ) -> ClientCredentialsOutcome {
-    ClientCredentialsOutcome::Issued(
-        ClientCredentialsResult::new(identity, policy).with_access_token(format!("tok-{n}")),
-    )
+    ClientCredentialsOutcome::Issued(ClientCredentialsResult::new(
+        identity,
+        policy,
+        format!("tok-{n}"),
+    ))
 }
 
 /// A resolver issuing `tok-1`, `tok-2`, … for `max_age` each.
@@ -81,8 +83,9 @@ fn token(outcome: Outcome) -> usize {
     match outcome {
         Ok(ClientCredentialsOutcome::Issued(result)) => result
             .access_token
-            .as_ref()
-            .and_then(|token| token.expose_secret().strip_prefix("tok-")?.parse().ok())
+            .expose_secret()
+            .strip_prefix("tok-")
+            .and_then(|number| number.parse().ok())
             .expect("a test token"),
         _ => panic!("expected an issued outcome"),
     }
@@ -147,8 +150,8 @@ async fn expires_at_and_max_ttl_bound_reuse_and_a_short_lifetime_is_not_stored()
             ClientCredentialsResult::new(
                 identity(1).with_expires_at(expires_at),
                 CachePolicy::MaxAge(SECONDS(600)),
-            )
-            .with_access_token("tok-1"),
+                "tok-1",
+            ),
         ))
     });
     let cache = cached(&fake, &options(&json!({ "max_ttl": "5m" })), time);
@@ -658,8 +661,8 @@ async fn an_expired_token_counts_as_a_failed_load() {
             ClientCredentialsResult::new(
                 identity(1).with_expires_at(expired),
                 CachePolicy::MaxAge(SECONDS(300)),
-            )
-            .with_access_token("tok-1"),
+                "tok-1",
+            ),
         ))
     });
     let cache = cached(&fake, &AuthNClientOptions::default(), time);
@@ -744,9 +747,9 @@ async fn a_new_caller_never_joins_a_load_superseded_by_a_forced_one() {
 async fn a_conditional_caller_needs_an_eligible_replacement_from_a_plain_load() {
     let ineligible: [ClientCredentialsResult; 2] = [
         // A distinct token, not reusable.
-        ClientCredentialsResult::new(identity(1), CachePolicy::NoStore).with_access_token("tok-1"),
-        // No token at all.
-        ClientCredentialsResult::new(identity(1), CachePolicy::MaxAge(SECONDS(300))),
+        ClientCredentialsResult::new(identity(1), CachePolicy::NoStore, "tok-1"),
+        // A reusable token identical to the rejected one.
+        ClientCredentialsResult::new(identity(1), CachePolicy::MaxAge(SECONDS(300)), "tok-0"),
     ];
     for plain in ineligible {
         let (fake, time) = (Fake::new(), TestTime::start());
@@ -900,8 +903,8 @@ async fn the_decorator_refuses_an_unusable_identity() {
                     Vec::new(),
                 ),
                 CachePolicy::MaxAge(SECONDS(300)),
-            )
-            .with_access_token("tok-1"),
+                "tok-1",
+            ),
         )));
     for options in [
         AuthNClientOptions::default(),
@@ -950,8 +953,7 @@ async fn a_late_caller_never_joins_a_plain_load_older_than_a_settled_forced_one(
     fake.mock.on_exchange(|req| {
         if req.fresh {
             Ok(ClientCredentialsOutcome::Issued(
-                ClientCredentialsResult::new(identity(1), CachePolicy::NoStore)
-                    .with_access_token("tok-2"),
+                ClientCredentialsResult::new(identity(1), CachePolicy::NoStore, "tok-2"),
             ))
         } else {
             Ok(issued(1, SECONDS(300)))
@@ -978,10 +980,11 @@ async fn a_late_caller_never_joins_a_plain_load_older_than_a_settled_forced_one(
 }
 
 fn no_store(n: usize) -> ClientCredentialsOutcome {
-    ClientCredentialsOutcome::Issued(
-        ClientCredentialsResult::new(identity(1), CachePolicy::NoStore)
-            .with_access_token(format!("tok-{n}")),
-    )
+    ClientCredentialsOutcome::Issued(ClientCredentialsResult::new(
+        identity(1),
+        CachePolicy::NoStore,
+        format!("tok-{n}"),
+    ))
 }
 
 /// F3-9 (reopened): unrelated admissions, however many, never forget the
@@ -1553,8 +1556,7 @@ async fn an_empty_issued_token_is_a_failed_load() {
     let (fake, time) = (Fake::new(), TestTime::start());
     fake.mock.on_exchange(|_| {
         Ok(ClientCredentialsOutcome::Issued(
-            ClientCredentialsResult::new(identity(1), CachePolicy::MaxAge(SECONDS(300)))
-                .with_access_token(""),
+            ClientCredentialsResult::new(identity(1), CachePolicy::MaxAge(SECONDS(300)), ""),
         ))
     });
     let cache = cached(&fake, &AuthNClientOptions::default(), time);
@@ -1725,6 +1727,7 @@ fn expiring_no_store(time: TestTime, in_: Duration) -> ClientCredentialsOutcome 
     ClientCredentialsOutcome::Issued(ClientCredentialsResult::new(
         identity(1).with_expires_at(time.wall_in(in_)),
         CachePolicy::NoStore,
+        "tok-1",
     ))
 }
 

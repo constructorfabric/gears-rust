@@ -47,6 +47,8 @@ pub(super) struct Transport {
 
 impl Transport {
     pub(super) fn new(config: ClientConfig) -> Result<Self, toolkit_http::HttpError> {
+        // Both AuthN operations carry credentials, including client secrets.
+        let config = config.with_tls_required_by_default();
         let http = build_default_http_client(SERVICE, &config)?;
         Ok(Self { http, config })
     }

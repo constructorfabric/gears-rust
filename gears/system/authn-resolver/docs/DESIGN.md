@@ -58,11 +58,11 @@ bearer and `503` when a required validation cannot reach the resolver.
 | Requirement | Design Response |
 |-------------|-----------------|
 | `cpt-cf-authn-resolver-fr-authenticate` | `AuthNResolverApi::authenticate` delegates to the selected plugin and returns an outcome with the identity, a cache policy and an optional exchanged access token. |
-| `cpt-cf-authn-resolver-fr-client-credentials` | `ServiceCredentials` binds configured credentials to `exchange_client_credentials`. Production plugins return a service bearer. Section 4.5 describes the enforcement gap. |
+| `cpt-cf-authn-resolver-fr-client-credentials` | `ServiceCredentials` binds configured credentials to `exchange_client_credentials`. Every successful exchange returns a service bearer. |
 | `cpt-cf-authn-resolver-fr-rejection-outcome` | Outcome enums on both operations; the resolver normalises backend errors so that `401` can only come from workload authentication. |
 | `cpt-cf-authn-resolver-fr-plugin-delegation` | The resolver selects a locally registered backend by vendor and priority (section 3.2). |
 | `cpt-cf-authn-resolver-fr-local-and-remote` | One contract with a local binding (`LocalClient`) and a REST projection; `#[toolkit::consumes]` resolves either. |
-| `cpt-cf-authn-resolver-fr-remote-role` | A resolver with `rest.enabled: true` serves two internal routes and advertises itself in the directory; embedded resolvers do neither. |
+| `cpt-cf-authn-resolver-fr-remote-role` | Only `rest.enabled: true` enables the two internal routes and directory advertisement, regardless of the host. |
 | `cpt-cf-authn-resolver-fr-result-reuse` | `CachedAuthNResolver` in the directory-resolving client reuses results until the earliest of the three bounds (section 4.1). |
 | `cpt-cf-authn-resolver-fr-fresh` | `fresh` bypasses stored results. A replacement digest takes precedence. During S2S backoff the SDK repeats the rejection or returns `ServiceUnavailable` for any error. |
 | `cpt-cf-authn-resolver-fr-s2s-refresh` | The directory-resolving client renews on access by digest. A caching plugin coordinates replacement. |
@@ -80,7 +80,7 @@ bearer and `503` when a required validation cannot reach the resolver.
 | `cpt-cf-authn-resolver-nfr-bounded-resources` | Bounded memory and load under a token flood | SDK cache | LRU entry stores, in-flight limits, single-flight per key, pinned S2S retry delays, jittered backoff | Unit tests on controlled time |
 | `cpt-cf-authn-resolver-nfr-issuance-economy` | About one IdP issuance per key and refresh cycle per replica with shared S2S issuance | SDK cache, OIDC plugin | The SDK sends the token digest. The OIDC cache coordinates replacement per credential and scope set. | Deterministic remote tests counting resolver calls and IdP requests separately |
 | `cpt-cf-authn-resolver-nfr-compatibility` | Stable wire and type evolution | SDK models | `#[non_exhaustive]` types with constructors; unknown wire values degrade safely | Golden JSON |
-| `cpt-cf-authn-resolver-nfr-transport-security` | Credentials in transit are protected | REST clients, deployment | TLS or a trusted mesh on the AuthN hop; `require_tls` refuses a plaintext endpoint before the body is sent | Remote test with `require_tls: true` |
+| `cpt-cf-authn-resolver-nfr-transport-security` | Credentials in transit are protected | REST clients, deployment | TLS or a trusted mesh on the AuthN hop; `require_tls` refuses a plaintext endpoint before the body is sent | Default and explicit TLS refusal tests for both REST clients |
 
 #### Key ADRs
 
@@ -214,7 +214,7 @@ per-dependency options (issue #6106).
 | `TokenSha256` | SHA-256 of exact bearer bytes without the prefix. Encode as 43 canonical unpadded base64url characters in `replace_if_token_sha256`. |
 | `AuthenticationOutcome` / `ClientCredentialsOutcome` | JSON object tagged by `outcome`. Success is `authenticated` or `issued` respectively. Both allow `rejected` with a `reason`. For inbound rejections, optional `cache` defaults to `NoStore`. Unknown outcomes fail decoding. |
 | `RejectionReason` | `invalid`, `expired` for authentication. `invalid_client`, `invalid_scope`, `unauthorized_client` for exchange. Unknown reasons remain rejections. |
-| `AuthenticationResult` / `ClientCredentialsResult` | Success requires `security_context` and `cache` alongside `outcome`. The string `access_token` is optional on the wire. See production rules below. |
+| `AuthenticationResult` / `ClientCredentialsResult` | Success requires `security_context` and `cache` alongside `outcome`. An `issued` outcome requires a nonempty `access_token` string. For `authenticated` the field is optional. |
 | `WireSecurityContext` | UUIDs `subject_id` and `subject_tenant_id`, string array `token_scopes` (empty grants nothing, `["*"]` grants all), optional `subject_type` (string) and `expires_at` (RFC 3339, normalize offsets to UTC). |
 | `CachePolicy` | `cache` is `{"mode":"no-store"}` or `{"mode":"max-age","max_age_ms":30000}` for 30 s remaining. Round down to whole milliseconds (u64). Treat unknown modes as `NoStore`. |
 | `AuthNClientOptions` | SDK cache settings for the remote client. |
@@ -224,8 +224,8 @@ per-dependency options (issue #6106).
 
 - The SDK builds a `SecurityContext` from the wire identity. For `authenticate`, an exchanged `access_token`
   becomes the downstream bearer. Otherwise the SDK uses the presented bearer, which the resolver omits from the response.
-- Production S2S exchange requires a nonempty `access_token`. The wire format also permits omission for the
-  development-only static plugin (section 4.5). The SDK never substitutes the client secret for a missing token.
+- An S2S success with a missing or null `access_token` fails decoding. The static plugin requires a
+  nonempty `bearer_token` without whitespace for each S2S mapping, checked at startup after variable expansion.
 - A nil subject or tenant UUID on either success, or an empty issued token on exchange, yields `Internal`.
 - `replace_if_token_sha256` takes precedence over `fresh`. Neither field contributes to the cache key.
 - `expires_at` is an absolute upper bound independent of reuse policy. For OIDC issuance take the earlier of JWT
@@ -322,8 +322,8 @@ Plugin selection follows three steps:
    scoped backend in ClientHub.
 3. Select the lowest numeric priority, breaking ties by catalogue order.
 
-The service remembers the selected ID and looks up the scoped backend on each call. Embedded resolvers
-select on first use and retry failed selection on the next call. Dedicated resolvers select during startup
+The service remembers the selected ID and looks up the scoped backend on each call. Local-only resolvers
+select on first use and retry failed selection on the next call. Resolvers serving remote callers select during startup
 (section 3.8).
 
 #### REST surface
@@ -332,7 +332,7 @@ select on first use and retry failed selection on the next call. Dedicated resol
 
 The remote AuthN role: two internal routes in front of the resolver service, mounted only with `rest.enabled: true`,
 with a per-route body limit, `Cache-Control: no-store` on handler responses and directory advertisement of the
-dedicated instance. The caller is identified by its workload credential, never by a user bearer. The routes are served
+resolver. The caller is identified by its workload credential, never by a user bearer. The routes are served
 by a gear-owned `LocalClient` and never proxy to another resolver: a provider wiring that selects REST for the
 resolver's own contract is refused at boot.
 
@@ -377,9 +377,10 @@ is a non-idempotent write.
 
 Rules common to both routes:
 
-- **Visibility**: internal; never exposed at the edge. The caller is authenticated by its workload credential
-  (`X-ToolKit-Internal-Token`). The token being checked is data in the body; a request that also carries
-  `Authorization` is refused with `401 MIXED_CREDENTIALS`.
+- **Visibility**: platform workloads only. If Flight Control hosts these routes on its edge listener,
+  the gateway must require a valid `X-ToolKit-Internal-Token` and reject mixed credentials with
+  `401 MIXED_CREDENTIALS`. A tenant bearer alone must never grant access. Flight Control verification
+  is tracked in [#6287](https://github.com/constructorfabric/gears-rust/issues/6287).
 - **Encoding**: send `Content-Type: application/json`. Put credentials in the POST body, never in the URL.
 - **Body limit**: `rest.max_body_bytes` defaults to 64 KiB. With REST enabled, accept 32 801 bytes to 1 MiB
   as settings. Above the configured limit return `413` before token checks. The minimum covers 16 KiB doubled
@@ -540,7 +541,7 @@ sequenceDiagram
     alt issued a different bearer
         C-->>S: issued
         S-->>G: replacement context
-    else issued the same bearer or none
+    else issued the same bearer
         C-->>S: issued
         S-->>G: StillRejected
     else rejection or call failure
@@ -564,17 +565,18 @@ and the plugin's caches per resolver replica.
 
 - [ ] `p2` - **ID**: `cpt-cf-authn-resolver-topology-in-process-and-remote`
 
-**Choosing a deployment topology.** Both topologies expose the same authentication contract. Vendors choose
-the deployment model that best fits their infrastructure, operational requirements and IdP constraints.
+**Choosing a deployment topology.** Production workers use embedded OIDC by default. A worker built
+without a local resolver uses the directory to reach a remote resolver
+([ADR-0008](../../../../docs/arch/toolkit-oop/ADR/0008-cpt-cf-adr-two-plane-auth.md#remote-authn-topology)).
 
-| Aspect | Embedded resolver (in process) | Dedicated resolver (remote) |
+| Aspect | Local binding | Remote binding |
 |---|---|---|
-| Deployment | Each host runs the resolver and plugin. There is no separate AuthN service to operate. | Operators deploy, monitor and maintain a separate AuthN service. |
-| Consumer binding | ClientHub returns `LocalClient`. | On a host without a local resolver, `consumes` resolves the dedicated resolver through the directory. |
-| Plugin updates | Rebuild, test and roll out every host that bundles the plugin. | For wire-compatible changes, rebuild, test and roll out only the resolver. Consumer binaries need no plugin dependencies. |
+| Deployment | Each host runs the resolver and plugin. There is no separate AuthN service to operate. | A designated host runs the remote role, either Flight Control or a dedicated service. |
+| Consumer binding | ClientHub returns `LocalClient`. | On a host without a local resolver, `consumes` finds the remote resolver through the directory. |
+| Plugin updates | Rebuild, test and roll out every host that bundles the plugin. | For wire-compatible changes, rebuild, test and roll out only the resolver hosts. Consumer binaries need no plugin dependencies. |
 | Latency | No network hop between consumer and resolver. | The SDK serves eligible hits locally. Inbound misses and fresh validations require a network call. |
 | Availability | A local resolver failure affects its host. The plugin may still need the IdP to fetch keys or issue tokens. | If all replicas are unreachable, every consumer relying on them can be affected. Eligible cache hits still work. Required remote bearer checks fail with `503`. |
-| Scaling | Resolver capacity scales with the hosts. | Scale the resolver independently. Each additional replica has its own plugin cache and can increase IdP traffic. |
+| Scaling | Resolver capacity scales with the hosts. | A dedicated service scales independently. A co-hosted resolver scales with its host. Each additional replica has its own plugin cache and can increase IdP traffic. |
 | Resource usage | Each host loads the plugin and maintains its own plugin caches. | Consumers share plugin resources per replica. Each consuming gear using directory resolution also maintains its own SDK cache. |
 | IdP traffic | Each host performs discovery, key retrieval and token issuance as needed. | Consumers of one replica can share discovery, signing keys and S2S issuance when the plugin supports it. |
 | IdP access | Each host needs the plugin configuration and any required IdP connectivity. | Only resolver hosts need plugin configuration and IdP connectivity. Consumers retain their own S2S credentials. |
@@ -586,19 +588,19 @@ the deployment model that best fits their infrastructure, operational requiremen
 None of the [included plugins](#42-rules-for-plugins) checks revocation online in either topology.
 [Shared S2S issuance](#43-guarantees-and-their-limits) is coordinated per replica, with no fleet-wide bound.
 
-**Prefer an embedded resolver when**
+**Prefer a local resolver when**
 
 - Minimising authentication latency and network dependencies is a priority.
 - Hosts must keep authenticating independently of a shared resolver service.
 - The deployment has few hosts or the plugin rarely permits result reuse (`NoStore`).
 - Operating an additional service would introduce disproportionate complexity.
 
-**Prefer a dedicated resolver when**
+**Prefer a remote resolver when**
 
 - Many hosts use the same identity provider integration.
 - Independent plugin deployment and centralised configuration are important.
 - Sharing IdP work or restricting direct IdP access to resolver hosts is desirable.
-- Independent scaling or SDK-managed early S2S renewal is required.
+- Consumers need SDK-managed early S2S renewal. Choose a dedicated service for independent scaling.
 
 Check [Known limitations](#45-known-limitations) before choosing. The current `api-gateway`, `orders` and
 `mini-chat` gears require a local resolver. The example dedicated binary bundles only the development plugin.
@@ -608,10 +610,19 @@ Check [Known limitations](#45-known-limitations) before choosing. The current `a
 one S2S token cache across local and remote callers of the same replica. It compares token digests locally
 and coordinates requests to the IdP for each set of credentials and scopes (section 4.2).
 
-- Set `gears.authn-resolver.config.rest.enabled: true` only on the dedicated instance. This one flag controls
-  route mounting and directory advertisement as `authn-resolver`. Embedded hosts must leave it off (default).
-  The flag itself does not detect whether the host is at the edge.
-- Embedded resolvers select their plugin lazily on the first call. Dedicated resolvers select it in `post_init`,
+**Selecting the remote host.** Set `gears.authn-resolver.config.rest.enabled: true` only on the chosen
+deployment and its replicas. This mounts the [internal routes](#33-api-contracts) and advertises
+`authn-resolver` in the directory. The default (`false`) does neither.
+
+- To host the role in **Flight Control**, keep the local binding for its own gears and configure the gateway
+  to verify workload credentials on the shared listener (`internal_auth.verify` for Kubernetes). See
+  [current limitations](#45-known-limitations).
+- **Dedicated deployments** run `authn-resolver-oop` with the role enabled. Leave it disabled in
+  Flight Control so the two deployments do not advertise the same name.
+
+**Startup and transport**
+
+- Local-only resolvers select their plugin on the first call. With the remote role enabled, selection runs in `post_init`,
   after plugins register their clients in `init` and before serving requests or advertising in the directory.
 
   | Condition | Startup behaviour |
@@ -621,7 +632,7 @@ and coordinates requests to the IdP for each set of credentials and scopes (sect
   | Registry unavailable or selected plugin client unavailable | Retry with capped backoff, remaining unadvertised |
   | Shutdown during retry | Abort startup with an error |
 
-- Set `TOOLKIT_DIRECTORY_ENDPOINT` on both processes to the deployment's Flight Control directory endpoint.
+- For the dedicated example, set `TOOLKIT_DIRECTORY_ENDPOINT` on both processes to the deployment's Flight Control directory endpoint.
   With `oop_http.internal_auth.provider: shared_secret`, set matching `oop_http.internal_auth.secret` values.
   ToolKit sends the secret in `X-ToolKit-Internal-Token`. See the local [resolver](../../../../config/oop-authn-resolver.yaml)
   and [worker](../../../../config/oop-api-contracts-consumer-remote-authn.yaml) examples.
@@ -629,10 +640,9 @@ and coordinates requests to the IdP for each set of credentials and scopes (sect
   `cf-gears-oidc-authn-plugin` into the host's gear inventory. Configure [trusted issuers and S2S discovery](../plugins/oidc-authn-plugin/docs/config-example.yaml)
   under `gears.oidc-authn-plugin.config` (default vendor `constructorfabric`, priority `100`). Match
   `gears.authn-resolver.config.vendor` to that vendor. Configuration alone cannot load an absent plugin.
-- Requests carry bearer tokens or client secrets. Responses can contain access tokens. Protect both directions
-  with verified TLS (`clients.consumes.authn-resolver.require_tls: true`, or `require_tls` in the fixed client's
-  `ClientConfig`) or a trusted mesh that authenticates both peers, encrypts traffic and blocks direct access.
-  Clients allow plaintext by default.
+- Both AuthN REST clients require HTTPS by default because `exchange_client_credentials` sends the
+  `client_secret` in the request body. Only opt out (`require_tls: false`) for loopback tests or a trusted
+  mesh that authenticates both peers, encrypts traffic and blocks direct access to the resolver.
 - A tenant-serving host without a resolver publishes the bearer adapter in a bridge gear's `post_init`,
   after proxy wiring and before middleware attachment. See the [bridge example](../../../../examples/toolkit/api-contracts/api-contracts-consumer/src/authn_bridge.rs).
 
@@ -779,7 +789,7 @@ with 20 s remaining and stores nothing. Section 4.5 describes the planned near-e
 - The plugin sets `CachePolicy` for each result whether or not it stores the result itself. A plugin without a
   result cache runs the operation on every call it receives, including exchanges with `fresh` or a token digest.
 - An explicit credential refusal is `Rejected`. A missing or malformed IdP response is an error.
-- A production plugin supporting exchange returns a validated nonempty `access_token` on success.
+- Every plugin supporting exchange returns a nonempty `access_token` on success.
   A plugin that cannot exchange credentials returns `Unimplemented`.
 
 **Plugins that cache results**
@@ -804,7 +814,7 @@ with 20 s remaining and stores nothing. Section 4.5 describes the planned near-e
 |--------|----------------|----------|
 | OIDC | `jwt.authenticate_result_cache_ttl` (default 30 s, at most 300 s) bounds successful checks and rejections for expired JWTs or unsupported token formats. Successes also end at `exp`. Other rejections use `NoStore`. The plugin checks each call locally. | Bounded token cache with compare-and-refresh; `MaxAge(remaining)` up to the earliest of `expires_in`, the JWT `exp` and `s2s_oauth.token_cache.ttl` (default 300 s; `0` stores nothing and answers `NoStore`) |
 | Firebase | `NoStore`, `expires_at` from the verified token | `Unimplemented` |
-| Static (development only) | `NoStore`, expiry unknown | `NoStore`, optional configured bearer |
+| Static (development only) | `NoStore`, expiry unknown | `NoStore`, required configured bearer |
 
 **Caching and revocation.** `MaxAge` limits result reuse. Revocation visibility depends on the plugin's
 validation method. `fresh` bypasses result caches in both the SDK and the plugin but does not guarantee
@@ -837,8 +847,9 @@ immediately. A miss behind a conditional recovery waits (section 4.1).
   acceptance tests wait on declared arrivals at the resolver and the mock IdP and count resolver calls and IdP requests
   separately.
 - The same scenarios run through the local and the REST binding and compare the resulting contexts.
-- Verify the HTTP status, Problem and OpenAPI entry separately for each documented error. Check that production plugins issue a nonempty bearer on success.
-- The e2e suite `testing/e2e/suites/authn_resolver` runs the remote topology with the resolver in its own process.
+- Verify the HTTP status, Problem and OpenAPI entry separately for each documented error. Check that every successful exchange includes a nonempty bearer.
+- The `testing/e2e/suites/authn_resolver` suite runs a dedicated resolver. Its edge `404` check
+  (AUTHN-REM-003) applies because Flight Control has the remote role disabled in this deployment.
 
 ### 4.5 Known limitations
 
@@ -852,9 +863,9 @@ immediately. A miss behind a conditional recovery waits (section 4.1).
   the first token after a confirmed temporary IdP outage and a final expiry check. A generic
   `ServiceUnavailable` or `DeadlineExceeded` cannot establish that cause. Before implementation, resolve
   PRD §13 and define how this exchange counts against the client's S2S limits and backoff.
-- **Production bearer enforcement.** The service and SDK reject an empty issued token but accept an absent
-  one for the static development plugin. Verify that every supported production exchange returns a bearer on
-  success. The v1 types alone cannot enforce this. A caller that needs a bearer must stop if it is missing.
+- **Remote production rollout.** [#6287](https://github.com/constructorfabric/gears-rust/issues/6287) tracks
+  Flight Control configuration and end-to-end coverage with `rest.enabled: true`, directory name protection
+  and worker startup checks. Flight Control hosting is unverified until that coverage is in place.
 - **Packaging of the dedicated resolver.** `authn-resolver-oop` links only the static plugin and has no `k8s-auth`
   or `otel` features, no `deploy/components.yaml` entry and no chart. It serves the remote-topology E2E suite;
   a production image needs the OIDC plugin, `k8s-auth` (for `internal_auth.provider: kube`) and `otel`.

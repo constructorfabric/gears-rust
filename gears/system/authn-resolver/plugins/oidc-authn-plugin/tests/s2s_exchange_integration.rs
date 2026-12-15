@@ -90,7 +90,7 @@ async fn s2s_exchange_valid_credentials_returns_security_context() -> anyhow::Re
         Some(common::TEST_S2S_DEFAULT_SUBJECT_TYPE)
     );
     assert!(
-        auth_result.access_token.is_some(),
+        !auth_result.access_token.is_empty(),
         "the issued token is returned"
     );
     assert!(context.expires_at().is_some(), "the expiry is carried");

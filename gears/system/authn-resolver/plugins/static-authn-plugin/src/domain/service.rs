@@ -66,7 +66,7 @@ pub struct Service {
 struct S2sEntry {
     client_secret: SecretString,
     identity: IdentityConfig,
-    bearer_token: Option<SecretString>,
+    bearer_token: SecretString,
 }
 
 impl Service {
@@ -129,7 +129,7 @@ impl Service {
     ///
     /// Looks up `client_id` in the configured S2S credentials and compares the
     /// `client_secret` in constant time; `Rejected(invalid_client)` when either
-    /// does not match. The configured `bearer_token`, if any, is the issued
+    /// does not match. The configured `bearer_token` is the issued
     /// access token.
     #[must_use]
     pub fn exchange_client_credentials(
@@ -149,12 +149,11 @@ impl Service {
                 RejectionReason::InvalidClient,
             ));
         }
-        let mut result =
-            ClientCredentialsResult::new(wire_identity(&entry.identity), CachePolicy::NoStore);
-        if let Some(token) = &entry.bearer_token {
-            result = result.with_access_token(token.clone());
-        }
-        ClientCredentialsOutcome::Issued(result)
+        ClientCredentialsOutcome::Issued(ClientCredentialsResult::new(
+            wire_identity(&entry.identity),
+            CachePolicy::NoStore,
+            entry.bearer_token.clone(),
+        ))
     }
 }
 

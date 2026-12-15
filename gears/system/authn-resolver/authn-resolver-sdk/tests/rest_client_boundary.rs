@@ -87,14 +87,22 @@ fn clients(endpoint: &str) -> Vec<(&'static str, Arc<dyn AuthNResolverApi>)> {
     vec![
         (
             "fixed",
-            Arc::new(AuthNResolverApiRestClient::new(ClientConfig::new(endpoint)).expect("client")),
+            Arc::new(
+                AuthNResolverApiRestClient::new(
+                    ClientConfig::new(endpoint).with_require_tls(false),
+                )
+                .expect("client"),
+            ),
         ),
         (
             "resolving",
             Arc::new(AuthNResolverApiRestResolvingClient::new(
                 Arc::new(Fixed(endpoint.to_owned())),
                 "authn-resolver",
-                ClientTuning::default(),
+                ClientTuning {
+                    require_tls: Some(false),
+                    ..ClientTuning::default()
+                },
             )),
         ),
     ]
@@ -172,6 +180,19 @@ async fn only_the_resolving_client_reuses_a_success() {
 }
 
 #[tokio::test]
+async fn fixed_client_requires_https_by_default() {
+    let http = ClientConfig::new("http://127.0.0.1:8080");
+    for cfg in [http.clone(), http.clone().with_require_tls(true)] {
+        assert!(matches!(
+            AuthNResolverApiRestClient::new(cfg),
+            Err(toolkit_http::HttpError::InvalidScheme { .. })
+        ));
+    }
+    assert!(AuthNResolverApiRestClient::new(http.with_require_tls(false)).is_ok());
+    assert!(AuthNResolverApiRestClient::new(ClientConfig::new("https://resolver.test")).is_ok());
+}
+
+#[tokio::test]
 async fn the_resolving_client_takes_validated_options() {
     let (endpoint, calls) = peer(identity(SOME, SOME)).await;
     let resolver = Arc::new(Fixed(endpoint));
@@ -181,7 +202,10 @@ async fn the_resolving_client_takes_validated_options() {
     let client = AuthNResolverApiRestResolvingClient::with_options(
         resolver.clone(),
         "authn-resolver",
-        ClientTuning::default(),
+        ClientTuning {
+            require_tls: Some(false),
+            ..ClientTuning::default()
+        },
         &options,
     )
     .expect("valid");
@@ -199,7 +223,10 @@ async fn the_resolving_client_takes_validated_options() {
     let refused = AuthNResolverApiRestResolvingClient::with_options(
         resolver,
         "authn-resolver",
-        ClientTuning::default(),
+        ClientTuning {
+            require_tls: Some(false),
+            ..ClientTuning::default()
+        },
         &invalid,
     );
     assert!(refused.is_err_and(|err| err.field == "cache.s2s.max_entries"));

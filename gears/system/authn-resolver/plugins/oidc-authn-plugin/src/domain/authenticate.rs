@@ -474,8 +474,8 @@ impl S2sIssuer {
             WireSecurityContext::from_security_context(&security_context)
                 .with_expires_at(expires_at),
             CachePolicy::NoStore,
-        )
-        .with_access_token(issued.access_token);
+            issued.access_token,
+        );
         Ok(Loaded::Issued(Issued {
             result,
             valid_until: validated + valid_for,

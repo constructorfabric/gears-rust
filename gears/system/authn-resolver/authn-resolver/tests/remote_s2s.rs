@@ -55,12 +55,9 @@ async fn exchange(api: &Arc<dyn AuthNResolverApi>, request: ClientCredentialsReq
         .exchange_client_credentials(remote_fixture::marker(), request)
         .await
     {
-        Ok(ClientCredentialsOutcome::Issued(result)) => result
-            .access_token
-            .as_ref()
-            .map_or(Answer::Failed, |token| {
-                Answer::Token(token.expose_secret().to_owned())
-            }),
+        Ok(ClientCredentialsOutcome::Issued(result)) => {
+            Answer::Token(result.access_token.expose_secret().to_owned())
+        }
         Ok(ClientCredentialsOutcome::Rejected(_)) => Answer::Rejected,
         _ => Answer::Failed,
     }
@@ -444,7 +441,7 @@ async fn the_sdk_caches_over_a_backend_without_a_cache() {
     ] {
         let mock = Arc::new(MockAuthNResolver::new());
         mock.exchange_returns(Ok(ClientCredentialsOutcome::Issued(
-            ClientCredentialsResult::new(identity(), policy).with_access_token("cacheless"),
+            ClientCredentialsResult::new(identity(), policy, "cacheless"),
         )));
         let replica = Replica::over(mock).await;
         let pod = remote_fixture::resolving(&replica.directory, None);

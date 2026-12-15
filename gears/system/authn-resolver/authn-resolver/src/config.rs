@@ -47,9 +47,8 @@ impl AuthNResolverConfig {
     }
 }
 
-/// The REST surface. Off by default: only the instance that plays the remote
-/// `AuthN` role serves the contract and is advertised in the directory; an
-/// embedded resolver is neither reachable nor discoverable.
+/// The REST surface is off by default. Enabling it mounts the internal
+/// routes and advertises the resolver, including when embedded in another host.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RestConfig {

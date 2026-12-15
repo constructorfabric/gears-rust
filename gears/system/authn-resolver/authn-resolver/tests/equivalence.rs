@@ -4,7 +4,7 @@
     reason = "integration tests: a failed fixture or assertion step is a test failure"
 )]
 //! Compare local and REST contexts for both operations on the same backend,
-//! including static S2S with and without a bearer. Check identity, subject
+//! including the static S2S bearer. Check identity, subject
 //! type, exact scopes and expiry together. Compare presented or exchanged
 //! bearers separately as booleans so failures cannot print credentials.
 
@@ -59,8 +59,8 @@ fn expected(identity: &WireSecurityContext) -> View {
     }
 }
 
-fn bearer_is(ctx: &SecurityContext, expected: Option<&str>) -> bool {
-    ctx.bearer_token().map(ExposeSecret::expose_secret) == expected
+fn bearer_is(ctx: &SecurityContext, expected: &str) -> bool {
+    ctx.bearer_token().map(ExposeSecret::expose_secret) == Some(expected)
 }
 
 /// The identities under test: no scopes and nothing optional; every scope, a type and an
@@ -156,7 +156,7 @@ async fn authenticate_gives_the_same_context_locally_and_over_rest() {
             assert_eq!(view(&here_ctx), expected(&identity), "{label}: local");
             assert_eq!(view(&there_ctx), expected(&identity), "{label}: REST");
             assert_eq!(here.cache, there.cache, "{label}: cache policy");
-            let restored = Some(access_token.unwrap_or(PRESENTED));
+            let restored = access_token.unwrap_or(PRESENTED);
             assert!(
                 bearer_is(&here_ctx, restored) && bearer_is(&there_ctx, restored),
                 "{label}: the restored bearer"
@@ -179,8 +179,8 @@ async fn exchange_gives_the_same_context_locally_and_over_rest() {
             ClientCredentialsResult::new(
                 identity.clone(),
                 CachePolicy::MaxAge(Duration::from_secs(60)),
-            )
-            .with_access_token(EXCHANGED),
+                EXCHANGED,
+            ),
         )));
         let request = || ClientCredentialsRequest::new("svc", "svc-secret");
 
@@ -195,7 +195,7 @@ async fn exchange_gives_the_same_context_locally_and_over_rest() {
         assert_eq!(view(&there_ctx), expected(&identity), "{case}: REST");
         assert_eq!(here.cache, there.cache, "{case}: cache policy");
         assert!(
-            bearer_is(&here_ctx, Some(EXCHANGED)) && bearer_is(&there_ctx, Some(EXCHANGED)),
+            bearer_is(&here_ctx, EXCHANGED) && bearer_is(&there_ctx, EXCHANGED),
             "{case}: the issued bearer"
         );
     }
@@ -203,14 +203,6 @@ async fn exchange_gives_the_same_context_locally_and_over_rest() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_static_plugin_gives_the_same_contexts_locally_and_over_rest() {
-    let without_bearer = {
-        let mut config = remote_fixture::static_config();
-        config["s2s_credentials"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("bearer_token");
-        config
-    };
     let user = View {
         subject_id: Uuid::from_u128(11),
         subject_type: None,
@@ -218,7 +210,7 @@ async fn the_static_plugin_gives_the_same_contexts_locally_and_over_rest() {
         token_scopes: vec!["read".to_owned()],
         expires_at: None,
     };
-    let service = || View {
+    let service = View {
         subject_id: Uuid::from_u128(21),
         subject_type: None,
         subject_tenant_id: Uuid::from_u128(22),
@@ -226,49 +218,48 @@ async fn the_static_plugin_gives_the_same_contexts_locally_and_over_rest() {
         token_scopes: vec!["*".to_owned()],
         expires_at: None,
     };
-    for (case, config, s2s_bearer) in [
-        (
-            "configured S2S bearer",
-            remote_fixture::static_config(),
-            Some(remote_fixture::STATIC_S2S_TOKEN),
-        ),
-        ("no configured S2S bearer", without_bearer, None),
-    ] {
-        let (resolver, remote) = served(Backend::StaticWith(config)).await;
-        let local = resolver.local();
-        let presented = SecretString::from(remote_fixture::STATIC_USER_TOKEN.to_owned());
+    let s2s_bearer = remote_fixture::STATIC_S2S_TOKEN;
+    let (resolver, remote) = served(Backend::Static).await;
+    let local = resolver.local();
+    let presented = SecretString::from(remote_fixture::STATIC_USER_TOKEN.to_owned());
 
-        let here = authenticated(&local, remote_fixture::STATIC_USER_TOKEN).await;
-        let there = authenticated(&remote, remote_fixture::STATIC_USER_TOKEN).await;
-        let (here_ctx, there_ctx) = (
-            here.security_context(&presented).unwrap(),
-            there.security_context(&presented).unwrap(),
-        );
-        assert_eq!(view(&here_ctx), user, "{case}: authenticate, local");
-        assert_eq!(view(&there_ctx), user, "{case}: authenticate, REST");
-        let user_bearer = Some(remote_fixture::STATIC_USER_TOKEN);
-        assert!(
-            bearer_is(&here_ctx, user_bearer) && bearer_is(&there_ctx, user_bearer),
-            "{case}: authenticate, the presented bearer"
-        );
+    let here = authenticated(&local, remote_fixture::STATIC_USER_TOKEN).await;
+    let there = authenticated(&remote, remote_fixture::STATIC_USER_TOKEN).await;
+    let (here_ctx, there_ctx) = (
+        here.security_context(&presented).unwrap(),
+        there.security_context(&presented).unwrap(),
+    );
+    assert_eq!(view(&here_ctx), user, "authenticate, local");
+    assert_eq!(view(&there_ctx), user, "authenticate, REST");
+    let user_bearer = remote_fixture::STATIC_USER_TOKEN;
+    assert!(
+        bearer_is(&here_ctx, user_bearer) && bearer_is(&there_ctx, user_bearer),
+        "authenticate, the presented bearer"
+    );
 
-        let request = || {
-            ClientCredentialsRequest::new(
-                remote_fixture::STATIC_CLIENT_ID,
-                remote_fixture::STATIC_CLIENT_SECRET,
-            )
-        };
-        let here = issued(&local, request()).await;
-        let there = issued(&remote, request()).await;
-        let (here_ctx, there_ctx) = (
-            here.security_context().unwrap(),
-            there.security_context().unwrap(),
-        );
-        assert_eq!(view(&here_ctx), service(), "{case}: exchange, local");
-        assert_eq!(view(&there_ctx), service(), "{case}: exchange, REST");
-        assert!(
-            bearer_is(&here_ctx, s2s_bearer) && bearer_is(&there_ctx, s2s_bearer),
-            "{case}: exchange, the configured bearer or none"
-        );
-    }
+    let request = || {
+        ClientCredentialsRequest::new(
+            remote_fixture::STATIC_CLIENT_ID,
+            remote_fixture::STATIC_CLIENT_SECRET,
+        )
+    };
+    let here = issued(&local, request()).await;
+    let there = issued(&remote, request()).await;
+    let (here_ctx, there_ctx) = (
+        here.security_context().unwrap(),
+        there.security_context().unwrap(),
+    );
+    assert_eq!(view(&here_ctx), service, "exchange, local");
+    assert_eq!(view(&there_ctx), service, "exchange, REST");
+    assert!(
+        bearer_is(&here_ctx, s2s_bearer) && bearer_is(&there_ctx, s2s_bearer),
+        "exchange, the configured bearer"
+    );
+
+    // A downstream process can authenticate the issued bearer as the same service.
+    let verified = authenticated(&remote, here.access_token.expose_secret()).await;
+    let downstream = verified
+        .security_context(here.access_token.as_secret())
+        .unwrap();
+    assert_eq!(view(&downstream), service);
 }

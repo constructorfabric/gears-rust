@@ -57,8 +57,8 @@ fn answering_for(lifetime: Duration) -> Arc<MockAuthNResolver> {
         ClientCredentialsResult::new(
             identity().with_expires_at(expires_at),
             CachePolicy::MaxAge(lifetime),
-        )
-        .with_access_token(ISSUED),
+            ISSUED,
+        ),
     )));
     mock
 }
@@ -107,7 +107,7 @@ fn issued(outcome: &Result<ClientCredentialsOutcome, CanonicalError>) -> bool {
     matches!(
         outcome,
         Ok(ClientCredentialsOutcome::Issued(result))
-            if result.access_token.as_ref().is_some_and(|t| t.expose_secret() == ISSUED)
+            if result.access_token.expose_secret() == ISSUED
     )
 }
 
@@ -198,7 +198,7 @@ async fn a_resolver_slower_than_the_transport_is_deadline_exceeded_and_s2s_falls
     // deadline, not the cache's, ends a slow call.
     let tuning = ClientTuning {
         timeout: Some(Duration::from_millis(300)),
-        ..ClientTuning::default()
+        ..remote_fixture::loopback_tuning()
     };
     let options: AuthNClientOptions =
         serde_json::from_value(json!({ "cache": { "s2s": { "safety_margin": "0s" } } })).unwrap();
@@ -306,7 +306,7 @@ async fn an_s2s_load_past_the_acquisition_timeout_is_unavailable() {
     .await;
     let tuning = ClientTuning {
         timeout: Some(Duration::from_secs(30)),
-        ..ClientTuning::default()
+        ..remote_fixture::loopback_tuning()
     };
     let options: AuthNClientOptions =
         serde_json::from_value(json!({ "cache": { "s2s": { "acquisition_timeout": "300ms" } } }))
@@ -382,7 +382,7 @@ async fn each_hop_is_called_once_per_reusable_result() {
         else {
             panic!("exchange {call} was not issued");
         };
-        let issued = result.access_token.expect("an issued bearer");
+        let issued = result.access_token;
         match &bearer {
             None => bearer = Some(issued),
             Some(first) => assert!(
@@ -446,7 +446,10 @@ enum Operation {
 /// Call `operation` through a resolving client with `require_tls` whose directory lists a
 /// plaintext listener that never answers; whether the call failed and the bytes the
 /// listener received.
-async fn against_a_plaintext_listener(operation: Operation, require_tls: bool) -> (bool, usize) {
+async fn against_a_plaintext_listener(
+    operation: Operation,
+    require_tls: Option<bool>,
+) -> (bool, usize) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let directory = Arc::new(Directory::default());
     directory.list(&format!("http://{}", listener.local_addr().unwrap()));
@@ -462,7 +465,7 @@ async fn against_a_plaintext_listener(operation: Operation, require_tls: bool) -
             .map_or(0, |read| read.unwrap_or(0))
     });
     let tuning = ClientTuning {
-        require_tls: Some(require_tls),
+        require_tls,
         timeout: Some(Duration::from_millis(500)),
         ..ClientTuning::default()
     };
@@ -478,15 +481,20 @@ async fn against_a_plaintext_listener(operation: Operation, require_tls: bool) -
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn require_tls_refuses_a_plaintext_endpoint_before_sending_anything() {
     for operation in [Operation::Authenticate, Operation::Exchange] {
-        // Control: without require_tls the same endpoint is reached.
-        let (_, reached) = against_a_plaintext_listener(operation, false).await;
+        // Control: the endpoint is reachable with an explicit opt-out.
+        let (_, reached) = against_a_plaintext_listener(operation, Some(false)).await;
         assert!(
             reached > 0,
             "{operation:?}: the listed endpoint is reachable"
         );
 
-        let (failed, received) = against_a_plaintext_listener(operation, true).await;
-        assert!(failed, "{operation:?}: the call is refused");
-        assert_eq!(received, 0, "{operation:?}: no byte reached the endpoint");
+        for setting in [None, Some(true)] {
+            let (failed, received) = against_a_plaintext_listener(operation, setting).await;
+            assert!(failed, "{operation:?} {setting:?}: the call is refused");
+            assert_eq!(
+                received, 0,
+                "{operation:?} {setting:?}: no byte reached the endpoint"
+            );
+        }
     }
 }

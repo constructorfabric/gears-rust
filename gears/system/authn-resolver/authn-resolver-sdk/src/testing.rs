@@ -229,10 +229,11 @@ impl MockAuthNResolver {
         identity: WireSecurityContext,
         access_token: impl Into<WireSecret>,
     ) -> ClientCredentialsOutcome {
-        ClientCredentialsOutcome::Issued(
-            ClientCredentialsResult::new(identity, CachePolicy::NoStore)
-                .with_access_token(access_token),
-        )
+        ClientCredentialsOutcome::Issued(ClientCredentialsResult::new(
+            identity,
+            CachePolicy::NoStore,
+            access_token,
+        ))
     }
 
     /// `Rejected` with `reason`, for `authenticate`.
