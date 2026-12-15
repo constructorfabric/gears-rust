@@ -43,6 +43,7 @@ const ERROR_STATE_TTL: Duration = Duration::from_mins(5);
 // ---------------------------------------------------------------------------
 
 /// Result of [`PartitionScheduler::ack_processed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AckResult {
     /// Partition consumed. No further action needed.
     Consumed,
@@ -624,7 +625,7 @@ mod tests {
         sched.absorb([(42, now)].into_iter());
         sched.pop(now);
         sched.absorb([(42, now)].into_iter()); // redirtied
-        assert!(matches!(sched.ack_processed(42), AckResult::Redirtied));
+        assert_eq!(sched.ack_processed(42), AckResult::Redirtied);
         // Should be back in pending
         assert!(sched.pop(Instant::now()).is_some());
     }

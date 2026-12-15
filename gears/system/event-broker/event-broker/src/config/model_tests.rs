@@ -1016,7 +1016,7 @@ fn a_partial_streaming_block_keeps_the_defaults_it_does_not_state() {
         read_batch_max_events: 7,
         ..StreamingConfig::default()
     };
-    assert_eq!(format!("{:?}", cfg.streaming), format!("{expected:?}"));
+    assert_eq!(cfg.streaming, expected);
 }
 
 /// Every tunable section accepts an empty block, which is the same as leaving

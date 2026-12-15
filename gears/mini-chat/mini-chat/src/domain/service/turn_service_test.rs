@@ -334,10 +334,7 @@ async fn delete_wrong_owner_returns_forbidden() {
 
     // ctx.subject_id() != other_user_id → ownership check fails
     let err = svc.delete(&ctx, chat_id, request_id).await.unwrap_err();
-    assert!(
-        matches!(err, MutationError::Forbidden),
-        "expected Forbidden, got: {err:?}"
-    );
+    assert_eq!(err, MutationError::Forbidden);
 }
 
 #[tokio::test]
@@ -411,10 +408,7 @@ async fn delete_non_latest_turn_returns_not_latest() {
 
     // Try to delete the FIRST turn (not the latest)
     let err = svc.delete(&ctx, chat_id, rid1).await.unwrap_err();
-    assert!(
-        matches!(err, MutationError::NotLatestTurn),
-        "expected NotLatestTurn, got: {err:?}"
-    );
+    assert_eq!(err, MutationError::NotLatestTurn);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -470,10 +464,7 @@ async fn delete_already_deleted_turn_returns_not_latest() {
     // Try to delete again — should fail (soft-deleted turns excluded from latest check)
     let err = svc.delete(&ctx, chat_id, request_id).await.unwrap_err();
     // A soft-deleted turn is never the latest turn.
-    assert!(
-        matches!(err, MutationError::NotLatestTurn),
-        "expected NotLatestTurn, got: {err:?}"
-    );
+    assert_eq!(err, MutationError::NotLatestTurn);
 }
 
 #[tokio::test]
@@ -1518,10 +1509,7 @@ async fn preview_racing_mutation(supersede: bool) -> Result<(), MutationError> {
 #[tokio::test]
 async fn preview_after_concurrent_retry_is_not_latest_turn() {
     let err = preview_racing_mutation(true).await.unwrap_err();
-    assert!(
-        matches!(err, MutationError::NotLatestTurn),
-        "expected NotLatestTurn, got: {err:?}"
-    );
+    assert_eq!(err, MutationError::NotLatestTurn);
 }
 
 // A turn that still validates but has no user message is a real inconsistency.

@@ -1,0 +1,155 @@
+[package]
+name = "event-broker-expense-reports-process-tests"
+version = "0.1.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Expense-reports example: tests that run the example's processes together on loopback"
+
+[lints]
+workspace = true
+
+# Off by default, so a workspace test run builds and runs none of these
+# targets: each starts real processes from prebuilt binaries.
+[features]
+process-tests = []
+
+[[test]]
+name = "flight_control"
+path = "tests/flight_control.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "policy"
+path = "tests/policy.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "broker"
+path = "tests/broker.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "service"
+path = "tests/service.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "refusals"
+path = "tests/refusals.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "jwt"
+path = "tests/jwt.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "resume"
+path = "tests/resume.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "rollback"
+path = "tests/rollback.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "lease"
+path = "tests/lease.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "lost_group"
+path = "tests/lost_group.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "group_race"
+path = "tests/group_race.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "group_split"
+path = "tests/group_split.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "readiness"
+path = "tests/readiness.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "worker_identity"
+path = "tests/worker_identity.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "routes"
+path = "tests/routes.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "jwt_signin"
+path = "tests/jwt_signin.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "roles"
+path = "tests/roles.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "reads"
+path = "tests/reads.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "showcase_flow"
+path = "tests/showcase_flow.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "feed"
+path = "tests/feed.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "feed_cost"
+path = "tests/feed_cost.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "count_cost"
+path = "tests/count_cost.rs"
+required-features = ["process-tests"]
+
+[dev-dependencies]
+# The HTTPS identity provider flight-control's OIDC plugin trusts, and the
+# users' tokens.
+event-broker-expense-reports-test-idp = { path = "../test-idp" }
+# The event base types the broker declares and its `publish-gts` publishes,
+# compared with what flight-control's registry holds.
+event-broker-sdk = { workspace = true }
+# Reads flight-control's registry through its platform client.
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
+# The platform client's configuration and its platform credential.
+toolkit-contract = { workspace = true, features = ["runtime-client"] }
+# The plane marker of a platform call, and the platform credential's header.
+toolkit-security = { workspace = true }
+# The platform secret handed to the registry client.
+secrecy = { workspace = true }
+# Polls readiness and sends the tests' requests.
+reqwest = { workspace = true, features = ["json"] }
+# Writes flight-control's configuration and reads the processes' JSON logs and
+# the answers.
+serde_json = { workspace = true }
+# Reads and writes the worker's SQLite file, between its runs and while it
+# runs.
+sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
+# Each process's home directory, removed on drop.
+tempfile = { workspace = true }
+# Spawns the processes and bounds every wait.
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "process", "time"] }

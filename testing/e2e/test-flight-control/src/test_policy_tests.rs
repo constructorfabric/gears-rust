@@ -338,11 +338,7 @@ fn the_policy_selects_grants_by_subject_action_and_the_gts_resource() -> Result<
     let request = consume()?;
     let grant = json!({"subject_id": A, "action": "consume", "resource": TOPIC});
     let config = policy(std::slice::from_ref(&grant))?;
-    let expected = serde_json::to_value(hierarchy()?)?;
-    assert_eq!(
-        serde_json::to_value(intersect(&request, hierarchy()?, &config))?,
-        expected
-    );
+    assert_eq!(intersect(&request, hierarchy()?, &config), hierarchy()?);
     assert_eq!(
         serde_json::to_value(intersect(&request, hierarchy()?, &policy(&[])?))?,
         policy_denial(DenyReason::INSUFFICIENT_PERMISSIONS)

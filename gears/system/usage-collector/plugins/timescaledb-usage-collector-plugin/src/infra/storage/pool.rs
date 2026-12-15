@@ -96,6 +96,19 @@ fn pool_connect_options(
     Ok(connect_options(database_url)?.options(connection_gucs(statement_timeout_secs)))
 }
 
+/// Check that the configured DSN parses as PostgreSQL connection options,
+/// without connecting. The error names no part of the DSN, which may carry a
+/// password.
+///
+/// # Errors
+/// Returns an error if the DSN cannot be parsed.
+pub fn check_dsn(cfg: &TimescaleDbPluginConfig) -> anyhow::Result<()> {
+    let dsn = cfg.database_url.clone_into_secret_string();
+    PgConnectOptions::from_str(dsn.expose_secret())
+        .map(drop)
+        .map_err(|_| anyhow::anyhow!("database_url is not a valid PostgreSQL connection string"))
+}
+
 /// Build the connection pool with TLS enforced (`sslmode >= require`, see
 /// [`connect_options`]) and every request-path connection bounded by
 /// `statement_timeout` + `lock_timeout` (see [`connection_gucs`]).

@@ -357,7 +357,8 @@ async fn a_failing_run_is_retried_with_backoff() {
     h.registry.failures_left.store(3, Ordering::SeqCst);
     let cancel = CancellationToken::new();
     let task = h.start(&cancel);
-    let attempts = || h.registry.listings.load(Ordering::SeqCst);
+    // Runs, not listings: a gated run that reconciles lists twice.
+    let attempts = || h.runs().len();
 
     settle().await;
     assert_eq!(
@@ -388,7 +389,8 @@ async fn a_retry_is_jittered_around_its_backoff() {
     h.registry.failures_left.store(1, Ordering::SeqCst);
     let cancel = CancellationToken::new();
     let task = h.start(&cancel);
-    let attempts = || h.registry.listings.load(Ordering::SeqCst);
+    // Runs, not listings: a gated run that reconciles lists twice.
+    let attempts = || h.runs().len();
 
     settle().await;
     assert_eq!(attempts(), 1);
@@ -459,7 +461,8 @@ async fn a_panicking_run_fails_and_is_retried() {
     h.registry.panics_left.store(1, Ordering::SeqCst);
     let cancel = CancellationToken::new();
     let task = h.start(&cancel);
-    let attempts = || h.registry.listings.load(Ordering::SeqCst);
+    // Runs, not listings: a gated run that reconciles lists twice.
+    let attempts = || h.runs().len();
 
     settle().await;
     assert_eq!(

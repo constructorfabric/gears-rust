@@ -4,10 +4,11 @@ gdl_version = "1.0"
 #
 # Gearbox product metadata for the clickhouse-usage-collector-plugin gear.
 #
-# Projected from #[toolkit::gear]: id, colocated_deps (types-registry).
+# Projected from #[toolkit::gear]: id. Its instance is published by the
+# runtime (`gts_publication`), so it links no registry gear.
 
 gear(
-    deps = ["types-registry"],
+    deps = [],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/system/usage-collector/plugins/clickhouse-usage-collector-plugin"),
     maturity = "preview",
     name = "ClickHouse Usage Collector Plugin",

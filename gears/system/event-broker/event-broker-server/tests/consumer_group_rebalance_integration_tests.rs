@@ -1092,14 +1092,32 @@ async fn drive_to_quiescence(f: &TestFixture, members: &mut Vec<Member>) {
                     );
                     let client_agent = members[i].client_agent;
                     let members_session_timeout = members[i].session_timeout;
-                    let departed = members.remove(i); // dropped here - closes its connection
+                    let mut departed = members.remove(i); // closes its connection when dropped
+                    // The terminal frame is the stream's last write: drain the
+                    // departed member's reader until the stream ends, so the
+                    // server's session has ended and the re-JOIN below evicts -
+                    // never races - the old member's record (JOIN removes
+                    // Disconnected members first; the session drops its
+                    // membership handle as it ends the stream). `None` means
+                    // the connection closed, or no frame arrived for one
+                    // 250 ms window - after a terminal frame both mean the
+                    // server session has ended.
+                    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                    loop {
+                        match departed
+                            .reader
+                            .try_next_frame(Duration::from_millis(250))
+                            .await
+                        {
+                            Some(_) => {}
+                            None => break,
+                        }
+                        assert!(
+                            tokio::time::Instant::now() < drain_deadline,
+                            "the departed member's stream did not end within 5s"
+                        );
+                    }
                     drop(departed);
-                    // Give the server's disconnect watcher a moment to mark
-                    // the old member Unassigned before re-JOIN's own
-                    // eviction check runs - otherwise the stale entry lingers
-                    // and the re-JOIN rebalances against a phantom 4th
-                    // member instead of replacing this one's slot.
-                    tokio::time::sleep(Duration::from_millis(200)).await;
                     let mut recovered = join_member(f, client_agent, members_session_timeout).await;
                     let (kind2, data2) =
                         next_non_heartbeat(&mut recovered.reader, Duration::from_secs(5)).await;

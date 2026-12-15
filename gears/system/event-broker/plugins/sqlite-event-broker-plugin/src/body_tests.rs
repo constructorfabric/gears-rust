@@ -70,7 +70,7 @@ fn a_body_decodes_at_its_position() {
         meta: None,
         ..event()
     };
-    assert_eq!(format!("{decoded:?}"), format!("{expected:?}"));
+    assert_eq!(decoded, expected);
 }
 
 #[test]

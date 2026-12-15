@@ -516,8 +516,9 @@ mod tests {
         let denied = map_enforcer_err(&EnforcerError::AccessDenied(AccessDenial::Pdp {
             reason: None,
         }));
-        assert!(
-            matches!(denied, DomainError::AccessDenied),
+        assert_eq!(
+            denied,
+            DomainError::AccessDenied,
             "a denial is a denial: {denied:?}"
         );
 
@@ -529,8 +530,9 @@ mod tests {
                 reason: "unrepresentable constraint".to_owned(),
             },
         ));
-        assert!(
-            matches!(uncompilable, DomainError::AccessDenied),
+        assert_eq!(
+            uncompilable,
+            DomainError::AccessDenied,
             "a scope that cannot be compiled fails closed: {uncompilable:?}"
         );
 

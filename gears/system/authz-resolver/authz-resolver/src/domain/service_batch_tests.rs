@@ -397,16 +397,12 @@ async fn each_batch_entry_equals_an_independent_evaluation_of_its_resolved_item(
     assert_eq!(response.evaluations.len(), resolved.len());
     for (entry, item) in response.evaluations.iter().zip(resolved) {
         let single = service.evaluate(item).await.unwrap();
-        assert_eq!(
-            serde_json::to_value(entry).unwrap(),
-            serde_json::to_value(&single).unwrap()
-        );
+        assert_eq!(entry, &single);
     }
     let decisions: Vec<bool> = response.evaluations.iter().map(|r| r.decision).collect();
     assert_eq!(decisions, [true, true, false, true]);
     assert_ne!(
-        serde_json::to_value(&response.evaluations[0]).unwrap(),
-        serde_json::to_value(&response.evaluations[1]).unwrap(),
+        response.evaluations[0], response.evaluations[1],
         "the overriding subject's tenant reaches its constraint"
     );
 }

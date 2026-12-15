@@ -4,12 +4,13 @@ gdl_version = "1.0"
 #
 # Gearbox product metadata for the TimescaleDB Usage Collector Plugin.
 #
-# One of two storage backends filling usage-collector's extension point.
+# One of the storage backends filling usage-collector's extension point.
 # Which point that is, and this plugin's vendor and priority, are all read
-# from source; only the sdk locator is declared.
+# from source; only the sdk locator is declared. Its instance is published by
+# the runtime (`gts_publication`), so it links no registry gear.
 
 gear(
-    deps = ["types-registry"],
+    deps = [],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/system/usage-collector/plugins/timescaledb-usage-collector-plugin"),
     maturity = "preview",
     name = "TimescaleDB Usage Collector Plugin",

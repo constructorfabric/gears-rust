@@ -86,7 +86,7 @@ Actors: `cpt-cf-bss-pricing-actor-product-manager`, `cpt-cf-bss-pricing-actor-pr
 
 Feature algorithm: `cpt-cf-bss-pricing-algo-plans-revision-checks`.
 
-1. [ ] - `p1` - Read every item SKU fresh and check it is allowed, non-bundle and not newly deprecated (D-408); validate every item reference's receipt (D-413) and that every item names an entry (ITEM_ENTRY_MISSING, "Every item points at a price", D-467, D-512). A draft may hold an item that does not, and submit refuses it. - `inst-plans-revision-checks-1`
+1. [ ] - `p1` - Read every item SKU fresh and check it is allowed, non-bundle and not newly deprecated (D-408); validate every item reference's receipt (D-413) and that every item names an entry (ITEM_ENTRY_MISSING, "Every item points at a price", D-467, D-512). A draft may hold an item that does not, and submit refuses it. An item priced per_unit on a recurring or one-time SKU needs the SKU's unit (ITEM_SKU_UNIT_MISSING, D-565). - `inst-plans-revision-checks-1`
 2. [ ] - `p1` - Enforce one recurring frequency and a unique usage meter among the items with an entry; reject foreign-book entries. - `inst-plans-revision-checks-2`
 3. [ ] - `p1` - For every registered dimension value, verify sale-date coverage and an open tail through its own or the default chain; check book validity. - `inst-plans-revision-checks-3`
 4. [ ] - `p1` - When uncovered, compute blocking pending price unit ids from current prices, with the pending prices behind them, and name on every row the items that turn it red (D-466); return checks, never persist blocked_by or create a unit while red. - `inst-plans-revision-checks-4`

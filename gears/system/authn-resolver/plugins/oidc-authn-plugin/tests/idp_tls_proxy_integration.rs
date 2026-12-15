@@ -117,7 +117,7 @@ async fn child_private_ca_is_rejected_without_bundle() {
         .await
         .expect_err("the OS trust store does not know the private CA");
 
-    assert!(matches!(error, AuthNError::IdpUnreachable), "{error:?}");
+    assert_eq!(error, AuthNError::IdpUnreachable, "{error:?}");
     assert!(idp.connections() >= 1, "the IdP was never contacted");
 }
 

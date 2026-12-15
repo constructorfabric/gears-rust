@@ -61,16 +61,22 @@ impl Pki {
         alpn: Vec<Vec<u8>>,
     ) -> tokio_rustls::TlsAcceptor {
         install_crypto_provider();
-        let builder = rustls::ServerConfig::builder();
+        let provider = Arc::new(toolkit_security::tls::configured_provider());
+        let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .expect("server TLS versions");
         let builder = match client_ca {
             None => builder.with_no_client_auth(),
             Some(ca) => {
                 let mut roots = rustls::RootCertStore::empty();
                 roots.add(ca).unwrap();
-                let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-                    .allow_unauthenticated()
-                    .build()
-                    .unwrap();
+                let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                    Arc::new(roots),
+                    provider,
+                )
+                .allow_unauthenticated()
+                .build()
+                .unwrap();
                 builder.with_client_cert_verifier(verifier)
             }
         };

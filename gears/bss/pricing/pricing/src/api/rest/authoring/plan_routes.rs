@@ -683,8 +683,12 @@ pub(super) fn item_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Rout
         .description(
             "Returns every check of the revision on its sale date (coverage, SKUs, references, \
              book), whether it may be submitted, and quorum_required, the plan_revision quorum a \
-             submit will need (D-481), from fresh SKU reads. An item with no entry keeps the row \
-             ITEM_ENTRY_MISSING (\"Every item points at a price\") red (D-512); submit, the \
+             submit will need (D-481). The SKUs are read fresh, as they are now and not as of \
+             the sale date. An item with no entry keeps the row \
+             ITEM_ENTRY_MISSING (\"Every item points at a price\") red (D-512), and an item \
+             priced per_unit whose recurring or one-time SKU has no unit keeps ITEM_SKU_UNIT_MISSING \
+             red (D-565). A unit that a SKU change gives from a later date turns that row green at \
+             once, while a sale dated before it is still refused. Submit, the \
              scheduled apply and publish refuse the revision while any row is red. Refusals: 404 \
              for a revision the tenant does not hold; Products' own refusal; 503 \
              REGISTRY_UNAVAILABLE.",

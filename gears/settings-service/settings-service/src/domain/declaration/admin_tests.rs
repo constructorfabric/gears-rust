@@ -2462,13 +2462,13 @@ async fn a_refusing_read_gate_answers_nothing_to_revive_like_an_absent_declarati
         .plan_revival(&conn, &scope, &h.request("never_declared"), &OpenGate)
         .await
         .expect_err("absent");
-    assert_eq!(format!("{refused:?}"), format!("{absent:?}"));
-    assert!(matches!(
+    assert_eq!(refused, absent);
+    assert_eq!(
         refused,
         DomainError::NotFound {
             resource: super::NOTHING_TO_REVIVE
         }
-    ));
+    );
     assert!(
         h.admin
             .plan_revival(&conn, &scope, &h.request("retry_policy"), &OpenGate)
@@ -3572,14 +3572,11 @@ async fn a_purge_outside_the_callers_administrative_domain_is_not_found_and_remo
         .await
         .expect_err("outside the caller's domain");
 
-    assert!(
-        matches!(
-            err,
-            DomainError::NotFound {
-                resource: "declaration"
-            }
-        ),
-        "{err:?}"
+    assert_eq!(
+        err,
+        DomainError::NotFound {
+            resource: "declaration"
+        }
     );
     assert_eq!(
         h.load(id).await.status,
@@ -3665,14 +3662,11 @@ async fn a_revive_and_an_evolution_outside_the_callers_domain_are_not_found_and_
     actor.visibility = crate::domain::category::domain_visibility(&billing);
     let conn = h.base.db.conn().expect("connection");
     let not_found = |err: DomainError| {
-        assert!(
-            matches!(
-                err,
-                DomainError::NotFound {
-                    resource: "declaration"
-                }
-            ),
-            "{err:?}"
+        assert_eq!(
+            err,
+            DomainError::NotFound {
+                resource: "declaration"
+            }
         );
     };
     let derived = || super::DerivedClassification {

@@ -383,7 +383,7 @@ Plugin registration is done at gear startup in `src/gear.rs`. The gateway select
 |---|---|---|---|
 | `zip` | 9 (deflate via `flate2` / `zlib-rs`) | MIT | ZIP containers: DOCX, PPTX, XLSX, XLSM, XLSB |
 | `quick-xml` | 0.42 (`escape-html`) | MIT | XML parts; HTML5 named character references |
-| `cfb` | 0.16 | MIT | OLE compound files (legacy `.xls`) |
+| `cfb` | 0.17 | MIT | OLE compound files (legacy `.xls`) |
 | `encoding_rs` | 0.8 | (Apache-2.0 OR MIT) AND BSD-3-Clause | HTML and legacy `.xls` text encodings |
 | `pdfium-render` | `=0.9.5` (`pdfium_7881`, `thread_safe`) | MIT OR Apache-2.0 | Bindings to libpdfium |
 | `tempfile` | 3 | MIT OR Apache-2.0 | Private directory the embedded libpdfium is written to |

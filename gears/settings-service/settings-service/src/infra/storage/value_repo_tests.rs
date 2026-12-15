@@ -29,10 +29,7 @@ async fn flagging_a_row_that_is_not_there_is_not_found_not_success() {
     let missing = ValueRepo
         .flag(&conn, &scope, Uuid::new_v4(), Some("stale".to_owned()))
         .await;
-    assert!(
-        matches!(missing, Err(DomainError::NotFound { resource: "value" })),
-        "{missing:?}"
-    );
+    assert_eq!(missing, Err(DomainError::NotFound { resource: "value" }));
 
     // The row that is there takes the flag, and says why.
     let row = ValueRepo

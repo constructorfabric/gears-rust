@@ -76,10 +76,7 @@ fn a_rejected_message_stores_the_error_kind_not_its_text() {
     let result = retry_or_reject(&EventBrokerError::Transport(
         "PLANTED-VALUE-7f3a connection reset".to_owned(),
     ));
-    assert!(
-        matches!(result, MessageResult::Retry),
-        "a transport failure retries, got {result:?}"
-    );
+    assert_eq!(result, MessageResult::Retry, "a transport failure retries");
 }
 
 /// Pins the v1 producer-outbox envelope on the wire. bss pricing and bss products
@@ -276,7 +273,7 @@ async fn a_drained_envelope_publishes_its_owner() {
                 seq,
             )
             .await;
-        assert!(matches!(result, MessageResult::Ok), "{seq}: {result:?}");
+        assert_eq!(result, MessageResult::Ok, "{seq}");
     }
 
     assert_eq!(

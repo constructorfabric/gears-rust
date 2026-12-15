@@ -11,7 +11,7 @@ use authz_resolver_sdk::PolicyEnforcer;
 use bss_pricing_sdk::product_catalog::{
     CatalogSku, CatalogSkuPage, CatalogTaxCategory, ProductCatalogClientV1, catalog_unreachable,
 };
-use bss_products_sdk::models::{Lifecycle, Sku};
+use bss_products_sdk::models::{Lifecycle, Sku, SkuType};
 use sea_orm::{ColumnTrait, Condition};
 use std::{collections::BTreeSet, sync::Arc};
 use toolkit_canonical_errors::{CanonicalError, resource_error};
@@ -208,7 +208,9 @@ fn catalog_sku_of(s: Sku) -> CatalogSku {
         sku_id: s.id,
         sku_code: s.code,
         name: s.name,
-        metering_unit: s.unit,
+        // Pricing's contract reads this unit as "metered": a recurring SKU's own unit is not one
+        // (P-D-286).
+        metering_unit: s.unit.filter(|_| s.r#type == SkuType::Usage),
         status: s.lifecycle.as_str().to_owned(),
         plan_tier: None,
         sku_type: s.r#type.as_str().to_owned(),

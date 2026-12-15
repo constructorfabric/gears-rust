@@ -145,7 +145,7 @@ fn binary_eq_renders_single_placeholder_and_one_bind() {
     let sql = translate_record_filter(&node, &mut ctx).unwrap();
     assert_eq!(sql, "status = $1");
     assert_eq!(ctx.binds.len(), 1);
-    assert!(matches!(&ctx.binds[0], SqlBind::Str(s) if s == "active"));
+    assert_eq!(ctx.binds[0], SqlBind::Str("active".into()));
 }
 
 #[test]

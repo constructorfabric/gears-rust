@@ -15,7 +15,6 @@
 //! hostile files could exhaust memory, the stack or the CPU.
 
 mod cells;
-mod compound;
 mod numfmt;
 mod shared;
 mod xls;

@@ -2,7 +2,7 @@
 //! @cpt-dod:cpt-cf-bss-products-dod-unit-store:p1
 use super::{HeadWrite, category_repo::require_active_category, driver_failure, map_unique};
 use crate::domain::derived;
-use crate::domain::sku::{LifecycleHead, NewSku, effective_lifecycle};
+use crate::domain::sku::{LifecycleHead, NewSku, effective_lifecycle, served_own_unit};
 use crate::infra::storage::{
     RepoError,
     entity::{sku, sku_reference},
@@ -185,8 +185,8 @@ pub(crate) fn sku_of(m: sku::Model) -> Result<Sku, RepoError> {
 }
 
 /// Serve each SKU's unit (P-D-259). A derived usage SKU takes its version's `output_unit`, from
-/// one read of those versions. A raw usage SKU keeps the unit stored on the row. A non-usage SKU
-/// serves null.
+/// one read of those versions. A raw usage SKU keeps the unit stored on the row. A recurring or
+/// one-time SKU serves its own stored unit, and a bundle serves null (P-D-286).
 ///
 /// # Errors
 /// Scoped storage failures of the version read.
@@ -226,7 +226,7 @@ pub(crate) async fn fill_served_units(
     }
     for sku in skus.iter_mut() {
         if sku.r#type != SkuType::Usage {
-            sku.unit = None;
+            sku.unit = served_own_unit(sku.r#type, sku.usage_type_ref.as_deref(), sku.unit.take());
             continue;
         }
         if let Some(reference) = sku

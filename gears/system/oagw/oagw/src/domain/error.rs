@@ -55,7 +55,7 @@ impl Dispatch {
 
 /// Domain-layer errors for OAGW control-plane and data-plane operations.
 #[domain_model]
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum DomainError {
     /// The requested entity does not exist.
     #[error("{entity} not found: {id}")]

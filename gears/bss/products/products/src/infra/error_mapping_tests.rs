@@ -342,6 +342,14 @@ fn a_refusal_names_the_resource_it_refuses() {
             },
             labels::SKU,
         ),
+        (crate::domain::sku::unit_immutable(), labels::SKU),
+        (
+            DomainError::Conflict {
+                code: "SKU_UNIT_IMMUTABLE",
+                detail: "kept".into(),
+            },
+            labels::SKU,
+        ),
     ] {
         let name = format!("{err:?}");
         let canonical = CanonicalError::from(err);

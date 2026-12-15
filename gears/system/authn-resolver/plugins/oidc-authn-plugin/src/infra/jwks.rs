@@ -504,8 +504,9 @@ mod tests {
 
         // Without a cached entry AND with an unreachable IdP, should return IdpUnreachable
         let result = fetcher.get_jwks(TEST_ISSUER, &discovery_base).await;
-        assert!(
-            matches!(result, Err(AuthNError::IdpUnreachable)),
+        assert_eq!(
+            result.unwrap_err(),
+            AuthNError::IdpUnreachable,
             "cold cache miss with unreachable IdP should return IdpUnreachable"
         );
     }
@@ -556,9 +557,10 @@ mod tests {
 
         let result = fetcher.get_jwks(TEST_ISSUER, &discovery_base).await;
 
-        assert!(
-            matches!(result, Err(AuthNError::IdpUnreachable)),
-            "expired-unusable stale entry should fail closed when refresh fails: {result:?}"
+        assert_eq!(
+            result.unwrap_err(),
+            AuthNError::IdpUnreachable,
+            "expired-unusable stale entry should fail closed when refresh fails"
         );
     }
 
@@ -686,7 +688,7 @@ mod tests {
             .get_jwks(discovery_base.as_str(), &discovery_base)
             .await;
 
-        assert!(matches!(result, Err(AuthNError::IdpUnreachable)));
+        assert_eq!(result.unwrap_err(), AuthNError::IdpUnreachable);
         assert_eq!(
             breakers.state_for_host(&host_key(&jwks_uri)),
             Some(State::Open),
@@ -720,8 +722,9 @@ mod tests {
         let fetcher = make_fetcher();
         let discovery_base = test_issuer_url();
         let result = fetcher.force_refresh(TEST_ISSUER, &discovery_base).await;
-        assert!(
-            matches!(result, Err(AuthNError::IdpUnreachable)),
+        assert_eq!(
+            result.unwrap_err(),
+            AuthNError::IdpUnreachable,
             "force_refresh with unreachable IdP should return IdpUnreachable"
         );
     }
@@ -733,9 +736,10 @@ mod tests {
 
         let result = fetcher.force_refresh(TEST_ISSUER, &discovery_base).await;
 
-        assert!(
-            matches!(result, Err(AuthNError::KidNotFound)),
-            "disabled unknown-kid refresh should not call the IdP: {result:?}"
+        assert_eq!(
+            result.unwrap_err(),
+            AuthNError::KidNotFound,
+            "disabled unknown-kid refresh should not call the IdP"
         );
     }
 
@@ -862,10 +866,11 @@ mod tests {
         let first = fetcher.force_refresh(TEST_ISSUER, &discovery_base).await;
         let second = fetcher.force_refresh(TEST_ISSUER, &discovery_base).await;
 
-        assert!(matches!(first, Err(AuthNError::IdpUnreachable)));
-        assert!(
-            matches!(second, Err(AuthNError::IdpUnreachable)),
-            "zero refresh interval should not trip the cooldown path: {second:?}"
+        assert_eq!(first.unwrap_err(), AuthNError::IdpUnreachable);
+        assert_eq!(
+            second.unwrap_err(),
+            AuthNError::IdpUnreachable,
+            "zero refresh interval should not trip the cooldown path"
         );
     }
 

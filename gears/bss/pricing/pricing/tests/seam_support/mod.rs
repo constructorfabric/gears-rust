@@ -123,6 +123,18 @@ pub async fn entry_of(
     kind: &str,
     shape: (Option<&str>, Option<&str>, Option<&str>),
 ) -> Uuid {
+    let model = bss_pricing::domain::price_book_entry::default_model(kind.parse().unwrap());
+    entry_in_model(f, book, sku, kind, model.as_str(), shape).await
+}
+/// [`entry_of`] with the entry's price `model` named.
+pub async fn entry_in_model(
+    f: &Fixture,
+    book: Uuid,
+    sku: Uuid,
+    kind: &str,
+    model: &str,
+    shape: (Option<&str>, Option<&str>, Option<&str>),
+) -> Uuid {
     let (period, key, line) = shape;
     let now = time::OffsetDateTime::now_utc();
     price_book_entry_repo::insert(
@@ -135,9 +147,7 @@ pub async fn entry_of(
             sku_id: sku,
             charge_kind: kind.into(),
             period: period.map(str::to_owned),
-            model: bss_pricing::domain::price_book_entry::default_model(kind.parse().unwrap())
-                .as_str()
-                .into(),
+            model: model.into(),
             usage_policy_id: None,
             usage_policy_version: None,
             usage_policy_digest: None,

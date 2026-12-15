@@ -62,7 +62,8 @@ use super::config::{
 use crate::bootstrap::host::{init_logging_unified, init_panic_tracing};
 use crate::runtime::{
     ClientCleanup, ClientCleanupError, ClientRegistration, DbOptions, OopServeOptions, RunOptions,
-    ShutdownOptions, TOOLKIT_DIRECTORY_ENDPOINT_ENV, run, run_oop_serving, shutdown,
+    ShutdownOptions, TOOLKIT_DIRECTORY_ENDPOINT_ENV, TOOLKIT_INSTANCE_ID_ENV, run, run_oop_serving,
+    shutdown,
 };
 use cf_system_sdks::directory::{DirectoryClient, DirectoryGrpcClient};
 use toolkit_contract::runtime::config::InternalTokenProvider;
@@ -160,7 +161,8 @@ pub struct OopRunOptions {
     /// The composition's registration name does not change this key.
     pub config_gear_name: Option<String>,
 
-    /// Instance ID (defaults to a random UUID if None)
+    /// Instance ID. `None` takes the id the spawning host passed in
+    /// `TOOLKIT_INSTANCE_ID` (Profile 2), else a random UUID.
     pub instance_id: Option<Uuid>,
 
     /// Directory service gRPC endpoint (e.g., "<http://127.0.0.1:50051>")
@@ -336,6 +338,23 @@ pub fn oop_publication_config(opts: &OopRunOptions) -> Result<AppConfig> {
 /// The variable is present but not a valid rendered configuration.
 fn rendered_config_from_env() -> Result<Option<RenderedGearConfig>> {
     parse_rendered_config(std::env::var(TOOLKIT_MODULE_CONFIG_ENV).ok().as_deref())
+}
+
+/// The process's instance id: `explicit`, else the one the spawning backend
+/// passed in `TOOLKIT_INSTANCE_ID` (`from_env`; empty counts as absent), else
+/// a fresh random one. The backend deregisters a crashed child under it.
+///
+/// # Errors
+/// `from_env` is set but is not a UUID.
+fn resolve_instance_id(explicit: Option<Uuid>, from_env: Option<&str>) -> Result<Uuid> {
+    if let Some(id) = explicit {
+        return Ok(id);
+    }
+    match from_env.map(str::trim).filter(|raw| !raw.is_empty()) {
+        Some(raw) => Uuid::parse_str(raw)
+            .with_context(|| format!("{TOOLKIT_INSTANCE_ID_ENV} is set but is not a UUID: {raw}")),
+        None => Ok(Uuid::new_v4()),
+    }
 }
 
 fn parse_rendered_config(value: Option<&str>) -> Result<Option<RenderedGearConfig>> {
@@ -794,7 +813,10 @@ fn prepare(
     cancel: &CancellationToken,
     invocation: Invocation,
 ) -> Result<Option<Prepared>> {
-    let instance_id = opts.instance_id.unwrap_or_else(Uuid::new_v4);
+    let instance_id = resolve_instance_id(
+        opts.instance_id,
+        std::env::var(TOOLKIT_INSTANCE_ID_ENV).ok().as_deref(),
+    )?;
     let mut config = AppConfig::load_or_default(opts.config_path.as_ref())?;
     config.apply_cli_overrides(opts.verbose);
     let rendered_config = rendered_config_from_env()?;

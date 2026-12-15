@@ -63,8 +63,7 @@ fn config_cloning_works() {
 
     let cfg2 = cfg1.clone();
 
-    assert_eq!(cfg1.service_name, cfg2.service_name);
-    assert_eq!(cfg1.connect_timeout, cfg2.connect_timeout);
+    assert_eq!(cfg1, cfg2);
 }
 
 // Test that connect_with_stack properly applies timeouts configuration.
@@ -235,10 +234,15 @@ fn rpc_retry_config_from_grpc_config() {
     let retry_cfg = RpcRetryConfig::from(&grpc_cfg);
 
     // The two configs share one vocabulary, so `From` copies every field 1:1.
-    assert_eq!(retry_cfg.max_retries, 7);
-    assert_eq!(retry_cfg.backoff_base_ms, grpc_cfg.backoff_base_ms);
-    assert_eq!(retry_cfg.backoff_factor, grpc_cfg.backoff_factor);
-    assert_eq!(retry_cfg.max_backoff, grpc_cfg.max_backoff);
+    assert_eq!(
+        retry_cfg,
+        RpcRetryConfig {
+            max_retries: 7,
+            backoff_base_ms: grpc_cfg.backoff_base_ms,
+            backoff_factor: grpc_cfg.backoff_factor,
+            max_backoff: grpc_cfg.max_backoff,
+        }
+    );
 }
 
 #[test]
@@ -258,10 +262,15 @@ fn rpc_retry_config_builder() {
         .with_backoff_factor(1)
         .with_max_backoff(Duration::from_secs(2));
 
-    assert_eq!(cfg.max_retries, 5);
-    assert_eq!(cfg.backoff_base_ms, 50);
-    assert_eq!(cfg.backoff_factor, 1);
-    assert_eq!(cfg.max_backoff, Duration::from_secs(2));
+    assert_eq!(
+        cfg,
+        RpcRetryConfig {
+            max_retries: 5,
+            backoff_base_ms: 50,
+            backoff_factor: 1,
+            max_backoff: Duration::from_secs(2),
+        }
+    );
 }
 
 #[test]
@@ -269,8 +278,7 @@ fn rpc_retry_config_cloning() {
     let cfg1 = RpcRetryConfig::new(3);
     let cfg2 = cfg1.clone();
 
-    assert_eq!(cfg1.max_retries, cfg2.max_retries);
-    assert_eq!(cfg1.backoff_base_ms, cfg2.backoff_base_ms);
+    assert_eq!(cfg1, cfg2);
 }
 
 #[test]

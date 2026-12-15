@@ -6202,7 +6202,7 @@ mod tests {
         if let StreamEvent::Citations(data) = &citation_events[0] {
             assert_eq!(data.items.len(), 1);
             let cit = &data.items[0];
-            assert!(matches!(cit.source, CitationSource::Web));
+            assert_eq!(cit.source, CitationSource::Web);
             assert_eq!(cit.url.as_deref(), Some("https://example.com/page"));
             assert_eq!(cit.title, "Example Page");
         } else {

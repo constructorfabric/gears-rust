@@ -113,8 +113,8 @@ fn test_filter_hash_determinism() {
         .filter(ID.eq(user_id).and(AGE.gt(18)))
         .build();
 
-    // Filter hashes must be identical
-    assert_eq!(query1.filter_hash, query2.filter_hash);
+    // Identical queries (including filter hashes) must be equal
+    assert_eq!(query1, query2);
     assert!(query1.filter_hash.is_some());
 
     // Different filter produces different hash

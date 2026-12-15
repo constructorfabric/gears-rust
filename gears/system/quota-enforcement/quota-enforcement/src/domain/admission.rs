@@ -186,6 +186,15 @@ impl<'a> Gate<'a> {
         }
     }
 
+    /// The authenticated caller in PDP mode; trusted mode has none.
+    #[must_use]
+    pub fn caller_context(&self) -> Option<&'a SecurityContext> {
+        match &self.mode {
+            Mode::Pdp { ctx, .. } => Some(ctx),
+            Mode::Trusted { .. } => None,
+        }
+    }
+
     /// Whether this is the trusted mode of the resolver plugin path.
     #[must_use]
     pub const fn is_trusted(&self) -> bool {

@@ -1439,7 +1439,7 @@ fn extract_citations_file_citation() {
     };
     let citations = extract_citations(&response, "Hello");
     assert_eq!(citations.len(), 1);
-    assert!(matches!(citations[0].source, CitationSource::File));
+    assert_eq!(citations[0].source, CitationSource::File);
     assert_eq!(citations[0].title, "Report.pdf");
     assert_eq!(citations[0].attachment_id.as_deref(), Some("file-xyz"));
     assert_eq!(citations[0].snippet, "");
@@ -1468,12 +1468,12 @@ fn extract_citations_file_citation_from_real_json() {
     .unwrap();
     let citations = extract_citations(&response, "Revenue grew.");
     assert_eq!(citations.len(), 2);
-    assert!(matches!(citations[0].source, CitationSource::File));
+    assert_eq!(citations[0].source, CitationSource::File);
     assert_eq!(citations[0].title, "q3.pdf");
     assert_eq!(citations[0].attachment_id.as_deref(), Some("file-1"));
     assert_eq!(citations[0].snippet, "");
     assert!(citations[0].span.is_none());
-    assert!(matches!(citations[1].source, CitationSource::Web));
+    assert_eq!(citations[1].source, CitationSource::Web);
     assert_eq!(citations[1].snippet, "Revenue");
     let span = citations[1].span.unwrap();
     assert_eq!((span.start, span.end), (0, 7));
@@ -1534,7 +1534,7 @@ fn extract_citations_url_citation() {
     };
     let citations = extract_citations(&response, "");
     assert_eq!(citations.len(), 1);
-    assert!(matches!(citations[0].source, CitationSource::Web));
+    assert_eq!(citations[0].source, CitationSource::Web);
     assert_eq!(citations[0].url.as_deref(), Some("https://example.com"));
     assert_eq!(citations[0].title, "Example");
 }
@@ -2074,7 +2074,7 @@ async fn complete_response_success() {
     assert_eq!(result.usage.output_tokens, 50);
     assert_eq!(result.response_id, "resp-complete-1");
     assert_eq!(result.citations.len(), 1);
-    assert!(matches!(result.citations[0].source, CitationSource::File));
+    assert_eq!(result.citations[0].source, CitationSource::File);
 
     assert_eq!(gw.last_request_uri().unwrap(), "/azure-openai");
 }

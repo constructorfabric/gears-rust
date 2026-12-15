@@ -87,7 +87,9 @@ pub enum Capability {
 }
 
 /// Reason for an explicit deny from the PDP.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, utoipa::ToSchema)]
+#[derive(
+    Debug, PartialEq, Eq, Clone, Serialize, Deserialize, schemars::JsonSchema, utoipa::ToSchema,
+)]
 pub struct DenyReason {
     /// Machine-readable error code.
     pub error_code: String,
@@ -231,7 +233,17 @@ pub struct EvaluationRequestContext {
 ///
 /// Contains constraints (when `decision` is `true`) or deny reason
 /// (when `decision` is `false`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, utoipa::ToSchema)]
+#[derive(
+    Debug,
+    PartialEq,
+    Eq,
+    Clone,
+    Default,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+    utoipa::ToSchema,
+)]
 pub struct EvaluationResponseContext {
     /// Row-level constraints to apply when `decision` is `true`.
     /// On an allow decision, an empty outer list is accepted only when the
@@ -248,7 +260,9 @@ pub struct EvaluationResponseContext {
 ///
 /// The PDP returns a decision (allow/deny) and optionally a context
 /// containing constraints or deny reason.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, utoipa::ToSchema)]
+#[derive(
+    Debug, PartialEq, Eq, Clone, Serialize, Deserialize, schemars::JsonSchema, utoipa::ToSchema,
+)]
 pub struct EvaluationResponse {
     /// Whether access is granted.
     pub decision: bool,

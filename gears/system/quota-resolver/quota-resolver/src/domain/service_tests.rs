@@ -885,10 +885,7 @@ async fn the_quota_state_page_is_returned_unchanged() {
         .await
         .unwrap();
 
-    assert_eq!(
-        serde_json::to_value(&page).unwrap(),
-        serde_json::to_value(page_of_one()).unwrap()
-    );
+    assert_eq!(page, page_of_one());
 }
 
 #[tokio::test]

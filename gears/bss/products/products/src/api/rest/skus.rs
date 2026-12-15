@@ -20,7 +20,7 @@ use crate::{
         derived,
         error::DomainError,
         recognized::UsageTypeAnswer,
-        sku::{NewSku, SkuPatch, apply_patch, validate_new},
+        sku::{NewSku, SkuPatch, apply_patch, judge_leftover_meter, validate_new},
         validation::ValidationReport,
     },
     infra::storage::{
@@ -115,11 +115,15 @@ pub(crate) fn router(state: Arc<ApiState>, openapi: &dyn OpenApiRegistry) -> Rou
              invoice_line_template 2000, usage_type_ref 512. A usage_type_ref of the form \
              `products.derived/<code>@<n>` names one version of the tenant's derived usage type, \
              read from this gear's store; the usage-type catalog is never asked for it (P-D-232). \
+             A recurring or one-time SKU may name the unit it counts, such as `seat`: a price per \
+             unit needs it, and it is fixed once published (P-D-286). A blank unit is stored as \
+             none. \
              Refusals: 400 VALIDATION, or 400 FIELD_TOO_LONG on a text over its cap; 400 \
              USAGE_TYPE_UNRESOLVED for a GTS ref the configured catalog does not know; 400 \
              DERIVED_USAGE_TYPE_UNKNOWN for a derived ref the tenant does not hold, or one not in \
              that form; 400 DERIVED_UNIT_MISMATCH for a unit other than that version's output \
-             unit; 404 for a category the tenant does not hold; 409 SKU_CODE_TAKEN, SKU_NAME_TAKEN \
+             unit, and for any unit on a recurring or one-time SKU that names such a ref \
+             (P-D-286); 404 for a category the tenant does not hold; 409 SKU_CODE_TAKEN, SKU_NAME_TAKEN \
              or CATEGORY_RETIRED.",
         )
         .tag(TAG)
@@ -651,6 +655,16 @@ async fn update_sku_draft(
             .is_some_and(|reference| !derived::is_derived_ref(reference))
     {
         return Err(derived::usage_type_required().into());
+    }
+    // P-D-286: whichever of the type, the ref and the unit the patch moves.
+    judge_leftover_meter(
+        &mut report,
+        proposed.r#type,
+        proposed.usage_type_ref.as_deref(),
+        proposed.unit.as_deref(),
+    );
+    if !report.is_empty() {
+        return Err(DomainError::Validation(report).into());
     }
     // A derived ref is judged again when the unit it must match changes (P-D-232).
     let derived_unit_moved = proposed

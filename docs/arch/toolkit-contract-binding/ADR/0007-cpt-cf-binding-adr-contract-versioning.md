@@ -1,9 +1,11 @@
 ---
-status: proposed
+status: accepted
 date: 2026-08-06
 ---
 
 # Evolve Contracts Additively Within a Major Version; Use Parallel Traits for Breaking Changes
+
+> **Implementation:** version checks in `libs/toolkit-contract/src/ir/validation.rs` (`version_matches_base_path`) and `contract.rs` (`assert_grpc_package_major`); v1/v2 coexistence in `examples/toolkit/api-contracts` (`PaymentApiV2`); the `oasdiff` gate in `.github/workflows/api_contracts.yml`, which compares only `docs/api/api.json` (the example server's spec, from `make openapi`) and so does not cover the `api-contracts` example.
 
 **ID**: `cpt-cf-binding-adr-contract-versioning`
 
@@ -41,7 +43,9 @@ decision.
 * Breaking changes are **detected** in CI: `.github/workflows/api_contracts.yml`
   runs `oasdiff breaking` against the base-branch spec and blocks merge unless
   the PR carries the `breaking-api-acknowledged` label. Detection is not a
-  coexistence mechanism.
+  coexistence mechanism. The gate compares only `docs/api/api.json`, generated
+  from the example server by `make openapi`; routes that server does not mount,
+  such as the `api-contracts` example (`PaymentApiV2`), are not checked.
 * Route generation is **additive and composable**: each
   `register_<trait_snake>_routes(router, openapi, svc)` takes and returns an
   `axum::Router` with no global state, so several of them (plus hand-written
