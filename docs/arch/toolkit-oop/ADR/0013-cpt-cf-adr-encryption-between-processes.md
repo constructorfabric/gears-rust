@@ -216,7 +216,7 @@ Every inter-process hop and the setting that covers it. A hop without a setting 
 | Worker → DirectoryService (register, heartbeat, resolve) | gRPC | `grpc-hub.config.tls` in Flight Control | `tls.client` (endpoint from `TOOLKIT_DIRECTORY_ENDPOINT`) |
 | Edge → gear: reverse proxy and `/.well-known/openapi.json` fetch (`gears/system/api-gateway/src/gear.rs:1201`, `proxy.rs:57`) | REST | `oop_http.tls` | `tls.client` in Flight Control |
 | Worker → types-registry in Flight Control, including the GTS publication job (`libs/toolkit/src/gts_publication_deployment.rs`) | REST | `api-gateway.config.internal_tls` | `clients.*.tls` or the job's client tuning, default `tls.client` |
-| Worker → authn-resolver remote role in Flight Control (ADR-0012, `cpt-cf-adr-oop-worker-authn`, in flight) | REST | `api-gateway.config.internal_tls` | `clients.*.tls`, default `tls.client` |
+| Worker → authn-resolver remote role, where Flight Control hosts it (optional, PR #6448) | REST | `api-gateway.config.internal_tls` | `clients.*.tls`, default `tls.client` |
 | Worker → authz-resolver (`/evaluate`) | REST | `oop_http.tls` of the AuthZ plane process, or `api-gateway.config.internal_tls` where it is linked into Flight Control | `clients.*.tls`, default `tls.client` |
 | Worker → cluster (event-broker and every other cluster-sdk consumer: `RemoteClusterClient`, `gears/system/cluster/cluster-sdk/src/client/remote.rs`) | gRPC | `grpc-hub.config.tls` in the cluster process | `gears.cluster-sdk.clients.consumes.cluster.tls`, default `tls.client`. This client builds its own channel, plaintext only today; TLS-3 gives it the TLS connector and the mode checks for every address source (static, Kubernetes DNS, directory) |
 | Kubelet → probe listener | HTTP | `oop_http.probe_bind_addr`, plaintext, probes only | — |
@@ -234,9 +234,9 @@ cannot go on that listener: external clients and kubelet probes present no insta
 therefore gains an optional second listener, the internal listener (`internal_bind_addr`, `internal_advertise_uri`,
 `internal_tls`):
 
-* It serves only the routes that other processes call: the authn-resolver remote role (ADR-0012), authz-resolver when
-  it is linked into Flight Control, types-registry including GTS publication, and other platform-plane routes. No
-  edge route is mounted on it.
+* It serves only the routes that other processes call: the authn-resolver remote role when it is enabled there
+  (PR #6448), authz-resolver when it is linked into Flight Control, types-registry including GTS publication, and
+  other platform-plane routes. No edge route is mounted on it.
 * The split is made at composition. ToolKit's REST composition marks each route as edge or internal: the REST
   projections of contracts that Flight Control provides to other processes and the platform-plane routes are
   internal. Internal routes are mounted on the internal router.
@@ -253,7 +253,7 @@ therefore gains an optional second listener, the internal listener (`internal_bi
   (`apps/cf-gears-flight-control/deploy/helm/flight-control/values.yaml`, `probes`).
 
 This implements the SHOULD in [ADR-0006](0006-cpt-cf-adr-platform-plane-auth.md) to serve the platform plane on a
-listener separate from business endpoints, and the separate-listener follow-up named in ADR-0012.
+listener separate from business endpoints.
 
 The probe listener stays plaintext: a kubelet `httpGet` probe cannot present a client certificate. Today it also serves
 the OpenAPI documents (`build_probe_router` in `oop_serve.rs`). When `oop_http.tls` is set, the plaintext probe
@@ -611,8 +611,9 @@ Other documents to align: PRD §3.1 (multi-host "requires mTLS (P2)"), a propose
 - **Related**: [ADR-0007 (Edge Architecture)](0007-cpt-cf-adr-edge-architecture.md) — the edge listener and public
   TLS termination stay there; an external gateway that proxies directly to gear Services presents a client
   certificate under `required`.
-- **Related**: ADR-0012 (`cpt-cf-adr-oop-worker-authn`, in flight) — the authn-resolver remote role that workers call
-  on Flight Control's internal listener; this ADR provides the separate listener that ADR-0012 names as a follow-up.
+- **Related**: [ADR-0008 (Two-Plane Authentication)](0008-cpt-cf-adr-two-plane-auth.md), "Remote AuthN topology"
+  (added by PR #6448) — the optional authn-resolver remote role. Where Flight Control hosts it, workers call it on the
+  internal listener.
 - **Related**: [ADR-0009 (Instance-Addressable Discovery)](0009-cpt-cf-adr-instance-addressable-discovery.md) — SANs
   for per-instance endpoints.
 - **Related**: [ADR-0010 (Optional Service Discovery)](0010-cpt-cf-adr-optional-service-discovery.md) — explicit mode
