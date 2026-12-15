@@ -20,10 +20,7 @@ use crate::domain::Service;
 /// Static credstore plugin gear.
 ///
 /// Serves pre-configured secrets from YAML configuration for development and testing.
-#[toolkit::gear(
-    name = "static-credstore-plugin",
-    deps = [types_registry]
-)]
+#[toolkit::gear(name = "static-credstore-plugin")]
 pub struct StaticCredStorePlugin {
     service: OnceLock<Arc<Service>>,
 }

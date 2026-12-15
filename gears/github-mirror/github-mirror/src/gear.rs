@@ -44,9 +44,10 @@ type ConcreteService = Service;
 
 // This attribute is the one place the gear's name is written:
 // `service::GEAR_NAME` aliases the `MODULE_NAME` const it generates.
+#[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::gear(
     name = "github-mirror",
-    deps = [authz_resolver, credstore],
+    after = ["credstore"],
     capabilities = [rest, db, stateful]
 )]
 #[derive(Default)]
