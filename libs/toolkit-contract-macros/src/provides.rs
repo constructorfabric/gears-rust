@@ -7,7 +7,12 @@
 //!      `gears.<gear>.clients.provides.<contract_snake>`,
 //!   3. instantiates the local/REST/gRPC client per the wiring,
 //!   4. registers the resulting `Arc<dyn Trait>` in the
-//!      [`ClientHub`](toolkit::ClientHub).
+//!      [`ClientHub`](toolkit::ClientHub): the local client as a local
+//!      registration, a REST or gRPC client (`transport: rest | grpc`) as the
+//!      process-wide proxy of the contract (`ClientHub::register_provided_proxy`).
+//!      Consumers in the process then use that one client and build none of
+//!      their own, and `Local` keeps meaning in-process (contract-binding
+//!      ADR-0004, "Client entries").
 //!
 //! The struct itself is **not** modified — no fields added, no derives
 //! injected — so the attribute composes freely with `#[toolkit::gear]`
@@ -471,6 +476,7 @@ fn generate_one(attr: &ProvidedContract, item: &ItemStruct) -> SynResult<TokenSt
 
                 // (2) Read wiring config (or default to Local).
                 let __wiring = ::toolkit::wiring::read_wiring(ctx, #config_key)?;
+                let __remote = !::std::matches!(__wiring, ::toolkit_contract::wiring::ClientWiring::Local);
 
                 // (3) Build per-transport client.
                 let __client: ::std::sync::Arc<dyn #contract_path> = match __wiring {
@@ -479,8 +485,10 @@ fn generate_one(attr: &ProvidedContract, item: &ItemStruct) -> SynResult<TokenSt
                     #grpc_arm
                 };
 
-                // (4) Publish in ClientHub.
-                ctx.client_hub().register::<dyn #contract_path>(__client);
+                // (4) Publish: a remote client as the process-wide proxy every
+                // consumer here uses (ADR-0004, "Client entries").
+                let __hub = ctx.client_hub();
+                if __remote { __hub.register_provided_proxy::<dyn #contract_path>(__client) } else { __hub.register::<dyn #contract_path>(__client) }
                 Ok(())
             }
         }

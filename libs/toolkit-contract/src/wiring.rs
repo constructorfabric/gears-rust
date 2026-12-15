@@ -179,28 +179,95 @@ pub enum ClientWiring {
     /// In-process. The provider gear's local factory is invoked.
     #[default]
     Local,
-    /// Generated REST client points at `endpoint`.
+    /// Generated REST client points at `endpoint`, an absolute URI.
     Rest {
+        #[serde(deserialize_with = "deserialize_endpoint")]
         endpoint: String,
         #[serde(default, flatten)]
         tuning: ClientTuning,
     },
-    /// Generated gRPC client connects to `endpoint`.
+    /// Generated gRPC client connects to `endpoint`, an absolute URI.
     Grpc {
+        #[serde(deserialize_with = "deserialize_endpoint")]
         endpoint: String,
         #[serde(default, flatten)]
         tuning: ClientTuning,
     },
 }
 
+/// Transport of a consumer's remote client: the value of
+/// `clients.consumes.<dep>.transport` (contract-binding ADR-0004, "Client
+/// entries").
+///
+/// Picks among the transports `#[toolkit::consumes(transports = [...])]`
+/// compiled in. There is no `local`: a provider in the process is used when it
+/// is there, whatever the entry says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoteTransport {
+    /// The contract's `<Contract>RestResolvingClient`, resolved by gear name.
+    Rest,
+    /// The contract's `<Contract>GrpcResolvingClient`, resolved by gRPC
+    /// service name.
+    Grpc,
+}
+
+impl RemoteTransport {
+    /// Every value, in the order config errors list them.
+    pub const ALL: &'static [Self] = &[Self::Rest, Self::Grpc];
+
+    /// The config spelling: `rest` or `grpc`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rest => "rest",
+            Self::Grpc => "grpc",
+        }
+    }
+
+    /// The value spelled `s` in config, if any.
+    #[must_use]
+    pub fn from_config(s: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|t| t.as_str() == s)
+    }
+}
+
+impl std::fmt::Display for RemoteTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Whether `s` is an absolute URI (scheme + authority) — the shape a usable
-/// static endpoint override must have. A bare host, relative path or empty string
+/// static endpoint must have. A bare host, relative path or empty string
 /// would otherwise be marked resolved with no probe (`/readyz` 200 while every
-/// call fails). Enforced at parse time by [`ConsumerWiring`]'s `endpoint` deserializer.
+/// call fails). Enforced at parse time for [`ConsumerWiring`]'s `endpoint` and
+/// `grpc_endpoint` and for the `endpoint` of [`ClientWiring::Rest`] and
+/// [`ClientWiring::Grpc`], whose process-wide client consumers treat as
+/// resolved at wiring time.
 #[must_use]
-fn is_absolute_endpoint(s: &str) -> bool {
+pub fn is_absolute_endpoint(s: &str) -> bool {
     s.parse::<http::Uri>()
         .is_ok_and(|uri| uri.scheme().is_some() && uri.authority().is_some())
+}
+
+/// The message for an endpoint that is not an absolute URI.
+#[must_use]
+pub fn not_absolute_message(endpoint: &str) -> String {
+    format!("`{endpoint}` is not an absolute URI (needs scheme + host, e.g. `http://host:port`)")
+}
+
+/// `deserialize_with` for the `endpoint` of [`ClientWiring::Rest`] and
+/// [`ClientWiring::Grpc`]: rejects a value that is not an absolute URI.
+fn deserialize_endpoint<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let endpoint = String::deserialize(deserializer)?;
+    if !is_absolute_endpoint(&endpoint) {
+        return Err(serde::de::Error::custom(not_absolute_message(&endpoint)));
+    }
+    Ok(endpoint)
 }
 
 /// `deserialize_with` for [`ConsumerWiring::endpoint`]: keeps the field a plain
@@ -214,9 +281,7 @@ where
     if let Some(ref s) = endpoint
         && !is_absolute_endpoint(s)
     {
-        return Err(serde::de::Error::custom(format!(
-            "`{s}` is not an absolute URI (needs scheme + host, e.g. `http://host:port`)"
-        )));
+        return Err(serde::de::Error::custom(not_absolute_message(s)));
     }
     Ok(endpoint)
 }
@@ -226,8 +291,8 @@ where
 /// merged under it) by the runtime's proxy-wiring phase and applied to the
 /// directory-resolving client that `#[toolkit::consumes]` registers.
 ///
-/// An object with an optional `endpoint` (omit to keep discovery) plus a
-/// flattened [`ClientTuning`]:
+/// An object with an optional `transport`, an optional `endpoint` (omit to
+/// keep discovery) plus a flattened [`ClientTuning`]:
 ///
 /// ```yaml
 /// clients:
@@ -235,16 +300,20 @@ where
 ///     api-contracts:
 ///       timeout: "5s"
 ///       max_concurrent_requests: 256
-///       # endpoint: "http://..."        # optional; omit to keep discovery
-///       # grpc_endpoint: "http://..."   # optional; for gRPC clients of this dep
+///       # transport: grpc               # optional; one of the transports compiled in
+///       # endpoint: "http://..."        # optional; address of the transport in use
+///       # grpc_endpoint: "http://..."   # deprecated; for a gear on both transports
 ///       # options: { ... }              # optional; schema owned by the contract's SDK
 /// ```
 ///
-/// Unlike [`ClientWiring`] there is **no** `transport` tag: the transport is
-/// chosen in code (`#[toolkit::consumes(.., transport = grpc)]`). A gRPC client
-/// uses `grpc_endpoint` when set, else `endpoint`; it ignores the REST-only
-/// pool and concurrency knobs and `stream_reconnect` (see
-/// [`ClientTuning::grpc_ignored_knobs`]).
+/// `transport` picks among the transports the code compiled in
+/// (`#[toolkit::consumes(.., transports = [rest, grpc])]`); without it the
+/// code's `transport =` applies. A transport no contract of the dependency
+/// compiled in is a boot error. Unlike [`ClientWiring`] it is not a tag: the
+/// entry is the same object for either value, and a co-located provider still
+/// wins. A gRPC client uses `grpc_endpoint` when set, else `endpoint`; it
+/// ignores the REST-only pool and concurrency knobs and `stream_reconnect`
+/// (see [`ClientTuning::grpc_ignored_knobs`]).
 ///
 /// Must be an object; a bare `<dep>: "http://host"` string (the old shape) is
 /// rejected at parse time — use the `endpoint` field.
@@ -257,13 +326,22 @@ pub struct ConsumerWiring {
     /// Static-endpoint override (ADR-0004 dev/test escape hatch): when set, the
     /// dep is wired to this fixed endpoint instead of being discovered. Rejected
     /// at parse time unless it is an absolute URI (see [`is_absolute_endpoint`]).
+    ///
+    /// The address of the transport in use: REST lookups get it, and so do
+    /// gRPC lookups when `grpc_endpoint` is not set.
     #[serde(default, deserialize_with = "deserialize_optional_endpoint")]
     pub endpoint: Option<String>,
-    /// Static-endpoint override for gRPC clients of this dep, when they must
-    /// not use `endpoint` (a gear that consumes the dep over both REST and
-    /// gRPC). Validated like `endpoint`.
+    /// Static-endpoint override for gRPC clients of this dep. Deprecated: only
+    /// a gear that consumes the dep over both REST and gRPC at once needs it,
+    /// next to `endpoint` for REST; otherwise `endpoint` is the address of the
+    /// transport in use. When set it still wins for gRPC. Validated like
+    /// `endpoint`.
     #[serde(default, deserialize_with = "deserialize_optional_endpoint")]
     pub grpc_endpoint: Option<String>,
+    /// Transport of the client (`rest` or `grpc`), among those the code
+    /// compiled in; `None` keeps the code's default.
+    #[serde(default)]
+    pub transport: Option<RemoteTransport>,
     /// Client options (`clients.consumes.<dep>.options`): owned by the SDK of
     /// the consumed contract, which parses and validates them
     /// (`runtime::client_options::ConsumedClient`, feature `runtime-client`).
@@ -425,6 +503,63 @@ mod tests {
                 .expect("omitted endpoint keeps discovery");
         assert_eq!(no_endpoint.endpoint, None);
         assert_eq!(no_endpoint.tuning.max_concurrent_requests, Some(1));
+    }
+
+    /// A provided REST or gRPC client needs an absolute `endpoint`: its
+    /// consumers treat it as resolved at wiring time.
+    #[test]
+    fn client_wiring_validates_endpoint_on_deserialize() {
+        for transport in ["rest", "grpc"] {
+            let ok: ClientWiring = serde_json::from_value(serde_json::json!({
+                "transport": transport,
+                "endpoint": "http://payments:8080",
+                "timeout": "1s"
+            }))
+            .expect(transport);
+            assert!(!matches!(ok, ClientWiring::Local), "{transport}");
+            for bad in ["", "x", "payments:8080", "/path"] {
+                let err = serde_json::from_value::<ClientWiring>(serde_json::json!({
+                    "transport": transport,
+                    "endpoint": bad
+                }))
+                .expect_err(bad)
+                .to_string();
+                assert!(
+                    err.contains("is not an absolute URI"),
+                    "{transport} {bad}: {err}"
+                );
+            }
+        }
+    }
+
+    /// `transport` takes `rest` or `grpc`; anything else, `local` included,
+    /// does not parse, and an entry without it keeps the code's default.
+    #[test]
+    fn consumer_wiring_parses_transport() {
+        for (value, expected) in [
+            ("rest", RemoteTransport::Rest),
+            ("grpc", RemoteTransport::Grpc),
+        ] {
+            let wiring: ConsumerWiring = serde_json::from_value(serde_json::json!({
+                "transport": value,
+                "timeout": "1s"
+            }))
+            .expect(value);
+            assert_eq!(wiring.transport, Some(expected));
+            assert_eq!(expected.as_str(), value);
+            assert_eq!(RemoteTransport::from_config(value), Some(expected));
+        }
+        for bad in ["local", "REST", "soap"] {
+            assert!(
+                serde_json::from_value::<ConsumerWiring>(serde_json::json!({ "transport": bad }))
+                    .is_err(),
+                "{bad}"
+            );
+            assert_eq!(RemoteTransport::from_config(bad), None);
+        }
+        let none: ConsumerWiring =
+            serde_json::from_value(serde_json::json!({ "timeout": "1s" })).expect("no transport");
+        assert_eq!(none.transport, None);
     }
 
     /// `options` is kept as an unparsed block next to the flattened tuning; it

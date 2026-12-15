@@ -26,6 +26,7 @@ pub use toolkit_contract::runtime::client_options::{
     Binding, ClientOptions, ClientOptionsError, ConsumedClient, NoClientOptions,
 };
 pub use toolkit_contract::runtime::resolving::{EndpointResolver, ResolveError, ResolveTarget};
+pub use toolkit_contract::wiring::RemoteTransport;
 
 /// Adapts the service [`DirectoryClient`] into the contract-layer
 /// [`EndpointResolver`] consumed by `DirectoryResolvingClient`.
@@ -274,6 +275,13 @@ pub enum WireOutcome {
         /// Fully qualified gRPC service name (`package.Service`).
         service: &'static str,
     },
+    /// The provider gear is in the process and set
+    /// `clients.provides.<contract>.transport`, which registered one
+    /// process-wide remote client for the contract
+    /// ([`ClientHub::register_provided_proxy`]). The consumer uses it and built
+    /// no client of its own. That client has the static `endpoint` of the
+    /// provider's entry, so readiness does not wait for discovery.
+    Provided,
 }
 
 /// A consumer→provider contract wiring, registered by `#[toolkit::consumes]`
@@ -299,7 +307,9 @@ pub enum WireOutcome {
 /// generated body). It must:
 ///   1. short-circuit returning [`WireOutcome::Local`] if a compile-time (local)
 ///      impl is already registered (`hub.try_get_local::<dyn Trait>().is_some()`),
-///      so in-process providers win;
+///      so in-process providers win, and [`WireOutcome::Provided`] if the
+///      provider registered a process-wide client through `clients.provides`
+///      ([`ClientHub::has_provided_proxy`]);
 ///   2. otherwise register a directory-resolving client under the contract
 ///      trait via [`ClientHub::register_remote_proxy`] (using the supplied
 ///      [`EndpointResolver`]) and return [`WireOutcome::Remote`] for REST or
@@ -386,6 +396,15 @@ pub struct WireInput {
     /// the dependency read: no `#[toolkit::consumes]` of it, or only clients
     /// without options.
     pub options_read: Arc<std::sync::atomic::AtomicBool>,
+    /// The entry's `transport` (`clients.consumes.<dep>.transport`); `None`
+    /// keeps the code's default. Read it through [`Self::select_transport`],
+    /// which also reports whether the wire fn compiled it in.
+    pub transport: Option<RemoteTransport>,
+    /// Set by [`Self::select_transport`] when [`Self::transport`] is among the
+    /// transports the wire fn compiled in. After start-up wiring the runtime
+    /// fails for an entry whose `transport` no registration of the dependency
+    /// compiled in (contract-binding ADR-0004, "Client entries").
+    pub transport_compiled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl WireInput {
@@ -401,6 +420,47 @@ impl WireInput {
             options: None,
             config_path: None,
             options_read: Arc::default(),
+            transport: None,
+            transport_compiled: Arc::default(),
+        }
+    }
+
+    /// Set the entry's transport.
+    #[must_use]
+    pub fn with_transport(mut self, transport: RemoteTransport) -> Self {
+        self.transport = Some(transport);
+        self
+    }
+
+    /// The transport a wire fn that compiled in `compiled` builds its client
+    /// over: the entry's [`Self::transport`] when it is among them, else
+    /// `default` (the code's `transport =`, itself one of `compiled`).
+    ///
+    /// Call it for either binding, before the local short-circuit: it records
+    /// in [`Self::transport_compiled`] that the entry's transport is compiled
+    /// in. A contract that compiled in one transport keeps it when the entry
+    /// asks for another; the entry then applies to the dependency's other
+    /// contracts, and start-up fails only when none of them compiled it in.
+    #[must_use]
+    pub fn select_transport(
+        &self,
+        compiled: &[RemoteTransport],
+        default: RemoteTransport,
+    ) -> RemoteTransport {
+        self.report_compiled(compiled);
+        match self.transport {
+            Some(wanted) if compiled.contains(&wanted) => wanted,
+            _ => default,
+        }
+    }
+
+    /// Record, for the start-up check of the entry's [`Self::transport`],
+    /// that the wire fn compiled in `compiled`, without picking one: for a
+    /// hand-written wire fn whose client has one fixed transport.
+    pub fn report_compiled(&self, compiled: &[RemoteTransport]) {
+        if self.transport.is_some_and(|t| compiled.contains(&t)) {
+            self.transport_compiled
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -425,6 +485,7 @@ impl std::fmt::Debug for WireInput {
             .field("tuning", &self.tuning)
             .field("options", &self.options)
             .field("config_path", &self.config_path)
+            .field("transport", &self.transport)
             .finish_non_exhaustive()
     }
 }
@@ -832,5 +893,45 @@ mod tests {
             resolver.resolve_endpoint("never-registered").await.unwrap(),
             None
         );
+    }
+
+    /// The entry's transport wins among the compiled ones and is reported as
+    /// compiled in; a transport not compiled in, or none, keeps the default
+    /// and reports nothing.
+    #[test]
+    fn select_transport_picks_among_the_compiled_transports() {
+        use std::sync::atomic::Ordering;
+        let input = |t: Option<RemoteTransport>| {
+            let input = WireInput::new(
+                Arc::new(NullEndpointResolver),
+                toolkit_contract::wiring::ClientTuning::default(),
+            );
+            match t {
+                Some(t) => input.with_transport(t),
+                None => input,
+            }
+        };
+        let both = [RemoteTransport::Rest, RemoteTransport::Grpc];
+
+        let grpc = input(Some(RemoteTransport::Grpc));
+        assert_eq!(
+            grpc.select_transport(&both, RemoteTransport::Rest),
+            RemoteTransport::Grpc
+        );
+        assert!(grpc.transport_compiled.load(Ordering::Relaxed));
+
+        let rest_only = input(Some(RemoteTransport::Grpc));
+        assert_eq!(
+            rest_only.select_transport(&[RemoteTransport::Rest], RemoteTransport::Rest),
+            RemoteTransport::Rest
+        );
+        assert!(!rest_only.transport_compiled.load(Ordering::Relaxed));
+
+        let unset = input(None);
+        assert_eq!(
+            unset.select_transport(&both, RemoteTransport::Grpc),
+            RemoteTransport::Grpc
+        );
+        assert!(!unset.transport_compiled.load(Ordering::Relaxed));
     }
 }

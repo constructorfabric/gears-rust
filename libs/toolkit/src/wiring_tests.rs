@@ -57,7 +57,7 @@ fn missing_clients_section_yields_local() {
 fn missing_contract_key_yields_local() {
     let ctx = ctx_with(
         "payments",
-        json!({ "clients": { "provides": { "other_api": { "transport": "rest", "endpoint": "x" } } } }),
+        json!({ "clients": { "provides": { "other_api": { "transport": "rest", "endpoint": "http://other:8080" } } } }),
     );
     let w = read_wiring(&ctx, "payment_api").expect("default");
     assert!(matches!(w, ClientWiring::Local));
@@ -85,6 +85,29 @@ fn rest_wiring_parses() {
     };
     assert_eq!(endpoint, "https://payments.example");
     assert_eq!(tuning.timeout, Some(std::time::Duration::from_secs(3)));
+}
+
+/// A remote `provides` entry needs an absolute `endpoint`; the error names
+/// the key.
+#[test]
+fn a_non_absolute_provided_endpoint_is_rejected_with_its_path() {
+    for transport in ["rest", "grpc"] {
+        for bad in ["x", "", "payments:8080"] {
+            let ctx = ctx_with(
+                "payments",
+                json!({ "clients": { "provides": { "payment_api": {
+                    "transport": transport,
+                    "endpoint": bad
+                } } } }),
+            );
+            let msg = format!("{:#}", read_wiring(&ctx, "payment_api").expect_err(bad));
+            assert!(
+                msg.starts_with("gears.payments.clients.provides.payment_api.endpoint: "),
+                "{transport} {bad}: {msg}"
+            );
+            assert!(msg.contains("is not an absolute URI"), "{msg}");
+        }
+    }
 }
 
 #[test]

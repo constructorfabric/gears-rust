@@ -78,7 +78,9 @@ use std::sync::Arc;
 
 use toolkit::DirectoryClient;
 use toolkit::client_hub::ClientHub;
-use toolkit::discovery::{ConsumerRegistration, EndpointResolver, WireInput, WireOutcome};
+use toolkit::discovery::{
+    ConsumerRegistration, EndpointResolver, RemoteTransport, WireInput, WireOutcome,
+};
 use toolkit_contract::runtime::config::InternalTokenProvider;
 
 use crate::client::ClusterClient;
@@ -287,6 +289,9 @@ fn register_built(hub: &ClientHub, client: RemoteClusterClient) {
 // interceptor when a provider is configured. An existing client keeps its
 // credential setup.
 fn wire(hub: &ClientHub, input: WireInput) -> toolkit::Result<WireOutcome> {
+    // The cluster client is gRPC only: an entry's `transport: grpc` is
+    // compiled in, `rest` is a boot error (contract-binding ADR-0004).
+    input.report_compiled(&[RemoteTransport::Grpc]);
     // Cluster registers its local client in init; the host wires this
     // registration right after cluster's init when cluster is in the process.
     if hub.try_get_local::<dyn ClusterClient>().is_some() {

@@ -5,7 +5,7 @@ date: 2026-06-02
 
 # Discovery-Driven Consumer Wiring via `#[toolkit::consumes]`
 
-> **Implementation:** `libs/toolkit-contract-macros/src/consumes.rs` (`#[toolkit::consumes]`) and the proxy-wiring phase in `libs/toolkit/src/runtime/host_runtime.rs`; used by gears such as `settings-service`. Of the [amendment of 2026-12-13](#amendment-2026-12-13-start-up-order-linking-and-client-entries), the start-up order (`libs/toolkit/src/registry.rs`, #6285 step 2a) and wiring before each gear's `init` with the `WireInput` argument of `WireFn` (`wiring_plan` in `libs/toolkit/src/runtime/host_runtime.rs`, #6285 step 2b) are implemented, and so is the `options` key of the client entries (`toolkit_contract::runtime::client_options`, #6106); the end of forced linking and the `transport` key and `clients.provides` change of the client entries are not yet (#6285, #5752).
+> **Implementation:** `libs/toolkit-contract-macros/src/consumes.rs` (`#[toolkit::consumes]`) and the proxy-wiring phase in `libs/toolkit/src/runtime/host_runtime.rs`; used by gears such as `settings-service`. Of the [amendment of 2026-12-13](#amendment-2026-12-13-start-up-order-linking-and-client-entries), the start-up order (`libs/toolkit/src/registry.rs`, #6285 step 2a) and wiring before each gear's `init` with the `WireInput` argument of `WireFn` (`wiring_plan` in `libs/toolkit/src/runtime/host_runtime.rs`, #6285 step 2b) are implemented, and so are the `options` key of the client entries (`toolkit_contract::runtime::client_options`, #6106) and their `transport` key with `#[toolkit::consumes(transports = [...])]` and the `clients.provides` change (`toolkit_contract::wiring::RemoteTransport`, `WireInput::select_transport`, `ClientHub::register_provided_proxy`, `WireOutcome::Provided`, `check_client_transports` in `libs/toolkit/src/runtime/host_runtime.rs`, #5752); the end of forced linking is not yet (#6285).
 
 **ID**: `cpt-cf-binding-adr-consumer-wiring`
 
@@ -127,8 +127,8 @@ projection named `<Contract>Grpc`), resolved by its gRPC service name. The SDK m
 `rest-client` or `grpc-client` respectively and re-export the resolving client next to the base
 trait; `resolving_client = path` overrides the path.
 
-> **Amended 2026-12-13:** the transport will become selectable in config, with the code giving the
-> compiled-in transports and the default; see
+> **Amended 2026-12-13:** the transport is selectable in config, with the code giving the
+> compiled-in transports (`transports = [rest, grpc]`) and the default (implemented, #5752); see
 > [Client entries](#client-entries-in-clientsconsumes-and-clientsprovides).
 
 ### What the macro generates
@@ -196,8 +196,9 @@ struct. The wire fn also refuses it at boot, but only on the remote path: with a
 provider both declarations resolve to the local impl.
 
 > **Amended 2026-12-13:** when the provider is in the process and sets
-> `clients.provides.<contract>.transport`, consumers will build no proxy of their own and get the
-> process-wide one; see [Client entries](#client-entries-in-clientsconsumes-and-clientsprovides).
+> `clients.provides.<contract>.transport`, consumers build no proxy of their own and get the
+> process-wide one (implemented, #5752, `WireOutcome::Provided`); see
+> [Client entries](#client-entries-in-clientsconsumes-and-clientsprovides).
 
 **The short-circuit must use `try_get_local`, not `try_get`.** Proxies are stored apart from
 local registrations, and `try_get_local` sees only the latter. `try_get` also returns a
@@ -404,7 +405,7 @@ the phase warns when they are set for it.
 
 > **Amended 2026-12-13:** `ConsumerWiring` gains optional `transport` and `options` keys; see
 > [Client entries](#client-entries-in-clientsconsumes-and-clientsprovides). `options` is implemented
-> (#6106), `transport` is not yet (#5752).
+> (#6106), and so is `transport` (#5752).
 
 The circuit breaker is on by default for every client wired here, REST and gRPC; `circuit_breaker:
 { enabled: false }` turns it off for the dep (`cpt-cf-binding-adr-client-circuit-breaker`).
@@ -436,8 +437,8 @@ A gear that consumes one dep over **both** REST and gRPC with only `endpoint` se
 the error asks for `grpc_endpoint`.
 
 > **Amended 2026-12-13:** this rule stays for a gear that consumes the dep over both transports at
-> once. Otherwise `endpoint` is the address of the transport in use, and `grpc_endpoint` becomes
-> deprecated; see [Client entries](#client-entries-in-clientsconsumes-and-clientsprovides).
+> once. Otherwise `endpoint` is the address of the transport in use, and `grpc_endpoint` is
+> deprecated (implemented, #5752); see [Client entries](#client-entries-in-clientsconsumes-and-clientsprovides).
 
 The `<owner>` segment is `ConsumerRegistration::owner_gear`. `#[toolkit::consumes]` takes it from
 `name = "..."` of a `#[toolkit::gear]` written below it on the same struct; otherwise it uses the
@@ -562,7 +563,8 @@ unit tests and manual integration setups.
   transport; an unknown transport is a compile error.
 * Runtime tests (`host_runtime.rs`): a gRPC dep resolves only when its service is published (a REST
   endpoint of the gear does not count); a dep consumed over both transports waits for both;
-  `grpc_endpoint` pins only the gRPC client; one `endpoint` for both transports is a boot error.
+  `grpc_endpoint` pins only the gRPC client; one `endpoint` for both transports is a boot error,
+  also when the two transports are wired in different batches (`host_runtime_transport_tests.rs`).
 * Integration tests (`api-contracts`): `grpc_consumer_runtime.rs` runs a gRPC consumer through the
   `HostRuntime` phases against a provider published by a gRPC hub; `grpc_resolving.rs` covers
   eventual readiness, a provider that moved, the breaker, per-major routing and `Unimplemented`.
@@ -664,11 +666,11 @@ Document the current pattern; require authors to configure static endpoints.
 and the ratchet of [migration of `deps`](#migration-of-deps) steps 1–2 are implemented (#6285 step
 2a; `tools/scripts/check_deps_ratchet.py`), and so are
 [wiring before each gear's `init`](#wiring-before-each-gears-init) and the `WireFn` input struct
-(#6285 step 2b), and so is the `options` key of
-[client entries](#client-entries-in-clientsconsumes-and-clientsprovides) (#6106); the `deps`
-re-export and the rest of the migration are the rest of #6285; the `transport` key and the
-`clients.provides` change are #5752. Until they land, the sections above describe the runtime;
-each passage this amendment reverses carries a pointer here.
+(#6285 step 2b), and so are the `options` key (#6106) and the `transport` key and the
+`clients.provides` change (#5752) of
+[client entries](#client-entries-in-clientsconsumes-and-clientsprovides); the `deps`
+re-export and the rest of the migration are the rest of #6285. Until they land, the sections above
+describe the runtime; each passage this amendment reverses carries a pointer here.
 
 ### Why
 
@@ -829,6 +831,27 @@ gears:
   A gear that consumes contracts of one dep over different transports (per-contract
   `transport =` in code) keeps that split; the entry-level key then applies only to contracts that
   compile more than one transport.
+  *As implemented in #5752:* the key takes `rest` or `grpc` (`toolkit_contract::wiring::RemoteTransport`);
+  any other value, `local` included, is a boot error naming `…clients.consumes.<dep>.transport`. With no
+  `transports`, only `transport` is compiled in; `transport` (default `rest`) must be listed, and
+  `resolving_client` takes one transport (compile errors). The wire fn calls
+  `WireInput::select_transport(compiled, default)` before its local short-circuit: the entry's value
+  when compiled in, else the code's default, and a flag when compiled in. After every registration is
+  wired, the runtime fails (`check_client_transports`) for an entry whose `transport` no registration
+  of the (gear, dependency) pair compiled in, also when a co-located provider won. A contract compiled
+  for one transport keeps it when the entry asks for another, so the error comes only when no contract
+  of the pair compiled the value in. An entry `transport` of a dependency the gear wires no
+  registration of has no effect: the runtime logs a `warn!` naming its config path, once per entry,
+  after the last start-up wiring. What wiring shows about a pair is accumulated over every wiring
+  batch of start-up (`check_client_entries` in `libs/toolkit/src/runtime/host_runtime.rs`): one pair
+  can be wired in several, such as an application gear's clients of a system provider after the
+  system group and its GTS publication before its `init`.
+  **Duty of a hand-written wire fn:** call `WireInput::report_compiled(&[...])` with its fixed
+  transport (or `select_transport` if it picks), before any early return, the local short-circuit
+  included. A wire fn that omits it never reports its transport compiled in, so an entry `transport`
+  for its dependency fails start-up as "not compiled in" unless another registration of the pair
+  reports it; without an entry `transport` nothing changes. In this repository the GTS-publication
+  registry clients report `rest` and cluster-sdk reports `grpc`.
 * `options` is always passed to the SDK together with the binding kind, local or remote. The SDK
   parses it and decides whether it applies to a local binding, for example by wrapping the local
   client per consumer (`wrap_local`, proposed in the
@@ -843,8 +866,7 @@ gears:
   tell another SDK's option from a typo. Validation is the job of the SDK that owns a schema; the
   Types Registry SDK is the first (`options.cache`). `wrap_local` is not implemented: a local
   binding gets the shared client already registered for the contract (the co-located provider's
-  local client, or any other `ClientHub::register` registration, such as a remote
-  `clients.provides` wiring), and an SDK whose options would matter there validates them and warns
+  local client, or any other `ClientHub::register` registration), and an SDK whose options would matter there validates them and warns
   that they are not applied. A per-consumer local slot in `ClientHub`, which `wrap_local` needs,
   is a follow-up. When the owner is not a registered gear, every consumer shares one
   process-wide proxy: the first builds it, and a later consumer's non-empty `options` are logged
@@ -857,6 +879,11 @@ gears:
   in config. Only a gear that consumes the dep over both transports at once (per-contract
   `transport =` in code) needs the pair: `endpoint` for REST and `grpc_endpoint` for gRPC, and
   `endpoint` alone stays a boot error (the both-transports check in the same file).
+  *As implemented in #5752:* the `warn!` fires once per entry, after the last start-up wiring, when
+  both keys are set, except when the gear wired the dependency over both REST and gRPC, in any
+  wiring batches, which needs the pair. The both-transports check also counts every batch, and fails
+  in the batch that wires the second transport. `grpc_endpoint` alone, or with a picked
+  `transport: rest`, is accepted without a warning or an error, as before.
 * Every entry, its transport knobs and its `options` are parsed and validated at boot, also when a
   co-located provider wins, so a typo fails in a single-process run. Errors name the consuming gear,
   the dependency and the full config path. Existing entries stay valid.
@@ -871,9 +898,9 @@ gears:
   has no options accepts it unread.
 * `clients.provides.<contract>.transport` registers a process-wide remote proxy, as
   `ClientRegistration::remote` does (`libs/toolkit/src/runtime/runner.rs`), instead of a local
-  registration. Today it registers the client in the shared local map, so every consumer's
-  wire fn reports `WireOutcome::Local` although the provider is remote.
-  After the change `Local` means in-process, and these consumers report `WireOutcome::Provided`.
+  registration. Before #5752 it registered the client in the shared local map, so every consumer's
+  wire fn reported `WireOutcome::Local` although the provider is remote.
+  Now `Local` means in-process, and these consumers report `WireOutcome::Provided`.
   Readiness still does not probe the remote provider, as it does not probe a consumer's static
   `endpoint`; whether to probe static addresses is left open.
 
@@ -889,9 +916,22 @@ The first row supersedes step 4 of the plan in the #6106 comments, where per-con
 one process-wide proxy per contract gives one circuit breaker and one connection pool, and no
 consumer can silently bypass the provider-side choice.
 
-Until #5752 changes `clients.provides`, the first row behaves like the second: the provider's
-client is registered in the shared local map, so the consumer's wire fn passes its `options` as
-local.
+*As implemented in #5752:* `#[toolkit::provides]` registers a REST or gRPC client with
+`ClientHub::register_provided_proxy` (process-wide, whichever view registers it, and marked as
+provided) and the local client with `register`, as before. The consumer's wire fn, and the
+GTS-publication wire fn, check `has_provided_proxy` right after the local short-circuit and return
+`WireOutcome::Provided`, building nothing. A plain process-wide proxy (`ClientRegistration::remote`
+from a composition) is not "provided" and keeps its former treatment. In the first two rows the
+`warn!` fires once per entry, whichever wiring batches wire its contracts, and names the keys the entry sets itself that have no effect:
+`transport`, `endpoint`, `grpc_endpoint`, tuning knobs such as `timeout` and `require_tls`, and a
+non-empty `options` block; keys inherited from `clients.defaults` are not reported.
+
+**Amended 2026-12-14 (#5752): readiness of the first row.** A `WireOutcome::Provided` dependency is resolved at
+wiring time, exactly like a consumer's static `endpoint`: the provided client always has the static
+`endpoint` of its `clients.provides.<contract>` entry, and no directory lookup could change where it
+goes. To make that safe, the `endpoint` of a `rest` or `grpc` provides entry is validated as an
+absolute URI (scheme and host) at boot, like a consumer's `endpoint`; anything else is a boot error
+naming `gears.<gear>.clients.provides.<contract>.endpoint`. Probing static addresses is left open.
 
 ### Consequences of the amendment
 
@@ -912,3 +952,17 @@ local.
   a remote one; readiness with per-gear wiring batches; `make e2e-oop` and `make test-event-broker-cutover`.
 * Per binary: a snapshot of its registered gears.
 * At the end: no `deps = [` left in the repository apart from the compile-fail test.
+* Client entry `transport` (#5752): config tests for each value, an unknown value and its path
+  (`clients_config_tests.rs`); macro tests for `transports = [...]` and its compile errors
+  (`consumes.rs`, trybuild `consumes_transports*`); runtime tests for the pick and its readiness, two
+  consumers of one provider on different transports, `endpoint` for a picked gRPC client, a transport
+  not compiled in failing start-up, the per-pair rule, a local provider winning over an explicit
+  transport, the no-effect warning for the entry's own keys, independent tuning of two consumers,
+  consumers of a `clients.provides` client (also a provider gear and its consumer through the full
+  start-up, and an invalid provides `endpoint` failing it), and the `grpc_endpoint` deprecation and
+  its exception (`host_runtime_transport_tests.rs`); provides `endpoint` validation
+  (`wiring.rs`, `wiring_tests.rs`); the GTS-publication wire fn using a provided registry client
+  (trybuild `gts_publication_publisher_consuming_its_registry`); the real `PaymentApi` SDK on both transports and a
+  `clients.provides` provider (`api-contracts/tests/consumes_transport.rs`), and a `HostRuntime` run
+  whose entry picks gRPC with `endpoint` and calls a tonic server
+  (`api-contracts/tests/consumes_transport_runtime.rs`).

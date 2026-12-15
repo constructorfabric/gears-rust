@@ -99,4 +99,20 @@ impl toolkit::Gear for X {
     }
 }
 
-fn main() {}
+fn main() {
+    // A registry the co-located provider serves elsewhere (`clients.provides`):
+    // the publication wire fn uses its process-wide client and builds none.
+    let hub = toolkit::ClientHub::new();
+    let provided: Arc<adapter::Registry> = Arc::new(adapter::ResolvingClient);
+    hub.register_provided_proxy::<adapter::Registry>(provided);
+    let input = toolkit::discovery::WireInput::new(
+        Arc::new(toolkit::discovery::NullEndpointResolver),
+        toolkit::contract_support::wiring::ClientTuning::default(),
+    );
+    let view = hub.for_gear("x");
+    assert_eq!(
+        __toolkit_wire_gts_publisher_for_x(&view, input).unwrap(),
+        toolkit::discovery::WireOutcome::Provided
+    );
+    assert!(!view.has_remote_proxy::<adapter::Registry>());
+}

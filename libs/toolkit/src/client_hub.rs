@@ -18,7 +18,12 @@
 //! - For testing, just register a mock under the same trait type.
 
 use parking_lot::RwLock;
-use std::{any::Any, collections::HashMap, fmt, sync::Arc};
+use std::{
+    any::Any,
+    collections::{HashMap, HashSet},
+    fmt,
+    sync::Arc,
+};
 
 /// Stable type key for trait objects — uses fully-qualified `type_name::<T>()`.
 #[derive(Clone, Eq, PartialEq, Hash)]
@@ -141,6 +146,11 @@ struct Storage {
     /// proxy per contract would hand every consumer the settings of whichever
     /// wired first.
     proxies: RwLock<HashMap<ProxyKey, Boxed>>,
+    /// Contracts whose process-wide proxy the provider gear registered through
+    /// `clients.provides.<contract>.transport`
+    /// ([`ClientHub::register_provided_proxy`]). Consumers use that proxy
+    /// instead of building their own.
+    provided: RwLock<HashSet<TypeKey>>,
 }
 
 /// Type-safe registry of clients keyed by interface type.
@@ -294,6 +304,40 @@ impl ClientHub {
         self.storage.proxies.write().insert(key, Box::new(client));
     }
 
+    /// Register the process-wide remote client of a contract the provider gear
+    /// in this process serves elsewhere: `clients.provides.<contract>.transport`
+    /// set to `rest` or `grpc` (contract-binding ADR-0004, "Client entries").
+    ///
+    /// The client is a process-wide proxy whichever view registers it, so it
+    /// never counts as a local implementation, and
+    /// [`Self::has_provided_proxy`] tells consumer wiring to use it instead of
+    /// building a proxy of its own: one client, one connection pool and one
+    /// circuit breaker per contract.
+    pub fn register_provided_proxy<T>(&self, client: Arc<T>)
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        let type_key = TypeKey::of::<T>();
+        self.storage.proxies.write().insert(
+            ProxyKey {
+                type_key: type_key.clone(),
+                owner: None,
+            },
+            Box::new(client),
+        );
+        self.storage.provided.write().insert(type_key);
+    }
+
+    /// Whether the provider of `T` registered its process-wide client through
+    /// [`Self::register_provided_proxy`]. Seen from every view.
+    #[must_use]
+    pub fn has_provided_proxy<T>(&self) -> bool
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        self.storage.provided.read().contains(&TypeKey::of::<T>())
+    }
+
     /// Try to fetch a client by interface type `T`, ignoring remote proxies.
     ///
     /// This is the short-circuit probe for consumer wiring: a compile-time
@@ -413,6 +457,7 @@ impl ClientHub {
         self.storage.map.write().clear();
         self.storage.scoped_map.write().clear();
         self.storage.proxies.write().clear();
+        self.storage.provided.write().clear();
     }
 
     /// Introspection: (total entries).
@@ -656,5 +701,33 @@ mod tests {
 
         let got = hub.try_get_scoped::<str>(&scope);
         assert!(got.is_none());
+    }
+
+    /// A provided proxy is process-wide whichever view registers it, is not
+    /// local, and is reported to every view.
+    #[test]
+    fn a_provided_proxy_is_process_wide_and_not_local() {
+        let hub = ClientHub::new();
+        hub.for_gear("payments")
+            .register_provided_proxy::<str>(Arc::from("provided"));
+
+        let orders = hub.for_gear("orders");
+        assert!(orders.has_provided_proxy::<str>());
+        assert!(hub.has_provided_proxy::<str>());
+        assert_eq!(&*orders.get::<str>().unwrap(), "provided");
+        assert!(orders.try_get_local::<str>().is_none());
+        assert!(
+            !orders.has_remote_proxy::<str>(),
+            "not the gear's own proxy"
+        );
+        assert!(hub.has_remote_proxy::<str>(), "the process-wide one");
+
+        // A plain process-wide proxy (a composition's) is not "provided".
+        let other = ClientHub::new();
+        other.register_remote_proxy::<str>(Arc::from("composed"));
+        assert!(!other.has_provided_proxy::<str>());
+
+        hub.clear();
+        assert!(!hub.has_provided_proxy::<str>());
     }
 }

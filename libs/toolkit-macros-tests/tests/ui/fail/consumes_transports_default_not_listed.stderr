@@ -1,0 +1,7 @@
+error: the default transport `rest` is not in `transports`; list it or set `transport =` to one of them
+ --> tests/ui/fail/consumes_transports_default_not_listed.rs:6:1
+  |
+6 | #[toolkit::consumes(contract = sdk::PaymentApi, from = "payments", transports = [grpc])]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `toolkit::consumes` (in Nightly builds, run with -Z macro-backtrace for more info)
