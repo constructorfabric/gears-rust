@@ -3,8 +3,8 @@
 //! This gear discovers tenant resolver plugins via types-registry
 //! and routes API calls to the selected plugin based on vendor configuration.
 //!
-//! The gear provides the `TenantResolverClient` trait registered
-//! in `ClientHub` for consumption by other gears.
+//! The gear provides `tenant_resolver_sdk::TenantResolverApi`, wired into
+//! `ClientHub` by `#[toolkit::provides]` for consumption by other gears.
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 pub mod config;

@@ -1,0 +1,89 @@
+# Local multi-process: the dedicated remote tenant resolver (tenant-resolver OoP gear).
+#
+# Run:
+#   TOOLKIT_DIRECTORY_ENDPOINT=http://127.0.0.1:50051 \
+#     cargo run -p cf-gears-tenant-resolver --features oop_module --bin tenant-resolver-oop \
+#       -- --config config/oop-tenant-resolver.yaml
+#
+# With `rest.enabled: true` the resolver serves /tenant-resolver/v1 on the platform
+# plane (a valid workload token, never a user bearer) and registers itself in the
+# directory under `tenant-resolver`. Consumers without a local resolver
+# (`#[toolkit::consumes]`) resolve it there.
+#
+# The types registry is flight-control's, found in the directory: the plugin
+# publishes its instance there and the resolver selects it from there.
+#
+# The tree: a root, two managed children, a self-managed (barrier) child with its own
+# subtree, a suspended tenant with an active child (the status filter emits, it does not
+# prune) and a deleted leaf, so barriers, status filters, depth and paging are all
+# observable. Used by the tenant-resolver e2e suite
+# (testing/e2e/suites/tenant_resolver).
+
+server:
+  home_dir: "~/.cf-gears-tenant-resolver"
+
+logging:
+  default:
+    console_level: info
+    file: "logs/oop-tenant-resolver.log"
+    file_level: info
+
+oop_http:
+  listen_addr: "127.0.0.1:9096"
+  advertise_uri: "http://127.0.0.1:9096"
+  allow_loopback_advertise: true
+  # The workload credential consumers present (they send the same secret).
+  internal_auth:
+    provider: shared_secret
+    secret: "oop-e2e-internal-token"
+    peer_name: "tr-e2e-consumer"
+
+gears:
+  tenant-resolver:
+    config:
+      vendor: "constructorfabric"
+      rest:
+        enabled: true
+
+  static-tr-plugin:
+    config:
+      vendor: "constructorfabric"
+      priority: 100
+      tenants:
+        - id: "00000000-0000-4000-8000-00000000c001"
+          name: "tr-e2e-root"
+          parent_id: null
+          status: active
+        - id: "00000000-0000-4000-8000-00000000c002"
+          name: "managed-a"
+          parent_id: "00000000-0000-4000-8000-00000000c001"
+          status: active
+        - id: "00000000-0000-4000-8000-00000000c003"
+          name: "managed-b"
+          parent_id: "00000000-0000-4000-8000-00000000c001"
+          status: active
+        - id: "00000000-0000-4000-8000-00000000c004"
+          name: "self-managed"
+          parent_id: "00000000-0000-4000-8000-00000000c001"
+          status: active
+          self_managed: true
+        - id: "00000000-0000-4000-8000-00000000c005"
+          name: "behind-barrier"
+          parent_id: "00000000-0000-4000-8000-00000000c004"
+          status: active
+        - id: "00000000-0000-4000-8000-00000000c006"
+          name: "suspended-mid"
+          parent_id: "00000000-0000-4000-8000-00000000c002"
+          status: suspended
+        - id: "00000000-0000-4000-8000-00000000c007"
+          name: "deleted-leaf"
+          parent_id: "00000000-0000-4000-8000-00000000c002"
+          status: deleted
+        - id: "00000000-0000-4000-8000-00000000c008"
+          name: "grandchild"
+          parent_id: "00000000-0000-4000-8000-00000000c003"
+          status: active
+        - id: "00000000-0000-4000-8000-00000000c009"
+          name: "under-suspended"
+          parent_id: "00000000-0000-4000-8000-00000000c006"
+          status: active
