@@ -255,18 +255,65 @@ pub fn expand(cfg: &GtsPublicationCfg, ident: &Ident, name: &LitStr) -> TokenStr
             hub: &::toolkit::ClientHub,
             input: ::toolkit::discovery::WireInput,
         ) -> ::anyhow::Result<::toolkit::discovery::WireOutcome> {
-            // As `#[toolkit::consumes]`: a local provider wins, an existing
-            // proxy is reused, otherwise the adapter's resolving client.
-            if hub.try_get_local::<#publisher::Registry>().is_some() {
+            // As `#[toolkit::consumes]`: the entry's options are parsed for
+            // either binding, a local provider wins, an existing proxy is
+            // reused, otherwise the adapter's resolving client.
+            let ::toolkit::discovery::WireInput {
+                resolver,
+                tuning,
+                options,
+                config_path,
+                options_read,
+                ..
+            } = input;
+            let local = hub.try_get_local::<#publisher::Registry>().is_some();
+            let config_path = config_path.unwrap_or_else(|| {
+                ::std::format!("gears.{}.clients.consumes.{}", #name, #publisher::PROVIDER)
+            });
+            let client_options = ::toolkit::discovery::ClientOptions::new(
+                options.as_ref(),
+                if local {
+                    ::toolkit::discovery::Binding::Local
+                } else {
+                    ::toolkit::discovery::Binding::Remote
+                },
+                &config_path,
+            )
+            .with_read_flag(&options_read);
+            let options_set = !client_options.is_empty();
+            let options = <#publisher::ResolvingClient as ::toolkit::discovery::ConsumedClient>::parse_options(
+                &client_options,
+            )
+            .map_err(|e| {
+                ::anyhow::anyhow!(
+                    "gear `{}` publishes GTS entities to `{}`: invalid `{}.options`: {}",
+                    #name,
+                    #publisher::PROVIDER,
+                    config_path,
+                    e,
+                )
+            })?;
+            if local {
                 return ::core::result::Result::Ok(::toolkit::discovery::WireOutcome::Local);
             }
             if hub.has_remote_proxy::<#publisher::Registry>() {
+                // Without an owning gear the proxy is process-wide and was
+                // built from another consumer's options.
+                if options_set && hub.owner().is_none() {
+                    ::toolkit::discovery::warn_options_ignored_by_shared_proxy(
+                        #name,
+                        ::std::stringify!(#publisher::Registry),
+                        #publisher::PROVIDER,
+                        &config_path,
+                    );
+                }
                 return ::core::result::Result::Ok(::toolkit::discovery::WireOutcome::Remote);
             }
-            let client = #publisher::ResolvingClient::new(
-                input.resolver,
+            let client = <#publisher::ResolvingClient as ::toolkit::discovery::ConsumedClient>::build(
+                resolver,
                 #publisher::PROVIDER,
-                input.tuning,
+                tuning,
+                options,
             );
             hub.register_remote_proxy::<#publisher::Registry>(::std::sync::Arc::new(client));
             ::core::result::Result::Ok(::toolkit::discovery::WireOutcome::Remote)

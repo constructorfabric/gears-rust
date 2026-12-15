@@ -22,12 +22,17 @@ const DERIVED: &str = "gts.cf.test.publication.base.v1~cf.test.publication.deriv
 
 /// The remote registry the wire fn binds: it records the endpoint and the
 /// credential it got, and admits `DERIVED` only once `BASE` is admitted.
+/// The `options` and `config_path` of one [`crate::discovery::WireInput`].
+type WiredOptions = (Option<serde_json::Value>, Option<String>);
+
 #[derive(Default)]
 struct RemoteRegistry {
     deadlines: Mutex<Vec<Option<tokio::time::Instant>>>,
     endpoint: Mutex<Option<String>>,
     token: Mutex<Option<String>>,
     tunings: Mutex<Vec<ClientTuning>>,
+    /// Client options and config path each wiring received.
+    options: Mutex<Vec<WiredOptions>>,
     admitted: Mutex<Vec<String>>,
     base_admitted: Notify,
 }
@@ -43,7 +48,11 @@ static REGISTRY: std::sync::LazyLock<Mutex<Option<Arc<RemoteRegistry>>>> =
 fn wire(
     hub: &ClientHub,
     crate::discovery::WireInput {
-        resolver, tuning, ..
+        resolver,
+        tuning,
+        options,
+        config_path,
+        ..
     }: crate::discovery::WireInput,
 ) -> anyhow::Result<WireOutcome> {
     if hub.try_get_local::<RemoteRegistry>().is_some() {
@@ -57,6 +66,7 @@ fn wire(
         .clone()
         .ok_or_else(|| anyhow::anyhow!("no test registry"))?;
     registry.tunings.lock().push(tuning.clone());
+    registry.options.lock().push((options, config_path));
     if let Some(provider) = &tuning.internal_token_provider
         && let CredentialState::Available(token) = provider.current()
     {
@@ -266,7 +276,8 @@ async fn deployment_preserves_each_publishers_consumer_wiring() {
         }}}},
         "derived-publisher": {"clients": {"consumes": {"registry": {
             "timeout": "7s", "require_tls": false,
-            "retry": {"max_attempts": 5}
+            "retry": {"max_attempts": 5},
+            "options": {"cache": {"max_entries": 3}}
         }}}}
     }));
     let report = publish(
@@ -292,6 +303,20 @@ async fn deployment_preserves_each_publishers_consumer_wiring() {
         assert!(settings.internal_token_provider.is_some());
     }
     assert_eq!(registry.endpoint.lock().as_deref(), Some(ENDPOINT));
+    assert_eq!(
+        *registry.options.lock(),
+        [
+            (
+                None,
+                Some("gears.base-publisher.clients.consumes.registry".to_owned())
+            ),
+            (
+                Some(json!({"cache": {"max_entries": 3}})),
+                Some("gears.derived-publisher.clients.consumes.registry".to_owned())
+            ),
+        ],
+        "the job passes each publisher's client options, as at boot"
+    );
 }
 
 #[tokio::test]

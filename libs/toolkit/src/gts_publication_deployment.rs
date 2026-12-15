@@ -94,15 +94,16 @@ impl fmt::Display for GtsDeploymentReport {
     }
 }
 
-/// Override the endpoint; retain each publisher's configured transport settings.
-/// The job's credential replaces the publisher's, and a TLS requirement of the
-/// job holds for every publisher: a publisher's wiring can add one, not drop it.
+/// Override the endpoint; retain each publisher's configured transport settings
+/// and client options. The job's credential replaces the publisher's, and a TLS
+/// requirement of the job holds for every publisher: a publisher's wiring can
+/// add one, not drop it.
 fn publisher_tunings(
     descriptors: &[&GtsPublicationDescriptor],
     config: &dyn ConfigProvider,
     job: &ClientTuning,
     endpoint: &http::Uri,
-) -> anyhow::Result<Vec<ClientTuning>> {
+) -> anyhow::Result<Vec<(ClientTuning, Option<serde_json::Value>)>> {
     let https = endpoint.scheme_str() == Some("https");
     anyhow::ensure!(
         job.require_tls != Some(true) || https,
@@ -116,12 +117,15 @@ fn publisher_tunings(
                 descriptor.gear,
                 descriptor.provider,
             )?;
-            let mut tuning = if let Some(wiring) = wiring {
-                wiring
-                    .tuning
-                    .with_internal_token_provider(job.internal_token_provider.clone())
+            let (mut tuning, options) = if let Some(wiring) = wiring {
+                (
+                    wiring
+                        .tuning
+                        .with_internal_token_provider(job.internal_token_provider.clone()),
+                    wiring.options,
+                )
             } else {
-                job.clone()
+                (job.clone(), None)
             };
             if job.require_tls == Some(true) {
                 tuning.require_tls = Some(true);
@@ -138,7 +142,7 @@ fn publisher_tunings(
                     ""
                 }
             );
-            Ok(tuning)
+            Ok((tuning, options))
         })
         .collect()
 }
@@ -182,9 +186,17 @@ pub async fn publish(
     let resolver: Arc<dyn crate::discovery::EndpointResolver> =
         Arc::new(StaticEndpointResolver::new(registry_endpoint));
     let mut prepared = Vec::with_capacity(descriptors.len());
-    for (descriptor, tuning) in descriptors.iter().zip(tunings) {
+    for (descriptor, (tuning, options)) in descriptors.iter().zip(tunings) {
         let owner_hub = hub.for_gear(descriptor.gear);
-        let input = crate::discovery::WireInput::new(Arc::clone(&resolver), tuning);
+        // The publisher's client options, validated by the registry SDK as at boot.
+        let mut input = crate::discovery::WireInput::new(Arc::clone(&resolver), tuning)
+            .with_config_path(format!(
+                "gears.{}.clients.consumes.{}",
+                descriptor.gear, descriptor.provider
+            ));
+        if let Some(options) = options {
+            input = input.with_options(options);
+        }
         (descriptor.wire)(&owner_hub, input)
             .map_err(|e| e.context(format!("{}: registry wiring", descriptor.gear)))?;
         prepared.push(

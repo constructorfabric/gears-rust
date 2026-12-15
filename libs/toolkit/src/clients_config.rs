@@ -10,6 +10,8 @@
 //!       consumes:
 //!         billing:           # #[toolkit::consumes(from = "billing")]
 //!           timeout: "2s"
+//!           options:         # owned by the contract's SDK, parsed by it
+//!             cache: { max_entries: 1024 }
 //!       provides:
 //!         payment_api:       # #[toolkit::provides], contract in snake case
 //!           transport: rest
@@ -18,7 +20,9 @@
 //!
 //! `defaults` holds tuning keys only and is merged under each entry key by
 //! key, nested objects included; the entry wins. Unknown keys are rejected
-//! with their full path.
+//! with their full path. `options` of a `consumes` entry is not checked here:
+//! the SDK of the consumed contract parses it when the entry is wired, also
+//! when a co-located provider wins.
 
 use serde_json::{Map, Value};
 use toolkit_contract::wiring::ClientTuning;
@@ -30,7 +34,9 @@ use crate::config::ConfigProvider;
 pub const CLIENTS_KEY: &str = "clients";
 
 const SECTION_KEYS: &[&str] = &["defaults", "consumes", "provides"];
-const CONSUMER_KEYS: &[&str] = &["endpoint", "grpc_endpoint"];
+/// `options` is the SDK-owned block, passed to the wire fn unparsed
+/// (`toolkit_contract::runtime::client_options`).
+const CONSUMER_KEYS: &[&str] = &["endpoint", "grpc_endpoint", "options"];
 const PROVIDED_KEYS: &[&str] = &["transport", "endpoint"];
 
 /// The settings for the client gear `owner` uses to consume `dep`:

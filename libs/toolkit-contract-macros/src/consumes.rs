@@ -29,6 +29,16 @@
 //! proxy for both: on one struct that is a compile error, and the wire fn also
 //! refuses it at boot for spellings the macro cannot compare.
 //!
+//! **Client options.** The wire fn hands the entry's SDK-owned
+//! `clients.consumes.<dep>.options` to the resolving client through
+//! `toolkit::discovery::ConsumedClient`: `parse_options` for either binding,
+//! before the local short-circuit, so an invalid block fails at boot also when
+//! a co-located provider wins; `build` constructs the client from the parsed
+//! options. The error names the gear, the contract, the dependency and the
+//! config path of the block. Generated resolving clients implement the trait
+//! with no options; a hand-written one (`resolving_client = ...`, or an SDK's
+//! own `<Contract>RestResolvingClient`) must implement it.
+//!
 //! **Requirements on the consuming crate.** The emission is unconditional, so
 //! the crate needs a `toolkit` dependency (for `ClientHub`, `discovery` and the
 //! `inventory` re-export) and its contract SDK built with `rest-client` (or
@@ -323,6 +333,14 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
             __hub: &::toolkit::ClientHub,
             __input: ::toolkit::discovery::WireInput,
         ) -> ::anyhow::Result<::toolkit::discovery::WireOutcome> {
+            let ::toolkit::discovery::WireInput {
+                resolver: __resolver,
+                tuning: __tuning,
+                options: __options,
+                config_path: __config_path,
+                options_read: __options_read,
+                ..
+            } = __input;
             // A compile-time (local) impl already registered wins — Profile 1.
             // Report `Local` so the runtime treats the dep as readiness-resolved
             // without a directory lookup.
@@ -330,13 +348,45 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
             // `try_get_local` rather than `try_get`: `try_get` also returns a
             // process-wide proxy, which is not a local impl and must not mark
             // the dependency resolved.
-            if __hub.try_get_local::<dyn #contract_path>().is_some() {
+            let __local = __hub.try_get_local::<dyn #contract_path>().is_some();
+            // The SDK parses the entry's `options` for either binding, before
+            // any early return, so an invalid block fails at boot also when a
+            // co-located provider wins (ADR-0004, "Client entries").
+            let __config_path = __config_path.unwrap_or_else(|| {
+                ::std::concat!("gears.", #owner_gear, ".clients.consumes.", #from).to_owned()
+            });
+            let __client_options = ::toolkit::discovery::ClientOptions::new(
+                __options.as_ref(),
+                if __local {
+                    ::toolkit::discovery::Binding::Local
+                } else {
+                    ::toolkit::discovery::Binding::Remote
+                },
+                &__config_path,
+            )
+            .with_read_flag(&__options_read);
+            let __options_set = !__client_options.is_empty();
+            let __options = <#resolving_client_path as ::toolkit::discovery::ConsumedClient>::parse_options(
+                &__client_options,
+            )
+            .map_err(|__e| {
+                ::anyhow::anyhow!(
+                    "gear `{}` consumes `{}` from `{}`: invalid `{}.options`: {}",
+                    #owner_gear,
+                    ::std::stringify!(#contract_path),
+                    #from,
+                    __config_path,
+                    __e,
+                )
+            })?;
+            if __local {
                 return ::std::result::Result::Ok(::toolkit::discovery::WireOutcome::Local);
             }
             // This view already holds a proxy for the contract. In a gear's view
             // that means a second `#[consumes]` of the same contract, which would
             // silently share the first one's provider and settings. In the
-            // process-wide hub (owner not a gear here) reuse it as before.
+            // process-wide hub (owner not a gear here) reuse it as before; this
+            // consumer's options then configure nothing, so say so.
             if __hub.has_remote_proxy::<dyn #contract_path>() {
                 if let ::std::option::Option::Some(__owner) = __hub.owner() {
                     return ::std::result::Result::Err(::anyhow::anyhow!(
@@ -347,6 +397,14 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
                         #from,
                     ));
                 }
+                if __options_set {
+                    ::toolkit::discovery::warn_options_ignored_by_shared_proxy(
+                        #owner_gear,
+                        ::std::stringify!(#contract_path),
+                        #from,
+                        &__config_path,
+                    );
+                }
                 return ::std::result::Result::Ok(#remote);
             }
             // Otherwise register the directory-resolving client. The tuning
@@ -354,10 +412,11 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
             // `clients.consumes.<dep>` config and carries the process's platform-plane
             // credential source, so platform-plane methods attach
             // `X-ToolKit-Internal-Token` (`cpt-cf-adr-two-plane-auth`).
-            let __client = #resolving_client_path::new(
-                __input.resolver,
+            let __client = <#resolving_client_path as ::toolkit::discovery::ConsumedClient>::build(
+                __resolver,
                 #from,
-                __input.tuning,
+                __tuning,
+                __options,
             );
             __hub.register_remote_proxy::<dyn #contract_path>(::std::sync::Arc::new(__client));
             ::std::result::Result::Ok(#remote)
@@ -515,7 +574,7 @@ mod tests {
         let out =
             expand_with(r#"contract = sdk::Api, from = "billing", transport = grpc"#).unwrap();
         assert!(
-            out.contains("sdk :: ApiGrpcResolvingClient :: new"),
+            out.contains("< sdk :: ApiGrpcResolvingClient as :: toolkit :: discovery :: ConsumedClient > :: build"),
             "{out}"
         );
         assert!(
@@ -523,6 +582,23 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("RestResolvingClient"), "{out}");
+    }
+
+    /// The options are parsed before the local short-circuit, so a co-located
+    /// provider does not skip their validation, and the error names the entry.
+    #[test]
+    fn options_are_parsed_before_the_local_short_circuit() {
+        let out = expand_with(r#"contract = sdk::Api, from = "billing""#).unwrap();
+        let parse = out
+            .find("< sdk :: ApiRestResolvingClient as :: toolkit :: discovery :: ConsumedClient > :: parse_options")
+            .expect(&out);
+        let local = out.find("WireOutcome :: Local").expect(&out);
+        assert!(parse < local, "{out}");
+        assert!(
+            out.contains(r#""gears." , "orders-gear" , ".clients.consumes." , "billing""#),
+            "{out}"
+        );
+        assert!(out.contains("invalid `{}.options`"), "{out}");
     }
 
     #[test]
@@ -565,9 +641,14 @@ mod tests {
             r#"from = "b", contract = [sdk::Api(resolving_client = sdk::rest::Client), sdk::Other]"#,
         )
         .unwrap();
-        assert!(out.contains("sdk :: rest :: Client :: new"), "{out}");
         assert!(
-            out.contains("sdk :: OtherRestResolvingClient :: new"),
+            out.contains(
+                "< sdk :: rest :: Client as :: toolkit :: discovery :: ConsumedClient > :: build"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("< sdk :: OtherRestResolvingClient as :: toolkit :: discovery :: ConsumedClient > :: build"),
             "{out}"
         );
     }

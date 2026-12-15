@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
+mod byte_size;
 mod cache;
 pub mod contract;
 pub mod error;
@@ -29,6 +30,7 @@ mod rest_client;
 )]
 pub mod testing_platform;
 
+pub use byte_size::ByteSize;
 pub use cache::{CacheSettings, CachedPlatformTypesRegistry, CachedTypesRegistry};
 pub use contract::{
     PlatformTypesRegistryApi, TypesRegistryApi, platform_types_registry_api_ir,
@@ -61,9 +63,9 @@ pub use rest_binding::{
 };
 #[cfg(feature = "rest-client")]
 pub use rest_client::{
-    PLATFORM_BASE_PATH, PlatformTypesRegistryApiRestClient,
+    CacheOptions, PLATFORM_BASE_PATH, PlatformTypesRegistryApiRestClient,
     PlatformTypesRegistryApiRestResolvingClient, TENANT_BASE_PATH, TypesRegistryApiRestClient,
-    TypesRegistryApiRestResolvingClient,
+    TypesRegistryApiRestResolvingClient, TypesRegistryClientOptions,
 };
 
 // Legacy API and model re-exports.

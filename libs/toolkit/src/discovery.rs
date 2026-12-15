@@ -22,6 +22,9 @@ use crate::client_hub::ClientHub;
 /// Re-export so the `#[toolkit::consumes]`-generated wire fn can name the
 /// resolver type as `toolkit::discovery::EndpointResolver` without the consuming
 /// gear crate needing a direct `toolkit-contract` dependency.
+pub use toolkit_contract::runtime::client_options::{
+    Binding, ClientOptions, ClientOptionsError, ConsumedClient, NoClientOptions,
+};
 pub use toolkit_contract::runtime::resolving::{EndpointResolver, ResolveError, ResolveTarget};
 
 /// Adapts the service [`DirectoryClient`] into the contract-layer
@@ -331,6 +334,27 @@ pub struct ConsumerRegistration {
 /// what it is built from.
 pub type WireFn = fn(&ClientHub, WireInput) -> anyhow::Result<WireOutcome>;
 
+/// Log that `owner_gear`'s non-empty `<config_path>.options` are ignored: the
+/// hub has no owning gear, so its one process-wide proxy for `contract` from
+/// `dep_gear` was already built from another consumer's options. Called by the
+/// `#[toolkit::consumes]` and `gts_publication` wire fns.
+#[doc(hidden)]
+pub fn warn_options_ignored_by_shared_proxy(
+    owner_gear: &str,
+    contract: &str,
+    dep_gear: &str,
+    config_path: &str,
+) {
+    tracing::warn!(
+        gear = owner_gear,
+        contract,
+        dep = dep_gear,
+        path = %format_args!("{config_path}.options"),
+        "the client options are ignored: the process-wide client for this contract was \
+         already built from another consumer's options"
+    );
+}
+
 /// What a [`WireFn`] builds its client from (contract-binding ADR-0004,
 /// amendment of 2026-12-13).
 ///
@@ -347,13 +371,21 @@ pub struct WireInput {
     /// carrying the process's platform-plane credential source.
     pub tuning: toolkit_contract::wiring::ClientTuning,
     /// The SDK-owned client options of the entry
-    /// (`clients.consumes.<dep>.options`), unparsed; the SDK validates them.
-    /// The runtime does not load this key yet (#6106), so it is `None`.
+    /// (`clients.consumes.<dep>.options`), unparsed; `None` when the entry
+    /// has none. A `#[toolkit::consumes]` wire fn hands them to the resolving
+    /// client's [`ConsumedClient`] impl, which parses and validates them for
+    /// either binding.
     pub options: Option<serde_json::Value>,
     /// Config path of the consumer's entry,
     /// `gears.<owner>.clients.consumes.<dep>`, for error messages. `None` when
     /// the caller wires without a config entry (direct calls, tests).
     pub config_path: Option<String>,
+    /// Set by the wire fn's [`ClientOptions`] when a client reads
+    /// [`Self::options`] ([`ClientOptions::with_read_flag`]). After start-up
+    /// wiring the runtime warns for a non-empty `options` block no client of
+    /// the dependency read: no `#[toolkit::consumes]` of it, or only clients
+    /// without options.
+    pub options_read: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl WireInput {
@@ -368,6 +400,7 @@ impl WireInput {
             tuning,
             options: None,
             config_path: None,
+            options_read: Arc::default(),
         }
     }
 

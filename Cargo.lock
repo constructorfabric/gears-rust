@@ -5558,6 +5558,7 @@ dependencies = [
  "cf-gears-toolkit-gts",
  "cf-gears-toolkit-http",
  "cf-gears-toolkit-security",
+ "cf-gears-toolkit-utils",
  "gts",
  "lru",
  "opentelemetry",

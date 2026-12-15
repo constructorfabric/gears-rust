@@ -35,6 +35,8 @@ pub mod sse;
 #[cfg(feature = "runtime-client")]
 pub mod breaker;
 #[cfg(feature = "runtime-client")]
+pub mod client_options;
+#[cfg(feature = "runtime-client")]
 pub mod resolving;
 
 #[cfg(feature = "platform-credential")]

@@ -19,6 +19,22 @@ pub mod adapter {
             Self
         }
     }
+    impl toolkit::discovery::ConsumedClient for ResolvingClient {
+        type Options = toolkit::discovery::NoClientOptions;
+        fn parse_options(
+            options: &toolkit::discovery::ClientOptions<'_>,
+        ) -> Result<Self::Options, toolkit::discovery::ClientOptionsError> {
+            toolkit::discovery::NoClientOptions::accept(options)
+        }
+        fn build(
+            resolver: Arc<dyn toolkit::discovery::EndpointResolver>,
+            from_gear: &'static str,
+            tuning: toolkit::contract_support::wiring::ClientTuning,
+            _: Self::Options,
+        ) -> Self {
+            Self::new(resolver, from_gear, tuning)
+        }
+    }
     impl RegistryApi for ResolvingClient {}
     pub type RegistryApiRestResolvingClient = ResolvingClient;
 
