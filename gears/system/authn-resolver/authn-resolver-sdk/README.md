@@ -24,8 +24,17 @@ for consumer tests.
   advances it.
 - **`AuthNResolverPluginSpecV1`** — the GTS schema plugins register their instances under.
 
-Both contracts are platform-plane: the first argument is a plane marker, not the caller's
-identity. Callers without one pass `PlatformSecurityContext::outbound_marker()`.
+## Choosing credentials for an outgoing call
+
+| Who is making the call? | What to use |
+|---|---|
+| A gear acting as itself on tenant data | Bind [`ServiceCredentials`](#exchanging-client-credentials) once per service identity. Pass the resulting `SecurityContext` to the downstream gear. |
+| A gear acting on behalf of the current user | Forward the user's `SecurityContext` to the downstream tenant contract. |
+| A workload calling a platform contract such as AuthN or the directory | Pass `PlatformSecurityContext::outbound_marker()` when initiating the call. ToolKit handles workload authentication on remote calls. |
+| An HTTP client obtaining OAuth2 tokens directly from an integration's IdP | Use [`toolkit_auth::TokenProvider`](../../../../libs/toolkit-auth/README.md#outbound-oauth2-quick-start) with `with_bearer_auth` for HTTP bearer injection. |
+
+The [two-plane authentication ADR](../../../../docs/arch/toolkit-oop/ADR/0008-cpt-cf-adr-two-plane-auth.md)
+describes which credential the transport sends for each contract.
 
 ## Getting the client
 
@@ -238,10 +247,101 @@ plugin that validates JWTs locally still accepts a revoked token until its `exp`
 
 ## Exchanging client credentials
 
+### Calling another gear as a service
+
+Use `ServiceCredentials` for tenant-scoped service calls. Bind it once per identity after the
+resolver client is available. Request a context for each operation. The SDK and plugin manage
+token reuse. For example, [Orders](../../../bss/orders/orders/src/infra/gate/authority.rs)
+binds credentials per seller and checks the returned tenant and service subject type before
+calling Pricing or Products. Orders currently binds a local resolver during initialization.
+
+The exchange and the downstream call use different credentials.
+
+1. `ServiceCredentials::security_context()` calls `exchange_client_credentials` with
+   `PlatformSecurityContext::outbound_marker()`. The marker selects the platform plane and
+   carries no credentials. Never use it to authorize an in-process caller. For a remote
+   exchange the REST client gets the workload token from `InternalTokenProvider` and sends it
+   in `X-ToolKit-Internal-Token`. The resolver authenticates the workload on receipt.
+2. The resolver exchanges the configured client ID, secret and optional scopes for the
+   service identity. The helper builds a tenant `SecurityContext` from the issued result.
+   Pass that context to the tenant contract. Its generated REST client sends the issued
+   access token as `Authorization: Bearer`.
+
+```rust,ignore
+use authn_resolver_sdk::{AuthNResolverApi, ServiceCredentials};
+use tokio::time::timeout_at;
+
+// At startup, after expanding the ClientCredentialsConfig section.
+// Omit scopes to request the provider's defaults.
+let credentials = ServiceCredentials::new(hub.get::<dyn AuthNResolverApi>()?, &config)?;
+
+// For each operation, include credential acquisition in the original deadline.
+let deadline = tokio::time::Instant::now() + CALL_BUDGET;
+let ctx = timeout_at(deadline, credentials.security_context()).await??;
+if ctx.bearer_token().is_none() {
+    anyhow::bail!("the resolver issued no access token for the remote call");
+}
+let response = timeout_at(deadline, call_downstream(&ctx)).await??;
+// Replay only when the downstream refused *this hop's bearer* before executing anything.
+if response.rejected_this_bearer_before_execution() {
+    // At most one replay, inside the same deadline. `StillRejected` means the resolver
+    // returned the same token or none: do not replay, fail the call.
+    let replacement = timeout_at(
+        deadline,
+        credentials.refreshed_security_context(&ctx),
+    )
+    .await??;
+    // Credential rotation may change the principal: never replay as someone else.
+    if replacement.subject_id() != ctx.subject_id()
+        || replacement.subject_tenant_id() != ctx.subject_tenant_id()
+    {
+        return Err(principal_changed());
+    }
+    return Ok(timeout_at(deadline, call_downstream(&replacement)).await??);
+}
+Ok(response)
+```
+
+The SDK never replays a call itself, and `refreshed_security_context` checks only that the
+bearer differs. The caller owns the identity check, the deadline and the single replay.
+
+### How a remote resolver authenticates the calling workload
+
+The outbound marker carries no token. For a remote call, ToolKit bootstrap creates the
+process's `InternalTokenProvider` from `oop_http.internal_auth`. The runtime passes it to
+the client through `ClientTuning` during `#[toolkit::consumes]` wiring. A manually constructed
+REST client needs the provider in its own client configuration. Local calls use no HTTP header.
+
+In Kubernetes, mount a projected ServiceAccount token in the **calling pod**. Set
+`present.token_path` to that file. ToolKit reads it at startup and periodically reloads it
+to follow rotation. The REST transport reads the current token on every network call.
+The receiving host uses `verify.audiences` for Kubernetes TokenReview. The projected
+token's audience must match. A process that both calls and serves platform APIs uses both blocks.
+
+```yaml
+oop_http:
+  internal_auth:
+    provider: kube
+    present:
+      token_path: /var/run/secrets/tokens/toolkit-internal/token
+    verify:
+      audiences: [toolkit-internal]
+```
+
+This example assumes a host built with `toolkit/k8s-auth` for inbound verification.
+The dedicated [`authn-resolver-oop` binary](../authn-resolver/Cargo.toml) currently omits
+that feature. See the [platform authentication ADR](../../../../docs/arch/toolkit-oop/ADR/0006-cpt-cf-adr-platform-plane-auth.md)
+for the deployment model.
+
+### Direct exchange
+
+Use `AuthNResolverApi::exchange_client_credentials` directly when you need the raw
+`ClientCredentialsOutcome`, its cache policy or explicit control over issuance.
+
 `exchange_client_credentials` issues a token at the IdP, so it is never retried automatically.
 Rejected credentials are `Ok(ClientCredentialsOutcome::Rejected)` (`InvalidClient`,
 `InvalidScope`, `UnauthorizedClient`); a plugin that does not support the exchange answers
-`Unimplemented`. A success is `Issued(ClientCredentialsResult)`; its context comes from
+`Unimplemented`. A success is `Issued(ClientCredentialsResult)`. Its context comes from
 `result.security_context()?`, whose bearer is the issued `access_token` — a plugin may issue none
 (static without a configured token), so check the bearer before sending it downstream:
 
@@ -260,41 +360,6 @@ let Some(bearer) = ctx.bearer_token() else {
   (`replace_if_token_sha256`, 43 base64url characters): a different live token if one is held,
   otherwise an issuance. The caller never gets the old token back on an error. It takes
   precedence over `fresh`.
-
-A gear acting as itself uses `ServiceCredentials` and asks for a context every time it needs one,
-never keeping the token or the context:
-
-```rust
-use authn_resolver_sdk::{ClientCredentialsConfig, ServiceCredentials};
-
-// `config` is a `ClientCredentialsConfig` section (`client_id`, `client_secret`, optional
-// `scopes`; both values support `${VAR}`), validated at init.
-let credentials = ServiceCredentials::new(hub.get::<dyn AuthNResolverApi>()?, &config)?;
-let deadline = tokio::time::Instant::now() + CALL_BUDGET; // the operation's original deadline
-let ctx = credentials.security_context().await?;
-let response = tokio::time::timeout_at(deadline, call_downstream(&ctx)).await??;
-// Replay only when the downstream refused *this hop's bearer* before executing anything.
-if response.rejected_this_bearer_before_execution() {
-    // At most one replay, inside the same deadline. `StillRejected` means the resolver
-    // returned the same token or none: do not replay, fail the call.
-    let replacement = tokio::time::timeout_at(
-        deadline,
-        credentials.refreshed_security_context(&ctx),
-    )
-    .await??;
-    // Credential rotation may change the principal: never replay as someone else.
-    if replacement.subject_id() != ctx.subject_id()
-        || replacement.subject_tenant_id() != ctx.subject_tenant_id()
-    {
-        return Err(principal_changed());
-    }
-    return Ok(tokio::time::timeout_at(deadline, call_downstream(&replacement)).await??);
-}
-Ok(response)
-```
-
-The SDK never replays a call itself, and `refreshed_security_context` checks only that the
-bearer differs; the caller owns the identity check, the deadline and the single replay.
 
 ## Bearer adapter
 
