@@ -647,6 +647,8 @@ make fuzz-list     # List available targets
 
 Multiple automated scanners run on every pull request and/or on schedule:
 
+The measured coverage for each period — what ran, what a path filter skipped — together with the applicability matrix and the review step for their results is maintained in [scanning-coverage.md](./scanning-coverage.md):
+
 | Scanner | What It Checks | Trigger |
 |---|---|---|
 | **[CodeQL](https://codeql.github.com/)** | Static analysis for security vulnerabilities (Actions, Python, Rust) | PRs to `main` + weekly schedule |
