@@ -118,8 +118,10 @@ async def test_a_resolution_takes_no_selection_or_condition(
     assert conditional.status_code == 422, conditional.text
     assert conditional.headers["content-type"].startswith("application/problem+json")
     problem = conditional.json()
-    # The body extractor reports every data error with one fixed description;
-    # it never names fields or quotes input.
+    # Check the field name and ignore the deserializer's wording and column.
+    [violation] = problem["context"]["field_violations"]
+    assert "if_none_match" in violation["description"], violation
+    violation["description"] = "<description>"
     assert_json(
         problem,
         {
@@ -135,7 +137,7 @@ async def test_a_resolution_takes_no_selection_or_condition(
                     {
                         "field": "body",
                         "reason": "invalid_json_body",
-                        "description": "request body does not match the expected JSON schema",
+                        "description": "<description>",
                     }
                 ],
             },

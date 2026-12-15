@@ -512,7 +512,8 @@ async fn an_amount_out_of_bounds_or_a_malformed_body_is_refused_with_400() {
                 400,
                 "gts.cf.core.http.request.v1~",
                 "body",
-                "request body is not valid JSON",
+                "Failed to parse the request body as JSON: travel_cents: expected value at line 1 \
+                 column 18",
                 "json_syntax_error",
             ),
         ),

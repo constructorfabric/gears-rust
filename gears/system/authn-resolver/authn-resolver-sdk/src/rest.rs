@@ -1,8 +1,8 @@
 //! REST projection of [`AuthNResolverApi`] (authn-resolver DESIGN §3.3).
 //!
-//! `rest-server` exposes route registration. `rest-client` exposes sanitised
-//! wrappers such as [`crate::AuthNResolverApiRestClient`] so the generated
-//! fixed-endpoint and resolving clients stay private.
+//! `rest-server` exposes route registration. The hand-written `rest-client`
+//! implementations use this projection's HTTP binding and classify transport
+//! failures before converting them to sanitised canonical errors.
 //!
 //! Both routes are internal. `internal_auth_middleware` checks the process's
 //! `X-ToolKit-Internal-Token` on the platform plane. Credentials to validate

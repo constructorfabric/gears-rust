@@ -71,6 +71,10 @@ Both rebuild every call error with fixed text, keeping only its category and `re
 nothing a peer wrote reaches the caller or its logs. A `200` success whose identity has a nil
 subject or tenant is `Internal`.
 
+The SDK classifies a local transport timeout as `DeadlineExceeded`. A gateway response with
+HTTP `502` or `504` and no recognised canonical Problem becomes `ServiceUnavailable`.
+This mapping applies only to the AuthN REST clients.
+
 ### The SDK cache
 
 `CachedAuthNResolver` (feature `rest-client`) sits in front of the remote client. The full rules

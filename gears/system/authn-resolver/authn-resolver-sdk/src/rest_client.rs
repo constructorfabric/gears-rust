@@ -4,6 +4,8 @@
 //! replaces error text and preserves only the category and `retry_after`.
 //! A nil subject or tenant turns a success into `Internal`.
 
+mod transport;
+
 use std::future::Future;
 use std::sync::Arc;
 
@@ -11,9 +13,11 @@ use async_trait::async_trait;
 use time::UtcDateTime;
 use toolkit_canonical_errors::{CanonicalError, resource_error};
 use toolkit_contract::runtime::config::ClientConfig;
-use toolkit_contract::runtime::resolving::EndpointResolver;
+use toolkit_contract::runtime::resolving::{DirectoryResolvingClient, EndpointResolver};
+use toolkit_contract::runtime::transport_error::TransportError;
 use toolkit_contract::wiring::ClientTuning;
 use toolkit_security::PlatformSecurityContext;
+use transport::Transport;
 
 use crate::cache::CachedAuthNResolver;
 use crate::contract::AuthNResolverApi;
@@ -23,7 +27,6 @@ use crate::models::{
     ClientCredentialsRequest, WireSecret,
 };
 use crate::options::{AuthNClientOptions, AuthNClientOptionsError};
-use crate::rest;
 
 /// Error scope of a failed call to the `AuthN` resolver, as a consumer sees it.
 #[resource_error(toolkit_gts::gts_id!("cf.core.authn_resolver.request.v1~"))]
@@ -31,6 +34,10 @@ struct AuthNResolverCall;
 
 /// The fixed text of every normalised error.
 const CALL_FAILED: &str = "the AuthN resolver call failed";
+
+fn deadline_exceeded() -> CanonicalError {
+    AuthNResolverCall::deadline_exceeded("the AuthN resolver did not answer in time").create()
+}
 
 /// `err` rebuilt with a fixed text: only its category and `retry_after`
 /// survive.
@@ -42,10 +49,7 @@ pub fn normalize(err: &CanonicalError) -> CanonicalError {
         CanonicalError::InvalidArgument { .. } => AuthNResolverCall::invalid_argument()
             .with_constraint("the AuthN resolver refused the request as invalid")
             .create(),
-        CanonicalError::DeadlineExceeded { .. } => {
-            AuthNResolverCall::deadline_exceeded("the AuthN resolver did not answer in time")
-                .create()
-        }
+        CanonicalError::DeadlineExceeded { .. } => deadline_exceeded(),
         CanonicalError::NotFound { .. } => AuthNResolverCall::not_found(CALL_FAILED)
             .with_resource("authn-resolver")
             .create(),
@@ -217,7 +221,7 @@ fn delivered_issuance(
 /// [`AuthNResolverApi`] over REST at a fixed endpoint, with every error
 /// normalised. Built by `#[toolkit::provides]` for a REST wiring.
 pub struct AuthNResolverApiRestClient {
-    inner: rest::AuthNResolverApiRestClient,
+    inner: Transport,
 }
 
 impl AuthNResolverApiRestClient {
@@ -228,7 +232,7 @@ impl AuthNResolverApiRestClient {
     /// Whatever building the `toolkit-http` client returns.
     pub fn new(config: ClientConfig) -> Result<Self, toolkit_http::HttpError> {
         Ok(Self {
-            inner: rest::AuthNResolverApiRestClient::new(config)?,
+            inner: Transport::new(config)?,
         })
     }
 }
@@ -237,27 +241,25 @@ impl AuthNResolverApiRestClient {
 impl AuthNResolverApi for AuthNResolverApiRestClient {
     async fn authenticate(
         &self,
-        ctx: PlatformSecurityContext,
+        _ctx: PlatformSecurityContext,
         req: AuthenticationRequest,
     ) -> Result<AuthenticationOutcome, CanonicalError> {
         if req.breaks_bearer_rule() {
             return Ok(bearer_rule_rejection());
         }
-        let (outcome, time) = CallTime::of(self.inner.authenticate(ctx, req)).await;
+        let (outcome, time) = CallTime::of(self.inner.authenticate(&req)).await;
         outcome
-            .map_err(|e| normalize(&e))
             .and_then(usable_authentication)
             .map(|outcome| delivered_authentication(outcome, time))
     }
 
     async fn exchange_client_credentials(
         &self,
-        ctx: PlatformSecurityContext,
+        _ctx: PlatformSecurityContext,
         req: ClientCredentialsRequest,
     ) -> Result<ClientCredentialsOutcome, CanonicalError> {
-        let (outcome, time) = CallTime::of(self.inner.exchange_client_credentials(ctx, req)).await;
+        let (outcome, time) = CallTime::of(self.inner.exchange_client_credentials(&req)).await;
         outcome
-            .map_err(|e| normalize(&e))
             .and_then(usable_issuance)
             .and_then(|outcome| delivered_issuance(outcome, time))
     }
@@ -324,7 +326,7 @@ impl AuthNResolverApiRestResolvingClient {
     }
 }
 
-/// The generated resolving client with every error normalised and unusable
+/// The resolving client with every error normalised and unusable
 /// identities refused.
 fn sanitized(
     resolver: Arc<dyn EndpointResolver>,
@@ -332,37 +334,43 @@ fn sanitized(
     tuning: ClientTuning,
 ) -> Arc<dyn AuthNResolverApi> {
     Arc::new(Sanitized {
-        inner: rest::AuthNResolverApiRestResolvingClient::new(resolver, from_gear, tuning),
+        inner: DirectoryResolvingClient::new(resolver, from_gear, tuning, |config| {
+            Transport::new(config).map_err(TransportError::network)
+        }),
     })
 }
 
 struct Sanitized {
-    inner: rest::AuthNResolverApiRestResolvingClient,
+    inner: DirectoryResolvingClient<Transport>,
 }
 
 #[async_trait]
 impl AuthNResolverApi for Sanitized {
     async fn authenticate(
         &self,
-        ctx: PlatformSecurityContext,
+        _ctx: PlatformSecurityContext,
         req: AuthenticationRequest,
     ) -> Result<AuthenticationOutcome, CanonicalError> {
         self.inner
-            .authenticate(ctx, req)
+            .resolved()
             .await
-            .map_err(|e| normalize(&e))
+            .map_err(transport::map_error)?
+            .authenticate(&req)
+            .await
             .and_then(usable_authentication)
     }
 
     async fn exchange_client_credentials(
         &self,
-        ctx: PlatformSecurityContext,
+        _ctx: PlatformSecurityContext,
         req: ClientCredentialsRequest,
     ) -> Result<ClientCredentialsOutcome, CanonicalError> {
         self.inner
-            .exchange_client_credentials(ctx, req)
+            .resolved()
             .await
-            .map_err(|e| normalize(&e))
+            .map_err(transport::map_error)?
+            .exchange_client_credentials(&req)
+            .await
             .and_then(usable_issuance)
     }
 }

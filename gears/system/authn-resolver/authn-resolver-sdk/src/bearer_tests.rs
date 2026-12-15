@@ -99,12 +99,10 @@ fn errors_map_by_category_with_fixed_text() {
 
 #[test]
 fn deadline_exceeded_is_unavailable() {
-    let deadline = CanonicalError::from(
-        toolkit_contract::runtime::transport_error::TransportError::Timeout(
-            std::time::Duration::from_secs(1),
-        ),
-    );
-    assert!(matches!(deadline, CanonicalError::DeadlineExceeded { .. }));
+    #[toolkit_canonical_errors::resource_error(toolkit_gts::gts_id!("cf.core.authn_resolver.bearer_test.v1~"))]
+    struct Resolver;
+
+    let deadline = Resolver::deadline_exceeded("resolver deadline elapsed").create();
     assert!(matches!(map_error(&deadline), AuthNError::Unavailable));
 }
 

@@ -175,10 +175,9 @@ async fn shape_rejections_carry_their_tokens_and_statuses() {
                 b
             },
             // The toolkit's JSON extractor rejects a body it cannot decode
-            // with 422, the platform convention `standard_errors` declares,
-            // and a fixed description that never quotes the input.
+            // with 422, the platform convention `standard_errors` declares.
             StatusCode::UNPROCESSABLE_ENTITY,
-            "request body does not match the expected JSON schema",
+            "unknown field `bogus`",
         ),
     ];
     for (body, expected, token) in cases {

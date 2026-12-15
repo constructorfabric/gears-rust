@@ -280,10 +280,15 @@ client only: the in-process binding and the server side have none.
 - [ ] `p1` - **ID**: `cpt-cf-authn-resolver-component-rest-clients`
 
 Two clients reach a resolver in another process. `AuthNResolverApiRestResolvingClient` is the one
-`#[toolkit::consumes]` constructs: the SDK cache over the generated directory-resolving client.
+`#[toolkit::consumes]` constructs: the SDK cache over ToolKit's `DirectoryResolvingClient`.
 `AuthNResolverApiRestClient` targets a fixed endpoint and has no cache. Both call the REST surface once, without
 retries, rebuild every remote error from its category and retry hint, so no text written by the peer is forwarded, and
 refuse an unusable success.
+
+Both use the generated HTTP binding and ToolKit's `send_unary` runtime. The SDK handles
+`TransportError` before the shared conversion to `CanonicalError` so it can distinguish a local
+deadline (`DeadlineExceeded`) from a gateway `502` or `504` without a recognised Problem
+(`ServiceUnavailable`). A recognised Problem keeps its category.
 
 #### Service credentials
 
@@ -393,6 +398,9 @@ Rules common to both routes:
 The canonical type URI is `gts://gts.cf.core.errors.err.v1~cf.core.err.<category>.v1~` with a snake_case category.
 Workload failures carry `context.reason` (for example `MIXED_CREDENTIALS`). A `503` may include
 `context.retry_after_seconds` and the same integer delay in the `Retry-After` header.
+Both SDK registration functions apply `RedactJsonErrors` to the resolver routes. JSON extraction
+failures keep their status and reason code and use fixed descriptions so credentials in values
+or field names stay out of the Problem and its logs.
 
 | Status | Category | When |
 |--------|----------|------|

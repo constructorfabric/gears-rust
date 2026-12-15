@@ -21,6 +21,18 @@ fn representable_years_are_zero_through_9999() {
 }
 
 #[test]
+fn plain_and_escaped_timestamps_round_trip_with_fractional_seconds() {
+    let expected = r#"{"at":"2030-01-01T12:00:00.123456789Z"}"#;
+    for input in [
+        expected,
+        r#"{"at":"2030-01-01T14:00:00.123456789\u002B02:00"}"#,
+    ] {
+        let holder: Holder = serde_json::from_str(input).unwrap();
+        assert_eq!(serde_json::to_string(&holder).unwrap(), expected);
+    }
+}
+
+#[test]
 fn a_parse_error_does_not_quote_the_input() {
     let err = serde_json::from_str::<Holder>(r#"{"at":"secret-looking-input"}"#)
         .err()

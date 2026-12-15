@@ -143,6 +143,53 @@ async fn send(
 }
 
 #[tokio::test]
+async fn both_sdk_registrations_redact_only_authn_json_errors() {
+    use toolkit::api::RestRouteOptions;
+    use toolkit::api::rest::extract::Json;
+
+    for with_options in [false, true] {
+        let openapi = OpenApiRegistryImpl::new();
+        let service = Arc::new(MockAuthNResolver::new());
+        let router = axum::Router::new().route(
+            "/ordinary",
+            axum::routing::post(|_: Json<AuthenticationRequest>| async { StatusCode::OK }),
+        );
+        let router = if with_options {
+            authn_resolver_sdk::register_auth_n_resolver_api_rest_routes_with(
+                router,
+                &openapi,
+                service,
+                &RestRouteOptions::default(),
+            )
+            .unwrap()
+        } else {
+            authn_resolver_sdk::register_auth_n_resolver_api_rest_routes(router, &openapi, service)
+        }
+        .layer(axum::Extension(PlatformSecurityContext::outbound_marker()));
+
+        // A string in a boolean field makes the parser quote the value.
+        let auth = json!({ "bearer_token": "x", "fresh": PRESENTED });
+        let exchange = json!({ "client_id": "svc", "client_secret": "x", "fresh": PRESENTED });
+        for (path, request) in [(AUTHENTICATE, &auth), (EXCHANGE, &exchange)] {
+            let (status, _, body) = send(&router, json_post(path, request)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(!body.contains(PRESENTED));
+            let problem: Value = serde_json::from_str(&body).unwrap();
+            let violation = &problem["context"]["field_violations"][0];
+            assert_eq!(violation["reason"], "invalid_json_body");
+            assert_eq!(
+                violation["description"],
+                "request body does not match the expected JSON schema"
+            );
+        }
+
+        let (status, _, body) = send(&router, json_post("/ordinary", &auth)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(body.contains("fresh"));
+    }
+}
+
+#[tokio::test]
 async fn by_default_nothing_is_served_or_advertised() {
     let plugin = Arc::new(MockAuthNResolver::new());
     let (gear, router, _) = serve(&plugin, json!({ "vendor": "cf" })).await;

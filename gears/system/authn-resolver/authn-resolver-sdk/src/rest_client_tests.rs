@@ -1,14 +1,74 @@
 #![allow(clippy::expect_used)]
 
-use toolkit_canonical_errors::{CanonicalError, resource_error};
+use toolkit_canonical_errors::{CanonicalError, Problem, resource_error};
+use toolkit_contract::runtime::transport_error::TransportError;
 
-use super::normalize;
+use super::{normalize, transport::map_error};
 
 /// Stands in for a credential a peer echoed into its error text.
 const SENTINEL: &str = "sentinel-secret-8f3a";
 
 #[resource_error(toolkit_gts::gts_id!("cf.core.authn_resolver.peer_test.v1~"))]
 struct Peer;
+
+/// Keep the SDK's single-attempt JSON transport aligned with the REST projection.
+#[test]
+fn both_operations_are_unary_body_only_posts_without_retries() {
+    use toolkit_contract::ir::binding::{HttpFieldBinding, HttpMethod};
+
+    let binding = crate::auth_n_resolver_api_rest_http_binding();
+    for operation in ["authenticate", "exchange_client_credentials"] {
+        let method = binding.find_method(operation).expect("bound operation");
+        assert_eq!(method.http_method, HttpMethod::Post);
+        assert!(matches!(
+            method.field_bindings.as_slice(),
+            [HttpFieldBinding::Body]
+        ));
+        assert!(!method.retryable && !method.streaming);
+    }
+}
+
+#[test]
+fn local_deadline_and_gateway_failures_are_distinct() {
+    let timeout = TransportError::Timeout(std::time::Duration::from_secs(1));
+    assert!(matches!(
+        map_error(timeout),
+        CanonicalError::DeadlineExceeded { .. }
+    ));
+
+    for status in [502, 503, 504] {
+        let err = map_error(TransportError::HttpStatus {
+            status,
+            body: SENTINEL.to_owned(),
+            retry_after: None,
+        });
+        assert!(matches!(err, CanonicalError::ServiceUnavailable { .. }));
+        assert!(!format!("{err:?}").contains(SENTINEL));
+    }
+
+    // Text from a peer must never drive classification.
+    let failure = map_error(TransportError::HttpStatus {
+        status: 500,
+        body: format!("timeout after 1s: HTTP 504: {SENTINEL}"),
+        retry_after: None,
+    });
+    assert!(matches!(failure, CanonicalError::Internal { .. }));
+    assert!(!format!("{failure:?}").contains(SENTINEL));
+}
+
+#[test]
+fn a_recognised_problem_takes_precedence_over_the_gateway_status() {
+    let mut problem = Problem::from(Peer::deadline_exceeded(SENTINEL).create());
+    assert_eq!(problem.status, Some(504));
+    let err = map_error(TransportError::problem(problem.clone()));
+    assert!(matches!(err, CanonicalError::DeadlineExceeded { .. }));
+    assert!(!format!("{err:?}").contains(SENTINEL));
+
+    problem.problem_type = "about:blank".to_owned();
+    let err = map_error(TransportError::problem(problem));
+    assert!(matches!(err, CanonicalError::ServiceUnavailable { .. }));
+    assert!(!format!("{err:?}").contains(SENTINEL));
+}
 
 /// One error of every category, each carrying [`SENTINEL`] wherever the
 /// category takes text.

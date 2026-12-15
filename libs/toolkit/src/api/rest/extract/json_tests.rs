@@ -96,7 +96,7 @@ async fn malformed_json_returns_400_problem() {
                 "resource_type": RESOURCE_TYPE,
                 "field_violations": [{
                     "field": "body",
-                    "description": "request body is not valid JSON",
+                    "description": "Failed to parse the request body as JSON: key must be a string at line 1 column 2",
                     "reason": "json_syntax_error",
                 }],
             },
@@ -124,7 +124,7 @@ async fn unknown_field_returns_422_problem_with_code() {
                 "resource_type": RESOURCE_TYPE,
                 "field_violations": [{
                     "field": "body",
-                    "description": "request body does not match the expected JSON schema",
+                    "description": "Failed to deserialize the JSON body into the target type: extra: unknown field `extra`, expected `name` at line 1 column 19",
                     "reason": "invalid_json_body",
                 }],
             },
@@ -177,7 +177,7 @@ async fn invalid_enum_variant_returns_422_problem() {
                 "resource_type": RESOURCE_TYPE,
                 "field_violations": [{
                     "field": "body",
-                    "description": "request body does not match the expected JSON schema",
+                    "description": "Failed to deserialize the JSON body into the target type: mode: unknown variant `not_a_real_mode`, expected `monotonic` or `stateless` at line 1 column 25",
                     "reason": "invalid_json_body",
                 }],
             },
@@ -250,7 +250,7 @@ async fn oversized_body_returns_problem_with_axum_status() {
                 "resource_type": RESOURCE_TYPE,
                 "field_violations": [{
                     "field": "body",
-                    "description": "request body exceeds the size limit",
+                    "description": "Failed to buffer the request body: length limit exceeded",
                     "reason": "json_body_read_error",
                 }],
             },
@@ -296,7 +296,7 @@ mod no_input_in_diagnostics {
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
-    use super::super::Json;
+    use super::super::{Json, RedactJsonErrors};
     use super::{INVALID_ARGUMENT_TYPE, RESOURCE_TYPE};
 
     const SECRET: &str = "s3cr3t-SENTINEL-7f2c";
@@ -328,6 +328,7 @@ mod no_input_in_diagnostics {
                 "/credentials",
                 post(|Json(_c): Json<Credentials>| async { StatusCode::OK }),
             )
+            .layer(axum::Extension(RedactJsonErrors))
             .layer(axum::middleware::from_fn(
                 crate::api::canonical_error_layer::canonical_error_middleware,
             ));

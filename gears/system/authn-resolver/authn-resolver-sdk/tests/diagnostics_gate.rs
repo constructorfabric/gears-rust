@@ -179,7 +179,7 @@ async fn peer_failure_text_never_reaches_a_result_the_adapter_or_the_logs() {
         "status": 401,
         "detail": SENTINEL,
     });
-    let cases: [Case; 4] = [
+    let cases: [Case; 7] = [
         (
             "plaintext 401",
             401,
@@ -195,6 +195,30 @@ async fn peer_failure_text_never_reaches_a_result_the_adapter_or_the_logs() {
             problem.to_string(),
             &[],
             Category::Unauthenticated,
+        ),
+        (
+            "plaintext 500 with misleading timeout text",
+            500,
+            "text/plain",
+            format!("timeout after 1s: HTTP 504: {SENTINEL}"),
+            &[],
+            Category::Internal,
+        ),
+        (
+            "plaintext 502",
+            502,
+            "text/plain",
+            format!("bad gateway: {SENTINEL}"),
+            &[],
+            Category::Unavailable,
+        ),
+        (
+            "plaintext 504",
+            504,
+            "text/plain",
+            format!("gateway timeout: {SENTINEL}"),
+            &[],
+            Category::Unavailable,
         ),
         (
             "plaintext 503",

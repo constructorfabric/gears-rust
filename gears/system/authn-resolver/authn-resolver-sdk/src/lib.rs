@@ -47,6 +47,8 @@ pub mod options;
 mod rest;
 #[cfg(feature = "rest-client")]
 mod rest_client;
+#[cfg(feature = "rest-server")]
+mod rest_server;
 pub mod scopes;
 pub mod service_credentials;
 
@@ -75,12 +77,12 @@ pub use options::{
     S2sCacheSettings,
 };
 pub use rest::{AuthNResolverApiRest, auth_n_resolver_api_rest_http_binding};
-#[cfg(feature = "rest-server")]
-pub use rest::{
-    register_auth_n_resolver_api_rest_routes, register_auth_n_resolver_api_rest_routes_with,
-};
 #[cfg(feature = "rest-client")]
 pub use rest_client::{AuthNResolverApiRestClient, AuthNResolverApiRestResolvingClient};
+#[cfg(feature = "rest-server")]
+pub use rest_server::{
+    register_auth_n_resolver_api_rest_routes, register_auth_n_resolver_api_rest_routes_with,
+};
 pub use scopes::{ScopeSet, ScopeSetError};
 pub use service_credentials::{
     ClientCredentialsConfig, ClientCredentialsConfigError, ServiceCredentials,
