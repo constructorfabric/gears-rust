@@ -3,7 +3,7 @@ status: proposed
 date: 2026-12-13
 ---
 
-# Production AuthN for Out-of-Process Workers — Remote AuthN Resolver in Flight Control, Workload-Authenticated Hop
+# Production AuthN for Out-of-Process Workers — Embedded OIDC by Default, Remote AuthN Resolver as an Option
 
 **ID**: `cpt-cf-adr-oop-worker-authn`
 
@@ -14,8 +14,8 @@ date: 2026-12-13
 ## Context and Problem Statement
 
 The [two-plane model](0008-cpt-cf-adr-two-plane-auth.md) requires every hop to re-validate the tenant bearer through
-the AuthN Resolver contract. It does not decide where the resolver and its IdP plugin run for an out-of-process (OoP)
-worker in production.
+the AuthN Resolver contract, and its consequences say the resolver is embedded in each pod. It does not say what a
+production out-of-process (OoP) worker ships with, or when a resolver in another process may be used instead.
 
 The OoP host already fails closed without an authenticator. `OopHttpServer::resolve_bearer_authenticator`
 ([`oop_serve.rs`](../../../../libs/toolkit/src/runtime/oop_serve.rs), called from `HostRuntime` in
@@ -23,7 +23,7 @@ The OoP host already fails closed without an authenticator. `OopHttpServer::reso
 `DynBearerAuthenticator` that a gear published into the `ClientHub`. `OopHttpServer::check_route_auth` refuses to start
 a gear that declares tenant operations when there is none and `oop_http.auth_disabled` is not set.
 
-No 1.0 binary has a production source for that authenticator. The Event Broker worker
+No 1.0 image ships a production source for that authenticator. The Event Broker worker
 ([`composition.rs`](../../../../gears/system/event-broker/event-broker-server/src/composition.rs)) either embeds
 `authn-resolver` and `oidc-authn-plugin` (feature `oidc-authn`) or injects the test-only
 `FlightControlBearerAuthenticator`
@@ -33,71 +33,91 @@ feature `e2e-flight-control`). The Flight Control release image is built with `s
 ([`values.yaml`](../../../../apps/cf-gears-flight-control/deploy/helm/flight-control/values.yaml)).
 
 Draft PR #6448 turns the AuthN Resolver into ToolKit contracts and adds a **remote role (`rest.enabled: true`)**: a REST
-projection, a directory-resolving client with a bounded SDK cache, workload authentication on the resolver routes and
-an e2e suite. It leaves the production default to this ADR (#6273). This ADR builds on #6448 and stays `proposed` until
-it merges.
+projection, a directory-resolving client with a bounded SDK cache, workload authentication on the resolver routes and an
+e2e suite. It allows both an embedded and a remote resolver and leaves the production default to this ADR (#6273). This
+ADR builds on #6448 and stays `proposed` until it merges.
 
 ## Decision Drivers
 
-* **Replaceable IdP (criterion C2 of #5448).** A vendor brings its own IdP through an AuthN Resolver plugin without
-  rebuilding every worker binary.
+* **Replaceable IdP (criterion C2 of #5448).** A vendor brings its own IdP. An OIDC IdP needs configuration only; an IdP
+  that needs its own AuthN Resolver plugin should not force a rebuild of every worker binary.
+* **Few dependencies on the tenant path.** Validating a token should not need another platform process.
 * **IdP configuration and key material in few places.** OIDC discovery, JWKS, S2S client secrets and IdP network
-  access should not be needed in every process.
+  access in every process are a cost.
 * **One behaviour on every hop.** Every hop accepts the same tokens with the same identity mapping.
 * **Fail closed.** No path turns a failed check into an anonymous context or a served request.
 * **Independent workload identity.** The worker's identity on the resolver hop does not depend on the resolver.
 * **Stable contracts (criterion C10 of #5448).** No contract change after #6448.
-* **No new 1.0 deployment unit** beyond [DESIGN.md §3.8](../DESIGN.md#38-deployment-topology). Flight Control already
-  validates edge bearers with `authn-resolver`.
+* **No new 1.0 deployment unit** beyond [DESIGN.md §3.8](../DESIGN.md#38-deployment-topology).
 
 ## Considered Options
 
-* **Option A**: Embedded production OIDC on every hop: each worker links `authn-resolver` and `oidc-authn-plugin`.
-* **Option B**: Remote AuthN Resolver in Flight Control: workers link no resolver and no plugin, call the resolver in
-  Flight Control over REST and authenticate that hop with their platform-plane workload credential.
-* **Option C**: Remote AuthN Resolver as its own unit (`authn-resolver-oop`, the #6448 e2e topology) as the default.
+* **Option A**: Embedded only: each worker links `authn-resolver` and a production AuthN plugin.
+* **Option B**: Remote only: workers link no resolver and no plugin, call a resolver in another process over REST and
+  authenticate that hop with their platform-plane workload credential.
+* **Option C**: Both are supported, embedded OIDC is the default and remote is an operator's choice.
 
 ## Decision Outcome
 
-Chosen option: **"Option B — remote AuthN Resolver in Flight Control"**.
+Chosen option: **"Option C — both, embedded OIDC by default"**.
 
-Every production OoP worker that serves tenant routes gets its tenant-plane authenticator from a remote
-`AuthNResolverApi` client. The resolver and the production IdP plugin run in Flight Control, whose `authn-resolver`
-plays the remote role (`rest.enabled: true`). The worker authenticates itself to the resolver, and to peers on
-platform-plane calls, with its own workload credential ([ADR-0006](0006-cpt-cf-adr-platform-plane-auth.md)). Option C
-stays a permitted operator variant (see [Dedicated resolver variant](#dedicated-resolver-variant)).
+Every production OoP worker that serves tenant routes gets its tenant-plane authenticator from `AuthNResolverApi`, in
+one of two ways:
+
+* **Embedded (default).** The worker links `authn-resolver` and `oidc-authn-plugin` and validates tokens in process. The
+  1.0 images are built this way. An OIDC IdP is replaced by configuration.
+* **Remote (option).** The worker links neither and calls a resolver in another process. It is meant for an IdP that
+  needs its own AuthN plugin, because plugins run only in the resolver's process, and for installations that keep IdP
+  access and secrets out of the workers. The rules in [Remote resolver](#remote-resolver) apply only here.
+
+The choice is made when the worker is built, because it decides which crates are linked. A worker has exactly one of the
+two and never falls back from one to the other. Handlers, the `AuthNResolverApi` contract and the meaning of a token do
+not depend on the choice. All processes of an installation MUST use the same IdP and identity mapping.
 
 | Process | Tenant-plane authenticator | AuthN plugin linked |
 |---------|----------------------------|---------------------|
-| Flight Control | Local binding of its `authn-resolver` (remote role on); api-gateway validates edge bearers in process | Yes, the production plugin |
-| OoP worker with tenant routes | Remote `AuthNResolverApi` client over REST, with the SDK cache | No |
+| Flight Control | Local binding of its `authn-resolver`; api-gateway validates edge bearers in process | Yes, the production plugin |
+| OoP worker with tenant routes, embedded (default) | Local binding of its own `authn-resolver` | Yes, the production plugin |
+| OoP worker with tenant routes, remote | Remote `AuthNResolverApi` client over REST, with the SDK cache | No |
 | OoP worker with platform routes only (e.g. `cluster-oop`) | None | No |
 | Profile 1 | Local binding, unchanged | Yes |
 
 ### How a worker gets its `DynBearerAuthenticator`
 
+**Embedded.** The linked `authn-resolver` gear publishes the bearer adapter over its local binding. The Event Broker
+worker's `oidc-authn` feature is the first instance, and PR #6520 builds its image with it. The resolver and plugin read
+their `gears.authn-resolver` and `gears.oidc-authn-plugin` sections; an embedded resolver keeps `rest.enabled: false`.
+
+**Remote.**
+
 1. A **bridge gear** declares
    `#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]`. Its first instance
    is the `authn-bridge` gear (`examples/toolkit/api-contracts/api-contracts-consumer/src/authn_bridge.rs`, PR #6448);
-   #6287 moves it to a crate every 1.0 binary links.
+   #6287 moves it to a crate a remote worker build links.
 2. The `consumes` wiring builds `AuthNResolverApiRestResolvingClient` (PR #6448): the directory-resolving REST client
    wrapped in the SDK cache, configured by `clients.consumes.authn-resolver`. The declaration gates the worker's
    readiness until a resolver is registered ([ADR-0005](0005-cpt-cf-adr-eventual-readiness.md)).
 3. In `post_init` the bridge calls `authn_resolver_sdk::publish_bearer_authenticator`, which publishes the SDK bearer
    adapter as the `DynBearerAuthenticator`.
-4. `resolve_bearer_authenticator` installs it, `check_route_auth` passes, and `security_context_middleware` validates
-   every tenant request through it.
 
-The SDK cache is adopted as #6448 defines it (authn-resolver DESIGN §4.1, PR #6448): only `Authenticated` results are
-stored, reuse never outlives the plugin's `CachePolicy`, the SDK ceiling or `expires_at`, and the window is a reuse
-window, not a revocation guarantee.
+In both cases `resolve_bearer_authenticator` installs it, `check_route_auth` passes, and `security_context_middleware`
+validates every tenant request through it.
 
-### Trust root of a remote worker
+The SDK cache of the remote client is adopted as #6448 defines it (authn-resolver DESIGN §4.1, PR #6448): only
+`Authenticated` results are stored, reuse never outlives the plugin's `CachePolicy`, the SDK ceiling or `expires_at`,
+and the window is a reuse window, not a revocation guarantee.
+
+### Remote resolver
+
+This section and its subsections apply only to workers that use the remote option.
+
+#### Trust root of a remote worker
 
 A remote worker never checks the IdP signature; it accepts the resolver's `Authenticated` answer. Against ADR-0008,
 where the IdP signature is the trust root on every hop, the worker's trust root becomes **the authenticity of the
 resolver's response plus the integrity of the `authn-resolver` directory entry**. A forged response, or a directory
-entry that points at a process that is not Flight Control's resolver, would let any token through. Two rules protect it:
+entry that points at a process that is not the installation's resolver, would let any token through. Two rules protect
+it:
 
 1. **Protected hop, or no start.** In production the worker-to-resolver hop MUST use server-verified TLS
    (`require_tls: true` on `clients.consumes.authn-resolver`) or a declared mesh with mTLS, as defined by
@@ -105,20 +125,21 @@ entry that points at a process that is not Flight Control's resolver, would let 
    composition MUST refuse to start otherwise, with a startup error naming
    `clients.consumes.authn-resolver.require_tls` (`AUTHN_HOP_UNPROTECTED`). This matches the #6448 rule "In
    production every consumer's hop is protected" (authn-resolver DESIGN §3.8, PR #6448).
-2. **Only Flight Control registers the resolver.** `registration_authorized`
-   ([`authz.rs`](../../../../gears/system/service-discovery/src/domain/authz.rs)) lets a peer act on the gear named
-   like its own identity (a ServiceAccount within the namespace allowlist when one is set, a SPIFFE name within the
-   trust-domain allowlist, a shared-secret `peer_name`), and lets any peer in `trusted_registrars` act on every name.
-   So today any of these can claim `authn-resolver`. Under this option the directory MUST treat `authn-resolver` as a
-   reserved name: only Flight Control's in-process advertiser (the directory-register phase over the local
-   `DirectoryClient`) may register it. A remote `RegisterInstance`, `DeregisterInstance` or `Heartbeat` for it is
-   refused whatever the caller's identity, `trusted_registrars` included, since a remote deregister or heartbeat would
-   otherwise be a denial-of-service path. The check is unconditional in the three gRPC handlers
+2. **Only the chosen resolver host registers the name.** `registration_authorized`
+   ([`authz.rs`](../../../../gears/system/service-discovery/src/domain/authz.rs)) lets a peer act on the gear named like
+   its own identity (a ServiceAccount within the namespace allowlist when one is set, a SPIFFE name within the
+   trust-domain allowlist, a shared-secret `peer_name`), and lets any peer in `trusted_registrars` act on every name. So
+   today any of these can claim `authn-resolver`. The directory MUST treat `authn-resolver` as a reserved name: only
+   Flight Control's in-process advertiser (the directory-register phase over the local `DirectoryClient`), or the one
+   identity named for the [dedicated variant](#dedicated-resolver-variant), may register it. Any other remote
+   `RegisterInstance`, `DeregisterInstance` or `Heartbeat` for it is refused whatever the caller's identity,
+   `trusted_registrars` included, since a remote deregister or heartbeat would otherwise be a denial-of-service path.
+   The check is unconditional in the three gRPC handlers
    ([`server.rs`](../../../../gears/system/service-discovery/src/server.rs)), not inside `registration_authorized`:
-   `authorize_registration` lets a request through when it carries no `PlatformSecurityContext` and the listener has
-   no enforcement marker (`PlatformAuthEnforced`). This also enforces one resolver topology per installation.
+   `authorize_registration` lets a request through when it carries no `PlatformSecurityContext` and the listener has no
+   enforcement marker (`PlatformAuthEnforced`). This also enforces one resolver topology per installation.
 
-### Workload authentication on the resolver hop
+#### Workload authentication on the resolver hop
 
 The resolver routes (`POST /authn-resolver/v1/authenticate`, `POST /authn-resolver/v1/exchange-client-credentials`)
 take `&PlatformSecurityContext`, so the generated client sends the workload credential as `X-ToolKit-Internal-Token`,
@@ -131,45 +152,15 @@ never `Authorization`. The bearer being checked travels in the body as data.
 * **Independence.** The credential is validated against an external trust anchor, never by the resolver being called.
   ADR-0006 Option E (an S2S JWT validated by `AuthNResolverApi`) is excluded for this hop.
 * **Peers.** The same credential serves the worker's other platform-plane calls (directory, GTS publication, Event
-  Broker to `cluster-oop`). Tenant-scoped calls to peers carry the tenant bearer, and the peer validates it through the
-  resolver. A request carries one plane (ADR-0008).
+  Broker to `cluster-oop`). Tenant-scoped calls to peers carry the tenant bearer, and the peer validates it through its
+  own authenticator. A request carries one plane (ADR-0008).
 
-### Failure behaviour
+#### Flight Control as the remote resolver
 
-The worker fails closed: never an anonymous context, never a fallback to an embedded resolver, a static plugin or
-`auth_disabled`, and never a `401` that blames the caller's token for an infrastructure failure. The mapping is the SDK
-bearer adapter (authn-resolver DESIGN §3.3, PR #6448) and `authn_error_to_response`
-([`auth.rs`](../../../../libs/toolkit-http-middleware/src/auth.rs)).
-
-| Situation | Resolver client result | Worker response |
-|-----------|------------------------|-----------------|
-| Token accepted | `Authenticated` | Handler runs |
-| Token refused by the plugin | `Rejected(reason)` | `401` (`AUTHN_FAILED`) |
-| Resolver unreachable or unregistered, circuit open, plugin or IdP unavailable | `ServiceUnavailable` | `503` with `Retry-After` |
-| Client deadline exceeded | `DeadlineExceeded` | `503` with `Retry-After` |
-| Flight Control refuses the worker's workload credential | `Unauthenticated` | `500` |
-| Unusable resolver success | `Internal` | `500` |
-| No authenticator at startup | (startup) | The worker refuses to start |
-
-### `static-authn-plugin` and other test authenticators
-
-`static-authn-plugin` is for tests, examples and local development. The following MUST rules are **not yet enforced**;
-#6287 owns them. The Flight Control image breaks rules 4 and 5 today.
-
-1. A production worker composition links no AuthN plugin and no `authn-resolver` gear.
-2. A production worker composition refuses `oop_http.auth_disabled` (the Event Broker `read_config` already does).
-3. A production worker composition installs no injected authenticator other than the resolver adapter;
-   `FlightControlBearerAuthenticator` and similar fixtures stay behind test features.
-4. The Flight Control release image is built with `oidc-authn` and without `static-authn`; its chart does not default
-   to `accept_all`.
-5. A release check, next to `make check-release-resolver`, fails when an image in `deploy/components.yaml` enables
-   `static-authn`.
-
-### Flight Control
-
-Flight Control's own gears use the local binding without the SDK cache. With `rest.enabled: true` its `authn-resolver`
-mounts `/authn-resolver/v1` on Flight Control's REST host and is advertised under `authn-resolver` by the
-directory-register phase. With replicated Flight Control
+Flight Control's own gears use the local binding without the SDK cache. The remote role is off by default; an operator
+who chooses the remote option turns it on in Flight Control, or runs the dedicated variant below. With `rest.enabled:
+true` its `authn-resolver` mounts `/authn-resolver/v1` on Flight Control's REST host and is advertised under
+`authn-resolver` by the directory-register phase. With replicated Flight Control
 ([ADR-0011](0011-cpt-cf-adr-directory-persistence-and-replication.md)) each replica runs the same resolver and plugin
 configuration; plugin caches are per replica.
 
@@ -180,11 +171,18 @@ refuses with `401` a call without a validated workload credential, or one that c
 (`MIXED_CREDENTIALS`, already on main), even with `auth_disabled`. A separate internal listener, which ADR-0006 and
 ADR-0008 recommend, is a follow-up.
 
-**1.0 blockers for this default** (user decision, 2026-12-13): any workload that passes workload authentication may
-call both routes today, and nothing bounds the work it causes. Before 1.0 ships with the resolver in Flight Control:
+**PRD of #6448.** `cpt-cf-authn-resolver-fr-remote-role` says that a resolver embedded in another host MUST NOT be
+reachable as a remote resolver, so that it does not become an authentication oracle at the edge. Hosting the remote role
+in Flight Control needs that requirement relaxed for a platform-authenticated listener. Until this is agreed with #6448,
+only the dedicated variant conforms to it.
+
+**Conditions for the remote option in production.** Any workload that passes workload authentication may call both
+routes today, and nothing bounds the work it causes. Before the remote option is declared supported in production:
 
 * **#6441**: bound concurrent work per resolver replica and failed exchanges per caller;
 * **#6440, minimal allowlist**: only the platform service accounts and namespaces may call the routes.
+
+They do not block Platform 1.0, whose images use the embedded default.
 
 The dedicated variant below is the isolation mitigation for operators who want the IdP load out of the control plane.
 
@@ -192,15 +190,7 @@ The dedicated variant below is the isolation mitigation for operators who want t
 false`. The Flight Control-hosted role is expected to work through the same mechanism but is unverified until #6287
 adds its configuration and tests.
 
-### Profile 2 children
-
-Children spawned by the Profile 2 backend (`libs/toolkit/src/backends/local.rs`) are OoP workers and take the same
-bridge. Because the resolver routes require a workload credential, a child that serves tenant routes needs
-`oop_http.internal_auth`. The parent host gives the child its shared secret through the spawn environment (later the
-bootstrap token ADR-0006 plans). This tightens ADR-0006's plain-UDS mode but is not a regression: OoP HTTP has no UDS
-listener.
-
-### Dedicated resolver variant
+#### Dedicated resolver variant
 
 An operator may run `authn-resolver-oop` with the remote role on. One topology per installation then requires Flight
 Control's remote role to be off (`rest.enabled: false`), so that its in-process advertiser does not register
@@ -209,17 +199,60 @@ the directory configuration (the dedicated unit's ServiceAccount or SPIFFE name)
 heartbeat of `authn-resolver`, and refuses every other. Workers do not change. The variant isolates IdP load and plugin
 releases from the control plane. It has no 1.0 chart.
 
+### Failure behaviour
+
+The worker fails closed: never an anonymous context, never a fallback to the other option, a static plugin or
+`auth_disabled`, and never a `401` that blames the caller's token for an infrastructure failure. The mapping is the SDK
+bearer adapter (authn-resolver DESIGN §3.3, PR #6448) and `authn_error_to_response`
+([`auth.rs`](../../../../libs/toolkit-http-middleware/src/auth.rs)).
+
+The rows about reaching the resolver apply only to the remote option.
+
+| Situation | Resolver result | Worker response |
+|-----------|-----------------|-----------------|
+| Token accepted | `Authenticated` | Handler runs |
+| Token refused by the plugin | `Rejected(reason)` | `401` (`AUTHN_FAILED`) |
+| Resolver unreachable or unregistered, circuit open, plugin or IdP unavailable | `ServiceUnavailable` | `503` with `Retry-After` |
+| Client deadline exceeded | `DeadlineExceeded` | `503` with `Retry-After` |
+| The resolver's host refuses the worker's workload credential | `Unauthenticated` | `500` |
+| Unusable resolver success | `Internal` | `500` |
+| No authenticator at startup | (startup) | The worker refuses to start |
+
+### `static-authn-plugin` and other test authenticators
+
+`static-authn-plugin` is for tests, examples and local development. The following MUST rules are **not yet enforced**;
+#6287 owns them. The Flight Control image breaks rules 4 and 5 today.
+
+1. A production worker composition links no test AuthN plugin. A remote build links no `authn-resolver` gear and no
+   AuthN plugin.
+2. A production worker composition refuses `oop_http.auth_disabled` (the Event Broker `read_config` already does).
+3. A production worker composition installs no authenticator other than the resolver adapter, local or remote;
+   `FlightControlBearerAuthenticator` and similar fixtures stay behind test features.
+4. The Flight Control release image is built with `oidc-authn` and without `static-authn`; its chart does not default
+   to `accept_all`.
+5. A release check, next to `make check-release-resolver`, fails when an image in `deploy/components.yaml` enables
+   `static-authn`.
+
+### Profile 2 children
+
+Children spawned by the Profile 2 backend (`libs/toolkit/src/backends/local.rs`) are OoP workers and have the same
+two options. Because the resolver routes require a workload credential, a child that uses the remote option needs
+`oop_http.internal_auth`. The parent host gives the child its shared secret through the spawn environment (later the
+bootstrap token ADR-0006 plans). This tightens ADR-0006's plain-UDS mode but is not a regression: OoP HTTP has no UDS
+listener.
+
 ### Consequences
 
+* **Each embedded worker carries the IdP integration**: plugin, configuration, JWKS fetching, IdP network access and,
+  when it acts as itself, its S2S secrets. Version and configuration parity across images is a release concern.
+* **Tenant traffic does not depend on Flight Control for token validation** by default. With the remote option it does
+  on a cache miss (`503` without a resolver).
+* **A vendor with an OIDC IdP changes configuration.** A vendor with its own AuthN plugin either builds the workers with
+  that plugin or uses the remote option and builds only the resolver's host.
 * **Remote workers trust the resolver, not the IdP signature directly**, under the two MUST rules above.
-* **IdP integration lives in one unit.** A vendor replaces the IdP by building Flight Control with its plugin. Workers
-  need no plugin, JWKS or IdP access; a worker acting as itself still exchanges its own S2S credentials through the
-  resolver.
-* **Flight Control is an availability dependency of tenant traffic** on a cache miss (`503` without it); replicated
-  Flight Control mitigates.
-* **Flight Control carries IdP load and is exposed to any authenticated workload** until #6440 (minimal allowlist) and
-  #6441 land; both block 1.0 for this default.
-* **Per-hop budget.** `cpt-cf-nfr-per-hop-revalidation` (≤ ~0.5 ms per hop) is amended. A cache hit makes no network
+* **Two topologies to test.** Both run the same token scenarios.
+* **Per-hop budget.** `cpt-cf-nfr-per-hop-revalidation` (≤ ~0.5 ms per hop) holds for an embedded resolver and is
+  amended for a remote one. A cache hit makes no network
   call and stays within ~0.5 ms. A cache miss costs one network call, whose overhead is budgeted by
   `cpt-cf-nfr-oop-latency` (p95 < 5 ms localhost, < 10 ms in a cluster, handler time excluded), plus the resolver's
   handler time, which is the plugin's validation. The PRD update is a follow-up in the docs stack.
@@ -228,52 +261,51 @@ releases from the control plane. It has no 1.0 chart.
 
 ### Confirmation
 
-* **Code review.** No 1.0 worker crate depends on `authn-resolver` or an AuthN plugin in production; each worker with
-  tenant routes links the shared bridge.
-* **Composition tests.** A production composition refuses `auth_disabled`, an unprotected resolver hop
-  (`AUTHN_HOP_UNPROTECTED`) and any authenticator other than the resolver adapter.
-* **Directory test.** A remote `RegisterInstance`, `DeregisterInstance` or `Heartbeat` for `authn-resolver` is refused,
-  from a `trusted_registrars` peer and on a listener without enforcement as well.
+* **Code review.** Each 1.0 worker with tenant routes links either `authn-resolver` with a production plugin, or the
+  shared bridge, never both.
+* **Composition tests.** A production composition refuses `auth_disabled`, a test AuthN plugin, any authenticator other
+  than the resolver adapter and, with the remote option, an unprotected resolver hop (`AUTHN_HOP_UNPROTECTED`).
+* **Directory test.** A remote `RegisterInstance`, `DeregisterInstance` or `Heartbeat` for `authn-resolver` from any
+  identity other than the configured dedicated resolver is refused, from a `trusted_registrars` peer and on a listener
+  without enforcement as well.
 * **Release check** of rule 5.
-* **End-to-end test** on the shared harness (#6291), Flight Control hosting the resolver, a worker without one:
+* **End-to-end test** on the shared harness (#6291), for a worker with an embedded resolver and the OIDC plugin against
+  a test IdP:
   1. a valid token reaches the worker with the subject and tenant the plugin mapped;
-  2. a rejected token gets `401`;
-  3. with the resolver down, an uncached token gets `503`, not `401` and not anonymous;
-  4. a call to the resolver routes without a valid workload credential, or with only a tenant bearer, gets `401`; one
-     with both credentials gets `401 MIXED_CREDENTIALS`.
-
-  AUTHN-REM-001, -002 and -005 of the #6448 suite (`testing/e2e/suites/authn_resolver`) cover 1 to 3 for the dedicated
-  variant; #6291 runs them against Flight Control and adds 4.
+  2. a rejected token (wrong signature, expired) gets `401`;
+  3. with the IdP keys unavailable and not cached, a token gets `503`, not `401` and not anonymous.
+* **End-to-end test for the remote option**: the same three scenarios with the resolver down instead of the IdP, plus a
+  call to the resolver routes without a valid workload credential, or with only a tenant bearer, gets `401`, and one
+  with both credentials gets `401 MIXED_CREDENTIALS`. AUTHN-REM-001, -002 and -005 of the #6448 suite
+  (`testing/e2e/suites/authn_resolver`) cover the first three for the dedicated variant.
 
 ## Pros and Cons of the Options
 
-### Option A: Embedded production OIDC on every hop
+### Option A: Embedded only
 
 * Good, because a worker validates without a network call and keeps working when Flight Control is unreachable.
 * Good, because each hop checks the IdP signature itself.
+* Good, because the Event Broker worker already has it and it adds no service-to-service hop to protect.
 * Bad, because every binary needs IdP configuration, IdP network access, JWKS fetching and S2S secrets.
-* Bad, because each binary links its own plugin copy; version and configuration parity becomes a release concern.
-* Bad, because a third-party IdP means rebuilding and releasing every worker (against C2 of #5448).
-* Bad, because there is no common point for caching, issuance budgets or revocation checks.
+* Bad, because an IdP that needs its own plugin means rebuilding and releasing every worker (against C2 of #5448).
 
-### Option B: Remote AuthN Resolver in Flight Control (chosen)
+### Option B: Remote only
 
 * Good, because IdP integration, configuration and secrets live in one unit, and a vendor replaces one unit.
 * Good, because every hop uses the same plugin and identity mapping.
-* Good, because it reuses the ADR-0006 workload credential and adds no deployment unit.
 * Bad, because the worker's trust root moves to the resolver response and its directory entry (two MUST rules).
 * Bad, because tenant traffic needs a reachable resolver on a cache miss.
 * Bad, because the hop carries bearers and secrets and depends on transport protection (ADR-0013).
-* Bad, because the control plane takes IdP load and is reachable by any authenticated workload until #6440 (minimal
-  allowlist) and #6441 land, which makes both 1.0 blockers.
+* Bad, because every installation, including one with a plain OIDC IdP, waits for #6440 and #6441.
 
-### Option C: Dedicated resolver unit as the default
+### Option C: Both, embedded by default (chosen)
 
-* Good, because IdP load, plugin releases and failures are isolated from the control plane.
-* Good, because #6448 already tests it.
-* Bad, because it adds a unit, chart and image the 1.0 deployment table does not have.
-* Bad, because it adds an availability dependency beside Flight Control.
-* Kept as a permitted operator variant without a 1.0 chart.
+* Good, because the common case, an OIDC IdP, needs configuration only and no extra hop.
+* Good, because a vendor with its own plugin still rebuilds one unit instead of every worker.
+* Good, because the remote option's extra rules and open issues affect only those who use it.
+* Good, because both use the same contract, so a worker moves between them without a code change in its gears.
+* Bad, because two topologies are built, tested and documented.
+* Bad, because the default keeps IdP configuration and secrets in every worker.
 
 ## More Information
 
@@ -281,20 +313,21 @@ releases from the control plane. It has no 1.0 chart.
 
 * **Resolver side: PR #6448** (closes #5764): contracts, REST projection, remote role, workload authentication, SDK
   cache, bearer adapter, `ServiceCredentials`, the bridge example and the `authn_resolver` e2e suite.
-* **Worker side: #6287**: shared bridge, wiring and per-binary changes, Flight Control remote role, the static-authn
-  rules and the release check. #6287 also owns the two trust-root changes: the worker startup refusal
-  (`AUTHN_HOP_UNPROTECTED`) and the reserved `authn-resolver` name in the service-discovery gRPC handlers.
-* **1.0 blockers for the Flight Control default**: #6441 (bounded work, failed exchanges), #6440 (minimal caller
+* **Worker side: #6287**. For 1.0: the embedded resolver and OIDC plugin in each 1.0 worker image with tenant routes,
+  the static-authn rules and the release check. For the remote option: the shared bridge, the Flight Control remote
+  role, the worker startup refusal (`AUTHN_HOP_UNPROTECTED`) and the reserved `authn-resolver` name in the
+  service-discovery gRPC handlers.
+* **Conditions for the remote option in production**: #6441 (bounded work, failed exchanges), #6440 (minimal caller
   allowlist).
 * **Test: #6291.** **Related:** #6285, #6106, #6288 (ADR-0013).
 
 ### Follow-ups
 
-* After #6448 merges: in ADR-0008, amend its "Remote AuthN topology" section ("the dedicated resolver", "Embedded
-  resolvers are not advertised") and point it here; in the authn-resolver DESIGN, add back-references from §3.3 and §3.8.
-* PRD: update `cpt-cf-nfr-per-hop-revalidation` with the hit and miss budgets above, and revise its sentences on a
-  "single trust root (the IdP signature)" and "no fast path that skips signature verification", which the remote
-  resolver and the SDK cache contradict.
+* With #6448: point the ADR-0008 "Remote AuthN topology" section here, agree the wording of
+  `cpt-cf-authn-resolver-fr-remote-role` for Flight Control, and add back-references from the authn-resolver DESIGN §3.3
+  and §3.8.
+* PRD: update `cpt-cf-nfr-per-hop-revalidation` with the remote hit and miss budgets above, and limit its sentences on a
+  "single trust root (the IdP signature)" and "no fast path that skips signature verification" to the embedded resolver.
 * DESIGN.md: Key ADRs row, Flight Control description, OoP bootstrap and `cpt-cf-component-secctx-http` text, §3.8.
 * A separate internal listener for Flight Control's platform routes.
 
@@ -302,23 +335,25 @@ releases from the control plane. It has no 1.0 chart.
 
 - **PRD**: [PRD.md](../PRD.md)
 - **DESIGN**: [DESIGN.md](../DESIGN.md)
-- **Amends**: [ADR-0008](0008-cpt-cf-adr-two-plane-auth.md) — the "Remote AuthN topology" section added by #6448:
-  Flight Control's resolver plays the remote role by default; a remote worker's trust root is the resolver response and
-  its directory entry.
+- **Amends**: [ADR-0008](0008-cpt-cf-adr-two-plane-auth.md) — the consequence "AuthN Resolver is embedded in each pod"
+  becomes the default instead of the only topology; a remote worker's trust root is the resolver response and its
+  directory entry.
 - **Amends**: [ADR-0006](0006-cpt-cf-adr-platform-plane-auth.md) — Option E is excluded for the resolver hop; plain UDS
-  without a credential is not enough for a Profile 2 child that serves tenant routes.
-- **Amends**: authn-resolver DESIGN §3.3 and §3.8 (PR #6448) — the routes share the edge listener in Flight Control;
-  Flight Control is the default remote role, the dedicated resolver a variant.
+  without a credential is not enough for a Profile 2 child that uses the remote option.
+- **Amends**: authn-resolver PRD `cpt-cf-authn-resolver-fr-remote-role` and DESIGN §3.3 and §3.8 (PR #6448) — when an
+  operator hosts the remote role in Flight Control, its routes share the edge listener.
 - **Related**: `cpt-cf-adr-encryption-between-processes` (toolkit-oop ADR-0013, in flight),
   [ADR-0002](0002-cpt-cf-adr-rest-first-oop.md), [ADR-0005](0005-cpt-cf-adr-eventual-readiness.md),
   [ADR-0011](0011-cpt-cf-adr-directory-persistence-and-replication.md).
 
 This decision directly addresses the following requirements or design elements:
 
-* `cpt-cf-fr-secctx-propagation` — every OoP hop reconstructs `SecurityContext` through the remote resolver.
-* `cpt-cf-nfr-per-hop-revalidation` — amended: cache hit within ~0.5 ms, cache miss within `cpt-cf-nfr-oop-latency`.
+* `cpt-cf-fr-secctx-propagation` — every OoP hop reconstructs `SecurityContext` through an embedded or remote resolver.
+* `cpt-cf-nfr-per-hop-revalidation` — unchanged for the embedded default; amended for remote: cache hit within ~0.5 ms,
+  cache miss within `cpt-cf-nfr-oop-latency`.
 * `cpt-cf-fr-internal-auth` — the resolver hop carries the platform-plane workload credential.
-* `cpt-cf-component-secctx-http` — `security_context_middleware` uses the resolver adapter over the remote client.
-* `cpt-cf-component-oop-bootstrap` — the host installs the bridge's authenticator and refuses to start without one or
-  with an unprotected resolver hop.
-* `cpt-cf-component-platform-plane-auth` — the outbound credential is attached to the resolver hop.
+* `cpt-cf-component-secctx-http` — `security_context_middleware` uses the resolver adapter over the local or remote
+  client.
+* `cpt-cf-component-oop-bootstrap` — the host installs the resolver adapter and refuses to start without one or, with
+  the remote option, with an unprotected resolver hop.
+* `cpt-cf-component-platform-plane-auth` — the outbound credential is attached to the remote resolver hop.
