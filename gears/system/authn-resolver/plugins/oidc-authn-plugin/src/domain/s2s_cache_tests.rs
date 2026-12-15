@@ -109,11 +109,7 @@ async fn call(
     request: &ClientCredentialsRequest,
     loader: &Loader,
 ) -> Result<ClientCredentialsOutcome, CanonicalError> {
-    cache
-        .get(CacheKey::of(request), CallKind::of(request), || {
-            loader.load()
-        })
-        .await
+    cache.get(request, || loader.load()).await
 }
 
 fn token(outcome: &ClientCredentialsOutcome) -> String {
@@ -420,7 +416,7 @@ async fn a_rejection_of_a_replacement_removes_the_entry_it_replaced() {
 #[tokio::test(start_paused = true)]
 async fn a_late_rejection_never_removes_a_newer_entry() {
     let cache = cache(HOUR);
-    let key = CacheKey::of(&request());
+    let key = cache.key_for(&request()).unwrap();
     let loader = Loader::new(vec![Ok(issued("t1", HOUR)), Ok(issued("t2", HOUR))]);
     call(&cache, &request(), &loader).await.unwrap();
 
@@ -470,6 +466,32 @@ async fn a_cancelled_caller_does_not_cancel_the_shared_issuance() {
         1,
         "the second caller joined the running issuance"
     );
+}
+
+#[test]
+fn fingerprints_are_shared_by_clones_and_private_to_each_cache() {
+    let first = cache(HOUR);
+    let second = cache(HOUR);
+    let req = ClientCredentialsRequest::new("svc", "123");
+    let key = first.key_for(&req).unwrap();
+    let shared = first.clone();
+    let mac = first.inner.mac.as_ref().unwrap();
+    mac.verify(b"123", &key.secret).unwrap();
+    drop(first);
+    assert!(key == shared.key_for(&req).unwrap());
+    assert!(key != second.key_for(&req).unwrap());
+}
+
+#[tokio::test]
+async fn missing_mac_prevents_issuance_even_with_zero_ttl() {
+    for ttl in [HOUR, Duration::ZERO] {
+        let mut cache = cache(ttl);
+        Arc::get_mut(&mut cache.inner).unwrap().mac = None;
+        let loader = Loader::new(vec![]);
+        let outcome = call(&cache, &request(), &loader).await;
+        assert!(matches!(outcome, Err(CanonicalError::Internal { .. })));
+        assert_eq!(loader.runs(), 0);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -537,14 +559,10 @@ async fn a_token_expired_before_delivery_is_never_issued_stored_or_not() {
         // The waiter resumes only after the credential's expiry.
         let late = wall.clone();
         let outcome = cache
-            .get(
-                CacheKey::of(&request()),
-                CallKind::Plain,
-                move || async move {
-                    late.advance(Duration::from_secs(60));
-                    Ok(token)
-                },
-            )
+            .get(&request(), move || async move {
+                late.advance(Duration::from_secs(60));
+                Ok(token)
+            })
             .await;
 
         assert!(
@@ -615,7 +633,7 @@ async fn concurrent_distinct_keys_never_leave_more_than_max_entries() {
 async fn a_panicking_issuance_is_internal_and_the_next_call_issues_again() {
     let cache = cache(HOUR);
     let panicked = cache
-        .get(CacheKey::of(&request()), CallKind::Plain, || async {
+        .get(&request(), || async {
             panic!("loader failure");
         })
         .await;
@@ -651,14 +669,10 @@ async fn an_already_expired_replacement_never_displaces_the_live_entry() {
     let late = wall.clone();
     let conditional = replacing("t1");
     let outcome = cache
-        .get(
-            CacheKey::of(&conditional),
-            CallKind::of(&conditional),
-            move || async move {
-                late.advance(Duration::from_secs(2));
-                Ok(lapsing)
-            },
-        )
+        .get(&conditional, move || async move {
+            late.advance(Duration::from_secs(2));
+            Ok(lapsing)
+        })
         .await;
 
     assert!(
@@ -704,9 +718,8 @@ async fn eviction_logs_carry_no_credential_or_fingerprint() {
     assert!(logs_contain("evicting least-recently-used entry"));
     assert!(!logs_contain("SENTINEL"));
     for request in [&first, &second] {
-        let digest = toolkit_security::crypto::hash::Sha256::digest(
-            request.client_secret.expose_secret().as_bytes(),
-        );
+        let digest = cache.key_for(request).unwrap().secret;
+        assert!(!logs_contain(&format!("{digest:?}")));
         let hex = digest.iter().fold(String::new(), |mut hex, byte| {
             use std::fmt::Write as _;
             write!(hex, "{byte:02x}").expect("writes to a String");
@@ -722,7 +735,7 @@ async fn eviction_logs_carry_no_credential_or_fingerprint() {
 async fn a_delayed_plain_waiter_never_falls_back_to_another_entry() {
     let wall = TestWall::new();
     let cache = cache_on(&wall, HOUR, 10);
-    let key = CacheKey::of(&request());
+    let key = cache.key_for(&request()).unwrap();
 
     // A cold miss: the plain waiter starts the issuance and is parked.
     let held = Loader::held(vec![Ok(expiring("t1", Duration::from_secs(100), &wall))]);
@@ -771,23 +784,18 @@ async fn a_validity_that_ran_out_before_storing_is_never_restarted() {
     let cache = cache_on(&wall, HOUR, 10);
     let issued_at_wall = wall.now();
     let outcome = cache
-        .get(
-            CacheKey::of(&request()),
-            CallKind::Plain,
-            move || async move {
-                let identity =
-                    WireSecurityContext::new(Uuid::from_u128(1), Uuid::from_u128(2), vec![])
-                        .with_expires_at(issued_at_wall + HOUR);
-                let issued = Issued {
-                    result: ClientCredentialsResult::new(identity, CachePolicy::NoStore)
-                        .with_access_token("late"),
-                    valid_until: Instant::now() + Duration::from_secs(2),
-                };
-                // Scheduling and the cache lock take longer than the validity.
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                Ok(Loaded::Issued(issued))
-            },
-        )
+        .get(&request(), move || async move {
+            let identity = WireSecurityContext::new(Uuid::from_u128(1), Uuid::from_u128(2), vec![])
+                .with_expires_at(issued_at_wall + HOUR);
+            let issued = Issued {
+                result: ClientCredentialsResult::new(identity, CachePolicy::NoStore)
+                    .with_access_token("late"),
+                valid_until: Instant::now() + Duration::from_secs(2),
+            };
+            // Scheduling and the cache lock take longer than the validity.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok(Loaded::Issued(issued))
+        })
         .await;
     assert!(
         matches!(outcome, Err(CanonicalError::ServiceUnavailable { .. })),

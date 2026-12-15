@@ -657,9 +657,15 @@ positive, with `min_backoff` at most `max_backoff` (see [SDK options](../authn-r
 | `cache.s2s.min_backoff` / `max_backoff` | 1 s / 60 s | Backoff window after an error or a rejection |
 | `cache.s2s.acquisition_timeout` | 30 s | Bound of one load |
 
-**Keys.** Inbound: SHA-256 of the token. S2S: client id, an HMAC of the client secret under a random key drawn when the
-cache is built, and the scopes. A new secret is a new key. There is no public invalidation: an entry ends by its
-lifetime, by a failure or by a replacement request.
+**Keys.** The inbound cache uses SHA-256 of the bearer token. The S2S cache uses the client ID, scopes and
+`HMAC-SHA-256(k, client_secret)`. Each enabled SDK S2S cache and each OIDC plugin cache generates its own random
+key `k`. The plugin also needs this key at zero TTL to group concurrent requests for the same credentials.
+Fingerprints stay local, so the caches need no shared key. If a fingerprint leaks into diagnostics, it alone cannot
+confirm guesses about a weak client secret. The token digest in `replace_if_token_sha256` still uses SHA-256
+because both sides must compute the same value.
+
+A new secret produces a new cache key. There is no public invalidation. An entry ends by its lifetime, by a failure
+or by a replacement request.
 
 **Reuse lifetime** (the PRD's reuse window).
 

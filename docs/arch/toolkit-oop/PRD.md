@@ -244,10 +244,9 @@ its host's tenant bearer authenticator (`DynBearerAuthenticator`) — normally t
 claims. `x-secctx-bin` MUST
 NOT be used over HTTP. `encode_bin` / `decode_bin` remain only for in-process gRPC metadata (Profile 1).
 
-- **Rationale**: The JWT is self-authenticating — the IdP signature is the trust root, so tenant integrity does not
-  depend on transport trust being correctly deployed at every boundary. Re-validation is ~0.5 ms with a cached JWKS,
-  well within the latency budget, and gives defense in depth: a compromised peer cannot forward a forged token
-  undetected.
+- **Rationale**: The IdP signature lets the validator detect a forged JWT from an upstream gear. Local validation
+  takes ~0.5 ms with cached JWKS. A host that delegates validation also relies on the dedicated resolver and the
+  protected channel carrying its verdict (ADR-0008).
 - **Actors**: `cpt-cf-actor-oop-worker`, `cpt-cf-actor-flight-control`
 
 ### 5.3 Gateway & Discovery
@@ -560,14 +559,16 @@ is a local check (~0.5 ms with cached JWKS). A host without a local resolver cal
 network; its SDK cache may answer for the result's reuse window — the earliest of the plugin's `MaxAge`, the SDK
 `max_ttl` and `expires_at` — with the result of a full validation of the same token. That window is a documented
 caching window, not a trust shortcut: no layer extends it, a token is never accepted without having been validated,
-and an unreachable resolver is a 503, never a 401 and never anonymous. There is a single trust root (the IdP
-signature) — tenant integrity does not depend on transport trust; `PeerAuthenticated` (platform plane) never
-substitutes for tenant-plane validation. Caching and revocation windows: ADR-0008.
+and an unreachable resolver is a 503, never a 401 and never anonymous. The IdP signature authenticates the JWT.
+With remote validation, tenant integrity also depends on the resolver and the integrity and authenticity of its
+response. The AuthN hop MUST use TLS with server certificate verification over the whole path or an explicitly
+trusted mesh as specified in [ADR-0008](ADR/0008-cpt-cf-adr-two-plane-auth.md#remote-authn-topology).
+Outside such a mesh, set `require_tls: true` on the AuthN client. Non-FIPS builds allow plaintext by default.
+`PeerAuthenticated` (platform plane) never substitutes for tenant-plane validation.
 
 - **Threshold**: ≤ ~0.5 ms per hop with warm JWKS cache; ≤ 1 ms for a typical 2-hop chain (budget: 5 ms p95).
-- **Rationale**: The JWT is self-authenticating, so re-validating is cheap and removes the dependency on mTLS being
-  correctly deployed everywhere before an unsigned envelope can be trusted. Defense in depth: a compromised peer cannot
-  forward a forged token undetected.
+- **Rationale**: Validating the bearer at every hop prevents an upstream gear from asserting an arbitrary tenant
+  through an unsigned context. A remote resolver returns a separate verdict that the IdP signature does not cover.
 - **Verification Method**: Latency benchmark of per-hop re-validation; security test asserting a forged-signature token
   is rejected even when `PeerAuthenticated` is set.
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation

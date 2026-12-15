@@ -32,12 +32,13 @@ use authn_resolver_sdk::{
     Rejection, RejectionReason, ScopeSet, TokenSha256,
 };
 use lru::LruCache;
+use secrecy::zeroize::Zeroizing;
 use time::UtcDateTime;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_macros::domain_model;
-use toolkit_security::crypto::hash::Sha256;
+use toolkit_security::crypto::{mac::HmacSha256, rng};
 use tracing::Instrument as _;
 
 /// A token issued and validated by the plugin, ready to answer with.
@@ -60,30 +61,19 @@ pub enum Loaded {
     Rejected(RejectionReason),
 }
 
-/// The cache key: client id, scopes and a SHA-256 of the secret. Never printed.
+/// Client ID, scopes and a cache-local HMAC of the secret. Never printed.
 #[domain_model]
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub struct CacheKey {
+struct CacheKey {
     client_id: String,
     scopes: Option<ScopeSet>,
     secret: [u8; 32],
 }
 
-impl CacheKey {
-    /// The key of `request`'s credentials and scopes.
-    pub fn of(request: &ClientCredentialsRequest) -> Self {
-        Self {
-            client_id: request.client_id.clone(),
-            scopes: request.scopes.clone(),
-            secret: Sha256::digest(request.client_secret.expose_secret().as_bytes()),
-        }
-    }
-}
-
 /// The kind of a call (see the module docs).
 #[domain_model]
 #[derive(Clone, Copy)]
-pub enum CallKind {
+enum CallKind {
     /// A stored token may answer.
     Plain,
     /// A stored token may answer unless its SHA-256 is this one, which the
@@ -95,7 +85,7 @@ pub enum CallKind {
 
 impl CallKind {
     /// The kind of `request`, from `replace_if_token_sha256` and `fresh`.
-    pub fn of(request: &ClientCredentialsRequest) -> Self {
+    fn of(request: &ClientCredentialsRequest) -> Self {
         match (request.replace_if_token_sha256, request.fresh) {
             (Some(rejected), _) => Self::Conditional(rejected),
             (None, true) => Self::Forced,
@@ -183,6 +173,8 @@ struct State {
 pub type WallClock = Arc<dyn Fn() -> UtcDateTime + Send + Sync>;
 
 struct Inner {
+    /// Shared by clones. Even with zero TTL, concurrent issuances need a key.
+    mac: Option<HmacSha256>,
     ttl: Duration,
     max_entries: NonZeroUsize,
     wall: WallClock,
@@ -215,8 +207,15 @@ impl S2sTokenCache {
     /// As [`Self::new`], with `wall` as the wall clock.
     pub fn with_clock(ttl: Duration, max_entries: usize, wall: WallClock) -> Self {
         let max_entries = NonZeroUsize::new(max_entries).unwrap_or(NonZeroUsize::MIN);
+        // A leaked fingerprint alone must not allow guessing a weak client secret.
+        let mut key = Zeroizing::new([0_u8; 32]);
+        let mac = rng::fill(&mut key[..])
+            .and_then(|()| HmacSha256::new(&key[..]))
+            .inspect_err(|_| tracing::error!("cannot initialize the OIDC S2S cache key"))
+            .ok();
         Self {
             inner: Arc::new(Inner {
+                mac,
                 ttl,
                 max_entries,
                 wall,
@@ -229,22 +228,40 @@ impl S2sTokenCache {
         }
     }
 
-    /// Answer a call for `key`, issuing through `load` when the call is not
+    fn key_for(&self, request: &ClientCredentialsRequest) -> Result<CacheKey, CanonicalError> {
+        let secret = self
+            .inner
+            .mac
+            .as_ref()
+            .and_then(|mac| {
+                mac.sign(request.client_secret.expose_secret().as_bytes())
+                    .ok()
+            })
+            .ok_or_else(|| CanonicalError::internal("cannot key the OIDC S2S request").create())?;
+        Ok(CacheKey {
+            client_id: request.client_id.clone(),
+            scopes: request.scopes.clone(),
+            secret,
+        })
+    }
+
+    /// Answer a call for `request`, issuing through `load` when the call is not
     /// served from the entry.
     ///
     /// # Errors
     ///
-    /// The error of the issuance the call waited on.
+    /// Returns `Internal` if fingerprinting fails, or the issuance error.
     pub async fn get<L, F>(
         &self,
-        key: CacheKey,
-        kind: CallKind,
+        request: &ClientCredentialsRequest,
         load: L,
     ) -> Result<ClientCredentialsOutcome, CanonicalError>
     where
         L: FnOnce() -> F,
         F: Future<Output = Result<Loaded, CanonicalError>> + Send + 'static,
     {
+        let key = self.key_for(request)?;
+        let kind = CallKind::of(request);
         let flight = {
             // The clocks are read once the lock is held: a wait for it must
             // not hand out a token that expired meanwhile.

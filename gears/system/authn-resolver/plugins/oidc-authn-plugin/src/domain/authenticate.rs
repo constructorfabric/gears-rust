@@ -38,7 +38,7 @@ use crate::domain::claim_mapper::{
 use crate::domain::error::AuthNError;
 use crate::domain::metrics::AuthNMetrics;
 use crate::domain::ports::{ClientCredentialsExchanger, JwksProvider, TokenEndpointAnswer};
-use crate::domain::s2s_cache::{CacheKey, CallKind, Issued, Loaded, S2sTokenCache};
+use crate::domain::s2s_cache::{Issued, Loaded, S2sTokenCache};
 use crate::domain::token_type::{TokenType, detect_token_type};
 use crate::domain::validator::{JwtClaims, JwtValidator};
 
@@ -406,10 +406,9 @@ impl OidcAuthNPlugin {
         }
 
         let issuer = Arc::clone(&self.s2s);
-        let key = CacheKey::of(&request);
         let outcome = self
             .s2s_cache
-            .get(key, CallKind::of(&request), || {
+            .get(&request, || {
                 let owned = request.clone();
                 async move { issuer.issue(&owned).await }
             })

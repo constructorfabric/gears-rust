@@ -79,8 +79,8 @@ for.
   the validated claims: in process (~0.5 ms with cached JWKS), or through the dedicated resolver when the host has
   none (see [Remote AuthN topology](#remote-authn-topology)). There is no fast path that skips validation; reuse of a
   validated result is bounded as described there.
-* **`x-secctx-bin` is dropped from the HTTP propagation contract.** The JWT is self-authenticating; the IdP signature is
-  the trust root, not the transport.
+* **`x-secctx-bin` is dropped from the HTTP propagation contract.** The IdP signature authenticates the JWT passed
+  between gears. A host using a remote resolver also trusts the resolver and the protected AuthN hop described below.
 * Tenant-scoped service-to-service uses **S2S client-credentials** (`exchange_client_credentials()`), already in
   production. Root-tenant S2S work is authorized through the same `PolicyEnforcer` path as any tenant.
 * Gear developers write no auth code — middleware handles everything.
@@ -248,13 +248,14 @@ method to the `Authorization` carrier.
 ### Option A: Auth-at-edge only (unsigned `x-secctx-bin`, mTLS day one)
 
 * Good, because zero per-hop crypto.
-* Bad, because integrity depends on mTLS being correctly deployed everywhere — a single gap is privilege escalation.
+* Bad, because every hop that accepts the unsigned envelope relies on mTLS for tenant integrity.
 * Bad, because it blocks the first OoP gear on finished PKI.
 
 ### Option B: Two planes (chosen)
 
-* Good, because the JWT is self-authenticating — no dependency on transport trust for tenant integrity.
-* Good, because it ships without PKI; SA tokens are K8s-native and cheap.
+* Good, because the validator can verify the JWT independently of the forwarding gear. Remote validation also
+  requires an authenticated, confidential channel to the resolver (see [Remote AuthN topology](#remote-authn-topology)).
+* Good, because Kubernetes SA tokens let workloads authenticate without a dedicated workload PKI.
 * Good, because SA→mTLS is a backend swap behind a stable abstraction — no throwaway gear code.
 * Good, because it aligns with the zero-trust and platform-authn designs.
 * Bad, because every OoP host that serves tenant-plane routes needs a tenant bearer authenticator — with the
@@ -271,9 +272,9 @@ method to the `Authorization` carrier.
 
 ### Developer experience
 
-The chosen model keeps the "developers write no auth code" property: middleware performs tenant-plane re-validation and
-platform-plane credential attachment. Relative to the auth-at-edge option, only the *mechanism* differs — per-hop JWT
-re-validation (trusting the IdP signature) instead of an unsigned envelope (trusting the transport).
+Middleware handles tenant-plane re-validation and attaches platform credentials without extra gear code.
+Each receiving host validates the JWT locally or delegates validation to the dedicated resolver over the protected
+AuthN hop. In both cases the validator checks the IdP signature.
 
 ### Relationship to the platform-plane ADR
 

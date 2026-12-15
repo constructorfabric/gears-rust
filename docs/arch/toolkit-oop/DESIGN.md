@@ -70,7 +70,7 @@ application gears run out-of-process. The architecture is built on four pillars:
 | NFR ID                            | NFR Summary                  | Allocated To                                               | Design Response                                                                           | Verification Approach                                            |
 |-----------------------------------|------------------------------|------------------------------------------------------------|-------------------------------------------------------------------------------------------|------------------------------------------------------------------|
 | `cpt-cf-nfr-oop-latency`          | OoP call overhead < 5 ms p95 (localhost; 10 ms k8s) | `toolkit-http`, OoP HTTP server                             | Connection pooling in `toolkit-http`; Axum's zero-copy routing; UDS transport on same-host | Automated benchmark: 1000 echo requests, measure p95             |
-| `cpt-cf-nfr-per-hop-revalidation`  | One JWT verify per hop (~0.5 ms) | `api-gateway` authn + OoP `security_context_middleware` | Each hop re-validates via `authn-resolver` with cached JWKS (cpt-cf-adr-two-plane-auth); single IdP trust root | Latency benchmark + forged-signature rejection test |
+| `cpt-cf-nfr-per-hop-revalidation`  | Validate JWT at each hop (~0.5 ms locally with cached JWKS) | `api-gateway` authn + OoP `security_context_middleware` | Each hop uses a local resolver or a dedicated resolver over a protected channel (cpt-cf-adr-two-plane-auth). | Latency benchmark + forged-signature rejection test + plaintext refusal with `require_tls` |
 | `cpt-cf-nfr-graceful-degradation` | Unavailable OoP → 503        | Generated REST client, `toolkit-http`                       | `toolkit-http` timeout + connection error → mapped to 503 Problem response                 | Integration test: stop target, assert 503                        |
 
 #### Key ADRs
@@ -165,9 +165,11 @@ internal paths but MUST NOT be required for standard gear communication.
 
 - [ ] `p1` - **ID**: `cpt-cf-principle-per-hop-revalidation`
 
-The JWT is re-validated at **every hop** via AuthN Resolver (~0.5 ms with cached JWKS); the IdP signature is the trust
-root, not the transport. Each gear reconstructs `SecurityContext` from the validated claims. There is no fast path that
-skips signature verification — `PeerAuthenticated` (platform plane) never substitutes for tenant-plane validation.
+At **every hop**, the host validates the JWT through AuthN Resolver and reconstructs `SecurityContext` from the result.
+The resolver verifies the IdP signature. A host using a remote resolver also relies on the authenticity and integrity
+of the resolver's response. Protect that hop with verified TLS or a trusted mesh as described in
+[ADR-0008](ADR/0008-cpt-cf-adr-two-plane-auth.md#remote-authn-topology). The SDK may reuse a validated result for
+the same token within the documented cache window. `PeerAuthenticated` never substitutes for tenant-plane validation.
 
 **ADRs**: `cpt-cf-adr-two-plane-auth`
 
@@ -826,9 +828,9 @@ plane). On a system call it sets `PeerAuthenticated { name }` for workload-polic
 `security_context_middleware` **re-validates** the JWT via the host's `DynBearerAuthenticator` and reconstructs
 `SecurityContext`.
 
-Note: `PeerAuthenticated` is **not** a prerequisite for trusting the user context — the JWT is self-authenticating, so
-`security_context_middleware` re-validates it regardless of peer trust. There is no unsigned envelope to gate behind peer
-authentication.
+The forwarding gear's `PeerAuthenticated` status has no bearing on tenant validation.
+`security_context_middleware` checks the bearer regardless of that status. If the check uses a remote AuthN resolver,
+the client still needs a protected channel to that resolver.
 
 ###### `PeerAuthenticated` vs `PlatformSecurityContext`
 
