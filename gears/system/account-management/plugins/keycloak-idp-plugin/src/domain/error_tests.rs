@@ -345,6 +345,14 @@ fn sa_error_variants_have_stable_labels() {
     assert_eq!(failure_variant_label(&quota), "sa_quota_exceeded");
 }
 
+#[test]
+fn created_tenant_group_stage_displays_with_ambig_prefix() {
+    assert_eq!(
+        AmbiguousStage::KcTenantGroupCreate.to_string(),
+        "ambig:kc_tenant_group_create"
+    );
+}
+
 // SP-saga wire detail strings: part of the ambig:{stage} prefix contract; must not change silently.
 #[test]
 fn sa_ambiguous_stages_display() {
