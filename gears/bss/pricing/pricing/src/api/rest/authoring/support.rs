@@ -391,6 +391,20 @@ pub fn approval_failure(error: bss_approval::ApprovalError) -> DoorError {
             code: code @ "BOOK_CURRENCY_INVALID",
             detail,
         } => conflict_because(code, format!("{detail}: {CURRENCY_NOT_LISTED}")).into(),
+        // D-566: a refusal that says why and what to do is shown with its detail: 409 for a return that
+        // a change or a binding keeps in its place, 400 for the others.
+        A::InvalidSubmit {
+            code: code @ ("PRICE_BOUND" | "PRICE_CHANGE_PENDING"),
+            detail,
+            explains: true,
+            ..
+        } => conflict_because(code, detail).into(),
+        A::InvalidSubmit {
+            code,
+            field,
+            detail,
+            explains: true,
+        } => invalid_because(&field, code, &detail).into(),
         A::InvalidSubmit { code, field, .. } => match code {
             "PRICE_NOT_DRAFT"
             | "ENTRY_REFERENCE_LOST"

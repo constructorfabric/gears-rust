@@ -108,7 +108,10 @@ pub fn router(state: Arc<AuthoringState>, openapi: &dyn OpenApiRegistry) -> Rout
              original money whatever its window, with its entry's SKU, charge kind, period, book \
              and currency: stored facts only. A cancelled price carries status `cancelled`; an \
              approved one carries no status, since its display status depends on the day \
-             (D-422). A draft, pending, rejected, unknown or foreign price is one and the same \
+             (D-422). A pair's return that its own unit removed was never approved: it reads \
+             cancelled, with the money it was written with and null approved_by_unit_id and \
+             approved_at (D-566). A draft, pending, rejected, unknown or foreign price is one and \
+             the same \
              404; an id that is not an id is 400 ID_INVALID.",
         )
         .tag("Pricing")

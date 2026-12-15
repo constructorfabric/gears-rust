@@ -54,6 +54,18 @@ fn day(s: &str) -> Date {
     Date::parse(s, &time::format_description::well_known::Iso8601::DATE).unwrap()
 }
 
+/// The one instant the doors, the subject and the engine run at: before every start of the tests,
+/// so no date of theirs is ever in the past.
+fn now() -> time::OffsetDateTime {
+    day("2026-12-01").midnight().assume_utc()
+}
+struct Fixed;
+impl bss_pricing::infra::clock::Clock for Fixed {
+    fn now(&self) -> time::OffsetDateTime {
+        now()
+    }
+}
+
 struct Setup {
     f: Fixture,
     script: Arc<Script>,
@@ -66,7 +78,7 @@ async fn setup(mode: usize) -> Setup {
 async fn setup_with(mode: usize, dimension: bool) -> Setup {
     let script = Arc::new(Script::default());
     script.set(mode);
-    let f = Fixture::new(script.clone()).await;
+    let f = Fixture::at(script.clone(), Arc::new(Fixed)).await;
     let (book, _) = f.book().await;
     let book: Uuid = book["id"].as_str().unwrap().parse().unwrap();
     if dimension {
@@ -123,7 +135,7 @@ impl Setup {
             self.f.ctx.clone(),
             self.f.state.hub.clone(),
             self.book,
-            time::OffsetDateTime::now_utc(),
+            now(),
             Arc::default(),
         );
         let conn = self.f.db.conn().unwrap();
@@ -310,7 +322,7 @@ impl Setup {
                         policy: &policy,
                         common_effective_date: date,
                         note: None,
-                        now: time::OffsetDateTime::now_utc(),
+                        now: now(),
                     },
                 )
                 .await?)
@@ -324,17 +336,8 @@ impl Setup {
         self.tx(move |tx, store| {
             let subject = subject.clone();
             Box::pin(async move {
-                Engine::approve(
-                    &store,
-                    &subject,
-                    tx,
-                    id,
-                    reviewer,
-                    generation,
-                    None,
-                    time::OffsetDateTime::now_utc(),
-                )
-                .await?;
+                Engine::approve(&store, &subject, tx, id, reviewer, generation, None, now())
+                    .await?;
                 Ok(())
             })
         })
@@ -673,7 +676,7 @@ fn first_unit_like(tenant: Uuid) -> Unit {
         quorum_required: 1,
         generation: 1,
         submitted_by: Uuid::new_v4(),
-        submitted_at: time::OffsetDateTime::now_utc(),
+        submitted_at: now(),
         submit_note: None,
         decided_at: None,
         decided_note: None,
@@ -846,7 +849,7 @@ async fn rejected_prices_stay_rejected_and_withdrawn_prices_return_to_draft() {
                 Uuid::new_v4(),
                 generation,
                 "too cheap",
-                time::OffsetDateTime::now_utc(),
+                now(),
             )
             .await?;
             assert_eq!(outcome, bss_approval::RejectOutcome::Rejected);
@@ -869,15 +872,7 @@ async fn rejected_prices_stay_rejected_and_withdrawn_prices_return_to_draft() {
     s.tx(move |tx, store| {
         let subject = subject.clone();
         Box::pin(async move {
-            Engine::withdraw(
-                &store,
-                &subject,
-                tx,
-                id,
-                actor,
-                time::OffsetDateTime::now_utc(),
-            )
-            .await?;
+            Engine::withdraw(&store, &subject, tx, id, actor, now()).await?;
             Ok(())
         })
     })
@@ -1439,6 +1434,59 @@ async fn a_common_date_that_moves_a_promo_across_an_approved_start_is_refused() 
         ("2031-02-25", "5"),
         ("2031-03-15", "10"),
     ] {
+        assert_eq!(
+            s.reads(on, None).await,
+            Some(json!({ "rate": rate })),
+            "{on}"
+        );
+    }
+}
+
+// D-566 on a usage chain, whose successors are guarded (D-402): an ordinary price takes the place
+// of a temporary price's return, and the unit that cancels it builds a return to the earlier price
+// again. The guard judges the unit's own prices; the returned money was approved before.
+#[tokio::test]
+async fn a_usage_chain_displaces_a_return_and_builds_it_again() {
+    let s = setup(0).await;
+    s.approved_at(1, ("2031-01-01", None), None, "10").await;
+    let pair = s
+        .draft("pair", promo("2031-02-01", "2031-03-01", "5", None))
+        .await;
+    assert_eq!(pair.len(), 2);
+    assert!(
+        s.submit(s.subject().await, pair.clone(), 0)
+            .await
+            .unwrap()
+            .applied
+    );
+    let next = s.draft("next", increase("2031-03-01", None)).await;
+    let submitted = s.submit(s.subject().await, next.clone(), 0).await.unwrap();
+    assert!(submitted.applied);
+    let gone = s.price(pair[1]).await;
+    assert_eq!(gone.state, "cancelled");
+    assert_eq!(gone.cancelled_by_unit_id, Some(submitted.unit.id));
+    assert_eq!(
+        s.reads("2031-03-01", None).await,
+        Some(json!({"rate":"12"}))
+    );
+    let (status, change, _) =
+        s.f.call(
+            "POST",
+            &format!("/prices/{}/cancel", next[0]),
+            json!({}),
+            None,
+            Some("cancel"),
+        )
+        .await;
+    assert_eq!(status, 201, "{change}");
+    let change: Uuid = change["id"].as_str().unwrap().parse().unwrap();
+    assert!(
+        s.submit(s.subject().await, vec![change], 0)
+            .await
+            .unwrap()
+            .applied
+    );
+    for (on, rate) in [("2031-02-28", "5"), ("2031-03-01", "10")] {
         assert_eq!(
             s.reads(on, None).await,
             Some(json!({ "rate": rate })),

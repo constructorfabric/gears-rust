@@ -34,7 +34,8 @@ pub struct Model {
     pub change_kind: String,
     /// The approved price a `cancel` or `end` row names.
     pub target_price_id: Option<Uuid>,
-    /// The unit that cancelled this price, when `state` is `cancelled`.
+    /// The unit that cancelled this price, when `state` is `cancelled`: by a `cancel` row, or with
+    /// a price that took the place of this return or a price it went with (D-566).
     pub cancelled_by_unit_id: Option<Uuid>,
     pub pending_unit_id: Option<Uuid>,
     pub approved_by_unit_id: Option<Uuid>,

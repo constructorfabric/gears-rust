@@ -794,6 +794,10 @@ pub enum Unlock {
     Draft,
     /// Rejected: the price keeps its review history and stays rejected.
     Rejected,
+    /// Apply already cancelled the unit's own return, whose place another price of the unit took
+    /// or which went with a price the unit cancelled (D-566): the lock clears, and no unit
+    /// approved the price.
+    Displaced,
 }
 /// Release only the owning unit's price; approved prices retain the unit identity.
 /// # Errors
@@ -810,6 +814,7 @@ pub async fn unlock(
         Unlock::Approved => (PriceState::Approved, PriceState::Approved),
         Unlock::Draft => (PriceState::Draft, PriceState::Pending),
         Unlock::Rejected => (PriceState::Rejected, PriceState::Pending),
+        Unlock::Displaced => (PriceState::Cancelled, PriceState::Cancelled),
     };
     let result = e::Entity::update_many()
         .secure()
@@ -831,13 +836,34 @@ pub async fn unlock(
         .map_err(|e| map_unique("unlock price".into(), e))?;
     matched(result.rows_affected, "STALE_REVISION")
 }
-/// The window an applied price takes, after the unit's shift and the chain's normalisation.
+/// The window of an approved price, with what hangs on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub effective_to: Option<time::Date>,
+    /// Whether `effective_to` is its own end (D-390), not only the next start.
+    pub closed_explicitly: bool,
+    /// The other half of its pair; `None` for a temporary price without a return (D-566).
+    pub paired_price_id: Option<Uuid>,
+    pub keep_for_bound: bool,
+}
+impl Window {
+    /// The window a row is stored with.
+    #[must_use]
+    pub fn of(m: &e::Model) -> Self {
+        Self {
+            effective_to: m.effective_to,
+            closed_explicitly: m.closed_explicitly,
+            paired_price_id: m.paired_price_id,
+            keep_for_bound: m.keep_for_bound,
+        }
+    }
+}
+/// The dates an applied price takes, after the unit's shift and the chain's normalisation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Approval {
     pub effective_from: time::Date,
-    pub effective_to: Option<time::Date>,
     pub temporary_until: Option<time::Date>,
-    pub keep_for_bound: bool,
+    pub window: Window,
 }
 /// Approve a price the unit holds; the approved-start index arbitrates a racing chain.
 /// # Errors
@@ -849,20 +875,34 @@ pub async fn approve(
     tenant: Uuid,
     id: Uuid,
     unit: Uuid,
-    window: Approval,
+    dates: Approval,
     now: time::OffsetDateTime,
 ) -> Result<(), RepoError> {
     let result = e::Entity::update_many()
         .secure()
         .scope_with(scope)
         .col_expr(e::Column::State, Expr::value(PriceState::Approved.as_str()))
-        .col_expr(e::Column::EffectiveFrom, Expr::value(window.effective_from))
-        .col_expr(e::Column::EffectiveTo, Expr::value(window.effective_to))
+        .col_expr(e::Column::EffectiveFrom, Expr::value(dates.effective_from))
         .col_expr(
             e::Column::TemporaryUntil,
-            Expr::value(window.temporary_until),
+            Expr::value(dates.temporary_until),
         )
-        .col_expr(e::Column::KeepForBound, Expr::value(window.keep_for_bound))
+        .col_expr(
+            e::Column::EffectiveTo,
+            Expr::value(dates.window.effective_to),
+        )
+        .col_expr(
+            e::Column::ClosedExplicitly,
+            Expr::value(dates.window.closed_explicitly),
+        )
+        .col_expr(
+            e::Column::PairedPriceId,
+            Expr::value(dates.window.paired_price_id),
+        )
+        .col_expr(
+            e::Column::KeepForBound,
+            Expr::value(dates.window.keep_for_bound),
+        )
         .col_expr(e::Column::ApprovedAt, Expr::value(Some(now)))
         .col_expr(e::Column::UpdatedAt, Expr::value(now))
         .col_expr(e::Column::Version, Expr::col(e::Column::Version).add(1_i64))
@@ -876,28 +916,33 @@ pub async fn approve(
         .map_err(|e| map_unique("approve price".into(), e))?;
     matched(result.rows_affected, "PRICE_NOT_PENDING")
 }
-/// Re-close an approved price after its chain changed, at the version the caller read.
+/// Store the window of an approved price after its chain changed, at the version the caller read
+/// (`price` is its id and that version).
 /// # Errors
-/// A concurrent change is `STALE_REVISION`; database failures keep their type.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "tenant identity, version and the two recomputed columns are the write's operands"
-)]
+/// A price that is no longer approved at that version is `STALE_REVISION`; database failures keep
+/// their type.
 pub async fn set_window(
     runner: &impl DBRunner,
     scope: &AccessScope,
     tenant: Uuid,
-    id: Uuid,
-    version: i64,
-    effective_to: Option<time::Date>,
-    keep_for_bound: bool,
+    price: (Uuid, i64),
+    window: Window,
     now: time::OffsetDateTime,
 ) -> Result<(), RepoError> {
+    let (id, version) = price;
     let result = e::Entity::update_many()
         .secure()
         .scope_with(scope)
-        .col_expr(e::Column::EffectiveTo, Expr::value(effective_to))
-        .col_expr(e::Column::KeepForBound, Expr::value(keep_for_bound))
+        .col_expr(e::Column::EffectiveTo, Expr::value(window.effective_to))
+        .col_expr(
+            e::Column::ClosedExplicitly,
+            Expr::value(window.closed_explicitly),
+        )
+        .col_expr(
+            e::Column::PairedPriceId,
+            Expr::value(window.paired_price_id),
+        )
+        .col_expr(e::Column::KeepForBound, Expr::value(window.keep_for_bound))
         .col_expr(e::Column::UpdatedAt, Expr::value(now))
         .col_expr(e::Column::Version, Expr::col(e::Column::Version).add(1_i64))
         .filter(
@@ -907,7 +952,7 @@ pub async fn set_window(
         )
         .exec(runner)
         .await
-        .map_err(|e| map_unique("re-close price".into(), e))?;
+        .map_err(|e| map_unique("store the window of a price".into(), e))?;
     matched(result.rows_affected, "STALE_REVISION")
 }
 /// Cancel an approved price at the version the caller read: it becomes `cancelled`, records
@@ -944,40 +989,36 @@ pub async fn cancel(
         .map_err(|e| map_unique("cancel price".into(), e))?;
     matched(result.rows_affected, "STALE_REVISION")
 }
-/// End an approved price explicitly at `effective_to`, at the version the caller read (D-521):
-/// the end survives every later normalisation unless a successor starts inside it (D-390).
+/// Cancel a return the unit holds, whose place another price of the same unit takes, or which goes
+/// with a price the unit cancels (D-566): it goes from pending to `cancelled` and is never approved.
+/// The unit still holds it until [`unlock`] answers [`Unlock::Displaced`].
 /// # Errors
-/// A price that is no longer approved at `version` is `STALE_REVISION`; database failures keep
-/// their type.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "tenant identity, version and the two recomputed columns are the write's operands"
-)]
-pub async fn close_explicitly(
+/// `PRICE_NOT_PENDING` when the unit does not hold the price; database failures keep their type.
+pub async fn displace_pending(
     runner: &impl DBRunner,
     scope: &AccessScope,
     tenant: Uuid,
     id: Uuid,
-    version: i64,
-    effective_to: time::Date,
-    keep_for_bound: bool,
+    unit: Uuid,
     now: time::OffsetDateTime,
 ) -> Result<(), RepoError> {
     let result = e::Entity::update_many()
         .secure()
         .scope_with(scope)
-        .col_expr(e::Column::EffectiveTo, Expr::value(Some(effective_to)))
-        .col_expr(e::Column::ClosedExplicitly, Expr::value(true))
-        .col_expr(e::Column::KeepForBound, Expr::value(keep_for_bound))
+        .col_expr(
+            e::Column::State,
+            Expr::value(PriceState::Cancelled.as_str()),
+        )
+        .col_expr(e::Column::CancelledByUnitId, Expr::value(Some(unit)))
         .col_expr(e::Column::UpdatedAt, Expr::value(now))
         .col_expr(e::Column::Version, Expr::col(e::Column::Version).add(1_i64))
         .filter(
             key(tenant, id)
-                .add(e::Column::Version.eq(version))
-                .add(e::Column::State.eq(PriceState::Approved.as_str())),
+                .add(e::Column::PendingUnitId.eq(unit))
+                .add(e::Column::State.eq(PriceState::Pending.as_str())),
         )
         .exec(runner)
         .await
-        .map_err(|e| map_unique("end price".into(), e))?;
-    matched(result.rows_affected, "STALE_REVISION")
+        .map_err(|e| driver_failure("displace a pending return".into(), e))?;
+    matched(result.rows_affected, "PRICE_NOT_PENDING")
 }

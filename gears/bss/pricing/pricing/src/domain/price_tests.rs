@@ -562,7 +562,12 @@ fn a_return_to_a_temporary_price_ends_where_that_price_ends() {
     );
     // D-391 and D-406 hold: the pair restores the price in force on its end, and no price of
     // the pair crosses a temporary window.
-    assert!(temporary_is_current(&chain, &inner[0], &inner));
+    assert!(temporary_is_current(
+        &chain,
+        &inner[0],
+        &inner,
+        &BTreeMap::new()
+    ));
     let mut around = chain.clone();
     around.extend(inner.iter().cloned());
     for p in &inner {
@@ -666,7 +671,12 @@ fn a_temporary_that_ends_on_the_next_approved_start_needs_no_return() {
     assert!(!out[0].closed_explicitly, "normalisation ends it at B");
     assert_eq!(out[0].temporary_until, Some(date("2026-03-01")));
     assert!(out[0].paired_price_id.is_none());
-    assert!(temporary_is_current(&chain, &out[0], &out));
+    assert!(temporary_is_current(
+        &chain,
+        &out[0],
+        &out,
+        &BTreeMap::new()
+    ));
     let mut all = chain.clone();
     let mut approved = out[0].clone();
     approved.state = PriceState::Approved;
@@ -689,12 +699,17 @@ fn a_pair_is_stale_when_a_price_of_its_own_unit_is_in_force_at_its_end() {
     assert_eq!(pair.len(), 2);
     let unit = vec![b, pair[0].clone(), pair[1].clone()];
     assert!(
-        !temporary_is_current(&approved, &pair[0], &unit),
+        !temporary_is_current(&approved, &pair[0], &unit, &BTreeMap::new()),
         "a return that ignores its own unit's price restores the wrong money"
     );
     // Without B in the unit the same pair is current.
     let alone = vec![pair[0].clone(), pair[1].clone()];
-    assert!(temporary_is_current(&approved, &pair[0], &alone));
+    assert!(temporary_is_current(
+        &approved,
+        &pair[0],
+        &alone,
+        &BTreeMap::new()
+    ));
 }
 #[test]
 fn d406_no_price_starts_inside_a_temporary_window_and_no_temporary_spans_a_start() {
@@ -827,7 +842,7 @@ fn d427_a_return_copies_money_not_a_model() {
     let mut unit = pair;
     unit[1].model = Model::Graduated;
     assert!(
-        temporary_is_current(&[back], &unit[0], &unit),
+        temporary_is_current(&[back], &unit[0], &unit, &BTreeMap::new()),
         "the model is not compared either"
     );
 }
@@ -952,4 +967,171 @@ fn a_change_row_shows_its_state_and_superseded_once_applied() {
     ] {
         assert_eq!(change_display(state), shown, "{state:?}");
     }
+}
+
+// ------------------------------------------------------------------ D-566
+
+/// P0 from 01-01 at 10, P1 `[02-01, 03-01)` at 5 and its return R, approved and normalised, on the
+/// chain `dim`; `until` ends P0 explicitly.
+fn paired(dim: Option<&str>, until: Option<&str>) -> Vec<Price> {
+    let mut earlier = price(1, "2026-01-01", dim, PriceState::Approved);
+    earlier.price = Some(PriceData::PerUnit { rate: dec("10") });
+    earlier.effective_to = until.map(date);
+    earlier.closed_explicitly = until.is_some();
+    let mut promo = price(2, "2026-02-01", dim, PriceState::Approved);
+    promo.price = Some(PriceData::PerUnit { rate: dec("5") });
+    let mut chain = vec![earlier];
+    let pair = temporary(&chain, promo, date("2026-03-01"), Uuid::from_u128(3)).unwrap();
+    assert_eq!(pair.len(), 2, "a pair");
+    chain.extend(pair);
+    normalize_windows(&mut chain);
+    chain
+}
+/// Who may start on a return's start: an ordinary price, until the return starts. `WINDOW_OVERLAP`
+/// stays for every other pair of prices with one start.
+#[test]
+fn d566_only_an_ordinary_price_takes_a_returns_place_and_only_before_it_starts() {
+    let chain = paired(None, None);
+    let overlaps_on = |day: &str, p: &Price, siblings: &[Price]| {
+        validate(
+            p,
+            ChargeKind::Usage,
+            Some(&["us".to_owned()]),
+            siblings,
+            date(day),
+        )
+        .iter()
+        .any(|e| e.code == "WINDOW_OVERLAP")
+    };
+    let ordinary = price(9, "2026-03-01", None, PriceState::Draft);
+    let mut temporary_price = ordinary.clone();
+    temporary_price.temporary_until = Some(date("2026-04-01"));
+    let mut for_new = ordinary.clone();
+    for_new.eligibility = Eligibility::New;
+    let mut second_return = ordinary.clone();
+    second_return.return_of_price_id = Some(chain[0].id);
+    for (what, p, day, overlaps) in [
+        ("an ordinary price", &ordinary, "2026-02-28", false),
+        (
+            "on the day the return starts",
+            &ordinary,
+            "2026-03-01",
+            true,
+        ),
+        ("a temporary price", &temporary_price, "2026-02-28", true),
+        ("another return", &second_return, "2026-02-28", true),
+        (
+            "a price for new subscriptions",
+            &for_new,
+            "2026-02-28",
+            true,
+        ),
+    ] {
+        assert_eq!(overlaps_on(day, p, &chain), overlaps, "{what}");
+    }
+    // Only the `new` price reads why the return stays, and only while it has not started.
+    for (p, day, says) in [
+        (&for_new, "2026-02-28", true),
+        (&for_new, "2026-03-01", false),
+        (&ordinary, "2026-02-28", false),
+        (&temporary_price, "2026-02-28", false),
+    ] {
+        assert_eq!(new_on_a_return(p, &chain, date(day)), says, "{day}: {p:?}");
+    }
+    // An ordinary price on the start is never displaced, and neither is another chain's return.
+    let stands = [price(5, "2026-03-01", None, PriceState::Approved)];
+    assert!(overlaps_on("2026-02-28", &ordinary, &stands));
+    let elsewhere = price(9, "2026-03-01", Some("us"), PriceState::Draft);
+    assert!(!takes_place_of(&elsewhere, &chain[2]));
+    assert_eq!(
+        displaced_return(&ordinary, &chain).map(|r| r.id),
+        Some(chain[2].id)
+    );
+    assert!(displaced_return(&temporary_price, &chain).is_none());
+    assert!(displaced_return(&price(9, "2026-03-02", None, PriceState::Draft), &chain).is_none());
+}
+/// In one unit only a return and the ordinary price that takes its place share a start.
+#[test]
+fn d566_a_unit_shares_a_start_only_between_a_return_and_the_price_in_its_place() {
+    let back = paired(None, None).remove(2);
+    let next = price(9, "2026-03-01", None, PriceState::Draft);
+    let other = price(10, "2026-03-01", None, PriceState::Draft);
+    let mut promo = price(11, "2026-03-01", None, PriceState::Draft);
+    promo.temporary_until = Some(date("2026-04-01"));
+    let us = price(12, "2026-03-01", Some("us"), PriceState::Draft);
+    assert!(same_start(&[back.clone(), next.clone(), us]).is_none());
+    assert!(
+        same_start(&[next.clone(), back.clone()]).is_none(),
+        "either order"
+    );
+    let mut for_new = next.clone();
+    for_new.eligibility = Eligibility::New;
+    for (what, unit) in [
+        (
+            "a price for new subscriptions on a return",
+            vec![back.clone(), for_new],
+        ),
+        ("two ordinary prices", vec![next.clone(), other.clone()]),
+        ("two on one return", vec![back.clone(), next.clone(), other]),
+        ("a temporary price on a return", vec![back, promo.clone()]),
+        ("two temporary starts", vec![next, promo]),
+    ] {
+        assert!(same_start(&unit).is_some(), "{what}");
+    }
+}
+/// The pair check: an ordinary price on the end of a pair's temporary price ends it, whichever of
+/// the two holds the higher number. One that starts earlier still makes the return stale.
+#[test]
+fn d566_a_pair_is_current_when_an_ordinary_price_stands_on_its_end() {
+    let approved = vec![price(1, "2026-01-01", None, PriceState::Approved)];
+    for number in [2, 9] {
+        let promo = price(5, "2026-02-01", None, PriceState::Draft);
+        let pair = temporary(&approved, promo, date("2026-03-01"), Uuid::from_u128(6)).unwrap();
+        let mut next = price(number, "2026-03-01", None, PriceState::Draft);
+        next.price = Some(PriceData::PerUnit { rate: dec("12") });
+        let unit = vec![pair[0].clone(), next.clone()];
+        assert!(
+            temporary_is_current(&approved, &pair[0], &unit, &BTreeMap::new()),
+            "{number}"
+        );
+        next.effective_from = date("2026-02-15");
+        let mut unit = pair.clone();
+        unit.push(next);
+        assert!(
+            !temporary_is_current(&approved, &pair[0], &unit, &BTreeMap::new()),
+            "{number}"
+        );
+    }
+}
+/// A `new` price takes the place of a `new` return, whose temporary price no renewal stays on
+/// (D-420), and never of an `all` one.
+#[test]
+fn d566_a_price_for_new_sales_takes_only_a_new_returns_place() {
+    let mut chain = paired(None, None);
+    let mut for_new = price(9, "2026-03-01", None, PriceState::Draft);
+    for_new.eligibility = Eligibility::New;
+    assert!(!takes_place_of(&for_new, &chain[2]));
+    assert!(new_on_a_return(&for_new, &chain, date("2026-02-28")));
+    chain[2].eligibility = Eligibility::New;
+    assert!(takes_place_of(&for_new, &chain[2]));
+    assert!(!new_on_a_return(&for_new, &chain, date("2026-02-28")));
+    assert_eq!(
+        displacements(EntryPrices {
+            approved: &chain,
+            proposed: std::slice::from_ref(&for_new),
+        }),
+        vec![(chain[2].clone(), for_new.id)]
+    );
+}
+/// A day inside an outer temporary window takes no ordinary price (D-406), so no price can take a
+/// nested return's place there.
+#[test]
+fn d566_a_nested_return_starts_inside_the_outer_window() {
+    let chain = paired(None, None);
+    assert!(!start_held_by_window(&chain[2], &chain));
+    let mut outer = price(7, "2026-01-15", None, PriceState::Approved);
+    outer.temporary_until = Some(date("2026-04-01"));
+    let mut nested = chain;
+    nested.push(outer);
+    assert!(start_held_by_window(&nested[2], &nested));
 }

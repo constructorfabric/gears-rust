@@ -347,6 +347,7 @@ fn invalid(code: &'static str, detail: impl Into<String>) -> ApprovalError {
         code,
         field: ITEM_TYPE.into(),
         detail: detail.into(),
+        explains: false,
     }
 }
 /// Keep contention typed for the transaction's retry; a unique arbiter refuses the apply.

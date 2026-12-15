@@ -264,61 +264,125 @@ fn bind<'a>(
     date: Date,
 ) -> Option<(&'a Price, Option<Uuid>)> {
     // @cpt-begin:cpt-cf-bss-pricing-flow-read-contract-events:p1:inst-read-contract-events-flow-3
-    match pin {
-        // Rule 1: a signup binds the price in force, the value's own chain else the default.
-        // @cpt-begin:cpt-cf-bss-pricing-algo-read-contract-events-renewal-walk:p1:inst-read-contract-events-renewal-walk-3
-        None => price::version_at(&entry.prices, entry.id, date, dim).map(|p| (p, None)),
-        // @cpt-end:cpt-cf-bss-pricing-algo-read-contract-events-renewal-walk:p1:inst-read-contract-events-renewal-walk-3
-        Some(pinned) => renewal(entry, dim, pinned, date).map(|p| (p, Some(pinned.id))),
-    }
+    ChainReader::new(&entry.prices, entry.id, dim)
+        .binding(pin, date)
+        .map(|p| (p, pin.map(|pinned| pinned.id)))
     // @cpt-end:cpt-cf-bss-pricing-flow-read-contract-events:p1:inst-read-contract-events-flow-3
 }
 
-/// Rules 2–4 for a pinned (item, value).
-fn renewal<'a>(
-    entry: &'a Entry,
-    dim: Option<&str>,
-    pinned: &'a Price,
-    date: Date,
-) -> Option<&'a Price> {
-    // Rule 4: a default-chain pin of a value moves to the value's own chain when the own price
-    // in force is `all` and started after the pin; a `new` own price does not move it.
-    if let Some(value) = dim
-        && pinned.dim_value.is_none()
-        && let Some(own) = price::own_version_at(&entry.prices, entry.id, date, Some(value))
-        && own.eligibility == Eligibility::All
-        && own.effective_from > pinned.effective_from
-    {
-        return Some(own);
+/// One chain's approved prices by start, and how far a pinned walk goes from each (D-420).
+struct SortedChain<'a> {
+    prices: Vec<&'a Price>,
+    /// For each price, the last one that the walk from it may reach: the one before the next `new`
+    /// price.
+    last: Vec<usize>,
+    /// Where each price stands in `prices`.
+    at: BTreeMap<Uuid, usize>,
+}
+impl<'a> SortedChain<'a> {
+    fn of(prices: &'a [Price], entry: Uuid, dim: Option<&str>) -> Self {
+        let prices = price::approved_prices(prices, entry, dim);
+        let mut last: Vec<usize> = (0..prices.len()).collect();
+        for at in (1..prices.len()).rev() {
+            if prices[at].eligibility == Eligibility::All {
+                last[at - 1] = last[at];
+            }
+        }
+        let at = prices
+            .iter()
+            .enumerate()
+            .map(|(at, p)| (p.id, at))
+            .collect();
+        Self { prices, last, at }
     }
-    // Rule 2: the pinned walk.
-    let reached = walk(&entry.prices, pinned, date);
-    // Rule 3: a binding is always in force; otherwise the value binds as a signup would.
-    if binds_on(reached, date) {
-        Some(reached)
-    } else {
-        price::version_at(&entry.prices, entry.id, date, dim)
+    /// How many of its prices start by `date`.
+    fn started(&self, date: Date) -> usize {
+        self.prices.partition_point(|p| p.effective_from <= date)
+    }
+    /// The price in force on `date`, as [`price::own_version_at`].
+    fn in_force(&self, date: Date) -> Option<&'a Price> {
+        self.prices[..self.started(date)]
+            .iter()
+            .rev()
+            .find(|p| p.effective_to.is_none_or(|end| date < end))
+            .copied()
+    }
+    /// Rule 2: from the pinned price, take each approved successor of its chain that starts by
+    /// `date` with eligibility `all`; stop before the first `new` one (spec §7.1, D-397).
+    fn walk(&self, pinned: &'a Price, date: Date) -> &'a Price {
+        // @cpt-begin:cpt-cf-bss-pricing-algo-read-contract-events-renewal-walk:p1:inst-read-contract-events-renewal-walk-2
+        let Some(from) = self.at.get(&pinned.id).copied() else {
+            return pinned;
+        };
+        let started = self.started(date).saturating_sub(1);
+        self.prices[self.last[from].min(started).max(from)]
+        // @cpt-end:cpt-cf-bss-pricing-algo-read-contract-events-renewal-walk:p1:inst-read-contract-events-renewal-walk-2
     }
 }
-
-/// Rule 2: from the pinned price, take each approved successor of its chain that starts by
-/// `date` with eligibility `all`; stop before the first `new` one (spec §7.1, D-397).
-fn walk<'a>(prices: &'a [Price], pinned: &'a Price, date: Date) -> &'a Price {
-    // @cpt-begin:cpt-cf-bss-pricing-algo-read-contract-events-renewal-walk:p1:inst-read-contract-events-renewal-walk-2
-    let chain = price::approved_prices(
-        prices,
-        pinned.price_book_entry_id,
-        pinned.dim_value.as_deref(),
-    );
-    let mut reached = pinned;
-    for next in chain.into_iter().skip_while(|p| p.id != pinned.id).skip(1) {
-        if next.effective_from > date || next.eligibility == Eligibility::New {
-            break;
+/// An entry's approved prices as the subscriptions on one of its chains read them (D-420), sorted
+/// once for many days and pins: [`ChainReader::binding`] is the one reading of the rules.
+#[toolkit_macros::domain_model]
+pub struct ChainReader<'a> {
+    /// The value's own chain; the default chain when no value is asked.
+    own: SortedChain<'a>,
+    /// The default chain behind a value's own.
+    default: Option<SortedChain<'a>>,
+}
+impl<'a> ChainReader<'a> {
+    /// The chain `dim` of entry `entry`, whose prices are among `prices`.
+    #[must_use]
+    pub fn new(prices: &'a [Price], entry: Uuid, dim: Option<&str>) -> Self {
+        Self {
+            own: SortedChain::of(prices, entry, dim),
+            default: dim.map(|_| SortedChain::of(prices, entry, None)),
         }
-        reached = next;
     }
-    // @cpt-end:cpt-cf-bss-pricing-algo-read-contract-events-renewal-walk:p1:inst-read-contract-events-renewal-walk-2
-    reached
+    /// The approved price `id` of the two chains.
+    #[must_use]
+    pub fn price(&self, id: Uuid) -> Option<&'a Price> {
+        std::iter::once(&self.own)
+            .chain(&self.default)
+            .find_map(|chain| chain.at.get(&id).map(|at| chain.prices[*at]))
+    }
+    /// Rule 1: a signup binds the price in force, the value's own chain else the default.
+    fn signup(&self, date: Date) -> Option<&'a Price> {
+        // @cpt-begin:cpt-cf-bss-pricing-algo-read-contract-events-renewal-walk:p1:inst-read-contract-events-renewal-walk-3
+        self.own
+            .in_force(date)
+            .or_else(|| self.default.as_ref()?.in_force(date))
+        // @cpt-end:cpt-cf-bss-pricing-algo-read-contract-events-renewal-walk:p1:inst-read-contract-events-renewal-walk-3
+    }
+    /// The price that binds on `date`: for a signup without `pin`, and for a subscription pinned on
+    /// `pin`, a price of one of the two chains (rules 2–4).
+    #[must_use]
+    pub fn binding(&self, pin: Option<&'a Price>, date: Date) -> Option<&'a Price> {
+        let Some(pinned) = pin else {
+            return self.signup(date);
+        };
+        let chain = match &self.default {
+            Some(default) if pinned.dim_value.is_none() => {
+                // Rule 4: a default-chain pin of a value moves to the value's own chain when the own
+                // price in force is `all` and started after the pin; a `new` own price does not move
+                // it.
+                if let Some(own) = self.own.in_force(date)
+                    && own.eligibility == Eligibility::All
+                    && own.effective_from > pinned.effective_from
+                {
+                    return Some(own);
+                }
+                default
+            }
+            _ => &self.own,
+        };
+        // Rule 2: the pinned walk.
+        let reached = chain.walk(pinned, date);
+        // Rule 3: a binding is always in force; otherwise the value binds as a signup would.
+        if binds_on(reached, date) {
+            Some(reached)
+        } else {
+            self.signup(date)
+        }
+    }
 }
 
 /// Rule 3: whether a price the walk reached still binds on `date`. It must have started, and its

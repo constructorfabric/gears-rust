@@ -540,9 +540,13 @@ impl Writer<'_> {
             );
             let window = price_repo::Approval {
                 effective_from: p.effective_from,
-                effective_to: p.effective_to,
                 temporary_until: p.temporary_until,
-                keep_for_bound: false,
+                window: price_repo::Window {
+                    effective_to: p.effective_to,
+                    closed_explicitly: p.closed_explicitly,
+                    paired_price_id: p.paired_price_id,
+                    keep_for_bound: false,
+                },
             };
             let decided = at(when.0, when.1, when.2);
             price_repo::approve(
