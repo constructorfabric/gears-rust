@@ -32,8 +32,11 @@ cat > "$T/stubs/lychee" <<'STUB'
 # the real one, which also encodes the root; STUB_LYCHEE_DUMP_FAIL makes it fail
 if [ "$1" = --dump ]; then
     if [ -n "${STUB_LYCHEE_DUMP_FAIL:-}" ]; then echo "[ERROR] stub dump failure" >&2; exit 3; fi
-    # relative inputs resolve against the current directory (the hooks run it in a snapshot dir)
-    top=$(pwd -P | sed 's/ /%20/g')
+    # relative inputs resolve against the current directory (the hooks run it in a snapshot dir); on
+    # Windows the real lychee prints a drive path (file:///C:/...), not Git Bash's /c/...
+    top=$(pwd -P)
+    ! command -v cygpath >/dev/null 2>&1 || top=$(cygpath -m "$top")
+    top=$(printf '%s\n' "$top" | sed 's/ /%20/g')
     case $top in /*) pre="file://$top/" ;; *) pre="file:///$top/" ;; esac
     for l in ${STUB_LYCHEE_DUMP:-}; do echo "$pre$l"; done
     exit 0
@@ -527,6 +530,19 @@ git -C "$r" config diff.interHunkContext 10
 fw_run "$real_path" HEAD~1 HEAD
 git -C "$r" config --unset diff.interHunkContext
 assert "forbidden-words: diff.interHunkContext does not shift files and lines" grep -q '^::error file=ij.txt,line=1::' "$T/out"
+# a path is a workflow command property: "," and ":" are escaped, and a newline cannot start a new command
+echo "fix""me" > "$r/c,d:e.txt"; git -C "$r" add -A; git -C "$r" commit -qm comma
+fw_run "$real_path" HEAD~1 HEAD
+assert "forbidden-words: comma and colon in a path are escaped" grep -q '^::error file=c%2Cd%3Ae.txt,line=1::' "$T/out"
+nl_name=$(printf 'n\n::warning::x.txt')
+if (echo "fix""me" > "$r/$nl_name") 2>/dev/null; then
+    git -C "$r" add -A; git -C "$r" commit -qm nl
+    fw_run "$real_path" HEAD~1 HEAD
+    assert "forbidden-words: newline in a path stays in one command" grep -q '^::error file=n%0A%3A%3Awarning%3A%3Ax.txt,line=1::' "$T/out"
+    assert "forbidden-words: newline in a path starts no command" test -z "$(grep '^::warning' "$T/out")"
+else
+    skip "forbidden-words: newline in a path" "the file system refuses the name"
+fi
 
 # ---- pre-commit: forbidden words in staged added lines ----
 mkrepo fc; git -C "$r" config --local gears.hooks true
@@ -697,7 +713,7 @@ assert "pre-commit: encoded root, committed target is fine" test -z "$(grep -x '
 # ---- md-links with the real lychee: the .md files come from the commit, not the disk ----
 real_lychee=$(PATH=$real_path command -v lychee 2>/dev/null) || real_lychee=""
 if [ -z "$real_lychee" ]; then
-    skip "md-links (real lychee): 7 cases" "lychee not installed"
+    skip "md-links (real lychee): 11 cases" "lychee not installed"
 else
     mkdir -p "$T/reallychee"; ln -sf "$real_lychee" "$T/reallychee/lychee" 2>/dev/null || cp "$real_lychee" "$T/reallychee/lychee"
     # shellcheck disable=SC2031 # the restricted PATH above lived in a subshell; this is the outer PATH
@@ -736,6 +752,24 @@ else
     mlrepo; git -C "$r" rm -q "image one.png"; git -C "$r" commit -qm rmimg --no-verify
     push "$(head_sha)"
     assert "md-links: percent-encoded link to a deleted file -> fails" grep -qx 'README.md: image one.png' "$T/out"
+
+    # a query is not part of the target; a "#" name is not a --files-from comment; [a] is not a glob
+    mlrepo; echo 'see [q](a.md?raw=1)' > "$r/docs/doc.md"
+    echo 'see [b](broken.md)' > "$r/docs/#guide.md"; echo 'see [b](broken.md)' > "$r/docs/[a].md"
+    git -C "$r" add -A; git -C "$r" commit -qm names --no-verify
+    push "$(head_sha)"
+    assert "md-links: link with a query to a committed file passes" test -z "$(grep 'docs/doc.md:' "$T/out")"
+    assert "md-links: file named #... is checked" grep -qx 'docs/#guide.md: docs/broken.md' "$T/out"
+    assert "md-links: file named [a].md is checked" grep -qx 'docs/\[a\].md: docs/broken.md' "$T/out"
+
+    # submodules come from the pushed commit, not from the current index
+    mlrepo; printf '[submodule "sub"]\n\tpath = sub\n\turl = ./nowhere\n' > "$r/.gitmodules"
+    git -C "$r" update-index --add --cacheinfo "160000,1111111111111111111111111111111111111111,sub"
+    echo 'see [s](../sub/x.md)' > "$r/docs/doc.md"; git -C "$r" add .gitmodules docs; git -C "$r" commit -qm sub --no-verify
+    git -C "$r" rm -q --cached sub
+    push "$(head_sha)"
+    git -C "$r" reset -q
+    assert "md-links: link into a submodule of the pushed commit passes" test -z "$(grep 'FAILED md-links' "$T/out")"
 
     # a branch that is not checked out: md-links still runs, cfs is named as skipped
     mlrepo; echo 'see [b](broken.md)' > "$r/docs/doc.md"; git -C "$r" commit -qam broken --no-verify

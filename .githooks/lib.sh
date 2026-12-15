@@ -143,7 +143,8 @@ need() {
 # _mlt_pairs <md>: lychee --dump output on stdin -> "<md>\t<repo path>" per local link (missing_link_targets)
 _mlt_pairs() {
     # lychee percent-encodes the URL (spaces, non-ASCII, also in the checkout root): decode it byte by
-    # byte (LC_ALL=C: %c of a byte > 127 is that byte) after cutting the fragment, then match the root
+    # byte (LC_ALL=C: %c of a byte > 127 is that byte) after cutting the query and the fragment (a "?" or
+    # "#" in a file name is encoded, so the first raw one is a delimiter), then match the root
     LC_ALL=C awk -v pre="$mlt_pre" -v f="$1" '
     function dec(s,   o, i, h) {
         o = ""
@@ -157,7 +158,7 @@ _mlt_pairs() {
         return o s
     }
     BEGIN { x = "0123456789abcdef" }
-    { u = $0; sub(/#.*/, "", u); u = dec(u) }
+    { u = $0; sub(/[?#].*/, "", u); u = dec(u) }
     index(u, pre) == 1 { print f "\t" substr(u, length(pre) + 1) }'
 }
 
@@ -182,7 +183,12 @@ _mlt_missing() {
 missing_link_targets() {
     mlt_rev=$1; shift
     mlt_conf="$(git rev-parse --show-toplevel)/lychee.toml"
-    mlt_subs=$(git ls-files -s | awk '$1 == 160000 {print $4}')
+    # submodules of <rev> itself: the current index may have added or dropped some since
+    if [ "$mlt_rev" = INDEX ]; then
+        mlt_subs=$(git ls-files -s | awk '$1 == 160000 {print $4}')
+    else
+        mlt_subs=$(git ls-tree -r --full-tree "$mlt_rev" | awk '$1 == 160000 {print $4}')
+    fi
     mlt_tmp=$(mktemp -d "$(git rev-parse --absolute-git-dir)/md-links.XXXXXX") || return 2
     mlt_list="$mlt_tmp/list" mlt_links="$mlt_tmp/links" mlt_err="$mlt_tmp/err" mlt_pairs="$mlt_tmp/pairs"
     cat > "$mlt_list"
@@ -200,8 +206,9 @@ missing_link_targets() {
     case $mlt_root in /*) mlt_pre="file://$mlt_root/" ;; *) mlt_pre="file:///$mlt_root/" ;; esac
     # Fast path: one lychee call for all the files (--files-from: lychee >= 0.16), then nothing to report
     # in the usual case. Otherwise, or if that fails (older lychee), one call per file to name the source.
-    # --files-from reads glob patterns: not when a name has glob characters.
-    if [ -s "$mlt_tmp/md" ] && ! grep -q '[][*?{}]' "$mlt_tmp/md" &&
+    # --files-from reads glob patterns and skips "#" comment lines: not when a name has glob characters or
+    # starts with "#" (or with or at the end of blanks, which a line reader may trim).
+    if [ -s "$mlt_tmp/md" ] && ! grep -qE '[][*?{}]|^[#[:space:]]|[[:space:]]$' "$mlt_tmp/md" &&
         (cd "$mlt_tmp/t" && lychee --dump --offline --no-progress --config "$mlt_conf" --files-from "$mlt_tmp/md") > "$mlt_links" 2> /dev/null; then
         _mlt_pairs - < "$mlt_links" > "$mlt_pairs"
         if [ -z "$(_mlt_missing < "$mlt_pairs")" ]; then
@@ -213,7 +220,10 @@ missing_link_targets() {
     mlt_rc=0
     # Two processes per .md file and one awk at the end, nothing per link: a doc can have hundreds.
     while IFS= read -r mlt_f; do
-        if ! (cd "$mlt_tmp/t" && lychee --dump --offline --no-progress --config "$mlt_conf" "$mlt_f") > "$mlt_links" 2> "$mlt_err"; then
+        # lychee expands an input with glob characters as a pattern: [x] matches x literally (lychee's
+        # glob has no braces); ./ keeps a leading "#" or "-" from reading as anything but a path
+        mlt_in=./$(printf '%s\n' "$mlt_f" | sed 's/[][*?]/[&]/g')
+        if ! (cd "$mlt_tmp/t" && lychee --dump --offline --no-progress --config "$mlt_conf" "$mlt_in") > "$mlt_links" 2> "$mlt_err"; then
             printf 'hook: lychee --dump failed on %s:\n' "$mlt_f" >&2
             cat "$mlt_err" >&2
             mlt_rc=2

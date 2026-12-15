@@ -92,6 +92,13 @@ sub unquote {
     return $p;
 }
 
+# A path or line goes into output parsed line by line: a GitHub Actions workflow command (::error, whose
+# property values must not hold "%", CR, LF, ":" or ","; its message not "%", CR or LF) or the terminal.
+# git quotes a path with control characters and unquote() decodes them, so neutralize them on output.
+sub gha_prop { my ($s) = @_; $s =~ s/([%\r\n:,])/sprintf('%%%02X', ord $1)/ge; return $s; }
+sub gha_data { my ($s) = @_; $s =~ s/([%\r\n])/sprintf('%%%02X', ord $1)/ge; return $s; }
+sub tty { my ($s) = @_; $s =~ s/([\x00-\x08\x0a-\x1f\x7f])/sprintf('\\x%02x', ord $1)/ge; return $s; }
+
 # --inter-hunk-context=0: a diff.interHunkContext setting would merge hunks over context lines, which the
 # parser below does not count.
 my $diff = git('-c', 'core.quotePath=false', 'diff', '--no-color', '--no-ext-diff', '--no-prefix',
@@ -123,9 +130,9 @@ for (split /\n/, $diff) {
     for my $r (@rules) {
         next if $text !~ $r->{re} || excluded($file, $r->{ex});
         if ($staged) {
-            print "$file:${n}: Forbidden phrase: $r->{message}\n    $text\n";
+            print tty($file) . ":${n}: Forbidden phrase: " . tty($r->{message}) . "\n    " . tty($text =~ s/\r\z//r) . "\n";
         } else {
-            print "::error file=$file,line=${n}::Forbidden phrase: $r->{message}\n";
+            print '::error file=' . gha_prop($file) . ",line=${n}::Forbidden phrase: " . gha_data($r->{message}) . "\n";
         }
         $violations++;
     }
