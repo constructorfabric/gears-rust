@@ -1301,7 +1301,7 @@ impl HostRuntime {
     }
 
     /// Await all manifests' admission concurrently, then store them for application contexts.
-    /// Backend binding errors fail startup. Refusal or expiry returns
+    /// Backend binding errors fail startup. Refusal, expiry or a publisher panic returns
     /// [`AppStartup::Failed`] without application `init` or a startup retry.
     async fn run_gts_publication_barrier(
         &self,
