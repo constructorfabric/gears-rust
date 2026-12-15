@@ -2,7 +2,8 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::doc_markdown)]
 
-use crate::common;
+#[path = "it/common/mod.rs"]
+mod common;
 
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock};

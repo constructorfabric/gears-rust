@@ -1,6 +1,10 @@
 #![recursion_limit = "256"]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::doc_markdown)]
 
+// Files that touch process-global state stay separate binaries under `tests/`:
+// `inventory` registrations (consumes_local, legacy_only_host, local_client_boot) and the
+// global tracing subscriber / OpenTelemetry meter provider (observability, outbox,
+// schema_projection) — `set_global_default` succeeds only once per process.
 mod common;
 
 mod abstract_type_backends_test;
@@ -34,10 +38,8 @@ mod legacy_finalization_host_test;
 mod migration_backends_test;
 mod migration_test;
 mod missing_dependencies_test;
-mod observability_test;
 mod operation_idempotency_test;
 mod outbox_backends_test;
-mod outbox_test;
 mod partial_admission_backends_test;
 mod partial_admission_test;
 mod platform_local_client_test;
@@ -57,7 +59,6 @@ mod revalidation_test;
 mod revision_race_backends_test;
 mod revision_test;
 mod rg_gts_type_system_tests;
-mod schema_projection_test;
 mod seeding_backends_test;
 mod seeding_test;
 mod tenant_local_client_test;
