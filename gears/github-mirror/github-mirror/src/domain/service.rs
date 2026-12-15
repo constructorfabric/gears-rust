@@ -7,7 +7,6 @@ use std::sync::{Arc, OnceLock};
 use authz_resolver_sdk::pep::{AccessRequest, ResourceType};
 use authz_resolver_sdk::{EnforcerError, PolicyEnforcer};
 use chrono::{DateTime, Utc};
-pub use github_mirror_sdk::CredentialRef;
 use github_mirror_sdk::{
     Artifact, Branch, CheckRun, Comment, Commit, CommitComment, CommitFile, CommitStatus,
     Contributor, Deployment, Issue, IssueEvent, IssueReaction, IssueTimelineEvent, Label,
@@ -587,7 +586,6 @@ pub struct QueuedSync {
 /// outlives the request that asked for it, and every write it makes is still
 /// tenant-scoped through the same policy enforcer.
 #[domain_model]
-#[derive(Debug)]
 pub struct SyncJob {
     pub session_id: Uuid,
     pub ctx: SecurityContext,
@@ -609,13 +607,26 @@ pub struct SyncJob {
     pub access_scope: AccessScope,
     /// The credential this run reads GitHub with, resolved when the sync was
     /// requested.
-    pub credential: SyncCredential,
+    pub credential_key: Option<String>,
+    pub credential_key_is_candidate: bool,
+    pub github: Option<Arc<dyn GithubPort>>,
     #[expect(
         dead_code,
         reason = "held for its drop: a job that goes away, run or not, gives its claim back"
     )]
     /// The repository's active-sync claim, released when the job is dropped.
     pub(crate) claim: Option<ClaimRelease>,
+}
+
+impl std::fmt::Debug for SyncJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncJob")
+            .field("session_id", &self.session_id)
+            .field("owner", &self.owner)
+            .field("name", &self.name)
+            .field("credential_key", &self.credential_key)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Authorization resource type `github_mirror.repo_sync_status` (the mirrored repo sync status).
@@ -735,9 +746,10 @@ pub struct SyncRequest {
     pub force: ForceMode,
     pub since: Option<DateTime<Utc>>,
     pub max_concurrent_tasks: Option<NonZeroUsize>,
-    /// The credential the sync reads GitHub with; `None` keeps the one the
-    /// repository is bound to, or reads without a token.
-    pub credential: Option<CredentialRef>,
+    /// Key of the secret in the credential store the sync reads GitHub with;
+    /// `None` keeps the one the repository is bound to, or reads without a
+    /// token.
+    pub credential: Option<String>,
 }
 
 /// One repository of one tenant: what a queued or running sync occupies.
@@ -3816,11 +3828,11 @@ impl Service {
     pub async fn rate_limit(
         &self,
         ctx: &SecurityContext,
-        credential: Option<CredentialRef>,
+        credential: Option<String>,
     ) -> Result<Vec<RateLimitQuota>, DomainError> {
         self.sync_access_scope(ctx).await?;
-        let credential = self.named_credential(ctx, credential).await?;
-        self.github_for(Some(&credential)).rate_limit().await
+        let github = self.credential_client(ctx, credential.as_deref()).await?;
+        self.github_for(github.as_ref()).rate_limit().await
     }
 
     /// Hand the service the token the gear cancels on shutdown. Called once,
@@ -3974,10 +3986,6 @@ impl Service {
         Ok(())
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the row's own fields, one per argument, plus the requested credential and scope"
-    )]
     async fn mark_repo_status_in(
         &self,
         scope: &AccessScope,
@@ -3986,8 +3994,6 @@ impl Service {
         session_id: Uuid,
         status: RepoRunStatus,
         synced_at: Option<String>,
-        credential: &SyncCredential,
-        sync_scope: ScopeConfig,
     ) -> Result<(), DomainError> {
         let tenant_id = ctx.subject_tenant_id();
 
@@ -3996,11 +4002,6 @@ impl Service {
             Some(id) => Some(id),
             None => self.stored_repo_id(ctx, repo_full_name).await?,
         };
-        let credential_key_pending = credential.pending_key(
-            previous
-                .as_ref()
-                .and_then(|p| p.credential_key_pending.clone()),
-        );
         let record = RepoSyncStatusRecord {
             repo_full_name: repo_full_name.to_owned(),
             repo_id,
@@ -4009,8 +4010,6 @@ impl Service {
             last_synced_at: synced_at
                 .or_else(|| previous.as_ref().and_then(|p| p.last_synced_at.clone())),
             credential_key: previous.and_then(|p| p.credential_key),
-            credential_key_pending,
-            scope: Some(sync_scope),
         };
         self.repo_sync_status
             .upsert(scope, tenant_id, record)
@@ -4190,9 +4189,25 @@ impl Service {
                 );
                 continue;
             };
+            let Some(session) = self
+                .sync_sessions
+                .find_latest_accepted(&scopes.session, &repo.repo_full_name)
+                .await?
+                .filter(|session| session.status != SessionStatus::Complete)
+            else {
+                continue;
+            };
+            let credential = session.credential_key_candidate;
             match self
                 .enqueue_sync_scoped(
-                    ctx, &scopes, owner, name, repo.scope, force, None, None, true,
+                    ctx,
+                    &scopes,
+                    owner,
+                    name,
+                    session.scope,
+                    force,
+                    session.since,
+                    credential,
                 )
                 .await
             {
@@ -4285,7 +4300,6 @@ impl Service {
             request.force,
             request.since,
             request.credential,
-            false,
         )
         .await
     }
@@ -4317,13 +4331,10 @@ impl Service {
         sync_scope: Option<ScopeConfig>,
         force: ForceMode,
         since: Option<DateTime<Utc>>,
-        credential: Option<CredentialRef>,
-        resume: bool,
+        credential: Option<String>,
     ) -> Result<QueuedSync, DomainError> {
         let (job, session) = match self
-            .prepare_sync(
-                ctx, scopes, owner, name, sync_scope, force, since, credential, resume,
-            )
+            .prepare_sync(ctx, scopes, owner, name, sync_scope, force, since, credential)
             .await?
         {
             PreparedSync::Joined(running) => return Ok(running),
@@ -4429,7 +4440,6 @@ impl Service {
                 request.force,
                 request.since,
                 request.credential,
-                false,
             )
             .await?
         {
@@ -4460,8 +4470,7 @@ impl Service {
         sync_scope: Option<ScopeConfig>,
         force: ForceMode,
         since: Option<DateTime<Utc>>,
-        credential: Option<CredentialRef>,
-        resume: bool,
+        credential: Option<String>,
     ) -> Result<PreparedSync, DomainError> {
         let sync_scope = sync_scope.unwrap_or(self.config.scope);
         sync_scope.validate()?;
@@ -4470,9 +4479,9 @@ impl Service {
         let key = (tenant_id, format!("{owner}/{name}"));
         // Read before anything is claimed or written: a credential the
         // caller cannot use is refused here, with no session left behind.
-        let credential = self
-            .sync_credential(ctx, scopes, &key.1, credential, resume)
-            .await?;
+        let credential_key_is_candidate = credential.is_some();
+        let credential_key = self.sync_credential_key(scopes, &key.1, credential).await?;
+        let github = self.credential_client(ctx, credential_key.as_deref()).await?;
         let id = Uuid::new_v4();
         let now = now_rfc3339();
         let session = SyncSessionRecord {
@@ -4488,6 +4497,11 @@ impl Service {
             started_at: None,
             ended_at: None,
             updated_at: Some(now.clone()),
+            scope: Some(sync_scope),
+            since,
+            credential_key_candidate: credential_key
+                .clone()
+                .filter(|_| credential_key_is_candidate),
         };
         self.release_lock_left_by_a_dead_run(scopes, tenant_id, &key.1)
             .await;
@@ -4507,7 +4521,7 @@ impl Service {
                 owner_id: self.instance_id,
                 scope: sync_scope,
                 since,
-                credential_key: credential.key().map(ToOwned::to_owned),
+                credential_key: credential_key.clone(),
                 updated_at: now,
             };
             if let Some(running) = self.take_active_sync(scopes, tenant_id, &active).await? {
@@ -4530,8 +4544,6 @@ impl Service {
                 id,
                 RepoRunStatus::InProgress,
                 None,
-                &credential,
-                sync_scope,
             )
             .await?;
             self.sync_sessions
@@ -4551,7 +4563,9 @@ impl Service {
             telemetry_file: None,
             max_concurrent_tasks: None,
             access_scope: scopes.sync.clone(),
-            credential,
+            credential_key,
+            credential_key_is_candidate,
+            github,
             claim: Some(claim),
         };
         Ok(PreparedSync::Claimed {
@@ -5035,7 +5049,9 @@ impl Service {
                 &options,
                 progress,
                 cancel,
-                Some(&job.credential),
+                job.credential_key.as_deref(),
+                job.credential_key_is_candidate,
+                job.github.as_ref(),
             )
             .await;
 
@@ -5297,13 +5313,14 @@ impl Service {
             access_scope: self.sync_access_scope(ctx).await?,
             ..options.clone()
         };
-        self.sync_repository_scoped(ctx, owner, name, &options, progress, cancel, None)
+        self.sync_repository_scoped(ctx, owner, name, &options, progress, cancel, None, false, None)
             .await
     }
 
-    /// `credential` is the job's: the client it reads with, and the binding
-    /// written once Discovery has read the repository with it. `None` reads
-    /// with the service's own client and leaves the binding alone.
+    /// `credential_key`, `credential_key_is_candidate` and `github` are the
+    /// job's: the client it reads with, and the binding written once
+    /// Discovery has read the repository with it. `None` reads with the
+    /// service's own client and leaves the binding alone.
     #[allow(
         clippy::too_many_arguments,
         reason = "the run's own inputs, as `sync_repository` takes them, plus the credential"
@@ -5316,7 +5333,9 @@ impl Service {
         options: &FetchOptions,
         progress: &SyncProgress,
         cancel: &CancellationToken,
-        credential: Option<&SyncCredential>,
+        credential_key: Option<&str>,
+        credential_key_is_candidate: bool,
+        github: Option<&Arc<dyn GithubPort>>,
     ) -> Result<SyncSummary, DomainError> {
         // Checked here and not only in the REST handler: the tests call this
         // directly, and `owner`/`name` reach a log line below, where a newline
@@ -5364,9 +5383,12 @@ impl Service {
                 ..options.clone()
             },
         ));
-        let outcome = match self.credential_binding(ctx, credential).await {
+        let outcome = match self
+            .credential_binding(ctx, credential_key, credential_key_is_candidate)
+            .await
+        {
             Ok(binding) => {
-                self.run_phases(&run, self.github_for(credential), binding, progress, cancel)
+                self.run_phases(&run, self.github_for(github), binding, progress, cancel)
                     .await
             }
             Err(e) => Err(e),
@@ -5579,7 +5601,6 @@ impl Service {
 
 #[path = "service_credential.rs"]
 mod credential;
-pub use credential::SyncCredential;
 
 #[cfg(test)]
 #[path = "service_tests.rs"]

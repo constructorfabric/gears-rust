@@ -1654,11 +1654,6 @@ pub struct RepoSyncStatusRecord {
     /// The credential-store key of the credential that last read the
     /// repository; `None` when no credential read it. Its tenant is the row's.
     pub credential_key: Option<String>,
-    /// The candidate: the credential-store key a sync named, saved when it is
-    /// accepted and cleared once Discovery binds it; a resume tests it before
-    /// `credential_key` (gears-rust#6210).
-    pub credential_key_pending: Option<String>,
-    pub scope: Option<ScopeConfig>,
 }
 
 #[async_trait]
@@ -1685,10 +1680,8 @@ pub trait RepoSyncStatusRepository: Send + Sync {
         synced_at: &str,
     ) -> Result<bool, DomainError>;
 
-    /// Bind the repository to the candidate `credential_key` that read it and
-    /// clear the candidate, in one update of a row whose
-    /// `credential_key_pending` is still `credential_key`. `false` when no
-    /// row changed, so nothing was bound.
+    /// Bind the repository to `credential_key`, the key that read it.
+    /// `false` when no row changed, so nothing was bound.
     async fn save_credential_key(
         &self,
         scope: &AccessScope,
@@ -1751,6 +1744,9 @@ pub struct SyncSessionRecord {
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
     pub updated_at: Option<String>,
+    pub scope: Option<ScopeConfig>,
+    pub since: Option<DateTime<Utc>>,
+    pub credential_key_candidate: Option<String>,
 }
 
 #[async_trait]
@@ -1766,6 +1762,12 @@ pub trait SyncSessionRepository: Send + Sync {
         &self,
         scope: &AccessScope,
         id: Uuid,
+    ) -> Result<Option<SyncSessionRecord>, DomainError>;
+
+    async fn find_latest_accepted(
+        &self,
+        scope: &AccessScope,
+        repo_full_name: &str,
     ) -> Result<Option<SyncSessionRecord>, DomainError>;
 
     /// The heartbeat's write: `progress_percent`, `telemetry_json` and

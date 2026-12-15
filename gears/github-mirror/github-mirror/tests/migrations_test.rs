@@ -236,17 +236,36 @@ async fn the_credential_binding_columns_come_and_go_with_their_migration() {
             "{table}.credential_key must exist after up()"
         );
     }
+    for column in ["scope_json", "since", "credential_key_candidate"] {
+        assert!(
+            manager.has_column("gm_sync_sessions", column).await.unwrap(),
+            "gm_sync_sessions.{column} must exist after up()"
+        );
+    }
     assert!(
-        manager
+        !manager
             .has_column("gm_repo_sync_status", "credential_key_pending")
             .await
             .unwrap(),
-        "gm_repo_sync_status.credential_key_pending must exist after up()"
+        "m0005 moves credential_key_pending off gm_repo_sync_status"
     );
 
     Migrator::down(&conn, Some(1))
         .await
         .expect("m0005 must roll back");
+    assert!(
+        manager
+            .has_column("gm_repo_sync_status", "credential_key_pending")
+            .await
+            .unwrap(),
+        "m0005's down() must put credential_key_pending back on gm_repo_sync_status"
+    );
+    for column in ["scope_json", "since", "credential_key_candidate"] {
+        assert!(
+            !manager.has_column("gm_sync_sessions", column).await.unwrap(),
+            "gm_sync_sessions.{column} must be gone after m0005's down()"
+        );
+    }
     Migrator::down(&conn, Some(1))
         .await
         .expect("m0004 must roll back");

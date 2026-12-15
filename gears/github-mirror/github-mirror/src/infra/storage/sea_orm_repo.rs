@@ -5872,13 +5872,8 @@ fn parse_stored<T: std::str::FromStr>(kind: &str, raw: &str) -> Result<T, Domain
 fn repo_sync_status_active_model(
     tenant_id: Uuid,
     r: &RepoSyncStatusRecord,
-) -> Result<repo_sync_status::ActiveModel, DomainError> {
-    let scope_json = r
-        .scope
-        .map(|s| serde_json::to_string(&s))
-        .transpose()
-        .map_err(|e| DomainError::internal(format!("the sync scope could not be stored: {e}")))?;
-    Ok(repo_sync_status::ActiveModel {
+) -> repo_sync_status::ActiveModel {
+    repo_sync_status::ActiveModel {
         tenant_id: ActiveValue::Set(tenant_id),
         repo_full_name: ActiveValue::Set(r.repo_full_name.clone()),
         repo_id: ActiveValue::Set(r.repo_id),
@@ -5886,16 +5881,13 @@ fn repo_sync_status_active_model(
         last_session_id: ActiveValue::Set(r.last_session_id),
         last_synced_at: ActiveValue::Set(r.last_synced_at.clone()),
         credential_key: ActiveValue::Set(r.credential_key.clone()),
-        credential_key_pending: ActiveValue::Set(r.credential_key_pending.clone()),
-        scope_json: ActiveValue::Set(scope_json),
-    })
+    }
 }
 
 impl TryFrom<repo_sync_status::Model> for RepoSyncStatusRecord {
     type Error = DomainError;
 
     fn try_from(m: repo_sync_status::Model) -> Result<Self, DomainError> {
-        let scope = readable_sync_scope(&m.repo_full_name, m.scope_json.as_deref());
         Ok(Self {
             repo_full_name: m.repo_full_name,
             repo_id: m.repo_id,
@@ -5903,8 +5895,6 @@ impl TryFrom<repo_sync_status::Model> for RepoSyncStatusRecord {
             last_session_id: m.last_session_id,
             last_synced_at: m.last_synced_at,
             credential_key: m.credential_key,
-            credential_key_pending: m.credential_key_pending,
-            scope,
         })
     }
 }
@@ -5919,6 +5909,19 @@ fn readable_sync_scope(repo_full_name: &str, raw: Option<&str>) -> Option<ScopeC
             );
         })
         .ok()
+}
+
+fn readable_sync_since(repo_full_name: &str, raw: Option<&str>) -> Option<chrono::DateTime<Utc>> {
+    chrono::DateTime::parse_from_rfc3339(raw?)
+        .inspect_err(|e| {
+            tracing::warn!(
+                repository = %repo_full_name,
+                error = %e,
+                "the stored sync bound is unreadable; resuming without it"
+            );
+        })
+        .ok()
+        .map(|at| at.with_timezone(&Utc))
 }
 
 #[async_trait]
@@ -5940,12 +5943,10 @@ impl RepoSyncStatusRepository for SeaOrmRepoSyncStatusRepository {
             repo_sync_status::Column::LastSessionId,
             repo_sync_status::Column::LastSyncedAt,
             repo_sync_status::Column::CredentialKey,
-            repo_sync_status::Column::CredentialKeyPending,
-            repo_sync_status::Column::ScopeJson,
         ])
         .map_err(map_scope_error)?;
 
-        let model = repo_sync_status_active_model(tenant_id, &record)?;
+        let model = repo_sync_status_active_model(tenant_id, &record);
         RepoSyncStatusEntity::insert(model.clone())
             .secure()
             .scope_with_model(scope, &model)
@@ -6020,18 +6021,10 @@ impl RepoSyncStatusRepository for SeaOrmRepoSyncStatusRepository {
         let result = RepoSyncStatusEntity::update_many()
             .secure()
             .scope_with(scope)
-            .filter(
-                sea_orm::Condition::all()
-                    .add(repo_sync_status::Column::RepoFullName.eq(repo_full_name))
-                    .add(repo_sync_status::Column::CredentialKeyPending.eq(credential_key)),
-            )
+            .filter(repo_sync_status::Column::RepoFullName.eq(repo_full_name))
             .col_expr(
                 repo_sync_status::Column::CredentialKey,
                 Expr::value(credential_key.to_owned()),
-            )
-            .col_expr(
-                repo_sync_status::Column::CredentialKeyPending,
-                Expr::value(Option::<String>::None),
             )
             .exec(&conn)
             .await
@@ -6080,8 +6073,16 @@ impl SeaOrmSyncSessionRepository {
     }
 }
 
-fn sync_session_active_model(tenant_id: Uuid, r: &SyncSessionRecord) -> sync_sessions::ActiveModel {
-    sync_sessions::ActiveModel {
+fn sync_session_active_model(
+    tenant_id: Uuid,
+    r: &SyncSessionRecord,
+) -> Result<sync_sessions::ActiveModel, DomainError> {
+    let scope_json = r
+        .scope
+        .map(|s| serde_json::to_string(&s))
+        .transpose()
+        .map_err(|e| DomainError::internal(format!("the sync scope could not be stored: {e}")))?;
+    Ok(sync_sessions::ActiveModel {
         tenant_id: ActiveValue::Set(tenant_id),
         id: ActiveValue::Set(r.id),
         repo_full_name: ActiveValue::Set(r.repo_full_name.clone()),
@@ -6095,13 +6096,18 @@ fn sync_session_active_model(tenant_id: Uuid, r: &SyncSessionRecord) -> sync_ses
         started_at: ActiveValue::Set(r.started_at.clone()),
         ended_at: ActiveValue::Set(r.ended_at.clone()),
         updated_at: ActiveValue::Set(r.updated_at.clone()),
-    }
+        scope_json: ActiveValue::Set(scope_json),
+        since: ActiveValue::Set(r.since.map(|at| at.to_rfc3339())),
+        credential_key_candidate: ActiveValue::Set(r.credential_key_candidate.clone()),
+    })
 }
 
 impl TryFrom<sync_sessions::Model> for SyncSessionRecord {
     type Error = DomainError;
 
     fn try_from(m: sync_sessions::Model) -> Result<Self, DomainError> {
+        let scope = readable_sync_scope(&m.repo_full_name, m.scope_json.as_deref());
+        let since = readable_sync_since(&m.repo_full_name, m.since.as_deref());
         Ok(Self {
             id: m.id,
             repo_full_name: m.repo_full_name,
@@ -6115,6 +6121,9 @@ impl TryFrom<sync_sessions::Model> for SyncSessionRecord {
             started_at: m.started_at,
             ended_at: m.ended_at,
             updated_at: m.updated_at,
+            scope,
+            since,
+            credential_key_candidate: m.credential_key_candidate,
         })
     }
 }
@@ -6147,9 +6156,10 @@ impl SyncSessionRepository for SeaOrmSyncSessionRepository {
         ])
         .map_err(map_scope_error)?;
 
-        SyncSessionEntity::insert(sync_session_active_model(tenant_id, &record))
+        let model = sync_session_active_model(tenant_id, &record)?;
+        SyncSessionEntity::insert(model.clone())
             .secure()
-            .scope_with_model(scope, &sync_session_active_model(tenant_id, &record))
+            .scope_with_model(scope, &model)
             .map_err(map_scope_error)?
             .on_conflict(on_conflict)
             .exec(&conn)
@@ -6169,6 +6179,33 @@ impl SyncSessionRepository for SeaOrmSyncSessionRepository {
             .secure()
             .scope_with(scope)
             .filter(sea_orm::Condition::all().add(sync_sessions::Column::Id.eq(id)))
+            .one(&conn)
+            .await
+            .map_err(map_scope_error)?;
+
+        row.map(TryInto::try_into).transpose()
+    }
+
+    async fn find_latest_accepted(
+        &self,
+        scope: &AccessScope,
+        repo_full_name: &str,
+    ) -> Result<Option<SyncSessionRecord>, DomainError> {
+        let conn = self.db.conn()?;
+        let row = SyncSessionEntity::find()
+            .secure()
+            .scope_with(scope)
+            .filter(
+                sea_orm::Condition::all()
+                    .add(sync_sessions::Column::RepoFullName.eq(repo_full_name))
+                    .add(
+                        sea_orm::Condition::any()
+                            .add(sync_sessions::Column::Status.ne(SessionStatus::Failed.as_str()))
+                            .add(sync_sessions::Column::StartedAt.is_not_null()),
+                    ),
+            )
+            .order_by(sync_sessions::Column::CreatedAt, Order::Desc)
+            .order_by(sync_sessions::Column::Id, Order::Desc)
             .one(&conn)
             .await
             .map_err(map_scope_error)?;

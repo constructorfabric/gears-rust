@@ -236,13 +236,11 @@ pub struct CredentialBinding {
     /// The scope the run-status row is written in.
     pub scope: AccessScope,
     /// The credential-store key the repository is bound to.
-    pub key: String,
+    pub credential_key: String,
 }
 
 impl CredentialBinding {
-    /// Bind `repo_full_name` to the credential and clear it as the
-    /// candidate. A candidate another sync bound or replaced meanwhile is
-    /// left as it is (gears-rust#6210).
+    /// Bind `repo_full_name` to the credential.
     ///
     /// # Errors
     /// As the run-status table answers, and `Internal` when it holds no row
@@ -252,7 +250,7 @@ impl CredentialBinding {
     pub async fn write(&self, repo_full_name: &str) -> Result<(), DomainError> {
         let bound = self
             .repo_sync_status
-            .save_credential_key(&self.scope, repo_full_name, &self.key)
+            .save_credential_key(&self.scope, repo_full_name, &self.credential_key)
             .await?;
         if bound {
             return Ok(());
@@ -267,10 +265,6 @@ impl CredentialBinding {
                 "no run status for {repo_full_name} to bind its credential to"
             )));
         }
-        tracing::info!(
-            repository = repo_full_name,
-            "another sync bound or replaced this credential meanwhile; leaving it as it is"
-        );
         Ok(())
     }
 }

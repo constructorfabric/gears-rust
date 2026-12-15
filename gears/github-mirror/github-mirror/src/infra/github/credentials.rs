@@ -15,7 +15,6 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use credstore_sdk::{CredStoreClientV1, CredStoreError, SecretRef, SharingMode};
-use github_mirror_sdk::CredentialRef;
 use tokio::sync::Semaphore;
 use toolkit_security::SecurityContext;
 use toolkit_utils::SecretString;
@@ -139,26 +138,22 @@ impl CredentialClients {
         self.clients.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Read the secret `reference` names, as `ctx`.
-    async fn token(
-        &self,
-        ctx: &SecurityContext,
-        reference: &CredentialRef,
-    ) -> Result<SecretString, DomainError> {
-        let key = SecretRef::new(reference.key.clone()).map_err(|e| DomainError::Validation {
+    /// Read the secret stored under `key`, as `ctx`.
+    async fn token(&self, ctx: &SecurityContext, key: &str) -> Result<SecretString, DomainError> {
+        let secret_ref = SecretRef::new(key.to_owned()).map_err(|e| DomainError::Validation {
             field: "credential_key".to_owned(),
             message: format!("not a credential-store key: {e}"),
         })?;
         let found = self
             .credstore
-            .get(ctx, &key)
+            .get(ctx, &secret_ref)
             .await
-            .map_err(|e| store_error(&reference.key, &e))?
+            .map_err(|e| store_error(key, &e))?
             .ok_or_else(|| DomainError::Validation {
                 field: "credential_key".to_owned(),
                 message: format!(
                     "the credential store holds no secret `{}` the caller can read",
-                    reference.key
+                    key
                 ),
             })?;
         if matches!(found.sharing, SharingMode::Private) {
@@ -166,7 +161,7 @@ impl CredentialClients {
                 field: "credential_key".to_owned(),
                 message: format!(
                     "the secret `{}` is private to its owner; a sync needs a secret shared with the tenant",
-                    reference.key
+                    key
                 ),
             });
         }
@@ -177,7 +172,7 @@ impl CredentialClients {
                 field: "credential_key".to_owned(),
                 message: format!(
                     "the secret `{}` is empty or not text, so it holds no GitHub token",
-                    reference.key
+                    key
                 ),
             })?;
         Ok(SecretString::new(token))
@@ -243,9 +238,9 @@ impl GithubCredentials for CredentialClients {
     async fn client_for(
         &self,
         ctx: &SecurityContext,
-        reference: &CredentialRef,
+        key: &str,
     ) -> Result<Arc<dyn GithubPort>, DomainError> {
-        let token = self.token(ctx, reference).await?;
+        let token = self.token(ctx, key).await?;
         let client: Arc<dyn GithubPort> = self.client(token)?;
         Ok(client)
     }

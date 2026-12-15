@@ -59745,15 +59745,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "description": "Tenant of `credential_key`; defaults to the caller's own, and no other is accepted",
-            "in": "query",
-            "name": "credential_tenant_id",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
           }
         ],
         "responses": {

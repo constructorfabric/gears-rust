@@ -6,12 +6,16 @@ use std::sync::Arc;
 
 use github_mirror::domain::ports::github::ForceMode;
 use github_mirror::domain::repo::{
-    ActiveSyncRepository, RepoRunStatus, RepoSyncStatusRecord, RepoSyncStatusRepository,
+    ActiveSyncRepository, SessionStatus, SyncSessionRecord, SyncSessionRepository,
 };
 use github_mirror::domain::scope::{ScopeConfig, SyncScope};
+use github_mirror::infra::storage::entity::sync_sessions;
 use github_mirror::infra::storage::sea_orm_repo::{
-    SeaOrmActiveSyncRepository, SeaOrmRepoSyncStatusRepository,
+    SeaOrmActiveSyncRepository, SeaOrmSyncSessionRepository,
 };
+use sea_orm::sea_query::Expr;
+use sea_orm::{ColumnTrait, EntityTrait};
+use toolkit_db::secure::SecureUpdateExt;
 use toolkit_db::{DBProvider, Db, DbError};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
@@ -31,8 +35,43 @@ fn narrow_scope() -> ScopeConfig {
     }
 }
 
-fn statuses(db: &Db) -> SeaOrmRepoSyncStatusRepository {
-    SeaOrmRepoSyncStatusRepository::new(Arc::new(DBProvider::<DbError>::new(db.clone())))
+fn sessions(db: &Db) -> SeaOrmSyncSessionRepository {
+    SeaOrmSyncSessionRepository::new(Arc::new(DBProvider::<DbError>::new(db.clone())))
+}
+
+fn session_with(id: Uuid, scope: Option<ScopeConfig>) -> SyncSessionRecord {
+    SyncSessionRecord {
+        id,
+        repo_full_name: SLUG.to_owned(),
+        repo_id: None,
+        status: SessionStatus::Interrupted,
+        progress_percent: 0,
+        error: None,
+        summary_json: None,
+        telemetry_json: None,
+        created_at: "2026-12-15T00:00:00Z".to_owned(),
+        started_at: None,
+        ended_at: None,
+        updated_at: None,
+        scope,
+        since: None,
+        credential_key_candidate: None,
+    }
+}
+
+async fn write_scope_json(db: &Db, scope: &AccessScope, id: Uuid, raw: Option<&str>) {
+    let conn = db.conn().unwrap();
+    sync_sessions::Entity::update_many()
+        .secure()
+        .scope_with(scope)
+        .filter(sea_orm::Condition::all().add(sync_sessions::Column::Id.eq(id)))
+        .col_expr(
+            sync_sessions::Column::ScopeJson,
+            Expr::value(raw.map(ToOwned::to_owned)),
+        )
+        .exec(&conn)
+        .await
+        .unwrap();
 }
 
 async fn queued_scope(db: &Db, scope: &AccessScope) -> ScopeConfig {
@@ -45,31 +84,18 @@ async fn queued_scope(db: &Db, scope: &AccessScope) -> ScopeConfig {
 }
 
 #[tokio::test]
-async fn a_run_status_keeps_the_scope_it_was_written_with() {
+async fn a_session_keeps_the_scope_it_was_written_with() {
     let db = common::inmem_db().await;
     let tenant = Uuid::new_v4();
     let scope = AccessScope::for_tenant(tenant);
-    let repository = statuses(&db);
+    let id = Uuid::new_v4();
 
-    repository
-        .upsert(
-            &scope,
-            tenant,
-            RepoSyncStatusRecord {
-                repo_full_name: SLUG.to_owned(),
-                repo_id: None,
-                status: RepoRunStatus::InProgress,
-                last_session_id: Some(Uuid::new_v4()),
-                last_synced_at: None,
-                credential_key: None,
-                credential_key_pending: None,
-                scope: Some(narrow_scope()),
-            },
-        )
+    sessions(&db)
+        .upsert(&scope, tenant, session_with(id, Some(narrow_scope())))
         .await
         .unwrap();
 
-    let stored = repository.find(&scope, SLUG).await.unwrap().unwrap();
+    let stored = sessions(&db).find_by_id(&scope, id).await.unwrap().unwrap();
     assert_eq!(stored.scope, Some(narrow_scope()));
 }
 
@@ -115,7 +141,7 @@ async fn a_resume_without_a_stored_scope_queues_the_configured_one() {
     let ctx = common::caller_in(tenant);
     let scope = AccessScope::for_tenant(tenant);
 
-    service
+    let queued = service
         .enqueue_sync(
             &ctx,
             OWNER,
@@ -127,11 +153,7 @@ async fn a_resume_without_a_stored_scope_queues_the_configured_one() {
         .await
         .unwrap();
     assert_eq!(pump.interrupt(&service).await, 1);
-
-    let repository = statuses(&db);
-    let mut status = repository.find(&scope, SLUG).await.unwrap().unwrap();
-    status.scope = None;
-    repository.upsert(&scope, tenant, status).await.unwrap();
+    write_scope_json(&db, &scope, queued.session_id, None).await;
 
     let resumed = service
         .resume_incomplete_syncs(&ctx, None, ForceMode::None)
@@ -144,47 +166,18 @@ async fn a_resume_without_a_stored_scope_queues_the_configured_one() {
 
 #[tokio::test]
 async fn an_unreadable_stored_scope_reads_as_none() {
-    use github_mirror::infra::storage::entity::repo_sync_status;
-    use sea_orm::sea_query::Expr;
-    use sea_orm::{ColumnTrait, EntityTrait};
-    use toolkit_db::secure::SecureUpdateExt;
-
     let db = common::inmem_db().await;
     let tenant = Uuid::new_v4();
     let scope = AccessScope::for_tenant(tenant);
-    let repository = statuses(&db);
-    repository
-        .upsert(
-            &scope,
-            tenant,
-            RepoSyncStatusRecord {
-                repo_full_name: SLUG.to_owned(),
-                repo_id: None,
-                status: RepoRunStatus::InProgress,
-                last_session_id: Some(Uuid::new_v4()),
-                last_synced_at: None,
-                credential_key: None,
-                credential_key_pending: None,
-                scope: Some(narrow_scope()),
-            },
-        )
+    let id = Uuid::new_v4();
+    sessions(&db)
+        .upsert(&scope, tenant, session_with(id, Some(narrow_scope())))
         .await
         .unwrap();
 
-    let conn = db.conn().unwrap();
-    repo_sync_status::Entity::update_many()
-        .secure()
-        .scope_with(&scope)
-        .filter(sea_orm::Condition::all().add(repo_sync_status::Column::RepoFullName.eq(SLUG)))
-        .col_expr(
-            repo_sync_status::Column::ScopeJson,
-            Expr::value(r#"{"objects":"renamed"}"#),
-        )
-        .exec(&conn)
-        .await
-        .unwrap();
+    write_scope_json(&db, &scope, id, Some(r#"{"objects":"renamed"}"#)).await;
 
-    let stored = repository.find(&scope, SLUG).await.unwrap().unwrap();
+    let stored = sessions(&db).find_by_id(&scope, id).await.unwrap().unwrap();
     assert_eq!(stored.scope, None);
-    assert_eq!(stored.status, RepoRunStatus::InProgress);
+    assert_eq!(stored.status, SessionStatus::Interrupted);
 }

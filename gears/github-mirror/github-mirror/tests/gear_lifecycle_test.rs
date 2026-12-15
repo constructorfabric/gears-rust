@@ -12,11 +12,10 @@ use credstore_sdk::test_util::MockCredStoreClient;
 use github_mirror::GithubMirrorGear;
 use github_mirror::domain::error::DomainError;
 use github_mirror::domain::ports::github::RateLimitQuota;
-use github_mirror::domain::service::{CredentialRef, Service};
+use github_mirror::domain::service::Service;
 use httpmock::MockServer;
 use toolkit::api::OpenApiRegistryImpl;
 use toolkit::{ClientHub, Gear, RestApiCapability};
-use toolkit_security::SecurityContext;
 use tower::ServiceExt;
 
 #[tokio::test]
@@ -92,13 +91,6 @@ fn base_url_config(api_base_url: &str) -> serde_json::Value {
     })
 }
 
-fn credential(caller: &SecurityContext) -> CredentialRef {
-    CredentialRef {
-        tenant_id: caller.subject_tenant_id(),
-        key: "github-token".to_owned(),
-    }
-}
-
 fn hub_with(credstore: MockCredStoreClient) -> Arc<ClientHub> {
     let hub = Arc::new(ClientHub::new());
     hub.register::<dyn CredStoreClientV1>(Arc::new(credstore));
@@ -115,7 +107,7 @@ async fn first_github_request(
     gear.init(&ctx).await.expect("init must succeed");
     let service = hub.get::<Service>().expect("init registers the service");
     let caller = common::caller();
-    service.rate_limit(&caller, Some(credential(&caller))).await
+    service.rate_limit(&caller, Some("github-token".to_owned())).await
 }
 
 fn rate_limit_body() -> serde_json::Value {
@@ -180,7 +172,7 @@ async fn a_request_with_a_secret_fails_when_no_credential_store_is_there() {
     let caller = common::caller();
 
     let message = service
-        .rate_limit(&caller, Some(credential(&caller)))
+        .rate_limit(&caller, Some("github-token".to_owned()))
         .await
         .expect_err("a secret without a credential store must fail the request")
         .to_string();

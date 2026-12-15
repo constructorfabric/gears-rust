@@ -447,6 +447,9 @@ async fn sessions_and_run_statuses_page_past_the_first_page() {
                     started_at: None,
                     ended_at: None,
                     updated_at: None,
+                    scope: None,
+                    since: None,
+                    credential_key_candidate: None,
                 },
             )
             .await
@@ -462,8 +465,6 @@ async fn sessions_and_run_statuses_page_past_the_first_page() {
                     last_session_id: Some(id),
                     last_synced_at: None,
                     credential_key: None,
-                    credential_key_pending: None,
-                    scope: None,
                 },
             )
             .await
