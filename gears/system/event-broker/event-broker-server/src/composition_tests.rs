@@ -372,8 +372,44 @@ async fn an_invalid_fixture_endpoint_fails_before_either_memory_worker_starts() 
     assert_eq!(runtime.num_alive_tasks(), before);
 }
 
+/// Without a composition nothing puts a `ClusterClient` in the hub before
+/// start-up, so cluster-sdk's registration (cluster is not in this process)
+/// falls back to the Kubernetes DNS proxy, which needs `POD_NAMESPACE`. The
+/// host wires that SDK-level registration before any `init` on the `OoP` path
+/// (contract-binding ADR-0004, amendment of 2026-12-13); before #6285 step 2b
+/// it was wired after the application `init`s. The conditions under which
+/// start-up fails are the same either way, only the first error differs: with
+/// `POD_NAMESPACE` unset the wiring error now comes before event-broker's own
+/// `init` preflight. With it set, the DNS proxy is registered and the
+/// preflight this test is about runs, as before.
 #[tokio::test]
 async fn the_composed_local_marker_suppresses_embedded_directory_registration_at_gear_init() {
+    const WILDCARD: &str = "cannot register with DirectoryService: bound to a wildcard address (0.0.0.0:0) with no `registration.advertise_addr` configured - set one to a routable host";
+    const NO_NAMESPACE: &str = "invalid configuration: cannot derive the cluster endpoint: POD_NAMESPACE is unset or empty. In Kubernetes it comes from the downward API; cluster owns no endpoint configuration key of its own";
+    const NO_DATABASE: &str = "Database is not configured for gear 'event-broker'";
+
+    for (with_composition, namespace, expected) in [
+        (false, None, NO_NAMESPACE),
+        (false, Some("platform-test"), WILDCARD),
+        (true, None, NO_DATABASE),
+    ] {
+        let failure = temp_env::async_with_vars(
+            [("POD_NAMESPACE", namespace)],
+            // Boxed: the host's start-up future is large.
+            Box::pin(run_ingest_host(with_composition)),
+        )
+        .await;
+        assert_eq!(
+            failure, expected,
+            "composition: {with_composition}, POD_NAMESPACE: {namespace:?}"
+        );
+    }
+}
+
+/// Start the `cluster_ingest` role on a memory backend, with or without the
+/// production composition's clients, until its start-up fails; return the
+/// root cause.
+async fn run_ingest_host(with_composition: bool) -> String {
     use std::sync::Arc;
 
     #[cfg(not(feature = "oidc-authn"))]
@@ -382,68 +418,61 @@ async fn the_composed_local_marker_suppresses_embedded_directory_registration_at
     use event_broker::test_support::type_registry::plugin_base_platform_registry_registration;
     use toolkit::runtime::{DbOptions, RunOptions, ShutdownOptions};
 
-    for with_composition in [false, true] {
-        let mut broker = config("cluster_ingest", &json!({"mode":"remote"}));
-        broker.gears.get_mut("event-broker").expect("broker config")["config"]["backends"] =
-            json!({"main":{"type":"gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~"}});
-        broker.gears.get_mut("event-broker").expect("broker config")["config"]["backend_routing"] =
-            json!({"gts.cf.core.events.topic.v1~":"main"});
-        // The embedded OIDC plugin builds its published instance from its section before any init.
-        #[cfg(feature = "oidc-authn")]
-        {
-            broker
-                .gears
-                .insert("authn-resolver".into(), json!({"config":{"vendor":"cf"}}));
-            broker.gears.insert(
-                "oidc-authn-plugin".into(),
-                json!({"config":{
-                    "vendor": "cf",
-                    "priority": 5,
-                    "jwt": {
-                        "trusted_issuers": [{"issuer": "https://oidc/realms/platform"}],
-                        "claim_mapping": {"subject_tenant_id": "tenant_id"},
-                    },
-                    "s2s_oauth": {
-                        "discovery_url": "https://oidc/realms/platform",
-                        "default_subject_type": "gts.cf.core.security.subject_user.v1~",
-                    },
-                }}),
-            );
-        }
-        let composed = super::compose_production(&broker, &context()).expect("compose ingest");
-        #[cfg(not(feature = "oidc-authn"))]
-        let mut clients = vec![empty_platform_registry_registration()];
-        // authn-resolver's plugin schema derives from the toolkit plugin base,
-        // which the real types-registry seeds itself.
-        #[cfg(feature = "oidc-authn")]
-        let mut clients = vec![plugin_base_platform_registry_registration()];
-        if with_composition {
-            clients.extend(composed.clients);
-        }
-        let options = RunOptions::new(
-            Arc::new(broker),
-            DbOptions::None,
-            ShutdownOptions::Token(CancellationToken::new()),
-            uuid::Uuid::from_u128(1),
-        )
-        .with_clients(clients);
-        let failure = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            toolkit::runtime::run(options),
-        )
-        .await
-        .expect("bounded host init")
-        .expect_err("expected gear init preflight");
-        let expected = if with_composition {
-            "Database is not configured for gear 'event-broker'"
-        } else {
-            "cannot register with DirectoryService: bound to a wildcard address (0.0.0.0:0) with no `registration.advertise_addr` configured - set one to a routable host"
-        };
-        assert_eq!(failure.root_cause().to_string(), expected);
-        composed
-            .cleanup
-            .finish()
-            .await
-            .expect("empty remote cleanup");
+    let mut broker = config("cluster_ingest", &json!({"mode":"remote"}));
+    broker.gears.get_mut("event-broker").expect("broker config")["config"]["backends"] =
+        json!({"main":{"type":"gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~"}});
+    broker.gears.get_mut("event-broker").expect("broker config")["config"]["backend_routing"] =
+        json!({"gts.cf.core.events.topic.v1~":"main"});
+    // The embedded OIDC plugin builds its published instance from its section before any init.
+    #[cfg(feature = "oidc-authn")]
+    {
+        broker
+            .gears
+            .insert("authn-resolver".into(), json!({"config":{"vendor":"cf"}}));
+        broker.gears.insert(
+            "oidc-authn-plugin".into(),
+            json!({"config":{
+                "vendor": "cf",
+                "priority": 5,
+                "jwt": {
+                    "trusted_issuers": [{"issuer": "https://oidc/realms/platform"}],
+                    "claim_mapping": {"subject_tenant_id": "tenant_id"},
+                },
+                "s2s_oauth": {
+                    "discovery_url": "https://oidc/realms/platform",
+                    "default_subject_type": "gts.cf.core.security.subject_user.v1~",
+                },
+            }}),
+        );
     }
+    let composed = super::compose_production(&broker, &context()).expect("compose ingest");
+    #[cfg(not(feature = "oidc-authn"))]
+    let mut clients = vec![empty_platform_registry_registration()];
+    // authn-resolver's plugin schema derives from the toolkit plugin base,
+    // which the real types-registry seeds itself.
+    #[cfg(feature = "oidc-authn")]
+    let mut clients = vec![plugin_base_platform_registry_registration()];
+    if with_composition {
+        clients.extend(composed.clients);
+    }
+    let options = RunOptions::new(
+        Arc::new(broker),
+        DbOptions::None,
+        ShutdownOptions::Token(CancellationToken::new()),
+        uuid::Uuid::from_u128(1),
+    )
+    .with_clients(clients);
+    let failure = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        toolkit::runtime::run(options),
+    )
+    .await
+    .expect("bounded host init")
+    .expect_err("expected start-up to fail");
+    composed
+        .cleanup
+        .finish()
+        .await
+        .expect("empty remote cleanup");
+    failure.root_cause().to_string()
 }

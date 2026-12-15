@@ -246,8 +246,8 @@ async fn without_database_config_init_keeps_memory_storage_and_warns() {
     logs_assert(assert_warned_once_about_memory);
 }
 
-/// `AuthZ` is a consumed contract, wired after `init` (locally or remotely), so
-/// `init` must not look it up.
+/// `AuthZ` is a consumed contract the enforcer looks up in the hub per call, so
+/// `init` must not need it.
 #[tokio::test]
 async fn init_does_not_need_authz_in_the_hub() {
     let hub = Arc::new(ClientHub::new());
@@ -352,7 +352,7 @@ fn one_upstream_registry() -> MockTypesRegistry {
     registry
 }
 
-/// The platform registry API is a consumed contract, wired after `init`:
+/// The platform registry API is a consumed contract, used first in `post_init`:
 /// `init` does not need it, and `post_init` fails without it rather than
 /// provisioning from nothing.
 #[tokio::test]

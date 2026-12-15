@@ -77,8 +77,8 @@ pub struct AppState {
 )]
 pub struct OutboundApiGatewayGear {
     state: arc_swap::ArcSwapOption<AppState>,
-    /// The hub `init` ran with: the consumed registry client is wired into it
-    /// after `init`, before `post_init`.
+    /// The hub `init` ran with: `post_init` takes the consumed registry client
+    /// from it.
     hub: OnceLock<Arc<ClientHub>>,
     tenant_resolver: OnceLock<Arc<dyn TenantResolverClient>>,
     type_provisioning: OnceLock<Arc<dyn TypeProvisioningService>>,
@@ -339,8 +339,9 @@ impl Gear for OutboundApiGatewayGear {
         let credstore = ctx.client_hub().get::<dyn CredStoreClientV1>()?;
 
         // -- AuthZ resolver for permission checks --
-        // Consumed, not depended on: wired after `init` (local or remote), so
-        // the enforcer resolves it from the hub per call.
+        // Consumed: the runtime wires it right before `init`, as the local client
+        // of a co-located resolver or as a proxy that resolves a remote one per
+        // call. The enforcer looks it up in the hub per call.
         let policy_enforcer = PolicyEnforcer::from_hub(ctx.client_hub());
 
         // Shared by the Control Plane, which drops the buckets a write makes
@@ -490,7 +491,7 @@ impl OutboundApiGatewayGear {
     /// group initialized, for `start`'s background task; in memory, also
     /// reconcile once now.
     async fn prepare_registry_provisioning(&self) -> anyhow::Result<()> {
-        // The platform registry API is a consumed contract, wired after
+        // The platform registry API is a consumed contract, wired before
         // `init` (locally or remotely).
         let registry = self
             .hub

@@ -195,7 +195,7 @@ static PUBLICATION: GtsPublicationDescriptor = GtsPublicationDescriptor {
     entities: None,
     backend,
     provider: "registry",
-    wire: |_, _, _| Ok(crate::discovery::WireOutcome::Local),
+    wire: |_, _| Ok(crate::discovery::WireOutcome::Local),
 };
 
 impl GtsPublicationCapability for Provider {

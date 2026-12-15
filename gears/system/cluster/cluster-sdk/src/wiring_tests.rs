@@ -15,7 +15,7 @@ use toolkit::client_hub::ClientHub;
 use toolkit::directory::test_support::ManagerDirectoryClient;
 use toolkit::discovery::{
     DirectoryEndpointResolver, EndpointResolver, NullEndpointResolver, ResolveError,
-    StaticEndpointResolver, WireOutcome,
+    StaticEndpointResolver, WireInput, WireOutcome,
 };
 use toolkit::registry::RegistryBuilder;
 use toolkit::runtime::{
@@ -36,8 +36,17 @@ use crate::test_support::StubClusterClient;
 /// A namespace no real deployment would use, so a leaked variable is obvious.
 const NS: &str = "platform-test";
 
-fn resolver() -> Arc<dyn EndpointResolver> {
-    Arc::new(NullEndpointResolver)
+fn input() -> WireInput {
+    WireInput::new(Arc::new(NullEndpointResolver), ClientTuning::default())
+}
+
+/// Wires with an explicit resolver and tuning.
+fn wire_via(
+    hub: &ClientHub,
+    resolver: Arc<dyn EndpointResolver>,
+    tuning: ClientTuning,
+) -> toolkit::Result<WireOutcome> {
+    wire(hub, WireInput::new(resolver, tuning))
 }
 
 // derive_endpoint
@@ -129,8 +138,7 @@ fn a_local_client_wins_and_no_channel_is_built() {
     // Unset, so that a closure which ignored the local client would fail loudly
     // rather than silently building an endpoint.
     let outcome = temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
-        wire(&hub, resolver(), ClientTuning::default())
-            .expect("wiring must not fail when a local client is present")
+        wire(&hub, input()).expect("wiring must not fail when a local client is present")
     });
 
     assert_eq!(outcome, WireOutcome::Local);
@@ -167,7 +175,7 @@ fn a_preinstalled_cluster_proxy_is_reused_from_the_root_and_an_owner_view() {
             assert!(Arc::ptr_eq(&before, &proxy));
 
             assert_eq!(
-                wire(hub, resolver(), ClientTuning::default()).expect("wiring reuses the proxy"),
+                wire(hub, input()).expect("wiring reuses the proxy"),
                 WireOutcome::RemoteGrpc {
                     service: "cluster.profile.v1.ClusterProfileApi",
                 },
@@ -431,6 +439,131 @@ async fn host_directory_path_gates_readiness_until_cluster_registers() {
     assert_dials(&root, &listener).await;
 }
 
+/// A gear that is not `cluster` and registers a local `ClusterClient` in its
+/// own `init`, then ends the run after `post_init`.
+struct LocalClusterInInit {
+    client: Arc<dyn ClusterClient>,
+    cancel: CancellationToken,
+}
+
+#[async_trait::async_trait]
+impl Gear for LocalClusterInInit {
+    async fn init(&self, ctx: &GearCtx) -> toolkit::Result<()> {
+        ctx.client_hub()
+            .register::<dyn ClusterClient>(Arc::clone(&self.client));
+        Ok(())
+    }
+
+    async fn post_init(&self, _ctx: &GearCtx) -> toolkit::Result<()> {
+        self.cancel.cancel();
+        Ok(())
+    }
+}
+
+/// Run the in-process start-up of one application gear, `event-broker`, that
+/// registers `client` locally in its `init`, with cluster absent and, when
+/// `with_directory`, a directory in the hub. Returns the hub, the readiness
+/// checker and the lifecycle result.
+fn run_with_local_client_in_init(
+    client: &Arc<dyn ClusterClient>,
+    with_directory: bool,
+) -> (Arc<ClientHub>, Arc<DependencyChecker>, toolkit::Result<()>) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime");
+    runtime.block_on(async {
+        let root = Arc::new(ClientHub::new());
+        if with_directory {
+            root.register::<dyn DirectoryClient>(Arc::new(ManagerDirectoryClient::new(Arc::new(
+                GearManager::new(),
+            ))));
+        }
+        let cancel = CancellationToken::new();
+        let mut registry = RegistryBuilder::default();
+        registry.register_core_with_meta(
+            "event-broker",
+            &[],
+            Arc::new(LocalClusterInInit {
+                client: Arc::clone(client),
+                cancel: cancel.clone(),
+            }),
+        );
+        let host = HostRuntime::new(
+            registry
+                .build_topo_sorted()
+                .expect("fixture registry builds"),
+            Arc::new(ConfigByGear(json!({
+                "cluster-sdk": { "clients": { "consumes": { "cluster": { "require_tls": false } } } }
+            }))),
+            DbOptions::None,
+            Arc::clone(&root),
+            cancel,
+            "00000000-0000-0000-0000-000000000000"
+                .parse()
+                .expect("nil instance ID"),
+            None,
+        );
+        let checker = root
+            .get::<DependencyChecker>()
+            .expect("host publishes a dependency checker");
+        let result = tokio::time::timeout(Duration::from_secs(10), host.run_gear_phases())
+            .await
+            .expect("the host lifecycle completes within the timeout");
+        (root, checker, result)
+    })
+}
+
+/// With cluster absent, the SDK registration is wired after the system group's
+/// `init`, before any application `init`, and that decision is final. A local
+/// client another gear registers in its `init` comes too late:
+///
+/// - With no address source (no static address, `POD_NAMESPACE` unset, no
+///   directory) the wiring fails, so start-up stops before that gear's `init`
+///   runs.
+/// - With `POD_NAMESPACE` set or a directory in the hub the wiring registers a
+///   remote proxy. The gear's local client then wins every lookup, but
+///   `cluster` stays a readiness target.
+#[test]
+fn a_local_client_registered_in_another_gears_init_comes_too_late() {
+    let client: Arc<dyn ClusterClient> =
+        Arc::new(StubClusterClient::for_profile(OrdersProfile::NAME).without_descriptor());
+
+    let (root, _, result) = temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
+        run_with_local_client_in_init(&client, false)
+    });
+    let error = format!("{:#}", result.expect_err("the wiring fails"));
+    assert!(error.contains("cluster-sdk"), "{error}");
+    assert!(error.contains(POD_NAMESPACE_ENV), "{error}");
+    assert!(
+        root.try_get::<dyn ClusterClient>().is_none(),
+        "the gear's init never ran"
+    );
+
+    for namespace in [Some(NS), None] {
+        let (root, checker, result) = temp_env::with_var(POD_NAMESPACE_ENV, namespace, || {
+            run_with_local_client_in_init(&client, true)
+        });
+        result.expect("the host lifecycle completes");
+        assert!(
+            root.has_remote_proxy::<dyn ClusterClient>(),
+            "the wiring registered a remote proxy first (namespace: {namespace:?})"
+        );
+        let found = root
+            .get::<dyn ClusterClient>()
+            .expect("a cluster client is visible");
+        assert!(
+            Arc::ptr_eq(&found, &client),
+            "the local client wins lookups (namespace: {namespace:?})"
+        );
+        assert_eq!(
+            checker.unresolved_deps(),
+            [CLUSTER_GEAR],
+            "cluster stays a readiness target (namespace: {namespace:?})"
+        );
+    }
+}
+
 /// The DNS fallback needs a Tokio reactor for lazy channel construction. It
 /// schedules descriptor prefetch on the current-thread runtime. The test
 /// checks the outcome and registration without yielding to the prefetch task.
@@ -439,8 +572,7 @@ async fn an_empty_hub_gets_a_remote_proxy_and_reports_remote() {
     let hub = ClientHub::default();
 
     let outcome = temp_env::with_var(POD_NAMESPACE_ENV, Some(NS), || {
-        wire(&hub, resolver(), ClientTuning::default())
-            .expect("a derivable endpoint wires without error")
+        wire(&hub, input()).expect("a derivable endpoint wires without error")
     });
 
     assert_eq!(outcome, WireOutcome::Remote);
@@ -483,7 +615,7 @@ async fn wiring_twice_reuses_the_first_client() {
 fn no_address_source_fails_the_wiring_and_names_the_keys() {
     let hub = ClientHub::default();
     temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
-        let err = wire(&hub, resolver(), ClientTuning::default())
+        let err = wire(&hub, input())
             .expect_err("an empty hub with no address source must not report Local");
         let message = format!("{err:#}");
         for needle in STATIC_ENDPOINT_KEYS
@@ -508,8 +640,7 @@ fn no_address_source_fails_the_wiring_and_names_the_keys() {
 fn an_invalid_namespace_fails_the_wiring() {
     let hub = ClientHub::default();
     temp_env::with_var(POD_NAMESPACE_ENV, Some("ns/evil"), || {
-        let err = wire(&hub, resolver(), ClientTuning::default())
-            .expect_err("an invalid namespace must fail the wiring");
+        let err = wire(&hub, input()).expect_err("an invalid namespace must fail the wiring");
         assert!(format!("{err:#}").contains(POD_NAMESPACE_ENV), "{err:#}");
         assert!(hub.try_get::<dyn ClusterClient>().is_none());
     });
@@ -573,7 +704,7 @@ async fn a_static_endpoint_without_a_namespace_dials_that_endpoint() {
     let hub = ClientHub::default();
 
     let outcome = temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
-        wire(
+        wire_via(
             &hub,
             Arc::new(StaticEndpointResolver::new(uri.clone())),
             plaintext(),
@@ -596,7 +727,7 @@ async fn a_static_endpoint_wins_over_the_namespace_and_the_directory() {
     drop(empty_directory(&hub));
 
     let outcome = temp_env::with_var(POD_NAMESPACE_ENV, Some(NS), || {
-        wire(
+        wire_via(
             &hub,
             Arc::new(
                 StaticEndpointResolver::new("http://192.0.2.1:9999")
@@ -624,7 +755,7 @@ async fn the_directory_addresses_cluster_without_a_namespace() {
     let resolver: Arc<dyn EndpointResolver> = Arc::new(DirectoryEndpointResolver::new(directory));
 
     let outcome = temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
-        wire(&hub, Arc::clone(&resolver), plaintext())
+        wire_via(&hub, Arc::clone(&resolver), plaintext())
             .expect("a directory wires without a namespace")
     });
     assert_eq!(
@@ -655,7 +786,7 @@ async fn an_unresolved_directory_call_fails_retryably() {
     let resolver = empty_directory(&hub);
 
     let outcome = temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
-        wire(&hub, resolver, plaintext()).expect("a directory wires")
+        wire_via(&hub, resolver, plaintext()).expect("a directory wires")
     });
     assert_eq!(outcome, RGRPC);
 
@@ -695,7 +826,7 @@ fn require_tls_refuses_the_static_and_directory_paths() {
             ),
             (&directory_hub, directory),
         ] {
-            let err = wire(hub, resolver, tls_required())
+            let err = wire_via(hub, resolver, tls_required())
                 .expect_err("a plaintext-only client must not satisfy require_tls");
             assert!(format!("{err:#}").contains("require_tls"), "{err:#}");
             assert!(hub.try_get::<dyn ClusterClient>().is_none());
@@ -709,7 +840,7 @@ fn require_tls_refuses_the_static_and_directory_paths() {
 fn an_https_static_endpoint_is_refused_at_wiring() {
     let hub = ClientHub::default();
     temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
-        let err = wire(
+        let err = wire_via(
             &hub,
             Arc::new(StaticEndpointResolver::new("https://cluster.example:50051")),
             plaintext(),
@@ -725,7 +856,7 @@ fn an_https_static_endpoint_is_refused_at_wiring() {
 fn an_explicit_require_tls_refuses_the_dns_path() {
     let hub = ClientHub::default();
     temp_env::with_var(POD_NAMESPACE_ENV, Some(NS), || {
-        let err = wire(&hub, resolver(), tls_required())
+        let err = wire_via(&hub, Arc::new(NullEndpointResolver), tls_required())
             .expect_err("an explicit require_tls must not get a plaintext DNS client");
         assert!(format!("{err:#}").contains("require_tls"), "{err:#}");
         assert!(hub.try_get::<dyn ClusterClient>().is_none());
@@ -757,7 +888,7 @@ async fn wiring_never_looks_the_directory_up_and_a_failed_lookup_is_retryable() 
     let failing = Arc::new(FailingDirectory(std::sync::atomic::AtomicUsize::new(0)));
 
     let outcome = temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
-        wire(
+        wire_via(
             &hub,
             Arc::clone(&failing) as Arc<dyn EndpointResolver>,
             plaintext(),
@@ -793,7 +924,7 @@ async fn a_namespace_keeps_dns_ahead_of_the_directory() {
     let resolver = empty_directory(&hub);
 
     let outcome = temp_env::with_var(POD_NAMESPACE_ENV, Some(NS), || {
-        wire(&hub, resolver, ClientTuning::default()).expect("a derivable endpoint wires")
+        wire_via(&hub, resolver, ClientTuning::default()).expect("a derivable endpoint wires")
     });
 
     assert_eq!(outcome, WireOutcome::Remote);

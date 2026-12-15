@@ -226,10 +226,9 @@ impl Gear for ClusterGear {
             .map_err(|_| anyhow!("{} already initialized", Self::MODULE_NAME))?;
 
         // Claim `dyn ClusterClient` for this process **now**, in `init`, over the
-        // empty registry created above -- one phase before the framework's
-        // proxy-wiring phase, and therefore before cluster-sdk's
-        // `ConsumerRegistration` is replayed (`init` -> wiring -> post_init,
-        // `host_runtime.rs:609-613`).
+        // empty registry created above -- before cluster-sdk's
+        // `ConsumerRegistration` is replayed, which the host does right after
+        // cluster's `init` (`wiring_plan` in `host_runtime.rs`).
         //
         // That ordering is the whole point, and without it a process that *hosts*
         // cluster wires a remote client to its own socket: at wiring time the hub

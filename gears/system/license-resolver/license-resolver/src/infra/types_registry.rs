@@ -36,8 +36,8 @@ impl ContractRegistry for GtsContractRegistry {
     async fn contract_schema(&self, type_id: &str) -> Result<TypeSchema, ContractRegistryError> {
         let id = GtsTypeId::try_new(type_id)
             .map_err(|e| ContractRegistryError::MalformedTypeId(e.to_string()))?;
-        // Resolved per call rather than captured during `init()`: the registry
-        // client may be wired after this gear's `init`.
+        // Resolved per call rather than captured during `init()`, so a missing
+        // registry client is an unavailable answer, not a failed start-up.
         let registry = self
             .hub
             .get::<dyn PlatformTypesRegistryApi>()

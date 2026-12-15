@@ -89,7 +89,7 @@ for readiness, read these registrations; "remote consumed dependencies" below me
 
 Start-up order inside a process moves from `deps` to `#[toolkit::consumes]` edges and a soft `after`, and each
 consumer is wired right before its own `init`. The owner of that decision is the
-[contract-binding ADR-0004 amendment of 2026-12-13](../../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#amendment-2026-12-13-start-up-order-linking-and-client-entries). The start-up order is implemented (#6285 step 2a); per-gear wiring is not yet.
+[contract-binding ADR-0004 amendment of 2026-12-13](../../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#amendment-2026-12-13-start-up-order-linking-and-client-entries). Both are implemented (#6285 steps 2a and 2b).
 
 Profile 2 spawn order: the host spawns its OoP children after its own start-up. It holds no registrations of the
 child gears, so it cannot compute a topological order for them. Children are spawned in a deterministic order,

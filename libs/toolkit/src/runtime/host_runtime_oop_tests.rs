@@ -1674,8 +1674,7 @@ async fn shutdown_reports_draining_before_in_flight_requests_drain() {
 )]
 fn no_wire(
     _hub: &ClientHub,
-    _resolver: Arc<dyn crate::discovery::EndpointResolver>,
-    _tuning: toolkit_contract::wiring::ClientTuning,
+    _: crate::discovery::WireInput,
 ) -> anyhow::Result<crate::discovery::WireOutcome> {
     Ok(crate::discovery::WireOutcome::Local)
 }
@@ -1720,10 +1719,11 @@ async fn the_oop_path_runs_each_group_and_the_legacy_finalization_in_order() {
         .expect("clean shutdown");
 }
 
-/// The `OoP` startup wires a consumed client after the application group's
-/// `init` and before its `post_init`, as the in-process one does.
+/// The `OoP` startup wires a gear's consumed client right before its `init`,
+/// as the in-process one does (contract-binding ADR-0004, amendment of
+/// 2026-12-13).
 #[tokio::test]
-async fn the_oop_path_wires_a_consumed_client_between_init_and_post_init() {
+async fn the_oop_path_wires_a_consumed_client_before_init() {
     use super::host_runtime_preparation_tests::{Consumer, WIRED_CLIENT};
     let consumer = Arc::new(Consumer::default());
     let mut builder = RegistryBuilder::default();
@@ -1756,11 +1756,85 @@ async fn the_oop_path_wires_a_consumed_client_between_init_and_post_init() {
         .expect("no panic")
         .expect("clean shutdown");
 
-    assert!(!consumer.in_init.load(Ordering::SeqCst), "not yet in init");
+    assert!(consumer.in_init.load(Ordering::SeqCst), "wired before init");
     assert!(
         consumer.in_post_init.load(Ordering::SeqCst),
-        "wired before post_init"
+        "still there in post_init"
     );
+}
+
+/// Run the `OoP` start-up of `gears` with `regs`, advertising `root`, until
+/// every readiness dependency (the preparation included) is resolved, then
+/// shut down. Returns the journal and the process's readiness checker.
+async fn start_oop(
+    root: &str,
+    gears: &[super::host_runtime_wiring_tests::Spec],
+    regs: Vec<&'static crate::discovery::ConsumerRegistration>,
+) -> (
+    Arc<super::host_runtime_wiring_tests::Journal>,
+    Arc<crate::runtime::DependencyChecker>,
+) {
+    use super::host_runtime_wiring_tests::{Journal, hub_with, registry, until};
+    let journal = Arc::new(Journal::default());
+    let hub = hub_with(&journal);
+    let cancel = CancellationToken::new();
+    let host = HostRuntime::new(
+        registry(gears, &regs, &journal),
+        Arc::new(EmptyConfigProvider) as Arc<dyn ConfigProvider>,
+        DbOptions::None,
+        Arc::clone(&hub),
+        cancel.clone(),
+        Uuid::new_v4(),
+        None,
+    )
+    .with_consumer_registrations(regs);
+    let checker = hub.get::<crate::runtime::DependencyChecker>().unwrap();
+    let directory = Arc::new(RecordingDirectory::default());
+    let server =
+        tokio::spawn(host.run_oop_serving(oop_options(root, free_addr(), &directory, None)));
+    until("every readiness dependency", || {
+        checker.unresolved_deps().is_empty()
+    })
+    .await;
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("ends after cancel")
+        .expect("no panic")
+        .expect("clean shutdown");
+    (journal, checker)
+}
+
+/// On the `OoP` path too, a co-located provider is ordered first and its
+/// consumer, wired right before its `init`, finds the local client there.
+#[tokio::test]
+async fn the_oop_path_gives_a_consumer_its_co_located_provider_in_init() {
+    use super::host_runtime_wiring_tests::{CONSUMER_OF_PROVIDER, Spec};
+    let gears = [
+        Spec::app("consumer").consumer(),
+        Spec::app("provider").provider(),
+    ];
+
+    let (journal, checker) = start_oop("consumer", &gears, vec![&CONSUMER_OF_PROVIDER]).await;
+
+    journal.assert_before("init:provider", "wire:consumer:local");
+    journal.assert_before("wire:consumer:local", "init:consumer");
+    assert!(journal.has("saw:consumer:local"), "{:?}", journal.entries());
+    assert!(checker.all_resolved());
+}
+
+/// On the `OoP` path the directory client is in the hub first, so an
+/// SDK-level registration of an absent provider is wired before any `init`;
+/// the directory then resolves the dependency (`start_oop` waits for it).
+#[tokio::test]
+async fn the_oop_path_wires_an_sdk_registration_of_an_absent_provider_before_any_init() {
+    use super::host_runtime_wiring_tests::{SDK_OF_REMOTE, Spec};
+    let gears = [Spec::system("sys"), Spec::app("app")];
+
+    let (journal, checker) = start_oop("app", &gears, vec![&SDK_OF_REMOTE]).await;
+
+    journal.assert_before("wire:sdk:remote", "init:sys");
+    assert!(checker.all_resolved());
 }
 
 struct UploadGear(Arc<AtomicUsize>);

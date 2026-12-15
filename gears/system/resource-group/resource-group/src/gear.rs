@@ -73,7 +73,7 @@ impl Gear for ResourceGroup {
         // Acquire DB capability (secure wrapper)
         let db: Arc<DBProvider<DbError>> = Arc::new(ctx.db_required()?);
 
-        // The AuthZ resolver is consumed, wired after `init` (locally or
+        // The AuthZ resolver is consumed, wired right before `init` (locally or
         // remotely); the enforcer fetches it from the hub per call.
         // RG owns the canonical membership and closure tables, but its group
         // resources are nested through `parent_id`/`resource_group_closure`,

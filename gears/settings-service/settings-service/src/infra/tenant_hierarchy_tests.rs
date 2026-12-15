@@ -493,7 +493,7 @@ async fn a_tenant_the_resolver_does_not_know_is_absent_not_unavailable() {
 
 #[tokio::test]
 async fn an_unwired_resolver_is_unavailable_on_every_question() {
-    // The resolver is wired after init, so until it is there the hierarchy has
+    // The resolver is looked up per call; while it is not there the hierarchy has
     // nothing to answer from — and must say so rather than assume a flat tree,
     // which would make every tenant its own root.
     let hierarchy = HubTenantHierarchy::new(Arc::new(ClientHub::new()));

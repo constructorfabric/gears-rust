@@ -1215,7 +1215,7 @@ Cluster is a dependency of nearly everything, so it drains **last** (the platfor
 |---|---|---|
 | One `Arc<dyn ClusterClient>` — local wins | The three backend handles for a profile, via the client's factory methods | Which provider instance serves `(profile, primitive)` (§3.18.1) |
 
-**The wiring is SDK-owned** under ADR-0005. In normal and OoP startup, the host finishes system preparation before application preparation. It wires registrations involving local system gears after system `init` and before system `post_init` and `start`. It wires remaining consumers after application `init` and before application `post_init` and `start`. Registry clients can wire earlier. Cluster adds two things.
+**The wiring is SDK-owned** under ADR-0005. In normal and OoP startup, the host finishes system preparation before application preparation. The SDK's registration has no owner gear, so the host wires it into the process-wide hub (contract-binding ADR-0004, amendment of 2026-12-13): right after cluster's `init` when cluster runs in the process, where cluster registers its local client; otherwise after the system group's `init` in normal startup and before any `init` in OoP startup. Cluster adds two things.
 
 1. **Profiles self-register.** A `ClusterProfile` impl emits an `inventory` entry (the same mechanism GTS registration uses), so the wiring enumerates inventoried markers rather than reading a config list — keeping the profile name in its two legitimate places (invariant I10):
 

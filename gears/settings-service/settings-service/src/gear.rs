@@ -52,8 +52,9 @@ use crate::log_text::LogSafe;
 /// because a `deps` entry is an ordering claim that a gear
 /// reading settings during *its* init could turn into an unsortable cycle
 /// (DESIGN.md §4.9). Everything else is consumed: the authorization resolver is
-/// declared below and wired by the runtime's proxy-wiring phase after init, so
-/// the enforcer fetches it from the hub on first use; the tenant resolver is
+/// declared below and wired by the runtime right before init (a remote proxy
+/// resolves its provider per call), and the enforcer fetches it from the hub on
+/// first use; the tenant resolver is
 /// fetched the same way (see [`crate::infra::platform_scope`]) — its SDK has no
 /// REST projection yet, so it cannot carry a `consumes` declaration until it
 /// does, and in the Embedded profile R1 is limited to the two paths coincide.
@@ -663,7 +664,7 @@ impl SettingsService {
     /// consulting the decision point directly, so the fail-closed projection in
     /// [`crate::api::authz`] cannot be bypassed by a handler that forgets it.
     /// The enforcer itself resolves the decision point lazily from the hub: the
-    /// resolver is a consumed client, wired after init (DESIGN.md §4.9), and a
+    /// resolver is a consumed client, remote or local (DESIGN.md §4.9), and a
     /// decision it cannot obtain is a denial, not an allow.
     ///
     /// # Errors

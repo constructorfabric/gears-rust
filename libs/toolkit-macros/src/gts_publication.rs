@@ -253,8 +253,7 @@ pub fn expand(cfg: &GtsPublicationCfg, ident: &Ident, name: &LitStr) -> TokenStr
         #[doc(hidden)]
         fn #wire_fn(
             hub: &::toolkit::ClientHub,
-            resolver: ::std::sync::Arc<dyn ::toolkit::discovery::EndpointResolver>,
-            tuning: ::toolkit::contract_support::wiring::ClientTuning,
+            input: ::toolkit::discovery::WireInput,
         ) -> ::anyhow::Result<::toolkit::discovery::WireOutcome> {
             // As `#[toolkit::consumes]`: a local provider wins, an existing
             // proxy is reused, otherwise the adapter's resolving client.
@@ -264,7 +263,11 @@ pub fn expand(cfg: &GtsPublicationCfg, ident: &Ident, name: &LitStr) -> TokenStr
             if hub.has_remote_proxy::<#publisher::Registry>() {
                 return ::core::result::Result::Ok(::toolkit::discovery::WireOutcome::Remote);
             }
-            let client = #publisher::ResolvingClient::new(resolver, #publisher::PROVIDER, tuning);
+            let client = #publisher::ResolvingClient::new(
+                input.resolver,
+                #publisher::PROVIDER,
+                input.tuning,
+            );
             hub.register_remote_proxy::<#publisher::Registry>(::std::sync::Arc::new(client));
             ::core::result::Result::Ok(::toolkit::discovery::WireOutcome::Remote)
         }

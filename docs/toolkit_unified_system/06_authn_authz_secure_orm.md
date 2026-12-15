@@ -116,7 +116,7 @@ pub async fn list_users(
 pub struct MyGear { /* ... */ }
 ```
 
-2. Create the enforcer once during `init()` and clone it into the services that use it. Lazy lookup supports out-of-process deployments where the resolver proxy is wired after gear initialization.
+2. Create the enforcer once during `init()` and clone it into the services that use it. A consumed resolver client is in the hub during `init` (it is wired right before it); in out-of-process deployments it is a proxy that resolves the resolver per call, so build the enforcer in `init` but make no call through it there.
 
 ```rust
 use authz_resolver_sdk::PolicyEnforcer;
