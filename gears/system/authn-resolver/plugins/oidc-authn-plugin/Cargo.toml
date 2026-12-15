@@ -50,8 +50,10 @@ regex.workspace = true
 # URL parsing
 url.workspace = true
 
-# Concurrent JWKS / discovery cache
+# Refresh gates, cooldowns and circuit breakers keyed by issuer or host
 dashmap.workspace = true
+# Bounded least-recently-used store of the discovery, JWKS and S2S token caches
+lru.workspace = true
 
 
 # Serialization

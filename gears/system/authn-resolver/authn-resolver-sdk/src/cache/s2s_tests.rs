@@ -591,24 +591,40 @@ async fn a_conditional_caller_joining_a_failed_background_refresh_gets_the_error
     );
 }
 
+/// A full token store evicts its least recently used token: a new key is
+/// loaded, never refused.
 #[tokio::test(start_paused = true)]
-async fn a_full_cache_refuses_a_new_key_without_a_load() {
+async fn a_full_token_store_evicts_the_least_recently_used_token() {
     let (fake, time) = (Fake::new(), TestTime::start());
     issuing(&fake, SECONDS(300));
-    let cache = cached(&fake, &options(&json!({ "max_entries": 1 })), time);
-    drop(cache.exchange_client_credentials(ctx(), request()).await);
+    let cache = cached(&fake, &options(&json!({ "max_entries": 2 })), time);
+    let other = |n: usize| ClientCredentialsRequest::new(format!("other-{n}"), "secret");
+    assert_eq!(
+        token(cache.exchange_client_credentials(ctx(), request()).await),
+        1
+    );
+    assert_eq!(
+        token(cache.exchange_client_credentials(ctx(), other(1)).await),
+        2
+    );
+    // `svc` is now the most recently used.
+    assert_eq!(
+        token(cache.exchange_client_credentials(ctx(), request()).await),
+        1
+    );
 
-    let refused = cache
-        .exchange_client_credentials(ctx(), ClientCredentialsRequest::new("other", "secret"))
-        .await;
-    assert!(unavailable(&refused));
-    assert_eq!(fake.mock.exchange_call_count(), 1);
+    let admitted = cache.exchange_client_credentials(ctx(), other(2)).await;
 
-    tokio::time::advance(SECONDS(300)).await;
-    let admitted = cache
-        .exchange_client_credentials(ctx(), ClientCredentialsRequest::new("other", "secret"))
-        .await;
-    assert!(token(admitted) == 2, "an expired key frees its place");
+    assert!(token(admitted) == 3, "a full store admits a new key");
+    assert!(
+        token(cache.exchange_client_credentials(ctx(), request()).await) == 1,
+        "the recently used token stays"
+    );
+    assert!(
+        token(cache.exchange_client_credentials(ctx(), other(1)).await) == 4,
+        "the least recently used one was evicted"
+    );
+    assert_eq!(fake.mock.exchange_call_count(), 4);
 }
 
 #[tokio::test(start_paused = true)]
@@ -799,15 +815,16 @@ async fn an_expired_delivery_backs_off_only_its_own_generation() {
     issuing(&fake, SECONDS(300));
     let cache = cached(&fake, &AuthNClientOptions::default(), time);
     let s2s = &cache.s2s;
-    let key = super::Key {
-        client_id: "svc".to_owned(),
-        secret: s2s.mac.as_ref().unwrap().sign(b"secret").unwrap(),
-        scopes: None,
-    };
-    drop(cache.exchange_client_credentials(ctx(), request()).await);
-    let first = s2s.shared.lock().slots[&key].floor;
+    let key = key_of(&cache, "svc");
+    // Parked callers keep each generation's delivery, and so its record.
+    let first_caller = parked(cache.exchange_client_credentials(ctx(), request()));
+    settle().await;
+    let first = s2s.shared.lock().loads[&key].floor;
     tokio::time::advance(SECONDS(300)).await;
-    drop(cache.exchange_client_credentials(ctx(), request()).await);
+    let second_caller = parked(cache.exchange_client_credentials(ctx(), request()));
+    settle().await;
+    let second = s2s.shared.lock().loads[&key].floor;
+    assert!(second > first, "a newer generation settled");
 
     s2s.fail_delivery(&key, first);
     assert!(
@@ -815,14 +832,18 @@ async fn an_expired_delivery_backs_off_only_its_own_generation() {
         "older: ignored"
     );
 
-    let second = s2s.shared.lock().slots[&key].floor;
     s2s.fail_delivery(&key, second);
     s2s.fail_delivery(&key, second);
     assert!(unavailable(
         &cache.exchange_client_credentials(ctx(), request()).await
     ));
     assert_eq!(fake.mock.exchange_call_count(), 2, "backed off, no new RPC");
-    assert_eq!(s2s.shared.lock().slots[&key].failures, 1, "counted once");
+    assert_eq!(
+        s2s.shared.lock().stores.active[&key].failures,
+        1,
+        "counted once"
+    );
+    drop((first_caller, second_caller));
 }
 
 /// F3-10: with `max_ttl = 0` a conditional call is still sent fresh, with its token.
@@ -895,14 +916,18 @@ async fn the_decorator_refuses_an_unusable_identity() {
     }
 }
 
-/// F3-13: the S2S budget counts every running load: a key with an ordinary
-/// and a forced load in flight fills `max_entries = 2`.
+/// F3-13: `max_in_flight` counts every running load: a key with an ordinary
+/// and a forced load in flight fills `max_in_flight = 2`.
 #[tokio::test(start_paused = true)]
-async fn the_s2s_budget_counts_every_running_load() {
+async fn the_load_limit_counts_every_running_load() {
     let (fake, time) = (Fake::new(), TestTime::start());
     issuing(&fake, SECONDS(300));
     fake.hold();
-    let cache = Arc::new(cached(&fake, &options(&json!({ "max_entries": 2 })), time));
+    let cache = Arc::new(cached(
+        &fake,
+        &options(&json!({ "max_in_flight": 2 })),
+        time,
+    ));
 
     let ordinary = spawn_exchange(&cache, request()).await;
     let forced = spawn_exchange(&cache, request().with_fresh(true)).await;
@@ -959,32 +984,39 @@ fn no_store(n: usize) -> ClientCredentialsOutcome {
     )
 }
 
-/// F3-9 (reopened): admitting an unrelated key does not forget the
-/// generation a delayed waiter needs to record its expired delivery.
+/// F3-9 (reopened): unrelated admissions, however many, never forget the
+/// generation a parked waiter needs to record its expired delivery.
 #[tokio::test(start_paused = true)]
-async fn an_unrelated_admission_keeps_the_generation_of_an_idle_key() {
+async fn an_unrelated_admission_keeps_the_generation_of_a_parked_delivery() {
     let (fake, time) = (Fake::new(), TestTime::start());
-    fake.mock.exchange_returns(Ok(no_store(1)));
-    let cache = cached(&fake, &AuthNClientOptions::default(), time);
+    let expiring = expiring_no_store(time, SECONDS(300));
+    fake.mock.on_exchange(move |req| {
+        if req.client_id == "svc" {
+            Ok(expiring.clone())
+        } else {
+            Ok(no_store(2))
+        }
+    });
+    let cache = cached(&fake, &options(&json!({ "max_entries": 1 })), time);
     let s2s = &cache.s2s;
-    let key = super::Key {
-        client_id: "svc".to_owned(),
-        secret: s2s.mac.as_ref().unwrap().sign(b"secret").unwrap(),
-        scopes: None,
-    };
-    drop(cache.exchange_client_credentials(ctx(), request()).await);
-    let published = s2s.shared.lock().slots[&key].floor;
-    drop(
-        cache
-            .exchange_client_credentials(ctx(), ClientCredentialsRequest::new("other", "secret"))
-            .await,
-    );
+    let key = key_of(&cache, "svc");
+    let delayed = parked(cache.exchange_client_credentials(ctx(), request()));
+    settle().await;
+    let published = s2s.shared.lock().loads[&key].floor;
+    for n in 0..8 {
+        let other = ClientCredentialsRequest::new(format!("other-{n}"), "secret");
+        assert_eq!(
+            token(cache.exchange_client_credentials(ctx(), other).await),
+            2
+        );
+    }
 
     s2s.fail_delivery(&key, published);
     let next = cache.exchange_client_credentials(ctx(), request()).await;
 
     assert!(unavailable(&next), "backed off");
-    assert_eq!(fake.mock.exchange_call_count(), 2, "no new RPC for the key");
+    assert_eq!(fake.mock.exchange_call_count(), 9, "no new RPC for the key");
+    drop(delayed);
 }
 
 /// F3-11 (reopened): an unrelated admission keeps a key's failure history.
@@ -1039,13 +1071,17 @@ async fn backoff_reaches_max_backoff_from_a_nanosecond() {
     assert!((30..=60).contains(&seconds), "retry_after {seconds}s");
 }
 
-/// F3-13 (reopened): a second load on the same key needs a unit too.
+/// F3-13 (reopened): a second load on the same key needs a place too.
 #[tokio::test(start_paused = true)]
-async fn a_second_load_on_a_key_needs_its_own_unit() {
+async fn a_second_load_on_a_key_needs_its_own_place() {
     let (fake, time) = (Fake::new(), TestTime::start());
     issuing(&fake, SECONDS(300));
     fake.hold();
-    let cache = Arc::new(cached(&fake, &options(&json!({ "max_entries": 1 })), time));
+    let cache = Arc::new(cached(
+        &fake,
+        &options(&json!({ "max_in_flight": 1 })),
+        time,
+    ));
 
     let ordinary = spawn_exchange(&cache, request()).await;
     let forced = cache
@@ -1058,22 +1094,19 @@ async fn a_second_load_on_a_key_needs_its_own_unit() {
     drop(ordinary.await.unwrap());
 }
 
-/// F3-13 (reopened): a live entry and its background refresh fill two units;
-/// a key readmitted from an empty slot is refused, and a refresh that does
-/// not fit is skipped while the entry serves.
+/// F3-13 (reopened): a running background refresh takes a load place, a
+/// refresh that does not fit the load limit waits while the entry serves,
+/// and a full token store never holds a refresh back.
 #[tokio::test(start_paused = true)]
-async fn the_budget_covers_background_and_readmitted_keys() {
+async fn the_load_limit_covers_background_refresh_but_the_token_store_does_not() {
     let (fake, time) = (Fake::new(), TestTime::start());
-    fake.mock.on_exchange(|req| {
-        if req.client_id == "nostore" {
-            Ok(no_store(7))
-        } else {
-            Ok(issued(1, SECONDS(330)))
-        }
-    });
-    let cache = Arc::new(cached(&fake, &options(&json!({ "max_entries": 2 })), time));
-    let other = || ClientCredentialsRequest::new("nostore", "secret");
-    drop(cache.exchange_client_credentials(ctx(), other()).await);
+    issuing(&fake, SECONDS(330));
+    let cache = Arc::new(cached(
+        &fake,
+        &options(&json!({ "max_in_flight": 1 })),
+        time,
+    ));
+    let other = || ClientCredentialsRequest::new("other", "secret");
     drop(cache.exchange_client_credentials(ctx(), request()).await);
     tokio::time::advance(SECONDS(230)).await;
     fake.hold();
@@ -1082,46 +1115,70 @@ async fn the_budget_covers_background_and_readmitted_keys() {
         "the credential is the expected one"
     );
     settle().await;
-    assert_eq!(
-        fake.mock.exchange_call_count(),
-        3,
-        "the background refresh runs"
-    );
+    assert_eq!(fake.mock.exchange_call_count(), 2, "the refresh runs");
 
     let refused = cache.exchange_client_credentials(ctx(), other()).await;
-    assert!(unavailable(&refused));
-    assert_eq!(fake.mock.exchange_call_count(), 3);
+    assert!(unavailable(&refused), "the refresh holds the only place");
+    assert_eq!(fake.mock.exchange_call_count(), 2);
     fake.release(1);
     settle().await;
 
-    // One unit: the entry alone fills it, so its refresh waits.
+    // The only place is taken by another key's load: the refresh waits.
+    let (fake, time) = (Fake::new(), TestTime::start());
+    issuing(&fake, SECONDS(330));
+    let cache = Arc::new(cached(
+        &fake,
+        &options(&json!({ "max_in_flight": 1 })),
+        time,
+    ));
+    drop(cache.exchange_client_credentials(ctx(), request()).await);
+    tokio::time::advance(SECONDS(230)).await;
+    fake.hold();
+    let held = spawn_exchange(&cache, other()).await;
+    assert!(
+        token(cache.exchange_client_credentials(ctx(), request()).await) == 1,
+        "the entry serves"
+    );
+    settle().await;
+    assert_eq!(
+        fake.mock.exchange_call_count(),
+        2,
+        "no room for the refresh"
+    );
+    fake.release(1);
+    drop(within(held).await.unwrap());
+
+    // One stored token: the full store does not hold its refresh back.
     let (fake, time) = (Fake::new(), TestTime::start());
     issuing(&fake, SECONDS(330));
     let cache = cached(&fake, &options(&json!({ "max_entries": 1 })), time);
     drop(cache.exchange_client_credentials(ctx(), request()).await);
     tokio::time::advance(SECONDS(230)).await;
-    assert!(
-        token(cache.exchange_client_credentials(ctx(), request()).await) == 1,
-        "the credential is the expected one"
+    assert_eq!(
+        token(cache.exchange_client_credentials(ctx(), request()).await),
+        1
     );
     settle().await;
+    assert_eq!(fake.mock.exchange_call_count(), 2, "the refresh ran");
     assert_eq!(
-        fake.mock.exchange_call_count(),
-        1,
-        "no room for the refresh"
+        token(cache.exchange_client_credentials(ctx(), request()).await),
+        2
     );
 }
 
-fn used_units(cache: &CachedAuthNResolver) -> usize {
-    let now = cache.s2s.shared.clock.now();
-    cache
-        .s2s
-        .shared
-        .lock()
-        .slots
-        .values()
-        .map(|slot| slot.units(now))
-        .sum()
+/// `(running loads, delivering loads, open backoff windows)`.
+fn held(cache: &CachedAuthNResolver) -> (usize, usize, usize) {
+    let state = cache.s2s.shared.lock();
+    (state.running, state.pending, state.stores.active.len())
+}
+
+/// The cache key of `client_id` with the test secret and no scopes.
+fn key_of(cache: &CachedAuthNResolver, client_id: &str) -> super::Key {
+    super::Key {
+        client_id: client_id.to_owned(),
+        secret: cache.s2s.mac.as_ref().unwrap().sign(b"secret").unwrap(),
+        scopes: None,
+    }
 }
 
 /// One failure is shared by every waiter of the load.
@@ -1537,34 +1594,35 @@ async fn a_wall_rewind_during_the_call_does_not_revive_an_expired_token() {
     }
 }
 
-/// C-9: rolling back the clock cannot revive an entry whose unit was
-/// reassigned to another key.
+/// C-9: rolling back the clock cannot revive an entry observed ended, even
+/// when the load that followed failed.
 #[tokio::test(start_paused = true)]
-async fn an_ended_entry_stays_ended_after_its_unit_was_reused() {
+async fn an_ended_entry_stays_ended_after_a_rewind() {
     let (fake, time) = (Fake::new(), TestTime::start());
-    issuing(&fake, SECONDS(300));
-    let cache = cached(&fake, &options(&json!({ "max_entries": 1 })), time);
+    let calls = AtomicUsize::new(0);
+    fake.mock
+        .on_exchange(move |_| match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => Ok(issued(1, SECONDS(300))),
+            1 => Err(CanonicalError::service_unavailable().create()),
+            _ => Ok(issued(3, SECONDS(300))),
+        });
+    let cache = cached(&fake, &AuthNClientOptions::default(), time);
     assert!(
         token(cache.exchange_client_credentials(ctx(), request()).await) == 1,
         "the entry holds tok-1"
     );
 
     time.jump(SECONDS(400));
-    let other = cache
-        .exchange_client_credentials(ctx(), ClientCredentialsRequest::new("other", "secret"))
-        .await;
     assert!(
-        token(other) == 2,
-        "the ended entry's unit admits another key"
+        unavailable(&cache.exchange_client_credentials(ctx(), request()).await),
+        "tok-1 observed ended; its replacement failed"
     );
+    tokio::time::advance(SECONDS(3)).await;
     time.rewind(SECONDS(400));
 
     let again = cache.exchange_client_credentials(ctx(), request()).await;
-    assert!(
-        unavailable(&again),
-        "tok-1 is not revived; the budget is taken by the other key"
-    );
-    assert_eq!(fake.mock.exchange_call_count(), 2);
+    assert!(token(again) == 3, "tok-1 is not revived");
+    assert_eq!(fake.mock.exchange_call_count(), 3);
 }
 
 /// R-1: an entry that ended (on the wall clock) while its background refresh
@@ -1678,7 +1736,11 @@ async fn a_parked_waiter_keeps_its_key_under_pressure() {
             Ok(no_store(2))
         }
     });
-    let cache = cached(&fake, &options(&json!({ "max_entries": 2 })), time);
+    let cache = cached(
+        &fake,
+        &options(&json!({ "max_entries": 1, "max_in_flight": 1 })),
+        time,
+    );
     let delayed = parked(cache.exchange_client_credentials(ctx(), request()));
     settle().await;
     for other in ["first", "second", "third"] {
@@ -1696,11 +1758,11 @@ async fn a_parked_waiter_keeps_its_key_under_pressure() {
     assert_eq!(fake.mock.exchange_call_count(), 4, "no new RPC for the key");
 }
 
-/// F3-9 / F3-13: a parked waiter's delivery keeps its unit, so its expiry
-/// always becomes a backoff record within the budget, and the hold lasts
-/// its full window.
+/// F3-9 / F3-13: a parked waiter's delivery holds a backoff reservation, so
+/// its expiry always becomes a window within `max_backoffs`, and the hold
+/// lasts its full window.
 #[tokio::test(start_paused = true)]
-async fn a_parked_waiter_keeps_the_unit_its_backoff_needs() {
+async fn a_parked_waiter_keeps_the_reservation_its_backoff_needs() {
     let (fake, time) = (Fake::new(), TestTime::start());
     let expiring = expiring_no_store(time, SECONDS(2));
     fake.mock.on_exchange(move |req| {
@@ -1710,20 +1772,21 @@ async fn a_parked_waiter_keeps_the_unit_its_backoff_needs() {
             Ok(issued(2, Duration::from_millis(32_200)))
         }
     });
-    let cache = cached(&fake, &options(&json!({ "max_entries": 1 })), time);
+    let cache = cached(&fake, &options(&json!({ "max_backoffs": 1 })), time);
     let delayed = parked(cache.exchange_client_credentials(ctx(), request()));
     settle().await;
+    assert_eq!(held(&cache), (0, 1, 0), "one delivering load");
     let other = cache
         .exchange_client_credentials(ctx(), ClientCredentialsRequest::new("other", "secret"))
         .await;
     assert!(
         unavailable(&other),
-        "the parked delivery holds the only unit"
+        "the parked delivery holds the only reservation"
     );
 
     tokio::time::advance(Duration::from_millis(2100)).await;
     assert!(unavailable(&delayed.await));
-    assert_eq!(used_units(&cache), 1, "the unit became the backoff record");
+    assert_eq!(held(&cache), (0, 0, 1), "the reservation became the window");
     tokio::time::advance(Duration::from_millis(200)).await;
     let retry = cache.exchange_client_credentials(ctx(), request()).await;
 
@@ -1731,32 +1794,32 @@ async fn a_parked_waiter_keeps_the_unit_its_backoff_needs() {
     assert_eq!(fake.mock.exchange_call_count(), 1);
 }
 
-/// A stored token and its parked delivery share one unit. Setting the entry
-/// aside for a forced call splits them; dropping the set-aside entry frees
-/// only one of the two, so the forced load is refused at `max_entries: 1`.
+/// A parked delivery of the stored token holds the only backoff reservation:
+/// a forced call is refused without setting the entry aside, so it serves on.
 #[tokio::test(start_paused = true)]
 async fn a_forced_call_beside_a_parked_delivery_of_the_stored_token_is_refused() {
     let (fake, time) = (Fake::new(), TestTime::start());
     issuing(&fake, SECONDS(300));
-    let cache = cached(&fake, &options(&json!({ "max_entries": 1 })), time);
+    let cache = cached(&fake, &options(&json!({ "max_backoffs": 1 })), time);
     let delayed = parked(cache.exchange_client_credentials(ctx(), request()));
     settle().await;
-    assert_eq!(
-        used_units(&cache),
-        1,
-        "the entry and its delivery share a unit"
-    );
+    assert_eq!(held(&cache), (0, 1, 0));
 
     let forced = cache
         .exchange_client_credentials(ctx(), request().with_fresh(true))
         .await;
 
-    assert!(unavailable(&forced), "no unit for the forced load");
+    assert!(unavailable(&forced), "no reservation for the forced load");
+    assert!(
+        token(cache.exchange_client_credentials(ctx(), request()).await) == 1,
+        "the entry still serves"
+    );
     assert_eq!(fake.mock.exchange_call_count(), 1);
     assert!(
         token(delayed.await) == 1,
         "the parked caller still gets its token"
     );
+    assert_eq!(held(&cache), (0, 0, 0), "taking the delivery released it");
 }
 
 /// F3-9: a parked waiter of an older load never backs off a key a newer
@@ -1798,10 +1861,10 @@ async fn a_parked_waiter_never_backs_off_a_newer_generation() {
 }
 
 /// F3-13: an issuance already expired at publication is a failure: its
-/// parked waiter keeps no pending unit beside the backoff record, so another
-/// key starts once the hold ends.
+/// parked waiter holds no delivery beside the backoff window, so another
+/// key starts once the window closes.
 #[tokio::test(start_paused = true)]
-async fn an_issuance_expired_at_publication_keeps_no_pending_unit() {
+async fn an_issuance_expired_at_publication_holds_no_delivery() {
     let (fake, time) = (Fake::new(), TestTime::start());
     let expired = expiring_no_store(time, Duration::ZERO);
     fake.mock.on_exchange(move |req| {
@@ -1811,17 +1874,17 @@ async fn an_issuance_expired_at_publication_keeps_no_pending_unit() {
             Ok(no_store(2))
         }
     });
-    let cache = cached(&fake, &options(&json!({ "max_entries": 1 })), time);
+    let cache = cached(&fake, &options(&json!({ "max_backoffs": 1 })), time);
     let delayed = parked(cache.exchange_client_credentials(ctx(), request()));
     settle().await;
-    assert_eq!(used_units(&cache), 1, "the backoff record only");
+    assert_eq!(held(&cache), (0, 0, 1), "the backoff window only");
 
     tokio::time::advance(Duration::from_millis(1600)).await;
     let other = cache
         .exchange_client_credentials(ctx(), ClientCredentialsRequest::new("other", "secret"))
         .await;
 
-    assert!(token(other) == 2, "the hold ended and the unit is free");
+    assert!(token(other) == 2, "the window closed and freed its place");
     assert!(unavailable(&delayed.await));
 }
 
@@ -2291,7 +2354,11 @@ async fn an_outage_on_a_forced_or_conditional_load_keeps_the_entry_for_ordinary_
         assert!(unavailable(&asked) && unavailable(&again));
         assert!(token(ordinary) == 1, "the credential is the expected one");
         assert_eq!(fake.mock.exchange_call_count(), 2, "one failed load");
-        assert_eq!(used_units(&cache), 2, "the entry and its backoff record");
+        assert_eq!(held(&cache), (0, 0, 1), "one backoff window");
+        assert!(
+            cache.s2s.shared.lock().stores.entries.len() == 1,
+            "the entry"
+        );
     }
 }
 
@@ -2319,9 +2386,9 @@ async fn an_entry_set_aside_is_not_served_and_does_not_survive_another_error() {
     assert_eq!(fake.mock.exchange_call_count(), 2);
 }
 
-/// A full cache: the entry set aside gives its unit up to the load.
+/// A full token store: the forced load's token replaces its entry.
 #[tokio::test(start_paused = true)]
-async fn a_forced_load_on_a_full_cache_takes_the_unit_of_its_entry() {
+async fn a_forced_load_on_a_full_store_replaces_its_entry() {
     let (fake, time) = (Fake::new(), TestTime::start());
     issuing(&fake, SECONDS(300));
     let cache = cached(&fake, &options(&json!({ "max_entries": 1 })), time);
@@ -2332,7 +2399,11 @@ async fn a_forced_load_on_a_full_cache_takes_the_unit_of_its_entry() {
         .await;
 
     assert!(token(forced) == 2, "the credential is the expected one");
-    assert_eq!(used_units(&cache), 1);
+    assert_eq!(cache.s2s.shared.lock().stores.entries.len(), 1);
+    assert_eq!(
+        token(cache.exchange_client_credentials(ctx(), request()).await),
+        2
+    );
 }
 
 /// A load started before a poison recovery still answers its own callers, but
@@ -2399,5 +2470,457 @@ async fn a_disabled_cache_keys_nothing() {
     assert_eq!(
         token(cache.exchange_client_credentials(ctx(), request()).await),
         2
+    );
+}
+
+// ------------------------------------------------- separate bounds (review)
+
+/// Exchanges per load limit: `max_entries = 1` and `max_in_flight = 2`.
+fn tight() -> AuthNClientOptions {
+    options(&json!({ "max_entries": 1, "max_in_flight": 2 }))
+}
+
+/// A background refresh whose entry another key's token evicted is still
+/// joined by the next miss.
+#[tokio::test(start_paused = true)]
+async fn eviction_during_refresh_keeps_the_load_joinable() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    issuing(&fake, SECONDS(330));
+    let cache = Arc::new(cached(&fake, &tight(), time));
+    assert_eq!(
+        token(cache.exchange_client_credentials(ctx(), request()).await),
+        1
+    );
+    tokio::time::advance(SECONDS(230)).await;
+    fake.hold_plain();
+    assert_eq!(
+        token(cache.exchange_client_credentials(ctx(), request()).await),
+        1
+    );
+    settle().await;
+    let other = ClientCredentialsRequest::new("other", "secret").with_fresh(true);
+    assert_eq!(
+        token(cache.exchange_client_credentials(ctx(), other).await),
+        3
+    );
+
+    let joined = spawn_exchange(&cache, request()).await;
+
+    assert_eq!(fake.mock.exchange_call_count(), 3, "joined the refresh");
+    fake.release(1);
+    assert_eq!(token(within(joined).await.unwrap()), 2);
+}
+
+/// A superseded load settling late never stores, so it cannot evict another
+/// key's token either.
+#[tokio::test(start_paused = true)]
+async fn eviction_does_not_let_an_older_load_displace_an_unrelated_token() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    issuing(&fake, SECONDS(330));
+    let cache = Arc::new(cached(&fake, &tight(), time));
+    fake.hold_plain();
+    let old = spawn_exchange(&cache, request()).await;
+    let forced = cache
+        .exchange_client_credentials(ctx(), request().with_fresh(true))
+        .await;
+    assert_eq!(token(forced), 2);
+    let other = || ClientCredentialsRequest::new("other", "secret");
+    let fresh_other = cache
+        .exchange_client_credentials(ctx(), other().with_fresh(true))
+        .await;
+    assert_eq!(token(fresh_other), 3);
+
+    fake.release(2);
+    assert_eq!(token(within(old).await.unwrap()), 1);
+
+    assert_eq!(
+        token(cache.exchange_client_credentials(ctx(), other()).await),
+        3
+    );
+    assert_eq!(fake.mock.exchange_call_count(), 3);
+}
+
+/// A forced or conditional call refused at the load limit leaves the entry
+/// in service.
+#[tokio::test(start_paused = true)]
+async fn refusal_at_the_load_limit_does_not_remove_a_live_entry() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    issuing(&fake, SECONDS(330));
+    let cache = Arc::new(cached(
+        &fake,
+        &options(&json!({ "max_entries": 1, "max_in_flight": 1 })),
+        time,
+    ));
+    assert_eq!(
+        token(cache.exchange_client_credentials(ctx(), request()).await),
+        1
+    );
+    fake.hold();
+    let held = spawn_exchange(&cache, ClientCredentialsRequest::new("other", "secret")).await;
+    for req in [request().with_fresh(true), replacing("tok-1")] {
+        assert!(unavailable(
+            &cache.exchange_client_credentials(ctx(), req).await
+        ));
+        assert_eq!(
+            token(cache.exchange_client_credentials(ctx(), request()).await),
+            1
+        );
+    }
+    fake.release(1);
+    assert_eq!(token(within(held).await.unwrap()), 2);
+}
+
+/// "No progress" compares the refresh with the token and deadline it was
+/// launched to replace, even after its entry was evicted: the next refresh
+/// still waits `min_backoff`.
+#[tokio::test(start_paused = true)]
+async fn a_refresh_that_lost_its_entry_still_delays_a_repeat_of_the_same_token() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    let end = time.wall_in(SECONDS(100));
+    fake.mock.on_exchange(move |req| {
+        if req.client_id == "other" {
+            return Ok(issued(2, SECONDS(330)));
+        }
+        Ok(issued_as(
+            1,
+            identity(1).with_expires_at(end),
+            CachePolicy::MaxAge(SECONDS(100)),
+        ))
+    });
+    let cache = cached(
+        &fake,
+        &options(&json!({ "max_entries": 1, "max_in_flight": 2, "min_backoff": "9s" })),
+        time,
+    );
+    drop(cache.exchange_client_credentials(ctx(), request()).await);
+    tokio::time::advance(SECONDS(60)).await;
+    fake.hold_plain();
+    drop(cache.exchange_client_credentials(ctx(), request()).await);
+    settle().await;
+    let other = ClientCredentialsRequest::new("other", "secret").with_fresh(true);
+    assert_eq!(
+        token(cache.exchange_client_credentials(ctx(), other).await),
+        2
+    );
+    fake.release(1);
+    settle().await;
+    tokio::time::advance(SECONDS(8)).await;
+
+    assert_eq!(
+        token(cache.exchange_client_credentials(ctx(), request()).await),
+        1
+    );
+    settle().await;
+    assert_eq!(
+        fake.mock.exchange_call_count(),
+        3,
+        "the minimum refresh delay still applies"
+    );
+}
+
+/// Superseded loads hold their places until they complete: one key cannot
+/// pile up more than `max_in_flight` loads.
+#[tokio::test(start_paused = true)]
+async fn superseded_loads_count_against_the_load_limit_until_they_complete() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock.on_exchange(|req| {
+        if req.fresh {
+            Ok(issued_as(2, identity(1), CachePolicy::NoStore))
+        } else {
+            Ok(issued(1, SECONDS(330)))
+        }
+    });
+    let cache = Arc::new(cached(
+        &fake,
+        &options(&json!({ "max_entries": 1, "max_in_flight": 3 })),
+        time,
+    ));
+    fake.hold_plain();
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        tasks.push(spawn_exchange(&cache, request()).await);
+        let forced = cache
+            .exchange_client_credentials(ctx(), request().with_fresh(true))
+            .await;
+        assert_eq!(token(forced), 2);
+    }
+    tasks.push(spawn_exchange(&cache, request()).await);
+
+    let refused = cache
+        .exchange_client_credentials(ctx(), request().with_fresh(true))
+        .await;
+    assert!(unavailable(&refused), "three plain loads fill the limit");
+    let same = spawn_exchange(&cache, request()).await;
+    assert_eq!(fake.mock.exchange_call_count(), 5, "joined the newest");
+    fake.release(3);
+    for task in tasks {
+        assert_eq!(token(within(task).await.unwrap()), 1);
+    }
+    assert_eq!(token(within(same).await.unwrap()), 1);
+}
+
+/// Evicting tokens never forgets an open backoff window.
+#[tokio::test(start_paused = true)]
+async fn eviction_of_stored_tokens_does_not_forget_a_recent_failure() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock.on_exchange(|req| {
+        if req.client_id == "svc" {
+            Err(CanonicalError::service_unavailable().create())
+        } else {
+            Ok(issued(2, SECONDS(330)))
+        }
+    });
+    let cache = cached(
+        &fake,
+        &options(&json!({ "max_entries": 1, "max_in_flight": 1 })),
+        time,
+    );
+    assert!(unavailable(
+        &cache.exchange_client_credentials(ctx(), request()).await
+    ));
+    for n in 0..10 {
+        let other = ClientCredentialsRequest::new(format!("other-{n}"), "secret");
+        assert_eq!(
+            token(cache.exchange_client_credentials(ctx(), other).await),
+            2
+        );
+    }
+    for req in [request(), request().with_fresh(true), replacing("tok-1")] {
+        assert!(unavailable(
+            &cache.exchange_client_credentials(ctx(), req).await
+        ));
+    }
+    assert_eq!(fake.mock.exchange_call_count(), 11);
+}
+
+/// A conditional hit marks its token as recently used.
+#[tokio::test(start_paused = true)]
+async fn a_conditional_hit_promotes_the_live_token() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    issuing(&fake, SECONDS(330));
+    let cache = cached(&fake, &options(&json!({ "max_entries": 2 })), time);
+    let other = || ClientCredentialsRequest::new("other", "secret");
+    for req in [
+        request(),
+        other(),
+        replacing("tok-0"),
+        ClientCredentialsRequest::new("third", "secret"),
+        request(),
+    ] {
+        assert!(cache.exchange_client_credentials(ctx(), req).await.is_ok());
+    }
+    assert_eq!(fake.mock.exchange_call_count(), 3);
+    assert_eq!(
+        token(cache.exchange_client_credentials(ctx(), other()).await),
+        4
+    );
+}
+
+/// Open windows are never evicted: a flood of failing keys past
+/// `max_backoffs` is refused locally, and no exchange of the first key (fresh
+/// and conditional included) reaches the resolver inside its window.
+#[tokio::test(start_paused = true)]
+async fn a_failure_flood_never_shortens_an_open_backoff_window() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock
+        .on_exchange(|_| Err(CanonicalError::service_unavailable().create()));
+    let cache = cached(&fake, &AuthNClientOptions::default(), time);
+    assert!(unavailable(
+        &cache.exchange_client_credentials(ctx(), request()).await
+    ));
+    for n in 0..2048 {
+        let other = ClientCredentialsRequest::new(format!("other-{n}"), "secret");
+        assert!(unavailable(
+            &cache.exchange_client_credentials(ctx(), other).await
+        ));
+    }
+    let before = fake.mock.exchange_call_count();
+    assert_eq!(
+        before, 1024,
+        "one exchange per window `max_backoffs` allows"
+    );
+    for req in [request().with_fresh(true), replacing("tok-1"), request()] {
+        assert!(unavailable(
+            &cache.exchange_client_credentials(ctx(), req).await
+        ));
+    }
+    assert_eq!(fake.mock.exchange_call_count(), before);
+
+    tokio::time::advance(SECONDS(2)).await;
+    assert!(unavailable(
+        &cache.exchange_client_credentials(ctx(), request()).await
+    ));
+    assert_eq!(
+        fake.mock.exchange_call_count(),
+        before + 1,
+        "its window closed"
+    );
+}
+
+/// Windows that end together close a fixed number per call (the caller's
+/// own and the oldest), and admission still finds room after one.
+#[tokio::test(start_paused = true)]
+async fn windows_ending_together_close_a_few_per_call() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock.on_exchange(|req| {
+        if req.client_id == "svc" {
+            Ok(issued(1, SECONDS(330)))
+        } else {
+            Err(CanonicalError::service_unavailable().create())
+        }
+    });
+    let cache = cached(&fake, &options(&json!({ "max_backoffs": 4 })), time);
+    for n in 0..4 {
+        let failing = ClientCredentialsRequest::new(format!("failing-{n}"), "secret");
+        assert!(unavailable(
+            &cache.exchange_client_credentials(ctx(), failing).await
+        ));
+    }
+    assert_eq!(held(&cache), (0, 0, 4));
+    tokio::time::advance(SECONDS(2)).await;
+
+    assert_eq!(
+        token(cache.exchange_client_credentials(ctx(), request()).await),
+        1
+    );
+    assert_eq!(held(&cache), (0, 0, 3), "one window closed by this call");
+    let again = ClientCredentialsRequest::new("failing-3", "secret");
+    assert!(unavailable(
+        &cache.exchange_client_credentials(ctx(), again).await
+    ));
+    assert_eq!(
+        held(&cache),
+        (0, 0, 2),
+        "the caller's own and the oldest closed, one reopened"
+    );
+}
+
+/// A delivery past the old delivering limit is still tracked: its expiry,
+/// seen after a wall jump, retires its generation and backs the key off, so a
+/// rewind cannot revive the token.
+#[tokio::test(start_paused = true)]
+async fn an_observed_expired_delivery_is_never_revived() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    issuing(&fake, SECONDS(330));
+    let cache = cached(
+        &fake,
+        &options(&json!({ "max_entries": 2, "max_in_flight": 1 })),
+        time,
+    );
+    let first = parked(cache.exchange_client_credentials(ctx(), request()));
+    settle().await;
+    let other = || ClientCredentialsRequest::new("other", "secret");
+    let second = parked(cache.exchange_client_credentials(ctx(), other()));
+    settle().await;
+    assert_eq!(held(&cache), (0, 2, 0), "both deliveries are tracked");
+
+    time.jump(SECONDS(331));
+    assert!(unavailable(&second.await));
+    time.rewind(SECONDS(331));
+
+    let retry = cache.exchange_client_credentials(ctx(), other()).await;
+    assert!(unavailable(&retry), "backed off, tok-2 not revived");
+    assert_eq!(fake.mock.exchange_call_count(), 2);
+    drop(first);
+}
+
+/// An expired delivery also retires its own generation when a forced load
+/// holds it aside as a fallback, so the forced load's outage cannot restore
+/// it after a rewind.
+#[tokio::test(start_paused = true)]
+async fn a_delivery_expiry_retires_the_same_generation_held_as_a_fallback() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock.on_exchange(|req| {
+        if req.fresh {
+            Err(CanonicalError::service_unavailable().create())
+        } else {
+            Ok(issued(1, SECONDS(330)))
+        }
+    });
+    let cache = Arc::new(cached(&fake, &AuthNClientOptions::default(), time));
+    let parked_first = parked(cache.exchange_client_credentials(ctx(), request()));
+    settle().await;
+    fake.hold();
+    let forced = spawn_exchange(&cache, request().with_fresh(true)).await;
+    time.jump(SECONDS(331));
+    assert!(unavailable(&parked_first.await));
+    time.rewind(SECONDS(331));
+    fake.release(1);
+    assert!(unavailable(&forced.await.unwrap()));
+
+    let retry = cache.exchange_client_credentials(ctx(), request()).await;
+
+    assert!(unavailable(&retry), "no fallback already observed expired");
+    assert_eq!(fake.mock.exchange_call_count(), 2);
+}
+
+/// Taking a delivery releases its place at once, in the caller: sequential
+/// exchanges at the tightest limits never wait for a load task to run.
+#[tokio::test(start_paused = true)]
+async fn taking_a_delivery_releases_its_reservation_at_once() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    issuing(&fake, SECONDS(330));
+    let cache = cached(
+        &fake,
+        &options(&json!({ "max_entries": 1, "max_in_flight": 1, "max_backoffs": 1 })),
+        time,
+    );
+    for n in 0..4 {
+        let req = ClientCredentialsRequest::new(format!("svc-{n}"), "secret");
+        assert_eq!(
+            token(cache.exchange_client_credentials(ctx(), req).await),
+            n + 1
+        );
+        assert_eq!(held(&cache), (0, 0, 0));
+    }
+}
+
+/// A superseded background failure reports whether the entry serves without
+/// marking it recently used.
+#[tokio::test(start_paused = true)]
+async fn a_late_refresh_failure_does_not_change_the_eviction_order() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    fake.mock.on_exchange(|req| {
+        if req.replace_if_token_sha256.is_some() {
+            Err(CanonicalError::service_unavailable().create())
+        } else {
+            Ok(issued(1, SECONDS(330)))
+        }
+    });
+    let cache = cached(&fake, &options(&json!({ "max_entries": 2 })), time);
+    drop(cache.exchange_client_credentials(ctx(), request()).await);
+    tokio::time::advance(SECONDS(230)).await;
+    fake.hold_plain();
+    drop(cache.exchange_client_credentials(ctx(), request()).await);
+    settle().await;
+    let other = || ClientCredentialsRequest::new("other", "secret");
+    for req in [request(), other()] {
+        assert!(
+            cache
+                .exchange_client_credentials(ctx(), req.with_fresh(true))
+                .await
+                .is_ok()
+        );
+    }
+    fake.release(2);
+    settle().await;
+    let third = ClientCredentialsRequest::new("third", "secret").with_fresh(true);
+    assert!(
+        cache
+            .exchange_client_credentials(ctx(), third)
+            .await
+            .is_ok()
+    );
+
+    assert!(
+        cache
+            .exchange_client_credentials(ctx(), other())
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        fake.mock.exchange_call_count(),
+        5,
+        "`other` was used after `svc`"
     );
 }

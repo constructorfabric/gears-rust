@@ -28,10 +28,34 @@
 //! ordinary calls can use a live entry. All others get the last rejection
 //! or `ServiceUnavailable` with `retry_after`. No call reaches the resolver.
 //!
-//! `max_entries` covers entries, loads, pending deliveries and backoff records.
-//! At capacity, defer refreshes or reclaim this key's set-aside entry before
-//! refusing a new load with `ServiceUnavailable`. Check expiry on both clocks
-//! at delivery and count expiry as a failure once per generation.
+//! # Storage and limits
+//!
+//! Separate bounds, none of them a sweep over the keys under the lock:
+//!
+//! - **Tokens.** Ready tokens live in an LRU of `max_entries`: storing one
+//!   evicts the least recently used. A full store never refuses a call and
+//!   never holds back a refresh.
+//! - **Loads.** `max_in_flight` bounds the loads that have not settled,
+//!   superseded ones included. A key's running loads keep its generation
+//!   floor and the entry a forced or conditional load set aside, outside the
+//!   token LRU, so eviction cannot take the fallback. A background refresh
+//!   also keeps the digest and reuse deadline it replaces, so "no progress"
+//!   is judged against them even if the entry is evicted meanwhile.
+//! - **Deliveries.** A settled load whose live token some caller has yet to
+//!   take keeps its key's record until every caller has taken it, so an
+//!   expiry seen late counts once as a failure of that generation. Running
+//!   and delivering loads together stay under `2 × max_in_flight`.
+//! - **Backoff.** An open window is never evicted, so no exchange for its key
+//!   (`fresh` or conditional included) reaches the resolver inside it,
+//!   however many other keys fail. At most `max_backoffs` windows are open:
+//!   each new load reserves one, with the delivering loads. Failure counts of
+//!   closed windows live in an LRU of `max_backoffs`; losing one only
+//!   restarts that key's growth.
+//!
+//! A new load that does not fit is refused with `ServiceUnavailable`; a
+//! background refresh that does not fit waits for a later hit while the
+//! entry serves. An expired delivery always retires its own generation,
+//! stored or set aside, whatever settled since.
 //!
 //! Zero `max_ttl` bypasses caching and forces `fresh` for conditional calls.
 //! HMAC failure or a nil subject or tenant yields `Internal`. Loads exceeding
@@ -63,20 +87,23 @@
 //!   cancelled initiator would cancel the exchange for every waiter. Each load
 //!   runs in its own task instead.
 //! - **Late failures.** A delivery can expire after publication and still be
-//!   counted once as a failure; pending deliveries hold capacity until taken
+//!   counted once as a failure; the load keeps its key's record until its
+//!   callers have taken the delivery
 //!   (`an_expired_delivery_backs_off_only_its_own_generation`).
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use lru::LruCache;
 use tokio::sync::watch;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::PlatformSecurityContext;
 use toolkit_security::crypto::mac::HmacSha256;
 
 use super::{
-    Clock, Deadline, Now, expired, expiry_at, expiry_since, load_ended, lock_or_reset,
+    Clock, Deadline, Now, expired, expiry_at, expiry_since, load_ended, lock_or_reset, overloaded,
     spawn_in_caller_context,
 };
 use crate::contract::AuthNResolverApi;
@@ -93,6 +120,10 @@ type Outcome = Result<ClientCredentialsOutcome, CanonicalError>;
 
 /// SHA-256 of an access token, for comparisons only. Never printed.
 type TokenDigest = TokenSha256;
+
+/// A caller's handle on a load's delivery. Holding it keeps a tracked
+/// delivery (and its key's load record) until the caller is done with it.
+type Waiter = watch::Receiver<Option<Delivery>>;
 
 /// Bound on the steps of one call (joins that end in a recheck).
 const MAX_ROUNDS: usize = 4;
@@ -121,6 +152,10 @@ impl Kind {
     const fn is_conditional(self) -> bool {
         matches!(self, Self::Conditional(_))
     }
+
+    const fn raises_floor(self) -> bool {
+        matches!(self, Self::Forced | Self::Conditional(_))
+    }
 }
 
 #[derive(Clone)]
@@ -131,6 +166,28 @@ struct Delivery {
     reuse: Option<Deadline>,
     /// The credential's `expires_at` on both clocks, captured at publication.
     expiry: Option<Deadline>,
+    /// For a delivery that can still expire: holds its key's record and a
+    /// delivering place until the last copy (the channel's and every
+    /// caller's) is dropped.
+    hold: Option<Arc<Hold>>,
+}
+
+/// Releases a tracked delivery when the last copy of it is dropped: at once,
+/// in the caller that drops it, never waiting for the load's task to run.
+/// Created only after the state lock is released, so it is never dropped
+/// under it.
+struct Hold {
+    shared: Weak<Shared>,
+    key: Key,
+    id: u64,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.upgrade() {
+            release(&shared, &self.key, self.id);
+        }
+    }
 }
 
 struct Entry {
@@ -147,6 +204,18 @@ struct Entry {
     not_before: Option<tokio::time::Instant>,
 }
 
+impl Entry {
+    /// Reuse or the credential has ended at `now`, on either clock.
+    fn ended(&self, now: Now) -> bool {
+        !self.reuse.is_live(now) || expired(self.expiry, now)
+    }
+
+    /// Past the refresh point and outside a no-progress delay.
+    fn refresh_due(&self, now: Now) -> bool {
+        !self.refresh_at.is_live(now) && self.not_before.is_none_or(|at| now.monotonic >= at)
+    }
+}
+
 #[derive(Clone)]
 enum Last {
     Rejected(Rejection),
@@ -157,82 +226,57 @@ enum Last {
     Failed,
 }
 
+/// A key's open backoff window. Never evicted: it closes only when its
+/// window ends (then its failure count moves to the history LRU) or a
+/// success clears it.
 struct Backoff {
     /// The end of the window, on the monotonic clock only: a wall-clock jump
     /// cannot end it early.
     retry_at: tokio::time::Instant,
     last: Last,
+    /// Consecutive failed loads, for the backoff length.
+    failures: u32,
+    /// Unique within the cache: orders windows that end together.
+    stamp: u64,
+}
+
+/// What a background refresh replaces: the entry's token and reuse deadline
+/// at launch. Kept with the load, so "no progress" is judged against them
+/// even if the entry is evicted meanwhile.
+#[derive(Clone, Copy)]
+struct Basis {
+    token: Option<TokenDigest>,
+    reuse: Deadline,
 }
 
 struct Flight {
     id: u64,
     kind: Kind,
-    delivery: watch::Receiver<Option<Delivery>>,
-    /// Held by each of its waiters until it has taken its delivery.
-    ticket: Arc<()>,
+    delivery: Waiter,
+    /// Background loads only.
+    basis: Option<Basis>,
 }
 
-impl Flight {
-    fn waiter(&self) -> Waiter {
-        Waiter {
-            delivery: self.delivery.clone(),
-            _ticket: Arc::clone(&self.ticket),
-        }
-    }
-}
-
-/// A caller's handle on a load: its delivery, and its ticket.
-struct Waiter {
-    delivery: watch::Receiver<Option<Delivery>>,
-    _ticket: Arc<()>,
-}
-
-/// Keep the key and its capacity unit until waiters take delivery.
-/// An expired delivery can then use that unit for backoff.
-struct Pending {
-    id: u64,
-    ticket: Arc<()>,
-}
-
-impl Pending {
-    fn outstanding(&self) -> bool {
-        Arc::strong_count(&self.ticket) > 1
-    }
-}
-
+/// The running loads of one key, and what they need to coordinate. Dropped
+/// once no load runs and no tracked delivery waits, so the map holds at
+/// most `2 × max_in_flight` keys.
 #[derive(Default)]
-struct Slot {
-    entry: Option<Entry>,
-    /// The entry a forced or conditional load took out of service.
-    set_aside: Option<Entry>,
-    backoff: Option<Backoff>,
+struct Loads {
     /// Every running load, superseded ones included.
     flights: Vec<Flight>,
-    /// Settled loads with waiters yet to take a delivery that can expire.
-    pending: Vec<Pending>,
-    /// Consecutive failed loads, for the backoff length.
-    failures: u32,
+    /// Settled loads whose tracked delivery some caller has yet to take.
+    pending: usize,
+    /// The entry a forced or conditional load took out of service.
+    set_aside: Option<Entry>,
     /// The generation floor: the latest forced or conditional load launched,
     /// or the latest load that settled this key, whichever is newer. Older
-    /// loads are stale: they neither update the slot nor take new callers.
+    /// loads are stale: they neither update the key nor take new callers.
     floor: u64,
     /// The load whose expired delivery was already counted as a failure.
     failed_delivery: u64,
 }
 
-impl Slot {
-    fn live_entry(&self, now: Now) -> Option<&Entry> {
-        self.entry
-            .as_ref()
-            .filter(|entry| entry.reuse.is_live(now) && !expired(entry.expiry, now))
-    }
-
-    fn in_backoff(&self, now: Now) -> Option<&Backoff> {
-        self.backoff
-            .as_ref()
-            .filter(|backoff| now.monotonic < backoff.retry_at)
-    }
-
+impl Loads {
     /// The newest running load a new caller may join: never one below the
     /// generation floor.
     fn joinable(&self, matches: impl Fn(Kind) -> bool) -> Option<&Flight> {
@@ -242,57 +286,165 @@ impl Slot {
             .find(|flight| flight.id >= self.floor && matches(flight.kind))
     }
 
-    /// Count entries (including set-aside), loads, backoffs and pending
-    /// deliveries. A delivery shares a unit with its own stored entry.
-    fn units(&self, now: Now) -> usize {
-        let entry = self.live_entry(now).map(|entry| entry.id);
-        let set_aside = self
-            .set_aside
-            .as_ref()
-            .is_some_and(|entry| entry.reuse.is_live(now) && !expired(entry.expiry, now));
-        let pending = self
-            .pending
-            .iter()
-            .filter(|pending| pending.outstanding() && Some(pending.id) != entry)
-            .count();
-        usize::from(entry.is_some())
-            + usize::from(set_aside)
-            + self.flights.len()
-            + pending
-            + usize::from(self.in_backoff(now).is_some())
-    }
-
-    /// Retire expired entries and elapsed backoffs permanently so a clock
-    /// rollback cannot revive them.
-    fn retire_ended(&mut self, now: Now) {
-        let ended = |entry: &Entry| !entry.reuse.is_live(now) || expired(entry.expiry, now);
-        if self.entry.as_ref().is_some_and(ended) {
-            self.entry = None;
-        }
-        if self.set_aside.as_ref().is_some_and(ended) {
-            self.set_aside = None;
-        }
-        if self.in_backoff(now).is_none() {
-            self.backoff = None;
-        }
-    }
-
-    /// Take the entry out of service for a forced or conditional load.
-    fn set_entry_aside(&mut self) {
-        if let Some(entry) = self.entry.take() {
-            self.set_aside = Some(entry);
-        }
-    }
-
-    /// Nothing left that the cache must remember.
-    fn is_idle(&self, now: Now) -> bool {
-        self.units(now) == 0
+    fn is_idle(&self) -> bool {
+        self.flights.is_empty() && self.pending == 0
     }
 }
 
-#[derive(Default)]
+/// Ready tokens and retry state, each bounded on its own.
+struct Stores {
+    /// Ready tokens: an LRU of `max_entries`.
+    entries: LruCache<Key, Entry>,
+    /// Open backoff windows: at most `max_backoffs`, never evicted.
+    active: HashMap<Key, Backoff>,
+    /// The open windows by end, to close them in order without a sweep.
+    ends: BTreeMap<(tokio::time::Instant, u64), Key>,
+    /// Failure counts of closed windows: an LRU of `max_backoffs`. Losing
+    /// one only restarts that key's backoff growth.
+    history: LruCache<Key, u32>,
+    next_stamp: u64,
+}
+
+impl Stores {
+    fn new(max_entries: NonZeroUsize, max_backoffs: NonZeroUsize) -> Self {
+        Self {
+            entries: LruCache::sparse(max_entries),
+            active: HashMap::new(),
+            ends: BTreeMap::new(),
+            history: LruCache::sparse(max_backoffs),
+            next_stamp: 0,
+        }
+    }
+
+    /// Close the key's own window if it has ended, and the oldest window if
+    /// it has: a fixed number of `O(log n)` map operations per call, never a
+    /// sweep. Windows that ended together close one per call; until then
+    /// admission counts them, which only refuses early.
+    fn close_ended(&mut self, key: &Key, now: Now) {
+        if let Some(backoff) = self.active.get(key)
+            && now.monotonic >= backoff.retry_at
+        {
+            let end = (backoff.retry_at, backoff.stamp);
+            self.ends.remove(&end);
+            self.close(key.clone());
+        }
+        if let Some(entry) = self.ends.first_entry()
+            && entry.key().0 <= now.monotonic
+        {
+            let oldest = entry.remove();
+            self.close(oldest);
+        }
+    }
+
+    /// Move a window's failure count to the history.
+    fn close(&mut self, key: Key) {
+        if let Some(backoff) = self.active.remove(&key) {
+            self.history.put(key, backoff.failures);
+        }
+    }
+
+    /// Drop the key's entry once it has ended, so a clock rollback cannot
+    /// revive it.
+    fn retire_ended(&mut self, key: &Key, now: Now) {
+        if self.entries.peek(key).is_some_and(|entry| entry.ended(now)) {
+            self.entries.pop(key);
+        }
+    }
+
+    /// The key's live entry, marked as recently used.
+    fn live_entry(&mut self, key: &Key, now: Now) -> Option<&Entry> {
+        self.retire_ended(key, now);
+        self.entries.get(key)
+    }
+
+    /// The key's backoff while its window is open.
+    fn in_backoff(&self, key: &Key, now: Now) -> Option<&Backoff> {
+        self.active
+            .get(key)
+            .filter(|backoff| now.monotonic < backoff.retry_at)
+    }
+
+    /// Remove the key's retry state after a success.
+    fn clear_backoff(&mut self, key: &Key) {
+        if let Some(backoff) = self.active.remove(key) {
+            self.ends.remove(&(backoff.retry_at, backoff.stamp));
+        }
+        self.history.pop(key);
+    }
+
+    /// Start (or extend) the backoff after a failed load. [`Last::Unavailable`]
+    /// (an outage, or any error of a background refresh) keeps a live entry
+    /// serving and puts back `set_aside`; other failures drop the entry.
+    /// Admission reserved room for the window.
+    fn back_off(
+        &mut self,
+        key: &Key,
+        set_aside: Option<Entry>,
+        last: Last,
+        shared: &Shared,
+        now: Now,
+    ) {
+        let settings = &shared.settings;
+        // An entry that ended during the load stays ended: never kept, so a
+        // wall-clock rewind cannot revive it.
+        self.retire_ended(key, now);
+        let set_aside = set_aside.filter(|entry| !entry.ended(now));
+        if matches!(last, Last::Unavailable) {
+            if let Some(entry) = set_aside
+                && !self.entries.contains(key)
+            {
+                self.entries.put(key.clone(), entry);
+            }
+        } else {
+            self.entries.pop(key);
+        }
+        let previous = match self.active.remove(key) {
+            Some(backoff) => {
+                self.ends.remove(&(backoff.retry_at, backoff.stamp));
+                backoff.failures
+            }
+            None => self.history.pop(key).unwrap_or(0),
+        };
+        let failures = previous.saturating_add(1);
+        // In nanoseconds, wide enough for any valid min/max ratio.
+        let factor = 1_u128
+            .checked_shl(failures.saturating_sub(1))
+            .unwrap_or(u128::MAX);
+        let min = settings.min_backoff.as_nanos();
+        let max = settings.max_backoff.as_nanos();
+        let delay = min.saturating_mul(factor).min(max);
+        // Jitter even the first retry to spread simultaneous failures. Sample
+        // from [upper / 2, upper], bounded below by `min_backoff` even at the cap.
+        let upper = delay.saturating_mul(2).min(max);
+        let lower = (upper >> 1).max(min).min(upper);
+        let lower = Duration::from_nanos(u64::try_from(lower).unwrap_or(u64::MAX));
+        let upper = Duration::from_nanos(u64::try_from(upper).unwrap_or(u64::MAX));
+        let jittered = lower + upper.saturating_sub(lower).mul_f64(shared.clock.jitter());
+        let retry_at = now.monotonic + jittered;
+        self.next_stamp += 1;
+        let stamp = self.next_stamp;
+        self.ends.insert((retry_at, stamp), key.clone());
+        self.active.insert(
+            key.clone(),
+            Backoff {
+                retry_at,
+                last,
+                failures,
+                stamp,
+            },
+        );
+    }
+}
+
 struct State {
-    slots: HashMap<Key, Slot>,
+    stores: Stores,
+    /// Keys with a running load or a tracked delivery.
+    loads: HashMap<Key, Loads>,
+    /// Loads that have not settled, at most `max_in_flight`.
+    running: usize,
+    /// Settled loads whose tracked delivery callers have yet to take. With
+    /// `running`, at most `2 × max_in_flight`.
+    pending: usize,
     /// The last load id handed out; never reset, so ids stay unique.
     next_id: u64,
     /// Loads up to this id started before the last poison recovery: they
@@ -301,12 +453,54 @@ struct State {
 }
 
 impl State {
+    fn new(max_entries: NonZeroUsize, max_backoffs: NonZeroUsize) -> Self {
+        Self {
+            stores: Stores::new(max_entries, max_backoffs),
+            loads: HashMap::new(),
+            running: 0,
+            pending: 0,
+            next_id: 0,
+            recovered_through: 0,
+        }
+    }
+
     /// The state after a poison recovery, fencing every load started before.
     fn recovered(&self) -> Self {
         Self {
             next_id: self.next_id,
             recovered_through: self.next_id,
-            ..Self::default()
+            ..Self::new(self.stores.entries.cap(), self.stores.history.cap())
+        }
+    }
+
+    fn joinable(&self, key: &Key, matches: impl Fn(Kind) -> bool) -> Option<&Flight> {
+        self.loads.get(key)?.joinable(matches)
+    }
+
+    /// Whether a new load fits. It needs a running place; with the settled
+    /// loads still delivering, a place among `2 × max_in_flight`, so its own
+    /// delivery can always be tracked; and a reserved backoff window, so its
+    /// failure (or its delivery's late expiry) can always be recorded
+    /// without shortening another key's window. Constant work.
+    fn admission(&self, settings: &S2sCacheSettings) -> Result<(), CanonicalError> {
+        let loads = self.running + self.pending;
+        if self.running >= settings.max_in_flight
+            || loads >= settings.max_in_flight.saturating_mul(2)
+        {
+            return Err(overloaded());
+        }
+        if self.stores.active.len() + loads >= settings.max_backoffs {
+            return Err(CanonicalError::service_unavailable()
+                .with_detail("the AuthN client is at its S2S backoff limit")
+                .create());
+        }
+        Ok(())
+    }
+
+    /// Drop the key's load record once nothing holds it.
+    fn forget_if_idle(&mut self, key: &Key) {
+        if self.loads.get(key).is_some_and(Loads::is_idle) {
+            self.loads.remove(key);
         }
     }
 }
@@ -358,6 +552,8 @@ struct Launch {
     waiter: Waiter,
 }
 
+/// Settles a load when its task ends, also by panic or runtime shutdown:
+/// the callers get an error, the running place is released.
 struct FlightGuard {
     shared: Arc<Shared>,
     key: Key,
@@ -367,9 +563,10 @@ struct FlightGuard {
 }
 
 impl FlightGuard {
-    fn complete(mut self, started: Now, outcome: Outcome) {
+    /// Record the outcome and hand it to the waiters.
+    fn publish(&mut self, started: Option<Now>, outcome: Outcome) {
         self.done = true;
-        let delivery = settle(&self.shared, &self.key, self.id, Some(started), outcome);
+        let delivery = settle(&self.shared, &self.key, self.id, started, outcome, &self.tx);
         self.tx.send_replace(Some(delivery));
     }
 }
@@ -377,8 +574,7 @@ impl FlightGuard {
 impl Drop for FlightGuard {
     fn drop(&mut self) {
         if !self.done {
-            let delivery = settle(&self.shared, &self.key, self.id, None, Err(load_ended()));
-            self.tx.send_replace(Some(delivery));
+            self.publish(None, Err(load_ended()));
         }
     }
 }
@@ -402,12 +598,15 @@ impl S2sCache {
                 })
                 .ok()
         };
+        // `validate` keeps both within `1..=100_000`.
+        let max_entries = NonZeroUsize::new(settings.max_entries).unwrap_or(NonZeroUsize::MIN);
+        let max_backoffs = NonZeroUsize::new(settings.max_backoffs).unwrap_or(NonZeroUsize::MIN);
         Self {
             shared: Arc::new(Shared {
                 api,
                 settings,
                 clock,
-                state: Mutex::new(State::default()),
+                state: Mutex::new(State::new(max_entries, max_backoffs)),
             }),
             mac,
         }
@@ -471,8 +670,8 @@ impl S2sCache {
                     (waiter, Recheck::No)
                 }
             };
-            // The ticket is held until this round ends, past `fail_delivery`.
-            let Ok(ready) = delivery.delivery.wait_for(Option::is_some).await else {
+            // The waiter is held until this round ends, past `fail_delivery`.
+            let Ok(ready) = delivery.wait_for(Option::is_some).await else {
                 return Err(load_ended());
             };
             if recheck == Recheck::Step {
@@ -481,11 +680,13 @@ impl S2sCache {
                 drop(ready);
                 continue;
             }
+            // `_hold` keeps a tracked delivery's record past `fail_delivery`.
             let Some(Delivery {
                 id,
                 outcome,
                 reuse,
                 expiry,
+                hold: _hold,
             }) = ready.clone()
             else {
                 return Err(load_ended());
@@ -520,6 +721,8 @@ impl S2sCache {
             .create())
     }
 
+    /// One decision under the lock. Only this key's running loads are
+    /// searched. Closing retry windows takes O(log n) time.
     fn step(
         &self,
         key: &Key,
@@ -528,134 +731,147 @@ impl S2sCache {
         must_issue: bool,
     ) -> Step {
         let shared = &self.shared;
-        let mut state = shared.lock();
+        let mut guard = shared.lock();
+        let state = &mut *guard;
         let now = shared.clock.now();
-        let max_entries = shared.settings.max_entries;
-        forget_idle(&mut state, key, max_entries, now);
-        let slot = state.slots.entry(key.clone()).or_default();
+        let settings = &shared.settings;
         // An end observed now is final for every decision below.
-        slot.retire_ended(now);
+        state.stores.close_ended(key, now);
+        state.stores.retire_ended(key, now);
+        if let Some(loads) = state.loads.get_mut(key)
+            && loads
+                .set_aside
+                .as_ref()
+                .is_some_and(|entry| entry.ended(now))
+        {
+            loads.set_aside = None;
+        }
 
         match kind {
             Kind::Ordinary | Kind::Background => {
                 // A live entry inside a backoff window implies an outage or a
                 // failed background refresh: every other failure drops it.
-                if let Some(entry) = slot.live_entry(now) {
-                    let hit = hit(entry, now);
+                if let Some((hit, due)) = state
+                    .stores
+                    .live_entry(key, now)
+                    .map(|entry| (hit(entry, now), entry.refresh_due(now)))
+                {
                     // At most one refresh: a running load is joinable until
-                    // it settles or a newer load supersedes it.
-                    let refresh = slot.in_backoff(now).is_none()
-                        && !entry.refresh_at.is_live(now)
-                        && entry.not_before.is_none_or(|at| now.monotonic >= at)
-                        && slot.joinable(|_| true).is_none();
-                    // A refresh that does not fit waits: the entry still serves.
-                    if !refresh || used_units(&mut state, now) >= max_entries {
+                    // it settles or a newer load supersedes it. A refresh
+                    // that does not fit the load limits waits: the entry
+                    // still serves.
+                    let refresh = due
+                        && state.stores.in_backoff(key, now).is_none()
+                        && state.joinable(key, |_| true).is_none()
+                        && state.admission(settings).is_ok();
+                    if !refresh {
                         return Step::Done(hit);
                     }
-                    let launch = launch(&mut state, shared, key, Kind::Background, req);
+                    let launch = launch(state, shared, key, Kind::Background, req);
                     return Step::Refresh(hit, launch);
                 }
-                if let Some(backoff) = slot.in_backoff(now) {
+                if let Some(backoff) = state.stores.in_backoff(key, now) {
                     return Step::Done(last_outcome(backoff, now));
                 }
-                if let Some(flight) = slot.joinable(|kind| !kind.is_conditional()) {
-                    return Step::Wait(flight.waiter(), Recheck::No);
+                if let Some(flight) = state.joinable(key, |kind| !kind.is_conditional()) {
+                    return Step::Wait(flight.delivery.clone(), Recheck::No);
                 }
                 // Wait and recheck. A newer plain load could fetch the old token
                 // and overwrite the replacement.
-                if let Some(flight) = slot.joinable(Kind::is_conditional) {
-                    return Step::Wait(flight.waiter(), Recheck::Step);
+                if let Some(flight) = state.joinable(key, Kind::is_conditional) {
+                    return Step::Wait(flight.delivery.clone(), Recheck::Step);
                 }
             }
             Kind::Forced => {
-                if let Some(backoff) = slot.in_backoff(now) {
+                if let Some(backoff) = state.stores.in_backoff(key, now) {
                     return Step::Done(last_outcome(backoff, now));
                 }
-                slot.set_entry_aside();
-                if let Some(flight) = slot.joinable(|kind| kind == Kind::Forced) {
-                    return Step::Wait(flight.waiter(), Recheck::No);
+                if let Some(flight) = state.joinable(key, |kind| kind == Kind::Forced) {
+                    return Step::Wait(flight.delivery.clone(), Recheck::No);
                 }
             }
             Kind::Conditional(rejected) => {
-                if let Some(backoff) = slot.in_backoff(now) {
+                if let Some(backoff) = state.stores.in_backoff(key, now) {
                     return Step::Done(last_outcome(backoff, now));
                 }
-                if let Some(entry) = slot
-                    .live_entry(now)
+                if let Some(entry) = state
+                    .stores
+                    .live_entry(key, now)
                     .filter(|entry| entry.token.is_some_and(|token| token != rejected))
                 {
                     return Step::Done(hit(entry, now));
                 }
-                if let Some(flight) = slot.joinable(|kind| kind == Kind::Conditional(rejected)) {
-                    return Step::Wait(flight.waiter(), Recheck::No);
+                if let Some(flight) =
+                    state.joinable(key, |kind| kind == Kind::Conditional(rejected))
+                {
+                    return Step::Wait(flight.delivery.clone(), Recheck::No);
                 }
                 if !must_issue {
-                    let plain = slot
-                        .joinable(|kind| kind == Kind::Forced)
-                        .or_else(|| slot.joinable(Kind::is_plain));
+                    let plain = state
+                        .joinable(key, |kind| kind == Kind::Forced)
+                        .or_else(|| state.joinable(key, Kind::is_plain));
                     if let Some(flight) = plain {
-                        return Step::Wait(flight.waiter(), Recheck::Compare);
+                        return Step::Wait(flight.delivery.clone(), Recheck::Compare);
                     }
                 }
-                if let Some(flight) = slot.joinable(Kind::is_conditional) {
-                    return Step::Wait(flight.waiter(), Recheck::Step);
+                if let Some(flight) = state.joinable(key, Kind::is_conditional) {
+                    return Step::Wait(flight.delivery.clone(), Recheck::Step);
                 }
-                slot.set_entry_aside();
             }
         }
-        // Every new load is one more unit; joining a load is free. At capacity
-        // this key's set-aside entry (live after the sweep) gives its unit up.
-        // An exact count: setting an entry aside can briefly exceed the cap
-        // (its parked delivery no longer shares its unit).
-        let mut used = used_units(&mut state, now);
-        if used >= max_entries
-            && let Some(slot) = state.slots.get_mut(key)
-            && slot.set_aside.take().is_some()
-        {
-            used -= 1;
+        // Joining a load is free; a new one needs room (`State::admission`).
+        // The token store never refuses: it evicts.
+        if let Err(refused) = state.admission(settings) {
+            return Step::Done(Err(refused));
         }
-        if used >= max_entries {
-            return Step::Done(Err(CanonicalError::service_unavailable()
-                .with_detail("the AuthN client is at its S2S capacity")
-                .create()));
-        }
-        Step::Launch(launch(&mut state, shared, key, kind, req))
+        Step::Launch(launch(state, shared, key, kind, req))
     }
 
-    /// Count expired delivery once for the latest settled load. The waiter's
-    /// ticket reserves the key and the unit needed for backoff.
+    /// Retire the generation `id` of an expired delivery, and count the
+    /// expiry once as a failure if it is still the latest settled load. The
+    /// waiter still holds the delivery, so its load keeps the key's record
+    /// (and its generation floor) until this returns.
     fn fail_delivery(&self, key: &Key, id: u64) {
         let shared = &self.shared;
-        let mut state = shared.lock();
+        let mut guard = shared.lock();
+        let state = &mut *guard;
         let now = shared.clock.now();
         if id <= state.recovered_through {
             return;
         }
-        let Some(slot) = state.slots.get_mut(key) else {
+        // The expired token never serves again, stored or held as a forced
+        // or conditional load's fallback, whatever settled since: a wall
+        // rewind cannot revive it.
+        if state
+            .stores
+            .entries
+            .peek(key)
+            .is_some_and(|entry| entry.id == id)
+        {
+            state.stores.entries.pop(key);
+        }
+        let Some(loads) = state.loads.get_mut(key) else {
             return;
         };
+        if loads.set_aside.as_ref().is_some_and(|entry| entry.id == id) {
+            loads.set_aside = None;
+        }
         // A delivery implies its load settled: it is at the floor only with no
         // newer settlement and no newer forced or conditional launch since
-        // (ordinary and background launches do not advance the floor).
-        if slot.floor != id || slot.failed_delivery == id {
+        // (ordinary and background launches do not advance the floor). A
+        // newer generation's backoff is left alone.
+        if loads.floor != id || loads.failed_delivery == id {
             return;
         }
-        slot.failed_delivery = id;
-        slot.pending.retain(|pending| pending.id != id);
-        if slot.entry.as_ref().is_some_and(|entry| entry.id == id) {
-            slot.entry = None;
-        }
-        // The pending unit just freed makes room; the check keeps the hard cap.
-        if used_units(&mut state, now) >= shared.settings.max_entries {
-            return;
-        }
-        if let Some(slot) = state.slots.get_mut(key) {
-            back_off(slot, Last::Unavailable, shared, now);
-        }
+        loads.failed_delivery = id;
+        state
+            .stores
+            .back_off(key, None, Last::Unavailable, shared, now);
     }
 }
 
-/// Reserve a load of `kind` for `key` (whose slot exists).
+/// Reserve a load of `kind` for `key`. A forced or conditional load raises
+/// the generation floor and sets the entry aside.
 fn launch(
     state: &mut State,
     shared: &Arc<Shared>,
@@ -665,33 +881,42 @@ fn launch(
 ) -> Launch {
     state.next_id += 1;
     let id = state.next_id;
-    let (tx, delivery) = watch::channel(None);
-    let flight = Flight {
+    state.running += 1;
+    let (tx, waiter) = watch::channel(None);
+    // Replace the token the entry holds: a plugin that already holds a
+    // newer one returns it, otherwise one replacement is issued.
+    let basis = match kind {
+        Kind::Background => state.stores.entries.peek(key).map(|entry| Basis {
+            token: entry.token,
+            reuse: entry.reuse,
+        }),
+        Kind::Ordinary | Kind::Forced | Kind::Conditional(_) => None,
+    };
+    let set_aside = if kind.raises_floor() {
+        state.stores.entries.pop(key)
+    } else {
+        None
+    };
+    let loads = state.loads.entry(key.clone()).or_default();
+    if kind.raises_floor() {
+        loads.floor = id;
+    }
+    if set_aside.is_some() {
+        loads.set_aside = set_aside;
+    }
+    loads.flights.push(Flight {
         id,
         kind,
-        delivery,
-        ticket: Arc::new(()),
-    };
-    let waiter = flight.waiter();
-    if let Some(slot) = state.slots.get_mut(key) {
-        if matches!(kind, Kind::Forced | Kind::Conditional(_)) {
-            slot.floor = id;
-        }
-        slot.flights.push(flight);
-    }
+        delivery: waiter.clone(),
+        basis,
+    });
     let mut request =
         ClientCredentialsRequest::new(req.client_id.clone(), req.client_secret.clone())
             .with_scopes(req.scopes.clone())
-            .with_fresh(matches!(kind, Kind::Forced | Kind::Conditional(_)));
+            .with_fresh(kind.raises_floor());
     request.replace_if_token_sha256 = match kind {
         Kind::Conditional(rejected) => Some(rejected),
-        // Replace the token the entry holds: a plugin that already holds a
-        // newer one returns it, otherwise one replacement is issued.
-        Kind::Background => state
-            .slots
-            .get(key)
-            .and_then(|slot| slot.entry.as_ref())
-            .and_then(|entry| entry.token),
+        Kind::Background => basis.and_then(|basis| basis.token),
         Kind::Ordinary | Kind::Forced => None,
     };
     Launch {
@@ -707,27 +932,17 @@ fn launch(
     }
 }
 
-/// The units in use, in one sweep that retires expired state first so freed
-/// units stay free.
-fn used_units(state: &mut State, now: Now) -> usize {
-    state
-        .slots
-        .values_mut()
-        .map(|slot| {
-            slot.retire_ended(now);
-            slot.units(now)
-        })
-        .sum()
-}
-
-/// Keep idle keys' failure history and generation until the map exceeds
-/// the budget. Always retain `key`.
-fn forget_idle(state: &mut State, key: &Key, max_entries: usize, now: Now) {
-    if state.slots.len() > max_entries {
-        state
-            .slots
-            .retain(|other, slot| other == key || !slot.is_idle(now));
+/// Release a tracked delivery once every copy of it is gone.
+fn release(shared: &Shared, key: &Key, id: u64) {
+    let mut state = shared.lock();
+    if id <= state.recovered_through {
+        return;
     }
+    state.pending = state.pending.saturating_sub(1);
+    if let Some(loads) = state.loads.get_mut(key) {
+        loads.pending = loads.pending.saturating_sub(1);
+    }
+    state.forget_if_idle(key);
 }
 
 /// One call to the resolver, bounded by `acquisition_timeout`; an unusable
@@ -746,11 +961,12 @@ async fn bounded(shared: &Shared, request: ClientCredentialsRequest) -> Outcome 
         .and_then(usable_issuance)
 }
 
-async fn load(guard: FlightGuard, request: ClientCredentialsRequest) {
+/// Run one load and publish it.
+async fn load(mut guard: FlightGuard, request: ClientCredentialsRequest) {
     let shared = Arc::clone(&guard.shared);
     let started = shared.clock.now();
     let outcome = bounded(&shared, request).await;
-    guard.complete(started, outcome);
+    guard.publish(Some(started), outcome);
 }
 
 /// A failed background refresh, logged once the state lock is released.
@@ -792,9 +1008,25 @@ impl RefreshFailed {
     }
 }
 
-/// Record a finished load and release it.
-fn settle(shared: &Shared, key: &Key, id: u64, started: Option<Now>, outcome: Outcome) -> Delivery {
-    let (delivery, failed) = record(shared, key, id, started, outcome);
+/// Record a finished load and release its running place.
+fn settle(
+    shared: &Arc<Shared>,
+    key: &Key,
+    id: u64,
+    started: Option<Now>,
+    outcome: Outcome,
+    tx: &watch::Sender<Option<Delivery>>,
+) -> Delivery {
+    let (mut delivery, tracked, failed) = record(shared, key, id, started, outcome, tx);
+    // Created only once the lock is released: a `Hold` dropped while the
+    // lock is held (by a panic unwinding through `record`) would lock again.
+    if tracked {
+        delivery.hold = Some(Arc::new(Hold {
+            shared: Arc::downgrade(shared),
+            key: key.clone(),
+            id,
+        }));
+    }
     if let Some(failed) = failed {
         failed.log();
     }
@@ -803,14 +1035,16 @@ fn settle(shared: &Shared, key: &Key, id: u64, started: Option<Now>, outcome: Ou
 
 /// [`settle`] under the state lock.
 fn record(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     key: &Key,
     id: u64,
     started: Option<Now>,
     outcome: Outcome,
-) -> (Delivery, Option<RefreshFailed>) {
+    tx: &watch::Sender<Option<Delivery>>,
+) -> (Delivery, bool, Option<RefreshFailed>) {
     let settings = &shared.settings;
-    let mut state = shared.lock();
+    let mut guard = shared.lock();
+    let state = &mut *guard;
     let now = shared.clock.now();
     let expiry = match &outcome {
         Ok(ClientCredentialsOutcome::Issued(result)) => {
@@ -834,62 +1068,81 @@ fn record(
         outcome,
         reuse,
         expiry,
+        hold: None,
     };
     if id <= state.recovered_through {
-        return (delivery(outcome), None);
+        return (delivery(outcome), false, None);
     }
-    let Some(slot) = state.slots.get_mut(key) else {
-        return (delivery(outcome), None);
+    state.running = state.running.saturating_sub(1);
+    let Some(loads) = state.loads.get_mut(key) else {
+        return (delivery(outcome), false, None);
     };
-    slot.pending.retain(Pending::outstanding);
-    let mut kind = None;
-    if let Some(at) = slot.flights.iter().position(|flight| flight.id == id) {
-        let flight = slot.flights.remove(at);
-        kind = Some(flight.kind);
-        // Only a delivery that is still a live issuance can expire later.
-        if expiry.is_some() && matches!(outcome, Ok(ClientCredentialsOutcome::Issued(_))) {
-            slot.pending.push(Pending {
-                id,
-                ticket: flight.ticket,
-            });
-        }
+    let (kind, basis) = loads
+        .flights
+        .iter()
+        .position(|flight| flight.id == id)
+        .map(|at| loads.flights.remove(at))
+        .map_or((None, None), |flight| (Some(flight.kind), flight.basis));
+    // Only a delivery that is still a live issuance can expire later; track
+    // it while a caller (not the flight record, just dropped) still waits.
+    // Admission kept a place for it.
+    let tracked = expiry.is_some()
+        && matches!(outcome, Ok(ClientCredentialsOutcome::Issued(_)))
+        && tx.receiver_count() > 0;
+    if tracked {
+        loads.pending += 1;
+        state.pending += 1;
     }
     let mut failed = RefreshFailed::of(kind, &outcome);
-    if id < slot.floor {
+    if id < loads.floor {
         if let Some(failed) = failed.as_mut() {
             failed.superseded = true;
-            failed.retained = slot.live_entry(now).is_some();
+            // `peek`: a stale outcome must not reorder the token LRU.
+            failed.retained = state
+                .stores
+                .entries
+                .peek(key)
+                .is_some_and(|entry| !entry.ended(now));
         }
-        return (delivery(outcome), failed);
+        state.forget_if_idle(key);
+        return (delivery(outcome), tracked, failed);
     }
-    slot.floor = id;
+    loads.floor = id;
     let background = kind == Some(Kind::Background);
     let failure = match &outcome {
         Ok(ClientCredentialsOutcome::Issued(result)) => {
-            slot.backoff = None;
-            slot.failures = 0;
-            slot.set_aside = None;
+            state.stores.clear_backoff(key);
+            loads.set_aside = None;
             let token = digest_of(result);
-            // A background load without progress (see the module docs).
-            let stalled = kind == Some(Kind::Background)
-                && slot.entry.as_ref().is_some_and(|old| {
+            // A background load without progress (see the module docs),
+            // judged against the entry it was launched to replace.
+            let stalled = background
+                && basis.is_some_and(|old| {
                     old.token == token
                         || reuse
                             .is_none_or(|reuse| reuse.remaining(now) <= old.reuse.remaining(now))
                 });
-            slot.entry = reuse.filter(|reuse| reuse.is_live(now)).map(|reuse| {
-                let lifetime = reuse.remaining(now);
-                let point = 0.7 + 0.1 * shared.clock.jitter();
-                Entry {
-                    id,
-                    result: result.clone(),
-                    token,
-                    reuse,
-                    expiry,
-                    refresh_at: Deadline::after(now, lifetime.mul_f64(point)),
-                    not_before: stalled.then(|| now.monotonic + settings.min_backoff),
+            match reuse.filter(|reuse| reuse.is_live(now)) {
+                Some(reuse) => {
+                    let lifetime = reuse.remaining(now);
+                    let point = 0.7 + 0.1 * shared.clock.jitter();
+                    state.stores.entries.put(
+                        key.clone(),
+                        Entry {
+                            id,
+                            result: result.clone(),
+                            token,
+                            reuse,
+                            expiry,
+                            refresh_at: Deadline::after(now, lifetime.mul_f64(point)),
+                            not_before: stalled.then(|| now.monotonic + settings.min_backoff),
+                        },
+                    );
                 }
-            });
+                None => {
+                    state.stores.entries.pop(key);
+                }
+            }
             None
         }
         Ok(ClientCredentialsOutcome::Rejected(rejection)) => {
@@ -904,49 +1157,14 @@ fn record(
         Err(_) => Some(Last::Failed),
     };
     if let Some(last) = failure {
-        back_off(slot, last, shared, now);
+        let set_aside = loads.set_aside.take();
+        state.stores.back_off(key, set_aside, last, shared, now);
     }
     if let Some(failed) = failed.as_mut() {
-        failed.retained = slot.entry.is_some();
+        failed.retained = state.stores.entries.contains(key);
     }
-    (delivery(outcome), failed)
-}
-
-/// Start (or extend) the backoff after a failed load. [`Last::Unavailable`]
-/// (an outage, or any error of a background refresh) keeps a live entry
-/// serving and puts back one that was set aside; other failures drop it.
-fn back_off(slot: &mut Slot, last: Last, shared: &Shared, now: Now) {
-    let settings = &shared.settings;
-    // An entry that ended during the load stays ended: never kept, so a
-    // wall-clock rewind cannot revive it.
-    slot.retire_ended(now);
-    let set_aside = slot.set_aside.take();
-    if matches!(last, Last::Unavailable) {
-        if slot.entry.is_none() {
-            slot.entry = set_aside;
-        }
-    } else {
-        slot.entry = None;
-    }
-    slot.failures = slot.failures.saturating_add(1);
-    // In nanoseconds, wide enough for any valid min/max ratio.
-    let factor = 1_u128
-        .checked_shl(slot.failures.saturating_sub(1))
-        .unwrap_or(u128::MAX);
-    let min = settings.min_backoff.as_nanos();
-    let max = settings.max_backoff.as_nanos();
-    let delay = min.saturating_mul(factor).min(max);
-    // Jitter even the first retry to spread simultaneous failures. Sample
-    // from [upper / 2, upper], bounded below by `min_backoff` even at the cap.
-    let upper = delay.saturating_mul(2).min(max);
-    let lower = (upper >> 1).max(min).min(upper);
-    let lower = Duration::from_nanos(u64::try_from(lower).unwrap_or(u64::MAX));
-    let upper = Duration::from_nanos(u64::try_from(upper).unwrap_or(u64::MAX));
-    let jittered = lower + upper.saturating_sub(lower).mul_f64(shared.clock.jitter());
-    slot.backoff = Some(Backoff {
-        retry_at: now.monotonic + jittered,
-        last,
-    });
+    state.forget_if_idle(key);
+    (delivery(outcome), tracked, failed)
 }
 
 /// How long a success may be reused: `min(started + MaxAge, started +

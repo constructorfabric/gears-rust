@@ -104,7 +104,7 @@ impl IdpResponse {
 
 /// [`HttpClient`] plus the request timeout. toolkit-http applies that timeout
 /// only until the response headers arrive; here one deadline, set when the
-/// request is sent, covers the headers and [`read_json`](Self::read_json).
+/// request is sent, covers both receiving the headers and reading the JSON body.
 ///
 /// Token POSTs go through a second client built with
 /// [`no_redirects`](HttpClientBuilder::no_redirects): a `3xx` from the token

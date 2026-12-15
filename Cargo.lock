@@ -3920,6 +3920,7 @@ dependencies = [
  "hyper-util",
  "inventory",
  "jsonwebtoken",
+ "lru",
  "opentelemetry",
  "opentelemetry_sdk",
  "rcgen",

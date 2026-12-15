@@ -290,10 +290,10 @@ Documentation **MUST** explain that fresh validation can use cached keys and can
 
 - [ ] `p1` - **ID**: `cpt-cf-authn-resolver-fr-s2s-refresh`
 
-Except at capacity (§6.1), the caching client **MUST** start background renewal on the first eligible ordinary
-call past the refresh point and keep serving the token to ordinary callers while it remains reusable, including
-when the renewal fails with an error rather than a rejection. At capacity, renewal can be deferred and a forced or conditional exchange can
-consume the space needed to retain a fallback token.
+Except at the S2S exchange limits (§6.1), the caching client **MUST** start background renewal on the first eligible
+ordinary call past the refresh point and keep serving the token to ordinary callers while it remains reusable, including
+when the renewal fails with an error rather than a rejection. At those limits renewal can be deferred. A full token
+store **MUST NOT** by itself defer renewal or discard the fallback token of a running fresh or replacement exchange.
 
 A consumer **MUST** be able to request replacement of a particular token. With shared issuance, callers on one
 replica replacing the same token for the same credentials and scopes **MUST** share the replacement while it remains
@@ -376,9 +376,12 @@ debug output, traces, error responses or test diagnostics.
 When reuse is enabled, the system **MUST** bound memory and concurrent work per remote consumer. Concurrent
 identical requests eligible for reuse **MUST** share a call.
 
-- **Threshold**: Default limits per consuming gear are 10 000 stored authentications, 256 concurrent validations
-  and 1024 S2S units across tokens, exchanges, pending deliveries and retry records. At capacity, serve eligible
-  hits, skip storage or defer renewal where possible. Refuse work that would exceed a limit as "unavailable".
+- **Threshold**: Default limits per consuming gear are 10 000 stored authentications, 256 concurrent validations,
+  1024 stored S2S tokens and 256 concurrent S2S exchanges. Active S2S retry delays and reservations for possible
+  failures share a separate limit of 1024. Continue serving eligible hits at capacity. When either result cache
+  is full, inserting a new reusable result evicts the least recently used entry. Never evict an active retry
+  delay. If a new call would exceed a concurrency or retry limit, defer background renewal or return
+  `ServiceUnavailable` for a caller that needs a new validation or exchange.
 - **Rationale**: A flood of distinct or invalid tokens must not exhaust a consumer or stampede the resolver.
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation for how this is realized
 

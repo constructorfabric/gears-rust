@@ -117,16 +117,22 @@ shared call for the others.
 | `cache.inbound.max_entries` | `10000` stored results | 1–100 000 |
 | `cache.inbound.max_in_flight` | `256` concurrent calls; beyond, `ServiceUnavailable` | 1–4096 |
 | `cache.s2s.max_ttl` | `1h` (`0` disables the cache) | ≤ 24h |
-| `cache.s2s.max_entries` | `1024` units: stored tokens, running calls, backoff records, and expiring deliveries still awaited | 1–100 000 |
+| `cache.s2s.max_entries` | `1024` stored tokens; a new one evicts the least recently used | 1–100 000 |
+| `cache.s2s.max_in_flight` | `256` exchanges not yet settled; beyond, `ServiceUnavailable` (a background refresh waits) | 1–4096 |
+| `cache.s2s.max_backoffs` | `1024` active retry delays and reservations for possible failures | 1–100 000 |
 | `cache.s2s.safety_margin` | `30s` | ≤ 24h |
 | `cache.s2s.min_backoff` / `max_backoff` | `1s` / `60s` | min non-zero; min ≤ max ≤ 24h |
 | `cache.s2s.acquisition_timeout` | `30s` | non-zero, ≤ 24h |
 
-`validate()` names the offending field. A full inbound store evicts its least recently used
-result (rejections are never stored); only `max_in_flight` refuses. The S2S budget refuses a call
-that needs a new unit once every unit is taken; a live stored token is still served, but its
-background refresh waits for a free unit, and a `fresh` or replacement call gives up its unit,
-so an outage on that call leaves nothing to fall back to.
+`validate()` names the offending field. Both caches evict the least recently used result when
+inserting a new one at capacity. Rejections never enter the result caches.
+
+Each new S2S exchange reserves a place under `max_backoffs` so that a failure cannot displace
+another key's active retry delay. If the token can expire, the reservation lasts until the last
+waiter takes the result or cancels. Running exchanges and these pending deliveries together
+cannot exceed `2 × max_in_flight`. When no place is available, a new exchange returns
+`ServiceUnavailable` and a background refresh waits for a later hit. Eligible hits and callers
+joining an existing exchange still proceed.
 
 ### Transport security
 

@@ -18,7 +18,10 @@ fn the_defaults_are_the_documented_ones() {
     assert_eq!(inbound.max_ttl, Duration::from_secs(300));
     assert_eq!((inbound.max_entries, inbound.max_in_flight), (10_000, 256));
     assert_eq!(s2s.max_ttl, Duration::from_secs(3600));
-    assert_eq!(s2s.max_entries, 1024);
+    assert_eq!(
+        (s2s.max_entries, s2s.max_in_flight, s2s.max_backoffs),
+        (1024, 256, 1024)
+    );
     assert_eq!(s2s.safety_margin, Duration::from_secs(30));
     assert_eq!(
         (s2s.min_backoff, s2s.max_backoff),
@@ -94,6 +97,14 @@ fn validation_names_the_invalid_option() {
             "cache.s2s.max_entries",
         ),
         (
+            json!({ "cache": { "s2s": { "max_in_flight": 0 } } }),
+            "cache.s2s.max_in_flight",
+        ),
+        (
+            json!({ "cache": { "s2s": { "max_backoffs": 0 } } }),
+            "cache.s2s.max_backoffs",
+        ),
+        (
             json!({ "cache": { "s2s": { "safety_margin": "2d" } } }),
             "cache.s2s.safety_margin",
         ),
@@ -133,6 +144,8 @@ fn every_bound_is_inclusive() {
         ("inbound", "max_entries", 100_000),
         ("s2s", "max_entries", 100_000),
         ("inbound", "max_in_flight", 4096),
+        ("s2s", "max_in_flight", 4096),
+        ("s2s", "max_backoffs", 100_000),
     ];
     let mut cases = Vec::new();
     for (cache, key) in durations {

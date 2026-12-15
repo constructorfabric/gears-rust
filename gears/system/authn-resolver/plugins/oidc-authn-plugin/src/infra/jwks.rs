@@ -71,9 +71,10 @@ pub struct JwksFetcherDeps {
 
 /// JWKS cache and fetcher backed by [`OidcDiscovery`] and optional host-scoped breakers.
 ///
-/// Thread-safe via [`DashMap`]. Each issuer is cached separately with a configurable
-/// TTL and a bounded entry count. On unknown `kid`, a force-refresh is performed
-/// (with cooldown rate-limiting) before declaring the key missing.
+/// Thread-safe. Each issuer's key set is cached separately with a configurable
+/// TTL and a bounded entry count, evicting the least recently used issuer at
+/// capacity. On unknown `kid`, a force-refresh is performed (with cooldown
+/// rate-limiting) before declaring the key missing.
 pub struct JwksFetcher {
     cache: TtlCache<CachedJwks>,
     discovery: Arc<OidcDiscovery>,
@@ -112,7 +113,7 @@ impl JwksFetcher {
         } = config;
 
         Self {
-            cache: TtlCache::new(ttl, max_entries),
+            cache: TtlCache::new("JWKS", ttl, max_entries),
             discovery: deps.discovery,
             client: deps.client,
             circuit_breakers: None,
@@ -267,13 +268,12 @@ impl JwksFetcher {
 
         let jwks = Arc::new(jwks);
 
-        self.cache.insert_with_eviction(
+        self.cache.insert(
             issuer,
             CachedJwks {
                 key_set: Arc::clone(&jwks),
                 fetched_at: Instant::now(),
             },
-            "JWKS",
         );
         self.record_entry_count();
 

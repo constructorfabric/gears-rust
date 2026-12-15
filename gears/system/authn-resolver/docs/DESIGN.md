@@ -77,7 +77,7 @@ bearer and `503` when a required validation cannot reach the resolver.
 |--------|-------------|--------------|-----------------|----------------------|
 | `cpt-cf-authn-resolver-nfr-fail-closed` | A failure never becomes success, anonymity or "bad token" | Resolver service, REST clients, bearer adapter | Error normalisation at two boundaries; a nil subject or tenant in a success is `Internal`; an unknown outcome is `Internal`; the consumer sees an unreachable resolver as `ServiceUnavailable` and its own expired deadline as `DeadlineExceeded`, and the bearer adapter maps both to "unavailable" | Boundary tests per error category; remote e2e with a stopped resolver |
 | `cpt-cf-authn-resolver-nfr-secret-hygiene` | Tokens, secrets, digests and cache keys never reach diagnostics | All components | Secret types with redacted `Debug`; errors rebuilt from category only; parse errors without input echo; hashed and keyed cache keys | Tests search a synthetic secret in Problems, `Debug`, spans, logs and mock messages |
-| `cpt-cf-authn-resolver-nfr-bounded-resources` | Bounded memory and load under a token flood | SDK cache | Entry and in-flight limits, single-flight per key, S2S unit budget, jittered backoff | Unit tests on controlled time |
+| `cpt-cf-authn-resolver-nfr-bounded-resources` | Bounded memory and load under a token flood | SDK cache | LRU entry stores, in-flight limits, single-flight per key, pinned S2S retry delays, jittered backoff | Unit tests on controlled time |
 | `cpt-cf-authn-resolver-nfr-issuance-economy` | About one IdP issuance per key and refresh cycle per replica with shared S2S issuance | SDK cache, OIDC plugin | The SDK sends the token digest. The OIDC cache coordinates replacement per credential and scope set. | Deterministic remote tests counting resolver calls and IdP requests separately |
 | `cpt-cf-authn-resolver-nfr-compatibility` | Stable wire and type evolution | SDK models | `#[non_exhaustive]` types with constructors; unknown wire values degrade safely | Golden JSON |
 | `cpt-cf-authn-resolver-nfr-transport-security` | Credentials in transit are protected | REST clients, deployment | TLS or a trusted mesh on the AuthN hop; `require_tls` refuses a plaintext endpoint before the body is sent | Remote test with `require_tls: true` |
@@ -603,7 +603,7 @@ Remote fits many hosts behind the same vendor integration. S2S issuance is coord
 
 Each `consumes` binding to a directory-resolved client has independent inbound and S2S caches.
 The following `AuthNClientOptions` defaults apply to generated clients. For manual clients, durations are at most
-24 h, entry limits are 1–100 000 and `max_in_flight` is 1–4096. Backoff and acquisition timeout must be
+24 h, entry and backoff limits are 1–100 000 and `max_in_flight` is 1–4096. Backoff and acquisition timeout must be
 positive, with `min_backoff` at most `max_backoff` (see [SDK options](../authn-resolver-sdk/README.md#options)).
 
 | Setting | Default | Meaning |
@@ -611,7 +611,8 @@ positive, with `min_backoff` at most `max_backoff` (see [SDK options](../authn-r
 | `cache.inbound.max_ttl` | 300 s | Ceiling of the reuse window; `0` turns the inbound cache off |
 | `cache.inbound.max_entries` / `max_in_flight` | 10 000 / 256 | Stored results / concurrent loads |
 | `cache.s2s.max_ttl` | 1 h | Ceiling of the reuse window; `0` turns the S2S cache off |
-| `cache.s2s.max_entries` | 1024 | Shared budget for entries, loads, pending deliveries and retry records |
+| `cache.s2s.max_entries` / `max_in_flight` | 1024 / 256 | Stored tokens (LRU) / exchanges not yet settled |
+| `cache.s2s.max_backoffs` | 1024 | Open retry delays (never evicted); also remembered failure counts (LRU) |
 | `cache.s2s.safety_margin` | 30 s | Subtracted from the token's `expires_at` |
 | `cache.s2s.min_backoff` / `max_backoff` | 1 s / 60 s | Backoff window after an error or a rejection |
 | `cache.s2s.acquisition_timeout` | 30 s | Bound of one load |
@@ -663,10 +664,23 @@ load running for others. A late response cannot overwrite a newer result.
 
 **Limits.** At the inbound storage limit a new result evicts the least recently used entry, so the work done
 under the cache lock stays bounded. Rejections and errors are never stored, so a flood of invalid tokens
-evicts nothing. At the load limit a new load returns `ServiceUnavailable`. Each S2S entry (including one set aside), running load, pending
-delivery and backoff record costs a unit. A delivery shares a unit with its own stored entry. A full budget
-preserves ordinary hits, defers background refresh and rejects new work requiring a unit. A forced or conditional
-load can reclaim its set-aside entry's unit, losing that fallback on an outage.
+evicts nothing. At the load limit a new load returns `ServiceUnavailable`.
+
+The SDK checks three S2S limits without scanning all keys.
+
+- `max_entries` bounds ready tokens. Inserting a new token at capacity evicts the least recently used token.
+  A forced or conditional exchange holds its fallback token outside the LRU. A background refresh retains
+  the original digest and reuse deadline so it can detect a lack of progress even after eviction.
+- `max_in_flight` bounds running exchanges, including superseded ones. If a delivered token can expire, the SDK
+  tracks its generation until the last waiter takes the result or cancels. A late expiry retires that generation
+  and counts as a failure only once if it is still current. Running exchanges and tracked deliveries together
+  cannot exceed `2 × max_in_flight`.
+- `max_backoffs` bounds active retry delays and reservations for running exchanges and tracked deliveries.
+  Each new exchange reserves room for a possible failure. Active delays are never evicted. A separate LRU
+  remembers failure counts for up to `max_backoffs` keys after their delays end. Eviction resets the count.
+
+At the exchange or retry limit the SDK returns `ServiceUnavailable` for new exchanges and defers background
+refresh until a later hit. Eligible hits and callers joining a running exchange need no new reservation.
 
 **Switches and timeouts.** Setting `max_ttl = 0` disables the selected SDK cache, including call sharing,
 its capacity limits and any background renewal or backoff. A conditional exchange still sends its digest with
@@ -775,7 +789,7 @@ immediately. A miss behind a conditional recovery waits (section 4.1).
   replacement by digest for the same credentials and scopes. Only the original ordinary caller could receive
   the first token after a confirmed temporary IdP outage and a final expiry check. A generic
   `ServiceUnavailable` or `DeadlineExceeded` cannot establish that cause. Before implementation, resolve
-  PRD §13 and define how this exchange counts against the client's budget and backoff.
+  PRD §13 and define how this exchange counts against the client's S2S limits and backoff.
 - **Production bearer enforcement.** The service and SDK reject an empty issued token but accept an absent
   one for the static development plugin. Verify that every supported production exchange returns a bearer on
   success. The v1 types alone cannot enforce this. A caller that needs a bearer must stop if it is missing.

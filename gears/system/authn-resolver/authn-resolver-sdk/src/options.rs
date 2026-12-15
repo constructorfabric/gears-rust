@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 /// Upper bound on every entry and in-flight limit.
 const MAX_ENTRIES: usize = 100_000;
-/// Upper bound on the inbound load limit.
+/// Upper bound on the inbound and S2S load limits.
 const MAX_IN_FLIGHT: usize = 4096;
 /// Upper bound on every duration.
 const MAX_DURATION: Duration = Duration::from_hours(24);
@@ -74,9 +74,20 @@ pub struct S2sCacheSettings {
     /// Freshness ceiling; `0` = do not cache. Default 1h.
     #[serde(with = "humantime_serde")]
     pub max_ttl: Duration,
-    /// Stored entries, in-flight loads and backoff records together,
-    /// `1..=100_000`. Default 1024.
+    /// Stored tokens, `1..=100_000`; storing one more evicts the least
+    /// recently used. Default 1024.
     pub max_entries: usize,
+    /// Exchanges that have not settled, `1..=4096`; a new one past it is
+    /// refused with `ServiceUnavailable` and a background refresh waits.
+    /// Settled exchanges whose result callers have yet to take count beside
+    /// them, up to twice this in all. Default 256.
+    pub max_in_flight: usize,
+    /// Keys in a backoff window, `1..=100_000`. An open window is never
+    /// evicted: each new exchange reserves one, so past this new exchanges
+    /// are refused with `ServiceUnavailable` until windows close. Also the
+    /// number of closed windows whose failure count is remembered (LRU).
+    /// Default 1024.
+    pub max_backoffs: usize,
     /// Margin before expiry. Default 30s.
     #[serde(with = "humantime_serde")]
     pub safety_margin: Duration,
@@ -97,6 +108,8 @@ impl Default for S2sCacheSettings {
         Self {
             max_ttl: Duration::from_hours(1),
             max_entries: 1024,
+            max_in_flight: 256,
+            max_backoffs: 1024,
             safety_margin: Duration::from_secs(30),
             min_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(60),
@@ -142,6 +155,12 @@ impl AuthNClientOptions {
         }
         if !(1..=MAX_ENTRIES).contains(&s2s.max_entries) {
             return Err(invalid("cache.s2s.max_entries", "between 1 and 100000"));
+        }
+        if !(1..=MAX_IN_FLIGHT).contains(&s2s.max_in_flight) {
+            return Err(invalid("cache.s2s.max_in_flight", "between 1 and 4096"));
+        }
+        if !(1..=MAX_ENTRIES).contains(&s2s.max_backoffs) {
+            return Err(invalid("cache.s2s.max_backoffs", "between 1 and 100000"));
         }
         if s2s.safety_margin > MAX_DURATION {
             return Err(invalid("cache.s2s.safety_margin", "at most 24h"));

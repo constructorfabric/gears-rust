@@ -479,7 +479,7 @@ Does not validate tokens. Does not manage token lifecycle. Does not perform intr
 | `discovery_cache.ttl` | duration | `1h` | Discovery configuration cache TTL |
 | `discovery_cache.max_entries` | integer | `10` | Max cached discovery configurations, keyed by resolved discovery base URL. On capacity overflow, evict the least-recently-used (`LRU`) entry. |
 | `jwks_cache.ttl` | duration | `1h` | JWKS cache TTL for fresh entries |
-| `jwks_cache.stale_ttl` | duration | `24h` | Maximum staleness window for JWKS entries when the IdP is unreachable. After this duration, stale JWKS entries are evicted and authenticate requests that require fresh JWKS fail with `ServiceUnavailable`; S2S exchanges that require a fresh IdP call also fail with `ServiceUnavailable`. Set to `0` to disable stale-while-revalidate (fail immediately on expired JWKS). Known defect: the fallback is also taken after a failed trust check, such as a discovery `issuer` that differs from the token `iss` (#6438). |
+| `jwks_cache.stale_ttl` | duration | `24h` | Maximum age since fetch for a fallback key set if refresh fails. Older keys cannot serve requests, even if they remain in the cache. Set to `0` to disable fallback to stale keys. Known defect: the fallback is also taken after a failed trust check, such as a discovery `issuer` that differs from the token `iss` (#6438). |
 | `jwks_cache.max_entries` | integer | `10` | Max cached JWKS entries. On capacity overflow, evict the least-recently-used (`LRU`) entry. |
 | `jwks_cache.refresh_on_unknown_kid` | boolean | `true` | Refresh JWKS when `kid` not found |
 | `jwks_cache.refresh_min_interval` | duration | `30s` | Minimum interval between forced JWKS refreshes per issuer. Prevents DoS via unknown `kid` flood. Single in-flight refresh per issuer; concurrent requests wait for the in-flight result. |
@@ -532,7 +532,7 @@ Does not manage client credentials (rotation, provisioning). Does not perform us
 **Call kinds** (read from the request; [resolver DESIGN §4.2](../../../docs/DESIGN.md#42-rules-for-plugins)):
 
 - **plain** (`fresh = false`, no `replace_if_token_sha256`): served from any live stored entry. There is no refresh point: renewal ahead of expiry is the SDK's background refresh, which sends the digest of the token it holds. A miss starts (or joins) one shared issuance.
-- **conditional** (`replace_if_token_sha256` set: an SDK background refresh, or compare-and-refresh after a downstream `401`): under the per-key lock, after lookup by the full credential key, a live entry whose token digest differs is returned (its own deadline and policy); an equal digest or no live entry issues one replacement, shared by concurrent requests for the key. The digest takes precedence over `fresh`.
+- **conditional** (`replace_if_token_sha256` set: an SDK background refresh, or compare-and-refresh after a downstream `401`): under the S2S cache lock, after lookup by the full credential key, a live entry whose token digest differs is returned (its own deadline and policy); an equal digest or no live entry issues one replacement, shared by concurrent requests for the key. The digest takes precedence over `fresh`.
 - **forced** (`fresh = true`): never served from the entry; concurrent forced callers share one issuance and its outcome, including a failure.
 
 A failed issuance never substitutes the old token: an error (the IdP did not answer, or answered with something unusable) is returned to every caller of that issuance and the entry stays; a `Rejected` removes exactly the entry the issuance would have replaced, never a newer one. The plugin does not hold back repeated attempts: the token-endpoint circuit breaker counts only an unreachable IdP (a transport failure, a dropped response body, `429` or `5xx`), so an HTTP success carrying an unusable token, or a `4xx` refusal, does not trip it (the plugin returns the error); repeated calls are spaced by the caller, such as the SDK's backoff in an out-of-process consumer.
@@ -1018,21 +1018,21 @@ Not applicable — this plugin uses **in-memory caches only**. No persistent dat
 
 | Cache | Key | Value | TTL | Max Entries | Purpose |
 |-------|-----|-------|-----|-------------|---------|
-| JWKS Cache | issuer URL | JWKS key set | fresh: 1h, stale: 24h | 10 | Cached signing keys for JWT validation. Stale entries served when IdP unreachable; entries past `stale_ttl` are evicted; capacity overflow uses `LRU`. |
+| JWKS Cache | issuer URL | JWKS key set | fresh: 1h, stale: 24h | 10 | Cached signing keys for JWT validation. Fallback after a failed refresh is limited to `stale_ttl` since fetch. Capacity overflow uses `LRU`. |
 | Discovery Cache | resolved discovery base URL | OIDC configuration | 1h | 10 | Cached OIDC discovery endpoints. Capacity overflow uses `LRU`. |
 | S2S Token Cache | `client_id + scopes + SHA-256(client_secret)` | validated `ClientCredentialsResult` | min(`token_cache.ttl` (default 300s), OAuth `expires_in`, JWT `exp`); no refresh point, a plain call gets any live entry | 100 | Issued and validated S2S results (service identity + access token), shared by every consumer of this resolver. A hit returns the result without re-validation. Storing a token evicts the least recently used other entry; an issuance in flight takes no space. |
 
 **Cache invariants**:
 - All caches support concurrent access (thread-safe)
 - JWKS Cache supports forced refresh on unknown `kid` (key rotation handling)
-- JWKS Cache serves stale entries (up to `stale_ttl`) when the IdP is unreachable; entries are evicted after `stale_ttl` expires
+- The JWKS cache keeps stale entries for fallback. Entries older than `stale_ttl` stay in memory until replaced or evicted, but a lookup cannot return them or promote them in the LRU.
 - The S2S Token Cache stores the validated `ClientCredentialsResult`; a hit is a direct return with no re-validation. An issued token that is unusable or already expired counts as a failed issuance and is never stored
 - Reuse is bounded by the JWT `exp` even when the OAuth `expires_in` is longer, so no expired token is served
 - The key is `(client_id, scopes, SHA-256(client_secret))`: scopes as the validated, normalized `ScopeSet`; the secret only as its digest, never stored or printed
-- A plain call is served from any live entry; `fresh` is never served from the entry; a conditional call compares token digests under the per-key lock. A failed issuance never hands out the old token: an error keeps the entry and is returned, a rejection removes exactly the entry it would replace
+- A plain call is served from any live entry; `fresh` is never served from the entry; a conditional call compares token digests while holding the S2S cache lock. A failed issuance never hands out the old token: an error keeps the entry and is returned, a rejection removes exactly the entry it would replace
 - The plugin's cache answers every consumer of the resolver; each out-of-process consumer also keeps its own SDK cache (see the SDK README), so a token travels consumer → resolver → token endpoint only when neither cache can answer
 - No raw tokens or raw secrets are used as cache keys
-- All bounded in-memory caches use least-recently-used (`LRU`) eviction when `max_entries` is reached; TTL / `stale_ttl` expiry rules apply independently
+- All three caches use `lru::LruCache`. At capacity, inserting a new key evicts the least recently used entry. Only successful reads and writes update recency. Each cache holds its own lock for lookup and update, releasing it before network calls.
 - Single-flight pattern: concurrent cache misses for the same full cache key coalesce into a single IdP token request to prevent thundering herd
 
 **Runtime issuer configuration changes**:
@@ -1191,7 +1191,7 @@ Retryable failures (discovery and JWKS GETs): failures to connect (DNS, refused,
 
 **Timeout**: `http_client.request_timeout` (default `5s`) is applied per attempt to every outbound IdP HTTP call. A retried call receives a fresh `request_timeout` on each attempt.
 
-**Interaction with caches**: When a host's breaker is open, JWT validation continues to work using cached JWKS (served as stale entries up to `jwks_cache.stale_ttl`, default 24h) for issuers served by that host. S2S exchange with cached results also continues. Only operations requiring a fresh IdP call to that host (JWKS refresh, new S2S token acquisition) are affected. After `stale_ttl` expires, stale JWKS entries are evicted and authenticate requests fail with `ServiceUnavailable`; S2S exchanges that require a new token also fail with `ServiceUnavailable` until the IdP recovers. Calls to other hosts (e.g. another trusted issuer on a different host) continue unaffected.
+**Interaction with caches**: When a host's breaker is open, JWT validation continues to work using cached JWKS (served as stale entries up to `jwks_cache.stale_ttl`, default 24h) for issuers served by that host. S2S exchange with cached results also continues. Only operations requiring a fresh IdP call to that host (JWKS refresh, new S2S token acquisition) are affected. Once the keys exceed `stale_ttl`, authentication requests that require the unavailable endpoint fail with `ServiceUnavailable`. S2S exchanges that need a new token also fail with `ServiceUnavailable` until the IdP recovers. Calls to other hosts (e.g. another trusted issuer on a different host) continue unaffected.
 
 #### S2S Error Handling
 

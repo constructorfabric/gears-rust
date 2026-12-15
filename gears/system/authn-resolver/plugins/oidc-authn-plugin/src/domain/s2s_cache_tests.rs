@@ -428,10 +428,7 @@ async fn a_late_rejection_never_removes_a_newer_entry() {
     // by t2: it must leave t2 alone.
     let replaced = {
         let state = cache.inner.lock();
-        state
-            .slots
-            .get(&key)
-            .and_then(|slot| slot.entry.as_ref().map(|entry| entry.seq))
+        state.tokens.peek(&key).map(|entry| entry.seq)
     };
     call(&cache, &request().with_fresh(true), &loader)
         .await
@@ -608,11 +605,7 @@ async fn concurrent_distinct_keys_never_leave_more_than_max_entries() {
 
     let stored = {
         let state = cache.inner.lock();
-        state
-            .slots
-            .values()
-            .filter(|slot| slot.entry.is_some())
-            .count()
+        state.tokens.len()
     };
     assert_eq!(stored, 1);
 }
@@ -744,9 +737,8 @@ async fn a_delayed_plain_waiter_never_falls_back_to_another_entry() {
     let mut published = {
         let state = cache.inner.lock();
         state
-            .slots
+            .flights
             .get(&key)
-            .and_then(|slot| slot.flight.as_ref())
             .map(|flight| flight.outcome.clone())
             .expect("a running issuance")
     };
@@ -835,4 +827,153 @@ async fn a_lookup_reads_the_clocks_under_the_lock() {
         vec![true],
         "a hit reads the wall clock once, with the lock held"
     );
+}
+
+/// Regression: with time frozen, recency once tied and eviction picked an
+/// arbitrary entry. A hit (plain, or conditional on another digest) and a
+/// stored token make the key most recently used; a forced miss does not
+/// until its token is stored. The model below predicts every issuance.
+#[tokio::test(start_paused = true)]
+async fn lru_order_is_exact_while_time_is_frozen() {
+    for capacity in [1, 3, 7] {
+        let cache = S2sTokenCache::new(HOUR, capacity);
+        let mut order = Vec::<u64>::new();
+        let mut seed = 100_u64;
+        for step in 0..300 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let id = (seed >> 32) % 13;
+            let name = format!("svc-{id}");
+            let mut call_request = ClientCredentialsRequest::new(name.clone(), "secret");
+            let conditional = step % 4 == 0;
+            let forced = step % 9 == 0;
+            if conditional {
+                call_request = call_request.replacing(&SecretString::from("obsolete".to_owned()));
+            }
+            if forced {
+                call_request = call_request.with_fresh(true);
+            }
+            // The digest takes precedence over `fresh`.
+            let hit = order.contains(&id) && (conditional || !forced);
+            let loader = Loader::new(vec![Ok(issued(&name, HOUR))]);
+            let outcome = call(&cache, &call_request, &loader).await.unwrap();
+            assert!(
+                token(&outcome) == name,
+                "the credential is the expected one"
+            );
+            assert_eq!(
+                loader.runs(),
+                usize::from(!hit),
+                "step {step}, capacity {capacity}, key {id}, order {order:?}"
+            );
+            order.retain(|stored| *stored != id);
+            order.push(id);
+            if order.len() > capacity {
+                order.remove(0);
+            }
+        }
+    }
+}
+
+/// A forced or conditional call whose replacement fails is a miss: it does
+/// not make the entry recently used, so the next new key evicts it.
+#[tokio::test(start_paused = true)]
+async fn a_failed_replacement_never_makes_the_entry_recently_used() {
+    for failed in [request().with_fresh(true), replacing("a")] {
+        let cache = S2sTokenCache::new(HOUR, 2);
+        let (a, b) = (request(), ClientCredentialsRequest::new("other", "secret"));
+        let c = ClientCredentialsRequest::new("third", "secret");
+        let loader = Loader::new(vec![
+            Ok(issued("a", HOUR)),
+            Ok(issued("b", HOUR)),
+            Err(unavailable()),
+            Ok(issued("c", HOUR)),
+            Ok(issued("a2", HOUR)),
+        ]);
+        call(&cache, &a, &loader).await.unwrap();
+        call(&cache, &b, &loader).await.unwrap();
+        assert!(call(&cache, &failed, &loader).await.is_err());
+        call(&cache, &c, &loader).await.unwrap();
+
+        assert!(
+            token(&call(&cache, &b, &loader).await.unwrap()) == "b",
+            "the credential is the expected one"
+        );
+        assert_eq!(loader.runs(), 4, "B is still stored");
+        assert!(
+            token(&call(&cache, &a, &loader).await.unwrap()) == "a2",
+            "A was evicted"
+        );
+    }
+}
+
+/// Evicting a key's token while its issuance runs leaves the issuance and
+/// its waiters alone: they all get its outcome, and a rejection removes
+/// nothing else.
+#[tokio::test(start_paused = true)]
+async fn an_eviction_never_drops_a_running_issuance() {
+    for rejected in [false, true] {
+        let cache = S2sTokenCache::new(HOUR, 1);
+        let other = ClientCredentialsRequest::new("other", "secret");
+        call(
+            &cache,
+            &request(),
+            &Loader::new(vec![Ok(issued("old", HOUR))]),
+        )
+        .await
+        .unwrap();
+        let held = Loader::held(vec![if rejected {
+            Ok(Loaded::Rejected(RejectionReason::InvalidClient))
+        } else {
+            Ok(issued("new", HOUR))
+        }]);
+        let conditional = replacing("old");
+        let mut leader = Box::pin(call(&cache, &conditional, &held));
+        assert!(
+            tokio::time::timeout(Duration::ZERO, &mut leader)
+                .await
+                .is_err()
+        );
+
+        // Another key's token evicts "old" while the issuance runs.
+        call(
+            &cache,
+            &other,
+            &Loader::new(vec![Ok(issued("other", HOUR))]),
+        )
+        .await
+        .unwrap();
+        let unused = Loader::new(vec![]);
+        let (plain_request, forced_request) = (request(), request().with_fresh(true));
+        let mut plain = Box::pin(call(&cache, &plain_request, &unused));
+        let mut forced = Box::pin(call(&cache, &forced_request, &unused));
+        assert!(
+            tokio::time::timeout(Duration::ZERO, &mut plain)
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::ZERO, &mut forced)
+                .await
+                .is_err()
+        );
+        drop(leader);
+        held.release();
+
+        for outcome in [plain.await.unwrap(), forced.await.unwrap()] {
+            if rejected {
+                assert!(matches!(outcome, ClientCredentialsOutcome::Rejected(_)));
+            } else {
+                assert!(
+                    token(&outcome) == "new",
+                    "the credential is the expected one"
+                );
+            }
+        }
+        assert_eq!(held.runs(), 1);
+        let stored = if rejected { &other } else { &plain_request };
+        call(&cache, stored, &unused).await.unwrap();
+        assert_eq!(unused.runs(), 0, "served from the entry");
+        let flights = cache.inner.lock().flights.len();
+        assert_eq!(flights, 0, "no issuance is left behind");
+    }
 }

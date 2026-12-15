@@ -1,168 +1,111 @@
-//! Bounded TTL cache backed by [`DashMap`].
+//! Bounded TTL cache backed by [`lru::LruCache`].
 //!
-//! Provides time-based expiry and least-recently-used eviction when at capacity.
-//! Used by both the JWKS cache and OIDC Discovery cache to avoid duplicating
-//! the insert-with-eviction logic.
+//! Provides time-based expiry and least-recently-used eviction at capacity.
+//! Used by both the JWKS cache and the OIDC Discovery cache.
 
+use std::num::NonZeroUsize;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
+use lru::LruCache;
 
-/// Cache entries must expose their fetch timestamp for TTL and eviction ordering.
+/// Cache entries expose their fetch timestamp for TTL expiry.
 pub trait Timestamped {
     /// When this entry was fetched from the upstream source.
     fn fetched_at(&self) -> Instant;
-
-    /// Optional per-entry TTL override. When `Some`, `get_fresh` uses this
-    /// instead of the cache-level TTL — allows entries whose upstream
-    /// `expires_in` is shorter than the global cache TTL to expire earlier.
-    fn effective_ttl(&self) -> Option<Duration> {
-        None
-    }
-}
-
-#[derive(Debug, Clone)]
-struct CacheSlot<V> {
-    value: V,
-    last_accessed: Instant,
 }
 
 /// Bounded in-memory cache with TTL expiry and least-recently-used eviction.
 ///
-/// Thread-safe via [`DashMap`]. Entries are keyed by `String` (typically an
-/// issuer URL). When inserting a **new** key at capacity, the least-recently-used
-/// entry is evicted. Re-inserting an existing key (refresh)
-/// does not trigger eviction.
+/// Entries are keyed by `String` (typically an issuer URL) and kept in an
+/// [`LruCache`] under a short `std` lock: no `.await` and no I/O while it is
+/// held. Storing a **new** key at capacity evicts the least recently used
+/// entry; storing an existing key (refresh) replaces it. A read that returns
+/// an entry makes it the most recently used; a miss, including an entry too
+/// old for the read, leaves the order alone.
 pub struct TtlCache<V> {
-    inner: DashMap<String, CacheSlot<V>>,
+    inner: Mutex<LruCache<String, V>>,
     ttl: Duration,
-    max_entries: usize,
+    max_entries: NonZeroUsize,
+    /// Names the cache in the eviction warning (e.g. `"JWKS"`).
+    label: &'static str,
 }
 
 impl<V> std::fmt::Debug for TtlCache<V> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TtlCache")
-            .field("entries", &self.inner.len())
+            .field("label", &self.label)
+            .field("entries", &self.lock().len())
             .field("ttl", &self.ttl)
             .field("max_entries", &self.max_entries)
-            .finish()
+            .finish_non_exhaustive()
+    }
+}
+
+impl<V> TtlCache<V> {
+    fn lock(&self) -> MutexGuard<'_, LruCache<String, V>> {
+        // Every critical section is a single lookup, promotion, push or pop,
+        // so a panic inside one cannot leave the cache inconsistent.
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl<V: Timestamped + Clone> TtlCache<V> {
-    /// Create a new cache with the given TTL and maximum entry count.
+    /// Create a new cache named `label`, with the given TTL and maximum
+    /// entry count.
     ///
     /// `max_entries` is clamped to at least 1.
-    pub(crate) fn new(ttl: Duration, max_entries: usize) -> Self {
+    pub(crate) fn new(label: &'static str, ttl: Duration, max_entries: usize) -> Self {
+        let max_entries = NonZeroUsize::new(max_entries).unwrap_or(NonZeroUsize::MIN);
         Self {
-            inner: DashMap::new(),
+            inner: Mutex::new(LruCache::sparse(max_entries)),
             ttl,
-            max_entries: max_entries.max(1),
+            max_entries,
+            label,
         }
     }
 
     /// Return a fresh (non-expired) entry, or `None` if absent or stale.
-    ///
-    /// Uses the entry's per-entry TTL override when present, falling back to
-    /// the cache-level TTL configured at construction.
     pub(crate) fn get_fresh(&self, key: &str) -> Option<V> {
-        self.inner.get_mut(key).and_then(|mut slot| {
-            let ttl = slot.value().value.effective_ttl().unwrap_or(self.ttl);
-
-            if slot.value().value.fetched_at().elapsed() <= ttl {
-                slot.value_mut().last_accessed = Instant::now();
-
-                Some(slot.value().value.clone())
-            } else {
-                None
-            }
-        })
+        self.get_if_age_at_most(key, self.ttl)
     }
 
     /// Return a cached entry only if its fetched age is no greater than `max_age`.
     pub(crate) fn get_if_age_at_most(&self, key: &str, max_age: Duration) -> Option<V> {
-        self.inner.get_mut(key).and_then(|mut slot| {
-            if slot.value().value.fetched_at().elapsed() <= max_age {
-                slot.value_mut().last_accessed = Instant::now();
-
-                Some(slot.value().value.clone())
-            } else {
-                None
-            }
-        })
+        let mut cache = self.lock();
+        let value = cache
+            .peek(key)
+            .filter(|value| value.fetched_at().elapsed() <= max_age)
+            .cloned()?;
+        cache.promote(key);
+        Some(value)
     }
 
-    /// Insert an entry, evicting the oldest if a **new** key is added at capacity.
-    ///
-    /// `cache_label` is used in the eviction warning log (e.g. `"JWKS"` or
-    /// `"OIDC discovery"`).
-    ///
-    /// **Concurrency note:** The `contains_key` check and subsequent `insert`
-    /// are not atomic across `DashMap` shards. Under concurrent access two threads
-    /// could both pass the capacity guard and both insert, transiently pushing
-    /// the cache to `max_entries + N` items. This is acceptable for a cache:
-    /// the overshoot is bounded by the number of concurrent callers and
-    /// self-corrects on the next eviction-eligible insert.
-    pub(crate) fn insert_with_eviction(&self, key: &str, value: V, cache_label: &str) {
-        if self.inner.len() >= self.max_entries
-            && !self.inner.contains_key(key)
-            && let Some(oldest_key) = self
-                .inner
-                .iter()
-                .min_by_key(|entry| entry.value().last_accessed)
-                .map(|entry| entry.key().clone())
-        {
+    /// Insert an entry, evicting the least recently used one if a **new**
+    /// key is added at capacity. The entry becomes the most recently used.
+    pub(crate) fn insert(&self, key: &str, value: V) {
+        let displaced = self.lock().push(key.to_owned(), value);
+        // `push` also hands back the previous value of a refreshed key.
+        if displaced.is_some_and(|(displaced_key, _)| displaced_key != key) {
             // The key is not logged: a cache key can carry a client id or a
             // credential fingerprint.
             tracing::warn!(
-                max_entries = self.max_entries,
-                "{cache_label} cache at capacity, evicting least-recently-used entry"
+                max_entries = self.max_entries.get(),
+                "{} cache at capacity, evicting least-recently-used entry",
+                self.label
             );
-
-            self.inner.remove(&oldest_key);
         }
-
-        self.inner.insert(
-            key.to_owned(),
-            CacheSlot {
-                value,
-                last_accessed: Instant::now(),
-            },
-        );
     }
 
-    /// Insert directly without eviction (for unit test injection and similar).
-    #[cfg(test)]
-    pub(crate) fn insert(&self, key: &str, value: V) {
-        self.inner.insert(
-            key.to_owned(),
-            CacheSlot {
-                value,
-                last_accessed: Instant::now(),
-            },
-        );
-    }
-
-    /// Insert directly with an explicit last-accessed timestamp (for tests).
-    #[cfg(test)]
-    pub(crate) fn insert_with_last_accessed(&self, key: &str, value: V, last_accessed: Instant) {
-        self.inner.insert(
-            key.to_owned(),
-            CacheSlot {
-                value,
-                last_accessed,
-            },
-        );
-    }
-
-    /// Whether the cache contains an entry for the given key (possibly stale).
+    /// Whether the cache contains an entry for the given key (possibly
+    /// stale). Leaves the recency order alone.
     pub(crate) fn contains_key(&self, key: &str) -> bool {
-        self.inner.contains_key(key)
+        self.lock().contains(key)
     }
 
     /// Current number of entries in the cache.
     pub(crate) fn len(&self) -> usize {
-        self.inner.len()
+        self.lock().len()
     }
 }
 
@@ -191,49 +134,57 @@ mod tests {
         }
     }
 
+    fn ago(secs: u64) -> Instant {
+        Instant::now()
+            .checked_sub(Duration::from_secs(secs))
+            .unwrap_or_else(Instant::now)
+    }
+
     #[test]
     fn get_fresh_returns_non_expired_entry() {
-        let cache = TtlCache::new(Duration::from_hours(1), 10);
+        let cache = TtlCache::new("test", Duration::from_hours(1), 10);
         cache.insert("k", Entry::new());
         assert!(cache.get_fresh("k").is_some());
     }
 
     #[test]
     fn get_fresh_returns_none_for_expired_entry() {
-        let cache = TtlCache::new(Duration::from_secs(0), 10);
-        cache.insert("k", Entry::new());
+        let cache = TtlCache::new("test", Duration::from_secs(0), 10);
+        cache.insert("k", Entry::at(ago(1)));
         assert!(cache.get_fresh("k").is_none());
+        assert!(cache.contains_key("k"), "a stale entry stays for fallback");
     }
 
     #[test]
+    #[tracing_test::traced_test]
     fn eviction_removes_least_recently_used_on_new_key_at_capacity() {
-        let now = Instant::now();
-        let older = now.checked_sub(Duration::from_secs(100)).unwrap_or(now);
-        let cache: TtlCache<Entry> = TtlCache::new(Duration::from_hours(1), 2);
-        cache.insert_with_last_accessed("old", Entry::at(now), older);
-        cache.insert_with_last_accessed("new", Entry::at(now), now);
+        let cache: TtlCache<Entry> = TtlCache::new("test", Duration::from_hours(1), 2);
+        cache.insert("old-SENTINEL", Entry::new());
+        cache.insert("new", Entry::new());
 
-        cache.insert_with_eviction("third", Entry::new(), "test");
+        cache.insert("third", Entry::new());
 
         assert!(
-            !cache.contains_key("old"),
+            !cache.contains_key("old-SENTINEL"),
             "least recently used entry should be evicted"
         );
         assert!(cache.contains_key("new"));
         assert!(cache.contains_key("third"));
         assert_eq!(cache.len(), 2);
+        assert!(logs_contain(
+            "test cache at capacity, evicting least-recently-used entry"
+        ));
+        assert!(!logs_contain("SENTINEL"), "the evicted key is never logged");
     }
 
     #[test]
     fn cache_hit_updates_lru_position() {
-        let now = Instant::now();
-        let older = now.checked_sub(Duration::from_secs(100)).unwrap_or(now);
-        let cache: TtlCache<Entry> = TtlCache::new(Duration::from_hours(1), 2);
-        cache.insert_with_last_accessed("a", Entry::at(now), older);
-        cache.insert_with_last_accessed("b", Entry::at(now), now);
+        let cache: TtlCache<Entry> = TtlCache::new("test", Duration::from_hours(1), 2);
+        cache.insert("a", Entry::new());
+        cache.insert("b", Entry::new());
 
         assert!(cache.get_fresh("a").is_some());
-        cache.insert_with_eviction("c", Entry::new(), "test");
+        cache.insert("c", Entry::new());
 
         assert!(
             cache.contains_key("a"),
@@ -247,12 +198,62 @@ mod tests {
     }
 
     #[test]
+    fn stale_fallback_hit_updates_lru_position() {
+        let cache: TtlCache<Entry> = TtlCache::new("test", Duration::from_secs(1), 2);
+        cache.insert("a", Entry::at(ago(10)));
+        cache.insert("b", Entry::new());
+
+        assert!(
+            cache
+                .get_if_age_at_most("a", Duration::from_secs(60))
+                .is_some()
+        );
+        cache.insert("c", Entry::new());
+
+        assert!(cache.contains_key("a"), "the stale read used the entry");
+        assert!(!cache.contains_key("b"));
+    }
+
+    #[test]
+    fn a_miss_leaves_lru_position_alone() {
+        let cache: TtlCache<Entry> = TtlCache::new("test", Duration::from_secs(1), 2);
+        cache.insert("a", Entry::at(ago(10)));
+        cache.insert("b", Entry::new());
+
+        assert!(cache.get_fresh("a").is_none(), "too old to be fresh");
+        assert!(
+            cache
+                .get_if_age_at_most("a", Duration::from_secs(5))
+                .is_none(),
+            "too old for the stale window"
+        );
+        assert!(cache.get_fresh("absent").is_none());
+        cache.insert("c", Entry::new());
+
+        assert!(
+            !cache.contains_key("a"),
+            "a miss does not make the entry recently used"
+        );
+        assert!(cache.contains_key("b"));
+        assert!(cache.contains_key("c"));
+    }
+
+    #[test]
+    fn contains_key_leaves_lru_position_alone() {
+        let cache: TtlCache<Entry> = TtlCache::new("test", Duration::from_hours(1), 2);
+        cache.insert("a", Entry::new());
+        cache.insert("b", Entry::new());
+
+        assert!(cache.contains_key("a"));
+        cache.insert("c", Entry::new());
+
+        assert!(!cache.contains_key("a"));
+    }
+
+    #[test]
     fn get_if_age_at_most_rejects_expired_stale_entry() {
-        let cache: TtlCache<Entry> = TtlCache::new(Duration::from_secs(0), 10);
-        let old = Instant::now()
-            .checked_sub(Duration::from_secs(10))
-            .unwrap_or_else(Instant::now);
-        cache.insert("k", Entry::at(old));
+        let cache: TtlCache<Entry> = TtlCache::new("test", Duration::from_secs(0), 10);
+        cache.insert("k", Entry::at(ago(10)));
 
         assert!(
             cache
@@ -267,24 +268,51 @@ mod tests {
     }
 
     #[test]
+    #[tracing_test::traced_test]
     fn refresh_existing_key_at_capacity_does_not_evict() {
-        let now = Instant::now();
-        let older = now.checked_sub(Duration::from_secs(100)).unwrap_or(now);
-        let cache: TtlCache<Entry> = TtlCache::new(Duration::from_hours(1), 2);
-        cache.insert("a", Entry::at(older));
-        cache.insert("b", Entry::at(now));
+        let cache: TtlCache<Entry> = TtlCache::new("test", Duration::from_hours(1), 2);
+        cache.insert("a", Entry::at(ago(100)));
+        cache.insert("b", Entry::new());
 
-        cache.insert_with_eviction("a", Entry::new(), "test");
+        cache.insert("a", Entry::new());
 
         assert!(cache.contains_key("a"));
         assert!(cache.contains_key("b"));
         assert_eq!(cache.len(), 2);
+        assert!(!logs_contain("evicting"), "a refresh is not an eviction");
+        assert!(
+            cache.get_fresh("a").is_some(),
+            "the refreshed entry is fresh"
+        );
+    }
+
+    /// Regression: concurrent inserts of new keys once left far more entries
+    /// than the limit.
+    #[test]
+    fn concurrent_inserts_of_new_keys_stay_bounded() {
+        const THREADS: usize = 12;
+        let cache: TtlCache<Entry> = TtlCache::new("test", Duration::from_hours(1), 3);
+        let start = std::sync::Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (cache, start) = (&cache, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for key in 0..80 {
+                        cache.insert(&format!("{thread}-{key}"), Entry::new());
+                    }
+                });
+            }
+        });
+        assert_eq!(cache.len(), 3);
     }
 
     #[test]
     fn max_entries_clamped_to_one() {
-        let cache: TtlCache<Entry> = TtlCache::new(Duration::from_hours(1), 0);
+        let cache: TtlCache<Entry> = TtlCache::new("test", Duration::from_hours(1), 0);
         cache.insert("a", Entry::new());
+        cache.insert("b", Entry::new());
         assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key("b"));
     }
 }

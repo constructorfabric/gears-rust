@@ -15,11 +15,15 @@
 //! Errors (including unusable or expired tokens) preserve the entry.
 //! Rejection removes only the entry being replaced.
 //!
-//! Only validated tokens count toward `max_entries`. Evict the least recently
-//! used other entry on insertion so a pending miss never displaces a token.
+//! Validated tokens live in an LRU of `max_entries` keys; running issuances
+//! live in a separate map and take no space, so a pending miss never
+//! displaces a token. Storing a token for a new key at capacity evicts the
+//! least recently used other one. Only an answer from the entry and storing
+//! a token make an entry recently used; a miss does not.
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -27,6 +31,7 @@ use authn_resolver_sdk::{
     CachePolicy, ClientCredentialsOutcome, ClientCredentialsRequest, ClientCredentialsResult,
     Rejection, RejectionReason, ScopeSet, TokenSha256,
 };
+use lru::LruCache;
 use time::UtcDateTime;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -97,6 +102,19 @@ impl CallKind {
             (None, false) => Self::Plain,
         }
     }
+
+    /// Whether a call of this kind may be answered with `entry`.
+    fn served_by(self, entry: &StoredToken) -> bool {
+        match self {
+            Self::Plain => true,
+            Self::Conditional(replace) => entry
+                .result
+                .access_token
+                .as_ref()
+                .is_some_and(|token| TokenSha256::of(token.expose_secret()) != replace),
+            Self::Forced => false,
+        }
+    }
 }
 
 /// An issued token: stored, or delivered to the waiters of one issuance only.
@@ -153,21 +171,11 @@ struct Flight {
     outcome: watch::Receiver<Option<FlightOutcome>>,
 }
 
-#[derive(Default)]
-struct Slot {
-    entry: Option<Arc<StoredToken>>,
-    flight: Option<Arc<Flight>>,
-    last_used: Option<Instant>,
-}
-
-impl Slot {
-    fn is_empty(&self) -> bool {
-        self.entry.is_none() && self.flight.is_none()
-    }
-}
-
 struct State {
-    slots: HashMap<CacheKey, Slot>,
+    /// Stored tokens, at most `max_entries`, in least-recently-used order.
+    tokens: LruCache<CacheKey, Arc<StoredToken>>,
+    /// The running issuance of each key; takes no stored space.
+    flights: HashMap<CacheKey, Arc<Flight>>,
     next_seq: u64,
 }
 
@@ -176,7 +184,7 @@ pub type WallClock = Arc<dyn Fn() -> UtcDateTime + Send + Sync>;
 
 struct Inner {
     ttl: Duration,
-    max_entries: usize,
+    max_entries: NonZeroUsize,
     wall: WallClock,
     state: Mutex<State>,
 }
@@ -206,13 +214,15 @@ impl S2sTokenCache {
 
     /// As [`Self::new`], with `wall` as the wall clock.
     pub fn with_clock(ttl: Duration, max_entries: usize, wall: WallClock) -> Self {
+        let max_entries = NonZeroUsize::new(max_entries).unwrap_or(NonZeroUsize::MIN);
         Self {
             inner: Arc::new(Inner {
                 ttl,
-                max_entries: max_entries.max(1),
+                max_entries,
                 wall,
                 state: Mutex::new(State {
-                    slots: HashMap::new(),
+                    tokens: LruCache::sparse(max_entries),
+                    flights: HashMap::new(),
                     next_seq: 0,
                 }),
             }),
@@ -241,33 +251,20 @@ impl S2sTokenCache {
             let mut state = self.inner.lock();
             let now = Instant::now();
             let wall = (self.inner.wall)();
-            let slot = Inner::slot(&mut state, &key, now, wall);
-            if let Some(entry) = slot.entry.as_ref() {
-                let served = match kind {
-                    CallKind::Plain => true,
-                    CallKind::Conditional(replace) => entry
-                        .result
-                        .access_token
-                        .as_ref()
-                        .is_some_and(|token| TokenSha256::of(token.expose_secret()) != replace),
-                    CallKind::Forced => false,
-                };
-                if served && let Some(answer) = entry.answer(now, wall) {
-                    return Ok(answer);
-                }
-            }
+            let replaces = match Inner::lookup(&mut state, &key, kind, now, wall) {
+                Lookup::Answer(answer) => return Ok(answer),
+                Lookup::Miss { replaces } => replaces,
+            };
             // Every issuance issues a new token, so any running one serves
             // every kind of caller that got this far.
-            if let Some(flight) = &slot.flight {
+            if let Some(flight) = state.flights.get(&key) {
                 Arc::clone(flight)
             } else {
                 let (tx, rx) = watch::channel(None);
                 let id = state.next_seq;
                 state.next_seq += 1;
-                let slot = Inner::slot(&mut state, &key, now, wall);
-                let replaces = slot.entry.as_ref().map(|entry| entry.seq);
                 let flight = Arc::new(Flight { id, outcome: rx });
-                slot.flight = Some(Arc::clone(&flight));
+                state.flights.insert(key.clone(), Arc::clone(&flight));
                 drop(state);
                 let work = load();
                 let inner = Arc::clone(&self.inner);
@@ -328,6 +325,14 @@ impl S2sTokenCache {
     }
 }
 
+/// What a lookup under the lock found.
+enum Lookup {
+    /// The stored token answers the call.
+    Answer(ClientCredentialsOutcome),
+    /// The call needs an issuance, which replaces the live entry `replaces`.
+    Miss { replaces: Option<u64> },
+}
+
 fn expired_before_delivery() -> CanonicalError {
     CanonicalError::service_unavailable()
         .with_detail("the issued token expired before delivery")
@@ -336,65 +341,51 @@ fn expired_before_delivery() -> CanonicalError {
 
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, State> {
-        // A panic while holding the lock leaves the map consistent: every
-        // update is a single assignment.
+        // A panic while holding the lock leaves the state consistent: the
+        // clocks are read before any update, and each update is a single
+        // LRU push, pop or promotion or a single flight insert or removal,
+        // with no logging or other caller code in between.
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The slot for `key`, created if absent. Drops an expired entry. Takes
-    /// no stored space: capacity is enforced when a token is stored.
-    fn slot<'s>(
-        state: &'s mut State,
+    /// Look up the entry of `key` for a call of `kind`. Drops an expired
+    /// entry. Only an answer makes the entry recently used.
+    fn lookup(
+        state: &mut State,
         key: &CacheKey,
+        kind: CallKind,
         now: Instant,
         wall: UtcDateTime,
-    ) -> &'s mut Slot {
-        let slot = state.slots.entry(key.clone()).or_default();
-        slot.last_used = Some(now);
-        if slot
-            .entry
-            .as_ref()
-            .is_some_and(|entry| !entry.is_live(now, wall))
-        {
-            slot.entry = None;
+    ) -> Lookup {
+        let Some(entry) = state.tokens.peek(key) else {
+            return Lookup::Miss { replaces: None };
+        };
+        if !entry.is_live(now, wall) {
+            state.tokens.pop(key);
+            return Lookup::Miss { replaces: None };
         }
-        slot
+        if kind.served_by(entry)
+            && let Some(answer) = entry.answer(now, wall)
+        {
+            state.tokens.promote(key);
+            return Lookup::Answer(answer);
+        }
+        Lookup::Miss {
+            replaces: Some(entry.seq),
+        }
     }
 
-    /// Concurrent issuances can finish together. Enforce `max_entries` on
-    /// insertion by evicting the least recently used other entry.
-    fn trim(&self, state: &mut State, keep: &CacheKey) {
-        loop {
-            let stored = state
-                .slots
-                .values()
-                .filter(|slot| slot.entry.is_some())
-                .count();
-            if stored <= self.max_entries {
-                return;
-            }
-            let Some(oldest) = state
-                .slots
-                .iter()
-                .filter(|(key, slot)| *key != keep && slot.entry.is_some())
-                .min_by_key(|(_, slot)| slot.last_used)
-                .map(|(key, _)| key.clone())
-            else {
-                return;
-            };
-            tracing::warn!(
-                max_entries = self.max_entries,
-                "S2S token cache at capacity, evicting least-recently-used entry"
-            );
-            if let Some(slot) = state.slots.get_mut(&oldest) {
-                slot.entry = None;
-                if slot.is_empty() {
-                    state.slots.remove(&oldest);
-                }
-            }
-        }
+    /// Store `token` as the entry of `key`, its most recently used. A new key
+    /// at capacity evicts the least recently used other entry; returns
+    /// whether it did, for the caller to log once the lock is released.
+    fn store(state: &mut State, key: &CacheKey, token: Arc<StoredToken>) -> bool {
+        // `push` also hands back the entry the token replaces under `key`.
+        state
+            .tokens
+            .push(key.clone(), token)
+            .is_some_and(|(displaced_key, _)| displaced_key != *key)
     }
 
     /// Record the outcome of `flight`, which replaces the entry `replaces`.
@@ -410,6 +401,7 @@ impl Inner {
         let wall = (self.wall)();
         let seq = state.next_seq;
         state.next_seq += 1;
+        let mut evicted = false;
         let outcome = match result {
             Ok(Loaded::Issued(issued)) => {
                 let valid_for = issued.valid_until.saturating_duration_since(now);
@@ -426,9 +418,7 @@ impl Inner {
                 });
                 if token.is_live(now, wall) {
                     if stored {
-                        let slot = Self::slot(&mut state, key, now, wall);
-                        slot.entry = Some(Arc::clone(&token));
-                        self.trim(&mut state, key);
+                        evicted = Self::store(&mut state, key, Arc::clone(&token));
                     }
                     FlightOutcome::Token(token)
                 } else {
@@ -444,28 +434,31 @@ impl Inner {
             // An error keeps the entry: it is returned, never substituted.
             Err(error) => FlightOutcome::Failed(error),
         };
-        if let Some(slot) = state.slots.get_mut(key) {
-            if slot
-                .flight
-                .as_ref()
-                .is_some_and(|current| current.id == flight.id)
-            {
-                slot.flight = None;
-            }
-            if slot.is_empty() {
-                state.slots.remove(key);
-            }
+        if state
+            .flights
+            .get(key)
+            .is_some_and(|current| current.id == flight.id)
+        {
+            state.flights.remove(key);
+        }
+        drop(state);
+        if evicted {
+            // Logged without the lock, so a slow or panicking subscriber
+            // neither stalls other callers nor leaves the flight behind. The
+            // key is never logged: it carries the client id and a
+            // fingerprint of the secret.
+            tracing::warn!(
+                max_entries = self.max_entries.get(),
+                "S2S token cache at capacity, evicting least-recently-used entry"
+            );
         }
         outcome
     }
 
     /// Remove the entry `replaces` if it is still the stored one.
     fn remove_replaced(state: &mut State, key: &CacheKey, replaces: Option<u64>) {
-        if let Some(slot) = state.slots.get_mut(key)
-            && replaces.is_some()
-            && slot.entry.as_ref().map(|entry| entry.seq) == replaces
-        {
-            slot.entry = None;
+        if replaces.is_some() && state.tokens.peek(key).map(|entry| entry.seq) == replaces {
+            state.tokens.pop(key);
         }
     }
 }
