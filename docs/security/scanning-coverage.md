@@ -156,17 +156,20 @@ of them belonged to a merged head in this sample.
    (observed 2026-12-15 via the public [rulesets API](https://api.github.com/repos/constructorfabric/gears-rust/rulesets);
    it does not currently name required status checks), so a red security check is not mechanically
    blocking — accepting or fixing it is the approving review's decision, and the ruleset does not
-   require that decision to be recorded. The period's sample: 21 of the 24 merged PRs had no red
-   security leg; three merged with a red security leg and an approving review, and the PR thread
-   records no resolution of it —
+   require that decision to be recorded. The period's sample, over the scanners this document
+   counts (the repository's workflows, §6): 21 of the 24 merged PRs had no red leg from them;
+   three merged with a red security leg and an approving review, and the PR thread records no
+   resolution of it —
    [#6391](https://github.com/constructorfabric/gears-rust/pull/6391) and
    [#6423](https://github.com/constructorfabric/gears-rust/pull/6423) (the CodeQL `Analyze (rust)`
    leg failed) and [#6446](https://github.com/constructorfabric/gears-rust/pull/6446) (the FIPS
-   verification `windows-latest` leg failed). In each case the same scanner's next run on the
-   integrated `main` was green: the daily CodeQL schedule's next runs after each merge
-   ([§3.3](#33-scheduled-and-nightly-scanners); 2026-12-09 on `7ff69df`, 2026-12-12 on `c24a612`),
-   and the third PR's merge-push CI run ([Appendix B](#appendix-b-per-push-results), `8260be7`,
-   FIPS 3/3). This document is the standing record of the three exceptions.
+   verification `windows-latest` leg failed). GitHub's managed code-scanning check (the default
+   setup) is not one of the counted workflows and is outside these counts. In each case the same
+   scanner's next run on the integrated `main` was green: the daily CodeQL schedule's next runs
+   after each merge ([§3.3](#33-scheduled-and-nightly-scanners); 2026-12-09 on `7ff69df`,
+   2026-12-12 on `c24a612`), and the third PR's merge-push CI run
+   ([Appendix B](#appendix-b-per-push-results), `8260be7`, FIPS 3/3). This document is the standing
+   record of the three exceptions.
 2. **After merge.** The CI-hosted scanners — cargo-deny, Clippy, the architecture lints and the
    FIPS verification — run again on every push to `main`, with the same path filters as on pull
    requests ([ci.yml:4-16](../../.github/workflows/ci.yml#L4-L16)); a docs-only push skips the
