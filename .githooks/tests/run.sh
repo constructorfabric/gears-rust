@@ -11,7 +11,7 @@ trap 'chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"' EXIT INT TERM
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 mkdir "$T/home"; HOME="$T/home"; export HOME
 export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1 STUB_LOG="$T/stub.log"
-unset CI GEARS_NO_HOOKS GEARS_HOOKS_SKIP STUB_GEARS_VERSION FAIL_LYCHEE STUB_LYCHEE_DUMP FAIL_CLIPPY STUB_METADATA_FAIL STUB_DRAIN GEARS_HOOKS_BASE STUB_REAL_CARGO
+unset CI GEARS_NO_HOOKS GEARS_HOOKS_SKIP STUB_GEARS_VERSION FAIL_LYCHEE STUB_LYCHEE_DUMP STUB_LYCHEE_DUMP_FAIL FAIL_CLIPPY STUB_METADATA_FAIL STUB_DRAIN GEARS_HOOKS_BASE STUB_REAL_CARGO
 export STUB_METADATA="$T/metadata.json"
 git config --global user.name hooktests
 git config --global user.email hooktests@example.com
@@ -28,9 +28,11 @@ STUB
 cp "$T/stubs/cfs" "$T/stubs/cargo-gears"
 cat > "$T/stubs/lychee" <<'STUB'
 #!/bin/sh
-# --dump prints $STUB_LYCHEE_DUMP (repo-relative paths) as the links found, like the real one
+# --dump prints $STUB_LYCHEE_DUMP (repo-relative paths, already percent-encoded) as the links found, like
+# the real one, which also encodes the root; STUB_LYCHEE_DUMP_FAIL makes it fail
 if [ "$1" = --dump ]; then
-    top=$(git rev-parse --show-toplevel)
+    if [ -n "${STUB_LYCHEE_DUMP_FAIL:-}" ]; then echo "[ERROR] stub dump failure" >&2; exit 3; fi
+    top=$(git rev-parse --show-toplevel | sed 's/ /%20/g')
     case $top in /*) pre="file://$top/" ;; *) pre="file:///$top/" ;; esac
     for l in ${STUB_LYCHEE_DUMP:-}; do echo "$pre$l"; done
     exit 0
@@ -313,6 +315,11 @@ push "$(head_sha)"
 git config --global --unset url.file:///nowhere/clippy.git.insteadOf
 assert "pre-push: rust-clippy URL rewrite fails dylint" grep -q 'FAILED dylint -- fix the setup above' "$T/out"
 assert "pre-push: rust-clippy URL rewrite -> unset hint" grep -q "hook: dylint: git config rewrites the rust-clippy URL.*git config --global --unset 'url.file:///nowhere/clippy.git.insteadof'$" "$T/out"
+# git applies a rule only if its prefix starts the URL: one for a longer name leaves rust-clippy alone
+git config --global url.file:///nowhere/extra.git.insteadOf https://github.com/rust-lang/rust-clippy-extra
+push "$(head_sha)"
+git config --global --unset url.file:///nowhere/extra.git.insteadOf
+assert "pre-push: rewrite of another repo (rust-clippy-extra) does not block dylint" grep -q 'cargo gears lint --dylint' "$STUB_LOG"
 STUB_GEARS_VERSION=0.0.11; export STUB_GEARS_VERSION
 push "$(head_sha)"
 unset STUB_GEARS_VERSION
@@ -511,6 +518,14 @@ assert "forbidden-words: rule excludePaths honoured" test "$rc" = 0
 echo "fix""me" > "$r/sp ace/é.md"; git -C "$r" add -A; git -C "$r" commit -qm sp
 fw_run "$real_path" HEAD~1 HEAD
 assert "forbidden-words: path with space and non-ASCII" grep -q '^::error file=sp ace/é.md,line=1::' "$T/out"
+# diff.interHunkContext would merge two hunks over context lines the parser does not count
+seq 1 20 > "$r/ih.txt"; git -C "$r" add -A; git -C "$r" commit -qm ih
+sed -e 's/^2$/two/' -e 's/^6$/six/' "$r/ih.txt" > "$r/ih.new"; mv "$r/ih.new" "$r/ih.txt"
+echo "fix""me" > "$r/ij.txt"; git -C "$r" add -A; git -C "$r" commit -qm ih2
+git -C "$r" config diff.interHunkContext 10
+fw_run "$real_path" HEAD~1 HEAD
+git -C "$r" config --unset diff.interHunkContext
+assert "forbidden-words: diff.interHunkContext does not shift files and lines" grep -q '^::error file=ij.txt,line=1::' "$T/out"
 
 # ---- pre-commit: forbidden words in staged added lines ----
 mkrepo fc; git -C "$r" config --local gears.hooks true
@@ -575,7 +590,14 @@ assert "lib: version_ge compares dotted versions numerically" test "$(cat "$T/ou
 # IDE push: cargo is not on PATH, but rustup's bin dir exists
 mkdir -p "$T/ch/bin"; printf '#!/bin/sh\nexit 0\n' > "$T/ch/bin/cargo"; chmod +x "$T/ch/bin/cargo"
 rc=0
-(cd "$r" && CARGO_HOME="$T/ch" PATH=$(dirname "$(command -v git)"):/usr/bin:/bin && . .githooks/lib.sh && command -v cargo) > "$T/out" 2>&1 || rc=$?
+# PATH: only the tools sourcing lib.sh needs, as wrappers (a system cargo in /usr/bin must not answer)
+mkdir "$T/minbin"
+for t in git sed head awk cat uname dirname; do
+    printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v "$t")" > "$T/minbin/$t"
+done
+chmod +x "$T/minbin/"*
+# shellcheck disable=SC2123 # the restricted PATH is the point
+(cd "$r" && CARGO_HOME="$T/ch" PATH="$T/minbin" && . .githooks/lib.sh && command -v cargo) > "$T/out" 2>&1 || rc=$?
 assert "lib: cargo found via CARGO_HOME/bin when not on PATH" grep -qx "$T/ch/bin/cargo" "$T/out"
 
 # ---- doctor ----
@@ -643,6 +665,32 @@ git -C "$r" add docs/new.html; git -C "$r" commit -qm target --no-verify
 push "$(head_sha)"
 assert "pre-push: target committed later passes" test -z "$(grep 'FAILED' "$T/out")"
 assert "pre-push: docs change runs cfs validate" grep -qx 'cfs validate' "$STUB_LOG"
+# a target missing from the disk too: pre-push runs no lychee, so this check must catch it
+echo 'see [g](gone.html)' >> "$r/docs/sub/index.md"; git -C "$r" commit -qam gone --no-verify
+STUB_LYCHEE_DUMP="docs/gone.html"
+push "$(head_sha)"
+assert "pre-push: link to a target missing from disk fails" grep -q 'FAILED md-links' "$T/out"
+assert "pre-push: names the target missing from disk" grep -qx 'docs/sub/index.md: docs/gone.html' "$T/out"
+# lychee --dump failing must not read as "no links"
+STUB_LYCHEE_DUMP_FAIL=1; export STUB_LYCHEE_DUMP_FAIL
+push "$(head_sha)"
+assert "pre-push: lychee --dump failure fails md-links" grep -q 'FAILED md-links -- lychee --dump failed' "$T/out"
+assert "pre-push: lychee --dump failure shows its error" grep -q 'stub dump failure' "$T/out"
+echo x >> "$r/docs/sub/index.md"; git -C "$r" add docs/sub/index.md
+hook "$r" pre-commit
+assert "pre-commit: lychee --dump failure only warns" grep -q 'hook: warning: could not list the links' "$T/out"
+git -C "$r" reset -q --hard
+unset STUB_LYCHEE_DUMP_FAIL STUB_LYCHEE_DUMP
+
+# lychee percent-encodes link URLs, the checkout root included: a root with a space, a non-ASCII target
+mkrepo "root sp"; git -C "$r" config --local gears.hooks true
+mkdir -p "$r/docs"; echo '<p/>' > "$r/docs/ok.html"; echo '<p/>' > "$r/docs/résumé.html"
+echo '[a](ok.html) [b](résumé.html)' > "$r/docs/x.md"
+git -C "$r" add docs/ok.html docs/x.md
+STUB_LYCHEE_DUMP="docs/ok.html docs/r%C3%A9sum%C3%A9.html"; export STUB_LYCHEE_DUMP
+hook "$r" pre-commit
 unset STUB_LYCHEE_DUMP
+assert "pre-commit: encoded root and non-ASCII target -> warning" grep -qx 'docs/x.md: docs/résumé.html' "$T/out"
+assert "pre-commit: encoded root, committed target is fine" test -z "$(grep -x 'docs/x.md: docs/ok.html' "$T/out")"
 
 [ "$nfail" = 0 ] || { echo "$nfail case(s) failed"; exit 1; }

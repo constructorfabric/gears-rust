@@ -92,8 +92,10 @@ sub unquote {
     return $p;
 }
 
+# --inter-hunk-context=0: a diff.interHunkContext setting would merge hunks over context lines, which the
+# parser below does not count.
 my $diff = git('-c', 'core.quotePath=false', 'diff', '--no-color', '--no-ext-diff', '--no-prefix',
-               '--unified=0', '--diff-filter=ACMR', @range);
+               '--unified=0', '--inter-hunk-context=0', '--diff-filter=ACMR', @range);
 
 my ($file, $skip, $line, $old_left, $new_left) = ('', 1, 0, 0, 0);
 my $violations = 0;

@@ -87,7 +87,8 @@ if [ -n "$md" ] && need lychee lychee; then
     for f in $(pick '\.md$' | grep -v '^docs/web-docs/' || true); do set -- "$@" "$f"; done
     # A warning only: the target may come in a later commit. pre-push fails if it is not in what is pushed.
     bad=""
-    [ $# = 0 ] || bad=$(git -c core.quotePath=false ls-files | missing_link_targets "$@")
+    [ $# = 0 ] || bad=$(git -c core.quotePath=false ls-files | missing_link_targets "$@") ||
+        echo "hook: warning: could not list the links to check they are committed (lychee --dump error above)"
     if [ -n "$bad" ]; then
         printf 'hook: warning: links to files that are not in this commit (pre-push fails unless they are pushed too):\n%s\n' "$bad"
     fi

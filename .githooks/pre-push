@@ -185,7 +185,11 @@ ${l#* }"; nsel=$((nsel + 1)) ;;
         for f in $mdp; do [ ! -f "$f" ] || set -- "$@" "$f"; done
         if [ $# -gt 0 ]; then
             step md-links
-            bad=$(git -c core.quotePath=false ls-tree -r --name-only "$sha" | missing_link_targets "$@")
+            mlt_ok=1
+            bad=$(git -c core.quotePath=false ls-tree -r --name-only "$sha" | missing_link_targets "$@") || mlt_ok=""
+            if [ -z "$mlt_ok" ]; then
+                fail md-links "lychee --dump failed (see above): fix it, or skip the check: GEARS_HOOKS_SKIP=md-links"
+            fi
             if [ -n "$bad" ]; then
                 printf 'links to files that are not in the pushed commit (untracked or ignored):\n%s\n' "$bad"
                 fail md-links "git add and commit the linked files, or fix the links"

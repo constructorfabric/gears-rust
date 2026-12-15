@@ -107,7 +107,8 @@ gears_dylint_problem() (
     # git < 2.26 has no --show-scope: then name no scope in the hint
     { git config --show-scope --get-regexp '^url\..*\.insteadof$' 2>/dev/null ||
         git config --get-regexp '^url\..*\.insteadof$' 2>/dev/null | sed 's/^/? /'; } |
-        awk '$3 ~ /^https:\/\/github\.com\/rust-lang\/rust-clippy/ {
+        # a rule applies when its prefix starts the URL: rust-clippy itself, not e.g. rust-clippy-extra
+        awk '$3 ~ /^https:\/\/github\.com\/rust-lang\/rust-clippy(\.git)?\/?$/ {
             s = ($1 == "?") ? "" : "--" $1 " "
             printf "git config rewrites the rust-clippy URL (%s), an old dylint workaround that now breaks the driver build -> git config %s--unset '\''%s'\''\n", $2, s, $2 }'
 )
@@ -140,29 +141,55 @@ need() {
 }
 
 # missing_link_targets <md...>: reads the paths of a commit (or the index) on stdin and prints
-# "<md>: <path>" for each local link in the .md files to a file that exists in the working tree but not in
-# that list. lychee checks the working tree, CI the pushed commit: a forgotten `git add` passes lychee here.
-# Links into submodules are not checked.
+# "<md>: <path>" for each local link in the .md files to a file that is not in that list, whether or not it
+# exists in the working tree. lychee checks the working tree, CI the pushed commit: a forgotten `git add`
+# passes lychee here. Links into submodules are not checked. Returns 2, with lychee's error on stderr, if
+# the links cannot be listed: an empty result then would read as "all fine".
 missing_link_targets() {
     mlt_root=$(git rev-parse --show-toplevel)
     case $mlt_root in /*) mlt_pre="file://$mlt_root/" ;; *) mlt_pre="file:///$mlt_root/" ;; esac  # Git Bash: C:/...
     mlt_subs=$(git ls-files -s | awk '$1 == 160000 {print $4}')
-    mlt_list=$(mktemp) || return 0
+    mlt_list=$(mktemp) || return 2
+    mlt_links=$(mktemp) || { rm -f "$mlt_list"; return 2; }
+    mlt_err=$(mktemp) || { rm -f "$mlt_list" "$mlt_links"; return 2; }
+    mlt_pairs=$(mktemp) || { rm -f "$mlt_list" "$mlt_links" "$mlt_err"; return 2; }
     cat > "$mlt_list"
-    # One process per .md file and one awk at the end, nothing per link: a doc can have hundreds.
+    mlt_rc=0
+    # Two processes per .md file and one awk at the end, nothing per link: a doc can have hundreds.
     for mlt_f in "$@"; do
-        lychee --dump --offline --no-progress --config lychee.toml "$mlt_f" 2>/dev/null |
-            awk -v pre="$mlt_pre" -v f="$mlt_f" 'index($0, pre) == 1 {
-                p = substr($0, length(pre) + 1); sub(/#.*/, "", p); gsub(/%20/, " ", p); print f "\t" p }'
-    done | while IFS='	' read -r mlt_f mlt_p; do
-        [ -e "$mlt_p" ] || continue  # missing altogether: lychee reports it
+        if ! lychee --dump --offline --no-progress --config lychee.toml "$mlt_f" > "$mlt_links" 2> "$mlt_err"; then
+            printf 'hook: lychee --dump failed on %s:\n' "$mlt_f" >&2
+            cat "$mlt_err" >&2
+            mlt_rc=2
+            continue
+        fi
+        # lychee percent-encodes the URL (spaces, non-ASCII, also in the checkout root): decode it byte by
+        # byte (LC_ALL=C: %c of a byte > 127 is that byte) after cutting the fragment, then match the root
+        LC_ALL=C awk -v pre="$mlt_pre" -v f="$mlt_f" '
+            function dec(s,   o, i, h) {
+                o = ""
+                while ((i = index(s, "%")) > 0) {
+                    h = tolower(substr(s, i + 1, 2))
+                    if (h ~ /^[0-9a-f][0-9a-f]$/ && h != "00") {
+                        o = o substr(s, 1, i - 1) sprintf("%c", (index(x, substr(h, 1, 1)) - 1) * 16 + index(x, substr(h, 2, 1)) - 1)
+                        s = substr(s, i + 3)
+                    } else { o = o substr(s, 1, i); s = substr(s, i + 1) }
+                }
+                return o s
+            }
+            BEGIN { x = "0123456789abcdef" }
+            { u = $0; sub(/#.*/, "", u); u = dec(u) }
+            index(u, pre) == 1 { print f "\t" substr(u, length(pre) + 1) }' "$mlt_links" >> "$mlt_pairs"
+    done
+    while IFS='	' read -r mlt_f mlt_p; do
         for mlt_s in $mlt_subs; do case $mlt_p in "$mlt_s" | "$mlt_s"/*) continue 2 ;; esac; done
         printf '%s\t%s\n' "$mlt_f" "$mlt_p"
-    done | awk -F '\t' '
+    done < "$mlt_pairs" | awk -F '\t' '
         # the list: every path and each of its parent directories
         NR == FNR { t[$0] = 1; n = split($0, a, "/"); d = a[1]; for (i = 2; i <= n; i++) { t[d] = 1; d = d "/" a[i] }; next }
         !(($2 in t) || (($2 "/") in t) || seen[$0]++) { print $1 ": " $2 }' "$mlt_list" -
-    rm -f "$mlt_list"
+    rm -f "$mlt_list" "$mlt_links" "$mlt_err" "$mlt_pairs"
+    return $mlt_rc
 }
 
 # step <check>: announces a check; follow with `cmd || fail <check> <fix hint>`.
