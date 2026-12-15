@@ -46,9 +46,10 @@ use crate::infra::tenant_defaults::SettingsServiceDefaults;
 /// read, with tenant-scoped storage and an in-process client.
 ///
 /// @cpt-dod:cpt-cf-construct-dod-gear-foundation-anatomy:p1
+#[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::gear(
     name = "construct",
-    deps = [authz_resolver, types_registry, graph_storage],
+    after = ["graph-storage"],
     capabilities = [rest, db, stateful]
 )]
 pub struct ConstructGear {

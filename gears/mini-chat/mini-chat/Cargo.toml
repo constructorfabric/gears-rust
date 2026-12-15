@@ -30,7 +30,7 @@ mini-chat-sdk = { workspace = true }
 authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.47", path = "../../system/authn-resolver/authn-resolver-sdk" }
 
 # AuthZ resolver for authorization (PEP flow)
-authz-resolver-sdk = { workspace = true }
+authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
 
 # OAGW SDK — proxy calls, SSE stream, gateway errors
 oagw-sdk = { workspace = true }

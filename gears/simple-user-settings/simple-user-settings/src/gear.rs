@@ -21,9 +21,9 @@ use crate::infra::storage::sea_orm_repo::SeaOrmSettingsRepository;
 /// Type alias for the concrete service type with ORM repository.
 type ConcreteService = Service<SeaOrmSettingsRepository>;
 
+#[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::gear(
     name = "simple-user-settings",
-    deps = [authz_resolver],
     capabilities = [rest, db]
 )]
 pub struct SettingsGear {

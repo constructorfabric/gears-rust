@@ -88,7 +88,7 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
 #[derive(Default)]
 #[toolkit::gear(
     name = "eb-test-policy",
-    deps = [tr_authz_plugin],
+    after = ["tr-authz-plugin"],
     gts_publication(entities = Self::plugin_instance),
 )]
 struct TestPolicy;

@@ -60,7 +60,7 @@ reqwest = { workspace = true, features = ["json"] }
 bytes = { workspace = true }
 url = { workspace = true }
 
-authz-resolver-sdk = { workspace = true }
+authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
 
 toolkit = { workspace = true }
 toolkit-db = { workspace = true, features = ["sqlite", "pg"] }

@@ -15,10 +15,7 @@ use super::service::Service;
 /// Static model-policy plugin gear for mini-chat.
 ///
 /// Provides a config-driven model catalog for development and testing.
-#[toolkit::gear(
-    name = "static-mini-chat-model-policy-plugin",
-    deps = [types_registry]
-)]
+#[toolkit::gear(name = "static-mini-chat-model-policy-plugin")]
 pub struct StaticMiniChatModelPolicyPlugin {
     service: OnceLock<Arc<Service>>,
 }

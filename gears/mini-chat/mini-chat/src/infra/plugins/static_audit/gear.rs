@@ -18,10 +18,7 @@ use super::service::Service;
 /// Logs all audit events via `tracing` for development and testing.
 /// When `enabled: false` in config, the plugin registers normally but
 /// all emit methods return immediately without logging.
-#[toolkit::gear(
-    name = "static-mini-chat-audit-plugin",
-    deps = [types_registry]
-)]
+#[toolkit::gear(name = "static-mini-chat-audit-plugin")]
 pub struct StaticMiniChatAuditPlugin {
     service: OnceLock<Arc<Service>>,
 }
