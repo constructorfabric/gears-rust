@@ -37,6 +37,7 @@ use types_registry_sdk::{
 
 use types_registry_sdk::models::MAX_BATCH_GET_KEYS;
 
+#[path = "it/common/mod.rs"]
 mod common;
 
 const REGISTRY: &str = "types-registry";

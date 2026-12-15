@@ -32,6 +32,7 @@ use types_registry_sdk::{
     TypesRegistryApi,
 };
 
+#[path = "it/common/mod.rs"]
 mod common;
 
 const REGISTRY: &str = "types-registry";
