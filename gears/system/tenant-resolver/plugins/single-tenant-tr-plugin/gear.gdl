@@ -4,16 +4,16 @@ gdl_version = "1.0"
 #
 # Gearbox product metadata for Single-Tenant Resolver Plugin.
 #
-# One of three alternatives filling tenant-resolver's extension point. The
-# point is declared by `implements`; this plugin's vendor and priority are read
-# from source.
+# One of three alternatives filling tenant-resolver's extension point
+# (`TenantResolverPluginBackend`). The point is declared by `implements`; this
+# plugin's vendor and priority are read from source.
 
 gear(
     deps = [],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/system/tenant-resolver/plugins/single-tenant-tr-plugin"),
     maturity = "preview",
     name = "Single-Tenant Resolver Plugin",
-    description = "Resolves every request to one fixed tenant.",
+    description = "Serves one configured tenant.",
     category = "core-platform-integration",
     visibility = "internal",
 
@@ -29,5 +29,5 @@ gear(
     implements = "cf.core.tenant_resolver.plugin.v1~",
 
     # priority defaults to 1000 so static-tr-plugin wins when both are enabled.
-    config_schema = config(exposes = ["vendor", "priority"]),
+    config_schema = config(exposes = ["vendor", "priority", "tenant_id", "name"]),
 )

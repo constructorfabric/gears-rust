@@ -492,11 +492,19 @@ pub enum TenantStatusDto {
 }
 
 impl From<TenantStatus> for TenantStatusDto {
+    #[allow(
+        clippy::match_same_arms,
+        reason = "`Suspended` is listed on its own; the wildcard is the fail-closed arm"
+    )]
     fn from(value: TenantStatus) -> Self {
         match value {
             TenantStatus::Active => Self::Active,
             TenantStatus::Suspended => Self::Suspended,
             TenantStatus::Deleted => Self::Deleted,
+            // A status this build does not know is reported as not usable
+            // (fail closed). Unreachable today: the SDK status of a
+            // response is lowered from AM's own domain status.
+            _ => Self::Suspended,
         }
     }
 }

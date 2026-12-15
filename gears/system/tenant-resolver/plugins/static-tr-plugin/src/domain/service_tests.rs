@@ -1,7 +1,8 @@
 // Created: 2026-04-07 by Constructor Tech
 use super::*;
 use crate::config::TenantConfig;
-use tenant_resolver_sdk::TenantStatus;
+use tenant_resolver_sdk::error::not_found_tenant_id;
+use tenant_resolver_sdk::{GetDescendantsOptions, TenantStatus};
 use uuid::Uuid;
 
 // Helper to create a test tenant config
@@ -221,10 +222,28 @@ fn collect_ancestors_starting_tenant_is_barrier() {
     assert_eq!(ancestors[0].id, a_id);
 }
 
-// ==================== collect_descendants tests ====================
+// ==================== descendants_page tests ====================
+
+/// Ids of one page of the descendants of `id` under `options`.
+fn page_ids(service: &Service, id: TenantId, options: &GetDescendantsOptions) -> Vec<TenantId> {
+    let page = service
+        .descendants_page(id, options)
+        .expect("descendants page");
+    assert_eq!(page.tenant.id, id);
+    assert!(page.next_cursor.is_none(), "one page expected");
+    page.descendants.iter().map(|t| t.id).collect()
+}
+
+fn respect() -> GetDescendantsOptions {
+    GetDescendantsOptions::new()
+}
+
+fn ignore() -> GetDescendantsOptions {
+    GetDescendantsOptions::new().with_barrier_mode(BarrierMode::Ignore)
+}
 
 #[test]
-fn collect_descendants_no_children() {
+fn descendants_page_no_children() {
     let cfg = StaticTrPluginConfig {
         tenants: vec![tenant(TENANT_A, "Root", TenantStatus::Active)],
         ..Default::default()
@@ -232,12 +251,12 @@ fn collect_descendants_no_children() {
     let service = Service::from_config(&cfg).expect("valid config");
     let a_id = TenantId(Uuid::parse_str(TENANT_A).unwrap());
 
-    let descendants = service.collect_descendants(a_id, &[], BarrierMode::Respect, None);
+    let descendants = page_ids(&service, a_id, &respect());
     assert!(descendants.is_empty());
 }
 
 #[test]
-fn collect_descendants_linear_hierarchy() {
+fn descendants_page_linear_hierarchy() {
     // A -> B -> C
     let cfg = StaticTrPluginConfig {
         tenants: vec![
@@ -254,20 +273,20 @@ fn collect_descendants_linear_hierarchy() {
     let c_id = TenantId(Uuid::parse_str(TENANT_C).unwrap());
 
     // Descendants of A (unlimited depth)
-    let descendants = service.collect_descendants(a_id, &[], BarrierMode::Respect, None);
+    let descendants = page_ids(&service, a_id, &respect());
     assert_eq!(descendants.len(), 2);
     // Pre-order: B first, then C
-    assert_eq!(descendants[0].id, b_id);
-    assert_eq!(descendants[1].id, c_id);
+    assert_eq!(descendants[0], b_id);
+    assert_eq!(descendants[1], c_id);
 
     // Descendants of A (depth 1 = direct children only)
-    let descendants = service.collect_descendants(a_id, &[], BarrierMode::Respect, Some(1));
+    let descendants = page_ids(&service, a_id, &respect().with_max_depth(1));
     assert_eq!(descendants.len(), 1);
-    assert_eq!(descendants[0].id, b_id);
+    assert_eq!(descendants[0], b_id);
 }
 
 #[test]
-fn collect_descendants_with_barrier() {
+fn descendants_page_with_barrier() {
     // A -> B (barrier) -> C
     let cfg = StaticTrPluginConfig {
         tenants: vec![
@@ -284,18 +303,18 @@ fn collect_descendants_with_barrier() {
     let c_id = TenantId(Uuid::parse_str(TENANT_C).unwrap());
 
     // With BarrierMode::Respect, descendants of A exclude B (barrier) and its subtree
-    let descendants = service.collect_descendants(a_id, &[], BarrierMode::Respect, None);
+    let descendants = page_ids(&service, a_id, &respect());
     assert!(descendants.is_empty());
 
     // With BarrierMode::Ignore, descendants include B and C
-    let descendants = service.collect_descendants(a_id, &[], BarrierMode::Ignore, None);
+    let descendants = page_ids(&service, a_id, &ignore());
     assert_eq!(descendants.len(), 2);
-    assert_eq!(descendants[0].id, b_id);
-    assert_eq!(descendants[1].id, c_id);
+    assert_eq!(descendants[0], b_id);
+    assert_eq!(descendants[1], c_id);
 }
 
 #[test]
-fn collect_descendants_mixed_barrier() {
+fn descendants_page_mixed_barrier() {
     // A -> B (barrier) -> C
     //   -> D (no barrier)
     let cfg = StaticTrPluginConfig {
@@ -313,9 +332,80 @@ fn collect_descendants_mixed_barrier() {
     let d_id = TenantId(Uuid::parse_str(TENANT_D).unwrap());
 
     // With BarrierMode::Respect, only D is visible
-    let descendants = service.collect_descendants(a_id, &[], BarrierMode::Respect, None);
+    let descendants = page_ids(&service, a_id, &respect());
     assert_eq!(descendants.len(), 1);
-    assert_eq!(descendants[0].id, d_id);
+    assert_eq!(descendants[0], d_id);
+}
+
+#[test]
+fn descendants_page_orders_siblings_by_id() {
+    // A -> D, B (configured out of id order), B -> C
+    let cfg = StaticTrPluginConfig {
+        tenants: vec![
+            tenant(TENANT_A, "Root", TenantStatus::Active),
+            tenant_with_parent(TENANT_D, "Child D", TENANT_A),
+            tenant_with_parent(TENANT_C, "Grandchild C", TENANT_B),
+            tenant_with_parent(TENANT_B, "Child B", TENANT_A),
+        ],
+        ..Default::default()
+    };
+    let service = Service::from_config(&cfg).expect("valid config");
+
+    let id = |s: &str| TenantId(Uuid::parse_str(s).unwrap());
+    assert_eq!(
+        service.children.get(&id(TENANT_A)),
+        Some(&vec![id(TENANT_B), id(TENANT_D)]),
+        "the children index is ordered by id"
+    );
+    assert_eq!(
+        page_ids(&service, id(TENANT_A), &respect()),
+        vec![id(TENANT_B), id(TENANT_C), id(TENANT_D)],
+        "pre-order with siblings by id"
+    );
+}
+
+#[test]
+fn descendants_page_status_filter_does_not_prune() {
+    // A -> B (suspended) -> C (active)
+    let cfg = StaticTrPluginConfig {
+        tenants: vec![
+            tenant(TENANT_A, "Root", TenantStatus::Active),
+            {
+                let mut t = tenant_with_parent(TENANT_B, "Suspended", TENANT_A);
+                t.status = TenantStatus::Suspended;
+                t
+            },
+            tenant_with_parent(TENANT_C, "Child of Suspended", TENANT_B),
+        ],
+        ..Default::default()
+    };
+    let service = Service::from_config(&cfg).expect("valid config");
+
+    let id = |s: &str| TenantId(Uuid::parse_str(s).unwrap());
+    assert_eq!(
+        page_ids(
+            &service,
+            id(TENANT_A),
+            &respect().with_status([TenantStatus::Active])
+        ),
+        vec![id(TENANT_C)],
+        "the suspended B is not emitted, its active child is"
+    );
+}
+
+#[test]
+fn descendants_page_missing_tenant() {
+    let cfg = StaticTrPluginConfig {
+        tenants: vec![tenant(TENANT_A, "Root", TenantStatus::Active)],
+        ..Default::default()
+    };
+    let service = Service::from_config(&cfg).expect("valid config");
+    let missing = TenantId(Uuid::parse_str(TENANT_B).unwrap());
+
+    let err = service
+        .descendants_page(missing, &respect())
+        .expect_err("a missing tenant");
+    assert_eq!(not_found_tenant_id(&err), Some(missing));
 }
 
 // ==================== is_ancestor_of tests ====================
@@ -475,17 +565,34 @@ fn is_ancestor_of_nonexistent() {
     let a_id = TenantId(Uuid::parse_str(TENANT_A).unwrap());
     let nonexistent = TenantId(Uuid::parse_str(TENANT_B).unwrap());
 
+    let missing = |result: Result<bool, CanonicalError>| {
+        not_found_tenant_id(&result.expect_err("a tenant NotFound"))
+    };
+
     // Nonexistent ancestor
-    assert!(matches!(
-        service.is_ancestor_of(nonexistent, a_id, BarrierMode::Respect),
-        Err(TenantResolverError::TenantNotFound { tenant_id }) if tenant_id == nonexistent
-    ));
+    assert_eq!(
+        missing(service.is_ancestor_of(nonexistent, a_id, BarrierMode::Respect)),
+        Some(nonexistent)
+    );
 
     // Nonexistent descendant
-    assert!(matches!(
-        service.is_ancestor_of(a_id, nonexistent, BarrierMode::Respect),
-        Err(TenantResolverError::TenantNotFound { tenant_id }) if tenant_id == nonexistent
-    ));
+    assert_eq!(
+        missing(service.is_ancestor_of(a_id, nonexistent, BarrierMode::Respect)),
+        Some(nonexistent)
+    );
+
+    // Both missing: the ancestor is reported
+    let other = TenantId(Uuid::parse_str(TENANT_C).unwrap());
+    assert_eq!(
+        missing(service.is_ancestor_of(nonexistent, other, BarrierMode::Respect)),
+        Some(nonexistent)
+    );
+
+    // Self-check of a missing tenant
+    assert_eq!(
+        missing(service.is_ancestor_of(nonexistent, nonexistent, BarrierMode::Respect)),
+        Some(nonexistent)
+    );
 }
 
 // Cycle termination used to be tested here, but `StaticTrPluginConfig::validate`

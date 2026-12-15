@@ -39,6 +39,7 @@ uuid = { workspace = true }
 
 # Error handling
 anyhow = { workspace = true }
+toolkit-canonical-errors = { workspace = true }
 
 # Serialization
 serde = { workspace = true }
@@ -51,12 +52,11 @@ tracing = { workspace = true }
 inventory = { workspace = true }
 
 [dev-dependencies]
+tracing-test = { workspace = true, features = ["no-env-filter"] }
 toolkit = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["rt", "macros"] }
 tokio-util = { workspace = true }
-# Test fakes synthesize the `CanonicalError` envelope the RG trait now
-# returns (ADR 0005). Production code only projects it via the SDK's
-# `ResourceGroupError::from`, so this is dev-only.
-toolkit-canonical-errors = { workspace = true }
+# The plugin conformance suite (`testing::conformance`).
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }
 # `gts_id!` for GTS literals in tests (DE0904).
 toolkit-gts = { workspace = true }

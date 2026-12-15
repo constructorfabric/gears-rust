@@ -1,5 +1,5 @@
 // Created: 2026-04-16 by Constructor Tech
-// Updated: 2026-04-29 by Constructor Tech
+// Updated: 2026-12-15 by Constructor Tech
 
 use std::sync::Arc;
 
@@ -10,16 +10,19 @@ use resource_group_sdk::models::{
     GroupHierarchy, GroupHierarchyWithDepth, ResourceGroup, ResourceGroupMembership,
     ResourceGroupWithDepth,
 };
+use tenant_resolver_sdk::error::not_found_tenant_id;
+use tenant_resolver_sdk::testing::conformance;
 use tenant_resolver_sdk::{
-    BarrierMode, GetAncestorsOptions, GetDescendantsOptions, GetTenantsOptions, IsAncestorOptions,
-    TenantId, TenantResolverError, TenantResolverPluginClient, TenantStatus,
+    BarrierMode, GetAncestorsOptions, GetDescendantsOptions, GetRootTenantOptions,
+    GetTenantOptions, GetTenantsRequest, IsAncestorOptions, TenantId, TenantInfo,
+    TenantResolverPluginBackend, TenantStatus, is_tenant_not_found,
 };
 use toolkit::api::odata::MAX_FILTER_LEN;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_gts::gts_id;
 use toolkit_odata::ast::{CompareOperator, Expr, Value};
 use toolkit_odata::{ODataQuery, Page, PageInfo};
-use toolkit_security::{PlatformSecurityContext, SecurityContext};
+use toolkit_security::PlatformSecurityContext;
 use uuid::Uuid;
 
 use crate::domain::service::{Service, ids_per_list_request};
@@ -282,8 +285,104 @@ fn service_with(mock: MockRgHierarchy) -> Service {
     Service::new(Arc::new(mock), vec![TENANT_GROUP_TYPE_ID.to_owned()])
 }
 
-fn ctx() -> SecurityContext {
-    SecurityContext::anonymous()
+fn ctx() -> PlatformSecurityContext {
+    PlatformSecurityContext::outbound_marker()
+}
+
+/// The RG view of `tenants`: each tenant a group of its tenant type (default
+/// `TENANT_GROUP_TYPE_ID`) whose metadata carries `status` and
+/// `self_managed`, with per-group ancestor and descendant pages as RG
+/// returns them (the anchor at depth 0).
+fn rg_of(tenants: &[TenantInfo]) -> MockRgHierarchy {
+    use std::collections::HashMap;
+
+    let groups: HashMap<Uuid, &TenantInfo> = tenants.iter().map(|t| (t.id.0, t)).collect();
+    let group = |t: &TenantInfo, depth: i32| {
+        let mut g = make_group(
+            t.id.0,
+            &t.name,
+            t.parent_id.map(|p| p.0),
+            depth,
+            Some(serde_json::json!({
+                "status": serde_json::to_value(t.status).unwrap(),
+                "self_managed": t.self_managed,
+            })),
+        );
+        if let Some(code) = &t.tenant_type {
+            g.code.clone_from(code);
+        }
+        g
+    };
+
+    let mut ancestors_by_id = HashMap::new();
+    let mut descendants_by_id: HashMap<Uuid, Vec<ResourceGroupWithDepth>> = HashMap::new();
+    for t in tenants {
+        let mut chain = vec![group(t, 0)];
+        let mut parent = t.parent_id;
+        let mut depth = 0;
+        while let Some(p) = parent {
+            depth += 1;
+            let p = groups[&p.0];
+            chain.push(group(p, -depth));
+            // `t` is a descendant of `p` at `depth`.
+            descendants_by_id
+                .entry(p.id.0)
+                .or_default()
+                .push(group(t, depth));
+            parent = p.parent_id;
+        }
+        ancestors_by_id.insert(t.id.0, chain);
+        descendants_by_id
+            .entry(t.id.0)
+            .or_default()
+            .push(group(t, 0));
+    }
+    MockRgHierarchy {
+        ancestors: vec![],
+        descendants: vec![],
+        ancestors_by_id,
+        descendants_by_id,
+    }
+}
+
+fn backend_of(tenants: &[TenantInfo]) -> Arc<dyn TenantResolverPluginBackend> {
+    Arc::new(service_with(rg_of(tenants)))
+}
+
+fn assert_tenant_missing<T: std::fmt::Debug>(result: Result<T, CanonicalError>, missing: Uuid) {
+    let err = result.expect_err("a tenant NotFound expected");
+    assert_eq!(
+        not_found_tenant_id(&err),
+        Some(TenantId(missing)),
+        "expected the tenant NotFound of {missing}, got {err:?}"
+    );
+}
+
+fn assert_internal<T: std::fmt::Debug>(result: Result<T, CanonicalError>) -> CanonicalError {
+    match result {
+        Err(err @ CanonicalError::Internal { .. }) => err,
+        other => panic!("expected Internal, got {other:?}"),
+    }
+}
+
+// -- Conformance --
+
+#[tokio::test]
+async fn conformance_common() {
+    conformance::common(
+        |tenants: Vec<TenantInfo>| async move { backend_of(&tenants) },
+        Some(TENANT_GROUP_TYPE_ID),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn conformance_hierarchy() {
+    conformance::hierarchy(
+        |tenants: Vec<TenantInfo>| async move { backend_of(&tenants) },
+        Some(TENANT_GROUP_TYPE_ID),
+    )
+    .await;
 }
 
 // -- get_tenant tests --
@@ -294,7 +393,11 @@ async fn get_tenant_returns_info() {
     let mock = MockRgHierarchy::ancestors_only(vec![make_group(t1, "Root", None, 0, None)]);
     let svc = service_with(mock);
 
-    let tenant = svc.get_tenant(&ctx(), TenantId(t1)).await.unwrap();
+    let tenant = svc
+        .get_tenant(ctx(), TenantId(t1), GetTenantOptions::new())
+        .await
+        .unwrap()
+        .tenant;
     assert_eq!(tenant.id, TenantId(t1));
     assert_eq!(tenant.name, "Root");
     assert_eq!(tenant.status, TenantStatus::Active);
@@ -314,7 +417,11 @@ async fn get_tenant_with_metadata() {
     )]);
     let svc = service_with(mock);
 
-    let tenant = svc.get_tenant(&ctx(), TenantId(t1)).await.unwrap();
+    let tenant = svc
+        .get_tenant(ctx(), TenantId(t1), GetTenantOptions::new())
+        .await
+        .unwrap()
+        .tenant;
     assert_eq!(tenant.status, TenantStatus::Suspended);
     assert!(tenant.self_managed);
 }
@@ -324,11 +431,149 @@ async fn get_tenant_not_found() {
     let mock = MockRgHierarchy::ancestors_only(vec![]);
     let svc = service_with(mock);
 
-    let err = svc.get_tenant(&ctx(), TenantId(Uuid::now_v7())).await;
-    assert!(matches!(
-        err,
-        Err(TenantResolverError::TenantNotFound { .. })
-    ));
+    let missing = Uuid::now_v7();
+    assert_tenant_missing(
+        svc.get_tenant(ctx(), TenantId(missing), GetTenantOptions::new())
+            .await,
+        missing,
+    );
+}
+
+// -- Metadata status --
+
+/// Metadata without `status` (existing data) is an active tenant.
+#[tokio::test]
+async fn missing_status_is_active() {
+    let t1 = Uuid::now_v7();
+    let mock = MockRgHierarchy::ancestors_only(vec![make_group(
+        t1,
+        "NoStatus",
+        None,
+        0,
+        Some(serde_json::json!({"self_managed": false})),
+    )]);
+    let svc = service_with(mock);
+
+    let tenant = svc
+        .get_tenant(ctx(), TenantId(t1), GetTenantOptions::new())
+        .await
+        .unwrap()
+        .tenant;
+    assert_eq!(tenant.status, TenantStatus::Active);
+}
+
+/// An unrecognized `status` fails closed: `Internal`, never `Active`.
+#[tokio::test]
+async fn unknown_status_is_internal() {
+    let root = Uuid::now_v7();
+    let child = Uuid::now_v7();
+    for status in [
+        serde_json::json!("archived"),
+        serde_json::json!("ACTIVE"),
+        serde_json::json!(1),
+        serde_json::Value::Null,
+    ] {
+        let bad = make_group(
+            child,
+            "Bad",
+            Some(root),
+            0,
+            Some(serde_json::json!({ "status": status })),
+        );
+        let mut bad_below = bad.clone();
+        bad_below.hierarchy.depth = 1;
+        let mock = MockRgHierarchy {
+            ancestors: vec![bad, make_group(root, "Root", None, -1, None)],
+            descendants: vec![make_group(root, "Root", None, 0, None), bad_below],
+            ancestors_by_id: std::collections::HashMap::new(),
+            descendants_by_id: std::collections::HashMap::new(),
+        };
+        let svc = service_with(mock);
+
+        let err = assert_internal(
+            svc.get_tenant(ctx(), TenantId(child), GetTenantOptions::new())
+                .await,
+        );
+        assert!(
+            !err.diagnostic().is_some_and(|d| d.contains("archived")),
+            "the raw status is not returned: {err}"
+        );
+        assert_internal(
+            svc.get_tenants(ctx(), GetTenantsRequest::new([TenantId(child)]))
+                .await,
+        );
+        assert_internal(
+            svc.get_ancestors(ctx(), TenantId(child), GetAncestorsOptions::new())
+                .await,
+        );
+        assert_internal(
+            svc.get_descendants(ctx(), TenantId(root), GetDescendantsOptions::new())
+                .await,
+        );
+    }
+}
+
+// -- get_root_tenant tests --
+
+#[tokio::test]
+async fn get_root_tenant_is_the_only_parentless_tenant() {
+    let root = Uuid::now_v7();
+    let child = Uuid::now_v7();
+    let mut dept = make_group(Uuid::now_v7(), "Dept", None, 0, None);
+    dept.code = gts_id!("cf.core.rg.group.v2~x.test._.dept.v1~").to_owned();
+    let mock = MockRgHierarchy::ancestors_only(vec![
+        make_group(child, "Child", Some(root), 0, None),
+        make_group(root, "Root", None, -1, None),
+        // A parentless group of another type is not a tenant.
+        dept,
+    ]);
+    let svc = service_with(mock);
+
+    let tenant = svc
+        .get_root_tenant(ctx(), GetRootTenantOptions::new())
+        .await
+        .unwrap()
+        .tenant;
+    assert_eq!(tenant.id, TenantId(root));
+    assert_eq!(tenant.name, "Root");
+    assert_eq!(tenant.parent_id, None);
+}
+
+/// Two parentless tenant groups break the single-root rule (ADR-0004).
+#[tokio::test]
+async fn get_root_tenant_with_two_roots_is_internal() {
+    let mock = MockRgHierarchy::ancestors_only(vec![
+        make_group(Uuid::now_v7(), "Root A", None, 0, None),
+        make_group(Uuid::now_v7(), "Root B", None, 0, None),
+    ]);
+    let svc = service_with(mock);
+
+    let err = assert_internal(
+        svc.get_root_tenant(ctx(), GetRootTenantOptions::new())
+            .await,
+    );
+    assert!(
+        err.diagnostic()
+            .is_some_and(|d| d.contains("2 root tenants")),
+        "names the count: {:?}",
+        err.diagnostic()
+    );
+}
+
+#[tokio::test]
+async fn get_root_tenant_without_a_root_is_internal() {
+    let svc = service_with(MockRgHierarchy::ancestors_only(vec![]));
+
+    let err = assert_internal(
+        svc.get_root_tenant(ctx(), GetRootTenantOptions::new())
+            .await,
+    );
+    assert!(
+        err.diagnostic()
+            .is_some_and(|d| d.contains("0 root tenants")),
+        "names the count: {:?}",
+        err.diagnostic()
+    );
 }
 
 // -- get_tenants tests --
@@ -375,18 +620,17 @@ async fn get_tenants_deduplicates_and_filters_status() {
 
     let result = svc
         .get_tenants(
-            &ctx(),
-            &[
+            ctx(),
+            GetTenantsRequest::new([
                 TenantId(t_active),
                 TenantId(t_active),
                 TenantId(t_suspended),
-            ],
-            &GetTenantsOptions {
-                status: vec![TenantStatus::Active],
-            },
+            ])
+            .with_status([TenantStatus::Active]),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .tenants;
 
     assert_eq!(
         result.len(),
@@ -411,14 +655,10 @@ async fn get_tenants_skips_not_found() {
     let svc = service_with(mock);
 
     let result = svc
-        .get_tenants(
-            &ctx(),
-            &[TenantId(Uuid::now_v7())],
-            &GetTenantsOptions::default(),
-        )
+        .get_tenants(ctx(), GetTenantsRequest::new([TenantId(Uuid::now_v7())]))
         .await
         .unwrap();
-    assert!(result.is_empty());
+    assert!(result.tenants.is_empty());
 }
 
 #[tokio::test]
@@ -435,16 +675,17 @@ async fn get_tenants_chunks_large_id_lists() {
     requested.extend(ids.iter().take(10).copied().map(TenantId));
 
     let result = svc
-        .get_tenants(&ctx(), &requested, &GetTenantsOptions::default())
+        .get_tenants(ctx(), GetTenantsRequest::new(requested.clone()))
         .await
-        .unwrap();
+        .unwrap()
+        .tenants;
     let got: Vec<Uuid> = result.iter().map(|t| t.id.0).collect();
     assert_eq!(got, ids, "every tenant once, chunks merged in input order");
 
     // Each request carries at most 100 ids and a `$filter` well under 8 KiB.
     let rg = Arc::new(CapturingRg::default());
     let svc = Service::new(rg.clone(), vec![TENANT_GROUP_TYPE_ID.to_owned()]);
-    svc.get_tenants(&ctx(), &requested, &GetTenantsOptions::default())
+    svc.get_tenants(ctx(), GetTenantsRequest::new(requested))
         .await
         .unwrap();
     let filters = rg.filters.lock().unwrap().clone();
@@ -470,11 +711,13 @@ async fn get_tenants_chunks_fit_the_filter_limit_with_many_tenant_types() {
     for types in [1, 100, largest] {
         let rg = Arc::new(CapturingRg::default());
         let svc = Service::new(rg.clone(), vec![TENANT_GROUP_TYPE_ID.to_owned(); types]);
-        svc.get_tenants(&ctx(), &requested, &GetTenantsOptions::default())
+        svc.get_tenants(ctx(), GetTenantsRequest::new(requested.clone()))
             .await
             .unwrap();
         // The single-node lookup, the longest of the other filters.
-        svc.get_tenant(&ctx(), requested[0]).await.unwrap_err();
+        svc.get_tenant(ctx(), requested[0], GetTenantOptions::new())
+            .await
+            .unwrap_err();
 
         let filters = rg.filters.lock().unwrap().clone();
         let lengths: Vec<usize> = filters
@@ -503,7 +746,7 @@ async fn get_ancestors_returns_parent_chain() {
     let svc = service_with(mock);
 
     let resp = svc
-        .get_ancestors(&ctx(), TenantId(child), &GetAncestorsOptions::default())
+        .get_ancestors(ctx(), TenantId(child), GetAncestorsOptions::new())
         .await
         .unwrap();
 
@@ -530,11 +773,9 @@ async fn get_ancestors_barrier_on_self_returns_empty() {
 
     let resp = svc
         .get_ancestors(
-            &ctx(),
+            ctx(),
             TenantId(barrier_child),
-            &GetAncestorsOptions {
-                barrier_mode: BarrierMode::Respect,
-            },
+            GetAncestorsOptions::new().with_barrier_mode(BarrierMode::Respect),
         )
         .await
         .unwrap();
@@ -566,11 +807,9 @@ async fn get_ancestors_barrier_on_ancestor_stops_traversal() {
 
     let resp = svc
         .get_ancestors(
-            &ctx(),
+            ctx(),
             TenantId(child),
-            &GetAncestorsOptions {
-                barrier_mode: BarrierMode::Respect,
-            },
+            GetAncestorsOptions::new().with_barrier_mode(BarrierMode::Respect),
         )
         .await
         .unwrap();
@@ -600,11 +839,9 @@ async fn get_ancestors_ignore_barrier_returns_all() {
 
     let resp = svc
         .get_ancestors(
-            &ctx(),
+            ctx(),
             TenantId(child),
-            &GetAncestorsOptions {
-                barrier_mode: BarrierMode::Ignore,
-            },
+            GetAncestorsOptions::new().with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap();
@@ -627,12 +864,13 @@ async fn get_descendants_returns_subtree() {
     let svc = service_with(mock);
 
     let resp = svc
-        .get_descendants(&ctx(), TenantId(root), &GetDescendantsOptions::default())
+        .get_descendants(ctx(), TenantId(root), GetDescendantsOptions::new())
         .await
         .unwrap();
 
     assert_eq!(resp.tenant.id, TenantId(root));
     assert_eq!(resp.descendants.len(), 2);
+    assert!(resp.next_cursor.is_none());
 }
 
 /// Rows whose type is not a configured tenant type are dropped even when RG
@@ -651,7 +889,7 @@ async fn get_descendants_drops_non_tenant_types() {
     let svc = service_with(mock);
 
     let resp = svc
-        .get_descendants(&ctx(), TenantId(root), &GetDescendantsOptions::default())
+        .get_descendants(ctx(), TenantId(root), GetDescendantsOptions::new())
         .await
         .unwrap();
 
@@ -681,12 +919,9 @@ async fn get_descendants_barrier_excludes_subtree() {
 
     let resp = svc
         .get_descendants(
-            &ctx(),
+            ctx(),
             TenantId(root),
-            &GetDescendantsOptions {
-                barrier_mode: BarrierMode::Respect,
-                ..Default::default()
-            },
+            GetDescendantsOptions::new().with_barrier_mode(BarrierMode::Respect),
         )
         .await
         .unwrap();
@@ -722,18 +957,48 @@ async fn get_descendants_status_filter() {
 
     let resp = svc
         .get_descendants(
-            &ctx(),
+            ctx(),
             TenantId(root),
-            &GetDescendantsOptions {
-                status: vec![TenantStatus::Active],
-                ..Default::default()
-            },
+            GetDescendantsOptions::new().with_status([TenantStatus::Active]),
         )
         .await
         .unwrap();
 
     assert_eq!(resp.descendants.len(), 1);
     assert_eq!(resp.descendants[0].id, TenantId(active));
+}
+
+/// The status filter selects what is emitted, not what is walked: an active
+/// tenant under a suspended one is still returned.
+#[tokio::test]
+async fn get_descendants_status_filter_does_not_prune() {
+    let root = Uuid::now_v7();
+    let suspended = Uuid::now_v7();
+    let below = Uuid::now_v7();
+    let mock = MockRgHierarchy::descendants_only(vec![
+        make_group(root, "Root", None, 0, None),
+        make_group(
+            suspended,
+            "Suspended",
+            Some(root),
+            1,
+            Some(serde_json::json!({"status": "suspended"})),
+        ),
+        make_group(below, "Below", Some(suspended), 2, None),
+    ]);
+    let svc = service_with(mock);
+
+    let resp = svc
+        .get_descendants(
+            ctx(),
+            TenantId(root),
+            GetDescendantsOptions::new().with_status([TenantStatus::Active]),
+        )
+        .await
+        .unwrap();
+
+    let ids: Vec<TenantId> = resp.descendants.iter().map(|d| d.id).collect();
+    assert_eq!(ids, vec![TenantId(below)]);
 }
 
 #[tokio::test]
@@ -750,12 +1015,9 @@ async fn get_descendants_max_depth() {
 
     let resp = svc
         .get_descendants(
-            &ctx(),
+            ctx(),
             TenantId(root),
-            &GetDescendantsOptions {
-                max_depth: Some(1),
-                ..Default::default()
-            },
+            GetDescendantsOptions::new().with_max_depth(1),
         )
         .await
         .unwrap();
@@ -763,6 +1025,26 @@ async fn get_descendants_max_depth() {
     // Only direct children (depth=1), not grandchild (depth=2)
     assert_eq!(resp.descendants.len(), 1);
     assert_eq!(resp.descendants[0].id, TenantId(child));
+}
+
+/// A bad page size is refused before resource-group is read.
+#[tokio::test]
+async fn get_descendants_validates_before_reading() {
+    let rg = Arc::new(CapturingRg::default());
+    let svc = Service::new(rg.clone(), vec![TENANT_GROUP_TYPE_ID.to_owned()]);
+
+    let result = svc
+        .get_descendants(
+            ctx(),
+            TenantId(Uuid::now_v7()),
+            GetDescendantsOptions::new().with_limit(0),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(CanonicalError::InvalidArgument { .. })),
+        "{result:?}"
+    );
+    assert!(rg.filters.lock().unwrap().is_empty(), "no RG call");
 }
 
 // -- is_ancestor tests --
@@ -774,25 +1056,18 @@ async fn is_ancestor_self_returns_false() {
     let svc = service_with(mock);
 
     let result = svc
-        .is_ancestor(
-            &ctx(),
-            TenantId(t1),
-            TenantId(t1),
-            &IsAncestorOptions::default(),
-        )
+        .is_ancestor(ctx(), TenantId(t1), TenantId(t1), IsAncestorOptions::new())
         .await
         .unwrap();
-    assert!(!result, "self is not an ancestor of self");
+    assert!(!result.is_ancestor, "self is not an ancestor of self");
 }
 
 #[tokio::test]
 async fn is_ancestor_true_for_parent() {
     let root = Uuid::now_v7();
     let child = Uuid::now_v7();
-    // `is_ancestor` calls `resolve_tenant(root)` first, then
-    // `resolve_ancestors(child)`. Each query must see its own distinct
-    // ancestor chain — otherwise the first call would pass by returning
-    // child's depth=0 row as if it were root's. Dispatch by group_id.
+    // Dispatch by group_id so each lookup sees its own chain — otherwise an
+    // existence check for `root` could pass by returning child's depth=0 row.
     let mock = MockRgHierarchy::ancestors_by_id(std::collections::HashMap::from([
         (root, vec![make_group(root, "Root", None, 0, None)]),
         (
@@ -807,23 +1082,21 @@ async fn is_ancestor_true_for_parent() {
 
     let result = svc
         .is_ancestor(
-            &ctx(),
+            ctx(),
             TenantId(root),
             TenantId(child),
-            &IsAncestorOptions::default(),
+            IsAncestorOptions::new(),
         )
         .await
         .unwrap();
-    assert!(result);
+    assert!(result.is_ancestor);
 }
 
 #[tokio::test]
 async fn is_ancestor_barrier_descendant_returns_false() {
     let root = Uuid::now_v7();
     let barrier_child = Uuid::now_v7();
-    // Same dispatch requirement as `is_ancestor_true_for_parent`: the
-    // existence check for `root` must resolve against root's own ancestor
-    // chain, not the barrier child's.
+    // Same dispatch requirement as `is_ancestor_true_for_parent`.
     let mock = MockRgHierarchy::ancestors_by_id(std::collections::HashMap::from([
         (root, vec![make_group(root, "Root", None, 0, None)]),
         (
@@ -844,74 +1117,214 @@ async fn is_ancestor_barrier_descendant_returns_false() {
 
     let result = svc
         .is_ancestor(
-            &ctx(),
+            ctx(),
             TenantId(root),
             TenantId(barrier_child),
-            &IsAncestorOptions {
-                barrier_mode: BarrierMode::Respect,
-            },
+            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Respect),
         )
         .await
         .unwrap();
-    assert!(!result, "barrier descendant blocks ancestor claim");
+    assert!(
+        !result.is_ancestor,
+        "barrier descendant blocks ancestor claim"
+    );
+}
+
+/// A missing ancestor is a tenant `NotFound`, not `false`.
+#[tokio::test]
+async fn is_ancestor_missing_ancestor_is_not_found() {
+    let root = Uuid::now_v7();
+    let missing = Uuid::now_v7();
+    let mock = MockRgHierarchy::ancestors_by_id(std::collections::HashMap::from([(
+        root,
+        vec![make_group(root, "Root", None, 0, None)],
+    )]));
+    let svc = service_with(mock);
+
+    for mode in [BarrierMode::Respect, BarrierMode::Ignore] {
+        assert_tenant_missing(
+            svc.is_ancestor(
+                ctx(),
+                TenantId(missing),
+                TenantId(root),
+                IsAncestorOptions::new().with_barrier_mode(mode),
+            )
+            .await,
+            missing,
+        );
+    }
+}
+
+/// Both missing: the ancestor is reported.
+#[tokio::test]
+async fn is_ancestor_both_missing_reports_the_ancestor() {
+    let svc = service_with(MockRgHierarchy::ancestors_by_id(
+        std::collections::HashMap::from([(Uuid::now_v7(), vec![])]),
+    ));
+    let ancestor = Uuid::now_v7();
+    let descendant = Uuid::now_v7();
+
+    assert_tenant_missing(
+        svc.is_ancestor(
+            ctx(),
+            TenantId(ancestor),
+            TenantId(descendant),
+            IsAncestorOptions::new(),
+        )
+        .await,
+        ancestor,
+    );
 }
 
 // -- RG error handling --
 
-#[tokio::test]
-async fn rg_error_propagates() {
-    struct FailingRg;
+/// Resource-group's error scopes, as its REST layer declares them.
+#[toolkit_canonical_errors::resource_error(gts_id!("cf.core.rg.group.v2~"))]
+struct Group;
+#[toolkit_canonical_errors::resource_error(gts_id!("cf.core.rg.group_membership.v1~"))]
+struct Membership;
 
-    #[async_trait]
-    impl PlatformResourceGroupReadApi for FailingRg {
-        async fn get_group_descendants(
-            &self,
-            _ctx: &PlatformSecurityContext,
-            _group_id: Uuid,
-            _query: &ODataQuery,
-        ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError> {
-            Err(CanonicalError::internal("rg backend error").create())
-        }
+/// Fails every call with the error its function builds from the anchor id.
+struct FailingRg(fn(Uuid) -> CanonicalError);
 
-        async fn get_group_ancestors(
-            &self,
-            _ctx: &PlatformSecurityContext,
-            _group_id: Uuid,
-            _query: &ODataQuery,
-        ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError> {
-            Err(CanonicalError::internal("rg backend error").create())
-        }
-
-        async fn list_groups(
-            &self,
-            _ctx: &PlatformSecurityContext,
-            _query: &ODataQuery,
-        ) -> Result<Page<ResourceGroup>, CanonicalError> {
-            Err(CanonicalError::internal("rg backend error").create())
-        }
-
-        async fn get_group(
-            &self,
-            _ctx: &PlatformSecurityContext,
-            _id: Uuid,
-        ) -> Result<ResourceGroup, CanonicalError> {
-            Err(CanonicalError::internal("rg backend error").create())
-        }
-
-        async fn list_memberships(
-            &self,
-            _ctx: &PlatformSecurityContext,
-            _query: &ODataQuery,
-        ) -> Result<Page<ResourceGroupMembership>, CanonicalError> {
-            Err(CanonicalError::internal("rg backend error").create())
-        }
+#[async_trait]
+impl PlatformResourceGroupReadApi for FailingRg {
+    async fn get_group_descendants(
+        &self,
+        _ctx: &PlatformSecurityContext,
+        group_id: Uuid,
+        _query: &ODataQuery,
+    ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError> {
+        Err((self.0)(group_id))
     }
 
-    let svc = Service::new(Arc::new(FailingRg), vec![TENANT_GROUP_TYPE_ID.to_owned()]);
-    let err = svc.get_tenant(&ctx(), TenantId(Uuid::now_v7())).await;
+    async fn get_group_ancestors(
+        &self,
+        _ctx: &PlatformSecurityContext,
+        group_id: Uuid,
+        _query: &ODataQuery,
+    ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError> {
+        Err((self.0)(group_id))
+    }
+
+    async fn list_groups(
+        &self,
+        _ctx: &PlatformSecurityContext,
+        _query: &ODataQuery,
+    ) -> Result<Page<ResourceGroup>, CanonicalError> {
+        Err((self.0)(Uuid::nil()))
+    }
+
+    async fn get_group(
+        &self,
+        _ctx: &PlatformSecurityContext,
+        id: Uuid,
+    ) -> Result<ResourceGroup, CanonicalError> {
+        Err((self.0)(id))
+    }
+
+    async fn list_memberships(
+        &self,
+        _ctx: &PlatformSecurityContext,
+        _query: &ODataQuery,
+    ) -> Result<Page<ResourceGroupMembership>, CanonicalError> {
+        Err((self.0)(Uuid::nil()))
+    }
+}
+
+fn failing(make: fn(Uuid) -> CanonicalError) -> Service {
+    Service::new(
+        Arc::new(FailingRg(make)),
+        vec![TENANT_GROUP_TYPE_ID.to_owned()],
+    )
+}
+
+#[tokio::test]
+async fn rg_error_propagates() {
+    let svc = failing(|_| CanonicalError::internal("rg backend error").create());
+    let err = assert_internal(
+        svc.get_tenant(ctx(), TenantId(Uuid::now_v7()), GetTenantOptions::new())
+            .await,
+    );
     assert!(
-        matches!(err, Err(TenantResolverError::Internal(_))),
-        "RG error should map to Internal"
+        !err.diagnostic()
+            .is_some_and(|d| d.contains("rg backend error")),
+        "the RG text is not forwarded: {err}"
+    );
+    assert_internal(
+        svc.get_tenants(ctx(), GetTenantsRequest::new([TenantId(Uuid::now_v7())]))
+            .await,
+    );
+    assert_internal(
+        svc.get_root_tenant(ctx(), GetRootTenantOptions::new())
+            .await,
+    );
+}
+
+#[tokio::test]
+async fn rg_unavailable_is_service_unavailable() {
+    let svc = failing(|_| {
+        CanonicalError::service_unavailable()
+            .with_retry_after_seconds(7)
+            .create()
+    });
+    let result = svc
+        .get_ancestors(ctx(), TenantId(Uuid::now_v7()), GetAncestorsOptions::new())
+        .await;
+    match result {
+        Err(err @ CanonicalError::ServiceUnavailable { .. }) => {
+            assert_eq!(err.retry_after_seconds(), Some(7));
+        }
+        other => panic!("expected ServiceUnavailable, got {other:?}"),
+    }
+    assert!(matches!(
+        svc.get_root_tenant(ctx(), GetRootTenantOptions::new())
+            .await,
+        Err(CanonicalError::ServiceUnavailable { .. })
+    ));
+}
+
+/// RG's `NotFound` of the anchor group is the tenant's `NotFound`; any other
+/// `NotFound` (another resource, another id) is `Internal`, never absence.
+#[tokio::test]
+async fn rg_not_found_of_the_anchor_is_tenant_not_found() {
+    let svc = failing(|id| {
+        Group::not_found("group not found")
+            .with_resource(id.to_string())
+            .create()
+    });
+    let id = Uuid::now_v7();
+    assert_tenant_missing(
+        svc.get_descendants(ctx(), TenantId(id), GetDescendantsOptions::new())
+            .await,
+        id,
+    );
+    assert!(is_tenant_not_found(
+        &svc.get_tenant(ctx(), TenantId(id), GetTenantOptions::new())
+            .await
+            .unwrap_err()
+    ));
+
+    let other_id = failing(|_| {
+        Group::not_found("group not found")
+            .with_resource(Uuid::nil().to_string())
+            .create()
+    });
+    assert_internal(
+        other_id
+            .get_tenant(ctx(), TenantId(id), GetTenantOptions::new())
+            .await,
+    );
+
+    let other_resource = failing(|id| {
+        Membership::not_found("membership not found")
+            .with_resource(id.to_string())
+            .create()
+    });
+    assert_internal(
+        other_resource
+            .get_tenant(ctx(), TenantId(id), GetTenantOptions::new())
+            .await,
     );
 }
 
@@ -1366,27 +1779,197 @@ async fn configured_tenant_types_are_sent_as_type_in_filter() {
     let id = TenantId(Uuid::now_v7());
     // RG returns empty pages, so single-tenant lookups end in "not found"
     // and the batch lookup is empty; the emitted filters are what matters.
-    assert!(matches!(
-        svc.get_tenant(&ctx(), id).await,
-        Err(TenantResolverError::TenantNotFound { .. })
+    assert!(is_tenant_not_found(
+        &svc.get_tenant(ctx(), id, GetTenantOptions::new())
+            .await
+            .unwrap_err()
     ));
     assert!(
-        svc.get_tenants(&ctx(), &[id], &GetTenantsOptions::default())
+        svc.get_tenants(ctx(), GetTenantsRequest::new([id]))
             .await
             .unwrap()
+            .tenants
             .is_empty()
     );
-    assert!(matches!(
-        svc.get_descendants(&ctx(), id, &GetDescendantsOptions::default())
-            .await,
-        Err(TenantResolverError::TenantNotFound { .. })
+    assert!(is_tenant_not_found(
+        &svc.get_descendants(ctx(), id, GetDescendantsOptions::new())
+            .await
+            .unwrap_err()
     ));
 
+    // `get_descendants` reads the whole subtree, every group type, to link a
+    // tenant under a non-tenant group to its nearest tenant ancestor: no filter.
     let filters = rg.filters.lock().unwrap().clone();
-    assert_eq!(filters.len(), 3, "one RG call per lookup");
+    assert_eq!(filters.len(), 2, "one filtered RG call per point lookup");
     for f in &filters {
         let mut found = Vec::new();
         type_in_values(f, &mut found);
         assert_eq!(found, vec![tenant_types.clone()], "filter: {f:?}");
     }
+}
+
+/// Logs carry a fixed reason, never resource-group's text or a raw status.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn logs_carry_no_resource_group_text_or_raw_status() {
+    const SENTINEL: &str = "SENTINEL_7f3a";
+    let svc = failing(|_| CanonicalError::internal(SENTINEL).create());
+    assert_internal(
+        svc.get_tenant(ctx(), TenantId(Uuid::now_v7()), GetTenantOptions::new())
+            .await,
+    );
+    let svc = failing(|_| {
+        CanonicalError::service_unavailable()
+            .with_detail(SENTINEL)
+            .create()
+    });
+    let err = svc
+        .get_tenant(ctx(), TenantId(Uuid::now_v7()), GetTenantOptions::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CanonicalError::ServiceUnavailable { .. }),
+        "{err:?}"
+    );
+
+    let root = Uuid::now_v7();
+    let child = Uuid::now_v7();
+    let bad = make_group(
+        child,
+        "Bad",
+        Some(root),
+        0,
+        Some(serde_json::json!({ "status": SENTINEL })),
+    );
+    let mock = MockRgHierarchy {
+        ancestors: vec![bad, make_group(root, "Root", None, -1, None)],
+        descendants: vec![],
+        ancestors_by_id: std::collections::HashMap::new(),
+        descendants_by_id: std::collections::HashMap::new(),
+    };
+    assert_internal(
+        service_with(mock)
+            .get_tenant(ctx(), TenantId(child), GetTenantOptions::new())
+            .await,
+    );
+
+    assert!(logs_contain("reason=\"rg_error\""));
+    assert!(logs_contain("reason=\"rg_unavailable\""));
+    assert!(logs_contain("reason=\"unknown_status\""));
+    assert!(!logs_contain(SENTINEL));
+}
+
+/// A tenant under a non-tenant group hangs off its nearest tenant ancestor:
+/// A → folder D → B → B1 (self-managed). `get_descendants` emits B with A as
+/// its parent, as `is_ancestor` and `get_ancestors` see it, and B1 stays a
+/// barrier.
+#[tokio::test]
+async fn a_tenant_under_a_non_tenant_group_hangs_off_its_nearest_tenant_ancestor() {
+    let a = Uuid::from_u128(0xa);
+    let d = Uuid::from_u128(0xd);
+    let b = Uuid::from_u128(0xb);
+    let b1 = Uuid::from_u128(0xb1);
+    let mut folder = make_group(d, "D", Some(a), 1, None);
+    folder.code = "gts.cf.test.folder.v1~".to_owned();
+    let self_managed = Some(serde_json::json!({ "self_managed": true }));
+    let mut mock = MockRgHierarchy::ancestors_by_id(std::collections::HashMap::from([
+        (
+            b,
+            vec![
+                make_group(b, "B", Some(d), 0, None),
+                make_group(a, "A", None, -2, None),
+            ],
+        ),
+        (a, vec![make_group(a, "A", None, 0, None)]),
+    ]));
+    mock.descendants_by_id = std::collections::HashMap::from([
+        (
+            a,
+            vec![
+                make_group(a, "A", None, 0, None),
+                folder,
+                make_group(b, "B", Some(d), 2, None),
+                make_group(b1, "B1", Some(b), 3, self_managed.clone()),
+            ],
+        ),
+        (
+            b,
+            vec![
+                make_group(b, "B", Some(d), 0, None),
+                make_group(b1, "B1", Some(b), 1, self_managed),
+            ],
+        ),
+    ]);
+    let svc = service_with(mock);
+
+    let page = svc
+        .get_descendants(ctx(), TenantId(a), GetDescendantsOptions::new())
+        .await
+        .unwrap();
+    let ids: Vec<TenantId> = page.descendants.iter().map(|t| t.id).collect();
+    assert_eq!(ids, [TenantId(b)], "B1 is a barrier under respect");
+    assert_eq!(page.descendants[0].parent_id, Some(TenantId(a)));
+
+    let page = svc
+        .get_descendants(
+            ctx(),
+            TenantId(a),
+            GetDescendantsOptions::new().with_barrier_mode(BarrierMode::Ignore),
+        )
+        .await
+        .unwrap();
+    let ids: Vec<TenantId> = page.descendants.iter().map(|t| t.id).collect();
+    assert_eq!(ids, [TenantId(b), TenantId(b1)]);
+
+    let anc = svc
+        .get_ancestors(ctx(), TenantId(b), GetAncestorsOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(anc.tenant.parent_id, Some(TenantId(a)));
+    assert!(
+        svc.is_ancestor(ctx(), TenantId(a), TenantId(b), IsAncestorOptions::new())
+            .await
+            .unwrap()
+            .is_ancestor
+    );
+
+    // Every projection of B names A, never the folder D.
+    let got = svc
+        .get_tenant(ctx(), TenantId(b), GetTenantOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(got.tenant.parent_id, Some(TenantId(a)), "get_tenant");
+    let got = svc
+        .get_tenants(ctx(), GetTenantsRequest::new([TenantId(b), TenantId(b1)]))
+        .await
+        .unwrap();
+    let parents: std::collections::HashMap<TenantId, Option<TenantId>> =
+        got.tenants.iter().map(|t| (t.id, t.parent_id)).collect();
+    assert_eq!(parents[&TenantId(b)], Some(TenantId(a)), "get_tenants");
+    assert_eq!(parents[&TenantId(b1)], Some(TenantId(b)), "get_tenants");
+    let got = svc
+        .get_descendants(ctx(), TenantId(b), GetDescendantsOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        got.tenant.parent_id,
+        Some(TenantId(a)),
+        "the descendants pivot"
+    );
+}
+
+/// A non-tenant group is not a tenant: descendants of it are a tenant `NotFound`.
+#[tokio::test]
+async fn descendants_of_a_non_tenant_group_is_not_found() {
+    let d = Uuid::from_u128(0xd);
+    let mut folder = make_group(d, "D", None, 0, None);
+    folder.code = "gts.cf.test.folder.v1~".to_owned();
+    let svc = service_with(MockRgHierarchy::descendants_only(vec![folder]));
+
+    let err = svc
+        .get_descendants(ctx(), TenantId(d), GetDescendantsOptions::new())
+        .await
+        .unwrap_err();
+
+    assert_eq!(not_found_tenant_id(&err), Some(TenantId(d)), "{err:?}");
 }

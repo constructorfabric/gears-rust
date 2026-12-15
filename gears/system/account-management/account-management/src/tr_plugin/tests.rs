@@ -2,7 +2,9 @@
 //!
 //! Each test builds a fresh in-memory `FakePort` (a pure-Rust
 //! `TenantHierarchyReadPort` backed by two `HashMap`s) and exercises
-//! `PluginImpl` through the `TenantResolverPluginClient` trait.
+//! `PluginImpl` through the `TenantResolverPluginBackend` contract, and
+//! runs the contract's conformance suite over a `FakePort` seeded from
+//! the suite's tenant lists.
 //!
 //! The registry stubs (`TestRegistry::{ok, fail, unavailable}`) cover
 //! every read the plugin makes by UUID, single and batch: a known type,
@@ -21,12 +23,13 @@ use toolkit_gts::gts_id;
 
 use async_trait::async_trait;
 use tenant_resolver_sdk::{
-    BarrierMode, GetAncestorsOptions, GetDescendantsOptions, GetTenantsOptions, IsAncestorOptions,
-    TenantId, TenantResolverError, TenantResolverPluginClient, TenantStatus as SdkStatus,
+    BarrierMode, GetAncestorsOptions, GetDescendantsOptions, GetRootTenantOptions,
+    GetTenantOptions, GetTenantsRequest, IsAncestorOptions, TenantId, TenantInfo,
+    TenantResolverPluginBackend, TenantStatus as SdkStatus, is_tenant_not_found,
 };
 use time::OffsetDateTime;
 use toolkit_canonical_errors::CanonicalError;
-use toolkit_security::SecurityContext;
+use toolkit_security::PlatformSecurityContext;
 use types_registry_sdk::PlatformTypesRegistryApi;
 use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry, Seed};
 use uuid::Uuid;
@@ -128,6 +131,46 @@ impl FakePort {
             deleted_at,
         };
         self.rows.lock().unwrap().insert(id, row);
+    }
+
+    /// Seed `tenants` and `tenant_closure` from a tenant list the way AM's
+    /// writer maintains them: `depth` from the `parent_id` chain, a closure
+    /// row from every ancestor (self included) with `barrier = 1` when a
+    /// self-managed tenant lies in `(ancestor, descendant]`.
+    fn seed_tenants(&self, tenants: &[TenantInfo]) {
+        let by_id: HashMap<Uuid, &TenantInfo> = tenants.iter().map(|t| (t.id.0, t)).collect();
+        let now = OffsetDateTime::now_utc();
+        for tenant in tenants {
+            // The chain from the tenant up to the root, the tenant first.
+            let mut chain = vec![tenant];
+            while let Some(parent) = chain.last().and_then(|t| t.parent_id) {
+                chain.push(by_id[&parent.0]);
+            }
+            let status = TenantStatus::try_from(tenant.status).expect("an AM status");
+            self.rows.lock().unwrap().insert(
+                tenant.id.0,
+                TenantModel {
+                    id: tenant.id.0,
+                    parent_id: tenant.parent_id.map(|p| p.0),
+                    name: tenant.name.clone(),
+                    status,
+                    self_managed: tenant.self_managed,
+                    tenant_type_uuid: Uuid::nil(),
+                    depth: u32::try_from(chain.len() - 1).unwrap(),
+                    created_at: now,
+                    updated_at: now,
+                    deleted_at: matches!(status, TenantStatus::Deleted).then_some(now),
+                },
+            );
+            self.insert_closure(tenant.id.0, tenant.id.0, 0);
+            let mut barrier = 0;
+            for pair in chain.windows(2) {
+                if pair[0].self_managed {
+                    barrier = 1;
+                }
+                self.insert_closure(pair[1].id.0, tenant.id.0, barrier);
+            }
+        }
     }
 
     /// Seed one closure row. `barrier` is the i16 stored in
@@ -264,9 +307,14 @@ fn make_plugin(port: Arc<FakePort>, fail_registry: bool) -> PluginImpl {
     PluginImpl::new(port_dyn, registry)
 }
 
-/// Anonymous `SecurityContext` — the plugin ignores it per DESIGN §4.2.
-fn ctx() -> SecurityContext {
-    SecurityContext::anonymous()
+/// The platform-plane context; the plugin takes nothing from it.
+fn ctx() -> PlatformSecurityContext {
+    PlatformSecurityContext::outbound_marker()
+}
+
+/// `Internal`: the category the resolver passes on with a neutral detail.
+fn is_internal(err: &CanonicalError) -> bool {
+    matches!(err, CanonicalError::Internal { .. })
 }
 
 // ── Seed helpers (sync, FakePort-backed) ──────────────────────────────────
@@ -311,7 +359,11 @@ async fn get_tenant_returns_info() {
     let root = seed_root(&port, ACTIVE);
 
     let plugin = make_plugin(Arc::clone(&port), false);
-    let info = plugin.get_tenant(&ctx(), TenantId(root)).await.unwrap();
+    let info = plugin
+        .get_tenant(ctx(), TenantId(root), GetTenantOptions::new())
+        .await
+        .unwrap()
+        .tenant;
 
     assert_eq!(info.id.0, root);
     assert_eq!(info.status, SdkStatus::Active);
@@ -329,12 +381,12 @@ async fn get_tenant_not_found() {
 
     let plugin = make_plugin(Arc::clone(&port), false);
     let err = plugin
-        .get_tenant(&ctx(), TenantId(missing))
+        .get_tenant(ctx(), TenantId(missing), GetTenantOptions::new())
         .await
         .unwrap_err();
 
     assert!(
-        matches!(err, TenantResolverError::TenantNotFound { .. }),
+        is_tenant_not_found(&err),
         "expected TenantNotFound, got {err:?}"
     );
 }
@@ -350,8 +402,11 @@ async fn provisioning_hidden_from_get_tenant() {
     port.insert_tenant(id, None, PROVISIONING, 0);
 
     let plugin = make_plugin(Arc::clone(&port), false);
-    let err = plugin.get_tenant(&ctx(), TenantId(id)).await.unwrap_err();
-    assert!(matches!(err, TenantResolverError::TenantNotFound { .. }));
+    let err = plugin
+        .get_tenant(ctx(), TenantId(id), GetTenantOptions::new())
+        .await
+        .unwrap_err();
+    assert!(is_tenant_not_found(&err));
 }
 
 #[tokio::test]
@@ -363,9 +418,12 @@ async fn provisioning_only_root_yields_internal_error() {
     port.insert_tenant(Uuid::new_v4(), None, PROVISIONING, 0);
 
     let plugin = make_plugin(Arc::clone(&port), false);
-    let err = plugin.get_root_tenant(&ctx()).await.unwrap_err();
+    let err = plugin
+        .get_root_tenant(ctx(), GetRootTenantOptions::new())
+        .await
+        .unwrap_err();
     assert!(
-        matches!(err, TenantResolverError::Internal(_)),
+        is_internal(&err),
         "expected Internal when no non-provisioning root; got {err:?}"
     );
 }
@@ -387,16 +445,14 @@ async fn provisioning_hidden_from_is_ancestor_as_ancestor() {
     // anc is filtered → TenantNotFound.
     let err = plugin
         .is_ancestor(
-            &ctx(),
+            ctx(),
             TenantId(anc),
             TenantId(desc),
-            &IsAncestorOptions {
-                barrier_mode: BarrierMode::Ignore,
-            },
+            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap_err();
-    assert!(matches!(err, TenantResolverError::TenantNotFound { .. }));
+    assert!(is_tenant_not_found(&err));
 }
 
 #[tokio::test]
@@ -413,16 +469,14 @@ async fn provisioning_hidden_from_is_ancestor_as_descendant() {
     // Existence check reads tenants with status != PROVISIONING; desc filtered → TenantNotFound.
     let err = plugin
         .is_ancestor(
-            &ctx(),
+            ctx(),
             TenantId(anc),
             TenantId(desc),
-            &IsAncestorOptions {
-                barrier_mode: BarrierMode::Ignore,
-            },
+            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap_err();
-    assert!(matches!(err, TenantResolverError::TenantNotFound { .. }));
+    assert!(is_tenant_not_found(&err));
 }
 
 #[tokio::test]
@@ -439,12 +493,12 @@ async fn provisioning_hidden_from_get_tenants() {
     let plugin = make_plugin(Arc::clone(&port), false);
     let result = plugin
         .get_tenants(
-            &ctx(),
-            &[TenantId(active_id), TenantId(prov_id)],
-            &GetTenantsOptions { status: vec![] },
+            ctx(),
+            GetTenantsRequest::new([TenantId(active_id), TenantId(prov_id)]),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .tenants;
 
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].id.0, active_id);
@@ -472,11 +526,9 @@ async fn provisioning_parent_yields_empty_ancestors() {
     let plugin = make_plugin(Arc::clone(&port), false);
     let resp = plugin
         .get_ancestors(
-            &ctx(),
+            ctx(),
             TenantId(child),
-            &GetAncestorsOptions {
-                barrier_mode: BarrierMode::Ignore,
-            },
+            GetAncestorsOptions::new().with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap();
@@ -512,16 +564,14 @@ async fn corrupt_closure_to_provisioning_ancestor_yields_internal() {
     let plugin = make_plugin(Arc::clone(&port), false);
     let err = plugin
         .get_ancestors(
-            &ctx(),
+            ctx(),
             TenantId(child),
-            &GetAncestorsOptions {
-                barrier_mode: BarrierMode::Ignore,
-            },
+            GetAncestorsOptions::new().with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap_err();
     assert!(
-        matches!(err, TenantResolverError::Internal(_)),
+        is_internal(&err),
         "corrupt closure → provisioning ancestor must surface as Internal; got {err:?}"
     );
 }
@@ -536,17 +586,13 @@ async fn provisioning_start_hidden_from_get_descendants() {
     let plugin = make_plugin(Arc::clone(&port), false);
     let err = plugin
         .get_descendants(
-            &ctx(),
+            ctx(),
             TenantId(prov),
-            &GetDescendantsOptions {
-                barrier_mode: BarrierMode::Ignore,
-                status: vec![],
-                max_depth: None,
-            },
+            GetDescendantsOptions::new().with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap_err();
-    assert!(matches!(err, TenantResolverError::TenantNotFound { .. }));
+    assert!(is_tenant_not_found(&err));
 }
 
 #[tokio::test]
@@ -574,18 +620,14 @@ async fn corrupt_closure_to_provisioning_descendant_yields_internal() {
     let plugin = make_plugin(Arc::clone(&port), false);
     let err = plugin
         .get_descendants(
-            &ctx(),
+            ctx(),
             TenantId(root),
-            &GetDescendantsOptions {
-                barrier_mode: BarrierMode::Ignore,
-                status: vec![],
-                max_depth: None,
-            },
+            GetDescendantsOptions::new().with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap_err();
     assert!(
-        matches!(err, TenantResolverError::Internal(_)),
+        is_internal(&err),
         "corrupt closure → provisioning descendant must surface as Internal; got {err:?}"
     );
 }
@@ -644,18 +686,14 @@ async fn unreachable_closure_descendant_yields_internal() {
     let plugin = make_plugin(Arc::clone(&port), false);
     let err = plugin
         .get_descendants(
-            &ctx(),
+            ctx(),
             TenantId(root),
-            &GetDescendantsOptions {
-                barrier_mode: BarrierMode::Ignore,
-                status: vec![],
-                max_depth: None,
-            },
+            GetDescendantsOptions::new().with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap_err();
     assert!(
-        matches!(err, TenantResolverError::Internal(_)),
+        is_internal(&err),
         "closure descendant unreachable via parent_id walk must surface as Internal; got {err:?}"
     );
 }
@@ -691,18 +729,16 @@ async fn unreachable_in_bound_descendant_with_max_depth_yields_internal() {
     let plugin = make_plugin(Arc::clone(&port), false);
     let err = plugin
         .get_descendants(
-            &ctx(),
+            ctx(),
             TenantId(root),
-            &GetDescendantsOptions {
-                barrier_mode: BarrierMode::Ignore,
-                status: vec![],
-                max_depth: Some(1),
-            },
+            GetDescendantsOptions::new()
+                .with_barrier_mode(BarrierMode::Ignore)
+                .with_max_depth(1),
         )
         .await
         .unwrap_err();
     assert!(
-        matches!(err, TenantResolverError::Internal(_)),
+        is_internal(&err),
         "in-bound unreachable descendant under max_depth must surface as Internal; got {err:?}"
     );
 }
@@ -715,7 +751,11 @@ async fn get_root_tenant_finds_single_root() {
     let root = seed_root(&port, ACTIVE);
 
     let plugin = make_plugin(Arc::clone(&port), false);
-    let info = plugin.get_root_tenant(&ctx()).await.unwrap();
+    let info = plugin
+        .get_root_tenant(ctx(), GetRootTenantOptions::new())
+        .await
+        .unwrap()
+        .tenant;
     assert_eq!(info.id.0, root);
 }
 
@@ -724,8 +764,11 @@ async fn get_root_tenant_no_root_yields_internal_error() {
     let port = setup();
     // Empty port — no tenant rows at all.
     let plugin = make_plugin(Arc::clone(&port), false);
-    let err = plugin.get_root_tenant(&ctx()).await.unwrap_err();
-    assert!(matches!(err, TenantResolverError::Internal(_)));
+    let err = plugin
+        .get_root_tenant(ctx(), GetRootTenantOptions::new())
+        .await
+        .unwrap_err();
+    assert!(is_internal(&err));
 }
 
 // NOTE: the "multiple roots → Internal" branch of get_root_tenant is
@@ -743,9 +786,12 @@ async fn get_root_tenant_multiple_roots_yields_internal_error() {
     port.insert_closure(r1, r1, 0);
     port.insert_closure(r2, r2, 0);
     let plugin = make_plugin(Arc::clone(&port), false);
-    let err = plugin.get_root_tenant(&ctx()).await.unwrap_err();
+    let err = plugin
+        .get_root_tenant(ctx(), GetRootTenantOptions::new())
+        .await
+        .unwrap_err();
     assert!(
-        matches!(err, TenantResolverError::Internal(_)),
+        is_internal(&err),
         "multiple roots must surface as Internal; got {err:?}"
     );
 }
@@ -761,12 +807,12 @@ async fn get_tenants_deduplicates_input_ids() {
     // Pass the root ID three times.
     let result = plugin
         .get_tenants(
-            &ctx(),
-            &[TenantId(root), TenantId(root), TenantId(root)],
-            &GetTenantsOptions { status: vec![] },
+            ctx(),
+            GetTenantsRequest::new([TenantId(root), TenantId(root), TenantId(root)]),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .tenants;
 
     assert_eq!(result.len(), 1, "duplicate IDs must be deduplicated");
     assert_eq!(result[0].id.0, root);
@@ -780,14 +826,13 @@ async fn get_tenants_status_filter() {
     let plugin = make_plugin(Arc::clone(&port), false);
     let active_only = plugin
         .get_tenants(
-            &ctx(),
-            &[TenantId(root), TenantId(child)],
-            &GetTenantsOptions {
-                status: vec![SdkStatus::Active],
-            },
+            ctx(),
+            GetTenantsRequest::new([TenantId(root), TenantId(child)])
+                .with_status(vec![SdkStatus::Active]),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .tenants;
 
     assert_eq!(active_only.len(), 1);
     assert_eq!(active_only[0].id.0, root);
@@ -818,19 +863,22 @@ async fn get_tenants_empty_status_equals_all_visible() {
     let ids = [TenantId(root), TenantId(sus), TenantId(del)];
 
     let empty_filter = plugin
-        .get_tenants(&ctx(), &ids, &GetTenantsOptions { status: vec![] })
+        .get_tenants(ctx(), GetTenantsRequest::new(ids))
         .await
-        .unwrap();
+        .unwrap()
+        .tenants;
     let explicit_filter = plugin
         .get_tenants(
-            &ctx(),
-            &ids,
-            &GetTenantsOptions {
-                status: vec![SdkStatus::Active, SdkStatus::Suspended, SdkStatus::Deleted],
-            },
+            ctx(),
+            GetTenantsRequest::new(ids).with_status(vec![
+                SdkStatus::Active,
+                SdkStatus::Suspended,
+                SdkStatus::Deleted,
+            ]),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .tenants;
 
     let mut empty_ids: Vec<Uuid> = empty_filter.iter().map(|t| t.id.0).collect();
     let mut explicit_ids: Vec<Uuid> = explicit_filter.iter().map(|t| t.id.0).collect();
@@ -848,9 +896,10 @@ async fn get_tenants_empty_ids_returns_empty() {
     let port = setup();
     let plugin = make_plugin(Arc::clone(&port), false);
     let result = plugin
-        .get_tenants(&ctx(), &[], &GetTenantsOptions { status: vec![] })
+        .get_tenants(ctx(), GetTenantsRequest::new(Vec::<TenantId>::new()))
         .await
-        .unwrap();
+        .unwrap()
+        .tenants;
     assert!(result.is_empty());
 }
 
@@ -864,15 +913,14 @@ async fn is_ancestor_direct_parent_returns_true() {
     let plugin = make_plugin(Arc::clone(&port), false);
     let ok = plugin
         .is_ancestor(
-            &ctx(),
+            ctx(),
             TenantId(root),
             TenantId(child),
-            &IsAncestorOptions {
-                barrier_mode: BarrierMode::Ignore,
-            },
+            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .is_ancestor;
     assert!(ok);
 }
 
@@ -884,15 +932,14 @@ async fn is_ancestor_self_returns_false() {
     let plugin = make_plugin(Arc::clone(&port), false);
     let ok = plugin
         .is_ancestor(
-            &ctx(),
+            ctx(),
             TenantId(root),
             TenantId(root),
-            &IsAncestorOptions {
-                barrier_mode: BarrierMode::Ignore,
-            },
+            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .is_ancestor;
     assert!(!ok, "self is not an ancestor of self");
 }
 
@@ -919,15 +966,14 @@ async fn is_ancestor_unrelated_siblings_returns_false() {
     let plugin = make_plugin(Arc::clone(&port), false);
     let ok = plugin
         .is_ancestor(
-            &ctx(),
+            ctx(),
             TenantId(sib_a),
             TenantId(sib_b),
-            &IsAncestorOptions {
-                barrier_mode: BarrierMode::Ignore,
-            },
+            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .is_ancestor;
     assert!(!ok, "siblings are not ancestors of each other");
 }
 
@@ -940,16 +986,18 @@ async fn is_ancestor_missing_endpoint_yields_not_found() {
     let plugin = make_plugin(Arc::clone(&port), false);
     let err = plugin
         .is_ancestor(
-            &ctx(),
+            ctx(),
             TenantId(root),
             TenantId(missing),
-            &IsAncestorOptions {
-                barrier_mode: BarrierMode::Ignore,
-            },
+            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap_err();
-    assert!(matches!(err, TenantResolverError::TenantNotFound { .. }));
+    assert_eq!(
+        tenant_resolver_sdk::error::not_found_tenant_id(&err),
+        Some(TenantId(missing)),
+        "the missing endpoint is reported; got {err:?}"
+    );
 }
 
 // ── Tests: barrier semantics ──────────────────────────────────────────────
@@ -996,15 +1044,14 @@ async fn barrier_respect_is_ancestor_blocked() {
     let plugin = make_plugin(Arc::clone(&port), false);
     let ok = plugin
         .is_ancestor(
-            &ctx(),
+            ctx(),
             TenantId(a),
             TenantId(c),
-            &IsAncestorOptions {
-                barrier_mode: BarrierMode::Respect,
-            },
+            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Respect),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .is_ancestor;
     assert!(!ok, "Respect should block cross-barrier ancestry");
 }
 
@@ -1016,15 +1063,14 @@ async fn barrier_ignore_is_ancestor_crosses() {
     let plugin = make_plugin(Arc::clone(&port), false);
     let ok = plugin
         .is_ancestor(
-            &ctx(),
+            ctx(),
             TenantId(a),
             TenantId(c),
-            &IsAncestorOptions {
-                barrier_mode: BarrierMode::Ignore,
-            },
+            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .is_ancestor;
     assert!(ok, "Ignore should allow cross-barrier ancestry");
 }
 
@@ -1036,11 +1082,9 @@ async fn barrier_respect_get_ancestors_clamps_at_barrier() {
     let plugin = make_plugin(Arc::clone(&port), false);
     let resp = plugin
         .get_ancestors(
-            &ctx(),
+            ctx(),
             TenantId(c),
-            &GetAncestorsOptions {
-                barrier_mode: BarrierMode::Respect,
-            },
+            GetAncestorsOptions::new().with_barrier_mode(BarrierMode::Respect),
         )
         .await
         .unwrap();
@@ -1064,11 +1108,9 @@ async fn barrier_ignore_get_ancestors_crosses_barrier() {
     let plugin = make_plugin(Arc::clone(&port), false);
     let resp = plugin
         .get_ancestors(
-            &ctx(),
+            ctx(),
             TenantId(c),
-            &GetAncestorsOptions {
-                barrier_mode: BarrierMode::Ignore,
-            },
+            GetAncestorsOptions::new().with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap();
@@ -1086,13 +1128,9 @@ async fn barrier_respect_get_descendants_stops_at_boundary() {
     let plugin = make_plugin(Arc::clone(&port), false);
     let resp = plugin
         .get_descendants(
-            &ctx(),
+            ctx(),
             TenantId(a),
-            &GetDescendantsOptions {
-                barrier_mode: BarrierMode::Respect,
-                status: vec![],
-                max_depth: None,
-            },
+            GetDescendantsOptions::new().with_barrier_mode(BarrierMode::Respect),
         )
         .await
         .unwrap();
@@ -1120,13 +1158,9 @@ async fn barrier_ignore_get_descendants_crosses_boundary() {
     let plugin = make_plugin(Arc::clone(&port), false);
     let resp = plugin
         .get_descendants(
-            &ctx(),
+            ctx(),
             TenantId(a),
-            &GetDescendantsOptions {
-                barrier_mode: BarrierMode::Ignore,
-                status: vec![],
-                max_depth: None,
-            },
+            GetDescendantsOptions::new().with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap();
@@ -1162,13 +1196,11 @@ async fn status_filter_does_not_prune_branches() {
     let plugin = make_plugin(Arc::clone(&port), false);
     let resp = plugin
         .get_descendants(
-            &ctx(),
+            ctx(),
             TenantId(root),
-            &GetDescendantsOptions {
-                barrier_mode: BarrierMode::Ignore,
-                status: vec![SdkStatus::Active],
-                max_depth: None,
-            },
+            GetDescendantsOptions::new()
+                .with_barrier_mode(BarrierMode::Ignore)
+                .with_status(vec![SdkStatus::Active]),
         )
         .await
         .unwrap();
@@ -1215,13 +1247,11 @@ async fn get_descendants_max_depth_limits_traversal() {
     // max_depth=1 → only CHILD
     let r1 = plugin
         .get_descendants(
-            &ctx(),
+            ctx(),
             TenantId(root),
-            &GetDescendantsOptions {
-                barrier_mode: BarrierMode::Ignore,
-                status: vec![],
-                max_depth: Some(1),
-            },
+            GetDescendantsOptions::new()
+                .with_barrier_mode(BarrierMode::Ignore)
+                .with_max_depth(1),
         )
         .await
         .unwrap();
@@ -1231,13 +1261,11 @@ async fn get_descendants_max_depth_limits_traversal() {
     // max_depth=2 → CHILD + GRANDCHILD
     let r2 = plugin
         .get_descendants(
-            &ctx(),
+            ctx(),
             TenantId(root),
-            &GetDescendantsOptions {
-                barrier_mode: BarrierMode::Ignore,
-                status: vec![],
-                max_depth: Some(2),
-            },
+            GetDescendantsOptions::new()
+                .with_barrier_mode(BarrierMode::Ignore)
+                .with_max_depth(2),
         )
         .await
         .unwrap();
@@ -1249,13 +1277,9 @@ async fn get_descendants_max_depth_limits_traversal() {
     // max_depth=None → all three
     let r_all = plugin
         .get_descendants(
-            &ctx(),
+            ctx(),
             TenantId(root),
-            &GetDescendantsOptions {
-                barrier_mode: BarrierMode::Ignore,
-                status: vec![],
-                max_depth: None,
-            },
+            GetDescendantsOptions::new().with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap();
@@ -1270,9 +1294,12 @@ async fn registry_fail_get_tenant_yields_internal() {
     let root = seed_root(&port, ACTIVE);
 
     let plugin = make_plugin(Arc::clone(&port), true);
-    let err = plugin.get_tenant(&ctx(), TenantId(root)).await.unwrap_err();
+    let err = plugin
+        .get_tenant(ctx(), TenantId(root), GetTenantOptions::new())
+        .await
+        .unwrap_err();
     assert!(
-        matches!(err, TenantResolverError::Internal(_)),
+        is_internal(&err),
         "registry failure must surface as Internal; got {err:?}"
     );
 }
@@ -1283,8 +1310,11 @@ async fn registry_fail_get_root_tenant_yields_internal() {
     seed_root(&port, ACTIVE);
 
     let plugin = make_plugin(Arc::clone(&port), true);
-    let err = plugin.get_root_tenant(&ctx()).await.unwrap_err();
-    assert!(matches!(err, TenantResolverError::Internal(_)));
+    let err = plugin
+        .get_root_tenant(ctx(), GetRootTenantOptions::new())
+        .await
+        .unwrap_err();
+    assert!(is_internal(&err));
 }
 
 #[tokio::test]
@@ -1294,14 +1324,10 @@ async fn registry_fail_get_tenants_yields_internal() {
 
     let plugin = make_plugin(Arc::clone(&port), true);
     let err = plugin
-        .get_tenants(
-            &ctx(),
-            &[TenantId(root)],
-            &GetTenantsOptions { status: vec![] },
-        )
+        .get_tenants(ctx(), GetTenantsRequest::new([TenantId(root)]))
         .await
         .unwrap_err();
-    assert!(matches!(err, TenantResolverError::Internal(_)));
+    assert!(is_internal(&err));
 }
 
 #[tokio::test]
@@ -1312,15 +1338,13 @@ async fn registry_fail_get_ancestors_yields_internal() {
     let plugin = make_plugin(Arc::clone(&port), true);
     let err = plugin
         .get_ancestors(
-            &ctx(),
+            ctx(),
             TenantId(child),
-            &GetAncestorsOptions {
-                barrier_mode: BarrierMode::Ignore,
-            },
+            GetAncestorsOptions::new().with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap_err();
-    assert!(matches!(err, TenantResolverError::Internal(_)));
+    assert!(is_internal(&err));
 }
 
 #[tokio::test]
@@ -1331,17 +1355,13 @@ async fn registry_fail_get_descendants_yields_internal() {
     let plugin = make_plugin(Arc::clone(&port), true);
     let err = plugin
         .get_descendants(
-            &ctx(),
+            ctx(),
             TenantId(root),
-            &GetDescendantsOptions {
-                barrier_mode: BarrierMode::Ignore,
-                status: vec![],
-                max_depth: None,
-            },
+            GetDescendantsOptions::new().with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap_err();
-    assert!(matches!(err, TenantResolverError::Internal(_)));
+    assert!(is_internal(&err));
 }
 
 #[tokio::test]
@@ -1351,19 +1371,16 @@ async fn a_failed_registry_read_yields_internal_for_single_and_batch_hydration()
     let port_dyn: Arc<dyn TenantHierarchyReadPort> = Arc::clone(&port) as _;
     let plugin = PluginImpl::new(port_dyn, TestRegistry::unavailable());
 
-    let err = plugin.get_tenant(&ctx(), TenantId(root)).await.unwrap_err();
-    assert!(
-        matches!(err, TenantResolverError::Internal(_)),
-        "got {err:?}"
-    );
     let err = plugin
-        .get_tenants(&ctx(), &[TenantId(root)], &GetTenantsOptions::default())
+        .get_tenant(ctx(), TenantId(root), GetTenantOptions::new())
         .await
         .unwrap_err();
-    assert!(
-        matches!(err, TenantResolverError::Internal(_)),
-        "got {err:?}"
-    );
+    assert!(is_internal(&err), "got {err:?}");
+    let err = plugin
+        .get_tenants(ctx(), GetTenantsRequest::new([TenantId(root)]))
+        .await
+        .unwrap_err();
+    assert!(is_internal(&err), "got {err:?}");
 }
 
 /// A tenant whose type was deleted keeps its identifier on single and
@@ -1386,12 +1403,17 @@ async fn a_deleted_tenant_type_hydrates_on_single_and_batch_reads() {
     let port_dyn: Arc<dyn TenantHierarchyReadPort> = Arc::clone(&port) as _;
     let plugin = PluginImpl::new(port_dyn, Arc::new(registry));
 
-    let info = plugin.get_tenant(&ctx(), TenantId(root)).await.unwrap();
+    let info = plugin
+        .get_tenant(ctx(), TenantId(root), GetTenantOptions::new())
+        .await
+        .unwrap()
+        .tenant;
     assert_eq!(info.tenant_type.as_deref(), Some(TEST_TYPE_ID));
     let infos = plugin
-        .get_tenants(&ctx(), &[TenantId(root)], &GetTenantsOptions::default())
+        .get_tenants(ctx(), GetTenantsRequest::new([TenantId(root)]))
         .await
-        .unwrap();
+        .unwrap()
+        .tenants;
     assert_eq!(infos.len(), 1);
     assert_eq!(infos[0].tenant_type.as_deref(), Some(TEST_TYPE_ID));
 }
@@ -1407,15 +1429,14 @@ async fn is_ancestor_not_affected_by_registry_failure() {
     let plugin = make_plugin(Arc::clone(&port), true); // registry always fails
     let ok = plugin
         .is_ancestor(
-            &ctx(),
+            ctx(),
             TenantId(root),
             TenantId(child),
-            &IsAncestorOptions {
-                barrier_mode: BarrierMode::Ignore,
-            },
+            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .is_ancestor;
     assert!(ok, "is_ancestor must not depend on TypesRegistry");
 }
 
@@ -1426,7 +1447,7 @@ async fn is_ancestor_not_affected_by_registry_failure() {
 /// "tenant-resolver plugin registered (in-process, AM-co-located)"):
 ///
 /// 1. The plugin is built as `Arc<PluginImpl>` and erased to
-///    `Arc<dyn TenantResolverPluginClient>` so the gateway can resolve
+///    `Arc<dyn TenantResolverPluginBackend>` so the gateway can resolve
 ///    it through the SDK trait.
 /// 2. Its `ClientHub` key is `ClientScope::gts_id(&instance_id)` where
 ///    `instance_id` is derived from `TenantResolverPluginSpecV1` and
@@ -1435,7 +1456,7 @@ async fn is_ancestor_not_affected_by_registry_failure() {
 /// 3. The registered plugin answers a real `get_tenant` round-trip
 ///    against the seeded port after resolving through the hub.
 ///
-/// The 40+ tests above pin the plugin's behaviour in isolation; this
+/// The tests above pin the plugin's behaviour in isolation; this
 /// test pins the gateway-discovery seam separately. A rename of the
 /// instance segment (would silently flip selection in the TR gateway),
 /// a swap of the trait identity (would make scoped lookups miss), or a
@@ -1457,23 +1478,24 @@ async fn client_hub_round_trip_resolves_registered_plugin() {
         "cf.builtin.account_management_tenant_resolver.plugin.v1",
     );
 
-    let plugin: Arc<dyn TenantResolverPluginClient> =
+    let plugin: Arc<dyn TenantResolverPluginBackend> =
         Arc::new(make_plugin(Arc::clone(&port), false));
 
     let hub = ClientHub::new();
-    hub.register_scoped::<dyn TenantResolverPluginClient>(
+    hub.register_scoped::<dyn TenantResolverPluginBackend>(
         ClientScope::gts_id(&instance_id),
         Arc::clone(&plugin),
     );
 
     let resolved = hub
-        .get_scoped::<dyn TenantResolverPluginClient>(&ClientScope::gts_id(&instance_id))
+        .get_scoped::<dyn TenantResolverPluginBackend>(&ClientScope::gts_id(&instance_id))
         .expect("registered plugin must be resolvable under its gts-scoped key");
 
     let info = resolved
-        .get_tenant(&ctx(), TenantId(root))
+        .get_tenant(ctx(), TenantId(root), GetTenantOptions::new())
         .await
-        .expect("resolved plugin must answer get_tenant against the seeded root");
+        .expect("resolved plugin must answer get_tenant against the seeded root")
+        .tenant;
 
     assert_eq!(info.id.0, root);
     assert_eq!(info.status, SdkStatus::Active);
@@ -1497,11 +1519,274 @@ async fn client_hub_lookup_misses_when_plugin_not_registered() {
     );
 
     let hub = ClientHub::new();
-    // `Arc<dyn TenantResolverPluginClient>` does not implement `Debug`,
+    // `Arc<dyn TenantResolverPluginBackend>` does not implement `Debug`,
     // so `expect_err` is unavailable -- match on the `Result` directly.
-    match hub.get_scoped::<dyn TenantResolverPluginClient>(&ClientScope::gts_id(&instance_id)) {
+    match hub.get_scoped::<dyn TenantResolverPluginBackend>(&ClientScope::gts_id(&instance_id)) {
         Ok(_) => panic!("empty hub must not produce a resolved client"),
         Err(ClientHubError::ScopedNotFound { .. }) => {}
         Err(other) => panic!("expected ScopedNotFound, got {other:?}"),
     }
+}
+
+// ── Tests: the plugin contract's conformance suite ───────────────────────
+
+/// A plugin over a fresh `FakePort` seeded from `tenants`. The registry
+/// answers [`TEST_TYPE_ID`] for every tenant type, so the suite's tenants
+/// carry that type.
+async fn conformance_backend(tenants: Vec<TenantInfo>) -> Arc<dyn TenantResolverPluginBackend> {
+    let port = setup();
+    port.seed_tenants(&tenants);
+    Arc::new(make_plugin(port, false))
+}
+
+#[tokio::test]
+async fn passes_the_common_conformance_suite() {
+    tenant_resolver_sdk::testing::conformance::common(conformance_backend, Some(TEST_TYPE_ID))
+        .await;
+}
+
+#[tokio::test]
+async fn passes_the_hierarchy_conformance_suite() {
+    tenant_resolver_sdk::testing::conformance::hierarchy(conformance_backend, Some(TEST_TYPE_ID))
+        .await;
+}
+
+// ── Tests: paging ─────────────────────────────────────────────────────────
+
+/// A chain `root -> t1 -> ... -> t{len}` seeded through `seed_tenants`.
+fn seed_chain(port: &FakePort, len: usize) -> Vec<TenantId> {
+    let mut ids = vec![TenantId(Uuid::new_v4())];
+    let mut tenants = vec![TenantInfo::new(ids[0], "root", SdkStatus::Active)];
+    for i in 1..=len {
+        let id = TenantId(Uuid::new_v4());
+        tenants.push(
+            TenantInfo::new(id, format!("t{i}"), SdkStatus::Active).with_parent_id(ids[i - 1]),
+        );
+        ids.push(id);
+    }
+    port.seed_tenants(&tenants);
+    ids
+}
+
+/// AM bounds depth only in strict mode, so a subtree can be deeper than
+/// a cursor can encode (`MAX_CURSOR_DEPTH` below the starting tenant). A
+/// page that ends there and has a successor fails with `Internal` rather
+/// than a page without a way to continue; a page ending above the bound,
+/// or the whole subtree in one page, is answered.
+#[tokio::test]
+async fn a_page_ending_deeper_than_the_cursor_bound_fails_closed() {
+    use tenant_resolver_sdk::MAX_CURSOR_DEPTH;
+
+    let port = setup();
+    let chain = seed_chain(&port, MAX_CURSOR_DEPTH + 2);
+    let plugin = make_plugin(Arc::clone(&port), false);
+    let root = chain[0];
+    let limit = |n: usize| u32::try_from(n).unwrap();
+
+    let page = plugin
+        .get_descendants(
+            ctx(),
+            root,
+            GetDescendantsOptions::new().with_limit(limit(MAX_CURSOR_DEPTH)),
+        )
+        .await
+        .expect("a page ending at the bound has a cursor");
+    assert_eq!(page.descendants.len(), MAX_CURSOR_DEPTH);
+    assert!(page.next_cursor.is_some());
+
+    let err = plugin
+        .get_descendants(
+            ctx(),
+            root,
+            GetDescendantsOptions::new().with_limit(limit(MAX_CURSOR_DEPTH + 1)),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CanonicalError::Internal { .. }),
+        "a page ending below the bound fails closed; got {err:?}"
+    );
+
+    let whole = plugin
+        .get_descendants(ctx(), root, GetDescendantsOptions::new())
+        .await
+        .expect("the whole chain fits one page");
+    assert_eq!(whole.descendants.len(), MAX_CURSOR_DEPTH + 2);
+    assert!(whole.next_cursor.is_none());
+}
+
+/// Paging walks the same subtree page after page: siblings by id, every
+/// tenant once, the last page without a cursor.
+#[tokio::test]
+async fn get_descendants_pages_the_ordered_walk() {
+    let port = setup();
+    let root = TenantId(Uuid::new_v4());
+    let mut tenants = vec![TenantInfo::new(root, "root", SdkStatus::Active)];
+    let mut children: Vec<TenantId> = (0..7).map(|_| TenantId(Uuid::new_v4())).collect();
+    for (i, child) in children.iter().enumerate() {
+        tenants
+            .push(TenantInfo::new(*child, format!("c{i}"), SdkStatus::Active).with_parent_id(root));
+    }
+    port.seed_tenants(&tenants);
+    children.sort();
+    let plugin = make_plugin(Arc::clone(&port), false);
+
+    let mut seen = Vec::new();
+    let mut options = GetDescendantsOptions::new().with_limit(3);
+    let mut pages = 0;
+    loop {
+        let page = plugin
+            .get_descendants(ctx(), root, options.clone())
+            .await
+            .unwrap();
+        pages += 1;
+        assert_eq!(page.tenant.id, root);
+        seen.extend(page.descendants.iter().map(|t| t.id));
+        match page.next_cursor {
+            Some(cursor) => {
+                options = GetDescendantsOptions::new()
+                    .with_limit(3)
+                    .with_cursor(cursor);
+            }
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(seen, children, "siblings by id, each once");
+}
+
+#[tokio::test]
+async fn get_tenants_rejects_too_many_ids() {
+    let port = setup();
+    let plugin = make_plugin(Arc::clone(&port), false);
+    let ids: Vec<TenantId> = (0..=tenant_resolver_sdk::MAX_GET_TENANTS_IDS)
+        .map(|_| TenantId(Uuid::new_v4()))
+        .collect();
+    let err = plugin
+        .get_tenants(ctx(), GetTenantsRequest::new(ids))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CanonicalError::InvalidArgument { .. }),
+        "got {err:?}"
+    );
+}
+
+// ── Tests: dependency text never reaches the logs ─────────────────────────
+
+/// Text no log line may carry: it stands for a dependency's own detail.
+const SENTINEL: &str = "SENTINEL-dependency-text-7f3a";
+
+/// A failed registry read (single and batch) is logged with a reason code
+/// and its category, never with the registry's text.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn registry_failure_text_never_reaches_the_logs() {
+    let port = setup();
+    let (root, _child) = seed_two_level(&port, ACTIVE, ACTIVE);
+    let registry = MockTypesRegistry::new();
+    for call in [Call::BatchGet, Call::BatchResolve] {
+        registry.inject(
+            Fault::on(call).fail(
+                CanonicalError::service_unavailable()
+                    .with_detail(SENTINEL)
+                    .create(),
+            ),
+        );
+    }
+    let port_dyn: Arc<dyn TenantHierarchyReadPort> = Arc::clone(&port) as _;
+    let plugin = PluginImpl::new(port_dyn, Arc::new(registry));
+
+    let err = plugin
+        .get_tenant(ctx(), TenantId(root), GetTenantOptions::new())
+        .await
+        .unwrap_err();
+    assert!(is_internal(&err), "got {err:?}");
+    let err = plugin
+        .get_descendants(ctx(), TenantId(root), GetDescendantsOptions::new())
+        .await
+        .unwrap_err();
+    assert!(is_internal(&err), "got {err:?}");
+
+    assert!(logs_contain("tenant_type_resolution_failed"));
+    assert!(logs_contain("tenant_type_batch_resolution_failed"));
+    assert!(
+        logs_contain("Service Unavailable"),
+        "the category is logged"
+    );
+    assert!(!logs_contain(SENTINEL), "the registry's text is not logged");
+    assert!(!format!("{err:?}").contains(SENTINEL));
+}
+
+/// A port whose every read fails with a storage diagnostic.
+struct FailingPort;
+
+#[async_trait]
+impl TenantHierarchyReadPort for FailingPort {
+    async fn get(&self, _id: Uuid) -> Result<Option<TenantModel>, DomainError> {
+        Err(DomainError::internal(SENTINEL))
+    }
+
+    async fn get_root(&self) -> Result<Vec<TenantModel>, DomainError> {
+        Err(DomainError::internal(SENTINEL))
+    }
+
+    async fn get_bulk(
+        &self,
+        _ids: &[Uuid],
+        _filter: &StatusFilter,
+    ) -> Result<Vec<TenantModel>, DomainError> {
+        Err(DomainError::internal(SENTINEL))
+    }
+
+    async fn get_ancestors(
+        &self,
+        _descendant_id: Uuid,
+        _barrier_mode: PortBarrierMode,
+    ) -> Result<Vec<Uuid>, DomainError> {
+        Err(DomainError::internal(SENTINEL))
+    }
+
+    async fn get_descendants(
+        &self,
+        _ancestor_id: Uuid,
+        _barrier_mode: PortBarrierMode,
+    ) -> Result<Vec<Uuid>, DomainError> {
+        Err(DomainError::internal(SENTINEL))
+    }
+
+    async fn is_ancestor(
+        &self,
+        _ancestor_id: Uuid,
+        _descendant_id: Uuid,
+        _barrier_mode: PortBarrierMode,
+    ) -> Result<bool, DomainError> {
+        Err(DomainError::internal(SENTINEL))
+    }
+}
+
+/// A failed storage read is logged with a reason code and its category,
+/// never with the storage diagnostic.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn storage_failure_text_never_reaches_the_logs() {
+    let plugin = PluginImpl::new(Arc::new(FailingPort), TestRegistry::ok());
+
+    let err = plugin
+        .get_root_tenant(ctx(), GetRootTenantOptions::new())
+        .await
+        .unwrap_err();
+    assert!(is_internal(&err), "got {err:?}");
+    let err = plugin
+        .get_tenants(ctx(), GetTenantsRequest::new([TenantId(Uuid::new_v4())]))
+        .await
+        .unwrap_err();
+    assert!(is_internal(&err), "got {err:?}");
+
+    assert!(logs_contain("storage_read_failed"));
+    assert!(
+        !logs_contain(SENTINEL),
+        "the storage diagnostic is not logged"
+    );
+    assert!(!format!("{err:?}").contains(SENTINEL));
 }
