@@ -3026,6 +3026,7 @@ dependencies = [
  "cf-gears-toolkit-utils",
  "chrono",
  "flate2",
+ "futures",
  "hex",
  "httpmock",
  "inventory",

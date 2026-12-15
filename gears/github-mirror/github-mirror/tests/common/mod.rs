@@ -195,7 +195,8 @@ impl GithubPort for FakeGithub {
             stage_etag: None,
             unchanged: false,
             swept_to_end: true,
-            next: None,
+            next_url: None,
+            after_next_url: None,
         })
     }
 
@@ -247,7 +248,8 @@ impl GithubPort for FakeGithub {
             stage_etag: None,
             unchanged: false,
             swept_to_end: true,
-            next: None,
+            next_url: None,
+            after_next_url: None,
         })
     }
 
@@ -322,7 +324,8 @@ impl GithubPort for FakeGithub {
             head_sha: None,
             unchanged: false,
             swept_to_end: true,
-            next: None,
+            next_url: None,
+            after_next_url: None,
         })
     }
 

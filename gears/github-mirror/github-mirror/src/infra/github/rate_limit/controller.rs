@@ -5,6 +5,7 @@
 //! One controller is created per unique token and shared across all syncs
 //! that use that token via `Arc<RateLimitController>`.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -36,6 +37,9 @@ const RESERVE_MAX: u32 = 50;
 /// the free endpoint is hit at most once per interval.
 const PROBE_COOLDOWN: Duration = Duration::from_secs(5);
 
+const ANSWER_TIME_WINDOW: Duration = Duration::from_secs(60);
+const ANSWER_TIME_BUDGET: Duration = Duration::from_millis(85_500);
+
 /// Mutable state guarded by a `Mutex`.
 #[derive(Debug)]
 struct Inner {
@@ -54,6 +58,7 @@ struct Inner {
     authoritative: Option<AuthoritativeQuota>,
     /// When [`Inner::authoritative`] was captured (for the [`PROBE_COOLDOWN`]).
     authoritative_at: Option<Instant>,
+    answers: VecDeque<(Instant, Duration)>,
 }
 
 impl Default for Inner {
@@ -67,6 +72,7 @@ impl Default for Inner {
             limit: 5000,
             authoritative: None,
             authoritative_at: None,
+            answers: VecDeque::new(),
         }
     }
 }
@@ -220,6 +226,9 @@ impl RateLimitController {
             .await_quota(gate.remaining, gate.reset_at, gate.reserve)
             .await?
         {
+            return Ok(AdmitStep::Retry);
+        }
+        if self.await_answer_room(1).await {
             return Ok(AdmitStep::Retry);
         }
         if self.await_slot(gate.soft_cap).await {
@@ -463,6 +472,55 @@ impl RateLimitController {
         notified.await;
         trace!(soft_cap, "soft-cap wait complete; rechecking admission");
         true
+    }
+
+    pub async fn record_answer_time(&self, took: Duration) {
+        self.inner
+            .lock()
+            .await
+            .answers
+            .push_back((Instant::now(), took));
+    }
+
+    pub async fn await_answer_room(&self, requests: u32) -> bool {
+        let mut parked = false;
+        while let Some(wait) = self.answer_room_wait(requests).await {
+            debug!(
+                requests,
+                wait_ms = wait.as_millis(),
+                "answer-time budget has no room; waiting"
+            );
+            tokio::time::sleep(wait).await;
+            parked = true;
+        }
+        parked
+    }
+
+    async fn answer_room_wait(&self, requests: u32) -> Option<Duration> {
+        let mut g = self.inner.lock().await;
+        let now = Instant::now();
+        while g
+            .answers
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= ANSWER_TIME_WINDOW)
+        {
+            g.answers.pop_front();
+        }
+        let used: Duration = g.answers.iter().map(|(_, took)| *took).sum();
+        let answered = u32::try_from(g.answers.len()).unwrap_or(u32::MAX);
+        let average = used.checked_div(answered).unwrap_or_default();
+        let counted = self
+            .in_flight
+            .load(Ordering::Acquire)
+            .saturating_add(requests);
+        let expected = average.saturating_mul(counted);
+        let wait = g
+            .answers
+            .front()
+            .filter(|_| used.saturating_add(expected) >= ANSWER_TIME_BUDGET)
+            .map(|(at, _)| (*at + ANSWER_TIME_WINDOW).saturating_duration_since(now));
+        drop(g);
+        wait
     }
 
     /// Release an in-flight slot. Call after each response (or error).
@@ -827,5 +885,74 @@ mod tests {
         let snap = ctrl.snapshot().await;
         assert_eq!(snap.soft_cap, 5);
         assert!(snap.backoff_until.is_some());
+    }
+
+    async fn answered(ctrl: &RateLimitController, count: usize, took: Duration, age: Duration) {
+        let at = Instant::now()
+            .checked_sub(age)
+            .expect("the clock has run longer than the age");
+        let mut g = ctrl.inner.lock().await;
+        g.answers.extend(std::iter::repeat_n((at, took), count));
+    }
+
+    #[tokio::test]
+    async fn a_little_answer_time_leaves_room_for_a_pair() {
+        let ctrl = RateLimitController::new();
+        answered(&ctrl, 10, Duration::from_secs(1), Duration::ZERO).await;
+        assert_eq!(ctrl.answer_room_wait(2).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_full_budget_waits_until_the_oldest_answer_leaves_the_window() {
+        let ctrl = RateLimitController::new();
+        let took = Duration::from_millis(1_500);
+        answered(&ctrl, 1, took, Duration::from_secs(50)).await;
+        answered(&ctrl, 56, took, Duration::ZERO).await;
+        let wait = ctrl
+            .answer_room_wait(1)
+            .await
+            .expect("85.5 s used must wait");
+        assert!(
+            wait > Duration::from_secs(9) && wait <= Duration::from_secs(10),
+            "the oldest answer is 50 s old, so 10 s of its window are left, got {wait:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_pages_about_to_start_and_in_flight_count_toward_the_budget() {
+        let ctrl = RateLimitController::new();
+        answered(&ctrl, 55, Duration::from_millis(1_500), Duration::ZERO).await;
+        assert_eq!(
+            ctrl.answer_room_wait(1).await,
+            None,
+            "82.5 s used plus 1.5 s for one page is 84 s"
+        );
+        assert!(
+            ctrl.answer_room_wait(2).await.is_some(),
+            "82.5 s used plus 3 s for a pair reaches 85.5 s"
+        );
+
+        ctrl.admit().await.expect("admit");
+        assert!(
+            ctrl.answer_room_wait(1).await.is_some(),
+            "a request already in flight counts like a page about to start"
+        );
+    }
+
+    #[tokio::test]
+    async fn answers_older_than_the_window_are_dropped() {
+        let ctrl = RateLimitController::new();
+        answered(&ctrl, 57, Duration::from_millis(1_500), Duration::from_secs(61)).await;
+        assert_eq!(ctrl.answer_room_wait(2).await, None);
+        assert!(ctrl.inner.lock().await.answers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_recorded_answer_counts_toward_the_budget() {
+        let ctrl = RateLimitController::new();
+        for _ in 0..57 {
+            ctrl.record_answer_time(Duration::from_millis(1_500)).await;
+        }
+        assert!(ctrl.answer_room_wait(1).await.is_some());
     }
 }

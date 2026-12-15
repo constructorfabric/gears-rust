@@ -31,7 +31,7 @@ use crate::domain::sync::telemetry::{GithubApi, RequestOutcome, SessionTelemetry
 use crate::infra::github::cache::{CacheKey, CachedResponse, HttpCache, NoCache};
 use crate::infra::github::compression::MAX_BODY_BYTES;
 use crate::infra::github::metrics::{GithubRequestMetrics, Outcome};
-use crate::infra::github::pagination::parse_link_next;
+use crate::infra::github::pagination::{parse_link_after_next, parse_link_next};
 use crate::infra::github::rate_limit::{
     AuthoritativeQuota, QuotaProbe, RateLimitController, RateLimitHeaders,
 };
@@ -73,8 +73,9 @@ fn updated_after_param(updated_after: Option<DateTime<Utc>>) -> String {
 /// continues, and the response's `ETag`.
 struct FetchedPage<T> {
     parsed: T,
-    next: Option<String>,
+    next_url: Option<String>,
     etag: Option<String>,
+    after_next_url: Option<String>,
 }
 
 /// One listing an Indexing family walks: the path it ends with, and its
@@ -363,6 +364,12 @@ fn next_link(headers: &reqwest::header::HeaderMap) -> Option<String> {
         .and_then(parse_link_next)
 }
 
+fn after_next_link(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    header_string(headers, "link")
+        .as_deref()
+        .and_then(parse_link_after_next)
+}
+
 impl GithubClient {
     fn cache_prefixes(&self, owner: &str, name: Option<&str>, repo_ids: &[i64]) -> Vec<String> {
         let base = self.api_base_url.trim_end_matches('/');
@@ -593,7 +600,9 @@ impl GithubClient {
             () = cancel.cancelled() => return Err(DomainError::Cancelled),
         };
         let took = started.elapsed();
-        if outcome.is_err() {
+        if outcome.is_ok() {
+            self.controller.record_answer_time(took).await;
+        } else {
             self.count(
                 telemetry,
                 sent,
@@ -756,7 +765,7 @@ impl GithubClient {
             commits,
         } = page.parsed;
         let linear = matches!(status.as_str(), "ahead" | "identical");
-        let cut_short = first && page.next.is_none() && total_commits > commits.len();
+        let cut_short = first && page.next_url.is_none() && total_commits > commits.len();
         if !linear || cut_short {
             tracing::debug!(
                 url = %redacted_word(url),
@@ -772,10 +781,10 @@ impl GithubClient {
                 .map(|c| commit_record(repo_id, c))
                 .collect(),
             contributors,
-            next: continue_after(stages, 0, page.next),
+            next_url: continue_after(stages, 0, page.next_url),
             ..CommitListing::default()
         };
-        listing.swept_to_end = listing.next.is_none();
+        listing.swept_to_end = listing.next_url.is_none();
         Ok(Some(listing))
     }
 
@@ -813,7 +822,7 @@ impl GithubClient {
         // request counts against both ceilings until its body has been read.
         // A retry gives them up first: a request asleep on a backoff is not
         // in flight.
-        let (body, etag, last_modified, next_page, _admission, _permit, mut line) = loop {
+        let (body, etag, last_modified, links, _admission, _permit, mut line) = loop {
             let (admission, permit) = self.admit(&options.telemetry, &options.cancel).await?;
             let (outcome, took) = self
                 .send(
@@ -905,18 +914,13 @@ impl GithubClient {
 
             let etag = header_string(response.headers(), "etag");
             let last_modified = header_string(response.headers(), "last-modified");
-            let next_page = next_link(response.headers());
+            let links = (
+                next_link(response.headers()),
+                after_next_link(response.headers()),
+            );
             match read_body(response).await {
                 Ok(body) => {
-                    break (
-                        body,
-                        etag,
-                        last_modified,
-                        next_page,
-                        admission,
-                        permit,
-                        line,
-                    );
+                    break (body, etag, last_modified, links, admission, permit, line);
                 }
                 Err(ReadFailure::Transport(e)) if upstream_attempt < UPSTREAM_RETRIES => {
                     drop(permit);
@@ -929,6 +933,7 @@ impl GithubClient {
             }
         };
 
+        let (next_page, after_next_url) = links;
         let entry = CachedResponse {
             body: String::from_utf8(body)
                 .map_err(|e| DomainError::internal(format!("GitHub response read failed: {e}")))?,
@@ -942,10 +947,15 @@ impl GithubClient {
 
         let parsed = serde_json::from_str(&entry.body)
             .map_err(|e| DomainError::internal(format!("GitHub response decode failed: {e}")))?;
-        let next = entry.next_page.clone();
+        let next_url = entry.next_page.clone();
         let etag = entry.etag.clone();
         self.remember(options, url, &key, entry).await;
-        Ok(FetchedPage { parsed, next, etag })
+        Ok(FetchedPage {
+            parsed,
+            next_url,
+            etag,
+            after_next_url,
+        })
     }
 
     /// Serve a `304` from the stored entry.
@@ -970,9 +980,14 @@ impl GithubClient {
                 "cached GitHub body for {url} no longer parses: {e}"
             ))
         })?;
-        let next = next_link(headers).or_else(|| entry.next_page.clone());
+        let next_url = next_link(headers).or_else(|| entry.next_page.clone());
         let etag = header_string(headers, "etag").or_else(|| entry.etag.clone());
-        Ok(FetchedPage { parsed, next, etag })
+        Ok(FetchedPage {
+            parsed,
+            next_url,
+            etag,
+            after_next_url: after_next_link(headers),
+        })
     }
 
     /// GET `path`, revalidating against the cache when possible.
@@ -1051,7 +1066,7 @@ impl GithubClient {
             let fetched: FetchedPage<Vec<T>> = self.get_page(&url, options).await?;
             let mut batch = fetched.parsed;
             items.append(&mut batch);
-            match fetched.next {
+            match fetched.next_url {
                 Some(next) => url = next,
                 None => return Ok((items, true)),
             }
@@ -1070,7 +1085,7 @@ impl GithubClient {
         for _ in 0..max_pages {
             let fetched: FetchedPage<P> = self.get_page(&url, options).await?;
             items.extend(unwrap(fetched.parsed));
-            match fetched.next {
+            match fetched.next_url {
                 Some(next) => url = next,
                 None => return Ok(items),
             }
@@ -1094,7 +1109,7 @@ impl GithubClient {
         loop {
             let fetched: FetchedPage<P> = self.get_page(&url, options).await?;
             items.extend(unwrap(fetched.parsed));
-            match fetched.next {
+            match fetched.next_url {
                 Some(next) => url = next,
                 None => return Ok(items),
             }
@@ -2773,6 +2788,23 @@ impl GithubPort for GithubClient {
     /// Issues plus the repo-wide comment and event listings. Reactions and
     /// the timeline are per-issue sub-resources and dominate the call count,
     /// so they belong to [`Self::refine_issue`].
+    async fn wait_for_answer_room(
+        &self,
+        requests: u32,
+        options: &FetchOptions,
+    ) -> Result<(), DomainError> {
+        let asked = Instant::now();
+        tokio::select! {
+            parked = self.controller.await_answer_room(requests) => {
+                if parked {
+                    options.telemetry.add_rate_limit_wait(asked.elapsed());
+                }
+                Ok(())
+            }
+            () = options.cancel.cancelled() => Err(DomainError::Cancelled),
+        }
+    }
+
     async fn list_issues(
         &self,
         repo: RepoRef<'_>,
@@ -2788,7 +2820,7 @@ impl GithubPort for GithubClient {
             updated_after,
             page1_etag,
             stage_etags,
-            continue_from,
+            page_from,
             ..
         } = cursor;
         if !options.scope.objects.issues {
@@ -2820,7 +2852,7 @@ impl GithubPort for GithubClient {
                 )),
             },
         ];
-        let url = continue_from.map_or_else(|| stages[0].first.clone(), str::to_owned);
+        let url = page_from.map_or_else(|| stages[0].first.clone(), str::to_owned);
         let stage = stage_of(&stages, &url)?;
         let bounded = updated_after.is_some() || options.since.is_some();
 
@@ -2828,12 +2860,12 @@ impl GithubPort for GithubClient {
         match stage {
             0 => {
                 let page: FetchedPage<Vec<GhIssue>> = self.get_page(&url, options).await?;
-                if continue_from.is_none() {
+                if page_from.is_none() {
                     listing.page1_etag.clone_from(&page.etag);
                     if page1_etag.is_some() && page.etag.as_deref() == page1_etag {
                         tracing::debug!(url = %redacted_word(&url), "page one is unchanged; moving on to the next listing");
                         listing.unchanged = true;
-                        listing.next = continue_after(&stages, 0, None);
+                        listing.next_url = continue_after(&stages, 0, None);
                         return Ok(listing);
                     }
                 }
@@ -2847,8 +2879,9 @@ impl GithubPort for GithubClient {
                     .collect();
                 listing
                     .complete
-                    .set(Listing::Issues, page.next.is_none() && !bounded);
-                listing.next = continue_after(&stages, stage, page.next);
+                    .set(Listing::Issues, page.next_url.is_none() && !bounded);
+                listing.after_next_url = page.next_url.as_ref().and(page.after_next_url);
+                listing.next_url = continue_after(&stages, stage, page.next_url);
             }
             1 => {
                 let page: FetchedPage<Vec<GhComment>> = self.get_page(&url, options).await?;
@@ -2858,8 +2891,8 @@ impl GithubPort for GithubClient {
                 if seen_before(listing.stage_etag.as_ref(), stage_etags) {
                     tracing::debug!(url = %redacted_word(&url), "page one is unchanged; moving on to the next listing");
                     listing.unchanged = true;
-                    listing.next = continue_after(&stages, stage, None);
-                    listing.swept_to_end = listing.next.is_none();
+                    listing.next_url = continue_after(&stages, stage, None);
+                    listing.swept_to_end = listing.next_url.is_none();
                     return Ok(listing);
                 }
                 listing.contributors =
@@ -2871,8 +2904,9 @@ impl GithubPort for GithubClient {
                     .collect();
                 listing
                     .complete
-                    .set(Listing::Comments, page.next.is_none() && !bounded);
-                listing.next = continue_after(&stages, stage, page.next);
+                    .set(Listing::Comments, page.next_url.is_none() && !bounded);
+                listing.after_next_url = page.next_url.as_ref().and(page.after_next_url);
+                listing.next_url = continue_after(&stages, stage, page.next_url);
             }
             _ => {
                 let page: FetchedPage<Vec<GhIssueEvent>> = self.get_page(&url, options).await?;
@@ -2880,8 +2914,8 @@ impl GithubPort for GithubClient {
                 if seen_before(listing.stage_etag.as_ref(), stage_etags) {
                     tracing::debug!(url = %redacted_word(&url), "page one is unchanged; moving on to the next listing");
                     listing.unchanged = true;
-                    listing.next = continue_after(&stages, stage, None);
-                    listing.swept_to_end = listing.next.is_none();
+                    listing.next_url = continue_after(&stages, stage, None);
+                    listing.swept_to_end = listing.next_url.is_none();
                     return Ok(listing);
                 }
                 listing.issue_events = page
@@ -2897,12 +2931,13 @@ impl GithubPort for GithubClient {
                 let next_page = if all_older_than_last_sync {
                     None
                 } else {
-                    page.next
+                    page.next_url
                 };
-                listing.next = continue_after(&stages, stage, next_page);
+                listing.after_next_url = next_page.as_ref().and(page.after_next_url);
+                listing.next_url = continue_after(&stages, stage, next_page);
             }
         }
-        listing.swept_to_end = listing.next.is_none();
+        listing.swept_to_end = listing.next_url.is_none();
         Ok(listing)
     }
 
@@ -2974,99 +3009,112 @@ impl GithubPort for GithubClient {
         let ListCursor {
             updated_after,
             page1_etag,
-            stage_etags,
-            continue_from,
+            page_from,
             ..
         } = cursor;
         if !options.scope.objects.pull_requests {
             return Ok(PullListing::default());
         }
-        let stages = [
-            Stage {
-                tail: "/pulls",
-                first: self.absolute(&format!(
-                    "/repos/{owner}/{name}/pulls?state=all&sort=updated&direction=desc&per_page={FIRST_PAGE_SIZE}"
-                )),
-            },
-            Stage {
-                tail: "/pulls/comments",
-                first: self.absolute(&format!(
-                    "/repos/{owner}/{name}/pulls/comments?sort=updated&direction=desc&per_page={FIRST_PAGE_SIZE}{}",
-                    updated_after_param(updated_after)
-                )),
-            },
-        ];
-        let url = continue_from.map_or_else(|| stages[0].first.clone(), str::to_owned);
-        let stage = stage_of(&stages, &url)?;
+        let first = self.absolute(&format!(
+            "/repos/{owner}/{name}/pulls?state=all&sort=updated&direction=desc&per_page={FIRST_PAGE_SIZE}"
+        ));
+        let url = page_from.map_or(first, str::to_owned);
         let bounded = updated_after.is_some() || options.since.is_some();
 
         let mut listing = PullListing::default();
-        if stage == 0 {
-            let page: FetchedPage<Vec<GhPullRequest>> = self.get_page(&url, options).await?;
-            if continue_from.is_none() {
-                listing.page1_etag.clone_from(&page.etag);
-                if page1_etag.is_some() && page.etag.as_deref() == page1_etag {
-                    tracing::debug!(url = %redacted_word(&url), "page one is unchanged; moving on to the next listing");
-                    listing.unchanged = true;
-                    listing.next = continue_after(&stages, 0, None);
-                    return Ok(listing);
-                }
-            }
-            listing.contributors = derive_pull_people(repo_id, &page.parsed, &[]).into_records();
-            let records: Vec<PullRequestRecord> = page
-                .parsed
-                .into_iter()
-                .map(|p| pull_request_record(repo_id, p))
-                .collect();
-            // Pulls come newest-updated first and GitHub's endpoint takes no
-            // `since`, so the bound is applied here: once a whole page sits
-            // below the watermark, every later page does too and the walk
-            // moves on to the next stage.
-            let all_older_than_last_sync = !records.is_empty()
-                && records
-                    .iter()
-                    .all(|p| older_than(&p.updated_at, updated_after));
-            listing.pull_requests = records
-                .into_iter()
-                .filter(|p| within_since(&p.state, &p.updated_at, options.since))
-                .collect();
-            let next_page = if all_older_than_last_sync {
-                None
-            } else {
-                page.next
-            };
-            listing
-                .complete
-                .set(Listing::PullRequests, next_page.is_none() && !bounded);
-            listing.next = continue_after(&stages, stage, next_page);
-        } else {
-            let page: FetchedPage<Vec<GhReviewComment>> = self.get_page(&url, options).await?;
-            listing.stage_etag = stage_etag(&stages[stage], &url, page.etag.as_ref());
-            if seen_before(listing.stage_etag.as_ref(), stage_etags) {
+        let page: FetchedPage<Vec<GhPullRequest>> = self.get_page(&url, options).await?;
+        if page_from.is_none() {
+            listing.page1_etag.clone_from(&page.etag);
+            if page1_etag.is_some() && page.etag.as_deref() == page1_etag {
                 tracing::debug!(url = %redacted_word(&url), "page one is unchanged; moving on to the next listing");
                 listing.unchanged = true;
-                listing.next = continue_after(&stages, stage, None);
-                listing.swept_to_end = listing.next.is_none();
                 return Ok(listing);
             }
-            listing.contributors = derive_pull_people(repo_id, &[], &page.parsed).into_records();
-            listing.review_comments = page
-                .parsed
-                .into_iter()
-                .filter_map(|c| {
-                    review_comment_record(
-                        repo_id,
-                        c,
-                        options.scope.collection.inline_comment_snippets,
-                    )
-                })
-                .collect();
-            listing
-                .complete
-                .set(Listing::ReviewComments, page.next.is_none() && !bounded);
-            listing.next = continue_after(&stages, stage, page.next);
         }
-        listing.swept_to_end = listing.next.is_none();
+        listing.contributors = derive_pull_people(repo_id, &page.parsed, &[]).into_records();
+        let records: Vec<PullRequestRecord> = page
+            .parsed
+            .into_iter()
+            .map(|p| pull_request_record(repo_id, p))
+            .collect();
+        // Pulls come newest-updated first and GitHub's endpoint takes no
+        // `since`, so the bound is applied here: once a whole page sits
+        // below the watermark, every later page does too and the walk
+        // moves on to the next stage.
+        let all_older_than_last_sync = !records.is_empty()
+            && records
+                .iter()
+                .all(|p| older_than(&p.updated_at, updated_after));
+        listing.pull_requests = records
+            .into_iter()
+            .filter(|p| within_since(&p.state, &p.updated_at, options.since))
+            .collect();
+        let next_page = if all_older_than_last_sync {
+            None
+        } else {
+            page.next_url
+        };
+        listing
+            .complete
+            .set(Listing::PullRequests, next_page.is_none() && !bounded);
+        listing.after_next_url = next_page.as_ref().and(page.after_next_url);
+        listing.next_url = next_page;
+        Ok(listing)
+    }
+
+    async fn list_pull_request_comments(
+        &self,
+        repo: RepoRef<'_>,
+        cursor: ListCursor<'_>,
+        options: &FetchOptions,
+    ) -> Result<PullListing, DomainError> {
+        let RepoRef {
+            owner,
+            name,
+            repo_id,
+        } = repo;
+        let ListCursor {
+            updated_after,
+            stage_etags,
+            page_from,
+            ..
+        } = cursor;
+        if !options.scope.objects.pull_requests {
+            return Ok(PullListing::default());
+        }
+        let stage = Stage {
+            tail: "/pulls/comments",
+            first: self.absolute(&format!(
+                "/repos/{owner}/{name}/pulls/comments?sort=updated&direction=desc&per_page={FIRST_PAGE_SIZE}{}",
+                updated_after_param(updated_after)
+            )),
+        };
+        let url = page_from.map_or_else(|| stage.first.clone(), str::to_owned);
+        let bounded = updated_after.is_some() || options.since.is_some();
+
+        let mut listing = PullListing::default();
+        let page: FetchedPage<Vec<GhReviewComment>> = self.get_page(&url, options).await?;
+        listing.stage_etag = stage_etag(&stage, &url, page.etag.as_ref());
+        if seen_before(listing.stage_etag.as_ref(), stage_etags) {
+            tracing::debug!(url = %redacted_word(&url), "page one is unchanged; moving on to the next listing");
+            listing.unchanged = true;
+            listing.swept_to_end = true;
+            return Ok(listing);
+        }
+        listing.contributors = derive_pull_people(repo_id, &[], &page.parsed).into_records();
+        listing.review_comments = page
+            .parsed
+            .into_iter()
+            .filter_map(|c| {
+                review_comment_record(repo_id, c, options.scope.collection.inline_comment_snippets)
+            })
+            .collect();
+        listing
+            .complete
+            .set(Listing::ReviewComments, page.next_url.is_none() && !bounded);
+        listing.after_next_url = page.next_url.as_ref().and(page.after_next_url);
+        listing.swept_to_end = page.next_url.is_none();
+        listing.next_url = page.next_url;
         Ok(listing)
     }
 
@@ -3237,7 +3285,7 @@ impl GithubPort for GithubClient {
             updated_after,
             page1_etag,
             last_head_sha,
-            continue_from,
+            page_from,
             ..
         } = cursor;
         if !options.scope.objects.commits {
@@ -3258,13 +3306,13 @@ impl GithubPort for GithubClient {
                 )),
             },
         ];
-        let url = continue_from.map_or_else(|| stages[0].first.clone(), str::to_owned);
+        let url = page_from.map_or_else(|| stages[0].first.clone(), str::to_owned);
         if is_compare_url(&url) {
             let compared = self
                 .compare_page(repo_id, &stages, &url, false, options)
                 .await?;
             return Ok(compared.unwrap_or_else(|| CommitListing {
-                next: Some(stages[0].first.clone()),
+                next_url: Some(stages[0].first.clone()),
                 ..CommitListing::default()
             }));
         }
@@ -3274,12 +3322,12 @@ impl GithubPort for GithubClient {
         let mut listing = CommitListing::default();
         if stage == 0 {
             let page: FetchedPage<Vec<GhCommit>> = self.get_page(&url, options).await?;
-            if continue_from.is_none() {
+            if page_from.is_none() {
                 listing.page1_etag.clone_from(&page.etag);
                 if page1_etag.is_some() && page.etag.as_deref() == page1_etag {
                     tracing::debug!(url = %redacted_word(&url), "page one is unchanged; the sweep stops here");
                     listing.unchanged = true;
-                    listing.next = continue_after(&stages, 0, None);
+                    listing.next_url = continue_after(&stages, 0, None);
                     return Ok(listing);
                 }
                 listing.head_sha = page.parsed.first().map(|c| c.sha.clone());
@@ -3307,8 +3355,9 @@ impl GithubPort for GithubClient {
                 .collect();
             listing
                 .complete
-                .set(Listing::Commits, page.next.is_none() && !bounded);
-            listing.next = continue_after(&stages, stage, page.next);
+                .set(Listing::Commits, page.next_url.is_none() && !bounded);
+            listing.after_next_url = page.next_url.as_ref().and(page.after_next_url);
+            listing.next_url = continue_after(&stages, stage, page.next_url);
         } else {
             let page: FetchedPage<Vec<GhCommitComment>> = self.get_page(&url, options).await?;
             listing.contributors = derive_commit_people(repo_id, &[], &page.parsed).into_records();
@@ -3317,9 +3366,10 @@ impl GithubPort for GithubClient {
                 .into_iter()
                 .map(|c| commit_comment_record(repo_id, c))
                 .collect();
-            listing.next = continue_after(&stages, stage, page.next);
+            listing.after_next_url = page.next_url.as_ref().and(page.after_next_url);
+            listing.next_url = continue_after(&stages, stage, page.next_url);
         }
-        listing.swept_to_end = listing.next.is_none();
+        listing.swept_to_end = listing.next_url.is_none();
         Ok(listing)
     }
 

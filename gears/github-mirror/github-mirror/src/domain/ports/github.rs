@@ -194,8 +194,9 @@ pub struct IssueListing {
     pub swept_to_end: bool,
     /// Where the next page of this family is, or `None` once its last page
     /// has been served. Opaque to the caller, which hands it back unchanged
-    /// as `continue_from` to get the page after this one.
-    pub next: Option<String>,
+    /// as `page_from` to get the page after this one.
+    pub next_url: Option<String>,
+    pub after_next_url: Option<String>,
 }
 
 /// Which per-issue sub-resources a refinement should fetch, decided by the
@@ -237,8 +238,9 @@ pub struct PullListing {
     pub swept_to_end: bool,
     /// Where the next page of this family is, or `None` once its last page
     /// has been served. Opaque to the caller, which hands it back unchanged
-    /// as `continue_from` to get the page after this one.
-    pub next: Option<String>,
+    /// as `page_from` to get the page after this one.
+    pub next_url: Option<String>,
+    pub after_next_url: Option<String>,
 }
 
 /// One pull request refined: the detail record (which, unlike the listing
@@ -283,8 +285,9 @@ pub struct CommitListing {
     pub swept_to_end: bool,
     /// Where the next page of this family is, or `None` once its last page
     /// has been served. Opaque to the caller, which hands it back unchanged
-    /// as `continue_from` to get the page after this one.
-    pub next: Option<String>,
+    /// as `page_from` to get the page after this one.
+    pub next_url: Option<String>,
+    pub after_next_url: Option<String>,
 }
 
 /// What a pull request payload says it holds, for the completeness check.
@@ -389,7 +392,7 @@ pub struct ListCursor<'a> {
     pub page1_etag: Option<&'a str>,
     pub stage_etags: Option<&'a BTreeMap<String, String>>,
     pub last_head_sha: Option<&'a str>,
-    pub continue_from: Option<&'a str>,
+    pub page_from: Option<&'a str>,
 }
 
 /// Outbound port to GitHub's REST API (implemented in `infra/github`).
@@ -401,8 +404,8 @@ pub struct ListCursor<'a> {
 ///
 /// The issue, pull-request and commit listings are served one page per call
 /// so a repository of any size is never held in memory whole (PRD
-/// `fr-memory-efficiency`). A call with no `continue_from` serves the first
-/// page; each result says in `next` where to continue from, and `None` there
+/// `fr-memory-efficiency`). A call with no `page_from` serves the first
+/// page; each result says in `next_url` where to continue from, and `None` there
 /// means the family has been walked to its end. Completeness flags are reported on the
 /// page that finishes each listing, and `swept_to_end` on the last page.
 #[async_trait]
@@ -414,6 +417,14 @@ pub trait GithubPort: Send + Sync {
         name: &str,
         options: &FetchOptions,
     ) -> Result<RepoRecord, DomainError>;
+
+    async fn wait_for_answer_room(
+        &self,
+        _requests: u32,
+        _options: &FetchOptions,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
 
     async fn list_issues(
         &self,
@@ -436,6 +447,18 @@ pub trait GithubPort: Send + Sync {
         cursor: ListCursor<'_>,
         options: &FetchOptions,
     ) -> Result<PullListing, DomainError>;
+
+    async fn list_pull_request_comments(
+        &self,
+        _repo: RepoRef<'_>,
+        _cursor: ListCursor<'_>,
+        _options: &FetchOptions,
+    ) -> Result<PullListing, DomainError> {
+        Ok(PullListing {
+            swept_to_end: true,
+            ..PullListing::default()
+        })
+    }
 
     async fn refine_pull_request(
         &self,

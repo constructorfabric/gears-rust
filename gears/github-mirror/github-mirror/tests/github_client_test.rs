@@ -491,7 +491,7 @@ async fn walk_issues(
     options: &FetchOptions,
 ) -> Result<IssueListing, DomainError> {
     let mut all = IssueListing::default();
-    let mut continue_from: Option<String> = None;
+    let mut page_from: Option<String> = None;
     loop {
         let page = client
             .list_issues(
@@ -505,7 +505,7 @@ async fn walk_issues(
                     page1_etag,
                     stage_etags: None,
                     last_head_sha: None,
-                    continue_from: continue_from.as_deref(),
+                    page_from: page_from.as_deref(),
                 },
                 options,
             )
@@ -520,8 +520,8 @@ async fn walk_issues(
         if all.page1_etag.is_none() {
             all.page1_etag = page.page1_etag;
         }
-        match page.next {
-            Some(next) => continue_from = Some(next),
+        match page.next_url {
+            Some(next) => page_from = Some(next),
             None => return Ok(all),
         }
     }
@@ -538,39 +538,44 @@ async fn walk_pulls(
     options: &FetchOptions,
 ) -> Result<PullListing, DomainError> {
     let mut all = PullListing::default();
-    let mut continue_from: Option<String> = None;
-    loop {
-        let page = client
-            .list_pull_requests(
-                RepoRef {
-                    owner,
-                    name,
-                    repo_id,
-                },
-                ListCursor {
-                    updated_after,
-                    page1_etag,
-                    stage_etags: None,
-                    last_head_sha: None,
-                    continue_from: continue_from.as_deref(),
-                },
-                options,
-            )
-            .await?;
-        all.complete.absorb(&page.complete);
-        all.pull_requests.extend(page.pull_requests);
-        all.review_comments.extend(page.review_comments);
-        all.contributors.extend(page.contributors);
-        all.swept_to_end |= page.swept_to_end;
-        all.unchanged |= page.unchanged;
-        if all.page1_etag.is_none() {
-            all.page1_etag = page.page1_etag;
-        }
-        match page.next {
-            Some(next) => continue_from = Some(next),
-            None => return Ok(all),
+    for comments in [false, true] {
+        let mut page_from: Option<String> = None;
+        loop {
+            let repo = RepoRef {
+                owner,
+                name,
+                repo_id,
+            };
+            let cursor = ListCursor {
+                updated_after,
+                page1_etag,
+                stage_etags: None,
+                last_head_sha: None,
+                page_from: page_from.as_deref(),
+            };
+            let page = if comments {
+                client
+                    .list_pull_request_comments(repo, cursor, options)
+                    .await?
+            } else {
+                client.list_pull_requests(repo, cursor, options).await?
+            };
+            all.complete.absorb(&page.complete);
+            all.pull_requests.extend(page.pull_requests);
+            all.review_comments.extend(page.review_comments);
+            all.contributors.extend(page.contributors);
+            all.swept_to_end |= page.swept_to_end;
+            all.unchanged |= page.unchanged;
+            if all.page1_etag.is_none() {
+                all.page1_etag = page.page1_etag;
+            }
+            match page.next_url {
+                Some(next) => page_from = Some(next),
+                None => break,
+            }
         }
     }
+    Ok(all)
 }
 
 async fn walk_commits(
@@ -583,7 +588,7 @@ async fn walk_commits(
     options: &FetchOptions,
 ) -> Result<CommitListing, DomainError> {
     let mut all = CommitListing::default();
-    let mut continue_from: Option<String> = None;
+    let mut page_from: Option<String> = None;
     loop {
         let page = client
             .list_commits(
@@ -597,7 +602,7 @@ async fn walk_commits(
                     page1_etag,
                     stage_etags: None,
                     last_head_sha: None,
-                    continue_from: continue_from.as_deref(),
+                    page_from: page_from.as_deref(),
                 },
                 options,
             )
@@ -611,8 +616,8 @@ async fn walk_commits(
         if all.page1_etag.is_none() {
             all.page1_etag = page.page1_etag;
         }
-        match page.next {
-            Some(next) => continue_from = Some(next),
+        match page.next_url {
+            Some(next) => page_from = Some(next),
             None => return Ok(all),
         }
     }
@@ -3122,4 +3127,50 @@ async fn check_rate_limit_reads_every_pool_with_core_and_graphql_first() {
         read[0].reset_at.map(|at| at.timestamp()),
         Some(1_700_003_600)
     );
+}
+
+#[tokio::test]
+async fn a_page_with_a_last_link_names_the_page_after_next() {
+    let server = MockServer::start_async().await;
+    let base = server.base_url();
+    for tail in ["issues", "pulls", "commits"] {
+        let link = format!(
+            "<{base}/repositories/42/{tail}?page=2>; rel=\"next\", \
+             <{base}/repositories/42/{tail}?page=5>; rel=\"last\""
+        );
+        server
+            .mock_async(move |when, then| {
+                when.method("GET")
+                    .path(format!("/repos/rust-lang/rust/{tail}"));
+                then.status(200).header("link", link).json_body(json!([]));
+            })
+            .await;
+    }
+
+    let client = GithubClient::new(base.clone(), None).expect("client must build");
+    let options = opts(ScopeConfig::default());
+    let repo = RepoRef {
+        owner: "rust-lang",
+        name: "rust",
+        repo_id: 42,
+    };
+    let page_three = |tail: &str| Some(format!("{base}/repositories/42/{tail}?page=3"));
+
+    let issues = client
+        .list_issues(repo, ListCursor::default(), &options)
+        .await
+        .expect("issues must list");
+    assert_eq!(issues.after_next_url, page_three("issues"));
+
+    let pulls = client
+        .list_pull_requests(repo, ListCursor::default(), &options)
+        .await
+        .expect("pulls must list");
+    assert_eq!(pulls.after_next_url, page_three("pulls"));
+
+    let commits = client
+        .list_commits(repo, ListCursor::default(), &options)
+        .await
+        .expect("commits must list");
+    assert_eq!(commits.after_next_url, page_three("commits"));
 }

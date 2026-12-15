@@ -14,19 +14,22 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use async_trait::async_trait;
 use chrono::Utc;
+use futures::FutureExt as _;
 use github_mirror_sdk::{CountDrift, SyncSummary};
 use toolkit_macros::domain_model;
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use super::change_gate::{self, ChangeGate, GateInputs};
-use super::sweep_watermark::{SweepWatermark, high_water, is_stale};
+use super::read_ahead::{PageRequestFetcher, fetch_batch};
+use super::sweep_watermark::{SweepStart, SweepWatermark, high_water, is_stale};
 use super::task::{Entity, ExtractionTask, Family, NewTask, RunIdentity, TaskKind, TaskPriority};
 use super::verification::{CountGap, GapOutcome, pull_gaps};
 use super::worker::{Worker, WorkerContext};
 use crate::domain::error::DomainError;
 use crate::domain::ports::github::{
-    FetchOptions, GithubPort, IssueDetailWants, ListCursor, ListingCompleteness, RepoRef,
+    CommitListing, FetchOptions, GithubPort, IssueDetailWants, IssueListing, ListCursor,
+    ListingCompleteness, PullListing, RepoRef,
 };
 use crate::domain::repo::{
     CommitRecord, ContributorRecord, IssueRecord, PullRequestRecord, PullRequestRepository,
@@ -466,6 +469,88 @@ impl MirrorWorker {
         Ok(())
     }
 
+    fn issue_pages<'a>(
+        &'a self,
+        start: &'a SweepStart,
+    ) -> Result<PageRequestFetcher<'a, IssueListing>, DomainError> {
+        let (github, repo, options) = (&*self.github, self.run.repo_ref()?, &self.run.options);
+        Ok(Box::new(move |page_from: Option<String>| {
+            async move {
+                let cursor = ListCursor {
+                    updated_after: start.updated_after,
+                    page1_etag: start.page1_etag.as_deref(),
+                    stage_etags: Some(&start.stage_etags),
+                    last_head_sha: None,
+                    page_from: page_from.as_deref(),
+                };
+                github.list_issues(repo, cursor, options).await
+            }
+            .boxed()
+        }))
+    }
+
+    fn pull_pages<'a>(
+        &'a self,
+        start: &'a SweepStart,
+    ) -> Result<PageRequestFetcher<'a, PullListing>, DomainError> {
+        let (github, repo, options) = (&*self.github, self.run.repo_ref()?, &self.run.options);
+        Ok(Box::new(move |page_from: Option<String>| {
+            async move {
+                let cursor = ListCursor {
+                    updated_after: start.updated_after,
+                    page1_etag: start.page1_etag.as_deref(),
+                    stage_etags: Some(&start.stage_etags),
+                    last_head_sha: None,
+                    page_from: page_from.as_deref(),
+                };
+                github.list_pull_requests(repo, cursor, options).await
+            }
+            .boxed()
+        }))
+    }
+
+    fn pull_comment_pages<'a>(
+        &'a self,
+        start: &'a SweepStart,
+    ) -> Result<PageRequestFetcher<'a, PullListing>, DomainError> {
+        let (github, repo, options) = (&*self.github, self.run.repo_ref()?, &self.run.options);
+        Ok(Box::new(move |page_from: Option<String>| {
+            async move {
+                let cursor = ListCursor {
+                    updated_after: start.updated_after,
+                    page1_etag: start.page1_etag.as_deref(),
+                    stage_etags: Some(&start.stage_etags),
+                    last_head_sha: None,
+                    page_from: page_from.as_deref(),
+                };
+                github
+                    .list_pull_request_comments(repo, cursor, options)
+                    .await
+            }
+            .boxed()
+        }))
+    }
+
+    fn commit_pages<'a>(
+        &'a self,
+        start: &'a SweepStart,
+    ) -> Result<PageRequestFetcher<'a, CommitListing>, DomainError> {
+        let (github, repo, options) = (&*self.github, self.run.repo_ref()?, &self.run.options);
+        Ok(Box::new(move |page_from: Option<String>| {
+            async move {
+                let cursor = ListCursor {
+                    updated_after: None,
+                    page1_etag: start.page1_etag.as_deref(),
+                    stage_etags: None,
+                    last_head_sha: start.last_head_sha.as_deref(),
+                    page_from: page_from.as_deref(),
+                };
+                github.list_commits(repo, cursor, options).await
+            }
+            .boxed()
+        }))
+    }
+
     async fn index_issues(&self, ctx: &WorkerContext) -> Result<(), DomainError> {
         let run = &self.run;
         let repo_id = run.repo_id()?;
@@ -484,85 +569,81 @@ impl MirrorWorker {
         let mut page1_etag: Option<String> = None;
         let mut stage_etags: BTreeMap<String, String> = BTreeMap::new();
         let mut swept: HashSet<i64> = HashSet::new();
-        let mut continue_from: Option<String> = None;
+        let mut next_urls: Vec<Option<String>> = vec![None];
+        let fetch_page = self.issue_pages(&start)?;
+        let (github, options) = (&*self.github, &run.options);
 
-        while !ctx.cancel.is_cancelled() {
-            let mut listing = self
-                .github
-                .list_issues(
-                    run.repo_ref()?,
-                    ListCursor {
-                        updated_after,
-                        page1_etag: start.page1_etag.as_deref(),
-                        stage_etags: Some(&start.stage_etags),
-                        last_head_sha: None,
-                        continue_from: continue_from.as_deref(),
-                    },
-                    &run.options,
-                )
-                .await?;
-            run.mark_complete(&listing.complete);
-            if page1_etag.is_none() {
-                page1_etag.clone_from(&listing.page1_etag);
-            }
-            stage_etags.extend(listing.stage_etag.take());
-            if listing.swept_to_end && self.moves_watermarks() {
-                run.mark_swept(
-                    Family::Issues,
-                    SweptEnd {
-                        page1_etag: page1_etag.clone(),
-                        stage_etags: stage_etags.clone(),
-                        head_sha: None,
-                    },
+        'walk: while !ctx.cancel.is_cancelled() {
+            let batch = fetch_batch(github, options, &next_urls, &fetch_page).await?;
+            for listing in batch {
+                let mut listing = listing?;
+                run.mark_complete(&listing.complete);
+                if page1_etag.is_none() {
+                    page1_etag.clone_from(&listing.page1_etag);
+                }
+                stage_etags.extend(listing.stage_etag.take());
+                if listing.swept_to_end && self.moves_watermarks() {
+                    run.mark_swept(
+                        Family::Issues,
+                        SweptEnd {
+                            page1_etag: page1_etag.clone(),
+                            stage_etags: stage_etags.clone(),
+                            head_sha: None,
+                        },
+                    );
+                }
+                let seen: Vec<&str> = listing
+                    .issues
+                    .iter()
+                    .map(|i| i.updated_at.as_str())
+                    .collect();
+                high = high_water(&seen, high);
+
+                let mut candidates = Vec::new();
+                for issue in &listing.issues {
+                    if !swept.insert(issue.number)
+                        || is_stale(Some(&issue.updated_at), updated_after)
+                    {
+                        continue;
+                    }
+                    let open = issue.state == "open";
+                    if !collection.wants_issue_detail(open) {
+                        continue;
+                    }
+                    candidates.push(RefinementCandidate {
+                        entity_id: issue.number.to_string(),
+                        inputs: issue_inputs(issue),
+                        priority: if open {
+                            TaskPriority::OPEN_ISSUE
+                        } else {
+                            TaskPriority::CLOSED_ISSUE
+                        },
+                    });
+                }
+                self.seed_refinements(ctx, Entity::Issue, candidates)
+                    .await?;
+
+                run.absorb_contributors(std::mem::take(&mut listing.contributors));
+                let (issues, comments, events) = (
+                    count(&listing.issues),
+                    count(&listing.comments),
+                    count(&listing.issue_events),
                 );
-            }
-            let seen: Vec<&str> = listing
-                .issues
-                .iter()
-                .map(|i| i.updated_at.as_str())
-                .collect();
-            high = high_water(&seen, high);
-
-            let mut candidates = Vec::new();
-            for issue in &listing.issues {
-                if !swept.insert(issue.number) || is_stale(Some(&issue.updated_at), updated_after) {
-                    continue;
-                }
-                let open = issue.state == "open";
-                if !collection.wants_issue_detail(open) {
-                    continue;
-                }
-                candidates.push(RefinementCandidate {
-                    entity_id: issue.number.to_string(),
-                    inputs: issue_inputs(issue),
-                    priority: if open {
-                        TaskPriority::OPEN_ISSUE
-                    } else {
-                        TaskPriority::CLOSED_ISSUE
-                    },
+                let next = listing.next_url.clone();
+                let after_next = listing.after_next_url.clone();
+                self.writer
+                    .write_issue_listing(&run.scope, run.tenant_id, repo_id, listing)
+                    .await?;
+                run.tally(|s| {
+                    s.issues_synced += issues;
+                    s.comments_synced += comments;
+                    s.issue_events_synced += events;
                 });
-            }
-            self.seed_refinements(ctx, Entity::Issue, candidates)
-                .await?;
-
-            run.absorb_contributors(std::mem::take(&mut listing.contributors));
-            let (issues, comments, events) = (
-                count(&listing.issues),
-                count(&listing.comments),
-                count(&listing.issue_events),
-            );
-            let next = listing.next.clone();
-            self.writer
-                .write_issue_listing(&run.scope, run.tenant_id, repo_id, listing)
-                .await?;
-            run.tally(|s| {
-                s.issues_synced += issues;
-                s.comments_synced += comments;
-                s.issue_events_synced += events;
-            });
-            match next {
-                Some(next) => continue_from = Some(next),
-                None => break,
+                let Some(next) = next else {
+                    break 'walk;
+                };
+                next_urls = vec![Some(next)];
+                next_urls.extend(after_next.map(Some));
             }
         }
 
@@ -618,79 +699,75 @@ impl MirrorWorker {
         let mut page1_etag: Option<String> = None;
         let mut stage_etags: BTreeMap<String, String> = BTreeMap::new();
         let mut swept: HashSet<i64> = HashSet::new();
-        let mut continue_from: Option<String> = None;
+        let (github, options) = (&*self.github, &run.options);
+        for fetch_page in [self.pull_pages(&start)?, self.pull_comment_pages(&start)?] {
+            let mut next_urls: Vec<Option<String>> = vec![None];
+            'walk: while !ctx.cancel.is_cancelled() {
+                let batch = fetch_batch(github, options, &next_urls, &fetch_page).await?;
+                for listing in batch {
+                    let mut listing = listing?;
+                    run.mark_complete(&listing.complete);
+                    if page1_etag.is_none() {
+                        page1_etag.clone_from(&listing.page1_etag);
+                    }
+                    stage_etags.extend(listing.stage_etag.take());
+                    if listing.swept_to_end && self.moves_watermarks() {
+                        run.mark_swept(
+                            Family::PullRequests,
+                            SweptEnd {
+                                page1_etag: page1_etag.clone(),
+                                stage_etags: stage_etags.clone(),
+                                head_sha: None,
+                            },
+                        );
+                    }
+                    let seen: Vec<&str> = listing
+                        .pull_requests
+                        .iter()
+                        .map(|p| p.updated_at.as_str())
+                        .collect();
+                    high = high_water(&seen, high);
 
-        while !ctx.cancel.is_cancelled() {
-            let mut listing = self
-                .github
-                .list_pull_requests(
-                    run.repo_ref()?,
-                    ListCursor {
-                        updated_after,
-                        page1_etag: start.page1_etag.as_deref(),
-                        stage_etags: Some(&start.stage_etags),
-                        last_head_sha: None,
-                        continue_from: continue_from.as_deref(),
-                    },
-                    &run.options,
-                )
-                .await?;
-            run.mark_complete(&listing.complete);
-            if page1_etag.is_none() {
-                page1_etag.clone_from(&listing.page1_etag);
-            }
-            stage_etags.extend(listing.stage_etag.take());
-            if listing.swept_to_end && self.moves_watermarks() {
-                run.mark_swept(
-                    Family::PullRequests,
-                    SweptEnd {
-                        page1_etag: page1_etag.clone(),
-                        stage_etags: stage_etags.clone(),
-                        head_sha: None,
-                    },
-                );
-            }
-            let seen: Vec<&str> = listing
-                .pull_requests
-                .iter()
-                .map(|p| p.updated_at.as_str())
-                .collect();
-            high = high_water(&seen, high);
+                    let mut candidates = Vec::new();
+                    for pull in &listing.pull_requests {
+                        if !swept.insert(pull.number)
+                            || is_stale(Some(&pull.updated_at), updated_after)
+                        {
+                            continue;
+                        }
+                        candidates.push(RefinementCandidate {
+                            entity_id: pull.number.to_string(),
+                            inputs: pull_inputs(pull),
+                            priority: if pull.state == "open" {
+                                TaskPriority::OPEN_PR
+                            } else {
+                                TaskPriority::CLOSED_PR
+                            },
+                        });
+                    }
+                    self.seed_refinements(ctx, Entity::PullRequest, candidates)
+                        .await?;
 
-            let mut candidates = Vec::new();
-            for pull in &listing.pull_requests {
-                if !swept.insert(pull.number) || is_stale(Some(&pull.updated_at), updated_after) {
-                    continue;
+                    run.absorb_contributors(std::mem::take(&mut listing.contributors));
+                    let (pulls, comments) = (
+                        count(&listing.pull_requests),
+                        count(&listing.review_comments),
+                    );
+                    let next = listing.next_url.clone();
+                    let after_next = listing.after_next_url.clone();
+                    self.writer
+                        .write_pull_listing(&run.scope, run.tenant_id, repo_id, listing)
+                        .await?;
+                    run.tally(|s| {
+                        s.pull_requests_synced += pulls;
+                        s.review_comments_synced += comments;
+                    });
+                    let Some(next) = next else {
+                        break 'walk;
+                    };
+                    next_urls = vec![Some(next)];
+                    next_urls.extend(after_next.map(Some));
                 }
-                candidates.push(RefinementCandidate {
-                    entity_id: pull.number.to_string(),
-                    inputs: pull_inputs(pull),
-                    priority: if pull.state == "open" {
-                        TaskPriority::OPEN_PR
-                    } else {
-                        TaskPriority::CLOSED_PR
-                    },
-                });
-            }
-            self.seed_refinements(ctx, Entity::PullRequest, candidates)
-                .await?;
-
-            run.absorb_contributors(std::mem::take(&mut listing.contributors));
-            let (pulls, comments) = (
-                count(&listing.pull_requests),
-                count(&listing.review_comments),
-            );
-            let next = listing.next.clone();
-            self.writer
-                .write_pull_listing(&run.scope, run.tenant_id, repo_id, listing)
-                .await?;
-            run.tally(|s| {
-                s.pull_requests_synced += pulls;
-                s.review_comments_synced += comments;
-            });
-            match next {
-                Some(next) => continue_from = Some(next),
-                None => break,
             }
         }
 
@@ -814,67 +891,62 @@ impl MirrorWorker {
         let mut page1_etag: Option<String> = None;
         let mut head_sha: Option<String> = None;
         let mut swept: HashSet<String> = HashSet::new();
-        let mut continue_from: Option<String> = None;
+        let mut next_urls: Vec<Option<String>> = vec![None];
+        let fetch_page = self.commit_pages(&start)?;
+        let (github, options) = (&*self.github, &run.options);
 
-        while !ctx.cancel.is_cancelled() {
-            let mut listing = self
-                .github
-                .list_commits(
-                    run.repo_ref()?,
-                    ListCursor {
-                        updated_after: None,
-                        page1_etag: start.page1_etag.as_deref(),
-                        stage_etags: None,
-                        last_head_sha: start.last_head_sha.as_deref(),
-                        continue_from: continue_from.as_deref(),
-                    },
-                    &run.options,
-                )
-                .await?;
-            run.mark_complete(&listing.complete);
-            if page1_etag.is_none() {
-                page1_etag.clone_from(&listing.page1_etag);
-            }
-            if head_sha.is_none() {
-                head_sha.clone_from(&listing.head_sha);
-            }
-            if listing.swept_to_end && self.moves_watermarks() {
-                run.mark_swept(
-                    Family::Commits,
-                    SweptEnd {
-                        page1_etag: page1_etag.clone(),
-                        stage_etags: BTreeMap::new(),
-                        head_sha: head_sha.clone(),
-                    },
-                );
-            }
-            let mut candidates = Vec::new();
-            for commit in &listing.commits {
-                if !swept.insert(commit.sha.clone()) {
-                    continue;
+        'walk: while !ctx.cancel.is_cancelled() {
+            let batch = fetch_batch(github, options, &next_urls, &fetch_page).await?;
+            for listing in batch {
+                let mut listing = listing?;
+                run.mark_complete(&listing.complete);
+                if page1_etag.is_none() {
+                    page1_etag.clone_from(&listing.page1_etag);
                 }
-                candidates.push(RefinementCandidate {
-                    entity_id: commit.sha.clone(),
-                    inputs: commit_inputs(commit, with_ci),
-                    priority: TaskPriority::NORMAL,
-                });
-            }
-            self.seed_refinements(ctx, Entity::Commit, candidates)
-                .await?;
+                if head_sha.is_none() {
+                    head_sha.clone_from(&listing.head_sha);
+                }
+                if listing.swept_to_end && self.moves_watermarks() {
+                    run.mark_swept(
+                        Family::Commits,
+                        SweptEnd {
+                            page1_etag: page1_etag.clone(),
+                            stage_etags: BTreeMap::new(),
+                            head_sha: head_sha.clone(),
+                        },
+                    );
+                }
+                let mut candidates = Vec::new();
+                for commit in &listing.commits {
+                    if !swept.insert(commit.sha.clone()) {
+                        continue;
+                    }
+                    candidates.push(RefinementCandidate {
+                        entity_id: commit.sha.clone(),
+                        inputs: commit_inputs(commit, with_ci),
+                        priority: TaskPriority::NORMAL,
+                    });
+                }
+                self.seed_refinements(ctx, Entity::Commit, candidates)
+                    .await?;
 
-            run.absorb_contributors(std::mem::take(&mut listing.contributors));
-            let (commits, comments) = (count(&listing.commits), count(&listing.commit_comments));
-            let next = listing.next.clone();
-            self.writer
-                .write_commit_listing(&run.scope, run.tenant_id, repo_id, listing)
-                .await?;
-            run.tally(|s| {
-                s.commits_synced += commits;
-                s.commit_comments_synced += comments;
-            });
-            match next {
-                Some(next) => continue_from = Some(next),
-                None => break,
+                run.absorb_contributors(std::mem::take(&mut listing.contributors));
+                let (commits, comments) =
+                    (count(&listing.commits), count(&listing.commit_comments));
+                let next = listing.next_url.clone();
+                let after_next = listing.after_next_url.clone();
+                self.writer
+                    .write_commit_listing(&run.scope, run.tenant_id, repo_id, listing)
+                    .await?;
+                run.tally(|s| {
+                    s.commits_synced += commits;
+                    s.commit_comments_synced += comments;
+                });
+                let Some(next) = next else {
+                    break 'walk;
+                };
+                next_urls = vec![Some(next)];
+                next_urls.extend(after_next.map(Some));
             }
         }
 
