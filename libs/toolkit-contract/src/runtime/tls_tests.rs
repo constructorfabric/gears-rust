@@ -72,6 +72,20 @@ fn unknown_default_bundle_is_refused() {
 }
 
 #[test]
+fn with_default_bundle_replaces_the_default_and_keeps_the_mode() {
+    let f = fixture();
+    let ctx = context(&f, BetweenProcesses::Native, Some("public"));
+    let name = |ctx: &ClientTlsContext| ctx.default_bundle().map(|b| b.name().to_owned());
+
+    let own = ctx.clone().with_default_bundle(Some("internal")).unwrap();
+    assert_eq!(name(&own).as_deref(), Some("internal"));
+    assert_eq!(own.mode(), BetweenProcesses::Native);
+    let kept = ctx.clone().with_default_bundle(None).unwrap();
+    assert_eq!(name(&kept).as_deref(), Some("public"));
+    assert!(ctx.with_default_bundle(Some("nope")).is_err());
+}
+
+#[test]
 fn per_client_bundle_overrides_the_default() {
     let f = fixture();
     let ctx = context(&f, BetweenProcesses::None, Some("public"));

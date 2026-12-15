@@ -66,6 +66,17 @@
 //! the directory has no address fails with `Unavailable`, which the codec maps to
 //! a retryable error; a transport failure drops the resolver's cached answer so
 //! the next RPC asks again.
+//!
+//! # Every address is checked against the TLS mode
+//!
+//! Both routes build their channels in one place (`lazy_channel`), which first
+//! checks the address against the process TLS settings and the client's
+//! `require_tls` (`AddressTls`, ADR-0013). An `https` address connects over TLS
+//! with the client's bundle; a refused address gets no channel. A fixed address
+//! is checked at construction, an address from the directory when its channel is
+//! built. The credential interceptor sits on the channel of one address, under
+//! the resolution, so the platform credential is attached only to a request whose
+//! address passed the check.
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -80,6 +91,7 @@ use tonic::transport::{Channel, Endpoint};
 use toolkit::discovery::{EndpointResolver, ResolveTarget};
 use toolkit_contract::runtime::config::InternalTokenProvider;
 use toolkit_contract::runtime::platform_credential::internal_auth_interceptor;
+use toolkit_contract::runtime::tls::ClientTlsContext;
 use toolkit_transport_grpc::InternalAuthInterceptor;
 
 use crate::cache::ClusterCacheBackend;
@@ -126,29 +138,73 @@ const MAX_ENDPOINTS: usize = 16;
 /// same window as the generated resolving client's.
 const INVALIDATE_DEBOUNCE: Duration = Duration::from_secs(1);
 
-/// Builds a lazy channel to `endpoint`. Parses the URI and performs no I/O.
+/// The TLS rules every cluster address is checked against before a channel to
+/// it exists (ADR-0013).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AddressTls {
+    /// The process TLS settings: the mode, and the default bundle an `https`
+    /// address connects with.
+    context: ClientTlsContext,
+    /// Refuse every plaintext address, a local one included.
+    require_tls: bool,
+}
+
+impl AddressTls {
+    /// `context` is the process TLS settings (`None`, as outside a host
+    /// runtime, is mode `none`). `require_tls` adds the client's own setting to
+    /// the rule of the mode.
+    pub(crate) fn new(context: Option<&ClientTlsContext>, require_tls: bool) -> Self {
+        Self {
+            context: context.cloned().unwrap_or_default(),
+            require_tls,
+        }
+    }
+}
+
+/// Checks `endpoint` against `tls` and builds a lazy channel to it. The only
+/// place a cluster channel is built. Performs no I/O.
 ///
 /// # Errors
-/// [`ClusterError::InvalidConfig`] if `endpoint` is not a usable URI or is an
-/// `https://` address.
-fn lazy_channel(endpoint: &str) -> Result<Channel, ClusterError> {
-    // tonic has no TLS here: an `https` endpoint would get h2c, with the
-    // platform credential, in cleartext (ADR-0013).
-    toolkit_transport_grpc::client::refuse_https_without_tls(endpoint).map_err(|err| {
-        ClusterError::InvalidConfig {
-            reason: format!("cluster endpoint: {err}"),
-        }
-    })?;
-    Ok(Endpoint::from_shared(endpoint.to_owned())
+/// [`ClusterError::InvalidConfig`] if `endpoint` is refused by the TLS mode or
+/// by `require_tls`, its TLS config cannot be built, or it is not a usable URI.
+fn lazy_channel(endpoint: &str, tls: &AddressTls) -> Result<Channel, ClusterError> {
+    let connector = tls
+        .context
+        .process_grpc_connector("cluster", endpoint)
+        .map_err(|reason| ClusterError::InvalidConfig { reason })?;
+    if connector.is_none() && tls.require_tls {
+        return Err(ClusterError::InvalidConfig {
+            reason: format!(
+                "cluster endpoint `{endpoint}` is not an `https://` address and `require_tls` \
+                 is in effect (`gears.cluster-sdk.clients.consumes.cluster.require_tls`, or \
+                 the default of a FIPS build). Use an `https://` address, or set \
+                 `require_tls: false` where the path to the cluster process is protected by \
+                 other means (a private network)"
+            ),
+        });
+    }
+    let configured = Endpoint::from_shared(endpoint.to_owned())
         .map_err(|err| ClusterError::InvalidConfig {
             reason: format!("cluster endpoint `{endpoint}` is not a valid URI: {err}"),
         })?
         .connect_timeout(CONNECT_TIMEOUT)
         .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
         .keep_alive_timeout(KEEPALIVE_TIMEOUT)
-        .keep_alive_while_idle(true)
-        .connect_lazy())
+        .keep_alive_while_idle(true);
+    // tonic has no TLS features: an `https` endpoint goes through the TLS
+    // connector, never tonic's own (which would send h2c in cleartext).
+    Ok(match connector {
+        Some(connector) => configured.connect_with_connector_lazy(connector),
+        None => configured.connect_lazy(),
+    })
 }
+
+/// A channel to one checked address. Every request it sends passes through the
+/// platform-plane credential interceptor.
+///
+/// The interceptor is applied *unconditionally* — `InternalAuthInterceptor::disabled()`
+/// when there is no credential — so the type stays uniform.
+type AuthChannel = InterceptedService<Channel, InternalAuthInterceptor>;
 
 /// The transport under every stub: one fixed lazy channel, or a channel per
 /// address an [`EndpointResolver`] returns. See the [module docs](self).
@@ -157,10 +213,13 @@ pub(crate) struct ClusterChannel(Route);
 
 #[derive(Clone)]
 enum Route {
-    Fixed(Channel),
+    Fixed(AuthChannel),
     Resolving(Arc<ResolvingChannel>),
 }
 
+/// Hand-written because [`InternalAuthInterceptor`] is deliberately not `Debug`:
+/// it closes over the credential source. A fixed channel prints the
+/// interceptor's type name, never a value; a resolving one prints its target.
 impl std::fmt::Debug for ClusterChannel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.0 {
@@ -191,7 +250,7 @@ impl Service<http::Request<Body>> for ClusterChannel {
         match &mut self.0 {
             Route::Fixed(channel) => {
                 let response = channel.call(request);
-                Box::pin(async move { response.await.map_err(Into::into) })
+                Box::pin(async move { Ok(response.await?.map(Body::new)) })
             }
             Route::Resolving(resolving) => {
                 let resolving = Arc::clone(resolving);
@@ -206,8 +265,12 @@ impl Service<http::Request<Body>> for ClusterChannel {
 struct ResolvingChannel {
     resolver: Arc<dyn EndpointResolver>,
     target: ResolveTarget,
+    /// Checked for each address before its channel is built.
+    tls: AddressTls,
+    /// The platform credential, attached by the channel of each address.
+    interceptor: InternalAuthInterceptor,
     /// Channels by address, most recently built first.
-    channels: Mutex<Vec<(String, Channel)>>,
+    channels: Mutex<Vec<(String, AuthChannel)>>,
     /// When the resolver's answer was last dropped.
     last_invalidated: Mutex<Option<Instant>>,
 }
@@ -229,7 +292,7 @@ impl ResolvingChannel {
             return Err(err.into());
         }
         match channel.call(request).await {
-            Ok(response) => Ok(response.map(|body| InvalidatingBody::wrap(body, self))),
+            Ok(response) => Ok(response.map(|body| InvalidatingBody::wrap(Body::new(body), self))),
             Err(err) => {
                 self.invalidate();
                 Err(err.into())
@@ -241,9 +304,10 @@ impl ResolvingChannel {
     ///
     /// # Errors
     /// `Unavailable` when the resolver has no address or cannot answer, and
-    /// `Internal` when the address it returned is not a usable URI. The client
-    /// takes a [`tonic::Status`] returned by the transport as the RPC's status.
-    async fn channel(&self) -> Result<Channel, tonic::Status> {
+    /// `Internal` when the address it returned is not a usable URI or is refused
+    /// by the TLS rules; such an address gets no channel. The client takes a
+    /// [`tonic::Status`] returned by the transport as the RPC's status.
+    async fn channel(&self) -> Result<AuthChannel, tonic::Status> {
         let uri = match self.resolver.resolve_target(&self.target).await {
             Ok(Some(uri)) => uri,
             Ok(None) => {
@@ -266,7 +330,9 @@ impl ResolvingChannel {
         if let Some((_, channel)) = channels.iter().find(|(cached, _)| *cached == uri) {
             return Ok(channel.clone());
         }
-        let channel = lazy_channel(&uri).map_err(|err| tonic::Status::internal(err.to_string()))?;
+        let channel = lazy_channel(&uri, &self.tls)
+            .map_err(|err| tonic::Status::internal(err.to_string()))?;
+        let channel = InterceptedService::new(channel, self.interceptor.clone());
         tracing::debug!(endpoint = %uri, "cluster: built a channel for a resolved address");
         channels.insert(0, (uri, channel.clone()));
         channels.truncate(MAX_ENDPOINTS);
@@ -354,30 +420,28 @@ impl http_body::Body for InvalidatingBody {
     }
 }
 
-/// The one process channel, wrapped so every outbound call passes through the
-/// platform-plane credential interceptor.
-///
-/// The interceptor is applied *unconditionally* — `InternalAuthInterceptor::disabled()`
-/// when there is no credential — so the stub types stay uniform. A `Option<...>` in
-/// the type here would fork every stub alias, and with it every backend signature,
-/// to express something the interceptor already expresses as a value.
-pub(crate) type AuthChannel = InterceptedService<ClusterChannel, InternalAuthInterceptor>;
-
 /// The generated cache stub, over the one process channel.
 pub(crate) type CacheStub =
-    stubs::cache::cluster_cache_api_client::ClusterCacheApiClient<AuthChannel>;
+    stubs::cache::cluster_cache_api_client::ClusterCacheApiClient<ClusterChannel>;
 /// The generated lock stub.
 pub(crate) type LockStub =
-    stubs::lock::distributed_lock_api_client::DistributedLockApiClient<AuthChannel>;
+    stubs::lock::distributed_lock_api_client::DistributedLockApiClient<ClusterChannel>;
 /// The generated leader-election stub.
 pub(crate) type LeaderStub =
-    stubs::leader::leader_election_api_client::LeaderElectionApiClient<AuthChannel>;
+    stubs::leader::leader_election_api_client::LeaderElectionApiClient<ClusterChannel>;
 /// The generated profile stub.
-type ProfileStub = stubs::profile::cluster_profile_api_client::ClusterProfileApiClient<AuthChannel>;
+type ProfileStub =
+    stubs::profile::cluster_profile_api_client::ClusterProfileApiClient<ClusterChannel>;
 
 /// Names this client in the `Unavailable` warning `resolve_for_attach` emits. The
 /// interceptor runs before the method is known, so there is no per-RPC label.
 const RPC_LABEL: &str = "cluster";
+
+/// The credential interceptor of every channel. The shared adapter applies
+/// `resolve_for_attach`, so cluster attaches exactly like every generated client.
+fn credential_interceptor(provider: Option<&InternalTokenProvider>) -> InternalAuthInterceptor {
+    internal_auth_interceptor(provider, RPC_LABEL)
+}
 
 /// The placeholder an unbound profile name resolves to when it was never interned
 /// from the process's own configured set. A caller looping over made-up profile
@@ -390,30 +454,14 @@ const UNKNOWN_PROFILE: &str = "<unknown>";
 /// Registered under `dyn ClusterClient` by cluster-sdk's `ConsumerRegistration`
 /// (item `K3`) — unless a local implementation is already there, in which case
 /// local wins and no channel is ever built (§4.9.3).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct RemoteClusterClient {
+    /// Carries the process's platform-plane credential source, which it attaches
+    /// to each request once the address is known and checked.
     channel: ClusterChannel,
-    /// The process's platform-plane credential source, as an interceptor. Held
-    /// here rather than wrapped around `channel` once, because each stub is built
-    /// from its own channel clone.
-    interceptor: InternalAuthInterceptor,
     /// Shared with every backend handle this client produces, so one
     /// `DescribeProfiles` serves all three primitives of every profile (§5.5).
     descriptors: Arc<DescriptorCache>,
-}
-
-/// Hand-written because [`InternalAuthInterceptor`] is deliberately not `Debug`:
-/// it closes over the credential source, and deriving would put a type holding a
-/// secret one careless `{:?}` away from a log line. The field is reported as
-/// present, never as a value.
-impl std::fmt::Debug for RemoteClusterClient {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RemoteClusterClient")
-            .field("channel", &self.channel)
-            .field("interceptor", &"<platform-plane credential interceptor>")
-            .field("descriptors", &self.descriptors)
-            .finish()
-    }
 }
 
 impl RemoteClusterClient {
@@ -432,82 +480,98 @@ impl RemoteClusterClient {
     /// unary ones. `None` (Profile 1 / in-process, or no credential configured)
     /// attaches nothing.
     ///
+    /// `client_tls` is the process TLS context (ADR-0013), checked before any
+    /// channel exists
+    /// ([`ClientTlsContext::process_grpc_connector`]): an `https` endpoint
+    /// connects over TLS with the default client bundle (`tls.client.bundle`,
+    /// or the `WebPKI` roots without one); under `tls.between_processes:
+    /// native` a plaintext endpoint is refused unless it is a loopback IP
+    /// literal, a UDS or a named pipe. `None` (no process TLS settings, as
+    /// outside a host runtime) is mode `none`.
+    ///
     /// # Errors
-    /// [`ClusterError::InvalidConfig`] if `endpoint` is not a usable URI, or is
-    /// `https` (no TLS on this channel yet; refused rather than sent in
-    /// cleartext). That is the only failure mode there is: everything after
-    /// parsing is lazy.
+    /// [`ClusterError::InvalidConfig`] if `endpoint` is not a usable URI, is
+    /// refused under `native`, or its TLS config cannot be built. That is the
+    /// only failure mode there is: everything after it is lazy.
     pub fn connect_lazy(
         endpoint: &str,
         internal_token_provider: Option<&InternalTokenProvider>,
+        client_tls: Option<&ClientTlsContext>,
     ) -> Result<Self, ClusterError> {
-        let channel = lazy_channel(endpoint)?;
-        Ok(Self::over(
-            ClusterChannel(Route::Fixed(channel)),
+        Self::fixed(
+            endpoint,
             internal_token_provider,
-        ))
+            &AddressTls::new(client_tls, false),
+        )
+    }
+
+    /// [`Self::connect_lazy`] with the wiring's own TLS rules.
+    ///
+    /// # Errors
+    /// See [`Self::connect_lazy`]; also a plaintext `endpoint` when `tls`
+    /// requires TLS.
+    pub(crate) fn fixed(
+        endpoint: &str,
+        internal_token_provider: Option<&InternalTokenProvider>,
+        tls: &AddressTls,
+    ) -> Result<Self, ClusterError> {
+        let channel = InterceptedService::new(
+            lazy_channel(endpoint, tls)?,
+            credential_interceptor(internal_token_provider),
+        );
+        Ok(Self::over(ClusterChannel(Route::Fixed(channel))))
     }
 
     /// Builds a client that asks `resolver` for the cluster address on every RPC.
     ///
     /// `service` is the gRPC service name the address is looked up under; every
-    /// cluster service is served by the same process. Construction performs no
-    /// I/O and needs no Tokio reactor: channels are built on the first RPC to
-    /// each address. See the [module docs](self).
+    /// cluster service is served by the same process. `tls` is checked for each
+    /// address the resolver returns, when its channel is built: a refused
+    /// address fails the RPC with nothing sent. Construction performs no I/O
+    /// and needs no Tokio reactor: channels are built on the first RPC to each
+    /// address. See the [module docs](self).
     pub(crate) fn resolving(
         resolver: Arc<dyn EndpointResolver>,
         service: &str,
         internal_token_provider: Option<&InternalTokenProvider>,
+        tls: AddressTls,
     ) -> Self {
         let resolving = ResolvingChannel {
             resolver,
             target: ResolveTarget::grpc(crate::wiring::CLUSTER_GEAR, service),
+            tls,
+            interceptor: credential_interceptor(internal_token_provider),
             channels: Mutex::new(Vec::new()),
             last_invalidated: Mutex::new(None),
         };
-        Self::over(
-            ClusterChannel(Route::Resolving(Arc::new(resolving))),
-            internal_token_provider,
-        )
+        Self::over(ClusterChannel(Route::Resolving(Arc::new(resolving))))
     }
 
-    fn over(
-        channel: ClusterChannel,
-        internal_token_provider: Option<&InternalTokenProvider>,
-    ) -> Self {
+    fn over(channel: ClusterChannel) -> Self {
         Self {
             channel,
-            // The shared adapter applies `resolve_for_attach`, so cluster attaches
-            // exactly like every generated client.
-            interceptor: internal_auth_interceptor(internal_token_provider, RPC_LABEL),
             descriptors: Arc::new(DescriptorCache::new()),
         }
     }
 
-    /// The intercepted channel each stub is built over. Cloning the channel is a
-    /// refcount, not a connection; cloning the interceptor is two more.
-    fn auth_channel(&self) -> AuthChannel {
-        InterceptedService::new(self.channel.clone(), self.interceptor.clone())
-    }
-
     /// The cache stub.
     pub(crate) fn cache_stub(&self) -> CacheStub {
-        CacheStub::new(self.auth_channel())
+        CacheStub::new(self.channel.clone())
     }
 
     /// The lock stub.
     pub(crate) fn lock_stub(&self) -> LockStub {
-        LockStub::new(self.auth_channel())
+        LockStub::new(self.channel.clone())
     }
 
     /// The leader-election stub.
     pub(crate) fn leader_stub(&self) -> LeaderStub {
-        LeaderStub::new(self.auth_channel())
+        LeaderStub::new(self.channel.clone())
     }
 
     /// The profile stub, which only [`descriptor`](Self::descriptor) uses.
     fn profile_stub(&self) -> ProfileStub {
-        ProfileStub::new(self.auth_channel())
+        ProfileStub::new(self.channel.clone())
     }
 
     /// Fetches the whole bound-profile set and refreshes the cache (§5.5).

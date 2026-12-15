@@ -231,7 +231,7 @@ Every inter-process hop and the setting that covers it. A hop without a setting 
 | Worker → types-registry in Flight Control, including the GTS publication job (`libs/toolkit/src/gts_publication_deployment.rs`) | REST | `api-gateway.config.internal_tls` | `clients.*.tls` or the job's client tuning, default `tls.client` |
 | Worker → authn-resolver remote role, where Flight Control hosts it (optional, PR #6448) | REST | `api-gateway.config.internal_tls` | `clients.*.tls`, default `tls.client` |
 | Worker → authz-resolver (`/evaluate`) | REST | `oop_http.tls` of the AuthZ plane process, or `api-gateway.config.internal_tls` where it is linked into Flight Control | `clients.*.tls`, default `tls.client` |
-| Worker → cluster (event-broker and every other cluster-sdk consumer: `RemoteClusterClient`, `gears/system/cluster/cluster-sdk/src/client/remote.rs`) | gRPC | `grpc-hub.config.tls` in the cluster process | `gears.cluster-sdk.clients.consumes.cluster.tls`, default `tls.client`. This client builds its own channel, plaintext only today; TLS-3 gives it the TLS connector and the mode checks for every address source (static, Kubernetes DNS, directory) |
+| Worker → cluster (event-broker and every other cluster-sdk consumer: `RemoteClusterClient`, `gears/system/cluster/cluster-sdk/src/client/remote.rs`) | gRPC | `grpc-hub.config.tls` in the cluster process | `gears.cluster-sdk.clients.consumes.cluster.tls`, default `tls.client`. The address is the static `gears.cluster-sdk.clients.consumes.cluster.grpc_endpoint` (or `endpoint`), else the Kubernetes DNS name, else the one the directory returns for each call; each is checked before a channel to it exists. The DNS address, `http://cluster.<namespace>.svc.cluster.local:50051`, is always plaintext, so under `native` a consumer in Kubernetes sets the static key to the `https` address, else start-up fails |
 | Kubelet → probe listener | HTTP | `oop_http.probe_bind_addr`, plaintext, probes only | — |
 | Kubelet → Flight Control `/healthz`, `/readyz` | HTTP | edge listener, outside this ADR | — |
 | External client → edge | HTTP(S) | edge listener (`bind_addr`), outside this ADR (ADR-0007) | — |
@@ -625,9 +625,22 @@ Implemented: gRPC client and server TLS on the TLS-1 rustls configuration, witho
   bound to loopback without `tls`, without an `advertise_addr` host, or whose advertise host is not a SAN of the
   leaf; under `native`, a plaintext listener that advertises a host that is not a loopback IP literal. A SAN
   mismatch outside those cases is a warning (see [TLS bundles](#tls-bundles)).
-* **Channels without the TLS connector** (`toolkit_transport_grpc::client::connect*` without a connector, the
-  directory SDK's own constructors, cluster-sdk's remote client) refuse an `https` URI
-  (`refuse_https_without_tls`) instead of sending h2c in cleartext; moving them onto the connector is follow-up work.
+* **Cluster remote client.** `RemoteClusterClient` checks every address with
+  `ClientTlsContext::process_grpc_connector`, the rule of the directory client, where it builds the channel to that
+  address: `https` connects through `H2TlsConnector`; under `native` a plaintext address is refused unless it is a
+  loopback IP literal, a UDS or a named pipe. A static address and the Kubernetes DNS address are checked when the
+  client is built, so a refusal fails start-up. An address from the directory is checked when the first call resolves
+  it: a refused one fails that call, no connection is opened, and the platform credential is not attached. The
+  settings of `gears.cluster-sdk.clients.consumes.cluster` apply: `tls.bundle` replaces `tls.client.bundle`, and
+  `require_tls` (for the DNS address only an explicit `true`) refuses plaintext in the other modes too. Event-broker's
+  composition, which builds the client itself from `grpc_endpoint`, uses the static-address path of the wiring
+  (`cluster_sdk::wiring::static_remote_client`), so the same settings and rules apply to it.
+* **Channels without the TLS connector** (`toolkit_transport_grpc::client::connect`, `connect_lazy`,
+  `connect_with_retry`, `connect_with_stack` without a connector, used by the legacy `grpc_client!` macro; the
+  directory SDK's own constructors, including `connect_no_retry`) refuse an `https` URI (`refuse_https_without_tls`)
+  instead of sending h2c in cleartext, but have no `native` check of their own. The callers on an inter-process hop
+  (the directory client in bootstrap and in api-gateway) check the mode first; the remaining callers are tests and
+  the calculator example. Moving these constructors onto the connector is follow-up work.
 * **No tonic TLS features.** `tools/scripts/check_tonic_tls.py` (CI step "No tonic TLS features") fails when any
   tonic TLS feature, `_tls-any` included, is resolved with every feature of every workspace member enabled.
 

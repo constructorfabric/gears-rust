@@ -75,6 +75,10 @@ pub struct OopCompositionContext {
     pub cancel: CancellationToken,
     /// The outbound credential shared with the directory client and gear contexts.
     pub internal_token_provider: Option<InternalTokenProvider>,
+    /// The process TLS settings (ADR-0013) that every inter-process client a
+    /// factory builds must apply: its default bundle and the mode checks
+    /// (`ClientTlsContext::process_grpc_connector` for gRPC clients).
+    pub client_tls: Option<toolkit_contract::runtime::tls::ClientTlsContext>,
 }
 
 /// Transfers the factory's clients and their cleanup operation to bootstrap.
@@ -633,6 +637,7 @@ pub async fn run_oop_with_composition(
     let context = OopCompositionContext {
         cancel: cancel.clone(),
         internal_token_provider: connected.run_options.internal_token_provider.clone(),
+        client_tls: connected.run_options.client_tls.clone(),
     };
     let OopComposition {
         registration_name,

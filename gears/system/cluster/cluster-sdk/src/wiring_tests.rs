@@ -22,7 +22,8 @@ use toolkit::runtime::{
     DbOptions, DependencyChecker, Endpoint, GearInstance, GearManager, HostRuntime,
 };
 use toolkit::{ConfigProvider, DirectoryClient, Gear, GearCtx};
-use toolkit_contract::wiring::ClientTuning;
+use toolkit_contract::runtime::tls::{BetweenProcesses, ClientTlsContext};
+use toolkit_contract::wiring::{ClientTlsSettings, ClientTuning};
 
 use super::{
     CLUSTER_GEAR, CLUSTER_GRPC_PORT, POD_NAMESPACE_ENV, PROFILE_SERVICE, STATIC_ENDPOINT_KEYS,
@@ -32,6 +33,7 @@ use crate::ClusterError;
 use crate::client::ClusterClient;
 use crate::profile::{ClusterProfile, registered_profiles};
 use crate::test_support::StubClusterClient;
+use crate::tls_fixture::TlsFixture;
 
 /// A namespace no real deployment would use, so a leaked variable is obvious.
 const NS: &str = "platform-test";
@@ -465,8 +467,8 @@ async fn wiring_twice_reuses_the_first_client() {
     let hub = ClientHub::default();
 
     let (first, second) = temp_env::with_var(POD_NAMESPACE_ENV, Some(NS), || {
-        let first = register_remote_client(&hub, None).expect("first registration");
-        let second = register_remote_client(&hub, None).expect("second registration");
+        let first = register_remote_client(&hub, None, None).expect("first registration");
+        let second = register_remote_client(&hub, None, None).expect("second registration");
         (first, second)
     });
 
@@ -555,6 +557,40 @@ fn empty_directory(hub: &ClientHub) -> Arc<dyn EndpointResolver> {
         Arc::new(ManagerDirectoryClient::new(Arc::new(GearManager::new())));
     hub.register::<dyn DirectoryClient>(Arc::clone(&directory));
     Arc::new(DirectoryEndpointResolver::new(directory))
+}
+
+/// A directory that knows one cluster instance at `uri`, as a resolver.
+fn directory_with(hub: &ClientHub, uri: String) -> Arc<dyn EndpointResolver> {
+    let manager = Arc::new(GearManager::new());
+    manager
+        .register_instance(Arc::new(
+            GearInstance::new(
+                CLUSTER_GEAR,
+                "00000000-0000-0000-0000-000000000003"
+                    .parse()
+                    .expect("a literal instance ID"),
+            )
+            .with_grpc_service(PROFILE_SERVICE, Endpoint::from_uri(uri)),
+        ))
+        .expect("the directory accepts the cluster instance");
+    let directory: Arc<dyn DirectoryClient> = Arc::new(ManagerDirectoryClient::new(manager));
+    hub.register::<dyn DirectoryClient>(Arc::clone(&directory));
+    Arc::new(DirectoryEndpointResolver::new(directory))
+}
+
+/// Asserts that a call of the registered client fails with `reason` and that
+/// nothing dialed `listener`.
+async fn assert_call_refused(hub: &ClientHub, listener: &TcpListener, reason: &str) {
+    let client = hub
+        .try_get::<dyn ClusterClient>()
+        .expect("wiring registered a cluster client");
+    let err = client
+        .descriptor("orders")
+        .await
+        .expect_err("a refused address fails the call");
+    assert!(err.to_string().contains(reason), "{err}");
+    let dialed = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+    assert!(dialed.is_err(), "the refused address was dialed");
 }
 
 /// Plaintext explicitly allowed, so the tests hold under a FIPS build too.
@@ -679,45 +715,67 @@ fn tls_required() -> ClientTuning {
     }
 }
 
-/// The cluster client dials plaintext only, so `require_tls` on a static or
-/// directory address fails the wiring instead of being ignored.
+/// `require_tls` refuses a plaintext static address at wiring, a loopback one
+/// included, so start-up fails instead of every RPC.
 #[test]
-fn require_tls_refuses_the_static_and_directory_paths() {
-    let static_hub = ClientHub::default();
-    let directory_hub = ClientHub::default();
-    let directory = empty_directory(&directory_hub);
-    temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
-        for (hub, resolver) in [
-            (
-                &static_hub,
-                Arc::new(StaticEndpointResolver::new("http://127.0.0.1:50051"))
-                    as Arc<dyn EndpointResolver>,
-            ),
-            (&directory_hub, directory),
-        ] {
-            let err = wire(hub, resolver, tls_required())
-                .expect_err("a plaintext-only client must not satisfy require_tls");
-            assert!(format!("{err:#}").contains("require_tls"), "{err:#}");
-            assert!(hub.try_get::<dyn ClusterClient>().is_none());
-        }
-    });
-}
-
-/// The channel has no TLS connector, so an `https://` static address is refused
-/// at wiring rather than failing every RPC at connect.
-#[test]
-fn an_https_static_endpoint_is_refused_at_wiring() {
+fn require_tls_refuses_a_plaintext_static_address() {
     let hub = ClientHub::default();
     temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
         let err = wire(
             &hub,
-            Arc::new(StaticEndpointResolver::new("https://cluster.example:50051")),
-            plaintext(),
+            Arc::new(StaticEndpointResolver::new("http://127.0.0.1:50051")),
+            tls_required(),
         )
-        .expect_err("an https address cannot be dialed");
-        assert!(format!("{err:#}").contains("https"), "{err:#}");
+        .expect_err("a plaintext address must not satisfy require_tls");
+        assert!(format!("{err:#}").contains("require_tls"), "{err:#}");
         assert!(hub.try_get::<dyn ClusterClient>().is_none());
     });
+}
+
+/// `require_tls` on the directory path is checked for each address the
+/// directory returns: the plaintext one is refused without being dialed.
+#[tokio::test]
+async fn require_tls_refuses_a_plaintext_address_of_the_directory() {
+    let (listener, uri) = listener().await;
+    let hub = ClientHub::default();
+    let resolver = directory_with(&hub, uri);
+
+    let outcome = temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
+        wire(&hub, resolver, tls_required()).expect("the directory may return https addresses")
+    });
+    assert_eq!(outcome, RGRPC);
+    assert_call_refused(&hub, &listener, "require_tls").await;
+}
+
+/// An `https://` static address wires and connects over TLS, in every mode and
+/// with `require_tls`: the peer completes an mTLS handshake with the bundle.
+#[tokio::test]
+async fn an_https_static_endpoint_connects_over_tls() {
+    let fixture = TlsFixture::new();
+    for (mode, require_tls) in [
+        (BetweenProcesses::None, Some(false)),
+        (BetweenProcesses::None, Some(true)),
+        (BetweenProcesses::Native, None),
+    ] {
+        let mut listener = fixture.mtls_listener().await;
+        let hub = ClientHub::default();
+        let tuning = ClientTuning {
+            require_tls,
+            ..ClientTuning::default()
+        }
+        .with_client_tls(Some(fixture.context(mode)));
+        let outcome = temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
+            wire(
+                &hub,
+                Arc::new(StaticEndpointResolver::new(listener.uri())),
+                tuning,
+            )
+            .expect("an https address wires")
+        });
+        assert_eq!(outcome, RGRPC);
+        // Wiring's own descriptor prefetch is the first call.
+        listener.assert_mtls_connection().await;
+    }
 }
 
 /// An explicit `require_tls: true` refuses the plaintext DNS client too.
@@ -798,6 +856,128 @@ async fn a_namespace_keeps_dns_ahead_of_the_directory() {
 
     assert_eq!(outcome, WireOutcome::Remote);
     assert!(hub.has_remote_proxy::<dyn ClusterClient>());
+}
+
+/// The registration's tuning under `tls.between_processes: native`.
+fn native(fixture: &TlsFixture) -> ClientTuning {
+    ClientTuning::default().with_client_tls(Some(fixture.context(BetweenProcesses::Native)))
+}
+
+/// Under `tls.between_processes: native` the derived endpoint (plaintext, a
+/// cluster-internal host name) is refused by the wiring phase, which fails
+/// start-up, and the hub stays empty: no channel, no credential sent. The error
+/// names the key that takes an `https://` address instead.
+#[test]
+fn native_refuses_the_derived_plaintext_endpoint_and_registers_nothing() {
+    let hub = ClientHub::default();
+    let fixture = TlsFixture::new();
+    temp_env::with_var(POD_NAMESPACE_ENV, Some(NS), || {
+        let err = wire(&hub, resolver(), native(&fixture))
+            .expect_err("native refuses http://cluster.<ns>.svc.cluster.local");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("between_processes is native")
+                && message.contains(STATIC_ENDPOINT_KEYS[0]),
+            "the error names the mode and the static key: {message}"
+        );
+        assert!(
+            hub.try_get::<dyn ClusterClient>().is_none(),
+            "a refused endpoint must leave the hub untouched"
+        );
+    });
+}
+
+/// Under `native` a plaintext static address named by host fails start-up, and
+/// an `https://` one wins over the derived address that `native` refuses.
+#[tokio::test]
+async fn native_checks_the_static_address_before_dns() {
+    let fixture = TlsFixture::new();
+    let mut listener = fixture.mtls_listener().await;
+    temp_env::with_var(POD_NAMESPACE_ENV, Some(NS), || {
+        let hub = ClientHub::default();
+        let err = wire(
+            &hub,
+            Arc::new(StaticEndpointResolver::new("http://cluster.example:50051")),
+            native(&fixture),
+        )
+        .expect_err("native refuses a plaintext host name");
+        assert!(
+            format!("{err:#}").contains("between_processes is native"),
+            "{err:#}"
+        );
+        assert!(hub.try_get::<dyn ClusterClient>().is_none());
+
+        let outcome = wire(
+            &hub,
+            Arc::new(StaticEndpointResolver::new(listener.uri())),
+            native(&fixture),
+        )
+        .expect("an https address wires under native");
+        assert_eq!(outcome, RGRPC);
+    });
+    listener.assert_mtls_connection().await;
+}
+
+/// Under `native` the directory path wires, and the mode reaches the client: a
+/// plaintext host name from the directory is refused without being dialed.
+#[tokio::test]
+async fn native_refuses_a_plaintext_host_name_of_the_directory() {
+    let fixture = TlsFixture::new();
+    let (listener, uri) = listener().await;
+    let hub = ClientHub::default();
+    let resolver = directory_with(&hub, uri.replace("127.0.0.1", "localhost"));
+
+    let outcome = temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
+        wire(&hub, resolver, native(&fixture)).expect("the directory path wires under native")
+    });
+    assert_eq!(outcome, RGRPC);
+    assert_call_refused(&hub, &listener, "between_processes is native").await;
+}
+
+/// `clients.consumes.cluster.tls.bundle` replaces the default bundle, and the
+/// registration's TLS settings are checked at wiring.
+#[tokio::test]
+async fn the_registrations_own_tls_settings_are_applied_and_checked() {
+    let fixture = TlsFixture::new();
+    let with_bundle = |name: &str, context: ClientTlsContext| {
+        ClientTuning {
+            tls: Some(ClientTlsSettings {
+                bundle: Some(name.to_owned()),
+            }),
+            ..ClientTuning::default()
+        }
+        .with_client_tls(Some(context))
+    };
+    let mut listener = fixture.mtls_listener().await;
+    let hub = ClientHub::default();
+    let wire_static = |tuning| {
+        wire(
+            &hub,
+            Arc::new(StaticEndpointResolver::new(listener.uri())),
+            tuning,
+        )
+    };
+
+    let undefined = with_bundle("nope", fixture.context(BetweenProcesses::None));
+    let err = wire_static(undefined).expect_err("an undefined bundle fails the wiring");
+    assert!(format!("{err:#}").contains("`nope`"), "{err:#}");
+    let contradiction = ClientTuning {
+        require_tls: Some(false),
+        ..native(&fixture)
+    };
+    let err = wire_static(contradiction).expect_err("require_tls: false contradicts native");
+    assert!(format!("{err:#}").contains("require_tls: false"), "{err:#}");
+    assert!(hub.try_get::<dyn ClusterClient>().is_none());
+
+    // No default bundle: only the named one can complete the handshake.
+    let context = ClientTlsContext::new(
+        BetweenProcesses::Native,
+        fixture.context(BetweenProcesses::Native).bundles().clone(),
+        None,
+    )
+    .expect("no default bundle to resolve");
+    wire_static(with_bundle(crate::tls_fixture::BUNDLE, context)).expect("the named bundle wires");
+    listener.assert_mtls_connection().await;
 }
 
 // The profile-marker registry
