@@ -241,6 +241,19 @@ pub struct HostRuntime {
     /// Whether the missing `DirectoryClient` was already reported: wiring
     /// runs in one batch per gear, and one error is enough.
     no_directory_reported: std::sync::atomic::AtomicBool,
+    /// Whether the first wiring batch logged the proxy-wiring phase marker.
+    wiring_logged: std::sync::atomic::AtomicBool,
+    /// The directory resolver every wiring batch shares (one cache), created
+    /// by the first batch that finds a `DirectoryClient` in the hub.
+    directory_resolver:
+        parking_lot::Mutex<Option<Arc<dyn toolkit_contract::runtime::resolving::EndpointResolver>>>,
+    /// Pending directory targets no probe looks up, recorded by a batch that
+    /// had no `DirectoryClient`. A later batch with a directory that needs one
+    /// of them probes it.
+    unprobed_targets:
+        parking_lot::Mutex<std::collections::BTreeMap<String, std::collections::BTreeSet<Probe>>>,
+    /// The gear sets every wiring batch checks against, from the registry.
+    wiring_sets: WiringSets,
     /// Directory targets each consumed dep still waits for, across all wiring
     /// batches and their probes. A dep is resolved only when its entry is gone.
     pending_targets: PendingTargets,
@@ -321,6 +334,7 @@ impl HostRuntime {
             DbOptions::None => ctx_builder,
         };
 
+        let wiring_sets = WiringSets::new(&registry);
         Self {
             registry,
             ctx_builder,
@@ -336,6 +350,10 @@ impl HostRuntime {
             start_called: parking_lot::Mutex::new(HashSet::new()),
             wired: parking_lot::Mutex::new(HashSet::new()),
             no_directory_reported: std::sync::atomic::AtomicBool::new(false),
+            wiring_logged: std::sync::atomic::AtomicBool::new(false),
+            directory_resolver: parking_lot::Mutex::new(None),
+            unprobed_targets: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
+            wiring_sets,
             pending_targets: PendingTargets::default(),
             #[cfg(test)]
             consumer_registrations: None,
@@ -780,17 +798,13 @@ impl HostRuntime {
         &self,
         regs: &[&crate::discovery::ConsumerRegistration],
     ) -> Result<Vec<crate::discovery::WireOutcome>, RegistryError> {
-        use crate::discovery::{DirectoryEndpointResolver, NullEndpointResolver};
+        use crate::discovery::NullEndpointResolver;
         use toolkit_contract::runtime::resolving::EndpointResolver;
 
         if regs.is_empty() {
             return Ok(Vec::new());
         }
-        tracing::debug!(
-            count = regs.len(),
-            owners = ?regs.iter().map(|reg| reg.owner_gear).collect::<std::collections::BTreeSet<_>>(),
-            "proxy-wiring (consumer discovery)"
-        );
+        self.log_wiring_batch(regs);
 
         // Without a DirectoryClient we cannot resolve *remote* providers, but we
         // must NOT silently skip wiring: co-located consumers still short-circuit
@@ -799,8 +813,8 @@ impl HostRuntime {
         // not report Ready). A null resolver makes every remote lookup `Ok(None)`
         // so the loop below classifies deps correctly without a directory.
         let (resolver, have_directory): (Arc<dyn EndpointResolver>, bool) =
-            if let Ok(dir) = self.client_hub.get::<dyn crate::DirectoryClient>() {
-                (Arc::new(DirectoryEndpointResolver::new(dir)), true)
+            if let Some(resolver) = self.directory_resolver() {
+                (resolver, true)
             } else {
                 if !self
                     .no_directory_reported
@@ -828,19 +842,11 @@ impl HostRuntime {
         // hub view the proxy is wired into. If it does not match any registered
         // gear name, the proxy is wired process-wide and that config key silently
         // resolves to nothing, so warn.
-        let known_gears: std::collections::HashSet<&str> =
-            self.registry.gears().iter().map(GearEntry::name).collect();
-        // In-process gears with no REST API: a `Remote` outcome for
-        // one of these is a self-pointing dead proxy (see the hard error below).
-        // Directory advertisement is a separate choice: a partial REST provider
-        // can opt out so other contracts resolve to a provider in another process.
-        let unreachable_in_process: std::collections::HashSet<&str> = self
-            .registry
-            .gears()
-            .iter()
-            .filter(|gear| !gear.caps.has::<RestApiCap>())
-            .map(GearEntry::name)
-            .collect();
+        let WiringSets {
+            known_gears,
+            unreachable_in_process,
+            no_grpc_in_process,
+        } = &self.wiring_sets;
         for reg in regs {
             if !known_gears.contains(reg.owner_gear) {
                 tracing::warn!(
@@ -856,19 +862,6 @@ impl HostRuntime {
         }
 
         let mut outcomes = Vec::with_capacity(regs.len());
-        // In-process gears that serve no gRPC: a `RemoteGrpc` outcome for one of
-        // these can never resolve.
-        let grpc_providers: std::collections::HashSet<&str> = self
-            .registry
-            .grpc_services
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .collect();
-        let no_grpc_in_process: std::collections::HashSet<&str> = known_gears
-            .iter()
-            .copied()
-            .filter(|g| !grpc_providers.contains(g))
-            .collect();
 
         // A dep is resolved at wiring time only if no consumer of it needs the
         // directory: with one consumer on a static endpoint and another on
@@ -1007,41 +1000,98 @@ impl HostRuntime {
             outcomes.push(outcome);
         }
 
+        self.record_targets(&probes, &resolved_now, resolver, have_directory);
+        Ok(outcomes)
+    }
+
+    /// One startup marker per process at info; the per-gear batches after it
+    /// are debug lines.
+    fn log_wiring_batch(&self, regs: &[&crate::discovery::ConsumerRegistration]) {
+        let owners: std::collections::BTreeSet<&str> =
+            regs.iter().map(|reg| reg.owner_gear).collect();
+        if self
+            .wiring_logged
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::debug!(count = regs.len(), owners = ?owners, "proxy-wiring (consumer discovery)");
+        } else {
+            tracing::info!(
+                count = regs.len(),
+                owners = ?owners,
+                "Phase: proxy-wiring (consumer discovery), one batch per gear before its init"
+            );
+        }
+    }
+
+    /// Record one wiring batch's readiness targets and start a probe for the
+    /// directory targets no probe looks up yet.
+    fn record_targets(
+        &self,
+        probes: &std::collections::BTreeMap<&str, std::collections::BTreeSet<Probe>>,
+        resolved_now: &std::collections::BTreeSet<&str>,
+        resolver: Arc<dyn toolkit_contract::runtime::resolving::EndpointResolver>,
+        have_directory: bool,
+    ) {
         // Wiring runs in batches (one per gear's `init`, the registry clients,
-        // the system group), and one dep can be consumed in several. Record this batch's targets
-        // first: a static or local outcome resolves a dep only when no batch
-        // still waits for a directory target of it, and a target added now
-        // reopens a dep an earlier batch resolved. Startup holds the
+        // the system group), and one dep can be consumed in several. Record
+        // this batch's targets first: a static or local outcome resolves a dep
+        // only when no batch still waits for a directory target of it, and a
+        // target added now reopens a dep an earlier batch resolved. Startup holds the
         // preparation gate until the last batch, so a reopened dep is never
         // seen as ready in between.
+        //
+        // Only targets no probe looks up yet are probed: a target an earlier
+        // batch added is already in that batch's probe, which reports it
+        // through the shared `pending_targets`. Without a directory the null
+        // resolver can never resolve a target, so it is recorded as unprobed
+        // and leaves its dep gating /readyz; a later batch with a directory
+        // that needs it probes it. Local and static deps need no probe.
+        let mut to_probe: std::collections::BTreeMap<String, std::collections::BTreeSet<Probe>> =
+            std::collections::BTreeMap::new();
         {
             let mut pending = self.pending_targets.lock();
-            for (dep, targets) in &probes {
+            let mut unprobed = self.unprobed_targets.lock();
+            for (dep, targets) in probes {
                 let entry = pending.entry((*dep).to_owned()).or_default();
-                let added = targets.iter().any(|t| !entry.contains(t));
-                entry.extend(targets.iter().cloned());
+                let mut added = false;
+                for target in targets {
+                    let new = entry.insert(target.clone());
+                    added |= new;
+                    if !have_directory {
+                        if new {
+                            unprobed
+                                .entry((*dep).to_owned())
+                                .or_default()
+                                .insert(target.clone());
+                        }
+                        continue;
+                    }
+                    let waiting = unprobed
+                        .get_mut(*dep)
+                        .is_some_and(|left| left.remove(target));
+                    if new || waiting {
+                        to_probe
+                            .entry((*dep).to_owned())
+                            .or_default()
+                            .insert(target.clone());
+                    }
+                }
+                unprobed.retain(|_, left| !left.is_empty());
                 if added {
                     self.dep_checker.mark_unresolved(dep);
                 }
             }
-            for dep in &resolved_now {
+            for dep in resolved_now {
                 if !pending.contains_key(*dep) {
                     self.dep_checker.mark_resolved(dep);
                 }
             }
         }
 
-        // Only directory-resolved deps need probing; local and static ones are
-        // already resolved above. Without a directory the null resolver can
-        // never resolve them, so skip the probe entirely and leave those deps
-        // gating /readyz.
-        if !have_directory || probes.is_empty() {
-            return Ok(outcomes);
+        if to_probe.is_empty() {
+            return;
         }
-        let pending: std::collections::BTreeMap<String, std::collections::BTreeSet<Probe>> = probes
-            .into_iter()
-            .map(|(dep, targets)| (dep.to_owned(), targets))
-            .collect();
+        let pending = to_probe;
 
         let readiness = Readiness {
             deps: Arc::clone(&self.dep_checker),
@@ -1049,8 +1099,22 @@ impl HostRuntime {
         };
         let cancel = self.owned.clone();
         tokio::spawn(probe_until_resolved(resolver, readiness, cancel, pending));
+    }
 
-        Ok(outcomes)
+    /// The directory resolver all wiring batches share (one cache), built by
+    /// the first call that finds a `DirectoryClient` in the hub; `None` while
+    /// there is none.
+    fn directory_resolver(
+        &self,
+    ) -> Option<Arc<dyn toolkit_contract::runtime::resolving::EndpointResolver>> {
+        let mut cached = self.directory_resolver.lock();
+        if cached.is_none() {
+            let directory = self.client_hub.get::<dyn crate::DirectoryClient>().ok()?;
+            *cached = Some(Arc::new(crate::discovery::DirectoryEndpointResolver::new(
+                directory,
+            )));
+        }
+        cached.clone()
     }
 
     /// Build manifests and policies once, checking ownership before any gear runs.
@@ -2606,6 +2670,49 @@ impl HostRuntime {
         }
         self.dep_checker.mark_resolved(PREPARATION_GATE);
         Ok(AppStartup::Started)
+    }
+}
+
+/// The gears of the process that wiring checks outcomes against, computed
+/// once from the registry instead of per wiring batch.
+struct WiringSets {
+    /// Every gear of the process. An owner outside it wires process-wide.
+    known_gears: HashSet<&'static str>,
+    /// In-process gears with no REST API: a `Remote` outcome for one of these
+    /// is a self-pointing dead proxy (a hard error). Directory advertisement
+    /// is a separate choice: a partial REST provider can opt out so other
+    /// contracts resolve to a provider in another process.
+    unreachable_in_process: HashSet<&'static str>,
+    /// In-process gears that serve no gRPC: a `RemoteGrpc` outcome for one of
+    /// these can never resolve.
+    no_grpc_in_process: HashSet<&'static str>,
+}
+
+impl WiringSets {
+    fn new(registry: &GearRegistry) -> Self {
+        let known_gears: HashSet<&'static str> =
+            registry.gears().iter().map(|gear| gear.name).collect();
+        let unreachable_in_process = registry
+            .gears()
+            .iter()
+            .filter(|gear| !gear.caps.has::<RestApiCap>())
+            .map(|gear| gear.name)
+            .collect();
+        let grpc_providers: HashSet<&str> = registry
+            .grpc_services
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let no_grpc_in_process = known_gears
+            .iter()
+            .copied()
+            .filter(|gear| !grpc_providers.contains(gear))
+            .collect();
+        Self {
+            known_gears,
+            unreachable_in_process,
+            no_grpc_in_process,
+        }
     }
 }
 

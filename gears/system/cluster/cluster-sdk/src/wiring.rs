@@ -11,6 +11,19 @@
 //! Facade resolution uses the client visible to the caller and can also invoke
 //! DNS registration if wiring leaves the hub empty.
 //!
+//! # Where a local client must come from
+//!
+//! The wiring decision is made once, at the point above, and is final. A local
+//! `dyn ClusterClient` is seen only if it is in the hub by then: registered
+//! before startup (a composition's client, `ClientRegistration`), or by the
+//! `cluster` gear in its `init`. A local client that another gear registers in
+//! its own `init` comes too late when cluster is not in the process: the
+//! wiring has already registered a remote proxy (or failed, with no address
+//! source, before that gear's `init` runs). With the proxy in place, the later
+//! local client still wins every lookup (local before proxy), but without a
+//! static address the `cluster` dependency stays a readiness target that the
+//! directory has to resolve. `wiring_tests.rs` pins both outcomes.
+//!
 //! # Why the SDK submits its own registration
 //!
 //! The generated gRPC consumer resolves a service through the directory and

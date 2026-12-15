@@ -439,6 +439,131 @@ async fn host_directory_path_gates_readiness_until_cluster_registers() {
     assert_dials(&root, &listener).await;
 }
 
+/// A gear that is not `cluster` and registers a local `ClusterClient` in its
+/// own `init`, then ends the run after `post_init`.
+struct LocalClusterInInit {
+    client: Arc<dyn ClusterClient>,
+    cancel: CancellationToken,
+}
+
+#[async_trait::async_trait]
+impl Gear for LocalClusterInInit {
+    async fn init(&self, ctx: &GearCtx) -> toolkit::Result<()> {
+        ctx.client_hub()
+            .register::<dyn ClusterClient>(Arc::clone(&self.client));
+        Ok(())
+    }
+
+    async fn post_init(&self, _ctx: &GearCtx) -> toolkit::Result<()> {
+        self.cancel.cancel();
+        Ok(())
+    }
+}
+
+/// Run the in-process start-up of one application gear, `event-broker`, that
+/// registers `client` locally in its `init`, with cluster absent and, when
+/// `with_directory`, a directory in the hub. Returns the hub, the readiness
+/// checker and the lifecycle result.
+fn run_with_local_client_in_init(
+    client: &Arc<dyn ClusterClient>,
+    with_directory: bool,
+) -> (Arc<ClientHub>, Arc<DependencyChecker>, toolkit::Result<()>) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime");
+    runtime.block_on(async {
+        let root = Arc::new(ClientHub::new());
+        if with_directory {
+            root.register::<dyn DirectoryClient>(Arc::new(ManagerDirectoryClient::new(Arc::new(
+                GearManager::new(),
+            ))));
+        }
+        let cancel = CancellationToken::new();
+        let mut registry = RegistryBuilder::default();
+        registry.register_core_with_meta(
+            "event-broker",
+            &[],
+            Arc::new(LocalClusterInInit {
+                client: Arc::clone(client),
+                cancel: cancel.clone(),
+            }),
+        );
+        let host = HostRuntime::new(
+            registry
+                .build_topo_sorted()
+                .expect("fixture registry builds"),
+            Arc::new(ConfigByGear(json!({
+                "cluster-sdk": { "clients": { "consumes": { "cluster": { "require_tls": false } } } }
+            }))),
+            DbOptions::None,
+            Arc::clone(&root),
+            cancel,
+            "00000000-0000-0000-0000-000000000000"
+                .parse()
+                .expect("nil instance ID"),
+            None,
+        );
+        let checker = root
+            .get::<DependencyChecker>()
+            .expect("host publishes a dependency checker");
+        let result = tokio::time::timeout(Duration::from_secs(10), host.run_gear_phases())
+            .await
+            .expect("the host lifecycle completes within the timeout");
+        (root, checker, result)
+    })
+}
+
+/// With cluster absent, the SDK registration is wired after the system group's
+/// `init`, before any application `init`, and that decision is final. A local
+/// client another gear registers in its `init` comes too late:
+///
+/// - With no address source (no static address, `POD_NAMESPACE` unset, no
+///   directory) the wiring fails, so start-up stops before that gear's `init`
+///   runs.
+/// - With `POD_NAMESPACE` set or a directory in the hub the wiring registers a
+///   remote proxy. The gear's local client then wins every lookup, but
+///   `cluster` stays a readiness target.
+#[test]
+fn a_local_client_registered_in_another_gears_init_comes_too_late() {
+    let client: Arc<dyn ClusterClient> =
+        Arc::new(StubClusterClient::for_profile(OrdersProfile::NAME).without_descriptor());
+
+    let (root, _, result) = temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
+        run_with_local_client_in_init(&client, false)
+    });
+    let error = format!("{:#}", result.expect_err("the wiring fails"));
+    assert!(error.contains("cluster-sdk"), "{error}");
+    assert!(error.contains(POD_NAMESPACE_ENV), "{error}");
+    assert!(
+        root.try_get::<dyn ClusterClient>().is_none(),
+        "the gear's init never ran"
+    );
+
+    for namespace in [Some(NS), None] {
+        let (root, checker, result) = temp_env::with_var(POD_NAMESPACE_ENV, namespace, || {
+            run_with_local_client_in_init(&client, true)
+        });
+        result.expect("the host lifecycle completes");
+        assert!(
+            root.has_remote_proxy::<dyn ClusterClient>(),
+            "the wiring registered a remote proxy first (namespace: {namespace:?})"
+        );
+        let found = root
+            .get::<dyn ClusterClient>()
+            .expect("a cluster client is visible");
+        assert!(
+            Arc::ptr_eq(&found, &client),
+            "the local client wins lookups (namespace: {namespace:?})"
+        );
+        assert_eq!(
+            checker.unresolved_deps(),
+            [CLUSTER_GEAR],
+            "cluster stays a readiness target (namespace: {namespace:?})"
+        );
+    }
+}
+
 /// The DNS fallback needs a Tokio reactor for lazy channel construction. It
 /// schedules descriptor prefetch on the current-thread runtime. The test
 /// checks the outcome and registration without yielding to the prefetch task.

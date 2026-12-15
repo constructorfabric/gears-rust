@@ -8,9 +8,11 @@
 //! and `init` is observable.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use cf_system_sdks::directory::{RegisterInstanceInfo, ServiceEndpoint, ServiceInstanceInfo};
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -113,6 +115,7 @@ pub(super) struct Recorder {
     name: &'static str,
     provides: bool,
     consumes: bool,
+    directory: bool,
     journal: Arc<Journal>,
 }
 
@@ -127,6 +130,9 @@ impl Gear for Recorder {
         if self.provides {
             hub.register::<dyn Widget>(Arc::new(LocalWidget));
         }
+        if self.directory {
+            hub.register::<dyn crate::DirectoryClient>(Arc::new(FakeDirectory::resolving()));
+        }
         self.journal.push(format!("init:{}", self.name));
         Ok(())
     }
@@ -139,14 +145,72 @@ impl Gear for Recorder {
 
 impl SystemCapability for Recorder {}
 
+/// A directory that counts REST lookups and either finds every gear or never
+/// answers.
+pub(super) struct FakeDirectory {
+    lookups: AtomicUsize,
+    hang: bool,
+}
+
+impl FakeDirectory {
+    pub(super) fn resolving() -> Self {
+        Self {
+            lookups: AtomicUsize::new(0),
+            hang: false,
+        }
+    }
+
+    fn hanging() -> Self {
+        Self {
+            lookups: AtomicUsize::new(0),
+            hang: true,
+        }
+    }
+}
+
+#[async_trait]
+impl crate::DirectoryClient for FakeDirectory {
+    async fn resolve_grpc_service(&self, service: &str) -> anyhow::Result<ServiceEndpoint> {
+        Ok(ServiceEndpoint::new(format!("http://{service}")))
+    }
+    async fn resolve_rest_service(&self, gear: &str) -> anyhow::Result<ServiceEndpoint> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        if self.hang {
+            std::future::pending::<()>().await;
+        }
+        Ok(ServiceEndpoint::new(format!("http://{gear}:8080")))
+    }
+    async fn list_instances(&self, _gear: &str) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
+        Ok(vec![])
+    }
+    async fn list_all_instances(&self) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
+        Ok(vec![])
+    }
+    async fn register_instance(&self, _info: RegisterInstanceInfo) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn deregister_instance(&self, _gear: &str, _instance: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_heartbeat(&self, _gear: &str, _instance: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
 /// A gear of the test process: `system`, providing and/or consuming
 /// [`Widget`].
 #[derive(Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent traits of a test gear"
+)]
 pub(super) struct Spec {
     pub(super) name: &'static str,
     pub(super) system: bool,
     pub(super) provides: bool,
     pub(super) consumes: bool,
+    /// Registers a [`FakeDirectory`] in `init`, as service-discovery does.
+    pub(super) directory: bool,
 }
 
 impl Spec {
@@ -156,6 +220,7 @@ impl Spec {
             system: false,
             provides: false,
             consumes: false,
+            directory: false,
         }
     }
 
@@ -179,6 +244,13 @@ impl Spec {
             ..self
         }
     }
+
+    pub(super) const fn directory(self) -> Self {
+        Self {
+            directory: true,
+            ..self
+        }
+    }
 }
 
 /// A registry of `gears` with the ordering edge of every registration whose
@@ -194,6 +266,7 @@ pub(super) fn registry(
             name: spec.name,
             provides: spec.provides,
             consumes: spec.consumes,
+            directory: spec.directory,
             journal: Arc::clone(journal),
         });
         builder.register_core_with_meta(spec.name, &[], gear.clone() as Arc<dyn Gear>);
@@ -248,6 +321,16 @@ async fn start(
     regs: Vec<&'static ConsumerRegistration>,
     cfg: Arc<dyn ConfigProvider>,
 ) -> (Arc<Journal>, Arc<DependencyChecker>) {
+    start_until(gears, regs, cfg, |_| true).await
+}
+
+/// [`start`], also waiting until `settled` holds before shutting down.
+async fn start_until(
+    gears: &[Spec],
+    regs: Vec<&'static ConsumerRegistration>,
+    cfg: Arc<dyn ConfigProvider>,
+    settled: impl Fn(&DependencyChecker) -> bool,
+) -> (Arc<Journal>, Arc<DependencyChecker>) {
     let journal = Arc::new(Journal::default());
     let hub = hub_with(&journal);
     let cancel = CancellationToken::new();
@@ -269,6 +352,7 @@ async fn start(
             .unresolved_deps()
             .iter()
             .any(|dep| dep == PREPARATION_GATE)
+            && settled(&checker)
     })
     .await;
     cancel.cancel();
@@ -466,4 +550,132 @@ async fn a_gear_consuming_its_own_contract_is_wired_after_its_init() {
     journal.assert_before("init:both", "wire:both:local");
     journal.assert_before("wire:both:local", "init:z-app");
     assert_eq!(unresolved(&checker), Vec::<String>::new());
+}
+
+/// In process the directory client comes from service-discovery's `init`, and
+/// service-discovery starts first in the system group. A consumer of an
+/// absent provider that starts after it, system or application gear, is wired
+/// with the directory resolver, not the null one: its dependency is probed
+/// and resolves once the directory finds the provider.
+#[tokio::test]
+async fn a_consumer_after_service_discovery_gets_the_directory_resolver() {
+    static SYSTEM_CONSUMER: ConsumerRegistration = ConsumerRegistration {
+        owner_gear: "a-sys",
+        dep_gear: "remote",
+        wire: wire_widget,
+    };
+    static APP_CONSUMER: ConsumerRegistration = ConsumerRegistration {
+        owner_gear: "app",
+        dep_gear: "other-remote",
+        wire: wire_widget,
+    };
+    let discovery = crate::registry::SERVICE_DISCOVERY_GEAR;
+    // `a-sys` sorts before service-discovery: only the implicit edge starts
+    // service-discovery first.
+    let gears = [
+        Spec::system("a-sys").consumer(),
+        Spec::system(discovery).directory(),
+        Spec::app("app").consumer(),
+    ];
+
+    let (journal, checker) = start_until(
+        &gears,
+        vec![&SYSTEM_CONSUMER, &APP_CONSUMER],
+        no_config(),
+        DependencyChecker::all_resolved,
+    )
+    .await;
+
+    journal.assert_before(&format!("init:{discovery}"), "wire:a-sys:remote");
+    journal.assert_before("wire:a-sys:remote", "init:a-sys");
+    journal.assert_before("wire:app:remote", "init:app");
+    assert_eq!(unresolved(&checker), Vec::<String>::new());
+}
+
+/// Two gears consuming one remote dependency through discovery are wired in
+/// two batches; the second adds no new directory target, so it starts no
+/// second probe: the directory sees one lookup in flight.
+#[tokio::test]
+async fn a_target_already_probed_starts_no_second_probe() {
+    static A: ConsumerRegistration = ConsumerRegistration {
+        owner_gear: "a",
+        dep_gear: "remote",
+        wire: wire_widget,
+    };
+    static B: ConsumerRegistration = ConsumerRegistration {
+        owner_gear: "b",
+        dep_gear: "remote",
+        wire: wire_widget,
+    };
+    let journal = Arc::new(Journal::default());
+    let hub = hub_with(&journal);
+    let directory = Arc::new(FakeDirectory::hanging());
+    hub.register::<dyn crate::DirectoryClient>(directory.clone());
+    let gears = [Spec::app("a").consumer(), Spec::app("b").consumer()];
+    let runtime = HostRuntime::new(
+        registry(&gears, &[&A, &B], &journal),
+        no_config(),
+        DbOptions::None,
+        Arc::clone(&hub),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+        None,
+    );
+
+    runtime.wire_consumer_registrations(&[&A]).unwrap();
+    runtime.wire_consumer_registrations(&[&B]).unwrap();
+    until("the first lookup", || {
+        directory.lookups.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert_eq!(directory.lookups.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        unresolved(&runtime.dep_checker),
+        [PREPARATION_GATE, "remote"]
+    );
+    runtime.cancel.cancel();
+}
+
+/// A target recorded by a batch without a directory has no probe; a later
+/// batch with a directory that needs the same target probes it.
+#[tokio::test]
+async fn a_target_recorded_without_a_directory_is_probed_by_a_later_batch() {
+    static A: ConsumerRegistration = ConsumerRegistration {
+        owner_gear: "a",
+        dep_gear: "remote",
+        wire: wire_widget,
+    };
+    static B: ConsumerRegistration = ConsumerRegistration {
+        owner_gear: "b",
+        dep_gear: "remote",
+        wire: wire_widget,
+    };
+    let journal = Arc::new(Journal::default());
+    let hub = hub_with(&journal);
+    let gears = [Spec::app("a").consumer(), Spec::app("b").consumer()];
+    let runtime = HostRuntime::new(
+        registry(&gears, &[&A, &B], &journal),
+        no_config(),
+        DbOptions::None,
+        Arc::clone(&hub),
+        CancellationToken::new(),
+        Uuid::new_v4(),
+        None,
+    );
+
+    runtime.wire_consumer_registrations(&[&A]).unwrap();
+    assert_eq!(
+        unresolved(&runtime.dep_checker),
+        [PREPARATION_GATE, "remote"]
+    );
+    hub.register::<dyn crate::DirectoryClient>(Arc::new(FakeDirectory::resolving()));
+    runtime.wire_consumer_registrations(&[&B]).unwrap();
+
+    until("the dependency resolves", || {
+        unresolved(&runtime.dep_checker) == [PREPARATION_GATE]
+    })
+    .await;
+    runtime.cancel.cancel();
 }
