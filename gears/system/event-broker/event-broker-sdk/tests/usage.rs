@@ -8,16 +8,15 @@
 //! | Area | Shows | Core APIs | Proof |
 //! | --- | --- | --- | --- |
 //! | Catalog | Register topic and event type | `EventBrokerHarness`, `StaticTypesRegistry` | Topic/type visible through `EventBrokerApi` |
-//! | Direct producer | Publish typed event | `Producer`, `ProducerIdentity`, `DirectDeduplication` | Event is stored by the broker |
-//! | Persisted/batch producer | Persist-confirming and batch send | `publish_persisted`, `publish_batch` | Outcomes and stored events match |
+//! | Direct producer | Publish typed event | `DirectProducer`, `EventV1`, `Ack` | Event is stored by the broker |
+//! | Persisted/batch producer | Persisted and batch send | `Ack::Persisted`, `publish_batch` | Outcomes and stored events match |
 //! | Chained producer | Broker-issued producer id | `ProducerMode::Chained` | Broker cursor advances |
 //! | Consumer | In-memory offset delivery | `ConsumerBuilder`, `InMemoryOffsetManager` | Handler records event data |
 //! | Routing | Topic/type dispatch | consumer routes and default handler | Correct handler receives each event |
 //! | End-to-end | Producer -> broker -> consumer | producer and consumer together | Handler sees the produced subject |
-//! | Outbox producer | Validate and drain durable enqueue | `DbProducer`, toolkit-db outbox | Enqueued row reaches the broker |
-//! | Multi-topic outbox | One queue for multiple topics | `DbProducer` topics + outbox queue | Both topics are delivered |
+//! | Outbox producer | Validate and drain durable enqueue | `OutboxSetup`, `OutboxProducer`, toolkit-db outbox | Enqueued row reaches the broker |
+//! | Multi-topic outbox | One queue for multiple topics | `OutboxSetup` topics + outbox queue | Both topics are delivered |
 
-use std::borrow::Cow;
 #[cfg(all(feature = "db", feature = "outbox"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,14 +25,16 @@ use std::time::Duration;
 use async_trait::async_trait;
 use event_broker::test_support::{EventBrokerHarness, StaticTypesRegistry};
 use event_broker_sdk::backend::{Partition, TopicPartition, Wait};
+use event_broker_sdk::models::{EventTypeQuery, TopicQuery};
 use event_broker_sdk::{
-    ConsumerBuilder, ConsumerError, ConsumerGroupRef, DirectDeduplication, Fallback, GtsIdPattern,
-    GtsInstanceId, HandlerOutcome, InMemoryOffsetManager, IngestOutcome, Producer,
-    ProducerIdentity, ProducerMode, RawEvent, Sequence, SingleEventHandler, SubscriptionInterest,
-    TypedEvent, gts_id,
+    Ack, ConsumerBuilder, ConsumerError, ConsumerGroupRef, Delivery, DirectProducer,
+    EventBrokerError, EventHandler, EventPayload, EventV1, Fallback, GtsIdPattern, GtsInstanceId,
+    GtsTypeId, HandlerOutcome, InMemoryOffsetManager, IngestOutcome, ProducerMode, Sequence,
+    SubscriptionInterest, gts_id,
 };
 #[cfg(all(feature = "db", feature = "outbox"))]
-use event_broker_sdk::{DbDeduplication, DbProducer, EventBrokerError};
+use event_broker_sdk::{OutboxRegistration, OutboxSetup};
+use gts::GtsSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::time::{Instant, sleep};
@@ -51,9 +52,9 @@ const ORDER_UPDATED: &str = gts_id!("cf.core.events.event.v1~example.sdk.usage.u
 const BILLING_CHARGED: &str = gts_id!("cf.core.events.event.v1~example.sdk.usage.charged.v1~");
 // A `subject_type` names a *kind* of entity, so it is a GTS type id (trailing
 // `~`); the real broker rejects a `subject_type` that is not.
-const ORDER_SUBJECT: &str = gts_id!("cf.core.events.subject.v1~example.sdk.usage.order.v1~");
+const ORDER_SUBJECT: &str = gts_id!("example.sdk.usage.order.v1~");
 #[cfg(all(feature = "db", feature = "outbox"))]
-const BILLING_SUBJECT: &str = gts_id!("cf.core.events.subject.v1~example.sdk.usage.charge.v1~");
+const BILLING_SUBJECT: &str = gts_id!("example.sdk.usage.charge.v1~");
 #[cfg(all(feature = "db", feature = "outbox"))]
 const PRODUCER_QUEUE: &str = "event-broker-producer";
 
@@ -66,13 +67,11 @@ struct OrderCreated {
     total_cents: i64,
 }
 
-impl TypedEvent for OrderCreated {
-    const TYPE_ID: &'static str = ORDER_CREATED;
-    const SUBJECT_TYPE: &'static str = ORDER_SUBJECT;
-    const SOURCE: &'static str = "order-service";
+impl GtsSchema for OrderCreated {
+    const TYPE_ID: &str = ORDER_CREATED;
 
-    fn subject(&self) -> Cow<'_, str> {
-        Cow::Owned(self.order_id.to_string())
+    fn gts_schema_with_refs() -> serde_json::Value {
+        order_created_schema()
     }
 }
 
@@ -84,13 +83,11 @@ struct InvalidOrderCreated {
 }
 
 #[cfg(all(feature = "db", feature = "outbox"))]
-impl TypedEvent for InvalidOrderCreated {
-    const TYPE_ID: &'static str = ORDER_CREATED;
-    const SUBJECT_TYPE: &'static str = ORDER_SUBJECT;
-    const SOURCE: &'static str = "order-service";
+impl GtsSchema for InvalidOrderCreated {
+    const TYPE_ID: &str = ORDER_CREATED;
 
-    fn subject(&self) -> Cow<'_, str> {
-        Cow::Owned(self.order_id.to_string())
+    fn gts_schema_with_refs() -> serde_json::Value {
+        json!({ "type": "object" })
     }
 }
 
@@ -100,13 +97,11 @@ struct OrderUpdated {
     status: String,
 }
 
-impl TypedEvent for OrderUpdated {
-    const TYPE_ID: &'static str = ORDER_UPDATED;
-    const SUBJECT_TYPE: &'static str = ORDER_SUBJECT;
-    const SOURCE: &'static str = "order-service";
+impl GtsSchema for OrderUpdated {
+    const TYPE_ID: &str = ORDER_UPDATED;
 
-    fn subject(&self) -> Cow<'_, str> {
-        Cow::Owned(self.order_id.to_string())
+    fn gts_schema_with_refs() -> serde_json::Value {
+        json!({ "type": "object" })
     }
 }
 
@@ -118,13 +113,11 @@ struct BillingCharged {
 }
 
 #[cfg(all(feature = "db", feature = "outbox"))]
-impl TypedEvent for BillingCharged {
-    const TYPE_ID: &'static str = BILLING_CHARGED;
-    const SUBJECT_TYPE: &'static str = BILLING_SUBJECT;
-    const SOURCE: &'static str = "billing-service";
+impl GtsSchema for BillingCharged {
+    const TYPE_ID: &str = BILLING_CHARGED;
 
-    fn subject(&self) -> Cow<'_, str> {
-        Cow::Owned(self.charge_id.to_string())
+    fn gts_schema_with_refs() -> serde_json::Value {
+        json!({ "type": "object" })
     }
 }
 
@@ -133,13 +126,16 @@ struct RecordingHandler {
 }
 
 #[async_trait]
-impl SingleEventHandler for RecordingHandler {
+impl EventHandler<serde_json::Value> for RecordingHandler {
     async fn handle(
         &self,
-        event: RawEvent,
-        _attempts: u16,
+        event: EventV1,
+        _delivery: &Delivery,
     ) -> Result<HandlerOutcome, ConsumerError> {
-        self.subjects.lock().unwrap().push(event.subject);
+        self.subjects
+            .lock()
+            .unwrap()
+            .push(event.subject().to_owned());
         Ok(HandlerOutcome::Success)
     }
 }
@@ -150,11 +146,11 @@ struct NamedHandler {
 }
 
 #[async_trait]
-impl SingleEventHandler for NamedHandler {
+impl EventHandler<serde_json::Value> for NamedHandler {
     async fn handle(
         &self,
-        _event: RawEvent,
-        _attempts: u16,
+        _event: EventV1,
+        _delivery: &Delivery,
     ) -> Result<HandlerOutcome, ConsumerError> {
         self.calls.lock().unwrap().push(self.name);
         Ok(HandlerOutcome::Success)
@@ -171,8 +167,17 @@ async fn broker_exposes_registered_order_topic_and_event_type() -> TestResult {
     let broker = harness.broker();
     let ctx = SecurityContext::anonymous();
 
-    let topics = broker.list_topics(&ctx).await?;
-    let event_type = broker.get_event_type(&ctx, ORDER_CREATED).await?;
+    let topics = broker.list_topics(&ctx, TopicQuery::new()).await?.items;
+    let event_type = broker
+        .list_event_types(
+            &ctx,
+            EventTypeQuery::new().id(GtsTypeId::try_new(ORDER_CREATED)?),
+        )
+        .await?
+        .items
+        .into_iter()
+        .next()
+        .ok_or("the registered order event type is not listed")?;
 
     // A topic reports the instance document's own values; an event type's topic
     // binding is a resolved trait, and `data_schema` is the payload contract
@@ -186,7 +191,7 @@ async fn broker_exposes_registered_order_topic_and_event_type() -> TestResult {
 
     assert_eq!(event_type.id.as_ref(), ORDER_CREATED);
     assert_eq!(event_type.topic.as_ref(), ORDERS_TOPIC);
-    assert_eq!(event_type.partition_key, "/tenant_id");
+    assert_eq!(event_type.partition_key, "/subject_tenant");
     assert_eq!(event_type.description, None);
     assert_eq!(
         event_type
@@ -197,9 +202,8 @@ async fn broker_exposes_registered_order_topic_and_event_type() -> TestResult {
         vec![ORDER_SUBJECT]
     );
     // The composed contract is the base event's `data` branch narrowed by this
-    // type's schema. The harness seeds a minimal stand-in base (`test_support`),
-    // so its `data` branch is just the nullable-object type; a full deployment's
-    // base additionally carries the description/default the SDK declares.
+    // type's schema. The harness registers the base the SDK declares, so the
+    // first branch is that base's own `data` member.
     assert_eq!(
         event_type.data_schema,
         json!({
@@ -218,25 +222,29 @@ async fn broker_exposes_registered_order_topic_and_event_type() -> TestResult {
 /// Preconditions: the orders topic and schema are registered before `prepare_all`.
 /// Expected: the event is accepted and appears in broker storage.
 #[tokio::test]
-async fn producer_stateless_publish_sends_typed_event() -> TestResult {
+async fn producer_publish_sends_typed_event() -> TestResult {
     let harness = harness_with(orders_catalog()).await;
     let broker = harness.broker();
 
-    let producer = Producer::builder()
+    let producer = DirectProducer::builder()
         .broker(Arc::clone(&broker))
-        .security_context(SecurityContext::anonymous())
-        .identity(
-            ProducerIdentity::new()
-                .source("order-service")
-                .client_agent("order-service/1.0"),
-        )
-        .deduplication(DirectDeduplication::stateless())
+        .security_context(harness.security_context().clone())
+        .source("order-service")
+        .client_agent("order-service/1.0")
         .topics([ORDERS_TOPIC])
         .event_type_patterns(["gts.cf.core.events.event.v1~example.sdk.usage.*"])
-        .prepare_all()
+        .build()
         .await?;
 
-    let outcome = producer.publish(order_created()).await?;
+    let outcome = producer
+        .publish(
+            order_event(
+                harness.security_context().subject_tenant_id(),
+                order_created(),
+            )?,
+            Ack::Accepted,
+        )
+        .await?;
 
     assert_eq!(outcome, IngestOutcome::Accepted);
     wait_for_stored(&harness, ORDERS_TOPIC, 1).await;
@@ -244,31 +252,39 @@ async fn producer_stateless_publish_sends_typed_event() -> TestResult {
     Ok(())
 }
 
-/// A persisted publish reports `Accepted` while the in-process broker
-/// confirms no durable write, and the event still reaches storage.
+/// A persisted publish holds until the in-process broker has stored the event on its
+/// backend, and reports `Persisted`.
 ///
 /// Preconditions: the producer uses the same direct setup as normal publishing.
-/// Expected: `publish_persisted` returns `Accepted` and the event is stored.
+/// Expected: `Ack::Persisted` returns `Persisted` and the event is stored when it does.
 #[tokio::test]
-async fn producer_persisted_publish_reports_accepted_until_sync_publish_lands() -> TestResult {
+async fn producer_persisted_publish_reports_persisted() -> TestResult {
     let harness = harness_with(orders_catalog()).await;
     let broker = harness.broker();
 
-    let producer = Producer::builder()
+    let producer = DirectProducer::builder()
         .broker(Arc::clone(&broker))
-        .security_context(SecurityContext::anonymous())
-        .identity(ProducerIdentity::new().source("order-service"))
-        .deduplication(DirectDeduplication::stateless())
+        .security_context(harness.security_context().clone())
+        .source("order-service")
         .topics([ORDERS_TOPIC])
         .event_type_patterns([ORDER_CREATED])
-        .prepare_all()
+        .build()
         .await?;
 
-    let outcome = producer.publish_persisted(order_created()).await?;
+    let outcome = producer
+        .publish(
+            order_event(
+                harness.security_context().subject_tenant_id(),
+                order_created(),
+            )?,
+            Ack::Persisted {
+                within: Duration::from_secs(30),
+            },
+        )
+        .await?;
 
-    // #5655: the in-process broker confirms no durable write until synchronous publish lands.
-    assert_eq!(outcome, IngestOutcome::Accepted);
-    wait_for_stored(&harness, ORDERS_TOPIC, 1).await;
+    assert_eq!(outcome, IngestOutcome::Persisted);
+    assert_eq!(stored_count(&harness, ORDERS_TOPIC).await, 1);
 
     Ok(())
 }
@@ -282,24 +298,32 @@ async fn producer_batch_publish_sends_multiple_events() -> TestResult {
     let harness = harness_with(orders_catalog()).await;
     let broker = harness.broker();
 
-    let producer = Producer::builder()
+    let producer = DirectProducer::builder()
         .broker(Arc::clone(&broker))
-        .security_context(SecurityContext::anonymous())
-        .identity(ProducerIdentity::new().source("order-service"))
-        .deduplication(DirectDeduplication::stateless())
+        .security_context(harness.security_context().clone())
+        .source("order-service")
         .topics([ORDERS_TOPIC])
         .event_type_patterns([ORDER_CREATED])
-        .prepare_all()
+        .build()
         .await?;
 
-    let outcomes = producer
-        .publish_batch(vec![order_created(), order_created()])
+    let outcome = producer
+        .publish_batch(
+            vec![
+                order_event(
+                    harness.security_context().subject_tenant_id(),
+                    order_created(),
+                )?,
+                order_event(
+                    harness.security_context().subject_tenant_id(),
+                    order_created(),
+                )?,
+            ],
+            Ack::Accepted,
+        )
         .await?;
 
-    assert_eq!(
-        outcomes,
-        vec![IngestOutcome::Accepted, IngestOutcome::Accepted]
-    );
+    assert_eq!(outcome, IngestOutcome::Accepted);
     wait_for_stored(&harness, ORDERS_TOPIC, 2).await;
 
     Ok(())
@@ -313,26 +337,29 @@ async fn producer_batch_publish_sends_multiple_events() -> TestResult {
 async fn producer_chained_mode_uses_broker_issued_id_and_sequences_events() -> TestResult {
     let harness = harness_with(orders_catalog()).await;
     let broker = harness.broker();
-    let ctx = SecurityContext::anonymous();
+    let ctx = harness.security_context().clone();
 
-    let producer = Producer::builder()
+    let producer = DirectProducer::builder()
         .broker(Arc::clone(&broker))
         .security_context(ctx.clone())
-        .identity(
-            ProducerIdentity::new()
-                .source("order-service")
-                .client_agent("order-service/1.0"),
-        )
-        .deduplication(DirectDeduplication::register_on_start(
-            ProducerMode::Chained,
-        ))
+        .source("order-service")
+        .client_agent("order-service/1.0")
+        .mode(ProducerMode::Chained)
         .topics([ORDERS_TOPIC])
         .event_type_patterns([ORDER_CREATED])
-        .prepare_all()
+        .build()
         .await?;
 
-    let producer_id = producer.producer_id().expect("broker issued producer id");
-    producer.publish(order_created()).await?;
+    let producer_id = producer.id();
+    producer
+        .publish(
+            order_event(
+                harness.security_context().subject_tenant_id(),
+                order_created(),
+            )?,
+            Ack::Accepted,
+        )
+        .await?;
     wait_for_stored(&harness, ORDERS_TOPIC, 1).await;
 
     let cursors = broker.get_producer_cursors(&ctx, producer_id).await?;
@@ -353,6 +380,9 @@ async fn consumer_with_in_memory_offsets_receives_event() -> TestResult {
     let subjects = Arc::new(Mutex::new(Vec::new()));
     let consumer = ConsumerBuilder::new(Arc::clone(&broker))
         .group(ConsumerGroupRef::auto_anonymous("usage-in-memory"))
+        .subject_tenant(harness.security_context().subject_tenant_id())
+        .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
+        .security_context(harness.security_context().clone())
         .subscription_interests([SubscriptionInterest::builder()
             .topic(ginst(ORDERS_TOPIC))
             .types([gpat(ORDER_CREATED)])
@@ -364,19 +394,23 @@ async fn consumer_with_in_memory_offsets_receives_event() -> TestResult {
         .start()
         .await?;
 
-    let producer = Producer::builder()
+    let producer = DirectProducer::builder()
         .broker(Arc::clone(&broker))
-        .security_context(SecurityContext::anonymous())
-        .identity(ProducerIdentity::new().source("order-service"))
-        .deduplication(DirectDeduplication::stateless())
+        .security_context(harness.security_context().clone())
+        .source("order-service")
         .topics([ORDERS_TOPIC])
         .event_type_patterns([ORDER_CREATED])
-        .prepare_all()
+        .build()
         .await?;
 
     let order = order_created();
     let subject = order.order_id.to_string();
-    producer.publish(order).await?;
+    producer
+        .publish(
+            order_event(harness.security_context().subject_tenant_id(), order)?,
+            Ack::Accepted,
+        )
+        .await?;
 
     wait_until(|| subjects.lock().unwrap().contains(&subject)).await;
     consumer.stop().await?;
@@ -398,6 +432,9 @@ async fn consumer_routes_events_by_topic_and_type() -> TestResult {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let consumer = ConsumerBuilder::new(Arc::clone(&broker))
         .group(ConsumerGroupRef::auto_anonymous("usage-routed"))
+        .subject_tenant(harness.security_context().subject_tenant_id())
+        .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
+        .security_context(harness.security_context().clone())
         .topics([ginst(ORDERS_TOPIC)])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .default_handler(NamedHandler {
@@ -414,23 +451,31 @@ async fn consumer_routes_events_by_topic_and_type() -> TestResult {
         .start()
         .await?;
 
-    let producer = Producer::builder()
+    let producer = DirectProducer::builder()
         .broker(Arc::clone(&broker))
-        .security_context(SecurityContext::anonymous())
-        .identity(ProducerIdentity::new().source("order-service"))
-        .deduplication(DirectDeduplication::stateless())
+        .security_context(harness.security_context().clone())
+        .source("order-service")
         .topics([ORDERS_TOPIC])
         .event_type_patterns(["gts.cf.core.events.event.v1~example.sdk.usage.*"])
-        .prepare_all()
+        .build()
         .await?;
 
     let order = order_created();
-    producer.publish(order.clone()).await?;
+    let updated = OrderUpdated {
+        order_id: order.order_id,
+        status: "paid".to_owned(),
+    };
     producer
-        .publish(OrderUpdated {
-            order_id: order.order_id,
-            status: "paid".to_owned(),
-        })
+        .publish(
+            order_event(harness.security_context().subject_tenant_id(), order)?,
+            Ack::Accepted,
+        )
+        .await?;
+    producer
+        .publish(
+            update_event(harness.security_context().subject_tenant_id(), updated)?,
+            Ack::Accepted,
+        )
         .await?;
 
     wait_until(|| calls.lock().unwrap().len() == 2).await;
@@ -453,6 +498,9 @@ async fn producer_and_consumer_round_trip_order_created() -> TestResult {
     let received = Arc::new(Mutex::new(Vec::new()));
     let consumer = ConsumerBuilder::new(Arc::clone(&broker))
         .group(ConsumerGroupRef::auto_anonymous("usage-round-trip"))
+        .subject_tenant(harness.security_context().subject_tenant_id())
+        .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
+        .security_context(harness.security_context().clone())
         .subscription_interests([SubscriptionInterest::builder()
             .topic(ginst(ORDERS_TOPIC))
             .types([gpat(ORDER_CREATED)])
@@ -464,19 +512,23 @@ async fn producer_and_consumer_round_trip_order_created() -> TestResult {
         .start()
         .await?;
 
-    let producer = Producer::builder()
+    let producer = DirectProducer::builder()
         .broker(Arc::clone(&broker))
-        .security_context(SecurityContext::anonymous())
-        .identity(ProducerIdentity::new().source("order-service"))
-        .deduplication(DirectDeduplication::stateless())
+        .security_context(harness.security_context().clone())
+        .source("order-service")
         .topics([ORDERS_TOPIC])
         .event_type_patterns([ORDER_CREATED])
-        .prepare_all()
+        .build()
         .await?;
 
     let order = order_created();
     let subject = order.order_id.to_string();
-    producer.publish(order).await?;
+    producer
+        .publish(
+            order_event(harness.security_context().subject_tenant_id(), order)?,
+            Ack::Accepted,
+        )
+        .await?;
 
     wait_until(|| received.lock().unwrap().contains(&subject)).await;
     consumer.stop().await?;
@@ -486,7 +538,7 @@ async fn producer_and_consumer_round_trip_order_created() -> TestResult {
     Ok(())
 }
 
-/// A DB-aware producer rejects invalid payloads before a durable outbox row is written.
+/// An outbox producer rejects invalid payloads before a durable outbox row is written.
 ///
 /// Preconditions: the producer prepared the registered JSON schema before enqueue.
 /// Expected: enqueue fails locally and the broker stays empty.
@@ -497,31 +549,30 @@ async fn outbox_producer_validates_before_enqueue() -> TestResult {
     let harness = harness_with(orders_catalog()).await;
     let broker = harness.broker();
 
-    let producer = DbProducer::builder()
+    let setup = OutboxSetup::builder()
         .broker(Arc::clone(&broker))
         .db(db.clone())
-        .security_context(SecurityContext::anonymous())
-        .identity(
-            ProducerIdentity::new()
-                .source("order-service")
-                .client_agent("order-service/1.0"),
-        )
-        .deduplication(DbDeduplication::stateless())
+        .security_context(harness.security_context().clone())
+        .source("order-service")
+        .registration(OutboxRegistration::Stateless)
         .topics([ORDERS_TOPIC])
         .event_type_patterns([ORDER_CREATED])
-        .prepare_all()
+        .queue(PRODUCER_QUEUE, toolkit_db::outbox::Partitions::of(4))
+        .client_agent("order-service/1.0")
+        .build()
         .await?;
 
-    let event_outbox =
-        producer.outbox_queue(PRODUCER_QUEUE, toolkit_db::outbox::Partitions::of(4))?;
-    let producer_handle = event_outbox
+    let producer_handle = setup
         .start(toolkit_db::outbox::Outbox::builder(db.clone()))
         .await?;
     let conn = db.conn()?;
 
     let err = producer_handle
-        .outbox()
-        .enqueue(&conn, invalid_order_created())
+        .producer()
+        .enqueue(
+            &conn,
+            invalid_order_event(harness.security_context().subject_tenant_id())?,
+        )
         .await
         .expect_err("invalid event must fail before enqueue");
 
@@ -543,31 +594,33 @@ async fn outbox_producer_drains_queue_to_broker() -> TestResult {
     let harness = harness_with(orders_catalog()).await;
     let broker = harness.broker();
 
-    let producer = DbProducer::builder()
+    let setup = OutboxSetup::builder()
         .broker(Arc::clone(&broker))
         .db(db.clone())
-        .security_context(SecurityContext::anonymous())
-        .identity(
-            ProducerIdentity::new()
-                .source("order-service")
-                .client_agent("order-service/1.0"),
-        )
-        .deduplication(DbDeduplication::stateless())
+        .security_context(harness.security_context().clone())
+        .source("order-service")
+        .registration(OutboxRegistration::Stateless)
         .topics([ORDERS_TOPIC])
         .event_type_patterns([ORDER_CREATED])
-        .prepare_all()
+        .queue(PRODUCER_QUEUE, toolkit_db::outbox::Partitions::of(4))
+        .client_agent("order-service/1.0")
+        .build()
         .await?;
 
-    let event_outbox =
-        producer.outbox_queue(PRODUCER_QUEUE, toolkit_db::outbox::Partitions::of(4))?;
-    let producer_handle = event_outbox
+    let producer_handle = setup
         .start(toolkit_db::outbox::Outbox::builder(db.clone()))
         .await?;
     let conn = db.conn()?;
 
     producer_handle
-        .outbox()
-        .enqueue(&conn, order_created())
+        .producer()
+        .enqueue(
+            &conn,
+            order_event(
+                harness.security_context().subject_tenant_id(),
+                order_created(),
+            )?,
+        )
         .await?
         .fire();
 
@@ -577,7 +630,7 @@ async fn outbox_producer_drains_queue_to_broker() -> TestResult {
     Ok(())
 }
 
-/// One producer outbox queue can carry all topics configured on the `DbProducer`.
+/// One producer outbox queue can carry all topics configured on the `OutboxSetup`.
 ///
 /// Preconditions: orders and billing topics are both configured on the producer.
 /// Expected: both enqueued events are delivered under their own topics.
@@ -588,32 +641,43 @@ async fn single_outbox_queue_can_carry_multiple_topics() -> TestResult {
     let harness = harness_with(orders_and_billing_catalog()).await;
     let broker = harness.broker();
 
-    let producer = DbProducer::builder()
+    let setup = OutboxSetup::builder()
         .broker(Arc::clone(&broker))
         .db(db.clone())
-        .security_context(SecurityContext::anonymous())
-        .identity(ProducerIdentity::new().source("order-service"))
-        .deduplication(DbDeduplication::stateless())
+        .security_context(harness.security_context().clone())
+        .source("order-service")
+        .registration(OutboxRegistration::Stateless)
         .topics([ORDERS_TOPIC, BILLING_TOPIC])
         .event_type_patterns(["gts.cf.core.events.event.v1~example.sdk.usage.*"])
-        .prepare_all()
+        .queue(PRODUCER_QUEUE, toolkit_db::outbox::Partitions::of(4))
+        .build()
         .await?;
 
-    let event_outbox =
-        producer.outbox_queue(PRODUCER_QUEUE, toolkit_db::outbox::Partitions::of(4))?;
-    let producer_handle = event_outbox
+    let producer_handle = setup
         .start(toolkit_db::outbox::Outbox::builder(db.clone()))
         .await?;
     let conn = db.conn()?;
 
     producer_handle
-        .outbox()
-        .enqueue(&conn, order_created())
+        .producer()
+        .enqueue(
+            &conn,
+            order_event(
+                harness.security_context().subject_tenant_id(),
+                order_created(),
+            )?,
+        )
         .await?
         .fire();
     producer_handle
-        .outbox()
-        .enqueue(&conn, billing_charged())
+        .producer()
+        .enqueue(
+            &conn,
+            charge_event(
+                harness.security_context().subject_tenant_id(),
+                billing_charged(),
+            )?,
+        )
         .await?
         .fire();
 
@@ -694,7 +758,7 @@ fn orders_and_billing_catalog() -> StaticTypesRegistry {
     ]))
 }
 
-/// Events published by these tests partition by `/tenant_id` and so all land on
+/// Events published by these tests partition by `/subject_tenant` and so all land on
 /// the one partition the publishing tenant hashes to; counting the whole topic
 /// means a test never has to know which. `read` is exclusive of the position it
 /// names, and `Sequence::NONE` reads from the start of each partition.
@@ -763,6 +827,46 @@ fn billing_charged_schema() -> serde_json::Value {
     })
 }
 
+fn order_event(
+    tenant: Uuid,
+    order: OrderCreated,
+) -> Result<EventV1<OrderCreated>, EventBrokerError> {
+    about_order(tenant, order.order_id, order)
+}
+
+fn update_event(
+    tenant: Uuid,
+    update: OrderUpdated,
+) -> Result<EventV1<OrderUpdated>, EventBrokerError> {
+    about_order(tenant, update.order_id, update)
+}
+
+/// The charge as an event about itself, in `tenant`.
+#[cfg(all(feature = "db", feature = "outbox"))]
+fn charge_event(
+    tenant: Uuid,
+    charge: BillingCharged,
+) -> Result<EventV1<BillingCharged>, EventBrokerError> {
+    EventV1::builder(charge.clone())
+        .subject_tenant(tenant)
+        .subject(charge.charge_id.to_string())
+        .subject_type_of(GtsTypeId::new(BILLING_SUBJECT))
+        .build()
+}
+
+/// `payload` as an event about order `order_id`, in `tenant`.
+fn about_order<P: EventPayload>(
+    tenant: Uuid,
+    order_id: Uuid,
+    payload: P,
+) -> Result<EventV1<P>, EventBrokerError> {
+    EventV1::builder(payload)
+        .subject_tenant(tenant)
+        .subject(order_id.to_string())
+        .subject_type_of(GtsTypeId::new(ORDER_SUBJECT))
+        .build()
+}
+
 fn order_created() -> OrderCreated {
     OrderCreated {
         order_id: Uuid::new_v4(),
@@ -770,12 +874,18 @@ fn order_created() -> OrderCreated {
     }
 }
 
+/// An order event whose `total_cents` breaks the registered schema.
 #[cfg(all(feature = "db", feature = "outbox"))]
-fn invalid_order_created() -> InvalidOrderCreated {
-    InvalidOrderCreated {
-        order_id: Uuid::new_v4(),
-        total_cents: "not-an-integer".to_owned(),
-    }
+fn invalid_order_event(tenant: Uuid) -> Result<EventV1<InvalidOrderCreated>, EventBrokerError> {
+    let order_id = Uuid::new_v4();
+    about_order(
+        tenant,
+        order_id,
+        InvalidOrderCreated {
+            order_id,
+            total_cents: "not-an-integer".to_owned(),
+        },
+    )
 }
 
 #[cfg(all(feature = "db", feature = "outbox"))]

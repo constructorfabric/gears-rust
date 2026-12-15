@@ -3,6 +3,11 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use toolkit_macros::ExpandVars;
 
+// Its own file, depending only on serde, so the D-184 compile-fail fixtures
+// (`orders-capability-tests`) can include it unchanged beside the capability module.
+mod maintenance_task;
+pub use maintenance_task::MaintenanceTask;
+
 /// Deployment attestation for the toolkit's session advisory-lock connection.
 /// Actual session behavior is proven by S1-03, not by this enum.
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -454,26 +459,6 @@ pub struct ServicePrincipalConfig {
     pub role: crate::domain::audit::ServiceRole,
     pub subject_id: uuid::Uuid,
     pub tenant_id: uuid::Uuid,
-}
-
-/// The closed set of lifecycle-owned maintenance work (08 §3.5) an operator can allowlist in
-/// [`MaintenanceConfig::tasks`]. Nothing else may use it; the maintenance authority grants exactly
-/// the configured tasks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MaintenanceTask {
-    /// Per-state TTL expiry.
-    StateExpiry,
-    /// Draft auto-void.
-    DraftAutoVoid,
-    /// Idempotency-window cleanup and unresolved-execution discovery.
-    IdempotencyCleanup,
-    /// Bounded purge of the retention stores.
-    RetentionPurge,
-    /// Read-only audit chain and checkpoint verification.
-    AuditVerification,
-    /// Audit checkpoint capture.
-    AuditCheckpoint,
 }
 
 /// Configured service actor, allowlisted worker tasks, their class connections and cadences.

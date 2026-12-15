@@ -3,8 +3,8 @@ upstreams and routes provisioned from the types registry, and the proxy
 configuration cache a database turns on (ADR-0020).
 
 They need this suite's ``sqlite`` profile (``make e2e-oagw-sqlite``). It binds
-OAGW to SQLite and adds the upstream and routes below to the types-registry
-``entities`` (see ``e2e.yaml``). The launcher cannot restart the server, so
+OAGW to SQLite and publishes ``helpers.registry_fixtures()`` through the types
+registry's platform API after host startup. The launcher cannot restart the server, so
 restart survival is tested in the gear's ``gear_tests.rs`` and the
 reconcile in ``domain/services/registry_reconcile_tests.rs``. On a database
 OAGW reconciles in a background task after the server reports healthy; the
@@ -39,7 +39,7 @@ from .helpers import (
     update_upstream,
 )
 
-# Mirrors the types-registry entities of the sqlite profile in e2e.yaml.
+# Mirrors the sqlite profile's `helpers.registry_fixtures()`.
 REGISTRY_ALIAS = "e2e-registry-upstream"
 REGISTRY_TAGS = ["e2e-registry"]
 # The tenant of `oagw_headers`, the root tenant a registry instance without
@@ -300,8 +300,8 @@ async def test_proxy_sees_each_write(
             alias=alias, enabled=False,
         )
         resp = await client.get(url, headers=oagw_headers)
-        assert_problem(resp, 503, category="service_unavailable")
-        assert resp.headers.get("retry-after") == "30"
+        assert_problem(resp, 503, category="service_unavailable", reason="UPSTREAM_DISABLED")
+        assert resp.headers.get("retry-after") == "300"
 
         await update_upstream(
             client, oagw_base_url, oagw_headers, upstream["id"], mock_upstream_url,

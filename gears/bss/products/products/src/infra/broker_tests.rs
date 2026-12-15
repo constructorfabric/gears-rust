@@ -1,27 +1,20 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 use super::*;
+use crate::infra::events::BrokerEvent;
 use crate::infra::events::{self, enqueue_typed};
 use crate::test_support::{at, enqueued_event_count, enqueued_event_envelope, test_db};
-use event_broker_sdk::TypedEvent;
 use serde::{Deserialize, Serialize};
 use toolkit_db::secure::TxConfig;
 use toolkit_db::{Db, DbError};
 
 #[test]
 fn five_event_contracts_have_stable_type_subject_source_and_tenant() {
-    fn check<E: TypedEvent>(
-        event: &E,
-        token: &str,
-        subject_type: &str,
-        subject: Uuid,
-        tenant: Uuid,
-    ) {
+    fn check<E: BrokerEvent>(event: &E, token: &str, subject: Uuid, tenant: Uuid) {
         assert_eq!(
             E::TYPE_ID,
             format!("gts.cf.core.events.event.v1~cf.bss.products.{token}.v1~")
         );
-        assert_eq!(E::SUBJECT_TYPE, subject_type);
-        assert_eq!(E::SOURCE, "bss-products");
+        assert_eq!(SOURCE, "bss-products");
         assert_eq!(event.subject(), subject.to_string());
         assert_eq!(event.tenant_id(), Some(tenant));
         assert!(gts::GtsId::try_new(E::TYPE_ID).is_ok());
@@ -38,7 +31,6 @@ fn five_event_contracts_have_stable_type_subject_source_and_tenant() {
             actor_ref: actor,
         },
         "sku_published",
-        SKU_SUBJECT_TYPE,
         sku,
         tenant,
     );
@@ -50,7 +42,7 @@ fn five_event_contracts_have_stable_type_subject_source_and_tenant() {
         published_version: 2,
         actor_ref: actor,
     };
-    check(&changed, "sku_changed", SKU_SUBJECT_TYPE, sku, tenant);
+    check(&changed, "sku_changed", sku, tenant);
     let json = serde_json::to_value(&changed).unwrap();
     assert_eq!(json["effectiveFrom"], "2026-09-02");
     assert_eq!(json["skuId"], sku.to_string());
@@ -64,7 +56,6 @@ fn five_event_contracts_have_stable_type_subject_source_and_tenant() {
             actor_ref: actor,
         },
         "sku_retired",
-        SKU_SUBJECT_TYPE,
         sku,
         tenant,
     );
@@ -76,13 +67,7 @@ fn five_event_contracts_have_stable_type_subject_source_and_tenant() {
         generation: 2,
         actors: vec![actor],
     };
-    check(
-        &decided,
-        "approval_unit_decided",
-        APPROVAL_UNIT_SUBJECT_TYPE,
-        unit,
-        tenant,
-    );
+    check(&decided, "approval_unit_decided", unit, tenant);
     assert_eq!(serde_json::to_value(&decided).unwrap()["generation"], 2);
     let released = ReferenceForceReleased {
         tenant_id: tenant,
@@ -94,13 +79,7 @@ fn five_event_contracts_have_stable_type_subject_source_and_tenant() {
         actor_ref: actor,
         reason: "abandoned reservation".into(),
     };
-    check(
-        &released,
-        "reference_force_released",
-        SKU_SUBJECT_TYPE,
-        sku,
-        tenant,
-    );
+    check(&released, "reference_force_released", sku, tenant);
     assert_eq!(
         serde_json::from_value::<ReferenceForceReleased>(serde_json::to_value(&released).unwrap())
             .unwrap(),
@@ -151,11 +130,14 @@ enum TxError {
     #[error("rollback probe")]
     Rollback,
 }
-async fn persisted<E: TypedEvent + Clone + PartialEq + std::fmt::Debug>(
+async fn persisted<
+    E: BrokerEvent + serde::de::DeserializeOwned + Clone + PartialEq + std::fmt::Debug,
+>(
     db: &Db,
     sink: &EventSink,
     dsn: &str,
     event: E,
+    subject_type: &'static str,
 ) {
     let expected = event.clone();
     events::transaction::<(), TxError, _, _>(
@@ -166,7 +148,7 @@ async fn persisted<E: TypedEvent + Clone + PartialEq + std::fmt::Debug>(
         move |tx, outbox| {
             let event = event.clone();
             Box::pin(async move {
-                enqueue_typed(&outbox, tx, event).await?;
+                enqueue_typed(&outbox, tx, event, subject_type).await?;
                 Ok(())
             })
         },
@@ -179,15 +161,17 @@ async fn persisted<E: TypedEvent + Clone + PartialEq + std::fmt::Debug>(
     )
     .await
     .unwrap();
-    let envelope: event_broker_sdk::producer::ProducerOutboxEnvelope =
-        serde_json::from_str(&raw).expect("interim backlog must decode with the SDK decoder");
-    let wire = serde_json::to_value(envelope).unwrap();
+    let wire = serde_json::from_str::<serde_json::Value>(&raw).expect("interim backlog is JSON");
     assert_eq!(wire["version"], 1);
     assert_eq!(wire["type"], E::TYPE_ID);
     assert_eq!(wire["topic"], TOPIC);
-    assert_eq!(wire["source"], E::SOURCE);
+    assert_eq!(wire["source"], SOURCE);
     assert_eq!(wire["subject"], expected.subject().as_ref());
-    assert_eq!(wire["tenant_id"], expected.tenant_id().unwrap().to_string());
+    assert_eq!(wire["subject_type"], subject_type);
+    assert_eq!(
+        wire["subject_tenant"],
+        expected.tenant_id().unwrap().to_string()
+    );
     assert_eq!(wire["producer_mode"], "stateless");
     assert_eq!(
         serde_json::from_value::<E>(wire["data"].clone()).unwrap(),
@@ -233,7 +217,7 @@ async fn every_event_round_trips_through_the_interim_outbox_and_rollback_leaves_
         move |tx, outbox| {
             let event = failed_event.clone();
             Box::pin(async move {
-                enqueue_typed(&outbox, tx, event).await?;
+                enqueue_typed(&outbox, tx, event, SKU_SUBJECT_TYPE).await?;
                 Err(TxError::Rollback)
             })
         },
@@ -251,9 +235,10 @@ async fn every_event_round_trips_through_the_interim_outbox_and_rollback_leaves_
             published_version: 1,
             actor_ref: actor,
         },
+        SKU_SUBJECT_TYPE,
     )
     .await;
-    persisted(&db.db(), &sink, &dsn, changed).await;
+    persisted(&db.db(), &sink, &dsn, changed, SKU_SUBJECT_TYPE).await;
     persisted(
         &db.db(),
         &sink,
@@ -263,6 +248,7 @@ async fn every_event_round_trips_through_the_interim_outbox_and_rollback_leaves_
             sku_id: sku,
             actor_ref: actor,
         },
+        SKU_SUBJECT_TYPE,
     )
     .await;
     persisted(
@@ -277,6 +263,7 @@ async fn every_event_round_trips_through_the_interim_outbox_and_rollback_leaves_
             generation: 1,
             actors: vec![actor],
         },
+        APPROVAL_UNIT_SUBJECT_TYPE,
     )
     .await;
     persisted(
@@ -293,6 +280,7 @@ async fn every_event_round_trips_through_the_interim_outbox_and_rollback_leaves_
             actor_ref: actor,
             reason: "abandoned reservation".into(),
         },
+        SKU_SUBJECT_TYPE,
     )
     .await;
     assert_eq!(
@@ -331,6 +319,7 @@ async fn interim_outbox_retains_driver_error() {
             published_version: 1,
             actor_ref: tenant,
         },
+        SKU_SUBJECT_TYPE,
     )
     .await
     .unwrap_err();
@@ -344,8 +333,8 @@ async fn interim_outbox_retains_driver_error() {
     handle.stop().await;
 }
 
-/// RT-15: an outbox enqueue's database error reaches the retry classifier typed, the interim
-/// outbox's and the SDK producer's alike; one copy of the check, beside the SDK producer's.
+/// RT-15: an interim outbox enqueue's database error reaches the retry classifier typed. The
+/// SDK producer's database errors reach the same `EventsError::Db` (the tests below).
 #[test]
 fn an_interim_outbox_database_error_reaches_the_retry_classifier() {
     let approval = bss_approval::ApprovalError::from(events::EventsError::from(
@@ -366,9 +355,26 @@ fn sdk_producer_errors_preserve_any_exposed_database_cause() {
     let error = crate::api::rest::TxError::from(events::EventsError::from(sdk_error));
     assert!(crate::api::rest::contention_db_err(&error).is_some());
     let opaque = events::EventsError::from(event_broker_sdk::EventBrokerError::Internal(
-        "producer outbox enqueue: opaque upstream error".into(),
+        "opaque upstream error".into(),
     ));
     assert!(matches!(opaque, events::EventsError::Producer(_)));
+}
+
+/// RT-15: the SDK producer's outbox enqueue keeps its database error, which reaches the
+/// events error typed.
+#[test]
+fn an_sdk_producer_outbox_database_error_is_an_events_database_error() {
+    let sdk_error = event_broker_sdk::EventBrokerError::from(
+        toolkit_db::outbox::OutboxError::Database(sea_orm::DbErr::Custom("retry probe".into())),
+    );
+    let error = events::EventsError::from(sdk_error);
+    let events::EventsError::Db(source) = &error else {
+        panic!("expected EventsError::Db, got {error:?}");
+    };
+    assert!(
+        matches!(source, sea_orm::DbErr::Custom(text) if text == "retry probe"),
+        "{source:?}"
+    );
 }
 
 /// RS-24 (P-D-226): the SDK's `SkuChangedPayload` reads the `SkuChanged` event the broker emits

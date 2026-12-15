@@ -4,6 +4,16 @@
 //! [`MockTypesRegistry::seed_inventory`]. Mutations advance versions, dry runs discard
 //! changes, and idempotency keys replay operations. Type Schema materializations are
 //! resolved by `gts-rust`; tombstones retain them, and unresolvable document reads fail.
+//! Changed Type Schemas are validated with native GTS before storage; in-batch schema
+//! prerequisites settle first. Invalid schemas fail admission without replacing old state;
+//! the members of an in-batch cycle are refused as invalid and the candidates waiting on
+//! them are blocked by that dependency. Seeds deliberately bypass this validation.
+//! Publisher guards, history/compatibility, database locking and complete production
+//! graph-reason parity are not modeled.
+//!
+//! Instances are not validated against their Type Schema and neither wait on nor are
+//! blocked by in-batch schema candidates: a batch the registry refuses for an instance can
+//! succeed here. Assert instance admission against the registry's local client.
 //!
 //! Use [`Fault`] for delays and errors, [`MockTypesRegistry::reject`] and
 //! [`MockTypesRegistry::depends_on`] for admission rules, and [`ProtocolFault`] for
@@ -12,11 +22,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use parking_lot::Mutex;
 use time::OffsetDateTime;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::{PlatformSecurityContext, SecurityContext};
@@ -29,13 +38,15 @@ use crate::gts::{OperationResource, TypeResource};
 use crate::item_failure::{AdmissionFailure, AdmissionFailureReason as Reason, context};
 use crate::models::{
     BatchGetEntitiesRequest, BatchGetEntitiesResponse, DeleteEntitiesRequest, DeletionItemResult,
-    DeletionOperation, DeletionOutcome, Entity, EntityField, EntityKey, EntityKind, EntityLookup,
-    FieldSelection, IdempotencyKey, LifecycleFilter, LifecycleStatus, ListEntitiesRequest,
-    ListEntitiesResponse, Operation, OperationStatus, Origin, Provenance, RegisterEntitiesRequest,
-    RegisterItem, RegistrationItemResult, RegistrationOperation, RegistrationOutcome, Validator,
+    DeletionOperation, DeletionOutcome, Entity, EntityField, EntityIdentity, EntityKey, EntityKind,
+    EntityLookup, FieldSelection, IdempotencyKey, LifecycleFilter, LifecycleStatus,
+    ListEntitiesRequest, ListEntitiesResponse, Operation, OperationStatus, Origin, Provenance,
+    RegisterEntitiesRequest, RegisterItem, RegistrationItemResult, RegistrationOperation,
+    RegistrationOutcome, Validator,
 };
 use crate::reason::aborted;
 
+mod admission;
 pub mod conformance;
 
 // configuration.
@@ -44,6 +55,7 @@ pub mod conformance;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Call {
     BatchGet,
+    BatchResolve,
     List,
     Register,
     Delete,
@@ -314,8 +326,28 @@ struct State {
     protocol: Protocol,
     strict: Option<Strict>,
     calls: HashMap<Call, u32>,
+    caller_contexts: HashMap<Call, Vec<SecurityContext>>,
+    platform_calls: HashMap<Call, u32>,
     reads: Vec<EntityKey>,
     resolver: Resolver,
+}
+
+impl State {
+    fn strict_violation(&self, call: Call, keys: &[EntityKey]) -> Option<String> {
+        let strict = self.strict.as_ref()?;
+        if !strict.allowed.contains(&call) {
+            return Some(format!("unexpected {call:?} call"));
+        }
+        if !matches!(call, Call::BatchGet | Call::BatchResolve) {
+            return None;
+        }
+        keys.iter()
+            .find(|key| {
+                find(&self.entities, key).is_none()
+                    && !strict.absent.iter().any(|a| same_entity(a, key))
+            })
+            .map(|key| format!("unexpected read of {key}"))
+    }
 }
 
 /// In-memory [`PlatformTypesRegistryApi`] and [`TypesRegistryApi`]; see the module docs.
@@ -343,13 +375,20 @@ impl MockTypesRegistry {
         }
     }
 
+    /// Poisoning can leave the fake's indexes inconsistent.
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .expect("MockTypesRegistry: an earlier panic left its state inconsistent")
+    }
+
     /// Strict: a call of a method not [allowed](Self::allow), or a batch read of a key that is
     /// neither stored nor [expected absent](Self::expect_absent), panics, so a caller that
     /// swallows errors cannot hide it.
     #[must_use]
     pub fn strict() -> Self {
         let fake = Self::new();
-        fake.state.lock().strict = Some(Strict {
+        fake.state().strict = Some(Strict {
             allowed: HashSet::new(),
             absent: Vec::new(),
         });
@@ -358,14 +397,14 @@ impl MockTypesRegistry {
 
     /// Allows `call` in strict mode; no effect on a lenient fake.
     pub fn allow(&self, call: Call) {
-        if let Some(strict) = &mut self.state.lock().strict {
+        if let Some(strict) = &mut self.state().strict {
             strict.allowed.insert(call);
         }
     }
 
     /// Lets a strict batch read ask for `key` while it is not stored; no effect on a lenient fake.
     pub fn expect_absent(&self, key: impl Into<EntityKey>) {
-        if let Some(strict) = &mut self.state.lock().strict {
+        if let Some(strict) = &mut self.state().strict {
             strict.absent.push(key.into());
         }
     }
@@ -402,7 +441,7 @@ impl MockTypesRegistry {
 
     /// Stores an entity directly, replacing any stored one.
     pub fn seed_entity(&self, seed: Seed) {
-        let mut state = self.state.lock();
+        let mut state = self.state();
         state.resolver.invalidate();
         state.entities.insert(
             seed.gts_id.id().to_owned(),
@@ -432,8 +471,7 @@ impl MockTypesRegistry {
 
     /// Admission refuses every registration of `gts_id` with `reason`.
     pub fn reject(&self, gts_id: &str, reason: Reason) {
-        self.state
-            .lock()
+        self.state()
             .admission
             .rejections
             .insert(gts_id.to_owned(), reason);
@@ -441,8 +479,7 @@ impl MockTypesRegistry {
 
     /// Admission refuses `gts_id` as `dependency_not_found` while `dependency` is not active.
     pub fn depends_on(&self, gts_id: &str, dependency: &str) {
-        self.state
-            .lock()
+        self.state()
             .admission
             .dependencies
             .push((gts_id.to_owned(), dependency.to_owned()));
@@ -458,12 +495,12 @@ impl MockTypesRegistry {
             "a key selector never matches {:?}",
             fault.call
         );
-        self.state.lock().rules.push((fault, 0));
+        self.state().rules.push((fault, 0));
     }
 
     /// Breaks later responses; see [`ProtocolFault`].
     pub fn protocol_fault(&self, fault: ProtocolFault) {
-        let protocol = &mut self.state.lock().protocol;
+        let protocol = &mut self.state().protocol;
         if let ProtocolFault::LoseReadBacks(n) = fault {
             protocol.lose_read_backs = n;
         } else {
@@ -473,26 +510,44 @@ impl MockTypesRegistry {
 
     /// Race the next registration with another publisher's create/update.
     pub fn race_next_submit(&self, gts_id: &str, content: serde_json::Value) {
-        self.state.lock().races.push((gts_id.to_owned(), content));
+        self.state().races.push((gts_id.to_owned(), content));
     }
 
     /// How many calls of `call` were made, counted on entry: failed and cancelled ones included.
     #[must_use]
     pub fn calls(&self, call: Call) -> u32 {
-        self.state.lock().calls.get(&call).copied().unwrap_or(0)
+        self.state().calls.get(&call).copied().unwrap_or(0)
+    }
+
+    /// Request-plane contexts passed to `call`, cloned on entry in call order, including failed
+    /// and cancelled calls. Platform calls contribute no context; write methods return an empty
+    /// vector.
+    #[must_use]
+    pub fn caller_contexts(&self, call: Call) -> Vec<SecurityContext> {
+        self.state()
+            .caller_contexts
+            .get(&call)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Platform-plane calls of `call`, counted on entry, including failed and cancelled calls.
+    /// [`Self::calls`] counts both planes together.
+    #[must_use]
+    pub fn platform_calls(&self, call: Call) -> u32 {
+        self.state().platform_calls.get(&call).copied().unwrap_or(0)
     }
 
     /// Every key batch reads asked for, in order.
     #[must_use]
     pub fn reads(&self) -> Vec<EntityKey> {
-        self.state.lock().reads.clone()
+        self.state().reads.clone()
     }
 
     /// Every item of every registration submitted, in order: [`Self::submissions`] flattened.
     #[must_use]
     pub fn registered(&self) -> Vec<RegisterItem> {
-        self.state
-            .lock()
+        self.state()
             .submissions
             .iter()
             .flat_map(|(_, request)| request.items.iter().cloned())
@@ -502,14 +557,13 @@ impl MockTypesRegistry {
     /// Every registration that got past its delay, accepted, refused or replayed, in order.
     #[must_use]
     pub fn submissions(&self) -> Vec<(IdempotencyKey, RegisterEntitiesRequest)> {
-        self.state.lock().submissions.clone()
+        self.state().submissions.clone()
     }
 
     /// The stored content of `gts_id`, if active.
     #[must_use]
     pub fn content(&self, gts_id: &str) -> Option<serde_json::Value> {
-        self.state
-            .lock()
+        self.state()
             .entities
             .get(gts_id)
             .filter(|s| s.lifecycle == LifecycleStatus::Active)
@@ -521,29 +575,34 @@ impl MockTypesRegistry {
 
 impl MockTypesRegistry {
     /// Records the call, enforces strict mode, and applies the first admitting rule: its delay,
-    /// then its failure. The rule is chosen atomically, before any await.
-    async fn enter(&self, call: Call, keys: &[EntityKey]) -> Option<CanonicalError> {
+    /// then its failure. `caller` is present only for the request plane. Recording and rule
+    /// selection happen atomically, before any await.
+    async fn enter(
+        &self,
+        call: Call,
+        keys: &[EntityKey],
+        caller: Option<&SecurityContext>,
+    ) -> Option<CanonicalError> {
         let (delay, failure) = {
-            let mut guard = self.state.lock();
+            let mut guard = self.state();
             let state = &mut *guard;
             *state.calls.entry(call).or_default() += 1;
+            if let Some(caller) = caller {
+                state
+                    .caller_contexts
+                    .entry(call)
+                    .or_default()
+                    .push(caller.clone());
+            } else {
+                *state.platform_calls.entry(call).or_default() += 1;
+            }
             if call == Call::BatchGet {
                 state.reads.extend(keys.iter().cloned());
             }
-            if let Some(strict) = &state.strict {
-                assert!(
-                    strict.allowed.contains(&call),
-                    "MockTypesRegistry (strict): unexpected {call:?} call"
-                );
-                if call == Call::BatchGet {
-                    for key in keys {
-                        assert!(
-                            find(&state.entities, key).is_some()
-                                || strict.absent.iter().any(|a| same_entity(a, key)),
-                            "MockTypesRegistry (strict): unexpected read of {key}"
-                        );
-                    }
-                }
+            if let Some(violation) = state.strict_violation(call, keys) {
+                // Keep the recorded call inspectable after the expected panic.
+                drop(guard);
+                panic!("MockTypesRegistry (strict): {violation}");
             }
             let mut chosen = None;
             for (fault, seen) in &mut state.rules {
@@ -570,7 +629,7 @@ impl MockTypesRegistry {
         candidates: Vec<Candidate>,
         dry_run: bool,
     ) -> Result<Uuid, CanonicalError> {
-        let mut state = self.state.lock();
+        let mut state = self.state();
         if let Some((known, operation_id)) = state.keys.get(key.as_str()) {
             return if *known == fingerprint {
                 Ok(*operation_id)
@@ -601,7 +660,7 @@ impl MockTypesRegistry {
 
     fn read_back(&self, operation_id: Uuid) -> Result<Operation, CanonicalError> {
         {
-            let protocol = &mut self.state.lock().protocol;
+            let protocol = &mut self.state().protocol;
             if protocol.lose_read_backs > 0 {
                 protocol.lose_read_backs -= 1;
                 return Err(OperationResource::aborted("lost read back")
@@ -615,7 +674,7 @@ impl MockTypesRegistry {
 
     /// The operation as a read sees it; a poll counts toward completion.
     fn operation(&self, operation_id: Uuid, poll: bool) -> Result<Operation, CanonicalError> {
-        let mut guard = self.state.lock();
+        let mut guard = self.state();
         let State {
             entities,
             operations,
@@ -641,11 +700,7 @@ impl MockTypesRegistry {
                 resolver.invalidate();
                 entities
             };
-            let outcomes = op
-                .candidates
-                .iter()
-                .map(|c| decide(entities, admission, c))
-                .collect();
+            let outcomes = admission::decide_batch(entities, admission, &op.candidates);
             op.outcomes = Some(outcomes);
         }
         let mut operation = render(
@@ -694,9 +749,11 @@ fn decide(
     entities: &mut BTreeMap<String, Stored>,
     admission: &Admission,
     candidate: &Candidate,
-) -> Decided {
-    let failed =
-        |reason: Reason, message: &str| Decided::Failed(AdmissionFailure::new(reason, message));
+    readiness: admission::Readiness<'_>,
+) -> Option<Decided> {
+    let failed = |reason: Reason, message: &str| {
+        Some(Decided::Failed(AdmissionFailure::new(reason, message)))
+    };
     match candidate {
         Candidate::Register {
             gts_id,
@@ -713,13 +770,13 @@ fn decide(
                         .is_some_and(|s| s.lifecycle == LifecycleStatus::Active)
             });
             if let Some((_, dependency)) = missing {
-                return Decided::Failed(
+                return Some(Decided::Failed(
                     AdmissionFailure::new(
                         Reason::DependencyNotFound,
                         "a dependency is not registered",
                     )
                     .with_context(context::DEPENDENCY_ID, dependency),
-                );
+                ));
             }
             // A tombstone stays present: it is never recreated, and a revision of it is refused.
             let current = entities.get(gts_id.id());
@@ -733,9 +790,27 @@ fn decide(
                 }
                 (None, Some(_)) => failed(Reason::PreconditionFailed, "nothing to update"),
                 (Some(s), Some(_)) if s.content == *content => {
-                    Decided::Unchanged(s.resource_version)
+                    Some(Decided::Unchanged(s.resource_version))
                 }
                 (current, _) => {
+                    if gts_id.is_type() {
+                        match readiness {
+                            admission::Readiness::Waiting => return None,
+                            admission::Readiness::Failed(dependency) => {
+                                return Some(Decided::Failed(
+                                    AdmissionFailure::new(
+                                        Reason::BlockedByDependency,
+                                        "a selected schema prerequisite was refused",
+                                    )
+                                    .with_context(context::DEPENDENCY_ID, dependency),
+                                ));
+                            }
+                            admission::Readiness::Ready => {}
+                        }
+                        if let Err(error) = admission::validate_schema(entities, gts_id, content) {
+                            return failed(Reason::InvalidSchema, &error.to_string());
+                        }
+                    }
                     let version = current.map_or(1, |s| s.resource_version + 1);
                     entities.insert(
                         gts_id.id().to_owned(),
@@ -746,7 +821,7 @@ fn decide(
                             frozen: None,
                         },
                     );
-                    Decided::Succeeded(version)
+                    Some(Decided::Succeeded(version))
                 }
             }
         }
@@ -771,7 +846,7 @@ fn decide(
             stored.lifecycle = LifecycleStatus::Deleted;
             stored.resource_version += 1;
             stored.frozen = frozen;
-            Decided::Succeeded(stored.resource_version)
+            Some(Decided::Succeeded(stored.resource_version))
         }
     }
 }
@@ -938,6 +1013,7 @@ fn snapshot(
         gts_uuid,
         kind,
         lifecycle_status: stored.lifecycle,
+        ownership: crate::models::Ownership::Global,
         origin: has(EntityField::Origin).then_some(Origin::Managed {
             resource_version: stored.resource_version,
             created_at: OffsetDateTime::UNIX_EPOCH,
@@ -958,20 +1034,16 @@ fn snapshot(
     })
 }
 
-/// Bind the token to the projection and resolved documents, including parent changes.
-fn validator(
-    stored: &Stored,
-    fields: &FieldSelection,
-    resolution: Option<&Resolution>,
-) -> Validator {
+/// Bind the token to the entity's state: its revision and resolved documents, including
+/// parent changes. Like the registry's, it is the same under every projection and
+/// carries no identity.
+fn validator(stored: &Stored, resolution: Option<&Resolution>) -> Validator {
     let resolution = resolution.map(|r| {
         let mut hasher = DefaultHasher::new();
         hasher.write(format!("{r:?}").as_bytes());
         hasher.finish()
     });
-    Validator::from_bytes(
-        format!("v{}:{fields:?}:{resolution:?}", stored.resource_version).into_bytes(),
-    )
+    Validator::from_bytes(format!("v{}:{resolution:?}", stored.resource_version).into_bytes())
 }
 
 /// Bind cursors to filters and projection, allowing page-size changes.
@@ -1010,17 +1082,18 @@ impl MockTypesRegistry {
     /// The batch read both contracts serve.
     async fn read_batch(
         &self,
+        caller: Option<&SecurityContext>,
         request: BatchGetEntitiesRequest,
     ) -> Result<BatchGetEntitiesResponse, CanonicalError> {
         let keys: Vec<EntityKey> = request.items.iter().map(|i| i.key.clone()).collect();
-        if let Some(error) = self.enter(Call::BatchGet, &keys).await {
+        if let Some(error) = self.enter(Call::BatchGet, &keys, caller).await {
             return Err(error);
         }
         if request.items.is_empty() || request.items.len() > crate::models::MAX_BATCH_GET_KEYS {
             return Err(items_violation("batch read out of range"));
         }
         let fields = request.projection.normalized();
-        let mut guard = self.state.lock();
+        let mut guard = self.state();
         let state = &mut *guard;
         if state.protocol.has(ProtocolFault::DropAnswers) {
             return Ok(BatchGetEntitiesResponse(HashMap::new()));
@@ -1038,8 +1111,8 @@ impl MockTypesRegistry {
             let resolution = is_type(&id)
                 .then(|| resolve_and_freeze(&mut state.resolver, &mut state.entities, &id));
             let stored = state.entities.get(&id).expect("found above");
-            let etag = validator(stored, &fields, resolution.as_ref());
-            let lookup = if item.if_none_match.as_ref() == Some(&etag) {
+            let etag = validator(stored, resolution.as_ref());
+            let lookup = if item.if_none_match_for(&request.projection) == Some(&etag) {
                 EntityLookup::Unchanged { etag }
             } else {
                 let mut snapshot = snapshot(&id, stored, &fields, resolution.as_ref())?;
@@ -1062,12 +1135,42 @@ impl MockTypesRegistry {
         Ok(BatchGetEntitiesResponse(out))
     }
 
+    /// The batch resolution both contracts serve: the stored pair of every distinct key,
+    /// Active or deleted, with no resolution, document or validator.
+    async fn resolve_batch(
+        &self,
+        caller: Option<&SecurityContext>,
+        keys: Vec<EntityKey>,
+    ) -> Result<HashMap<EntityKey, Option<EntityIdentity>>, CanonicalError> {
+        if let Some(error) = self.enter(Call::BatchResolve, &keys, caller).await {
+            return Err(error);
+        }
+        if keys.is_empty() || keys.len() > crate::models::MAX_BATCH_GET_KEYS {
+            return Err(items_violation("batch resolution out of range"));
+        }
+        let state = self.state();
+        if state.protocol.has(ProtocolFault::DropAnswers) {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::with_capacity(keys.len());
+        for key in keys {
+            let identity = find(&state.entities, &key).map(|(id, _)| {
+                let gts_id = gts::GtsId::try_new(id).expect("a stored identifier is valid");
+                let gts_uuid = gts_id.to_uuid();
+                EntityIdentity { gts_id, gts_uuid }
+            });
+            out.entry(key).or_insert(identity);
+        }
+        Ok(out)
+    }
+
     /// The discovery page both contracts serve.
     async fn read_page(
         &self,
+        caller: Option<&SecurityContext>,
         query: ListEntitiesRequest,
     ) -> Result<ListEntitiesResponse, CanonicalError> {
-        if let Some(error) = self.enter(Call::List, &[]).await {
+        if let Some(error) = self.enter(Call::List, &[], caller).await {
             return Err(error);
         }
         let fields = query.projection.normalized();
@@ -1095,7 +1198,7 @@ impl MockTypesRegistry {
                 _ => return Err(cursor_not_usable()),
             },
         };
-        let mut guard = self.state.lock();
+        let mut guard = self.state();
         let state = &mut *guard;
         let matching: Vec<String> = state
             .entities
@@ -1150,7 +1253,15 @@ impl PlatformTypesRegistryApi for MockTypesRegistry {
         _ctx: &PlatformSecurityContext,
         request: BatchGetEntitiesRequest,
     ) -> Result<BatchGetEntitiesResponse, CanonicalError> {
-        self.read_batch(request).await
+        self.read_batch(None, request).await
+    }
+
+    async fn batch_resolve_identities(
+        &self,
+        _ctx: &PlatformSecurityContext,
+        keys: Vec<EntityKey>,
+    ) -> Result<HashMap<EntityKey, Option<EntityIdentity>>, CanonicalError> {
+        self.resolve_batch(None, keys).await
     }
 
     async fn list_entities(
@@ -1158,7 +1269,7 @@ impl PlatformTypesRegistryApi for MockTypesRegistry {
         _ctx: &PlatformSecurityContext,
         request: ListEntitiesRequest,
     ) -> Result<ListEntitiesResponse, CanonicalError> {
-        self.read_page(request).await
+        self.read_page(None, request).await
     }
 
     async fn register_entities(
@@ -1172,9 +1283,9 @@ impl PlatformTypesRegistryApi for MockTypesRegistry {
             .iter()
             .map(|i| EntityKey::GtsId(i.gts_id.clone()))
             .collect();
-        let failure = self.enter(Call::Register, &keys).await;
+        let failure = self.enter(Call::Register, &keys, None).await;
         {
-            let mut state = self.state.lock();
+            let mut state = self.state();
             state.submissions.push((key.clone(), request.clone()));
             if let Some(error) = failure {
                 return Err(error);
@@ -1245,7 +1356,7 @@ impl PlatformTypesRegistryApi for MockTypesRegistry {
         request: DeleteEntitiesRequest,
     ) -> Result<DeletionOperation, CanonicalError> {
         let keys: Vec<EntityKey> = request.items.iter().map(|i| i.key.clone()).collect();
-        if let Some(error) = self.enter(Call::Delete, &keys).await {
+        if let Some(error) = self.enter(Call::Delete, &keys, None).await {
             return Err(error);
         }
         if request.items.is_empty() {
@@ -1288,7 +1399,7 @@ impl PlatformTypesRegistryApi for MockTypesRegistry {
         _ctx: &PlatformSecurityContext,
         operation_id: Uuid,
     ) -> Result<Operation, CanonicalError> {
-        if let Some(error) = self.enter(Call::GetOperation, &[]).await {
+        if let Some(error) = self.enter(Call::GetOperation, &[], None).await {
             return Err(error);
         }
         self.operation(operation_id, true)
@@ -1300,18 +1411,26 @@ impl PlatformTypesRegistryApi for MockTypesRegistry {
 impl TypesRegistryApi for MockTypesRegistry {
     async fn batch_get_entities(
         &self,
-        _ctx: &SecurityContext,
+        ctx: &SecurityContext,
         request: BatchGetEntitiesRequest,
     ) -> Result<BatchGetEntitiesResponse, CanonicalError> {
-        self.read_batch(request).await
+        self.read_batch(Some(ctx), request).await
+    }
+
+    async fn batch_resolve_identities(
+        &self,
+        ctx: &SecurityContext,
+        keys: Vec<EntityKey>,
+    ) -> Result<HashMap<EntityKey, Option<EntityIdentity>>, CanonicalError> {
+        self.resolve_batch(Some(ctx), keys).await
     }
 
     async fn list_entities(
         &self,
-        _ctx: &SecurityContext,
+        ctx: &SecurityContext,
         request: ListEntitiesRequest,
     ) -> Result<ListEntitiesResponse, CanonicalError> {
-        self.read_page(request).await
+        self.read_page(Some(ctx), request).await
     }
 }
 

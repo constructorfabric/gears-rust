@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-authz-resolver"
-version = "0.3.2"
+version = "0.6.1"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -21,21 +21,25 @@ workspace = true
 # Trait boundaries of consumed SDKs are `CanonicalError` (ADR 0005).
 toolkit-canonical-errors = { workspace = true }
 # Local dependencies
-authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.6.2", path = "../authz-resolver-sdk", features = [
+authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.8.1", path = "../authz-resolver-sdk", features = [
     "rest-client",
     "rest-server",
 ] }
-types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.4.2", path = "../../types-registry/types-registry-sdk" }
-types-registry = { workspace = true }
+# Plugin discovery via `consumes`: local registry or resolving REST client.
+types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.7.1", path = "../../types-registry/types-registry-sdk", features = ["rest-client"] }
 
 # ToolKit dependencies
 toolkit = { workspace = true }
 toolkit-macros = { workspace = true }
 toolkit-contract = { workspace = true, features = ["runtime-client", "rest-server"] }
 toolkit-security = { workspace = true }
+toolkit-utils = { workspace = true, features = ["humantime-serde"] }
 
 # Async runtime
 async-trait = { workspace = true }
+# Bounds a cold plugin selection (`DISCOVERY_BUDGET`) and batch evaluation
+# (deadline, process-wide in-flight semaphore).
+tokio = { workspace = true, features = ["time", "sync"] }
 
 # Error handling and serialization
 anyhow = { workspace = true }
@@ -55,7 +59,11 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 # Async test harness + supporting types for the gear/local-client unit tests.
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tokio-util = { workspace = true }
 uuid = { workspace = true }
 toolkit-gts = { workspace = true }
+# The in-memory platform registry the selection tests run against.
+types-registry-sdk = { workspace = true, features = ["test-util"] }
+# Drives the mounted REST routes in gear tests.
+tower = { workspace = true, features = ["util"] }

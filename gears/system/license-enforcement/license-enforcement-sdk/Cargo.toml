@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-license-enforcement-sdk"
-version = "0.1.0"
+version = "0.3.4"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -51,5 +51,4 @@ secrecy = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros"] }
 time = { workspace = true, features = ["macros"] }

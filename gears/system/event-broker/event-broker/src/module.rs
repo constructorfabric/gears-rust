@@ -1,17 +1,11 @@
 //! `EventBrokerModule`: the `ModKit` gear that wires Ingest/Delivery/
-//! Dispatcher/Reaper per deployment mode (`DESIGN.md:2224`'s Deployment
-//! Modes table; `docs/ADR/0007-service-decomposition.md`).
+//! Dispatcher/Reaper per deployment mode (the Deployment Modes table of
+//! `DESIGN.md` "4.1 Deployment Modes"; `docs/ADR/0007-service-decomposition.md`).
 //!
-//! `init` resolves and stores the configured [`DeploymentMode`], whose
-//! `*_active()` predicates report which services/routes *should* exist for
-//! that mode. Dispatcher forwarding routes register when
-//! `dispatcher_active()` (`eb-dispatcher-routing`); ingest/delivery service
-//! construction happens in `register_rest()` against the real `Storage`
-//! (eb-single-process-implementation D2 risk mitigation - `InMemoryDomainRepo`
-//! is gone). `serve()` self-registers with `DirectoryService` in
-//! `cluster_ingest`/`cluster_delivery` mode (design.md D4/D5), starts the
-//! ingest outbox pipeline (design.md D5) whenever `ingest_active()`, and
-//! otherwise starts no background work.
+//! [`DeploymentMode`] determines the REST routes and workers. Embedded
+//! ingest and delivery cluster roles register with `DirectoryService`.
+//! A host that owns directory presence supplies
+//! [`ExternallyManagedDirectoryPresence`] before initialization.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
@@ -26,8 +20,14 @@ use event_broker_sdk::backend::{Provider, Role};
 use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
 use toolkit::client_hub::ClientHub;
-use toolkit::directory::{DirectoryClient, RegisterInstanceInfo, ServiceEndpoint};
-use toolkit::{DatabaseCapability, Gear, GearCtx, Healthcheck, RestApiCapability};
+use toolkit::directory::{
+    DirectoryClient, DirectoryNotFound, RegisterInstanceInfo, ServiceEndpoint,
+};
+use toolkit::runtime::PresenceManager;
+use toolkit::{
+    DatabaseCapability, Gear, GearCtx, Healthcheck, HealthcheckResult, HealthcheckStatus,
+    RestApiCapability,
+};
 use toolkit_db::outbox::{Outbox, Partitions};
 use uuid::Uuid;
 
@@ -78,7 +78,7 @@ const DIRECTORY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 /// set can never disagree with the mode it's derived from
 /// (`docs/ADR/0007-service-decomposition.md` D6).
 impl DeploymentMode {
-    /// `DESIGN.md:2224`'s Deployment Modes table, column by column.
+    /// The Deployment Modes table of `DESIGN.md` "4.1 Deployment Modes", column by column.
     #[must_use]
     pub fn ingest_active(self) -> bool {
         matches!(self, Self::Standalone | Self::ClusterIngest)
@@ -123,12 +123,22 @@ fn registry_to_build(
     deployment.zip(mode.backend_role())
 }
 
-#[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
+/// Signals that the process host owns the broker's directory presence lifecycle.
+///
+/// The host registers this marker locally in the client hub before gear initialization.
+#[derive(Debug)]
+pub struct ExternallyManagedDirectoryPresence;
+
+#[toolkit::consumes(contract = [
+    authz_resolver_sdk::AuthZResolverApi(from = "authz-resolver"),
+    types_registry_sdk::PlatformTypesRegistryApi(from = "types-registry"),
+])]
 #[toolkit::gear(
     name = "event-broker",
-    deps = [cluster, types_registry],
+    deps = [],
     capabilities = [db, rest, stateful],
-    lifecycle(entry = "serve", stop_timeout = "30s")
+    lifecycle(entry = "serve", stop_timeout = "30s"),
+    gts_publication(crates = [event_broker_sdk]),
 )]
 #[derive(Default)]
 pub struct EventBrokerModule {
@@ -148,9 +158,9 @@ pub struct EventBrokerModule {
     /// this itself) and read by `register_rest()`. The actual
     /// cache-table population (`infra::specification::bulk_load`, a free
     /// function - not a method on this trait, since it never touches the
-    /// object itself, only the `TypesRegistryClient`/`db` `init()` also has
-    /// in hand) happens later, from `serve()` - see that method's own doc
-    /// comment for why.
+    /// object itself, only the `PlatformTypesRegistryApi` client and `db`)
+    /// happens later, from `serve()` - see the comment at the start of
+    /// `start_workers` for why.
     spec_manager: OnceLock<Arc<dyn crate::domain::specification::SpecificationManager>>,
     /// The partition caches this instance serves from. Built in `init()` because
     /// two callers need the *same* one: `register_rest()` hands it to the
@@ -188,9 +198,7 @@ pub struct EventBrokerModule {
 impl Gear for EventBrokerModule {
     async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
         let cfg: EventBrokerConfig = ctx.config()?;
-        // Checked before anything is wired, so a configuration that breaks a
-        // startup rule fails at startup rather than after half the gear is
-        // built (feature 0005 §2.4).
+        // Check deployment rules before wiring any services (feature 0005 §2.4).
         let deployment = crate::config::checks::check(&cfg, cfg.mode)?;
         self.config
             .set(cfg.clone())
@@ -201,10 +209,8 @@ impl Gear for EventBrokerModule {
         self.client_hub
             .set(ctx.client_hub())
             .map_err(|_| anyhow::anyhow!("{} module already initialized", Self::MODULE_NAME))?;
-        if matches!(
-            cfg.mode,
-            DeploymentMode::ClusterIngest | DeploymentMode::ClusterDelivery
-        ) {
+        if self.embedded_directory_role(cfg.mode).is_some() {
+            // Reject an unroutable embedded endpoint before any workers start.
             let bound_addr: SocketAddr =
                 cfg.registration.listen_addr.parse().with_context(|| {
                     format!(
@@ -212,10 +218,6 @@ impl Gear for EventBrokerModule {
                         cfg.registration.listen_addr
                     )
                 })?;
-            // Fail fast at startup rather than only once `serve()` actually
-            // registers (design.md D5) - the resolved address itself is
-            // discarded; `register_self()` recomputes it (a pure, cheap
-            // string operation, not worth caching across the two calls).
             ConfigAdvertiseAddress {
                 config: &cfg.registration,
             }
@@ -231,8 +233,6 @@ impl Gear for EventBrokerModule {
             .set(cfg.streaming)
             .map_err(|_| anyhow::anyhow!("{} module already initialized", Self::MODULE_NAME))?;
 
-        // Built here, not in `register_rest()` or `serve()`, because both of
-        // them need this exact instance - see the field comment.
         self.topics
             .set(crate::infra::wiring::build_topic_manager(&cfg.loader))
             .map_err(|_| anyhow::anyhow!("{} module already initialized", Self::MODULE_NAME))?;
@@ -259,15 +259,8 @@ impl Gear for EventBrokerModule {
             .set(Arc::clone(&db))
             .map_err(|_| anyhow::anyhow!("{} module already initialized", Self::MODULE_NAME))?;
 
-        // eb-single-process-implementation D1: the actual cache-table
-        // populate (`infra::specification::bulk_load`) happens later, in
-        // `serve()` - see that method's own doc comment for why. The
-        // manager is usable immediately either way: `get_topic`/etc. query
-        // the gear-database cache table directly on every call, so handing
-        // services this not-yet-loaded manager now is safe as long as the
-        // table is populated before any real request can reach them
-        // (guaranteed: REST traffic doesn't arrive until the start phase,
-        // `serve()`'s own phase, completes).
+        // The manager reads the cache table on each lookup. Initial population
+        // runs in `serve()`, when the types registry proxy is available.
         let spec_manager: Arc<dyn crate::domain::specification::SpecificationManager> = Arc::new(
             crate::infra::specification::TypesRegistrySpecificationManager::new(Arc::clone(&db)),
         );
@@ -275,18 +268,8 @@ impl Gear for EventBrokerModule {
             .set(Arc::clone(&spec_manager))
             .map_err(|_| anyhow::anyhow!("{} module already initialized", Self::MODULE_NAME))?;
 
-        // Each storage backend comes from a plugin, built through its provider
-        // the way the cluster gear builds a cache backend from a cache
-        // provider. The gear knows only the `backend::Backend` trait behind
-        // it, so each backend brings its own storage and its own retention.
-        //
-        // The storage each opens is its own. The database resolved above keeps
-        // ingest and delivery metadata - cursors, consumer groups, producers,
-        // the specification cache, topic bindings, the ingest outbox and its
-        // identity - and the event log is not among them.
-        //
-        // `cluster_dispatcher` reads and writes no event: it builds no backend,
-        // and its `backends` stay empty.
+        // Providers own event log storage and retention. The gear database
+        // holds ingest and delivery metadata.
         if let Some((deployment, role)) = registry_to_build(deployment, cfg.mode) {
             self.outbox_partitions
                 .set(deployment.outbox_partitions)
@@ -306,17 +289,8 @@ impl Gear for EventBrokerModule {
                 .map_err(|_| anyhow::anyhow!("{} module already initialized", Self::MODULE_NAME))?;
         }
 
-        // eb-single-process-implementation D2 risk mitigation: the real
-        // `Storage`, wired against the same `db` and `spec_manager`. Its
-        // `ClusterCacheV1` (backing the routing markers)
-        // is deliberately NOT resolved here - `ClusterGear` only registers
-        // its backends into the `ClientHub` during the platform's *start*
-        // phase, which runs after every gear's `init()`
-        // (`host_runtime.rs`'s phase order). `serve()` resolves and wires it
-        // in once that phase has begun (`Storage::set_cache`'s own doc
-        // comment has the full story - found by actually booting the
-        // standalone binary, since every test wires the cluster cache
-        // directly, bypassing this ordering constraint entirely).
+        // `serve()` attaches the routing marker cache once cluster backends
+        // are available in the start phase.
         self.storage
             .set(Arc::new(Storage::new(
                 db,
@@ -356,8 +330,9 @@ impl RestApiCapability for EventBrokerModule {
     /// (`infra::wiring::build_handler_state`, over the same real `Storage`
     /// both construct their services against).
     ///
-    /// Resolves `EventBrokerCluster` once and attaches it (plus a shared
-    /// upstream client) via `Extension` after registration, matching the
+    /// Attaches the `HandlerState` (and, where the dispatcher runs, the
+    /// `DispatcherState` with its shared upstream client) via `Extension` after
+    /// registration, matching the
     /// "attach service once after all routes are registered" convention
     /// (`docs/toolkit_unified_system/04_rest_operation_builder.md`).
     fn register_rest(
@@ -430,6 +405,14 @@ impl RestApiCapability for EventBrokerModule {
             // `Duration` arg exists only so a test harness can run it faster.
             let heartbeat =
                 std::time::Duration::from_secs(u64::from(streaming.heartbeat_interval_secs));
+            // The configured ceiling a `Prefer: wait=N` publish is clamped to.
+            let sync_wait_max = std::time::Duration::from_secs(u64::from(
+                self.config
+                    .get()
+                    .ok_or_else(|| anyhow::anyhow!("init must run before register_rest()"))?
+                    .publish
+                    .max_wait_secs,
+            ));
             let state = crate::infra::wiring::build_handler_state(
                 storage,
                 PolicyEnforcer::new(authz),
@@ -440,11 +423,14 @@ impl RestApiCapability for EventBrokerModule {
                 // Process-local: a group is owned by one delivery instance, so
                 // stream exclusion needs no storage and no coordination.
                 Arc::new(crate::domain::streaming::lease::InProcessStreamLeases::new()),
+                Arc::new(crate::domain::streaming::scope_memo::ScopeMemo::new()),
+                Arc::new(crate::domain::streaming::scope::TenantSetInterner::new()),
                 batch,
                 self.outbox_partitions
                     .get()
                     .copied()
                     .ok_or_else(|| anyhow::anyhow!("init must run before register_rest()"))?,
+                sync_wait_max,
                 streaming,
                 heartbeat,
             );
@@ -472,22 +458,12 @@ impl RestApiCapability for EventBrokerModule {
         Ok(router.layer(Extension(state)))
     }
 
-    /// Holds `/readyz` at `503` until `serve()` has wired the handles this
-    /// instance's roles need.
+    /// Keeps `/readyz` at `503` until the role's storage is wired and the
+    /// cluster requirements are satisfied.
     ///
-    /// Without it the platform advertises the pod the instant the start phase
-    /// *spawns* `serve()`, while `start_workers` is still resolving the
-    /// cluster cache and starting the outbox - so a publish can land on a pod
-    /// that reports itself ready and get a `503` from the storage facade.
-    ///
-    /// Captures the `Storage` rather than the handles themselves: it is
-    /// collected in the REST phase, a phase before either exists, and reads
-    /// them through `Storage`'s own `OnceLock`s at check time.
-    ///
-    /// Returning `None` would opt the gear out of readiness altogether, so the
-    /// unreachable no-`init` arm still yields a verdict - `Starting`, the
-    /// fail-safe direction - rather than reporting a pod with no storage ready.
-    fn healthcheck(&self, _ctx: &GearCtx) -> Option<Arc<dyn Healthcheck>> {
+    /// REST collects this check before `serve()` installs the role's
+    /// handles. Holding `Storage` lets each probe see the current wiring.
+    fn healthcheck(&self, ctx: &GearCtx) -> Option<Arc<dyn Healthcheck>> {
         let (Some(storage), Some(mode)) = (self.storage.get(), self.mode.get()) else {
             tracing::error!(
                 module = Self::MODULE_NAME,
@@ -495,10 +471,30 @@ impl RestApiCapability for EventBrokerModule {
             );
             return Some(Arc::new(NotInitialised));
         };
-        Some(Arc::new(EventBrokerReadiness::new(
-            Arc::clone(storage),
-            *mode,
-        )))
+        Some(Arc::new(EventBrokerModuleReadiness {
+            storage: EventBrokerReadiness::new(Arc::clone(storage), *mode),
+            cluster: cluster_sdk::cluster_readiness(ctx.client_hub()),
+        }))
+    }
+}
+
+struct EventBrokerModuleReadiness {
+    storage: EventBrokerReadiness,
+    cluster: Arc<dyn Healthcheck>,
+}
+
+#[async_trait]
+impl Healthcheck for EventBrokerModuleReadiness {
+    fn name(&self) -> &'static str {
+        self.storage.name()
+    }
+
+    async fn check(&self) -> HealthcheckResult {
+        let storage = self.storage.check().await;
+        if storage.status == HealthcheckStatus::Unhealthy {
+            return storage;
+        }
+        self.cluster.check().await
     }
 }
 
@@ -521,24 +517,15 @@ impl Healthcheck for NotInitialised {
 impl EventBrokerModule {
     /// Background lifecycle entry point (`lifecycle(entry = "serve")`).
     ///
-    /// Every background task this gear runs - specification refresh, the ingest
-    /// outbox pipeline, the delivery loader, and directory presence -
-    /// is one supervised worker in a single [`Supervisor`], keyed on a child of
-    /// the lifecycle token. `start_workers` registers exactly the workers the
-    /// [`DeploymentMode`] calls for; `supervise` then blocks until the first
-    /// worker returns for any reason (a clean cancel, an error, or a panic),
-    /// cancels the child token to bring the rest down, drains them, and returns
-    /// the first non-success outcome. So cancellation or any worker's fatal exit
-    /// tears the whole set down together, and no partially-started set is ever
-    /// leaked: if a `start_*` fails midway, `shutdown` cancels and drains
-    /// whatever already started.
+    /// One [`Supervisor`] owns the role's workers. It cancels and drains them
+    /// together after a worker exits or startup fails. The child token keeps
+    /// worker shutdown independent of the host lifecycle token.
     ///
-    /// Directory presence is just another worker: in `cluster_ingest`/
-    /// `cluster_delivery` it registers with `DirectoryService` (register-on-start
-    /// awaited so a failure is fatal), heartbeats until cancelled, and
-    /// deregisters on shutdown (`DirectoryClient` has no TTL-lease semantics);
-    /// in `standalone`/`cluster_dispatcher` it is a bare cancel-gate that keeps
-    /// the set non-empty so `serve()` blocks until cancellation.
+    /// Embedded ingest and delivery cluster roles register before supervision
+    /// starts, renew their registrations until cancellation, and deregister on shutdown.
+    /// A registration failure drains the workers already started. In other
+    /// cases a cancel gate keeps the set non-empty, including a dispatcher
+    /// with no other workers.
     pub(crate) async fn serve(&self, cancel: CancellationToken) -> anyhow::Result<()> {
         let mode = *self
             .mode
@@ -573,10 +560,9 @@ impl EventBrokerModule {
         mode: DeploymentMode,
     ) -> anyhow::Result<()> {
         // Must happen before anything else, and only where the ingest role runs.
-        // `types-registry` commits `entities:`-seeded instances from its
-        // configuration-mode storage to queryable storage during the platform's
-        // `post_init`, which runs after every gear's `init()` but before
-        // `serve()`, so a load in `init()` would always see zero of them.
+        // The platform API may be a remote proxy, which the proxy-wiring phase
+        // registers only after every gear's `init()`, so the load runs here
+        // rather than in `init()`.
         //
         // Exactly one role writes this state and the others re-read it: a
         // delivery instance reads what ingest resolved out of the shared
@@ -592,13 +578,9 @@ impl EventBrokerModule {
             }
         }
 
-        // Must happen before anything else that follows: `cluster`'s own
-        // `start()` (which actually registers its backends into the
-        // `ClientHub`) is guaranteed to have already run by the time
-        // `serve()` is invoked (topo-sorted dependency order within the
-        // platform's start phase - `EventBrokerModule`'s `deps = [cluster,
-        // ...]`), but nothing before `serve()` is. See `Storage::set_cache`'s
-        // doc comment.
+        // Resolves the cluster cache and wires it into `Storage`. Deferred to
+        // `serve()`, and does not block on the cluster being up - see
+        // `wire_cluster_cache` and `Storage::set_cache`.
         self.wire_cluster_cache().await?;
 
         if mode.ingest_active() {
@@ -612,43 +594,57 @@ impl EventBrokerModule {
             self.start_subscription_sweeper(sup)?;
         }
 
-        // Registered last, so the instance advertises itself only once its
+        // Embedded presence starts last so peers see the endpoint once its
         // workers are up.
         self.start_directory_presence(sup, mode).await
     }
 
-    /// Registers directory presence as one supervised worker.
+    fn embedded_directory_role(&self, mode: DeploymentMode) -> Option<&'static str> {
+        let role = match mode {
+            DeploymentMode::ClusterIngest => "event-broker-ingest",
+            DeploymentMode::ClusterDelivery => "event-broker-delivery",
+            DeploymentMode::Standalone | DeploymentMode::ClusterDispatcher => return None,
+        };
+        if self.client_hub.get().is_some_and(|hub| {
+            hub.try_get_local::<ExternallyManagedDirectoryPresence>()
+                .is_some()
+        }) {
+            return None;
+        }
+        Some(role)
+    }
+
+    /// Keeps one supervised worker alive until cancellation.
     ///
-    /// In `cluster_ingest`/`cluster_delivery` it registers with
-    /// `DirectoryService` (register-on-start awaited, so a failure is fatal and
-    /// tears down the workers that already started), heartbeats until the child
-    /// token fires, and deregisters on shutdown. In `standalone`/
-    /// `cluster_dispatcher` there is no directory, so the worker is a bare
-    /// cancel-gate: it keeps the set non-empty - a dispatcher has no other
-    /// workers - so `serve()` blocks until cancellation instead of returning
-    /// against an empty set.
+    /// The cancel gate keeps the dispatcher running even when its worker set
+    /// is otherwise empty. Host-managed roles use the same gate.
     async fn start_directory_presence(
         &self,
         sup: &mut Supervisor,
         mode: DeploymentMode,
     ) -> anyhow::Result<()> {
-        let gear_name = match mode {
-            DeploymentMode::ClusterIngest => "event-broker-ingest",
-            DeploymentMode::ClusterDelivery => "event-broker-delivery",
-            DeploymentMode::Standalone | DeploymentMode::ClusterDispatcher => {
-                let token = sup.cancel().clone();
-                sup.spawn("cancel-gate", async move {
-                    token.cancelled().await;
-                    Ok(())
-                });
-                return Ok(());
-            }
+        let Some(gear_name) = self.embedded_directory_role(mode) else {
+            let token = sup.cancel().clone();
+            sup.spawn("cancel-gate", async move {
+                token.cancelled().await;
+                Ok(())
+            });
+            return Ok(());
         };
 
-        let (directory, info) = self.register_self(gear_name).await?;
+        let (directory, presence, info) = self.register_self(gear_name).await?;
         let token = sup.cancel().clone();
         sup.spawn("directory-presence", async move {
-            presence_loop(&directory, &info, &token).await;
+            match presence {
+                // The presence manager owns renewal; here we just wait for
+                // shutdown, stop its renewal of this record, then deregister.
+                Some(pm) => {
+                    token.cancelled().await;
+                    pm.untrack(&info.gear, &info.instance_id);
+                }
+                // No manager (standalone OoP): run the local heartbeat loop.
+                None => presence_loop(&directory, &info, &token).await,
+            }
             if let Err(e) = directory
                 .deregister_instance(&info.gear, &info.instance_id)
                 .await
@@ -710,7 +706,7 @@ impl EventBrokerModule {
             .client_hub
             .get()
             .ok_or_else(|| anyhow::anyhow!("init must run before serve()"))?
-            .get::<dyn types_registry_sdk::TypesRegistryClient>()?;
+            .get::<dyn types_registry_sdk::PlatformTypesRegistryApi>()?;
 
         let spec_manager = self
             .spec_manager
@@ -927,7 +923,11 @@ impl EventBrokerModule {
     async fn register_self(
         &self,
         gear_name: &str,
-    ) -> anyhow::Result<(Arc<dyn DirectoryClient>, RegisterInstanceInfo)> {
+    ) -> anyhow::Result<(
+        Arc<dyn DirectoryClient>,
+        Option<Arc<PresenceManager>>,
+        RegisterInstanceInfo,
+    )> {
         let hub = self
             .client_hub
             .get()
@@ -951,22 +951,34 @@ impl EventBrokerModule {
         let directory: Arc<dyn DirectoryClient> = hub.get::<dyn DirectoryClient>()?;
         let info = RegisterInstanceInfo::new(gear_name.to_owned(), Uuid::new_v4().to_string())
             .with_rest_endpoint(ServiceEndpoint::new(address));
-        directory.register_instance(info.clone()).await?;
+        // Register through the per-process presence manager when one is
+        // published (in-process host), so it owns this role record's lease
+        // renewal. Without one (e.g. standalone OoP), register
+        // directly and keep the local heartbeat loop below.
+        let presence = hub.get::<PresenceManager>().ok();
+        match &presence {
+            Some(pm) => pm.register(info.clone()).await?,
+            None => directory.register_instance(info.clone()).await?,
+        }
         tracing::info!(
             module = Self::MODULE_NAME,
             gear = gear_name,
             instance_id = %info.instance_id,
             "registered with DirectoryService"
         );
-        Ok((directory, info))
+        Ok((directory, presence, info))
     }
 }
 
 /// Sends a heartbeat every [`DIRECTORY_HEARTBEAT_INTERVAL`] until `cancel`
-/// fires. Unlike `toolkit::runtime`'s own (private) `presence_loop`, this
-/// doesn't self-heal by re-registering on heartbeat failure - a simplification
-/// acceptable for this gear's intra-role registration, revisit if
-/// `DirectoryService` restarts turn out to be disruptive in practice.
+/// fires, re-registering if the directory reports the record missing.
+///
+/// Under the lease model an unknown instance answers `NOT_FOUND`, so a
+/// `DirectoryService` restart (or an eviction) must be met with a
+/// re-registration — otherwise this standalone role would stay missing until
+/// the process restarts (#5872). This mirrors the self-heal that
+/// `toolkit::runtime`'s `PresenceManager` performs for co-hosted registrars; the
+/// standalone role gets the same recovery without needing a full manager.
 ///
 /// A free function, not a method, because the directory-presence worker owns
 /// `directory`/`info` and runs on the `'static` `JoinSet` - it borrows nothing
@@ -983,17 +995,58 @@ async fn presence_loop(
     loop {
         tokio::select! {
             () = cancel.cancelled() => return,
-            _ = heartbeat.tick() => {
-                if let Err(e) = directory.send_heartbeat(&info.gear, &info.instance_id).await {
-                    tracing::warn!(
-                        module = EventBrokerModule::MODULE_NAME,
-                        gear = %info.gear,
-                        error = %e,
-                        "heartbeat failed"
-                    );
-                }
-            }
+            _ = heartbeat.tick() => heartbeat_or_reregister(directory, info).await,
         }
+    }
+}
+
+/// One presence beat: renew the lease, re-registering if the directory has
+/// forgotten the record. An unknown instance answers `NOT_FOUND` under the
+/// lease model, so a `DirectoryService` restart (or eviction) is recovered in
+/// the next beat rather than leaving the role missing until the process
+/// restarts (#5872).
+async fn heartbeat_or_reregister(
+    directory: &Arc<dyn DirectoryClient>,
+    info: &RegisterInstanceInfo,
+) {
+    let Err(e) = directory
+        .send_heartbeat(&info.gear, &info.instance_id)
+        .await
+    else {
+        return;
+    };
+    // Only a forgotten record (`NOT_FOUND`) is recoverable here; any other
+    // failure is transient and retried on the next beat.
+    if e.downcast_ref::<DirectoryNotFound>().is_some() {
+        reregister_after_not_found(directory, info).await;
+    } else {
+        tracing::warn!(
+            module = EventBrokerModule::MODULE_NAME,
+            gear = %info.gear,
+            error = %e,
+            "heartbeat failed"
+        );
+    }
+}
+
+/// Re-register a record the directory answered `NOT_FOUND` for, so the role
+/// becomes routable again after a directory restart or eviction.
+async fn reregister_after_not_found(
+    directory: &Arc<dyn DirectoryClient>,
+    info: &RegisterInstanceInfo,
+) {
+    match directory.register_instance(info.clone()).await {
+        Ok(()) => tracing::info!(
+            module = EventBrokerModule::MODULE_NAME,
+            gear = %info.gear,
+            "re-registered after the directory reported the record missing"
+        ),
+        Err(e) => tracing::warn!(
+            module = EventBrokerModule::MODULE_NAME,
+            gear = %info.gear,
+            error = %e,
+            "re-registration after NOT_FOUND failed; will retry next beat"
+        ),
     }
 }
 

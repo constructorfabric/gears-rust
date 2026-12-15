@@ -11,7 +11,7 @@ Upstream auth references a secret not accessible to the calling tenant:
     "config": {
       "header": "Authorization",
       "prefix": "Bearer ",
-      "secret_ref": "cred://partner-only/secret"
+      "secret_ref": "cred://partner-only-secret"
     }
   }
 }
@@ -23,10 +23,46 @@ Expected:
 - `401 Unauthorized`
 - `Content-Type: application/problem+json`
 - `X-OAGW-Error-Source: gateway`
+- `type` = `...unauthenticated...`, `context.reason` = `AUTH_CREDENTIAL_NOT_FOUND`: a secret the tenant cannot read answers the same as a missing one (Scenario B).
 
 ## Scenario B: secret missing
 
-Use `secret_ref` that does not exist.
+Use a `secret_ref` (or OAuth2 `client_id_ref` / `client_secret_ref` / `private_key_ref`) that does not exist.
 
-Expected:
-- `500 Internal Server Error` with `type` = `...secret.not_found...`.
+Expected on create or update of the upstream:
+- `400 Bad Request` with `type` = `...failed_precondition...`, `context.resource_type` = `gts.cf.core.oagw.upstream.v1~`, and one violation: `type` = `STATE`, `subject` = the key (`auth.config.client_id_ref`). The response does not contain the reference.
+
+A reference the credential store refuses for another reason (for example access denied) is a `400` `...invalid_argument...` field violation on the key, reason `VALIDATION`; a store that is down or does not answer within 5 s is a `500`.
+
+The write-time check is best effort. If the secret is deleted after the write, expected at proxy time, for every auth plugin (API key and OAuth2 alike):
+
+```http
+HTTP/1.1 401 Unauthorized
+Content-Type: application/problem+json
+X-OAGW-Error-Source: gateway
+```
+
+```json
+{
+  "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.unauthenticated.v1~",
+  "title": "Unauthenticated",
+  "status": 401,
+  "detail": "Authentication required",
+  "instance": "/oagw/v1/proxy/<alias>/<path>",
+  "context": { "reason": "AUTH_CREDENTIAL_NOT_FOUND" },
+  "trace_id": "<trace id>"
+}
+```
+
+- The upstream receives nothing.
+- The SDK gets `AuthFailed` with `FailureReason::CredentialNotFound`.
+- The response names neither the auth config key nor the reference. The server log names the auth config key (`auth.config.secret_ref`, `auth.config.client_id_ref`, `auth.config.client_secret_ref` or `auth.config.private_key_ref`) and never the reference, nor the credential store's own error text, which may quote it. The same holds when the credential store fails at proxy time. Log content is covered by Rust tests; E2E checks the response.
+
+## Scenario C: malformed reference
+
+Use a reference that is not a valid secret reference, for example `"secret_ref": "cred://not a ref"`. The `cred://` prefix is optional; the rest may only contain `[a-zA-Z0-9_-]`.
+
+Expected on create or update of the upstream, before the credential store is asked:
+- `400 Bad Request` with `type` = `...invalid_argument...` and one field violation: `field` = `auth.config.secret_ref` (the key), `reason` = `VALIDATION`, `description` = `auth.config.secret_ref: invalid credential reference: contains invalid characters; only [a-zA-Z0-9_-] are allowed`. The response does not contain the reference.
+
+`secret_ref`, `client_id_ref`, `client_secret_ref` and `private_key_ref` are checked whenever they are present, whatever the auth plugin: a noop upstream with a malformed `secret_ref` is refused too.

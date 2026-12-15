@@ -5,7 +5,8 @@
 //! A pod whose generation is older than the stored one writes nothing. A
 //! pod whose registry content hashes to the stored hash writes nothing (it
 //! claims its newer generation, if any). Otherwise one pod takes the lease,
-//! claiming its generation in the same statement, and reconciles; the others
+//! claiming its generation in the same statement, reads the registry again
+//! and reconciles that read; the others
 //! poll until the hash matches, a newer generation appears or the lease
 //! frees. The hash is recorded only after a clean run.
 
@@ -23,13 +24,14 @@ use uuid::Uuid;
 
 use super::RegistryProvisioner;
 use super::registry_reconcile::{
-    CALL_TIMEOUT, CallTimedOut, ProvisioningCounts, RunControl, bounded, log_counts,
-    reconcile_registry,
+    CALL_TIMEOUT, CallTimedOut, ProvisioningCounts, RunControl, bounded, instance_tenant,
+    log_counts, reconcile_registry,
 };
 use crate::domain::model::{
-    AuthConfig, BudgetConfig, BurstConfig, CorsConfig, CreateRouteRequest, CreateUpstreamRequest,
-    Endpoint, GrpcMatch, HeadersConfig, HttpMatch, MatchRules, PluginBinding, PluginsConfig,
-    RateLimitConfig, RequestHeaderRules, ResponseHeaderRules, Server, SustainedRate,
+    AuthConfig, BudgetConfig, BurstConfig, CircuitBreakerConfig, CorsConfig, CreateRouteRequest,
+    CreateUpstreamRequest, Endpoint, GrpcMatch, HeadersConfig, HttpMatch, MatchRules,
+    PluginBinding, PluginsConfig, RateLimitConfig, RequestHeaderRules, ResponseHeaderRules, Server,
+    SustainedRate,
 };
 use crate::domain::ports::OagwMetricsPort;
 use crate::domain::ports::metric_labels::provisioning_outcome;
@@ -50,37 +52,65 @@ use crate::domain::type_provisioning::{ProvisionedRoute, ProvisionedUpstream};
 /// its bits, enums by their variant names, and instances are sorted by
 /// `(tenant_id, id)`, so neither listing order nor `HashMap` order matters.
 /// SHA-256 comes from the toolkit-security facade and its selected backend.
+///
+/// An instance that names no tenant is hashed under the root tenant, as the
+/// reconcile writes it; without a resolved root that is an error.
 pub(crate) fn content_hash(
     upstreams: &[ProvisionedUpstream],
     routes: &[ProvisionedRoute],
-    root_tenant_id: Uuid,
-) -> String {
+    root_tenant_id: Option<Uuid>,
+) -> anyhow::Result<String> {
+    content_hash_of(env!("CARGO_PKG_VERSION"), upstreams, routes, root_tenant_id)
+}
+
+/// [`content_hash`] for OAGW version `version`.
+fn content_hash_of(
+    version: &str,
+    upstreams: &[ProvisionedUpstream],
+    routes: &[ProvisionedRoute],
+    root_tenant_id: Option<Uuid>,
+) -> anyhow::Result<String> {
     let mut e = Encoder(Sha256::new());
     e.str("oagw-registry-content-v1");
-    e.str(env!("CARGO_PKG_VERSION"));
+    e.str(version);
 
-    let key = |tenant: Option<Uuid>, id: Option<Uuid>| (tenant.unwrap_or(root_tenant_id), id);
-    let mut upstreams: Vec<&ProvisionedUpstream> = upstreams.iter().collect();
-    upstreams.sort_by_key(|u| key(u.tenant_id, u.request.id));
+    let mut upstreams = upstreams
+        .iter()
+        .map(|u| {
+            Ok((
+                instance_tenant(u.tenant_id, root_tenant_id)?,
+                u.request.id,
+                u,
+            ))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    upstreams.sort_by_key(|(tenant, id, _)| (*tenant, *id));
     e.len(upstreams.len());
-    for ProvisionedUpstream { tenant_id, request } in upstreams {
-        let (tenant, id) = key(*tenant_id, request.id);
+    for (tenant, id, u) in upstreams {
         e.uuid(tenant);
         e.opt(id.as_ref(), |e, id| e.uuid(*id));
-        e.upstream(request);
+        e.upstream(&u.request);
     }
-    let mut routes: Vec<&ProvisionedRoute> = routes.iter().collect();
-    routes.sort_by_key(|r| key(r.tenant_id, r.request.id));
+    let mut routes = routes
+        .iter()
+        .map(|r| {
+            Ok((
+                instance_tenant(r.tenant_id, root_tenant_id)?,
+                r.request.id,
+                r,
+            ))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    routes.sort_by_key(|(tenant, id, _)| (*tenant, *id));
     e.len(routes.len());
-    for ProvisionedRoute { tenant_id, request } in routes {
-        let (tenant, id) = key(*tenant_id, request.id);
+    for (tenant, id, r) in routes {
         e.uuid(tenant);
         e.opt(id.as_ref(), |e, id| e.uuid(*id));
-        e.route(request);
+        e.route(&r.request);
     }
 
     let digest = e.0.finalize();
-    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    Ok(digest.as_ref().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// The canonical encoder behind [`content_hash`].
@@ -165,6 +195,7 @@ impl Encoder {
             headers,
             plugins,
             rate_limit,
+            circuit_breaker,
             cors,
             tags,
             enabled,
@@ -181,6 +212,7 @@ impl Encoder {
         self.opt(headers.as_ref(), Self::headers);
         self.opt(plugins.as_ref(), Self::plugins);
         self.opt(rate_limit.as_ref(), Self::rate_limit);
+        self.opt(circuit_breaker.as_ref(), Self::circuit_breaker);
         self.opt(cors.as_ref(), Self::cors);
         self.strs(tags);
         self.bool(*enabled);
@@ -264,7 +296,8 @@ impl Encoder {
             strategy,
             cost,
             response_headers,
-            pool_owner_id: _, // set by the hierarchical merge, never by provisioning
+            shared_pool: _,    // set by the hierarchical merge, never by provisioning
+            limit_owner_id: _, // likewise
         } = r;
         self.variant(sharing);
         self.variant(algorithm);
@@ -287,6 +320,22 @@ impl Encoder {
         self.variant(strategy);
         self.u64(u64::from(*cost));
         self.bool(*response_headers);
+    }
+
+    fn circuit_breaker(&mut self, c: &CircuitBreakerConfig) {
+        let CircuitBreakerConfig {
+            sharing,
+            enabled,
+            failure_threshold,
+            timeout_seconds,
+            success_threshold,
+            owner_id: _, // set by the hierarchical merge, never by provisioning
+        } = c;
+        self.variant(sharing);
+        self.bool(*enabled);
+        self.u64(u64::from(*failure_threshold));
+        self.u64(u64::from(*timeout_seconds));
+        self.u64(u64::from(*success_threshold));
     }
 
     fn cors(&mut self, c: &CorsConfig) {
@@ -464,19 +513,94 @@ fn state_failed(what: &str, e: impl std::fmt::Display) -> anyhow::Error {
     anyhow::anyhow!("Failed to {what} the registry state: {e}")
 }
 
+/// The registry content one run reconciles: the instances and, when one
+/// names no tenant, the root tenant.
+#[domain_model]
+#[derive(Debug, Clone)]
+pub(crate) struct RegistryInputs {
+    /// The registry upstream instances.
+    pub(crate) upstreams: Vec<ProvisionedUpstream>,
+    /// The registry route instances.
+    pub(crate) routes: Vec<ProvisionedRoute>,
+    /// The root tenant, resolved only when an instance names no tenant.
+    pub(crate) root_tenant_id: Option<Uuid>,
+}
+
+impl RegistryInputs {
+    /// The [`content_hash`] of these inputs.
+    fn hash(&self) -> anyhow::Result<String> {
+        content_hash(&self.upstreams, &self.routes, self.root_tenant_id)
+    }
+}
+
+/// Reads the registry content. A gated run reads it twice: before the gate,
+/// to compare its hash with the stored one, and again once it holds the
+/// lease, so it never applies content read before another pod applied
+/// newer content.
+#[async_trait]
+pub(crate) trait InputSource: Send + Sync {
+    /// The registry content now. Reads only, so a dropped call leaves
+    /// nothing behind.
+    async fn load(&self) -> anyhow::Result<RegistryInputs>;
+}
+
+#[cfg(test)]
+impl RegistryInputs {
+    /// Fixed content, for a source that reads the same every time.
+    pub(crate) fn fixed(
+        upstreams: &[ProvisionedUpstream],
+        routes: &[ProvisionedRoute],
+        root_tenant_id: Option<Uuid>,
+    ) -> Self {
+        Self {
+            upstreams: upstreams.to_vec(),
+            routes: routes.to_vec(),
+            root_tenant_id,
+        }
+    }
+}
+
+/// Fixed content, read the same every time.
+#[cfg(test)]
+#[async_trait]
+impl InputSource for RegistryInputs {
+    async fn load(&self) -> anyhow::Result<RegistryInputs> {
+        Ok(self.clone())
+    }
+}
+
+/// Releases this pod's lease, best effort: the TTL frees it if this fails
+/// too.
+async fn release(gate: &Gate) {
+    match bounded(
+        "releasing the registry lease",
+        gate.state.finish(gate.owner, None),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => warn!(error = %e, "Failed to release the registry lease"),
+        Err(timeout) => warn!(error = %timeout, "Failed to release the registry lease"),
+    }
+}
+
 /// One gated run: the gate (see the module doc), then, holding the lease,
-/// the reconcile, then the finish. Only an infrastructure error returns
-/// `Err`; the lease is released on the way out, except after a timeout.
+/// the content read again, the reconcile and the finish. Only an
+/// infrastructure error returns `Err`; the lease is released on the way
+/// out, except after a timeout of the reconcile.
 pub(crate) async fn gated_reconcile(
     gate: &Gate,
     cp: &dyn RegistryProvisioner,
     metrics: &dyn OagwMetricsPort,
     cancel: &CancellationToken,
-    upstreams: &[ProvisionedUpstream],
-    routes: &[ProvisionedRoute],
-    root_tenant_id: Uuid,
+    source: &dyn InputSource,
 ) -> anyhow::Result<RunOutcome> {
-    let hash = content_hash(upstreams, routes, root_tenant_id);
+    // Each call of a load is bounded, and a stop does not wait for them.
+    // Only the hash is kept: the reconcile uses the read under the lease.
+    let hash = tokio::select! {
+        () = cancel.cancelled() => return Ok(RunOutcome::Cancelled),
+        inputs = source.load() => inputs?.hash()?,
+    };
     let mut waited = false;
     let acquired_at = loop {
         let stored = bounded("reading the registry state", gate.state.read())
@@ -526,21 +650,52 @@ pub(crate) async fn gated_reconcile(
         }
     };
 
+    // Read the content again under the lease: the first read may predate
+    // content another pod applied while this one waited, and applying it
+    // would revert theirs. Pods hold the lease one at a time, so this read
+    // comes after every earlier holder's.
+    let reread = tokio::select! {
+        () = cancel.cancelled() => {
+            release(gate).await;
+            return Ok(RunOutcome::Cancelled);
+        }
+        inputs = source.load() => inputs.and_then(|inputs| Ok((inputs.hash()?, inputs))),
+    };
+    let (hash, inputs) = match reread {
+        Ok(reread) => reread,
+        Err(e) => {
+            // Nothing was written: the lease can go at once, even after a
+            // timeout.
+            release(gate).await;
+            return Err(e);
+        }
+    };
+
     let control = LeaseControl {
         gate,
         cancel,
         renewed_at: parking_lot::Mutex::new(acquired_at),
     };
-    let mut counts = match reconcile_registry(
-        cp,
-        metrics,
-        &control,
-        upstreams,
-        routes,
-        root_tenant_id,
-    )
-    .await
-    {
+    let run = async {
+        // The read may have used most of the TTL: renew when due, so the
+        // reconcile's own reads start on a fresh lease.
+        if !control.before_write().await? {
+            return Ok(ProvisioningCounts {
+                stopped: true,
+                ..ProvisioningCounts::default()
+            });
+        }
+        reconcile_registry(
+            cp,
+            metrics,
+            &control,
+            &inputs.upstreams,
+            &inputs.routes,
+            inputs.root_tenant_id,
+        )
+        .await
+    };
+    let mut counts = match run.await {
         Ok(counts) => counts,
         Err(e) if e.is::<CallTimedOut>() => {
             // See `CallTimedOut`.
@@ -551,19 +706,7 @@ pub(crate) async fn gated_reconcile(
             return Err(e);
         }
         Err(e) => {
-            // Best effort: the TTL frees the lease if this fails too.
-            match bounded(
-                "releasing the registry lease",
-                gate.state.finish(gate.owner, None),
-            )
-            .await
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(release)) => {
-                    warn!(error = %release, "Failed to release the registry lease")
-                }
-                Err(timeout) => warn!(error = %timeout, "Failed to release the registry lease"),
-            }
+            release(gate).await;
             return Err(e);
         }
     };

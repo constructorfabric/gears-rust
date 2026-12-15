@@ -496,16 +496,17 @@ async fn submit(
     engine.transition(&buyer(), req, &fixed(p)).await.unwrap()
 }
 
-async fn order_lines(t: &T, order: Uuid) -> Vec<entity::order_line::Model> {
+/// The draft's admitted lines, the fully dated one first. Matched by line id: the undated line
+/// resolves to the run's UTC date, so a date-based key ties on the authored date's day.
+async fn order_lines(t: &T, draft: &Draft) -> Vec<entity::order_line::Model> {
     let mut lines = repo::children::order_line_for_order(
         &t.env.db.conn().unwrap(),
-        &AccessScope::for_resources(vec![order]),
-        order,
+        &AccessScope::for_resources(vec![draft.order]),
+        draft.order,
     )
     .await
     .unwrap();
-    // The fully dated line first (its contract-effective date was authored).
-    lines.sort_by_key(|l| l.contract_effective_date != date!(2026 - 12 - 01));
+    lines.sort_by_key(|l| l.line_id != draft.lines[0].line_id);
     lines
 }
 
@@ -530,7 +531,7 @@ async fn admission_persists_the_resolved_triple_and_snapshot_immutably() {
     let OutcomeKind::Committed { .. } = out.kind else {
         panic!("{out:?}")
     };
-    let lines = order_lines(&t, draft.order).await;
+    let lines = order_lines(&t, &draft).await;
     assert_eq!(lines.len(), 2);
     // Every admitted row needs its commercial links and pin, even with a NULL overlap key.
     assert!(
@@ -660,7 +661,7 @@ async fn admission_persists_the_resolved_triple_and_snapshot_immutably() {
     promote(&policy, &plan((false, false), &[(TENANT, true, true)], &[]))
         .await
         .unwrap();
-    let reread = order_lines(&t, draft.order).await;
+    let reread = order_lines(&t, &draft).await;
     assert_eq!(reread, lines);
     let snapshot: crate::domain::dates::DatePolicySnapshot =
         serde_json::from_value(reread[0].date_policy_switch_state.clone()).unwrap();
@@ -896,7 +897,7 @@ async fn a_utc_day_rollover_refuses_without_admission_and_a_fresh_attempt_commit
     let fresh = basis(&t, &draft, PreparationClock::Database).await;
     let out = submit(&t, &draft, &fresh, "roll-2").await;
     assert!(matches!(out.kind, OutcomeKind::Committed { .. }), "{out:?}");
-    let lines = order_lines(&t, draft.order).await;
+    let lines = order_lines(&t, &draft).await;
     assert_eq!(lines[1].contract_effective_date, fresh.proposed_utc_date.0);
 }
 

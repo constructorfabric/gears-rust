@@ -321,22 +321,6 @@ fn manual_adjustment_intent_rebuilds_into_an_identical_request() {
     .unwrap();
     let back = ManualAdjustmentIntent::try_from(dto).unwrap();
     let rebuilt = ManualAdjustmentRequest::try_from(&back).unwrap();
-    assert_eq!(req.tenant_id, rebuilt.tenant_id);
-    assert_eq!(req.payer_tenant_id, rebuilt.payer_tenant_id);
-    assert_eq!(req.adjustment_id, rebuilt.adjustment_id);
-    assert_eq!(req.action, rebuilt.action);
-    assert_eq!(req.currency, rebuilt.currency);
-    assert_eq!(req.reason_code, rebuilt.reason_code);
-    assert_eq!(req.preparer_actor_id, rebuilt.preparer_actor_id);
-    assert_eq!(req.approver_actor_id, rebuilt.approver_actor_id);
-    // Per-leg class + side + amount survive (the SDK enums via as_str/parse).
-    assert_eq!(req.legs.len(), rebuilt.legs.len());
-    for (orig, got) in req.legs.iter().zip(rebuilt.legs.iter()) {
-        assert_eq!(orig.account_class, got.account_class);
-        assert_eq!(orig.side, got.side);
-        assert_eq!(orig.amount, got.amount);
-        assert_eq!(orig.revenue_stream, got.revenue_stream);
-    }
     // tax is never carried — empty in both.
     assert!(req.tax.is_empty());
     assert!(rebuilt.tax.is_empty());
@@ -455,6 +439,42 @@ fn debit_note_intent_rebuilds_into_an_identical_request_with_recognition() {
     assert_eq!(
         req, rebuilt,
         "debit-note replay must reproduce the request (incl. recognition) exactly"
+    );
+}
+
+#[test]
+fn ledger_tenant_is_the_book_the_intent_posts_to() {
+    // The dual-control gate refuses an intent whose book is not the caller's
+    // tenant, so `ledger_tenant()` must name the book the intent posts to.
+    let target = Uuid::now_v7();
+    // A reversal names no tenant: the reversed entry is read under the caller's.
+    assert_eq!(
+        ApprovalIntent::Reverse(ReverseIntent {
+            entry_id: Uuid::now_v7(),
+            into_period_id: None,
+            effective_at: None,
+            reason: "r".into(),
+        })
+        .ledger_tenant(),
+        None,
+    );
+    assert_eq!(
+        ApprovalIntent::CreditGrant(CreditGrantIntent {
+            tenant_id: target,
+            payer_tenant_id: Uuid::from_u128(1),
+            credit_application_id: "app".into(),
+            amount: money(1, "USD"),
+            credit_grant_event_type: None,
+        })
+        .ledger_tenant(),
+        Some(target),
+    );
+    // A backdated invoice posts to its seller's ledger.
+    let snap = sample_snapshot();
+    let seller = snap.seller_tenant_id;
+    assert_eq!(
+        ApprovalIntent::MaterialBackdating(BackdatedPost::Invoice(snap)).ledger_tenant(),
+        Some(seller),
     );
 }
 

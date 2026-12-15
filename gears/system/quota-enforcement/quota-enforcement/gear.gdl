@@ -6,9 +6,23 @@ gdl_version = "1.0"
 #
 # Projected from #[toolkit::gear] in src/gear.rs: id, runtime_caps (rest,
 # stateful) and lifecycle; deps below is an exact checked mirror (GBX0214).
+#
+# **Both a host and a plugin.** It selects its storage plugin by
+# `storage_vendor`, and it registers itself as the quota-resolver's backend,
+# the `implements` below; its `resolver_plugin` config holds the vendor and
+# priority that registration carries.
+#
+# The registry is consumed, not a colocated dep: it may run in another process.
+
+TR_SDK = cargo(crate_name = "cf-gears-types-registry-sdk", lib = "types_registry_sdk", path = "../../types-registry/types-registry-sdk", features = ["rest-client"])
 
 gear(
-    deps = ["authz-resolver", "types-registry"],
+    deps = ["authz-resolver"],
+    # The tenant API serves only the caller check of a Quota or Policy write.
+    consumes = [
+        consume(contract = "PlatformTypesRegistryApi", rust = "types_registry_sdk::PlatformTypesRegistryApi", sdk = TR_SDK),
+        consume(contract = "TypesRegistryApi", rust = "types_registry_sdk::TypesRegistryApi", sdk = TR_SDK),
+    ],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/system/quota-enforcement/quota-enforcement"),
     maturity = "experimental",
     implementation = "in-progress",
@@ -28,6 +42,9 @@ gear(
         lib = "quota_enforcement_sdk",
         path = "../quota-enforcement-sdk",
     ),
+
+    # The quota-resolver's point, which this gear implements.
+    implements = "cf.core.quota_resolver.plugin.v1~",
 
     # The storage point, selected by `storage_vendor`.
     extension_points = [

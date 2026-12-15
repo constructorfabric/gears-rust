@@ -766,7 +766,14 @@ async fn enqueue_tx_rollback_leaves_no_rows() {
 
     // Use sea_orm transaction directly to simulate rollback
     let conn = db.sea_internal();
-    let txn = sea_orm::TransactionTrait::begin(&conn).await.unwrap();
+    let txn = crate::tx_begin::begin(
+        &conn,
+        None,
+        None,
+        crate::tx_begin::SqliteBeginMode::Deferred,
+    )
+    .await
+    .unwrap();
     txn.execute_raw(Statement::from_sql_and_values(
         DbBackend::Sqlite,
         "INSERT INTO toolkit_outbox_body (payload, payload_type) VALUES ($1, $2)",
@@ -4088,6 +4095,97 @@ async fn dead_letter_cleanup_only_terminal() {
     assert_eq!(remaining, 1);
 }
 
+/// On a database with `transaction_mode=immediate`, dead-letter replay and discard begin
+/// `IMMEDIATE`. While another connection holds the write lock, each one waits in its `BEGIN`
+/// without reading anything, and gives up when `busy_timeout` runs out. Once the lock is
+/// released, each one completes. A deferred begin would read the dead letters at once and then
+/// fail its `UPDATE` with `SQLITE_BUSY`.
+///
+/// The lock stays held for the whole first attempt, so the outcome does not depend on timing:
+/// `SQLite` reports no point at which a connection starts to wait.
+#[tokio::test]
+async fn dead_letter_replay_and_discard_begin_immediate_on_an_immediate_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite3");
+    // The dead-letter statements that run, as SeaORM reports them once each has run.
+    let statements = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = Arc::clone(&statements);
+    let db = crate::connect_db_with_metric_callback(
+        &format!(
+            "sqlite://{}?mode=rwc&transaction_mode=immediate&busy_timeout=500",
+            path.display()
+        ),
+        ConnectOpts::default(),
+        move |info: &sea_orm::metric::Info<'_>| {
+            if info.statement.sql.contains("dead_letters") {
+                recorded.lock().unwrap().push(info.statement.sql.clone());
+            }
+        },
+    )
+    .await
+    .unwrap();
+    run_migrations_for_testing(&db, super::outbox_migrations())
+        .await
+        .unwrap();
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 1).await.unwrap();
+    create_dead_letters(&t, &db, "q", 0, &["a", "b"]).await;
+    let holder = connect_db(
+        &format!("sqlite://{}?mode=rwc", path.display()),
+        ConnectOpts::default(),
+    )
+    .await
+    .unwrap();
+    let hold_write_lock = || async {
+        crate::tx_begin::begin(
+            &holder.sea_internal(),
+            None,
+            None,
+            crate::tx_begin::SqliteBeginMode::Immediate,
+        )
+        .await
+        .unwrap()
+    };
+    let replay_one = || async {
+        t.outbox
+            .dead_letter_replay(
+                &db.conn().unwrap(),
+                &DeadLetterScope::default().limit(1),
+                Duration::from_mins(1),
+            )
+            .await
+    };
+    let discard_pending = || async {
+        t.outbox
+            .dead_letter_discard(&db.conn().unwrap(), &DeadLetterScope::default())
+            .await
+    };
+
+    let held = hold_write_lock().await;
+    statements.lock().unwrap().clear();
+    let behind_writer = replay_one().await;
+    assert_eq!(
+        *statements.lock().unwrap(),
+        Vec::<String>::new(),
+        "replay read the dead letters while another connection held the write lock"
+    );
+    assert!(behind_writer.is_err(), "{behind_writer:?}");
+    held.rollback().await.unwrap();
+    assert_eq!(replay_one().await.unwrap().len(), 1);
+
+    let held = hold_write_lock().await;
+    statements.lock().unwrap().clear();
+    let behind_writer = discard_pending().await;
+    assert_eq!(
+        *statements.lock().unwrap(),
+        Vec::<String>::new(),
+        "discard read the dead letters while another connection held the write lock"
+    );
+    assert!(behind_writer.is_err(), "{behind_writer:?}");
+    held.rollback().await.unwrap();
+    assert_eq!(discard_pending().await.unwrap(), 1);
+}
+
 #[tokio::test]
 async fn dead_letter_discard_then_cleanup_deletes_all() {
     let db = setup_db("ch9_dl_discard_cleanup").await;
@@ -5763,6 +5861,28 @@ async fn startup_reconciliation_finds_preexisting_incoming() {
     assert_eq!(read_outgoing(&db, pid).await.len(), 3);
 }
 
+/// `first_reconcile_pass` returns once the cold reconciler has run the pass the start gives it,
+/// long before its idle period (a minute here) would give it another.
+#[tokio::test]
+async fn the_handle_reports_the_first_cold_reconcile_pass() {
+    let db = setup_db("ch13_first_reconcile_pass").await;
+    let handle = Outbox::builder(db.clone())
+        .reconciler_tuning(WorkerTuning::reconciler().idle_interval(Duration::from_mins(1)))
+        .queue("q", Partitions::of(1))
+        .leased(AckAllHandler)
+        .start()
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), handle.first_reconcile_pass())
+        .await
+        .expect("the start gives the cold reconciler its first pass");
+    // Once passed, it answers at once.
+    tokio::time::timeout(Duration::from_millis(100), handle.first_reconcile_pass())
+        .await
+        .expect("the pass already ran");
+    handle.stop().await;
+}
+
 #[tokio::test]
 async fn max_inner_iterations_cap_yields_after_limit() {
     let db = setup_db("ch13_max_iter").await;
@@ -6663,4 +6783,143 @@ async fn batch_transactional_respects_configured_batch_size() {
 
     drop(db);
     handle.stop().await;
+}
+
+// ======================================================================
+// Chapter 23: Start Signal
+// ======================================================================
+//
+// `start()` spawns every worker and then gives each one startup wake. A worker
+// that the runtime has not polled yet when the wake goes out must still get it.
+
+/// Waits up to `limit` for `done`, checking it every 10 ms. Never cancels a
+/// check half-way, so a database query in `done` always runs to the end, and
+/// accepts a check only when it ended before the deadline.
+async fn within<F, Fut>(limit: Duration, done: F) -> bool
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let complete = done().await;
+        // A check that ends past the deadline proves nothing: what it saw may
+        // be the work of a later wake.
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        if complete {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Rows that an earlier instance processed but did not collect are collected
+/// soon after a restart, not on the vacuum's idle poke.
+///
+/// `start()` spawns the maintenance workers after its last await, so on a
+/// current-thread runtime none of them has been polled when `start()` gives
+/// the start signal. A busy multi-thread runtime can leave any worker in the
+/// same state. The vacuum shows whether such a worker still gets the signal:
+/// nothing else wakes it before its idle poke (one hour by default, 30 s here),
+/// and the rows it collects are visible.
+#[tokio::test(flavor = "current_thread")]
+async fn a_worker_not_yet_polled_when_start_returns_still_makes_its_first_pass() {
+    let db = setup_db("ch23_unpolled_worker").await;
+
+    // The earlier instance: it processed two messages, then stopped before its
+    // vacuum collected them.
+    let earlier = make_default_test_outbox().await;
+    earlier.outbox.register_queue(&db, "q", 1).await.unwrap();
+    let pid = earlier.outbox.all_partition_ids()[0];
+    enqueue_and_sequence(&earlier, &db, "q", 0, &["a", "b"]).await;
+    let processed = Arc::new(AtomicU32::new(0));
+    run_leased(
+        &db,
+        pid,
+        CountingSuccessHandler {
+            count: Arc::clone(&processed),
+        },
+        Duration::from_secs(30),
+        10,
+    )
+    .await;
+    drop(earlier);
+    assert_eq!(processed.load(Ordering::Relaxed), 2);
+    assert!(read_vacuum_counter(&db, pid).await > 0);
+    assert_eq!(count_rows(&db, "toolkit_outbox_outgoing").await, 2);
+
+    let handle = Outbox::builder(db.clone())
+        .vacuum_tuning(WorkerTuning::vacuum().idle_interval(Duration::from_secs(30)))
+        .queue("q", Partitions::of(1))
+        .leased(CountingMessageHandler {
+            count: Arc::new(AtomicU32::new(0)),
+        })
+        .start()
+        .await
+        .unwrap();
+
+    let collected = within(Duration::from_secs(2), || async {
+        count_rows(&db, "toolkit_outbox_outgoing").await == 0
+    })
+    .await;
+    let left = count_rows(&db, "toolkit_outbox_outgoing").await;
+    handle.stop().await;
+
+    assert!(
+        collected,
+        "{left} processed rows were not collected within 2 s: the vacuum missed the \
+         start signal and waits for its 30 s idle poke"
+    );
+}
+
+/// Rows that an earlier instance sequenced but did not process are delivered
+/// soon after a restart, not on the processor's idle poke.
+///
+/// Nothing new is enqueued after the restart, so no sequencer wakes the
+/// processor: only the start signal makes it look at its backlog before the
+/// idle poke (30 s here). On this current-thread runtime the processor is
+/// polled during `start()`'s own database awaits, before the signal goes out,
+/// so this test does not depend on how the signal is delivered; it holds the
+/// processor to having a start signal at all. The unpolled case is the test
+/// above.
+#[tokio::test(flavor = "current_thread")]
+async fn rows_sequenced_before_a_restart_are_delivered_without_the_idle_poke() {
+    let db = setup_db("ch23_restart_backlog").await;
+
+    // The earlier instance: it enqueued and sequenced two messages, then
+    // stopped before a processor took them.
+    let earlier = make_default_test_outbox().await;
+    earlier.outbox.register_queue(&db, "q", 1).await.unwrap();
+    enqueue_and_sequence(&earlier, &db, "q", 0, &["a", "b"]).await;
+    drop(earlier);
+    assert_eq!(count_rows(&db, "toolkit_outbox_incoming").await, 0);
+    assert_eq!(count_rows(&db, "toolkit_outbox_outgoing").await, 2);
+
+    let delivered = Arc::new(AtomicU32::new(0));
+    let handle = Outbox::builder(db.clone())
+        .processor_tuning(WorkerTuning::processor_default().idle_interval(Duration::from_secs(30)))
+        .sequencer_tuning(WorkerTuning::sequencer_default().idle_interval(Duration::from_secs(30)))
+        .queue("q", Partitions::of(1))
+        .leased(CountingMessageHandler {
+            count: Arc::clone(&delivered),
+        })
+        .start()
+        .await
+        .unwrap();
+
+    let in_time = within(Duration::from_secs(2), || {
+        let delivered = delivered.load(Ordering::Relaxed);
+        async move { delivered >= 2 }
+    })
+    .await;
+    handle.stop().await;
+
+    assert!(
+        in_time,
+        "the backlog was not delivered within 2 s (delivered {} of 2): the processor \
+         missed the start signal and waits for its 30 s idle poke",
+        delivered.load(Ordering::Relaxed)
+    );
 }

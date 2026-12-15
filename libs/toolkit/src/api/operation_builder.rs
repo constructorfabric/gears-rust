@@ -18,6 +18,7 @@ use http::Method;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
+use std::time::Duration;
 use toolkit_canonical_errors::problem;
 use toolkit_gts::gts_id;
 
@@ -458,6 +459,24 @@ pub use super::openapi_registry::INTERNAL_TOKEN_SECURITY_SCHEME;
 /// Per-route credential requirement, shared with listeners and the gateway.
 pub use toolkit_security::RouteAuth;
 
+/// Per-route request deadline declared on an operation.
+///
+/// The API gateway applies its global `defaults.request_timeout` to every
+/// route unless the operation overrides it here. The declared value is also
+/// emitted as the `x-toolkit-request-timeout` `OpenAPI` vendor extension so
+/// edge gateways proxying the route honour the same deadline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RouteTimeout {
+    /// Inherit the gateway-wide `defaults.request_timeout` (default).
+    #[default]
+    Inherit,
+    /// No server-side deadline; for long-lived streaming routes (SSE,
+    /// multipart streams) that must not be cut by the unary timeout.
+    Disabled,
+    /// A route-specific deadline replacing the gateway default.
+    Custom(Duration),
+}
+
 /// Simplified operation specification for the type-safe builder
 #[derive(Clone, Debug)]
 pub struct OperationSpec {
@@ -495,6 +514,8 @@ pub struct OperationSpec {
     /// `OpenAPI` vendor extensions (x-*)
     pub vendor_extensions: VendorExtensions,
     pub license_requirement: Option<LicenseReqSpec>,
+    /// Per-route request deadline; see [`RouteTimeout`]. `Inherit` by default.
+    pub request_timeout: RouteTimeout,
 }
 
 impl OperationSpec {
@@ -592,7 +613,8 @@ pub trait OperationBuilderODataExt<S, H, R> {
     #[must_use]
     fn with_odata_select(self) -> Self;
 
-    /// Adds optional `$orderby` query parameter to `OpenAPI`.
+    /// Adds optional `$orderby` query parameter to `OpenAPI`, with `asc` and
+    /// `desc` for each field whose `FilterField::orderable` is true.
     #[must_use]
     fn with_odata_orderby<T>(self) -> Self
     where
@@ -683,7 +705,9 @@ where
             .x_odata_orderby
             .unwrap_or_default();
         let mut description = "OData v4 orderby expression".to_owned();
-        for field in T::FIELDS {
+        // A filter-only field is refused in `$orderby` at request time, so the
+        // contract does not offer it.
+        for field in T::FIELDS.iter().filter(|field| field.orderable()) {
             let name = field.name().to_owned();
 
             // Add sort options (asc/desc)
@@ -765,6 +789,7 @@ impl<S> OperationBuilder<Missing, Missing, S, AuthNotSet> {
                 allowed_request_content_types: None,
                 vendor_extensions: VendorExtensions::default(),
                 license_requirement: None,
+                request_timeout: RouteTimeout::Inherit,
             },
             method_router: (), // no router in Missing state
             _has_handler: PhantomData,
@@ -832,6 +857,22 @@ where
     /// themselves are defined in the gateway configuration.
     pub fn with_throttling(mut self, spec: ThrottlingSpec) -> Self {
         self.spec.throttling = Some(spec);
+        self
+    }
+
+    /// Give this operation its own request deadline, replacing the gateway's
+    /// `defaults.request_timeout` (e.g. a synchronous-publish route whose
+    /// handler legitimately holds the response longer than the default).
+    pub fn request_timeout(mut self, timeout: Duration) -> Self {
+        self.spec.request_timeout = RouteTimeout::Custom(timeout);
+        self
+    }
+
+    /// Exempt this operation from the gateway request timeout entirely; for
+    /// long-lived streaming routes (SSE, multipart streams) that a unary
+    /// deadline would truncate.
+    pub fn no_request_timeout(mut self) -> Self {
+        self.spec.request_timeout = RouteTimeout::Disabled;
         self
     }
 
@@ -2234,6 +2275,81 @@ where
         )
     }
 }
+
+// -------------------------------------------------------------------------------------------------
+// Per-route request body limit — needs the handler (to layer) and the response stage (for 413)
+// -------------------------------------------------------------------------------------------------
+impl<S, A, L> OperationBuilder<Present, Present, S, A, L>
+where
+    S: Clone + Send + Sync + 'static,
+    A: AuthState,
+    L: LicenseState,
+{
+    /// Limit the request body of this route to `bytes` and document `413`.
+    ///
+    /// Applies [`axum::extract::DefaultBodyLimit`] to this route only, which
+    /// overrides the gateway-wide body limit for body extractors such as
+    /// `Json`; an over-limit body is rejected with `413 Payload Too Large`.
+    /// Call it after the handler is set.
+    pub fn body_limit(mut self, bytes: usize, registry: &dyn OpenApiRegistry) -> Self {
+        self.method_router = self
+            .method_router
+            .layer(axum::extract::DefaultBodyLimit::max(bytes));
+        self.error_413(registry)
+    }
+}
+
+/// Runtime options for the route registration that `#[toolkit::rest_contract]`
+/// generates (`register_<trait>_routes_with`).
+///
+/// Values usually come from gear configuration, so they cannot be macro
+/// attributes. Operations are named by their contract method (for example
+/// `"evaluate_batch"`).
+#[derive(Debug, Clone, Default)]
+pub struct RestRouteOptions {
+    body_limits: BTreeMap<String, usize>,
+}
+
+impl RestRouteOptions {
+    /// Limit the request body of `operation` to `bytes` (see
+    /// [`OperationBuilder::body_limit`]).
+    #[must_use]
+    pub fn body_limit(mut self, operation: &str, bytes: usize) -> Self {
+        self.body_limits.insert(operation.to_owned(), bytes);
+        self
+    }
+
+    /// The body limit configured for `operation`, if any.
+    #[must_use]
+    pub fn body_limit_for(&self, operation: &str) -> Option<usize> {
+        self.body_limits.get(operation).copied()
+    }
+
+    /// Check that every configured operation is in `known`: a typo would
+    /// otherwise silently leave a route without its limit.
+    ///
+    /// # Errors
+    ///
+    /// [`UnknownOperations`] naming every configured operation not in `known`.
+    pub fn check_operations(&self, known: &[&str]) -> Result<(), UnknownOperations> {
+        let unknown: Vec<String> = self
+            .body_limits
+            .keys()
+            .filter(|op| !known.contains(&op.as_str()))
+            .cloned()
+            .collect();
+        if unknown.is_empty() {
+            Ok(())
+        } else {
+            Err(UnknownOperations(unknown))
+        }
+    }
+}
+
+/// [`RestRouteOptions`] name operations the contract does not register.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("REST route options name operations the contract does not register: {0:?}")]
+pub struct UnknownOperations(pub Vec<String>);
 
 // -------------------------------------------------------------------------------------------------
 // Registration — only available when handler, response, AND auth are all set

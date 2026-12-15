@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-toolkit-http"
-version = "0.8.0"
+version = "0.9.4"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -48,7 +48,8 @@ toolkit-trace-context = { workspace = true }
 
 # HTTP stack
 hyper = { workspace = true, features = ["client", "http1", "http2"] }
-hyper-util = { workspace = true, features = ["client", "client-legacy", "http1", "http2", "tokio"] }
+# `client-proxy`: env/NO_PROXY matcher and the CONNECT tunnel used by the outbound proxy.
+hyper-util = { workspace = true, features = ["client", "client-legacy", "client-proxy", "http1", "http2", "tokio"] }
 hyper-rustls = { workspace = true }
 rustls = { workspace = true }
 webpki-roots = "1.0"
@@ -73,8 +74,12 @@ rand = { workspace = true }
 opentelemetry = { workspace = true, optional = true }
 
 [dev-dependencies]
+# HTTP/2 test server for the proxy tunnel tests.
+hyper = { workspace = true, features = ["server", "http2"] }
 httpmock = { workspace = true }
+tracing-subscriber = { workspace = true }
 rcgen = { workspace = true }
+tokio-rustls = { workspace = true }
 tempfile = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 flate2 = { workspace = true }

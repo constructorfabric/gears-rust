@@ -1,9 +1,12 @@
 //! BSS Ledger authorization permissions catalog.
 //!
 //! Declares every ledger-grantable permission as an [`AuthzPermissionV1`] GTS
-//! instance via [`gts_instance!`]. Each invocation submits an
-//! `InventoryInstance` entry; `types-registry::init()` aggregates and validates
-//! them at startup — no registration code in [`crate::module`].
+//! instance via [`gts_instance!`], into this crate's local collector. The
+//! runtime publishes them with the gear's declarations
+//! (`gts_publication(crates = [crate, ..])`) before any application `init` —
+//! no registration code in [`crate::module`].
+//!
+//! [`gts_instance!`]: toolkit_gts::local::gts_instance
 //!
 //! `resource_type` values are the authz labels from [`crate::authz`] — the same
 //! strings the service paths pass to `PolicyEnforcer` at enforce time, so the
@@ -22,7 +25,8 @@
 #![allow(unknown_lints)]
 #![allow(de0901_gts_string_pattern)]
 
-use toolkit_gts::{AuthzPermissionV1, gts_instance};
+use toolkit_gts::AuthzPermissionV1;
+use toolkit_gts::local::gts_instance;
 
 use crate::authz::{actions, labels};
 

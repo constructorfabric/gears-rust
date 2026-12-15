@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use parking_lot::Mutex;
 
 use crate::domain::ports::OagwMetricsPort;
-use crate::domain::ports::metric_labels::{CacheEviction, CacheLookup, CacheMap};
+use crate::domain::ports::metric_labels::{CacheEviction, CacheLookup, CacheMap, CacheStale};
 
 #[cfg(feature = "cluster")]
 mod cluster;
@@ -60,16 +60,58 @@ impl CacheMetrics {
 }
 
 impl OagwMetricsPort for CacheMetrics {
-    fn record_request(&self, _: &str, _: &str, _: &str, _: u16) {}
-    fn record_error(&self, _: &str, _: &str, _: &str) {}
+    fn record_request(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: u16,
+        _: Option<crate::domain::plugin::credentials::CredentialMode>,
+    ) {
+    }
+    fn record_error(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: Option<crate::domain::plugin::credentials::CredentialMode>,
+    ) {
+    }
     fn record_request_duration_seconds(&self, _: &str, _: &str, _: &str, _: f64) {}
     fn increment_in_flight(&self, _: &str) {}
     fn decrement_in_flight(&self, _: &str) {}
-    fn record_rate_limit_exceeded(&self, _: &str, _: &str) {}
-    fn record_rate_limit_usage_ratio(&self, _: &str, _: &str, _: f64) {}
+    fn record_rate_limit_exceeded(
+        &self,
+        _: &str,
+        _: &str,
+        _: crate::domain::ports::metric_labels::RateLimitBucket,
+    ) {
+    }
+    fn record_rate_limit_usage_ratio(
+        &self,
+        _: &str,
+        _: &str,
+        _: crate::domain::ports::metric_labels::RateLimitBucket,
+        _: f64,
+    ) {
+    }
     fn increment_active_websocket_sessions(&self, _: &str) {}
     fn decrement_active_websocket_sessions(&self, _: &str) {}
-    fn record_websocket_session_duration_seconds(&self, _: &str, _: f64) {}
+    fn record_websocket_session_duration_seconds(
+        &self,
+        _: &str,
+        _: crate::domain::ports::metric_labels::StreamOutcome,
+        _: f64,
+    ) {
+    }
+    fn record_stream_duration_seconds(
+        &self,
+        _: &str,
+        _: &str,
+        _: crate::domain::ports::metric_labels::StreamOutcome,
+        _: f64,
+    ) {
+    }
     fn record_rate_limit_sweep(&self, _: u64, _: u64) {}
     fn record_registry_provisioning_failure(&self, _: &str, _: &str) {}
     fn record_registry_provisioning_run(&self, _: &str) {}
@@ -94,6 +136,9 @@ impl OagwMetricsPort for CacheMetrics {
     }
     fn record_proxy_cache_load_discarded(&self, map: CacheMap) {
         self.add(format!("discarded {}", map.as_str()), 1);
+    }
+    fn record_proxy_cache_stale_served(&self, map: CacheMap, cause: CacheStale) {
+        self.add(format!("stale {} {}", map.as_str(), cause.as_str()), 1);
     }
     fn record_proxy_cache_publish_failures(&self, reason: &str, count: u64) {
         self.add(format!("publish_failures {reason}"), count);

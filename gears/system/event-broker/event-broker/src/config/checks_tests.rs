@@ -40,6 +40,122 @@ fn two_backends() -> serde_json::Value {
 }
 
 #[test]
+fn memory_process_profiles_and_sweep_interval_are_validated_at_startup() {
+    let outcomes = [
+        ("one profile at 1ms", json!(["secondary"]), "1ms"),
+        (
+            "64 profiles",
+            json!((0..64).map(|i| format!("p{i:02}")).collect::<Vec<_>>()),
+            "1s",
+        ),
+        ("255-byte name", json!(["a".repeat(255)]), "1s"),
+        ("empty list", json!([]), "1s"),
+        (
+            "65 profiles",
+            json!((0..65).map(|i| format!("p{i:02}")).collect::<Vec<_>>()),
+            "1s",
+        ),
+        ("duplicate", json!(["a", "b", "a"]), "1s"),
+        ("empty name", json!([""]), "1s"),
+        ("scoped name", json!(["a/b"]), "1s"),
+        ("256-byte name", json!(["a".repeat(256)]), "1s"),
+        ("zero interval", json!(["secondary"]), "0s"),
+    ]
+    .map(|(case, profiles, sweep_interval)| {
+        let cfg: EventBrokerConfig = serde_json::from_value(json!({
+            "mode": "standalone",
+            "backends": { "main": { "type": MEMORY_BACKEND } },
+            "backend_routing": { TOPIC_TYPE: "main" },
+            "process": {
+                "cluster": {
+                    "mode": "memory",
+                    "profiles": profiles,
+                    "sweep_interval": sweep_interval,
+                },
+            },
+        }))
+        .expect("fixture deserializes before startup validation");
+        (
+            case,
+            check(&cfg, cfg.mode).map(|deployment| deployment.is_some()),
+        )
+    });
+
+    assert_eq!(
+        outcomes,
+        [
+            ("one profile at 1ms", Ok(true)),
+            ("64 profiles", Ok(true)),
+            ("255-byte name", Ok(true)),
+            ("empty list", Err(Error::MemoryProcessProfileCount)),
+            ("65 profiles", Err(Error::MemoryProcessProfileCount)),
+            ("duplicate", Err(Error::DuplicateMemoryProcessProfile)),
+            ("empty name", Err(Error::InvalidMemoryProcessProfile)),
+            ("scoped name", Err(Error::InvalidMemoryProcessProfile)),
+            ("256-byte name", Err(Error::InvalidMemoryProcessProfile)),
+            ("zero interval", Err(Error::ZeroMemoryProcessSweepInterval)),
+        ]
+    );
+}
+
+#[test]
+fn only_standalone_accepts_a_memory_process_and_every_role_accepts_remote_or_absence() {
+    let outcomes = [
+        "standalone",
+        "cluster_ingest",
+        "cluster_delivery",
+        "cluster_dispatcher",
+    ]
+    .map(|mode| {
+        let input = json!({
+            "mode": mode,
+            "backends": { "main": { "type": MEMORY_BACKEND } },
+            "backend_routing": { TOPIC_TYPE: "main" },
+        });
+        let [memory, remote, absent] = [
+            Some(json!({"cluster": {"mode": "memory", "profiles": ["event-broker"]}})),
+            Some(json!({"cluster": {"mode": "remote"}})),
+            None,
+        ]
+        .map(|process| {
+            let mut input = input.clone();
+            if let Some(process) = process {
+                input["process"] = process;
+            }
+            let cfg: EventBrokerConfig =
+                serde_json::from_value(input).expect("fixture deserializes");
+            check(&cfg, cfg.mode).map(|deployment| deployment.is_some())
+        });
+        (mode, memory, remote, absent)
+    });
+
+    assert_eq!(
+        outcomes,
+        [
+            ("standalone", Ok(true), Ok(true), Ok(true)),
+            (
+                "cluster_ingest",
+                Err(Error::MemoryProcessOutsideStandalone),
+                Ok(true),
+                Ok(true)
+            ),
+            (
+                "cluster_delivery",
+                Err(Error::MemoryProcessOutsideStandalone),
+                Ok(true),
+                Ok(true)
+            ),
+            (
+                "cluster_dispatcher",
+                Err(Error::MemoryProcessOutsideStandalone),
+                Ok(false),
+                Ok(false)
+            ),
+        ]
+    );
+}
+
+#[test]
 fn a_configuration_keeping_every_rule_passes_with_the_routing_it_states() {
     let cfg = config(
         &two_backends(),
@@ -99,6 +215,167 @@ fn ingest_and_delivery_are_checked_too() {
             "{mode:?}"
         );
     }
+}
+
+/// A valid single-backend deployment in `mode`, with the synchronous-publish
+/// cap set to `max_wait_secs`.
+fn config_with_publish_wait(mode: &str, max_wait_secs: u32) -> EventBrokerConfig {
+    serde_json::from_value(json!({
+        "mode": mode,
+        "publish": { "max_wait_secs": max_wait_secs },
+        "backends": { "main": { "type": MEMORY_BACKEND } },
+        "backend_routing": { TOPIC_TYPE: "main" },
+    }))
+    .expect("test configuration deserializes")
+}
+
+/// B2: every ingest-serving mode refuses a synchronous-publish hold above the
+/// cap, so a publish cannot be made to hold its response head past the
+/// api-gateway deadline (which would answer `504` after the event committed).
+#[test]
+fn an_ingest_mode_refuses_a_publish_wait_above_the_cap() {
+    for (mode_str, mode) in [
+        ("standalone", DeploymentMode::Standalone),
+        ("cluster_ingest", DeploymentMode::ClusterIngest),
+    ] {
+        let cfg = config_with_publish_wait(mode_str, super::MAX_PUBLISH_WAIT_SECS + 1);
+
+        assert_eq!(
+            check(&cfg, mode).err(),
+            Some(Error::PublishMaxWaitTooLarge {
+                secs: super::MAX_PUBLISH_WAIT_SECS + 1,
+                max: super::MAX_PUBLISH_WAIT_SECS,
+            }),
+            "{mode_str}"
+        );
+    }
+}
+
+fn config_with_scope_timing(mode: &str, ttl_secs: u32, deadline_secs: u32) -> EventBrokerConfig {
+    serde_json::from_value(json!({
+        "mode": mode,
+        "streaming": {
+            "authz_scope_ttl_secs": ttl_secs,
+            "authz_eval_deadline_secs": deadline_secs,
+        },
+        "backends": { "main": { "type": MEMORY_BACKEND } },
+        "backend_routing": { TOPIC_TYPE: "main" },
+    }))
+    .expect("test configuration deserializes")
+}
+
+/// Every delivery-serving mode refuses a scope TTL at `2 x deadline + 2`, the
+/// `ignore` refresh lead: a refreshed group would be due again at once.
+#[test]
+fn a_scope_ttl_within_two_deadlines_of_the_refresh_lead_is_refused() {
+    for (mode_str, mode) in [
+        ("standalone", DeploymentMode::Standalone),
+        ("cluster_delivery", DeploymentMode::ClusterDelivery),
+    ] {
+        let cfg = config_with_scope_timing(mode_str, 22, 10);
+
+        assert_eq!(
+            check(&cfg, mode).err(),
+            Some(Error::ScopeTtlTooShort {
+                ttl_secs: 22,
+                deadline_secs: 10,
+            }),
+            "{mode_str}"
+        );
+        assert_eq!(
+            Error::ScopeTtlTooShort {
+                ttl_secs: 22,
+                deadline_secs: 10,
+            }
+            .to_string(),
+            "streaming: authz_scope_ttl_secs is 22 and authz_eval_deadline_secs is 10; in \
+             standalone and cluster_delivery modes authz_scope_ttl_secs must be greater than 2 x \
+             authz_eval_deadline_secs + 2, so a stream's consume scope is refreshed ahead of its \
+             expiry"
+        );
+    }
+}
+
+/// One second past the `ignore` refresh lead passes where delivery runs.
+/// Both modes run a backend, so a passing check returns the proved
+/// deployment: its shape tells the pass from the `Ok(None)` of a mode with
+/// no backend, as `Deployment` has no `PartialEq`.
+#[test]
+fn a_scope_ttl_past_the_refresh_lead_is_accepted() {
+    for (mode_str, mode) in [
+        ("standalone", DeploymentMode::Standalone),
+        ("cluster_delivery", DeploymentMode::ClusterDelivery),
+    ] {
+        let cfg = config_with_scope_timing(mode_str, 23, 10);
+        let checked = check(&cfg, mode);
+        let Ok(Some(_)) = &checked else {
+            panic!("{mode_str}: expected the proved deployment, got {checked:?}");
+        };
+    }
+}
+
+/// The rule binds the delivery-serving modes only: `cluster_ingest` opens no
+/// stream, so it carries the `streaming` section without being subject to it.
+/// It runs a backend, so the check returns the proved deployment; its shape
+/// is the observable, as `Deployment` has no `PartialEq`.
+#[test]
+fn a_mode_without_delivery_accepts_a_short_scope_ttl() {
+    let cfg = config_with_scope_timing("cluster_ingest", 22, 10);
+    let checked = check(&cfg, DeploymentMode::ClusterIngest);
+    let Ok(Some(_)) = &checked else {
+        panic!("expected the proved deployment, got {checked:?}");
+    };
+}
+
+/// The cap itself, and a zero wait (every sync publish answered `202` at once),
+/// are within bounds in every ingest-serving mode.
+#[test]
+fn an_ingest_mode_accepts_the_publish_wait_cap_and_zero() {
+    for (mode_str, mode) in [
+        ("standalone", DeploymentMode::Standalone),
+        ("cluster_ingest", DeploymentMode::ClusterIngest),
+    ] {
+        for wait in [super::MAX_PUBLISH_WAIT_SECS, 0] {
+            let cfg = config_with_publish_wait(mode_str, wait);
+            assert!(
+                check(&cfg, mode).is_ok(),
+                "{mode_str}: wait={wait} is within bounds"
+            );
+        }
+    }
+}
+
+/// The ordering that keeps a synchronous publish from being answered `504`
+/// after it already committed: the hold cap stays below the ingest publish
+/// deadline (so the broker never holds past it), which stays below the
+/// dispatcher's outer deadline (so a two-gateway cluster publish is bounded,
+/// not cut). Inverting either relationship reopens that window, so it is pinned
+/// at compile time.
+#[test]
+fn the_publish_deadlines_keep_the_hold_inside_the_declared_route_deadlines() {
+    const {
+        assert!(
+            (super::MAX_PUBLISH_WAIT_SECS as u64) < super::PUBLISH_ROUTE_TIMEOUT_SECS,
+            "the hold cap must stay below the ingest publish route deadline",
+        );
+        assert!(
+            super::PUBLISH_ROUTE_TIMEOUT_SECS < super::DISPATCHER_PUBLISH_ROUTE_TIMEOUT_SECS,
+            "the dispatcher's outer deadline must exceed the ingest publish deadline",
+        );
+    }
+}
+
+/// The cap binds the ingest-serving modes only: `cluster_delivery` never
+/// enqueues, so it carries the `publish` section without being subject to the
+/// rule.
+#[test]
+fn a_non_ingest_mode_is_not_subject_to_the_publish_wait_cap() {
+    let cfg = config_with_publish_wait("cluster_delivery", super::MAX_PUBLISH_WAIT_SECS * 100);
+
+    assert!(
+        check(&cfg, DeploymentMode::ClusterDelivery).is_ok(),
+        "a non-ingest role is unrestricted"
+    );
 }
 
 /// A dispatcher holds no registry: it carries the sections without being

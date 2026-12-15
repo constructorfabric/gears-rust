@@ -72,6 +72,9 @@ jobs:
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
+          # git diff instead of the PR-files REST API: that call spends the shared
+          # GITHUB_TOKEN budget (1,000/h per repo) in the job-start burst.
+          token: ''
           filters: |
             docker:
               - 'testing/docker/**'
@@ -82,7 +85,7 @@ jobs:
               - '.github/workflows/e2e.yml'
               # Workspace-level pins. The in-image build is a full `cargo
               # build` of the workspace, so a member list, a lockfile bump, a
-              # toolchain bump or the PDFIUM pin in .cargo/config.toml can
+              # toolchain bump or a change to .cargo/config.toml can
               # break it without any Dockerfile changing — which is exactly
               # how #4798 happened. Root files only: '**/Cargo.toml' would
               # fire the 60-minute job on nearly every Rust PR.
@@ -186,7 +189,9 @@ jobs:
 
   e2e:
     runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
-    timeout-minutes: 45
+    # PR runs take about 30 minutes, but a manual run on main on 2026-11-26
+    # needed more than 45 and was cut off in its last suite.
+    timeout-minutes: 75
 
     steps:
       - name: Checkout
@@ -305,9 +310,20 @@ jobs:
           PYTEST_ADDOPTS: "--junitxml=${{ github.workspace }}/test-results/e2e/usage-collector-clickhouse.xml -o junit_suite_name=e2e-usage-collector-clickhouse"
         run: tools/scripts/with_rust_annotations.sh make e2e-usage-collector BACKEND=clickhouse
 
-      # Self-managed OoP (loopback, no k8s) suite: builds flight-control + three
+      # Focused suite: its e2e.yaml adds QE, the quota resolver in front of it,
+      # QE's storage plugin, the cluster profile and the GTS catalog to a server
+      # of its own, and sets the env var the suite needs, so `make e2e-local`
+      # above skips it.
+      - name: Run quota-enforcement and quota-resolver E2E tests (focused server)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        env:
+          PYTEST_ADDOPTS: "--junitxml=${{ github.workspace }}/test-results/e2e/quota-enforcement.xml -o junit_suite_name=e2e-quota-enforcement"
+        run: tools/scripts/with_rust_annotations.sh make e2e-local SUITE=quota-enforcement
+
+      # Self-managed OoP (loopback, no k8s) suite: builds flight-control + four
       # oop_module gear binaries and orchestrates them as processes itself, so it
-      # bypasses run_e2e.py and runs via its own target.
+      # bypasses run_e2e.py and runs via its own target. Covers contract calls
+      # between gears over REST and over gRPC.
       - name: Run OoP (loopback) E2E tests
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         env:
@@ -365,10 +381,43 @@ jobs:
             ${{ github.workspace }}/testing/e2e/logs/**
             ${{ runner.home }}/.constructorfabric/logs/**
 
+      # Own App budget, separate from the shared GITHUB_TOKEN pool (GitHub App per workflow family)
+      - name: Mint gears-rust-nightly app token
+        id: app
+        # Unset variable, or a fork/Dependabot run without secrets: skip and fall back to GITHUB_TOKEN.
+        if: >-
+          !cancelled() &&
+          github.event_name == 'schedule' &&
+          vars.GEARS_NIGHTLY_APP_CLIENT_ID != '' &&
+          github.actor != 'dependabot[bot]' &&
+          !github.event.pull_request.head.repo.fork
+        continue-on-error: true  # a bad key or missing install must never fail the job
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.GEARS_NIGHTLY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GEARS_NIGHTLY_APP_PRIVATE_KEY }}
+          permission-contents: read
+          permission-issues: write
+      - name: Report API token source
+        if: ${{ !cancelled() && github.event_name == 'schedule' }}
+        env:
+          APP_TOKEN_SET: ${{ steps.app.outputs.token != '' }}
+          MINT_OUTCOME: ${{ steps.app.outcome }}
+          API_TOKEN: ${{ steps.app.outputs.token || github.token }}
+        run: |
+          if [ "$APP_TOKEN_SET" = true ]; then src=gears-rust-nightly; echo "::notice::GitHub API token: gears-rust-nightly app"
+          elif [ "$MINT_OUTCOME" = failure ]; then src=github-token; echo "::warning::gears-rust-nightly app token mint failed; using GITHUB_TOKEN"
+          else src=github-token; echo "::notice::GitHub API token: GITHUB_TOKEN (gears-rust-nightly app not configured or fork run)"; fi
+          # GET /rate_limit is free; one sample per job gives a per-token time series (see the API limits plan).
+          core=$(curl -fsS -m 10 -H "Authorization: Bearer $API_TOKEN" -H "Accept: application/vnd.github+json" \
+            https://api.github.com/rate_limit 2>/dev/null | tr -d ' \n' | sed -n 's/.*"core":{\([^}]*\)}.*/\1/p' | tr -d '"' | tr ',' ' ' | sed 's/:/=/g') || true
+          echo "RATE-APP ts=$(date -u +%Y-%m-%dT%H:%M:%SZ) token=$src workflow=$GITHUB_WORKFLOW job=$GITHUB_JOB ${core:-unavailable}"
+
       - name: Create or update issue on nightly failure
         if: failure() && github.event_name == 'schedule'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
+          github-token: ${{ steps.app.outputs.token || github.token }}
           script: |
             const owner = context.repo.owner;
             const repo = context.repo.repo;
@@ -432,7 +481,7 @@ jobs:
                 repo,
                 title,
                 body,
-                labels: ["bug", "e2e-nightly", "ci"],
+                labels: ["bug", "e2e-nightly", "ci", "nightly"],
               });
               await tryAssign(created.data.number);
             }
@@ -446,3 +495,233 @@ jobs:
           title: Nightly E2E failed
           subject: Nightly E2E
           result: success
+          github-token: ${{ steps.app.outputs.token || github.token }}
+
+  # The four event-broker process steps (~25 min) run as their own job so the
+  # `e2e` job stays under its 75-minute timeout (#6461); setup mirrors the
+  # `e2e` job (the moved steps gate on its `setup` step id) and post/nightly
+  # steps are duplicated because a failure here no longer fails the `e2e` job.
+  # Accepted nightly race: the two jobs run in parallel, so on a nightly where
+  # one succeeds and the other fails, the succeeding job's close step may close
+  # the nightly issue while the failing job's create step comments on it; once
+  # the issue is closed, the next failure opens a new issue (the create steps
+  # search is:open only).
+  e2e-event-broker-process:
+    runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup show
+
+      - name: Set up the shared build cache
+        id: cache
+        uses: ./.github/actions/ci-cache
+        with:
+          rust: true
+          downloads: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          downloads-key: cargo-${{ hashFiles('**/Cargo.lock') }}
+          downloads-restore-keys: cargo-
+
+      - name: Cache Cargo/target
+        if: ${{ steps.cache.outputs.mode == 'none' }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          cache-targets: false
+          shared-key: pr-${{ runner.os }}-e2e-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Install Python dependencies
+        id: setup
+        run: pip install -r testing/e2e/requirements.txt
+
+      - name: Run event-broker split-process Rust tests
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: tools/scripts/with_rust_annotations.sh make test-event-broker-cutover
+
+      # Builds flight-control, the broker and the expense-reports example's two
+      # binaries, then runs the example's processes together on loopback (no
+      # Docker).
+      - name: Run event-broker expense-reports process tests
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: tools/scripts/with_rust_annotations.sh make test-event-broker-expense-reports
+
+      - name: Set up Node for the expense-reports page
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - name: Test the expense-reports page
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        working-directory: examples/event-broker-expense-reports/ui
+        run: npm ci && npm test
+
+      - name: Run current-source event-broker cutover tests
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        env:
+          PYTEST_ADDOPTS: "--junitxml=${{ github.workspace }}/test-results/e2e/event-broker-remote.xml -o junit_suite_name=e2e-event-broker-remote"
+        run: tools/scripts/with_rust_annotations.sh make test-event-broker-cutover-current
+
+      - name: Add source locations to E2E reports
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          shopt -s nullglob
+          reports=(test-results/e2e/*.xml)
+          if [ ${#reports[@]} -gt 0 ]; then
+            python3 tools/scripts/junit_enrich.py --github "${reports[@]}" \
+              || echo "::warning::could not add source locations to the E2E reports"
+          fi
+
+      - name: Upload E2E test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-tests-event-broker-process
+          path: test-results/e2e/*.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload E2E logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-logs-event-broker-process-${{ github.run_id }}
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            ${{ github.workspace }}/testing/e2e/logs/**
+            ${{ runner.home }}/.constructorfabric/logs/**
+
+      - name: Mint gears-rust-nightly app token
+        id: app
+        # Unset variable, or a fork/Dependabot run without secrets: skip and fall back to GITHUB_TOKEN.
+        if: >-
+          !cancelled() &&
+          github.event_name == 'schedule' &&
+          vars.GEARS_NIGHTLY_APP_CLIENT_ID != '' &&
+          github.actor != 'dependabot[bot]' &&
+          !github.event.pull_request.head.repo.fork
+        continue-on-error: true  # a bad key or missing install must never fail the job
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.GEARS_NIGHTLY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GEARS_NIGHTLY_APP_PRIVATE_KEY }}
+          permission-contents: read
+          permission-issues: write
+      - name: Report API token source
+        if: ${{ !cancelled() && github.event_name == 'schedule' }}
+        env:
+          APP_TOKEN_SET: ${{ steps.app.outputs.token != '' }}
+          MINT_OUTCOME: ${{ steps.app.outcome }}
+          API_TOKEN: ${{ steps.app.outputs.token || github.token }}
+        run: |
+          if [ "$APP_TOKEN_SET" = true ]; then src=gears-rust-nightly; echo "::notice::GitHub API token: gears-rust-nightly app"
+          elif [ "$MINT_OUTCOME" = failure ]; then src=github-token; echo "::warning::gears-rust-nightly app token mint failed; using GITHUB_TOKEN"
+          else src=github-token; echo "::notice::GitHub API token: GITHUB_TOKEN (gears-rust-nightly app not configured or fork run)"; fi
+          # GET /rate_limit is free; one sample per job gives a per-token time series (see the API limits plan).
+          core=$(curl -fsS -m 10 -H "Authorization: Bearer $API_TOKEN" -H "Accept: application/vnd.github+json" \
+            https://api.github.com/rate_limit 2>/dev/null | tr -d ' \n' | sed -n 's/.*"core":{\([^}]*\)}.*/\1/p' | tr -d '"' | tr ',' ' ' | sed 's/:/=/g') || true
+          echo "RATE-APP ts=$(date -u +%Y-%m-%dT%H:%M:%SZ) token=$src workflow=$GITHUB_WORKFLOW job=$GITHUB_JOB ${core:-unavailable}"
+
+      - name: Create or update issue on nightly failure
+        if: failure() && github.event_name == 'schedule'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ steps.app.outputs.token || github.token }}
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const sha = context.sha;
+
+            let assignee = context.actor;
+            try {
+              const commit = await github.rest.repos.getCommit({
+                owner,
+                repo,
+                ref: sha,
+              });
+              assignee =
+                commit.data.author?.login ||
+                commit.data.committer?.login ||
+                context.actor;
+            } catch (e) {
+              core.info(`Could not fetch commit author, falling back to actor: ${e.message}`);
+            }
+
+            async function tryAssign(issueNumber) {
+              try {
+                await github.rest.issues.update({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  assignees: [assignee],
+                });
+              } catch (e) {
+                core.warning(`Could not assign to ${assignee}: ${e.message}`);
+              }
+            }
+
+            const title = "Nightly E2E failed";
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const body = [
+              "Nightly E2E tests failed.",
+              "",
+              `- Commit: ${sha}`,
+              `- Assigned to (latest commit author): @${assignee}`,
+              `- Workflow run: ${runUrl}`,
+            ].join("\n");
+
+            const search = await github.rest.search.issuesAndPullRequests({
+              q: `repo:${owner}/${repo} is:issue is:open in:title "${title}" label:e2e-nightly`,
+              per_page: 1,
+            });
+
+            if (search.data.items.length > 0) {
+              const issue = search.data.items[0];
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issue.number,
+                body: `New failure detected.\n\n- Commit: ${sha}\n- Run: ${runUrl}`,
+              });
+              await tryAssign(issue.number);
+            } else {
+              const created = await github.rest.issues.create({
+                owner,
+                repo,
+                title,
+                body,
+                labels: ["bug", "e2e-nightly", "ci", "nightly"],
+              });
+              await tryAssign(created.data.number);
+            }
+
+      - name: Close nightly issue on success
+        if: success() && github.event_name == 'schedule'
+        uses: ./.github/actions/nightly-issue
+        with:
+          title: Nightly E2E failed
+          subject: Nightly E2E
+          result: success
+          github-token: ${{ steps.app.outputs.token || github.token }}

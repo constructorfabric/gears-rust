@@ -5,6 +5,7 @@ fn cluster() -> Topology {
         name: "uc".to_owned(),
         records_local: "usage_records_local".to_owned(),
         catalog_local: "usage_type_catalog_local".to_owned(),
+        zoo_path: None,
         insert_quorum: None,
     }
 }
@@ -38,6 +39,7 @@ fn cluster_insert_quorum_is_forwarded_when_configured() {
         name: "uc".to_owned(),
         records_local: "usage_records_local".to_owned(),
         catalog_local: "usage_type_catalog_local".to_owned(),
+        zoo_path: None,
         insert_quorum: Some("auto".to_owned()),
     };
     assert!(
@@ -75,7 +77,8 @@ fn cluster_mutation_targets_local_table_on_cluster() {
 #[test]
 fn from_config_maps_the_cluster_block() {
     let json = r#"{ "database_url": "https://u:p@h/db", "async_insert": false,
-                    "cluster": { "name": "uc", "insert_quorum": "2" } }"#;
+                    "cluster": { "name": "uc", "insert_quorum": "2",
+                                 "zoo_path": "/ch/{shard}/{table}" } }"#;
     let cfg: ClickHousePluginConfig = serde_json::from_str(json).unwrap();
     assert_eq!(
         Topology::from_config(&cfg),
@@ -83,6 +86,7 @@ fn from_config_maps_the_cluster_block() {
             name: "uc".to_owned(),
             records_local: "usage_records_local".to_owned(),
             catalog_local: "usage_type_catalog_local".to_owned(),
+            zoo_path: Some("/ch/{shard}/{table}".to_owned()),
             insert_quorum: Some("2".to_owned()),
         }
     );

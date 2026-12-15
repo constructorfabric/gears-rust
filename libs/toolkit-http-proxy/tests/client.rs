@@ -22,7 +22,8 @@ use support::{Wire, body_string, client, echo, test_config, text, upstream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use toolkit_http_proxy::{
     CachedProtocol, ConnectionInfo, ErrorKind, Observer, ProtocolPolicy, ProxyClient, RootStore,
-    Target, Transport, UpgradeOutcome, empty_body, full_body, stream_body,
+    Target, Transport, UpgradeOutcome, empty_body, full_body, replay_tee, sized_stream_body,
+    stream_body,
 };
 
 fn get(path: &str) -> Request<toolkit_http_proxy::ProxyBody> {
@@ -219,6 +220,80 @@ async fn streaming_request_bodies_are_forwarded() {
     }
 }
 
+/// An upstream that answers with the framing it received and the body length.
+async fn framing_echo(wire: Wire) -> support::Upstream {
+    upstream(wire, |req: Request<Incoming>| async move {
+        let field = |name: &str| {
+            req.headers()
+                .get(name)
+                .map_or("none".to_owned(), |v| v.to_str().unwrap().to_owned())
+        };
+        let framing = format!(
+            "cl={} te={}",
+            field("content-length"),
+            field("transfer-encoding")
+        );
+        let body = req.into_body().collect().await;
+        text(match body {
+            Ok(body) => format!("{framing} len={}", body.to_bytes().len()),
+            Err(_) => format!("{framing} incomplete"),
+        })
+    })
+    .await
+}
+
+fn sized_post(parts: &[&'static str], len: u64) -> Request<toolkit_http_proxy::ProxyBody> {
+    let chunks = stream::iter(parts.to_vec())
+        .map(|p| Ok::<_, std::io::Error>(Bytes::from_static(p.as_bytes())));
+    Request::post("/upload")
+        .body(sized_stream_body(chunks, len))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn sized_streams_are_sent_with_content_length() {
+    for wire in [Wire::Plain, Wire::TlsH2] {
+        let up = framing_echo(wire).await;
+        let c = client();
+        let resp = c
+            .send(&up.target(wire), sized_post(&["hello ", "world"], 11))
+            .await
+            .unwrap();
+        assert_eq!(body_string(resp).await, "cl=11 te=none len=11", "{wire:?}");
+    }
+}
+
+#[tokio::test]
+async fn sized_streams_of_the_wrong_length_never_complete() {
+    for wire in [Wire::Plain, Wire::TlsH2] {
+        for (name, parts) in [
+            ("short", &["hello"][..]),
+            ("long", &["hello ", "world!"][..]),
+        ] {
+            let up = framing_echo(wire).await;
+            let c = client();
+            let err = c
+                .send(&up.target(wire), sized_post(parts, 11))
+                .await
+                .expect_err("a body of the wrong length must fail the request");
+            // hyper reports a failed body as a user error and keeps it as
+            // the source; the HTTP/2 upload task logs it and aborts.
+            if wire == Wire::Plain {
+                assert_eq!(err.kind(), ErrorKind::InvalidRequest, "{name}: {err}");
+                let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+                let mut declared = false;
+                while let Some(e) = cause {
+                    declared |= e.to_string().contains("declared");
+                    cause = e.source();
+                }
+                assert!(declared, "{name}: {err:?}");
+            } else {
+                assert_eq!(err.kind(), ErrorKind::Write, "{name}: {err}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn h2_request_trailers_lose_hop_fields() {
     // The upstream answers with the names of the trailers it received.
@@ -252,6 +327,210 @@ async fn h2_request_trailers_lose_hop_fields() {
         .unwrap();
     let names = body_string(client().send(&up.target(Wire::TlsH2), req).await.unwrap()).await;
     assert_eq!(names, "grpc-status");
+}
+
+/// A body of known length that ends with trailers.
+struct SizedWithTrailers {
+    data: Option<Bytes>,
+    trailers: Option<http::HeaderMap>,
+    len: u64,
+}
+
+impl hyper::body::Body for SizedWithTrailers {
+    type Data = Bytes;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let frame = match self.data.take() {
+            Some(data) => Some(Ok(Frame::data(data))),
+            None => self.trailers.take().map(|t| Ok(Frame::trailers(t))),
+        };
+        std::task::Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.data.is_none() && self.trailers.is_none()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        hyper::body::SizeHint::with_exact(self.len)
+    }
+}
+
+/// What the upstream received: `body;content-length;trailer
+/// declaration;trailer names`.
+async fn request_trailers_as_received(wire: Wire) -> Vec<(&'static str, String)> {
+    let up = upstream(wire, |req: Request<Incoming>| async move {
+        let header = |name: &str| {
+            req.headers()
+                .get(name)
+                .map_or("none".to_owned(), |v| v.to_str().unwrap().to_owned())
+        };
+        let (len, declared) = (header("content-length"), header("trailer"));
+        let collected = req.into_body().collect().await.unwrap();
+        let mut names: Vec<String> = collected
+            .trailers()
+            .map(|t| t.keys().map(|k| k.as_str().to_owned()).collect())
+            .unwrap_or_default();
+        names.sort_unstable();
+        let data = String::from_utf8(collected.to_bytes().to_vec()).unwrap();
+        text(format!("{data};{len};{declared};{}", names.join(",")))
+    })
+    .await;
+    let trailers = |pairs: &[(&'static str, &'static str)]| {
+        let mut trailers = http::HeaderMap::new();
+        for (name, value) in pairs {
+            trailers.insert(*name, http::HeaderValue::from_static(value));
+        }
+        trailers
+    };
+    let streamed = |pairs: &[(&'static str, &'static str)]| {
+        let frames = stream::iter([
+            Frame::data(Bytes::from_static(b"payload")),
+            Frame::trailers(trailers(pairs)),
+        ])
+        .map(Ok::<_, Box<dyn std::error::Error + Send + Sync>>);
+        BodyExt::boxed_unsync(StreamBody::new(frames))
+    };
+    let sent = [
+        ("x-checksum", "abc"),
+        ("x-undeclared", "1"),
+        ("x-hop", "1"),
+        ("content-length", "7"),
+        ("authorization", "Bearer smuggled"),
+        ("cookie", "s=1"),
+        ("x-forwarded-for", "203.0.113.7"),
+    ];
+    let c = client();
+    let t = up.target(wire);
+    let mut seen = Vec::new();
+    for (case, req) in [
+        (
+            "declared",
+            Request::post("/")
+                .header(
+                    "trailer",
+                    "x-checksum, x-hop, content-length, authorization, cookie, x-forwarded-for",
+                )
+                .header("connection", "x-hop")
+                .body(streamed(&sent)),
+        ),
+        ("undeclared", Request::post("/").body(streamed(&sent))),
+        (
+            "trailers' own connection",
+            Request::post("/")
+                .header("trailer", "x-checksum, x-other")
+                .body(streamed(&[
+                    ("connection", "x-checksum"),
+                    ("x-checksum", "abc"),
+                    ("x-other", "1"),
+                ])),
+        ),
+        (
+            "buffered",
+            Request::post("/")
+                .header("trailer", "x-checksum")
+                .body(full_body(Bytes::from_static(b"hello"))),
+        ),
+        (
+            "known length with trailers",
+            Request::post("/")
+                .header("trailer", "x-checksum")
+                .body(BodyExt::boxed_unsync(SizedWithTrailers {
+                    data: Some(Bytes::from_static(b"payload")),
+                    trailers: Some(trailers(&[("x-checksum", "abc")])),
+                    len: 7,
+                })),
+        ),
+        (
+            "known length, undeclared",
+            Request::post("/").body(BodyExt::boxed_unsync(SizedWithTrailers {
+                data: Some(Bytes::from_static(b"payload")),
+                trailers: Some(trailers(&[("x-checksum", "abc")])),
+                len: 7,
+            })),
+        ),
+        (
+            "empty GET",
+            Request::get("/")
+                .header("trailer", "x-checksum")
+                .body(empty_body()),
+        ),
+        (
+            "empty POST",
+            Request::post("/")
+                .header("trailer", "x-checksum")
+                .body(empty_body()),
+        ),
+    ] {
+        let resp = c.send(&t, req.unwrap()).await.unwrap();
+        seen.push((case, body_string(resp).await));
+    }
+    seen
+}
+
+#[tokio::test]
+async fn http1_request_trailers_follow_the_declaration() {
+    // hyper sends only the declared trailers, and the declaration has lost
+    // framing, hop, credential and forwarding names. A body that declares
+    // trailers is chunked even when its length is known, so they go out; an
+    // undeclared body of known length keeps `Content-Length` and carries none.
+    assert_eq!(
+        request_trailers_as_received(Wire::Plain).await,
+        [
+            ("declared", "payload;none;x-checksum;x-checksum".to_owned()),
+            ("undeclared", "payload;none;none;".to_owned()),
+            (
+                "trailers' own connection",
+                "payload;none;x-checksum, x-other;x-other".to_owned()
+            ),
+            ("buffered", "hello;none;x-checksum;".to_owned()),
+            (
+                "known length with trailers",
+                "payload;none;x-checksum;x-checksum".to_owned()
+            ),
+            ("known length, undeclared", "payload;7;none;".to_owned()),
+            ("empty GET", ";none;x-checksum;".to_owned()),
+            ("empty POST", ";0;x-checksum;".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn h2_request_trailers_are_sanitized_and_keep_the_declaration() {
+    // HTTP/2 sends every trailer, sanitized: undeclared ones arrive too. A
+    // body that declares trailers states no length, as on HTTP/1.1.
+    assert_eq!(
+        request_trailers_as_received(Wire::TlsH2).await,
+        [
+            (
+                "declared",
+                "payload;none;x-checksum;x-checksum,x-undeclared".to_owned()
+            ),
+            (
+                "undeclared",
+                "payload;none;none;x-checksum,x-hop,x-undeclared".to_owned()
+            ),
+            (
+                "trailers' own connection",
+                "payload;none;x-checksum, x-other;x-other".to_owned()
+            ),
+            ("buffered", "hello;none;x-checksum;".to_owned()),
+            (
+                "known length with trailers",
+                "payload;none;x-checksum;x-checksum".to_owned()
+            ),
+            (
+                "known length, undeclared",
+                "payload;7;none;x-checksum".to_owned()
+            ),
+            ("empty GET", ";none;x-checksum;".to_owned()),
+            ("empty POST", ";0;x-checksum;".to_owned()),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -858,15 +1137,38 @@ async fn http_version_of_response_is_reported() {
 /// stream with `HTTP_1_1_REQUIRED` (counting them); its HTTP/1.1 side answers
 /// `h1`, followed by `:` and the request body when there is one.
 async fn h2_requires_h1() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+    let (addr, streams, _) = h2_requires_h1_observed(0).await;
+    (addr, streams)
+}
+
+/// What the HTTP/1.1 side of [`h2_requires_h1_observed`] saw.
+#[derive(Default)]
+struct H1Side {
+    /// Request heads read.
+    requests: AtomicUsize,
+    head_read: tokio::sync::Notify,
+    /// Body data frames, in order.
+    frames: parking_lot::Mutex<Vec<Bytes>>,
+    /// Signalled after each frame is recorded.
+    frame_read: tokio::sync::Notify,
+}
+
+/// [`h2_requires_h1`], also reporting what its HTTP/1.1 side saw. Its
+/// HTTP/2 side resets a stream only once it has read more than
+/// `read_before_reset` body bytes (or the body ended).
+async fn h2_requires_h1_observed(
+    read_before_reset: usize,
+) -> (std::net::SocketAddr, Arc<AtomicUsize>, Arc<H1Side>) {
     let acceptor =
         tokio_rustls::TlsAcceptor::from(Arc::new(support::server_tls(&[b"h2", b"http/1.1"])));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let streams = Arc::new(AtomicUsize::new(0));
-    let seen = streams.clone();
+    let h1 = Arc::new(H1Side::default());
+    let (seen, h1_seen) = (streams.clone(), h1.clone());
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
-            let (acceptor, streams) = (acceptor.clone(), streams.clone());
+            let (acceptor, streams, h1) = (acceptor.clone(), streams.clone(), h1.clone());
             tokio::spawn(async move {
                 let Ok(tls) = acceptor.accept(tcp).await else {
                     return;
@@ -875,19 +1177,43 @@ async fn h2_requires_h1() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
                     let Ok(mut conn) = h2::server::handshake(tls).await else {
                         return;
                     };
-                    while let Some(Ok((_req, mut respond))) = conn.accept().await {
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
                         streams.fetch_add(1, Ordering::SeqCst);
-                        respond.send_reset(h2::Reason::HTTP_1_1_REQUIRED);
+                        tokio::spawn(async move {
+                            let mut body = req.into_body();
+                            let mut read = 0;
+                            while read_before_reset > 0 && read <= read_before_reset {
+                                let Some(Ok(chunk)) = body.data().await else {
+                                    break;
+                                };
+                                let _ = body.flow_control().release_capacity(chunk.len());
+                                read += chunk.len();
+                            }
+                            respond.send_reset(h2::Reason::HTTP_1_1_REQUIRED);
+                        });
                     }
                 } else {
-                    let svc = hyper::service::service_fn(|req: Request<Incoming>| async {
-                        let body = req.into_body().collect().await.unwrap().to_bytes();
-                        let answer = if body.is_empty() {
-                            "h1".to_owned()
-                        } else {
-                            format!("h1:{}", String::from_utf8_lossy(&body))
-                        };
-                        Ok::<_, std::convert::Infallible>(text(answer))
+                    let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                        let h1 = h1.clone();
+                        async move {
+                            h1.requests.fetch_add(1, Ordering::SeqCst);
+                            h1.head_read.notify_one();
+                            let mut body = req.into_body();
+                            let mut all = Vec::new();
+                            while let Some(frame) = body.frame().await {
+                                if let Ok(data) = frame.unwrap().into_data() {
+                                    all.extend_from_slice(&data);
+                                    h1.frames.lock().push(data);
+                                    h1.frame_read.notify_one();
+                                }
+                            }
+                            let answer = if all.is_empty() {
+                                "h1".to_owned()
+                            } else {
+                                format!("h1:{}", String::from_utf8_lossy(&all))
+                            };
+                            Ok::<_, std::convert::Infallible>(text(answer))
+                        }
                     });
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(hyper_util::rt::TokioIo::new(tls), svc)
@@ -896,7 +1222,7 @@ async fn h2_requires_h1() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
             });
         }
     });
-    (addr, seen)
+    (addr, seen, h1_seen)
 }
 
 fn replayable_post(data: &'static [u8]) -> Request<toolkit_http_proxy::ProxyBody> {
@@ -965,6 +1291,203 @@ async fn http_1_1_required_never_resends_a_streamed_body() {
 }
 
 #[tokio::test]
+async fn http_1_1_required_resends_a_teed_stream_from_its_copy() {
+    // The refusal comes only after the upstream read the whole body, so the
+    // resend can only come from the copy.
+    let (addr, streams, _) = h2_requires_h1_observed(7).await;
+    let c = client();
+    let target = Target::new(addr, "localhost", Transport::Tls);
+    let chunks = stream::iter(["pay", "load"].map(|p| Ok::<_, std::io::Error>(Bytes::from(p))));
+    let (body, tee) = replay_tee(sized_stream_body(chunks, 7), 1024);
+    let mut post = Request::post("/").body(body).unwrap();
+    post.extensions_mut().insert(tee.clone());
+    let resp = c.send(&target, post).await.expect("resent over HTTP/1.1");
+    assert_eq!(resp.version(), Version::HTTP_11);
+    assert_eq!(body_string(resp).await, "h1:payload");
+    assert_eq!(streams.load(Ordering::SeqCst), 1);
+    assert_eq!(tee.retained_bytes(), 0, "the copy is freed once answered");
+}
+
+/// A sized body fed by the test, chunk by chunk.
+fn channel_body(
+    len: u64,
+) -> (
+    tokio::sync::mpsc::UnboundedSender<Result<Bytes, std::io::Error>>,
+    toolkit_http_proxy::ProxyBody,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
+    let rx = stream::unfold(rx, |mut rx| async {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    (tx, sized_stream_body(rx, len))
+}
+
+/// Bounds every wait: generous, as a TLS key share on macOS can stall for
+/// seconds while many tests handshake at once.
+const WAIT: Duration = Duration::from_secs(30);
+
+#[tokio::test]
+async fn a_resend_sends_the_rest_of_a_body_still_uploading() {
+    // The refusal arrives while the client is still sending: the resend
+    // carries the copy, then the rest as it comes. The refusal comes only
+    // after the upstream read `pay`, so `pay` can only come from the copy.
+    let (addr, streams, h1) = h2_requires_h1_observed(1).await;
+    let c = client();
+    let target = Target::new(addr, "localhost", Transport::Tls);
+    let (tx, body) = channel_body(7);
+    let (body, tee) = replay_tee(body, 1024);
+    let mut post = Request::post("/").body(body).unwrap();
+    post.extensions_mut().insert(tee.clone());
+    tx.send(Ok(Bytes::from_static(b"pay"))).unwrap();
+    let head_read = h1.head_read.notified();
+    let sent = tokio::spawn(async move { c.send(&target, post).await });
+    // The rest goes only once the HTTP/1.1 resend is under way, so the copy
+    // it started from cannot hold it.
+    tokio::time::timeout(WAIT, head_read)
+        .await
+        .expect("the resend reached the HTTP/1.1 side");
+    assert_eq!(streams.load(Ordering::SeqCst), 1);
+    assert!(!tee.is_replayable(), "the resend took the copy");
+    // `load` goes only once the upstream recorded `pay`, so the two cannot
+    // arrive in one read.
+    tokio::time::timeout(WAIT, h1.frame_read.notified())
+        .await
+        .expect("the copy reached the HTTP/1.1 side");
+    tx.send(Ok(Bytes::from_static(b"load"))).unwrap();
+    let resp = tokio::time::timeout(WAIT, sent)
+        .await
+        .expect("no hang")
+        .unwrap()
+        .expect("resent over HTTP/1.1");
+    assert_eq!(body_string(resp).await, "h1:payload");
+    assert_eq!(h1.requests.load(Ordering::SeqCst), 1);
+    // The resend sent the copy, `pay`, on its own, then the rest.
+    let frames = h1.frames.lock().clone();
+    assert_eq!(
+        frames.first().map(|f| &f[..]),
+        Some(&b"pay"[..]),
+        "{frames:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_http1_post_on_a_new_connection_frees_the_copy_before_sending() {
+    // Only a stale keep-alive connection resends on HTTP/1.1, and only an
+    // idempotent request: a POST on a fresh connection never needs the copy.
+    let head_read = Arc::new(tokio::sync::Notify::new());
+    let notify = head_read.clone();
+    let up = upstream(Wire::Plain, move |req: Request<Incoming>| {
+        let notify = notify.clone();
+        async move {
+            notify.notify_one();
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            text(body)
+        }
+    })
+    .await;
+    let c = client();
+    let (tx, body) = channel_body(7);
+    let (body, tee) = replay_tee(body, 1024);
+    let mut post = Request::post("/").body(body).unwrap();
+    post.extensions_mut().insert(tee.clone());
+    tx.send(Ok(Bytes::from_static(b"pay"))).unwrap();
+    let target = up.target(Wire::Plain);
+    let sent = tokio::spawn(async move { c.send(&target, post).await });
+    tokio::time::timeout(WAIT, head_read.notified())
+        .await
+        .expect("the upstream read the head");
+    // The upstream is still reading the body.
+    assert_eq!(tee.retained_bytes(), 0);
+    assert!(!tee.is_replayable());
+    tx.send(Ok(Bytes::from_static(b"load"))).unwrap();
+    let resp = tokio::time::timeout(WAIT, sent)
+        .await
+        .expect("no hang")
+        .unwrap()
+        .unwrap();
+    assert_eq!(body_string(resp).await, "payload");
+}
+
+#[tokio::test]
+async fn a_tee_on_a_request_declaring_trailers_is_freed_at_once() {
+    let head_read = Arc::new(tokio::sync::Notify::new());
+    let notify = head_read.clone();
+    let up = upstream(Wire::TlsH2, move |req: Request<Incoming>| {
+        let notify = notify.clone();
+        async move {
+            notify.notify_one();
+            let _ = req.into_body().collect().await;
+            text("ok")
+        }
+    })
+    .await;
+    let c = client();
+    let (tx, body) = channel_body(7);
+    let (body, tee) = replay_tee(body, 1024);
+    let mut post = Request::post("/")
+        .header("trailer", "x-checksum")
+        .body(body)
+        .unwrap();
+    post.extensions_mut().insert(tee.clone());
+    tx.send(Ok(Bytes::from_static(b"pay"))).unwrap();
+    let target = up.target(Wire::TlsH2);
+    let sent = tokio::spawn(async move { c.send(&target, post).await });
+    tokio::time::timeout(WAIT, head_read.notified())
+        .await
+        .expect("the upstream read the head");
+    assert_eq!(tee.retained_bytes(), 0);
+    assert!(!tee.is_replayable());
+    tx.send(Ok(Bytes::from_static(b"load"))).unwrap();
+    let resp = tokio::time::timeout(WAIT, sent)
+        .await
+        .expect("no hang")
+        .unwrap()
+        .unwrap();
+    assert_eq!(body_string(resp).await, "ok");
+}
+
+#[tokio::test]
+async fn http_1_1_required_never_resends_a_teed_stream_over_its_limit() {
+    // The refusal comes only after the upstream read more than the copy's
+    // limit, so the copy has given up by then.
+    let (addr, streams, _) = h2_requires_h1_observed(4).await;
+    let c = client();
+    let target = Target::new(addr, "localhost", Transport::Tls);
+    let chunks = stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"payload"))]);
+    let (body, tee) = replay_tee(stream_body(chunks), 4);
+    let mut post = Request::post("/").body(body).unwrap();
+    post.extensions_mut().insert(tee);
+    assert!(c.send(&target, post).await.is_err(), "the copy is gone");
+    assert_eq!(streams.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn http_1_1_required_never_resends_a_request_declaring_trailers() {
+    // The replayable copy holds the data only, and the resend would switch
+    // to HTTP/1.1. That holds even when sanitizing leaves no declaration:
+    // every name filtered out, or `Trailer` nominated by `Connection`.
+    let heads: [&[(&str, &str)]; 3] = [
+        &[("trailer", "x-checksum")],
+        &[("trailer", "authorization")],
+        &[("connection", "trailer"), ("trailer", "x-checksum")],
+    ];
+    for head in heads {
+        let (addr, streams) = h2_requires_h1().await;
+        let c = client();
+        let target = Target::new(addr, "localhost", Transport::Tls);
+        let mut post = replayable_post(b"payload");
+        for &(name, value) in head {
+            post.headers_mut()
+                .append(name, http::HeaderValue::from_static(value));
+        }
+        assert!(c.send(&target, post).await.is_err(), "{head:?}");
+        assert_eq!(streams.load(Ordering::SeqCst), 1, "{head:?}");
+        // The host still moves to HTTP/1.1 for the next request.
+        assert_eq!(c.cached_protocol(&target), Some(CachedProtocol::Http1Only));
+    }
+}
+
+#[tokio::test]
 async fn http_1_1_required_is_final_for_an_http2_only_target() {
     let (addr, streams) = h2_requires_h1().await;
     let c = client();
@@ -1021,7 +1544,7 @@ async fn goaway_http_1_1_required_during_setup_falls_back_to_http1() {
     let addr = h2_goaway_requires_h1().await;
     let c = client();
     let target = Target::new(addr, "localhost", Transport::Tls);
-    let resp = tokio::time::timeout(Duration::from_secs(5), c.send(&target, get("/")))
+    let resp = tokio::time::timeout(WAIT, c.send(&target, get("/")))
         .await
         .expect("no hang")
         .expect("connected again over HTTP/1.1");

@@ -47,7 +47,8 @@ fn rate_limit(ratio: f64) -> RateLimitConfig {
         strategy: RateLimitStrategy::default(),
         cost: 1,
         response_headers: false,
-        pool_owner_id: None,
+        shared_pool: None,
+        limit_owner_id: None,
     }
 }
 
@@ -68,7 +69,7 @@ fn headers(pairs: &[(&str, &str)]) -> HeadersConfig {
 }
 
 /// Listing order and `HashMap` order do not change the hash; content,
-/// tenant and ID do; `pool_owner_id` is not content.
+/// tenant and ID do; `shared_pool` and `limit_owner_id` are not content.
 ///
 /// ADR-0018: PERS-GATE-013.
 #[test]
@@ -78,34 +79,53 @@ fn the_content_hash_is_canonical() {
     upstreams.push(upstream_at(root, "other.example.com"));
     upstreams[0].request.headers = Some(headers(&[("a", "1"), ("b", "2"), ("c", "3")]));
     upstreams[0].request.rate_limit = Some(rate_limit(1.5));
-    let base = content_hash(&upstreams, &routes, root);
+    let base = content_hash(&upstreams, &routes, Some(root)).unwrap();
     assert_eq!(base.len(), 64);
     assert!(base.bytes().all(|b| b.is_ascii_hexdigit()));
 
     let mut reordered = upstreams.clone();
     reordered.reverse();
     reordered[1].request.headers = Some(headers(&[("c", "3"), ("a", "1"), ("b", "2")]));
-    assert_eq!(content_hash(&reordered, &routes, root), base);
+    assert_eq!(content_hash(&reordered, &routes, Some(root)).unwrap(), base);
 
     let mut owned = upstreams.clone();
-    owned[0].request.rate_limit.as_mut().unwrap().pool_owner_id = Some(Uuid::new_v4());
-    assert_eq!(content_hash(&owned, &routes, root), base);
+    owned[0].request.rate_limit.as_mut().unwrap().shared_pool =
+        Some(crate::domain::model::SharedPool {
+            owner_id: Uuid::new_v4(),
+            total: 10,
+            window: crate::domain::model::Window::Minute,
+            algorithm: crate::domain::model::RateLimitAlgorithm::TokenBucket,
+        });
+    owned[0].request.rate_limit.as_mut().unwrap().limit_owner_id = Some(Uuid::new_v4());
+    assert_eq!(content_hash(&owned, &routes, Some(root)).unwrap(), base);
 
     // The root tenant fills in instances that name none, as the writes do.
     let mut named = upstreams.clone();
     named[0].tenant_id = None;
-    assert_eq!(content_hash(&named, &routes, root), base);
+    assert_eq!(content_hash(&named, &routes, Some(root)).unwrap(), base);
     let mut unnamed = routes.clone();
     unnamed[0].tenant_id = None;
-    assert_eq!(content_hash(&upstreams, &unnamed, root), base);
+    assert_eq!(
+        content_hash(&upstreams, &unnamed, Some(root)).unwrap(),
+        base
+    );
     // ...so another root tenant changes them.
     let other_root = Uuid::new_v4();
-    assert_ne!(content_hash(&named, &routes, other_root), base, "upstream");
     assert_ne!(
-        content_hash(&upstreams, &unnamed, other_root),
+        content_hash(&named, &routes, Some(other_root)).unwrap(),
+        base,
+        "upstream"
+    );
+    assert_ne!(
+        content_hash(&upstreams, &unnamed, Some(other_root)).unwrap(),
         base,
         "route"
     );
+    // Instances that all name their tenant need no root; one that names none
+    // cannot be hashed without it.
+    assert_eq!(content_hash(&upstreams, &routes, None).unwrap(), base);
+    assert!(content_hash(&named, &routes, None).is_err(), "upstream");
+    assert!(content_hash(&upstreams, &unnamed, None).is_err(), "route");
 
     type Change = Box<dyn Fn(&mut Vec<ProvisionedUpstream>, &mut Vec<ProvisionedRoute>)>;
     let changes: Vec<Change> = vec![
@@ -131,7 +151,11 @@ fn the_content_hash_is_canonical() {
     for (i, change) in changes.iter().enumerate() {
         let (mut u, mut r) = (upstreams.clone(), routes.clone());
         change(&mut u, &mut r);
-        assert_ne!(content_hash(&u, &r, root), base, "change {i}");
+        assert_ne!(
+            content_hash(&u, &r, Some(root)).unwrap(),
+            base,
+            "change {i}"
+        );
     }
 }
 
@@ -185,7 +209,8 @@ fn full_rate_limit() -> RateLimitConfig {
         strategy: RateLimitStrategy::Reject,
         cost: 1,
         response_headers: true,
-        pool_owner_id: None,
+        shared_pool: None,
+        limit_owner_id: None,
     }
 }
 
@@ -244,6 +269,14 @@ fn full_instances(root: Uuid, reversed: bool) -> (Vec<ProvisionedUpstream>, Vec<
             }),
             plugins: Some(full_plugins(reversed)),
             rate_limit: Some(full_rate_limit()),
+            circuit_breaker: Some(crate::domain::model::CircuitBreakerConfig {
+                sharing: SharingMode::Inherit,
+                enabled: true,
+                failure_threshold: 5,
+                timeout_seconds: 30,
+                success_threshold: 3,
+                owner_id: None,
+            }),
             cors: Some(full_cors()),
             tags: vec!["t1".into(), "t2".into()],
             enabled: true,
@@ -428,6 +461,22 @@ fn upstream_mutations() -> Vec<Mutation<CreateUpstreamRequest>> {
         }),
         ("plugins none", |u| u.plugins = None),
         ("rate_limit none", |u| u.rate_limit = None),
+        ("circuit_breaker none", |u| u.circuit_breaker = None),
+        ("circuit_breaker.sharing", |u| {
+            u.circuit_breaker.as_mut().unwrap().sharing = SharingMode::Enforce;
+        }),
+        ("circuit_breaker.enabled", |u| {
+            u.circuit_breaker.as_mut().unwrap().enabled = false;
+        }),
+        ("circuit_breaker.failure_threshold", |u| {
+            u.circuit_breaker.as_mut().unwrap().failure_threshold = 6;
+        }),
+        ("circuit_breaker.timeout_seconds", |u| {
+            u.circuit_breaker.as_mut().unwrap().timeout_seconds = 31;
+        }),
+        ("circuit_breaker.success_threshold", |u| {
+            u.circuit_breaker.as_mut().unwrap().success_threshold = 4;
+        }),
         ("cors none", |u| u.cors = None),
         ("tags", |u| u.tags.reverse()),
         ("enabled", |u| u.enabled = false),
@@ -477,6 +526,28 @@ fn grpc_route_mutations() -> Vec<Mutation<CreateRouteRequest>> {
     ]
 }
 
+/// The encoding is stable: fixed content hashes to the digest OAGW 0.9.0
+/// stored, whether its instances name the root tenant or leave it to the
+/// default. A changed encoding makes every stored state row look changed.
+///
+/// ADR-0018: PERS-GATE-013.
+#[test]
+fn the_content_hash_of_fixed_content_is_pinned() {
+    const PINNED: &str = "258439e92569ea57d14c077882698f0b70713ff4334fcf14f0f18f2683ed1eb7";
+    let root = Uuid::from_u128(0x42);
+    let (mut upstreams, mut routes) = full_instances(root, false);
+    assert_eq!(
+        content_hash_of("0.9.0", &upstreams, &routes, None).unwrap(),
+        PINNED
+    );
+    upstreams[0].tenant_id = None;
+    routes[0].tenant_id = None;
+    assert_eq!(
+        content_hash_of("0.9.0", &upstreams, &routes, Some(root)).unwrap(),
+        PINNED
+    );
+}
+
 /// Every hashed field changes the hash, in both requests and in every
 /// nested config; equal content with its maps filled in another order
 /// hashes the same.
@@ -486,10 +557,10 @@ fn grpc_route_mutations() -> Vec<Mutation<CreateRouteRequest>> {
 fn every_hashed_field_changes_the_content_hash() {
     let root = Uuid::new_v4();
     let (upstreams, routes) = full_instances(root, false);
-    let base = content_hash(&upstreams, &routes, root);
+    let base = content_hash(&upstreams, &routes, Some(root)).unwrap();
 
     let (u, r) = full_instances(root, true);
-    assert_eq!(content_hash(&u, &r, root), base, "map order");
+    assert_eq!(content_hash(&u, &r, Some(root)).unwrap(), base, "map order");
 
     let mut cases: Vec<Case> = Vec::new();
     for (name, f) in upstream_mutations() {
@@ -545,7 +616,7 @@ fn every_hashed_field_changes_the_content_hash() {
     for (name, change) in &cases {
         let (mut u, mut r) = (upstreams.clone(), routes.clone());
         change(&mut u, &mut r);
-        let hash = content_hash(&u, &r, root);
+        let hash = content_hash(&u, &r, Some(root)).unwrap();
         assert_ne!(hash, base, "{name} left the hash unchanged");
         // Each mutation is distinct content, so no two may collide either.
         if let Some(other) = seen.insert(hash, name.clone()) {
@@ -600,9 +671,7 @@ impl Pod {
             &*self.provisioner,
             &ProvisioningMetrics::default(),
             &CancellationToken::new(),
-            upstreams,
-            routes,
-            root,
+            &RegistryInputs::fixed(upstreams, routes, Some(root)),
         )
         .await
         .expect("a gated run")
@@ -623,12 +692,22 @@ impl Pod {
                 &*provisioner,
                 &ProvisioningMetrics::default(),
                 &cancel,
-                &upstreams,
-                &routes,
-                root,
+                &RegistryInputs::fixed(&upstreams, &routes, Some(root)),
             )
             .await
         })
+    }
+
+    async fn upstream_tags(&self, root: Uuid, upstream: &ProvisionedUpstream) -> Vec<String> {
+        use crate::domain::services::ControlPlaneService;
+        self.cp
+            .get_upstream(
+                &super::super::registry_reconcile::provisioning_ctx(root).unwrap(),
+                upstream.request.id.expect("a registry upstream has an id"),
+            )
+            .await
+            .expect("the upstream")
+            .tags
     }
 
     async fn upstream_count(&self, root: Uuid) -> usize {
@@ -779,6 +858,8 @@ gate_cases!(
     a_cancelled_wait_writes_nothing,
     a_failed_run_releases_the_lease_at_once,
     a_rollback_after_an_unclean_run_reconciles,
+    a_pod_applies_the_content_it_reads_under_the_lease,
+    a_failed_reread_releases_the_lease_and_writes_nothing,
 );
 
 /// ADR-0018: PERS-GATE-001.
@@ -789,7 +870,7 @@ async fn an_unchanged_registry_is_not_reconciled_again(state: Arc<dyn RegistrySt
     assert!(reconciled_clean(&pod.run(&upstreams, &routes, root).await));
     assert_eq!(
         state.read().await.unwrap().content_hash,
-        Some(content_hash(&upstreams, &routes, root))
+        Some(content_hash(&upstreams, &routes, Some(root)).unwrap())
     );
     assert_eq!(
         pod.run(&upstreams, &routes, root).await,
@@ -822,7 +903,7 @@ async fn a_waiting_pod_finishes_on_the_holders_hash(state: Arc<dyn RegistryState
     wait.notified().await;
     assert!(!task.is_finished(), "a held lease is waited on");
 
-    let hash = content_hash(&upstreams, &routes, root);
+    let hash = content_hash(&upstreams, &routes, Some(root)).unwrap();
     assert!(state.finish(holder, Some(&hash)).await.unwrap());
     let outcome = task.await.unwrap().unwrap();
     assert_eq!(outcome, RunOutcome::UpToDate { waited: true });
@@ -900,7 +981,7 @@ async fn a_rollback_after_an_unclean_run_reconciles(state: Arc<dyn RegistryState
         state.read().await.unwrap(),
         RegistryState {
             generation: Some(3),
-            content_hash: Some(content_hash(&upstreams, &routes, root)),
+            content_hash: Some(content_hash(&upstreams, &routes, Some(root)).unwrap()),
         }
     );
 }
@@ -971,7 +1052,7 @@ async fn the_stored_generation_never_decreases(state: Arc<dyn RegistryStateStore
     assert_eq!(stored.generation, Some(3));
     assert_eq!(
         stored.content_hash,
-        Some(content_hash(&upstreams, &routes, root))
+        Some(content_hash(&upstreams, &routes, Some(root)).unwrap())
     );
 }
 
@@ -1029,6 +1110,137 @@ async fn a_cancelled_wait_writes_nothing(state: Arc<dyn RegistryStateStore>) {
     assert_eq!(waiting.upstream_count(root).await, 0);
 }
 
+/// One registry read of [`Reads`].
+#[derive(Clone)]
+enum Read {
+    Content(RegistryInputs),
+    Fails,
+    /// Stops the run, as a shutdown during the read would.
+    Cancels(CancellationToken),
+}
+
+/// Registry content that changes between reads: each load returns the next
+/// read, and the last one from then on. Every read after the first checks
+/// that it comes under the lease: the acquisition cleared the stored hash.
+struct Reads {
+    state: Arc<dyn RegistryStateStore>,
+    reads: parking_lot::Mutex<std::collections::VecDeque<Read>>,
+    loads: std::sync::atomic::AtomicUsize,
+}
+
+impl Reads {
+    fn new(state: &Arc<dyn RegistryStateStore>, reads: impl IntoIterator<Item = Read>) -> Self {
+        Self {
+            state: state.clone(),
+            reads: parking_lot::Mutex::new(reads.into_iter().collect()),
+            loads: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl InputSource for Reads {
+    async fn load(&self) -> anyhow::Result<RegistryInputs> {
+        if self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+            assert_eq!(
+                self.state.read().await.unwrap().content_hash,
+                None,
+                "a second read comes under the lease"
+            );
+        }
+        let read = {
+            let mut reads = self.reads.lock();
+            if reads.len() > 1 {
+                reads.pop_front()
+            } else {
+                reads.front().cloned()
+            }
+        };
+        match read.expect("a read") {
+            Read::Content(inputs) => Ok(inputs),
+            Read::Fails => anyhow::bail!("types-registry unavailable"),
+            Read::Cancels(cancel) => {
+                cancel.cancel();
+                std::future::pending().await
+            }
+        }
+    }
+}
+
+/// A pod that read the registry before another pod applied a newer
+/// revision of an instance applies what it reads once it holds the lease,
+/// not its earlier read: the newer revision stays, and so does its hash.
+///
+/// ADR-0018: PERS-GATE-014.
+async fn a_pod_applies_the_content_it_reads_under_the_lease(state: Arc<dyn RegistryStateStore>) {
+    let root = Uuid::new_v4();
+    let (upstreams, routes) = registry_instances(root);
+    let mut revised = upstreams.clone();
+    revised[0].request.tags = vec!["revised".to_owned()];
+    let old = RegistryInputs::fixed(&upstreams, &routes, Some(root));
+    let new = RegistryInputs::fixed(&revised, &routes, Some(root));
+    let new_hash = content_hash(&revised, &routes, Some(root)).unwrap();
+
+    // Another pod applied the revision.
+    let other = Pod::new(&state, None);
+    assert!(reconciled_clean(&other.run(&revised, &routes, root).await));
+    assert_eq!(
+        state.read().await.unwrap().content_hash.as_deref(),
+        Some(new_hash.as_str())
+    );
+
+    // This pod read the registry before the revision, then got the lease.
+    let pod = Pod::new(&state, None);
+    let outcome = gated_reconcile(
+        &pod.gate,
+        &*pod.provisioner,
+        &ProvisioningMetrics::default(),
+        &CancellationToken::new(),
+        &Reads::new(&state, [Read::Content(old), Read::Content(new)]),
+    )
+    .await
+    .expect("a gated run");
+    assert!(reconciled_clean(&outcome), "{outcome:?}");
+    assert_eq!(pod.upstream_tags(root, &revised[0]).await, ["revised"]);
+    assert_eq!(state.read().await.unwrap().content_hash, Some(new_hash));
+}
+
+/// A run whose read under the lease fails, or is cut off by a stop,
+/// releases the lease at once and writes nothing: the read left no
+/// statement that could still land.
+///
+/// ADR-0018: PERS-GATE-006.
+async fn a_failed_reread_releases_the_lease_and_writes_nothing(state: Arc<dyn RegistryStateStore>) {
+    let root = Uuid::new_v4();
+    let (upstreams, routes) = registry_instances(root);
+    let content = Read::Content(RegistryInputs::fixed(&upstreams, &routes, Some(root)));
+    let cancel = CancellationToken::new();
+    for (second, expected_err) in [(Read::Fails, true), (Read::Cancels(cancel.clone()), false)] {
+        let pod = Pod::new(&state, None);
+        let result = gated_reconcile(
+            &pod.gate,
+            &*pod.provisioner,
+            &ProvisioningMetrics::default(),
+            &cancel,
+            &Reads::new(&state, [content.clone(), second]),
+        )
+        .await;
+        match result {
+            Err(_) if expected_err => {}
+            Ok(RunOutcome::Cancelled) if !expected_err => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(pod.upstream_count(root).await, 0);
+        assert_eq!(state.read().await.unwrap().content_hash, None);
+        let probe = Uuid::new_v4();
+        assert!(
+            state.try_acquire(probe, LEASE_TTL, None).await.unwrap(),
+            "the lease was released"
+        );
+        assert!(state.finish(probe, None).await.unwrap());
+    }
+}
+
 /// A run that fails on an outage releases its lease on the way out: another
 /// pod takes it at once instead of waiting out the TTL, and no hash is
 /// recorded.
@@ -1060,9 +1272,7 @@ async fn a_failed_run_releases_the_lease_at_once(state: Arc<dyn RegistryStateSto
         &*pod.provisioner,
         &ProvisioningMetrics::default(),
         &CancellationToken::new(),
-        &upstreams,
-        &routes,
-        root,
+        &RegistryInputs::fixed(&upstreams, &routes, Some(root)),
     )
     .await;
     assert!(result.is_err(), "{result:?}");
@@ -1134,9 +1344,7 @@ async fn gated_run_of(
         &*provisioner,
         &ProvisioningMetrics::default(),
         &CancellationToken::new(),
-        upstreams,
-        routes,
-        root,
+        &RegistryInputs::fixed(upstreams, routes, Some(root)),
     )
     .await
 }
@@ -1242,7 +1450,7 @@ async fn a_hung_state_statement_fails_the_run_after_the_call_timeout() {
             // A claim needs the content recorded and a newer generation.
             let owner = Uuid::new_v4();
             assert!(inner.try_acquire(owner, LEASE_TTL, None).await.unwrap());
-            let hash = content_hash(&upstreams, &routes, root);
+            let hash = content_hash(&upstreams, &routes, Some(root)).unwrap();
             assert!(inner.finish(owner, Some(&hash)).await.unwrap());
         }
         let state: Arc<dyn RegistryStateStore> = Arc::new(HangsOn(inner, hung));

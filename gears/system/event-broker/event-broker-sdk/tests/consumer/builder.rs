@@ -4,18 +4,18 @@ use std::sync::Arc;
 
 use event_broker_sdk::error::ConsumerError;
 use event_broker_sdk::{
-    Consumer, ConsumerBuilder, ConsumerGroupRef, Fallback, GtsInstanceId, HandlerOutcome,
-    InMemoryOffsetManager, RawEvent, SingleEventHandler, gts_id,
+    Consumer, ConsumerBuilder, ConsumerGroupRef, Delivery, EventHandler, EventV1, Fallback,
+    GtsInstanceId, HandlerOutcome, InMemoryOffsetManager, gts_id,
 };
 
 struct NoopHandler;
 
 #[async_trait::async_trait]
-impl SingleEventHandler for NoopHandler {
+impl EventHandler<serde_json::Value> for NoopHandler {
     async fn handle(
         &self,
-        _event: RawEvent,
-        _attempts: u16,
+        _event: EventV1,
+        _delivery: &Delivery,
     ) -> Result<HandlerOutcome, ConsumerError> {
         Ok(HandlerOutcome::Success)
     }
@@ -53,8 +53,8 @@ fn async_commit_om_does_not_implement_commit_offset_in_tx() {
 #[tokio::test]
 async fn consumer_new_unbound_starts_empty() {
     let consumer = Consumer::new();
-    // No slots were spawned; subscription_ids is empty.
-    assert!(consumer.subscription_ids().is_empty());
+    // No slots were spawned, so there are no subscriptions.
+    assert!(consumer.subscriptions().is_empty());
     // Shutdown on an unbound consumer is a no-op.
     consumer.shutdown().await.unwrap();
 }

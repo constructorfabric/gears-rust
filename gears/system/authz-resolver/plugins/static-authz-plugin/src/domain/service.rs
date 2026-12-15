@@ -1,9 +1,12 @@
 // Updated: 2026-04-14 by Constructor Tech
 //! Service implementation for the static `AuthZ` resolver plugin.
 
+use std::sync::Arc;
+
+use authz_resolver_sdk::plugin_api::BatchConcurrency;
 use authz_resolver_sdk::{
-    Capability, Constraint, EvaluationRequest, EvaluationResponse, EvaluationResponseContext,
-    InPredicate, InTenantSubtreePredicate, Predicate,
+    Capability, Constraint, DenyReason, EvaluationRequest, EvaluationResponse,
+    EvaluationResponseContext, InPredicate, InTenantSubtreePredicate, Predicate,
 };
 use toolkit_macros::domain_model;
 use toolkit_security::pep_properties;
@@ -23,10 +26,11 @@ use uuid::Uuid;
 ///   bind via `InTenantSubtree(OWNER_TENANT_ID, tid)` -- without that addition the
 ///   `In(OWNER_TENANT_ID)` clamp restricts visibility to the caller's own tenant row,
 ///   hiding direct-child writes the test fixtures exercise.
-/// - Constraints are OR-ed, and the `SecureORM` compiler drops any predicate whose
-///   property doesn't resolve to a column on the entity being queried -- so the
-///   addition is invisible to PEPs that don't advertise the capability and to entities
-///   that don't expose the property.
+/// - Constraints are OR-ed, and a constraint whose property is unusable fails on its
+///   own: the PEP compiler fails it when the property is outside
+///   `supported_properties`, and `SecureORM` drops it when the property doesn't
+///   resolve to a column (all failing → deny) -- so the addition is invisible to PEPs
+///   that don't advertise the capability and to entities that don't expose the property.
 /// - Emits an empty constraint set when the PEP declares none of the properties above.
 ///   The PEP compiler turns that into `allow_all()`, or a deny under
 ///   `require_constraints` -- this service does not repeat that matrix. Such a permit
@@ -35,12 +39,22 @@ use uuid::Uuid;
 ///   constraint is built.
 #[domain_model]
 #[derive(Default)]
-pub struct Service;
+pub struct Service {
+    /// Bounds of batch fan-out (the config's `batch` section).
+    pub(super) batch_concurrency: Arc<BatchConcurrency>,
+}
 
 impl Service {
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Use `limits` to bound batch fan-out instead of the defaults.
+    #[must_use]
+    pub fn with_batch_concurrency(mut self, limits: BatchConcurrency) -> Self {
+        self.batch_concurrency = Arc::new(limits);
+        self
     }
 
     /// Evaluate an authorization request.
@@ -65,18 +79,12 @@ impl Service {
 
         let Some(tid) = tenant_id else {
             // No tenant resolvable from context or subject - deny access.
-            return EvaluationResponse {
-                decision: false,
-                context: EvaluationResponseContext::default(),
-            };
+            return Self::deny(DenyReason::INVALID_REQUEST);
         };
 
         if tid == Uuid::default() {
             // Nil UUID tenant - deny rather than grant unrestricted access.
-            return EvaluationResponse {
-                decision: false,
-                context: EvaluationResponseContext::default(),
-            };
+            return Self::deny(DenyReason::INVALID_REQUEST);
         }
 
         // This static PDP has no RG client and therefore cannot resolve group
@@ -88,10 +96,7 @@ impl Service {
                 .properties
                 .contains_key("ancestor_group_ids")
         {
-            return EvaluationResponse {
-                decision: false,
-                context: EvaluationResponseContext::default(),
-            };
+            return Self::deny(DenyReason::INVALID_REQUEST);
         }
 
         // Baseline OWNER_TENANT_ID clamp -- the universal shape a PEP binds when its
@@ -127,11 +132,12 @@ impl Service {
         //   declared with `resource_col` (e.g. AM's `tenants` itself,
         //   `no_tenant`) and clamps via the resource id.
         //
-        // The constraints are OR-ed, and the SecureORM compiler drops any
-        // predicate whose property doesn't resolve to a column on the
-        // entity being queried -- so the addition is invisible to PEPs
-        // that don't advertise the capability and to entities that don't
-        // expose the property. Gears that do not opt-in to
+        // The constraints are OR-ed, and a constraint whose property is
+        // unusable fails on its own (the PEP compiler fails it outside
+        // `supported_properties`; SecureORM drops it when the property
+        // doesn't resolve to a column; all failing → deny) -- so the
+        // addition is invisible to PEPs that don't advertise the capability
+        // and to entities that don't expose the property. Gears that do not opt-in to
         // `Capability::TenantHierarchy` see the baseline shape unchanged.
         if advertises_tenant_hierarchy(request) {
             for prop in [pep_properties::OWNER_TENANT_ID, pep_properties::RESOURCE_ID] {
@@ -169,6 +175,11 @@ impl Service {
                 ..Default::default()
             },
         }
+    }
+
+    /// A denial carrying `error_code` (a batch denial must carry one).
+    fn deny(error_code: &str) -> EvaluationResponse {
+        EvaluationResponse::deny(DenyReason::new(error_code))
     }
 }
 

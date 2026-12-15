@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-cluster-sdk"
-version = "0.3.2"
+version = "0.3.10"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -40,6 +40,8 @@ grpc-client = [
     # behind this feature, while the guard itself is always emitted — so a crate
     # projecting a contract whose methods take a security context must forward it.
     "toolkit-contract/grpc-client",
+    # The shared platform-credential interceptor adapter (`internal_auth_interceptor`).
+    "toolkit-contract/platform-credential",
     "dep:toolkit-security",
     "dep:futures-core",
     # Direct deps the generated client and the compiled stubs need by name.
@@ -50,6 +52,8 @@ grpc-client = [
     "dep:async-stream",
     "dep:futures-util",
     "dep:tonic-prost-build",
+    "dep:http-body",
+    "dep:bytes",
 ]
 
 [dependencies]
@@ -116,6 +120,10 @@ prost = { workspace = true, optional = true }
 # Named directly by the generated streaming client bodies.
 async-stream = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
+# The resolving channel wraps each response body so a transport failure while it
+# streams drops the cached cluster address (`InvalidatingBody`).
+http-body = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
 
 [build-dependencies]
 # Optional so a default-feature build runs no protoc and needs none installed.
@@ -129,6 +137,7 @@ name = "gen_grpc_proto"
 required-features = ["grpc-client"]
 
 [dev-dependencies]
+toolkit = { workspace = true, features = ["test-support"] }
 # Backs `tests/protogen_shape.rs`, which asserts that the `cluster.v1` contract IR
 # and DTO schemas actually project to a `.proto`. Three of protogen's constraints
 # are violated by writing ordinary Rust, and one of them — `Vec<u8>` rendering as

@@ -7,29 +7,44 @@ use crate::consumer::ConsumerRoute;
 use crate::consumer::builder::ConsumerBuilder;
 #[cfg(feature = "db")]
 use crate::consumer::builder::WithTx;
-use crate::consumer::dispatcher::SlotDispatcher;
 #[cfg(feature = "db")]
 use crate::consumer::dispatcher::TxSlotDispatcher;
+use crate::consumer::dispatcher::{SlotDispatcher, SlotSettings};
 use crate::consumer::offset_manager::CommitOffset;
-use crate::consumer::{
-    BatchHandlerOutcome, ConsumerGroupRef, ConsumerHandler, SingleEventHandler,
-    SingleEventHandlerAdapter,
-};
+use crate::consumer::types::{BatchHandlerAdapter, DeliverBatch, Delivered, EventHandlerAdapter};
 #[cfg(feature = "db")]
-use crate::consumer::{CommitOffsetInTx, TxConsumerHandler, TxSingleEventHandlerAdapter};
+use crate::consumer::types::{DeliverTxBatch, TxBatchHandlerAdapter, TxEventHandlerAdapter};
+use crate::consumer::{BatchHandler, BatchHandlerOutcome, Delivery, EventBatch, EventHandler};
+#[cfg(feature = "db")]
+use crate::consumer::{
+    CommitOffsetInTx, HandlerOutcome, TxBatchHandler, TxCommitHandle, TxEventHandler,
+};
 use crate::error::{ConsumerError, EventBrokerError};
+use crate::gts::StoredPosition;
 use crate::ids::SubscriptionId;
-use gts::{GtsId, GtsIdPattern, GtsTypeId};
+use gts::{GtsId, GtsIdPattern, GtsInstanceId, GtsTypeId};
 
 struct SlotHandle {
     subscription_id: Arc<tokio::sync::Mutex<Option<SubscriptionId>>>,
     cancel: CancellationToken,
-    join: JoinHandle<Result<(), EventBrokerError>>,
+    join: JoinHandle<()>,
+}
+
+/// A slot task's run ended with an error, posted once into the consumer's failure
+/// mailbox. Stays inside the SDK: `run_blocking` consumes it, nothing re-exports it.
+#[derive(Debug)]
+pub(crate) struct SlotFailure {
+    /// The error the slot's run ended with.
+    pub error: EventBrokerError,
 }
 
 /// Running consumer handle. Carries N subscription task handles.
 pub struct Consumer {
     slots: Vec<SlotHandle>,
+    /// The slots' failure mailbox, capacity `max(parallelism, 1)`. Each slot posts at
+    /// most once, so it never fills; the consumer holds no sender, so a receive ends
+    /// once every slot task has ended without posting.
+    failures: tokio::sync::mpsc::Receiver<SlotFailure>,
 }
 
 /// Public lifecycle handle returned by `ConsumerReady::start()`.
@@ -39,19 +54,19 @@ pub struct ConsumerHandle {
 
 pub(crate) struct RoutedHandlerEntry {
     route: ConsumerRoute,
-    handler: Arc<dyn ConsumerHandler>,
+    handler: Arc<dyn DeliverBatch>,
 }
 
 pub(crate) struct RoutedBatchHandler {
-    default_handler: Option<Arc<dyn ConsumerHandler>>,
+    default_handler: Option<Arc<dyn DeliverBatch>>,
     routes: Vec<RoutedHandlerEntry>,
 }
 
 impl RoutedBatchHandler {
     pub(crate) fn new(
-        default_handler: Option<Arc<dyn ConsumerHandler>>,
+        default_handler: Option<Arc<dyn DeliverBatch>>,
         routes: Vec<ConsumerRoute>,
-        route_handlers: Vec<Arc<dyn ConsumerHandler>>,
+        route_handlers: Vec<Arc<dyn DeliverBatch>>,
     ) -> Result<Self, EventBrokerError> {
         if routes.len() != route_handlers.len() {
             return Err(EventBrokerError::Internal(format!(
@@ -76,21 +91,21 @@ impl RoutedBatchHandler {
 #[cfg(feature = "db")]
 pub(crate) struct TxRoutedHandlerEntry<OM: CommitOffsetInTx> {
     route: ConsumerRoute,
-    handler: Arc<dyn TxConsumerHandler<OM>>,
+    handler: Arc<dyn DeliverTxBatch<OM>>,
 }
 
 #[cfg(feature = "db")]
 pub(crate) struct TxRoutedBatchHandler<OM: CommitOffsetInTx> {
-    default_handler: Option<Arc<dyn TxConsumerHandler<OM>>>,
+    default_handler: Option<Arc<dyn DeliverTxBatch<OM>>>,
     routes: Vec<TxRoutedHandlerEntry<OM>>,
 }
 
 #[cfg(feature = "db")]
 impl<OM: CommitOffsetInTx> TxRoutedBatchHandler<OM> {
     pub(crate) fn new(
-        default_handler: Option<Arc<dyn TxConsumerHandler<OM>>>,
+        default_handler: Option<Arc<dyn DeliverTxBatch<OM>>>,
         routes: Vec<ConsumerRoute>,
-        route_handlers: Vec<Arc<dyn TxConsumerHandler<OM>>>,
+        route_handlers: Vec<Arc<dyn DeliverTxBatch<OM>>>,
     ) -> Result<Self, EventBrokerError> {
         if routes.len() != route_handlers.len() {
             return Err(EventBrokerError::Internal(format!(
@@ -114,86 +129,99 @@ impl<OM: CommitOffsetInTx> TxRoutedBatchHandler<OM> {
 
 #[cfg(feature = "db")]
 #[async_trait::async_trait]
-impl<OM> TxConsumerHandler<OM> for TxRoutedBatchHandler<OM>
+impl<OM> DeliverTxBatch<OM> for TxRoutedBatchHandler<OM>
 where
     OM: CommitOffsetInTx + 'static,
 {
-    async fn handle_batch(
+    async fn deliver(
         &self,
-        batch: &crate::consumer::EventBatch<'_>,
-        attempts: u16,
-        commit: crate::consumer::TxCommitHandle<OM>,
-    ) -> Result<crate::consumer::HandlerOutcome, ConsumerError> {
+        batch: &EventBatch<'_, serde_json::Value>,
+        positions: &[StoredPosition],
+        delivery: &Delivery,
+        commit: TxCommitHandle<OM>,
+    ) -> Result<HandlerOutcome, ConsumerError> {
         let Some(event) = batch.next_event() else {
-            return Ok(crate::consumer::HandlerOutcome::Success);
+            return Ok(HandlerOutcome::Success);
         };
 
         if let Some(entry) = self
             .routes
             .iter()
-            .find(|entry| route_matches(&entry.route, event))
+            .find(|entry| entry.route.matches(delivery.topic(), event.event_type()))
         {
-            return entry.handler.handle_batch(batch, attempts, commit).await;
+            return entry
+                .handler
+                .deliver(batch, positions, delivery, commit)
+                .await;
         }
 
         if let Some(default_handler) = &self.default_handler {
-            return default_handler.handle_batch(batch, attempts, commit).await;
+            return default_handler
+                .deliver(batch, positions, delivery, commit)
+                .await;
         }
 
         Err(EventBrokerError::InvalidConsumerOptions {
             detail: format!(
                 "no transactional consumer route matched topic '{}' and event type '{}'",
-                event.topic, event.type_id
+                delivery.topic(),
+                event.event_type()
             ),
         })
     }
 }
 
 #[async_trait::async_trait]
-impl ConsumerHandler for RoutedBatchHandler {
-    async fn handle_batch(
+impl DeliverBatch for RoutedBatchHandler {
+    async fn deliver(
         &self,
-        batch: &crate::consumer::EventBatch<'_>,
-        attempts: u16,
-    ) -> Result<BatchHandlerOutcome, ConsumerError> {
+        batch: &EventBatch<'_, serde_json::Value>,
+        positions: &[StoredPosition],
+        delivery: &Delivery,
+    ) -> Result<Delivered, ConsumerError> {
         let Some(event) = batch.next_event() else {
-            return Ok(BatchHandlerOutcome::Success);
+            return Ok(BatchHandlerOutcome::Success.into());
         };
 
         if let Some(entry) = self
             .routes
             .iter()
-            .find(|entry| route_matches(&entry.route, event))
+            .find(|entry| entry.route.matches(delivery.topic(), event.event_type()))
         {
-            return entry.handler.handle_batch(batch, attempts).await;
+            return entry.handler.deliver(batch, positions, delivery).await;
         }
 
         if let Some(default_handler) = &self.default_handler {
-            return default_handler.handle_batch(batch, attempts).await;
+            return default_handler.deliver(batch, positions, delivery).await;
         }
 
         Err(EventBrokerError::InvalidConsumerOptions {
             detail: format!(
                 "no consumer route matched topic '{}' and event type '{}'",
-                event.topic, event.type_id
+                delivery.topic(),
+                event.event_type()
             ),
         })
     }
 }
 
-fn route_matches(route: &ConsumerRoute, event: &crate::consumer::RawEvent) -> bool {
-    route.topic == event.topic
-        && route
-            .event_type
-            .as_ref()
-            .is_none_or(|pattern| event_type_matches(pattern, &event.type_id))
-}
+impl ConsumerRoute {
+    /// Whether this route serves an event of `event_type` read from `topic`: the topic
+    /// is the route's, and the type matches its pattern or the route has none.
+    pub(crate) fn matches(&self, topic: &GtsInstanceId, event_type: &GtsTypeId) -> bool {
+        self.topic == *topic
+            && self
+                .event_type
+                .as_ref()
+                .is_none_or(|pattern| Self::event_type_matches(pattern, event_type))
+    }
 
-/// Whether a delivered event's type matches a route's GTS pattern, via the
-/// canonical `gts` matcher. The type id is already validated, so a parse failure
-/// simply does not match rather than aborting dispatch.
-fn event_type_matches(pattern: &GtsIdPattern, event_type: &GtsTypeId) -> bool {
-    GtsId::try_new(event_type.as_ref()).is_ok_and(|id| id.matches_pattern(pattern))
+    /// Whether a delivered event's type matches a route's GTS pattern, via the
+    /// canonical `gts` matcher. The type id is already validated, so a parse failure
+    /// simply does not match rather than aborting dispatch.
+    fn event_type_matches(pattern: &GtsIdPattern, event_type: &GtsTypeId) -> bool {
+        GtsId::try_new(event_type.as_ref()).is_ok_and(|id| id.matches_pattern(pattern))
+    }
 }
 
 impl ConsumerHandle {
@@ -203,13 +231,26 @@ impl ConsumerHandle {
     }
 
     /// Gracefully stop the consumer and await all subscription slots.
+    ///
+    /// # Errors
+    ///
+    /// None: it always returns `Ok(())`. A slot whose run ended with an error, or
+    /// panicked, is awaited like the others and its result is not returned.
     pub async fn stop(self) -> Result<(), EventBrokerError> {
         self.consumer.shutdown().await
     }
 
-    /// Current subscription ids (one per active parallelism slot).
-    pub fn subscription_ids(&self) -> Vec<SubscriptionId> {
-        self.consumer.subscription_ids()
+    /// Receives the first failure a slot posted, or `None` once every slot task has
+    /// ended without posting one. `pub(crate)`: the failure mailbox stays inside the
+    /// SDK, consumed by `run_blocking`.
+    pub(crate) async fn next_failure(&mut self) -> Option<SlotFailure> {
+        self.consumer.next_failure().await
+    }
+
+    /// The subscription each parallelism slot joined last. A slot that has not joined yet,
+    /// or is recording a new subscription at that moment, is left out.
+    pub fn subscriptions(&self) -> Vec<SubscriptionId> {
+        self.consumer.subscriptions()
     }
 }
 
@@ -221,7 +262,11 @@ impl Default for Consumer {
 
 impl Consumer {
     pub fn new() -> Self {
-        Self { slots: Vec::new() }
+        let (_sender, failures) = tokio::sync::mpsc::channel(1);
+        Self {
+            slots: Vec::new(),
+            failures,
+        }
     }
 
     /// Starts one subscription slot per parallel worker, each dispatching events one at a time to `handler`.
@@ -231,10 +276,10 @@ impl Consumer {
     ) -> Result<Self, EventBrokerError>
     where
         M: CommitOffset + 'static,
-        H: SingleEventHandler + 'static,
+        H: EventHandler<serde_json::Value> + 'static,
     {
-        let handler = SingleEventHandlerAdapter::new(Arc::new(handler));
-        Self::new_with_batch_slots(builder, handler).await
+        let handler = EventHandlerAdapter::new(handler);
+        Self::new_with_batch_slots_with_cancel(builder, handler, None).await
     }
 
     /// Starts one subscription slot per parallel worker, each dispatching event batches to `handler`.
@@ -244,11 +289,15 @@ impl Consumer {
     ) -> Result<Self, EventBrokerError>
     where
         M: CommitOffset + 'static,
-        H: ConsumerHandler + 'static,
+        H: BatchHandler<serde_json::Value> + 'static,
     {
+        let handler = BatchHandlerAdapter::new(handler);
         Self::new_with_batch_slots_with_cancel(builder, handler, None).await
     }
 
+    /// Starts one subscription slot per parallel worker, each handing batches to
+    /// `handler`. The consumer's group is resolved once, after every step that can
+    /// refuse the start, and all its slots join that group.
     async fn new_with_batch_slots_with_cancel<M, H>(
         builder: ConsumerBuilder<crate::consumer::builder::BrokerOnly<M>>,
         handler: H,
@@ -256,71 +305,64 @@ impl Consumer {
     ) -> Result<Self, EventBrokerError>
     where
         M: CommitOffset + 'static,
-        H: ConsumerHandler + 'static,
+        H: DeliverBatch + 'static,
     {
         let settings = builder.effective_settings()?;
+        builder.require_identity()?;
         let parallelism = builder.parallelism;
-        let broker = builder.broker.ok_or_else(|| {
+        let broker = builder.broker.clone().ok_or_else(|| {
             EventBrokerError::Internal(
                 "ConsumerBuilder: broker not wired; construct it with ConsumerBuilder::new(broker)"
                     .into(),
             )
         })?;
+        // Resolved once, before any slot starts, so attributing a delivered event
+        // to its topic is a local read rather than a call on the delivery path.
+        let type_cache = Arc::new(super::type_cache::ConsumerTypeCache::default());
+        type_cache
+            .prime(&broker, &builder.security_context, &builder.topics)
+            .await?;
+        // Resolved once, so every slot joins the same group and the group splits the
+        // partitions between them. It comes after the last step that can fail, so a
+        // failed start creates no anonymous group.
+        let group = builder
+            .effective_group()
+            .resolve(broker.as_ref(), &builder.security_context)
+            .await?;
+        let slot_settings = SlotSettings::for_consumer(
+            &builder,
+            &settings,
+            broker.clone(),
+            type_cache.clone(),
+            group,
+        );
         let handler = Arc::new(handler);
         let offset_manager = Arc::new(builder.offset_manager.0);
 
         let mut slots = Vec::with_capacity(parallelism as usize);
         let ctx_arc = Arc::new(builder.security_context);
-
-        // Resolved once, before any slot starts, so attributing a delivered event
-        // to its topic is a local read rather than a call on the delivery path.
-        let type_cache = Arc::new(super::type_cache::ConsumerTypeCache::default());
-        type_cache.prime(&broker, &ctx_arc, &builder.topics).await?;
+        let (failure_sender, failure_rx) =
+            tokio::sync::mpsc::channel(std::cmp::max(parallelism as usize, 1));
 
         for idx in 0..parallelism {
             let sub_id = Arc::new(tokio::sync::Mutex::new(None));
             let cancel = shared_cancel.clone().unwrap_or_default();
 
             let dispatcher = SlotDispatcher {
-                slot_idx: idx,
-                broker: broker.clone(),
-                type_cache: type_cache.clone(),
+                settings: slot_settings.for_slot(idx, sub_id.clone()),
                 offset_manager: offset_manager.clone(),
                 handler: handler.clone(),
-                group_ref: builder
-                    .group
-                    .clone()
-                    .unwrap_or(ConsumerGroupRef::AutoAnonymous {
-                        alias: builder.client_agent.clone(),
-                    }),
-                topics: builder.topics.clone(),
-                subscription_interests: builder.subscription_interests.clone(),
-                tenant_id: builder.tenant_id,
-                tenant_depth: builder.tenant_depth,
-                barrier_mode: builder.barrier_mode,
-                event_type_patterns: builder.event_type_patterns.clone(),
-                client_agent: builder.client_agent.clone(),
-                session_timeout: builder.session_timeout,
-                filter: builder.filter.clone(),
-                heartbeat_drop_threshold: builder.heartbeat_drop_threshold,
-                retry_base: settings.retry.base_delay,
-                retry_max: settings.retry.max_delay,
                 commit_mode: builder.commit_mode,
-                partition_buffer_capacity: settings.buffering.partition_capacity,
-                buffer_high_watermark: settings.buffering.high_watermark,
-                buffer_low_watermark: settings.buffering.low_watermark,
-                batch_max_events: settings.batching.max_events,
-                handler_latency: settings.slow_detection.handler_latency,
-                handler_strikes: settings.slow_detection.handler_strikes,
-                listeners: builder.listeners.clone(),
-                listener_timeout: settings.listener.timeout,
-                max_rejoin_attempts: 16,
-                subscription_id: sub_id.clone(),
             };
 
             let task_ctx = ctx_arc.clone();
             let task_cancel = cancel.clone();
-            let join = tokio::spawn(async move { dispatcher.run(task_ctx, task_cancel).await });
+            let failure_sender = failure_sender.clone();
+            let join = tokio::spawn(async move {
+                if let Err(error) = dispatcher.run(task_ctx, task_cancel).await {
+                    let _ = failure_sender.try_send(SlotFailure { error });
+                }
+            });
 
             slots.push(SlotHandle {
                 subscription_id: sub_id,
@@ -329,22 +371,25 @@ impl Consumer {
             });
         }
 
-        Ok(Self { slots })
+        Ok(Self {
+            slots,
+            failures: failure_rx,
+        })
     }
 
     /// Starts one subscription slot per parallel worker, dispatching events to the route handler matching topic and type, else the default handler.
     pub(crate) async fn new_with_routed_slots<M>(
         builder: ConsumerBuilder<crate::consumer::builder::BrokerOnly<M>>,
-        default_handler: Option<Arc<dyn ConsumerHandler>>,
+        default_handler: Option<Arc<dyn DeliverBatch>>,
         routes: Vec<ConsumerRoute>,
-        route_handlers: Vec<Arc<dyn ConsumerHandler>>,
+        route_handlers: Vec<Arc<dyn DeliverBatch>>,
     ) -> Result<Self, EventBrokerError>
     where
         M: CommitOffset + 'static,
     {
         let handler = RoutedBatchHandler::new(default_handler, routes, route_handlers)?;
 
-        Self::new_with_batch_slots(builder, handler).await
+        Self::new_with_batch_slots_with_cancel(builder, handler, None).await
     }
 
     /// Builds a tx-capable runtime that delivers events to `handler` one at a time.
@@ -355,10 +400,10 @@ impl Consumer {
     ) -> Result<Self, EventBrokerError>
     where
         M: CommitOffsetInTx + 'static,
-        H: crate::consumer::TxSingleEventHandler<M> + 'static,
+        H: TxEventHandler<serde_json::Value, M> + 'static,
     {
-        let handler = TxSingleEventHandlerAdapter::new(Arc::new(handler));
-        Self::new_with_tx_batch_slots(builder, handler).await
+        let handler = TxEventHandlerAdapter::new(handler);
+        Self::new_with_tx_deliver_slots(builder, handler).await
     }
 
     /// Builds a tx-capable runtime that delivers batches to `handler`.
@@ -369,70 +414,79 @@ impl Consumer {
     ) -> Result<Self, EventBrokerError>
     where
         M: CommitOffsetInTx + 'static,
-        H: TxConsumerHandler<M> + 'static,
+        H: TxBatchHandler<serde_json::Value, M> + 'static,
+    {
+        let handler = TxBatchHandlerAdapter::new(handler);
+        Self::new_with_tx_deliver_slots(builder, handler).await
+    }
+
+    /// Builds a tx-capable runtime that hands each batch to `handler`. The consumer's
+    /// group is resolved once, after every step that can refuse the start, and all its
+    /// slots join that group.
+    #[cfg(feature = "db")]
+    async fn new_with_tx_deliver_slots<M, H>(
+        builder: ConsumerBuilder<WithTx<M>>,
+        handler: H,
+    ) -> Result<Self, EventBrokerError>
+    where
+        M: CommitOffsetInTx + 'static,
+        H: DeliverTxBatch<M> + 'static,
     {
         let settings = builder.effective_settings()?;
+        builder.require_identity()?;
         let parallelism = builder.parallelism;
-        let broker = builder.broker.ok_or_else(|| {
+        let broker = builder.broker.clone().ok_or_else(|| {
             EventBrokerError::Internal(
                 "ConsumerBuilder: broker not wired; construct it with ConsumerBuilder::new(broker)"
                     .into(),
             )
         })?;
+        // Resolved once, before any slot starts, so attributing a delivered event
+        // to its topic is a local read rather than a call on the delivery path.
+        let type_cache = Arc::new(super::type_cache::ConsumerTypeCache::default());
+        type_cache
+            .prime(&broker, &builder.security_context, &builder.topics)
+            .await?;
+        // Resolved once, so every slot joins the same group and the group splits the
+        // partitions between them. It comes after the last step that can fail, so a
+        // failed start creates no anonymous group.
+        let group = builder
+            .effective_group()
+            .resolve(broker.as_ref(), &builder.security_context)
+            .await?;
+        let slot_settings = SlotSettings::for_consumer(
+            &builder,
+            &settings,
+            broker.clone(),
+            type_cache.clone(),
+            group,
+        );
         let handler = Arc::new(handler);
         let offset_manager = Arc::new(builder.offset_manager.0);
 
         let mut slots = Vec::with_capacity(parallelism as usize);
         let ctx_arc = Arc::new(builder.security_context);
-
-        // Resolved once, before any slot starts, so attributing a delivered event
-        // to its topic is a local read rather than a call on the delivery path.
-        let type_cache = Arc::new(super::type_cache::ConsumerTypeCache::default());
-        type_cache.prime(&broker, &ctx_arc, &builder.topics).await?;
+        let (failure_sender, failure_rx) =
+            tokio::sync::mpsc::channel(std::cmp::max(parallelism as usize, 1));
 
         for idx in 0..parallelism {
             let sub_id = Arc::new(tokio::sync::Mutex::new(None));
             let cancel = CancellationToken::new();
 
             let dispatcher = TxSlotDispatcher {
-                slot_idx: idx,
-                broker: broker.clone(),
-                type_cache: type_cache.clone(),
+                settings: slot_settings.for_slot(idx, sub_id.clone()),
                 offset_manager: offset_manager.clone(),
                 handler: handler.clone(),
-                group_ref: builder
-                    .group
-                    .clone()
-                    .unwrap_or(ConsumerGroupRef::AutoAnonymous {
-                        alias: builder.client_agent.clone(),
-                    }),
-                topics: builder.topics.clone(),
-                subscription_interests: builder.subscription_interests.clone(),
-                tenant_id: builder.tenant_id,
-                tenant_depth: builder.tenant_depth,
-                barrier_mode: builder.barrier_mode,
-                event_type_patterns: builder.event_type_patterns.clone(),
-                client_agent: builder.client_agent.clone(),
-                session_timeout: builder.session_timeout,
-                filter: builder.filter.clone(),
-                heartbeat_drop_threshold: builder.heartbeat_drop_threshold,
-                retry_base: settings.retry.base_delay,
-                retry_max: settings.retry.max_delay,
-                partition_buffer_capacity: settings.buffering.partition_capacity,
-                buffer_high_watermark: settings.buffering.high_watermark,
-                buffer_low_watermark: settings.buffering.low_watermark,
-                batch_max_events: settings.batching.max_events,
-                handler_latency: settings.slow_detection.handler_latency,
-                handler_strikes: settings.slow_detection.handler_strikes,
-                listeners: builder.listeners.clone(),
-                listener_timeout: settings.listener.timeout,
-                max_rejoin_attempts: 16,
-                subscription_id: sub_id.clone(),
             };
 
             let task_ctx = ctx_arc.clone();
             let task_cancel = cancel.clone();
-            let join = tokio::spawn(async move { dispatcher.run(task_ctx, task_cancel).await });
+            let failure_sender = failure_sender.clone();
+            let join = tokio::spawn(async move {
+                if let Err(error) = dispatcher.run(task_ctx, task_cancel).await {
+                    let _ = failure_sender.try_send(SlotFailure { error });
+                }
+            });
 
             slots.push(SlotHandle {
                 subscription_id: sub_id,
@@ -441,23 +495,26 @@ impl Consumer {
             });
         }
 
-        Ok(Self { slots })
+        Ok(Self {
+            slots,
+            failures: failure_rx,
+        })
     }
 
     /// Builds a tx-capable runtime that dispatches events by route, else to the default handler.
     #[cfg(feature = "db")]
     pub(crate) async fn new_with_tx_routed_slots<M>(
         builder: ConsumerBuilder<WithTx<M>>,
-        default_handler: Option<Arc<dyn TxConsumerHandler<M>>>,
+        default_handler: Option<Arc<dyn DeliverTxBatch<M>>>,
         routes: Vec<ConsumerRoute>,
-        route_handlers: Vec<Arc<dyn TxConsumerHandler<M>>>,
+        route_handlers: Vec<Arc<dyn DeliverTxBatch<M>>>,
     ) -> Result<Self, EventBrokerError>
     where
         M: CommitOffsetInTx + 'static,
     {
         let handler = TxRoutedBatchHandler::new(default_handler, routes, route_handlers)?;
 
-        Self::new_with_tx_batch_slots(builder, handler).await
+        Self::new_with_tx_deliver_slots(builder, handler).await
     }
 
     /// Graceful shutdown: cancel all tasks and await drain.
@@ -471,11 +528,18 @@ impl Consumer {
         Ok(())
     }
 
-    /// Current subscription ids (one per parallelism slot).
-    pub fn subscription_ids(&self) -> Vec<SubscriptionId> {
+    /// The subscription each parallelism slot joined last. A slot that has not joined yet,
+    /// or is recording a new subscription at that moment, is left out.
+    pub fn subscriptions(&self) -> Vec<SubscriptionId> {
         self.slots
             .iter()
             .filter_map(|s| s.subscription_id.try_lock().ok().and_then(|g| *g))
             .collect()
+    }
+
+    /// Receives the first failure a slot posted, or `None` once every slot task has
+    /// ended without posting one.
+    pub(crate) async fn next_failure(&mut self) -> Option<SlotFailure> {
+        self.failures.recv().await
     }
 }

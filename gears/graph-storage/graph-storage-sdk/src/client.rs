@@ -10,9 +10,11 @@ use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
 
 use crate::models::{
-    DeleteOutcome, EdgeKey, GraphRevision, GtsTypeId, IngestOutcome, IngestRequest,
-    NeighborhoodRequest, NodeKey, NodeRow, NodeView, Page, SearchRequest, SearchResponse,
-    TraversalResponse, TraverseRequest, TypeQuery, TypeRecord, TypeRegistration,
+    DeleteOutcome, EdgeKey, EdgeView, GraphRevision, GtsTypeId, IngestOutcome, IngestRequest,
+    NeighborhoodRequest, NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView, OffboardRequest,
+    Page, PurgeOptions, PurgeOutcome, RegisteredType, SearchRequest, SearchResponse,
+    TenantOffboarding, TraversalResponse, TraverseRequest, TypeQuery, TypeRecord, TypeRegistration,
+    TypeRegistrationOptions,
 };
 
 /// Object-safe client for in-process consumption by other gears (version 1).
@@ -43,6 +45,11 @@ use crate::models::{
 ///   `SERIALIZATION`, or `IDEMPOTENCY_MISMATCH`. Re-read and retry.
 /// - `failed_precondition` — `STALE_GENERATION`, `IDEMPOTENCY_KEY_EXPIRED`,
 ///   `SCOPE_UNSERVABLE`, `EMBEDDING_SPACE_MISMATCH`. Not retryable unchanged.
+///   `TENANT_FENCED`, from any method: the tenant is being offboarded, or a
+///   read's scope reaches one that is and cannot be narrowed around it;
+///   never retry for that tenant. From offboarding, `TENANT_NOT_DELETED`
+///   (the platform has not deleted the tenant) and `TENANT_UNKNOWN` (the
+///   platform does not know it).
 /// - `unavailable` — a dependency is down: the PDP, the database, the
 ///   embedding provider. Retry later.
 /// - `deadline_exceeded`, `cancelled` — the operation ran out of the budget
@@ -55,14 +62,42 @@ use crate::models::{
 pub trait GraphStorageClientV1: Send + Sync {
     // --- ontology ---------------------------------------------------------
 
-    /// Register a batch of GTS types, atomically. Byte-identical
-    /// re-registration converges; a different schema for a registered
-    /// identifier conflicts.
+    /// Register a batch of GTS types, atomically, under `options` -- the same
+    /// options `POST /types` takes.
+    ///
+    /// `on_existing: Update` admits a changed schema under a registered
+    /// identifier when the change is admissible (ADR-0006): backward
+    /// compatible, or -- with `revalidate` -- contradicted by no stored row,
+    /// or carried by a migration. That is how a type registered before its
+    /// consumers knew which paths to filter on gains an `index` declaration.
+    /// `dry_run` computes every verdict and writes nothing, and reports a
+    /// refusal in the result rather than as an error. Each item says what
+    /// happened to its type (`TypeOutcome`) and on what ground.
+    ///
+    /// The batch stays atomic: one refused type registers none.
+    async fn register_types_with(
+        &self,
+        ctx: &SecurityContext,
+        batch: Vec<TypeRegistration>,
+        options: TypeRegistrationOptions,
+    ) -> Result<Vec<RegisteredType>, CanonicalError>;
+
+    /// Register a batch of GTS types, atomically, under the default options.
+    /// Byte-identical re-registration converges; a different schema for a
+    /// registered identifier conflicts.
+    ///
+    /// Provided, not implemented: one path decides admission, so this form
+    /// cannot drift from the one that carries the options.
     async fn register_types(
         &self,
         ctx: &SecurityContext,
         batch: Vec<TypeRegistration>,
-    ) -> Result<Vec<TypeRecord>, CanonicalError>;
+    ) -> Result<Vec<TypeRecord>, CanonicalError> {
+        let registered = self
+            .register_types_with(ctx, batch, TypeRegistrationOptions::default())
+            .await?;
+        Ok(registered.into_iter().map(|item| item.record).collect())
+    }
 
     async fn get_type(
         &self,
@@ -122,7 +157,69 @@ pub trait GraphStorageClientV1: Send + Sync {
         edge_key: &EdgeKey,
     ) -> Result<DeleteOutcome, CanonicalError>;
 
+    /// Remove a node and every edge incident to it for good: the rows are
+    /// deleted, not tombstoned, and the key is free again (gears-rust #5194).
+    ///
+    /// It takes a live node or one already soft-deleted, so the tombstones a
+    /// `delete_node` left can be erased afterwards. A key with no stored node
+    /// is a success with `purged_nodes: 0`, so a retry after an unknown
+    /// outcome does not fail. That retry is safe only while the key cannot
+    /// be written again in between: a purge frees the key, and a retry finds
+    /// whatever node holds it by then. Where keys are reused, purge with
+    /// `options.expected_created_at` -- the node's envelope `created_at` --
+    /// which refuses any other node under the key with a conflict;
+    /// `options.only_tombstoned` refuses a live one only. Analysis edges go with the node: an erasure
+    /// outranks a conclusion. Authorized as its own action, `purge`, not as
+    /// `delete`. Dead tuples, WAL and backups follow the deployment's
+    /// retention, not this call.
+    ///
+    /// The provided implementation refuses as `unimplemented`, so other
+    /// implementations of this trait keep compiling.
+    async fn purge_node(
+        &self,
+        ctx: &SecurityContext,
+        node_key: &NodeKey,
+        options: PurgeOptions,
+    ) -> Result<PurgeOutcome, CanonicalError> {
+        let _ = (ctx, node_key, options);
+        Err(no_target::unimplemented(
+            "this GraphStorageClientV1 implementation does not support purge",
+        ))
+    }
+
     // --- read -------------------------------------------------------------
+
+    /// One live edge with its payload and envelope, when both its endpoints
+    /// are visible. The read REST has as `GET /edges/{edge_key}`.
+    ///
+    /// The provided implementation refuses as `unimplemented`, so other
+    /// implementations of this trait keep compiling.
+    async fn get_edge(
+        &self,
+        ctx: &SecurityContext,
+        edge_key: &EdgeKey,
+    ) -> Result<EdgeView, CanonicalError> {
+        let _ = (ctx, edge_key);
+        Err(no_target::unimplemented(
+            "this GraphStorageClientV1 implementation does not support the edge read",
+        ))
+    }
+
+    /// One page of the edges incident to a node, with payloads and envelopes:
+    /// a hub's edges in full, past `node_read_max_adjacency`. Continue with
+    /// the page's `next_cursor`.
+    ///
+    /// The provided implementation refuses as `unimplemented`.
+    async fn list_node_edges(
+        &self,
+        ctx: &SecurityContext,
+        request: NodeEdgesRequest,
+    ) -> Result<Page<EdgeView>, CanonicalError> {
+        let _ = (ctx, request);
+        Err(no_target::unimplemented(
+            "this GraphStorageClientV1 implementation does not support the edge listing",
+        ))
+    }
 
     /// Node by key with payload and bounded bidirectional adjacency.
     /// `adjacency_limit = None` uses the configured default.
@@ -148,6 +245,21 @@ pub trait GraphStorageClientV1: Send + Sync {
         query: toolkit_odata::ODataQuery,
     ) -> Result<toolkit_odata::Page<NodeRow>, CanonicalError>;
 
+    /// How many nodes `project_nodes` lists for the same `type_patterns` and
+    /// `$filter`, across all its pages -- the total a listing shows beside
+    /// its page ("1-50 of 3 200").
+    ///
+    /// Exact up to the deployment's `projection_count_max`; past it the
+    /// answer is that ceiling with `capped` set. Only the filter applies: a
+    /// `query` carrying `$orderby`, `$top`, a cursor or `$select` is refused
+    /// (`INVALID_ARGUMENT`), because a count has no pages.
+    async fn count_nodes(
+        &self,
+        ctx: &SecurityContext,
+        type_patterns: &[String],
+        query: toolkit_odata::ODataQuery,
+    ) -> Result<NodeCount, CanonicalError>;
+
     /// Lexical, vector or hybrid search.
     async fn search(
         &self,
@@ -171,4 +283,250 @@ pub trait GraphStorageClientV1: Send + Sync {
 
     /// The caller-visible `(source_epoch, graph_revision)` identity.
     async fn revision(&self, ctx: &SecurityContext) -> Result<GraphRevision, CanonicalError>;
+
+    // --- tenant offboarding -------------------------------------------------
+
+    /// Start removing everything this gear holds for `tenant`, or continue.
+    ///
+    /// Only a tenant the platform has marked deleted is accepted
+    /// (`failed_precondition` otherwise), and only by a caller granted the
+    /// tenant's `offboard` permission, named for that tenant. The first call
+    /// fences the tenant -- every other operation for it answers
+    /// `failed_precondition` / `TENANT_FENCED` from then on -- and the gear
+    /// deletes its rows in the background. The answer is the record as it
+    /// stands; a repeated call is safe and answers the same record, done or
+    /// not. It cannot be undone.
+    ///
+    /// The tenant is the argument. On a client scoped with
+    /// [`in_tenant`](Self::in_tenant) it must be the scoped tenant, or the
+    /// call is refused as `invalid_argument`: an irreversible deletion does
+    /// not pick between two tenants it was told about.
+    ///
+    /// The provided implementation answers `unimplemented`, so an
+    /// implementation without offboarding -- a test double, say -- keeps
+    /// compiling.
+    async fn offboard_tenant(
+        &self,
+        ctx: &SecurityContext,
+        tenant: uuid::Uuid,
+        request: OffboardRequest,
+    ) -> Result<TenantOffboarding, CanonicalError> {
+        let _ = (ctx, tenant, request);
+        Err(offboarding_unsupported())
+    }
+
+    /// The tenant's offboarding record: `not_found` when it was never
+    /// offboarded or the caller may not ask. Same permission, and the same
+    /// rule for a scoped client, as [`offboard_tenant`](Self::offboard_tenant).
+    async fn tenant_offboarding(
+        &self,
+        ctx: &SecurityContext,
+        tenant: uuid::Uuid,
+    ) -> Result<TenantOffboarding, CanonicalError> {
+        let _ = (ctx, tenant);
+        Err(offboarding_unsupported())
+    }
+
+    // --- tenancy ----------------------------------------------------------
+
+    /// A client whose every call is about `tenant` rather than the caller's
+    /// own tenant (gears-rust #5623).
+    ///
+    /// For a caller that acts in tenants it is not a subject of, such as a
+    /// service with one platform-wide identity: the PDP is asked whether the
+    /// caller may act in `tenant`, a refusal is `not_found` on every method
+    /// (the same answer as an unknown tenant), and a granted call reads and
+    /// writes `tenant`'s rows alone, reads included -- no answer mixes two
+    /// tenants. The acting subject recorded on rows stays the caller. Calling
+    /// `in_tenant` on a scoped client replaces its tenant. The caller's own
+    /// tenant is a target like any other: a read then leaves out the subtree
+    /// it would include without one.
+    ///
+    /// The provided implementation refuses every call as `unimplemented`, so
+    /// an implementation that does not support a target tenant -- a test
+    /// double, say -- keeps compiling and never answers for the caller's own
+    /// tenant when another one was asked for.
+    fn in_tenant(&self, tenant: uuid::Uuid) -> std::sync::Arc<dyn GraphStorageClientV1> {
+        let _ = tenant;
+        std::sync::Arc::new(no_target::NoTargetTenant)
+    }
+}
+
+#[toolkit_canonical_errors::resource_error(gts_id!("cf.core.graph.tenant.v1~"))]
+struct OffboardingError;
+
+/// What the provided offboarding methods answer.
+fn offboarding_unsupported() -> CanonicalError {
+    OffboardingError::unimplemented(
+        "this GraphStorageClientV1 implementation does not support tenant offboarding",
+    )
+    .create()
+}
+
+// In this file rather than its own: the trait's provided `in_tenant` names
+// this type, and the type implements the trait, so two files would depend on
+// each other.
+mod no_target {
+    //! The client `GraphStorageClientV1::in_tenant` returns from an
+    //! implementation that does not support a target tenant.
+    //!
+    //! It refuses every call. Answering for the caller's own tenant instead would
+    //! write and read the wrong tenant's rows without a trace, which is the one
+    //! outcome a target tenant exists to rule out.
+
+    use async_trait::async_trait;
+    use toolkit_canonical_errors::{CanonicalError, resource_error};
+    use toolkit_security::SecurityContext;
+
+    use super::GraphStorageClientV1;
+    use crate::models::{
+        DeleteOutcome, EdgeKey, GraphRevision, GtsTypeId, IngestOutcome, IngestRequest,
+        NeighborhoodRequest, NodeCount, NodeKey, NodeRow, NodeView, Page, RegisteredType,
+        SearchRequest, SearchResponse, TraversalResponse, TraverseRequest, TypeQuery, TypeRecord,
+        TypeRegistration, TypeRegistrationOptions,
+    };
+
+    #[resource_error(gts_id!("cf.core.graph.node.v1~"))]
+    struct TargetTenantError;
+
+    /// A client that refuses every call: the provided `in_tenant` of an
+    /// implementation that cannot honour a target tenant.
+    pub struct NoTargetTenant;
+
+    /// An `unimplemented` answer of the graph node resource, for a provided
+    /// method an implementation of the client trait does not override.
+    pub fn unimplemented(detail: &str) -> CanonicalError {
+        TargetTenantError::unimplemented(detail.to_owned()).create()
+    }
+
+    fn refused() -> CanonicalError {
+        unimplemented("this GraphStorageClientV1 implementation does not support a target tenant")
+    }
+
+    #[async_trait]
+    impl GraphStorageClientV1 for NoTargetTenant {
+        async fn register_types_with(
+            &self,
+            _: &SecurityContext,
+            _: Vec<TypeRegistration>,
+            _: TypeRegistrationOptions,
+        ) -> Result<Vec<RegisteredType>, CanonicalError> {
+            Err(refused())
+        }
+
+        async fn get_type(
+            &self,
+            _: &SecurityContext,
+            _: &GtsTypeId,
+        ) -> Result<TypeRecord, CanonicalError> {
+            Err(refused())
+        }
+
+        async fn list_types(
+            &self,
+            _: &SecurityContext,
+            _: TypeQuery,
+        ) -> Result<Page<TypeRecord>, CanonicalError> {
+            Err(refused())
+        }
+
+        async fn ingest(
+            &self,
+            _: &SecurityContext,
+            _: IngestRequest,
+        ) -> Result<IngestOutcome, CanonicalError> {
+            Err(refused())
+        }
+
+        async fn delete_node(
+            &self,
+            _: &SecurityContext,
+            _: &NodeKey,
+        ) -> Result<DeleteOutcome, CanonicalError> {
+            Err(refused())
+        }
+
+        async fn delete_edge(
+            &self,
+            _: &SecurityContext,
+            _: &EdgeKey,
+        ) -> Result<DeleteOutcome, CanonicalError> {
+            Err(refused())
+        }
+
+        async fn get_node(
+            &self,
+            _: &SecurityContext,
+            _: &NodeKey,
+            _: Option<u32>,
+        ) -> Result<NodeView, CanonicalError> {
+            Err(refused())
+        }
+
+        async fn project_nodes(
+            &self,
+            _: &SecurityContext,
+            _: &[String],
+            _: toolkit_odata::ODataQuery,
+        ) -> Result<toolkit_odata::Page<NodeRow>, CanonicalError> {
+            Err(refused())
+        }
+
+        async fn count_nodes(
+            &self,
+            _: &SecurityContext,
+            _: &[String],
+            _: toolkit_odata::ODataQuery,
+        ) -> Result<NodeCount, CanonicalError> {
+            Err(refused())
+        }
+
+        async fn search(
+            &self,
+            _: &SecurityContext,
+            _: SearchRequest,
+        ) -> Result<SearchResponse, CanonicalError> {
+            Err(refused())
+        }
+
+        async fn traverse(
+            &self,
+            _: &SecurityContext,
+            _: TraverseRequest,
+        ) -> Result<TraversalResponse, CanonicalError> {
+            Err(refused())
+        }
+
+        async fn neighborhood(
+            &self,
+            _: &SecurityContext,
+            _: NeighborhoodRequest,
+        ) -> Result<TraversalResponse, CanonicalError> {
+            Err(refused())
+        }
+
+        async fn revision(&self, _: &SecurityContext) -> Result<GraphRevision, CanonicalError> {
+            Err(refused())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A target the implementation cannot honour is refused, never served
+        /// for the caller's own tenant.
+        #[tokio::test]
+        async fn a_target_tenant_an_implementation_cannot_honour_is_refused() {
+            let ctx = SecurityContext::anonymous();
+            let scoped = NoTargetTenant.in_tenant(uuid::Uuid::from_u128(7));
+            let error = scoped.revision(&ctx).await.expect_err("refused");
+            assert!(
+                format!("{error:?}")
+                    .to_lowercase()
+                    .contains("unimplemented"),
+                "{error:?}"
+            );
+        }
+    }
 }

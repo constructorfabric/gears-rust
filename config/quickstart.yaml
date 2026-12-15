@@ -55,6 +55,14 @@ database:
       pool:
         max_conns: 5             # Maximum 5 concurrent connections
         acquire_timeout: "30s"   # Timeout when acquiring connection from pool
+    # PostgreSQL server for graph storage (used by `make run GEAR=construct`).
+    # Needs PostgreSQL 16+ with the pgvector extension.
+    pg_graph:
+      engine: "postgres"
+      host: "localhost"
+      port: 5432
+      user: "postgres"
+      password: "graph"
 
   # Global database options
   # auto_provision: true       # (default) Create directories automatically for SQLite files
@@ -99,6 +107,7 @@ gears:
         description: "CF/Gears Example Server API Documentation"
       defaults:
         body_limit_bytes: 64000000
+        request_timeout: 30s
 
       # Authentication: disabled for local development (uses default root SecurityContext).
       # Set to false to enable bearer-token auth via authn-resolver pipeline below.
@@ -146,6 +155,16 @@ gears:
           key:
             type: ip                # one bucket per client IP
           max_keys: 10000           # max distinct IPs tracked
+        # The quota-resolver tenant route POST /quota-resolver/v1/quota-state
+        # (--features quota-resolver) binds this zone after authentication.
+        # `ip` because auth_disabled is true here; with auth on, use
+        # `key: { type: identity }` to key it on the caller.
+        rl_quota_resolver_quota_state:
+          rate_limit: 20/s
+          burst_limit: 40
+          key:
+            type: ip
+          max_keys: 10000
 
       in_flight_limit_zones:
         ifl_mini_chat_chat:
@@ -191,9 +210,9 @@ gears:
       vendor: "constructorfabric"
       priority: 100
 
-  # Requires --features quota-enforcement. The storage plugin publishes no
-  # client until the storage contract is complete, so the gear's bootstrap
-  # fails by design in a live server (see gears/system/quota-enforcement).
+  # Requires --features quota-enforcement. Quotas also need their metric types,
+  # derived from gts.cf.core.quota.metric.v1~, registered in types-registry by
+  # the modules that own the metrics.
   quota-enforcement:
     config:
       storage_vendor: "constructorfabric"
@@ -202,12 +221,28 @@ gears:
         max_missed_renewals: 2
       sweeper_stop_timeout_secs: 10
 
+  # Requires --features quota-resolver (implied by quota-enforcement). The
+  # gateway picks the backend plugin of this vendor with the lowest priority.
+  # principal_subject_types maps a principal type to the quota subject type its
+  # quotas are held under; the quota subject type must be registered in
+  # types-registry, so the example stays commented out. A principal type without a mapping is denied
+  # with `principal_not_mapped`.
+  quota-resolver:
+    config:
+      vendor: "constructorfabric"
+      # principal_subject_types:
+      #   "gts.cf.core.security.subject_user.v1~": "gts.cf.core.quota.subj.v1~acme.core.quota.user.v1~"
+
   # The platform cluster gear elects the quota-enforcement sweepers. Linked by
   # --features quota-enforcement together with grpc-hub, which cluster requires.
   cluster:
     config:
       profiles:
         quota-enforcement:
+          cache: { provider: standalone }
+        # Construct's deletion job elects its leader in this profile; a host
+        # without it runs no job and says so.
+        construct:
           cache: { provider: standalone }
 
   quota-enforcement-storage-plugin:
@@ -392,6 +427,15 @@ gears:
       #       prefix: ""
       #       secret_ref: "azure-openai-key-tenant-b"
 
+  # Model Registry gear — gated by the `model-registry` cargo feature.
+  model-registry:
+    database:
+      server: "sqlite_users"
+      file: "model_registry.db"
+      params:
+        transaction_mode: "immediate"
+    config: {}
+
   resource-group:
     database:
       server: "sqlite_users"
@@ -564,6 +608,20 @@ gears:
   file-parser:
     config:
       allowed_local_base_dir: /tmp
+
+  # Graph storage and Construct gear configuration (used by `make run GEAR=construct`;
+  # both stay unused while their features are off)
+  graph-storage:
+    database:
+      server: "pg_graph"
+      dbname: "graph_storage"
+    config:
+      embedding_dimension: 384
+      embedding_provider: fake  # local run only; see graph storage's README for onnx or remote
+  construct:
+    database:
+      server: "sqlite_users"
+      file: "construct.db"
 
 # OpenTelemetry configuration (resource identity, tracing, metrics)
 opentelemetry:

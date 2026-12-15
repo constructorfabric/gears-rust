@@ -14,7 +14,7 @@ use crate::{
             Subject, change::SkuChange, check_note, publish::SkuPublish, retire::SkuRetire,
         },
         derived,
-        sku::{SkuPatch, apply_patch},
+        sku::{SkuPatch, apply_patch, unit_immutable, unit_moves},
         validation::ValidationReport,
     },
     infra::{events, idempotency::IdempotencyClaimInput, storage::repo},
@@ -101,9 +101,12 @@ pub(crate) fn router(state: Arc<ApiState>, openapi: &dyn OpenApiRegistry) -> Rou
              (P-D-251). A change that sets either to another value, clears either, or changes the \
              type away from usage is refused before any catalog is asked. The code is 400 \
              METERING_IMMUTABLE, on usage_type_ref when the ref moves and on unit when only the \
-             unit moves. \
+             unit moves. A published recurring or one-time SKU without a unit takes one here, and \
+             then keeps it: a change that renames or removes it is 400 SKU_UNIT_IMMUTABLE on unit \
+             (P-D-286). A change to a bundle, or to a usage SKU, drops it. \
              Refusals include 400 FIELD_TOO_LONG on a text over its cap, 400 NOTE_TOO_LONG on \
-             the note, and 400 METERING_IMMUTABLE.",
+             the note, 400 DERIVED_UNIT_MISMATCH for a unit on a recurring or one-time SKU that \
+             still names a derived usage type, 400 METERING_IMMUTABLE and 400 SKU_UNIT_IMMUTABLE.",
         )
         .tag("SKU governance")
         .authenticated()
@@ -371,7 +374,8 @@ async fn run(
 
 /// P-D-258, the one exception P-D-251. A change that moves a published usage SKU's metering is
 /// refused before any catalog is asked, except a raw meter moving onto the identity wrapper of
-/// that meter, in the same unit.
+/// that meter, in the same unit. P-D-286: so is one that renames or removes the unit of a
+/// published recurring or one-time SKU.
 async fn refuse_moved_pin(
     enforcer: &PolicyEnforcer,
     state: &ApiState,
@@ -409,6 +413,10 @@ async fn refuse_moved_pin(
         stored.as_ref(),
     ) {
         return Err(derived::metering_immutable(field).into());
+    }
+    // P-D-286: a published recurring or one-time SKU keeps the unit it has.
+    if unit_moves(current, proposed) {
+        return Err(unit_immutable().into());
     }
     Ok(())
 }

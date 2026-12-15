@@ -11,17 +11,16 @@
 
 ## Context Schema
 
-GTS schema ID: `gts.cf.core.errors.error_info.v1~`
+Rust type: `UnauthenticatedV1`
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `reason` | `String` | Machine-readable reason code (e.g., `TOKEN_EXPIRED`, `MISSING_CREDENTIALS`) |
-| `extra` | `Option<Object>` | Reserved for derived GTS type extensions (p3+); absent in p1 |
+| `reason` | `Option<String>` | Machine-readable reason code (e.g., `TOKEN_EXPIRED`, `MISSING_CREDENTIALS`). Omitted when not set; `.with_reason("")` also leaves it unset |
 
 ## Constructor Example
 
 ```rust
-use cf_toolkit_errors::CanonicalError;
+use toolkit_canonical_errors::CanonicalError;
 
 let err = CanonicalError::unauthenticated()
     .with_reason("TOKEN_EXPIRED")
@@ -46,15 +45,10 @@ let err = CanonicalError::unauthenticated()
         "status": { "const": 401 },
         "context": {
           "type": "object",
-          "required": ["reason"],
           "properties": {
             "reason": {
               "type": "string",
               "description": "Machine-readable reason code (e.g., TOKEN_EXPIRED, MISSING_CREDENTIALS)"
-            },
-            "extra": {
-              "type": ["object", "null"],
-              "description": "Reserved for derived GTS type extensions (p3+); absent in p1"
             }
           },
           "additionalProperties": false

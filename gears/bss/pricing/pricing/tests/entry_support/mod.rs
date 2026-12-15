@@ -69,6 +69,15 @@ impl authz_resolver_sdk::AuthZResolverApi for Resolver {
             },
         })
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, toolkit_canonical_errors::CanonicalError>
+    {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 /// Authoring state over any database, with the scripted registry in its hub.
 pub async fn state_on(
@@ -570,6 +579,10 @@ pub struct Script {
     pub skus_down: std::sync::atomic::AtomicBool,
     /// When set, the SKU's `usage_type_ref` replaces the fixture's `vm-hours`.
     pub usage_type_ref: std::sync::Mutex<Option<String>>,
+    /// When set, the SKU has no unit.
+    pub unitless: std::sync::atomic::AtomicBool,
+    /// When set, the SKU has its unit until the first reserve and none after it (D-565).
+    pub unit_lost_on_reserve: std::sync::atomic::AtomicBool,
 }
 impl Script {
     pub fn set(&self, mode: usize) {
@@ -760,9 +773,10 @@ impl ReferenceRegistryV1 for Script {
                 SkuType::Bundle
             } else if mode == 11 {
                 SkuType::Recurring
-            } else if mode == 21 && Self::count(&self.reserve_calls) == 0 {
-                // D-427: the door's read sees a one-time SKU; the re-read after the reserve sees
-                // the type the reservation froze, usage, which does not allow `flat`.
+            } else if mode == 23 || (mode == 21 && Self::count(&self.reserve_calls) == 0) {
+                // Mode 23 is a one-time SKU. Mode 21 (D-427): the door's read sees a one-time
+                // SKU; the re-read after the reserve sees the type the reservation froze, usage,
+                // which does not allow `flat`.
                 SkuType::OneTime
             } else {
                 SkuType::Usage
@@ -790,7 +804,16 @@ impl ReferenceRegistryV1 for Script {
                     .clone()
                     .unwrap_or_else(|| "vm-hours".into()),
             ),
-            unit: Some("VM\u{b7}hour".into()),
+            unit: if self.unitless.load(Ordering::SeqCst)
+                || (self.unit_lost_on_reserve.load(Ordering::SeqCst)
+                    && Self::count(&self.reserve_calls) > 0)
+            {
+                None
+            } else if matches!(mode, 11 | 23) {
+                Some("seat".into())
+            } else {
+                Some("VM\u{b7}hour".into())
+            },
             // Mode 4 is a fenced SKU: a pending type change refuses every new reference.
             type_change_pending: mode == 4,
             retire_pending: mode == 22,
@@ -1264,7 +1287,7 @@ pub async fn outbox_events(dsn: &str, type_id: &str) -> Vec<Value> {
     let raw = Database::connect(dsn).await.unwrap();
     raw.query_all_raw(Statement::from_string(
         DbBackend::Sqlite,
-        "SELECT CAST(payload AS TEXT) AS payload FROM bss_pricing_outbox_body",
+        "SELECT CAST(payload AS TEXT) AS payload FROM bss_pricing_outbox_body ORDER BY id",
     ))
     .await
     .unwrap()

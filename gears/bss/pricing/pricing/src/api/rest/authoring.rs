@@ -85,12 +85,17 @@ pub struct AuthoringState {
 }
 /// The running outbox processor: the broker SDK's producer, or the holding one.
 enum Pipeline {
-    Broker(Box<event_broker_sdk::ProducerOutboxHandle>),
+    Broker(Box<event_broker_sdk::OutboxProducerHandle>),
     Interim(toolkit_db::outbox::OutboxHandle),
 }
 impl AuthoringState {
+    /// The day the plan reads are evaluated on: the date of this state's clock, the one the REST
+    /// list reads `selling` and the revision in effect on.
+    pub(crate) fn today(&self) -> time::Date {
+        self.clock.now().date()
+    }
     /// Attach the durable event queue to the runtime database. With an `EventBrokerApi` in
-    /// the hub its processor is the broker SDK's `DbProducer`; without one it holds every
+    /// the hub its processor is the broker SDK's `OutboxSetup` producer; without one it holds every
     /// envelope and reports nothing delivered.
     /// # Errors
     /// Fails initialization if a present broker refuses the producer or the queue cannot start.
@@ -172,6 +177,21 @@ impl AuthoringState {
     #[must_use]
     pub fn currency_scales(&self) -> &crate::domain::currency::CurrencyScales {
         &self.currency_scales
+    }
+    /// Waits until the outbox's cold reconciler has finished the pass the start gives it. A test
+    /// that asserts a row nobody woke for stays put waits for this first.
+    ///
+    /// Test scaffolding, compiled only with `test-support`: kept out of coverage, since the
+    /// suites start the broker pipeline only and the other arms would read as untested product
+    /// code.
+    #[cfg(feature = "test-support")]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub async fn first_reconcile_pass(&self) {
+        match &*self.pipeline.lock().await {
+            Some(Pipeline::Broker(handle)) => handle.first_reconcile_pass().await,
+            Some(Pipeline::Interim(handle)) => handle.first_reconcile_pass().await,
+            None => {}
+        }
     }
     pub(crate) async fn stop(&self) {
         match self.pipeline.lock().await.take() {
@@ -460,7 +480,8 @@ pub fn router(state: Arc<AuthoringState>, openapi: &dyn OpenApiRegistry) -> Rout
              `actual_quantity_full_thresholds` (D-513). An unknown value is still refused. \
              Refusals: \
              400 MISSING_RATING_POLICY, UNEXPECTED_RATING_POLICY, METER_POLICY_MISMATCH, \
-             MODEL_INVALID, MODEL_KIND_CHARGEKIND_MISMATCH \
+             MODEL_INVALID, MODEL_KIND_CHARGEKIND_MISMATCH and MODEL_NEEDS_SKU_UNIT, which is \
+             per_unit on a recurring or one-time SKU without a unit (D-565) \
              (judged at the door and again after the reservation), ENTRY_PERIOD_INVALID, \
              DIM_NOT_DECLARED, or FIELD_TOO_LONG on an override over its cap; 409 ENTRY_KEY_TAKEN \
              (the SKU, charge kind, normalized period, model and policy digest are taken in the book), SKU_DRAFT, \
@@ -812,7 +833,8 @@ fn approval_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
              receipt's revision says when it was submitted and approved (D-461) and, while it is \
              pending, its vote progress (D-462). Refusals: 400 NOTE_TOO_LONG for a note over 2000 \
              characters, judged before anything is read, and BODY_UNEXPECTED for any other key; \
-             400 REVISION_CHECKS_RED with the red checks; 409 REVISION_NOT_DRAFT or \
+             400 REVISION_CHECKS_RED with the red checks, ITEM_SKU_UNIT_MISSING (D-565) among \
+             them; 409 REVISION_NOT_DRAFT or \
              ROW_LOCKED_PENDING; 503 REGISTRY_UNAVAILABLE when Products cannot answer the checks' \
              SKU reads.",
         )

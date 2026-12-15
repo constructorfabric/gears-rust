@@ -96,8 +96,11 @@ pub fn summarize(
 /// and a plan with no revisions are false.
 #[must_use]
 pub fn selling(summary: &Summary, today: Date) -> bool {
-    summary.published_revision_id.is_some()
-        || summary.scheduled_from.is_some_and(|from| from <= today)
+    crate::domain::plan::sells_on(
+        summary.published_revision_id.is_some(),
+        summary.scheduled_from,
+        today,
+    )
 }
 
 /// `change` from the stored summary and the request's day: the work state, else `scheduled` while

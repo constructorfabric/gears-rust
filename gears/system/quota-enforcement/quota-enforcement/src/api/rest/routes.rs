@@ -10,20 +10,22 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use axum::{Extension, Router};
 use toolkit::api::OpenApiRegistry;
-use toolkit::api::operation_builder::{OperationBuilder, ResponseHeaderSpec, ResponseHeaderType};
+use toolkit::api::operation_builder::{
+    OperationBuilder, OperationBuilderODataExt as _, ResponseHeaderSpec, ResponseHeaderType,
+};
 
 use super::{dto, handlers};
 use crate::domain::Service;
 
 /// Path prefix of every operational route (DESIGN section 3.3).
-pub const PATH_PREFIX: &str = "/v1/quota-enforcement";
+pub const PATH_PREFIX: &str = "/quota-enforcement/v1";
 
 const API_TAG: &str = "Quotas";
 
 /// Mount the gear's routes and make the service reachable from handlers.
 ///
-/// Owner projections are published by their owning gears directly to the
-/// types registry; no QE route registers a contract.
+/// Metric types and subject types are registered by their owners in the
+/// types registry; no QE route registers a type.
 // @cpt-begin:cpt-cf-quota-enforcement-flow-owner-projection-publication:p1:inst-pub-registry
 pub fn register_routes(
     router: Router,
@@ -34,6 +36,7 @@ pub fn register_routes(
     let router = super::policies::register(router, openapi);
     let router = super::operations::register(router, openapi);
     let router = super::batch::register(router, openapi);
+    let router = super::bulk::register(router, openapi);
     let router = super::snapshot::register(router, openapi);
     super::leases::register(router, openapi).layer(Extension(service))
 }
@@ -51,8 +54,9 @@ fn register_quota_routes(mut router: Router, openapi: &dyn OpenApiRegistry) -> R
         .operation_id("quota_enforcement.create_quota")
         .summary("Create a Quota")
         .description(
-            "Validate the draft, authorize its explicit target, resolve the metric owner's \
-             constraint contract, and persist the Quota. The reserved `rate` type answers 501.",
+            "Validate the draft, authorize its explicit target, check the subject against the \
+             metric type and the metadata, the Quota's conditions, against the metric type's \
+             schema, and persist the Quota. The reserved `rate` type answers 501.",
         )
         .tag(API_TAG)
         .authenticated()
@@ -87,22 +91,42 @@ fn register_quota_routes(mut router: Router, openapi: &dyn OpenApiRegistry) -> R
         .standard_errors(openapi)
         .register(router, openapi);
 
-    router = OperationBuilder::get(format!("{PATH_PREFIX}/quotas"))
+    // By hand: the OData extension would publish orders the list does not serve, and has no `$top`.
+    #[allow(unknown_lints, de0802_use_odata_ext)]
+    let listed = OperationBuilder::get(format!("{PATH_PREFIX}/quotas"))
         .operation_id("quota_enforcement.list_quotas")
         .summary("List Quotas")
         .description(
             "A filtered, cursor-paginated page of Quotas within the caller's scope, ordered by \
-             identifier (creation order). `projection_type` and `subject_id` come together; \
-             repeat `id` to name several Quotas.",
+             identifier (creation order). `$filter` takes `eq` on every field and `in` on `id`, \
+             joined by `and`; `subject_type` and `subject_id` come together.",
         )
         .tag(API_TAG)
         .authenticated()
         .no_license_required()
-        .query_params_from::<dto::ListQuotasQuery>()
+        .with_odata_filter::<quota_enforcement_sdk::QuotaFilterField>()
+        .query_param(
+            "$orderby",
+            false,
+            "OData v4 orderby expression; only `id asc`, the keyset order, is supported",
+        )
+        .query_param_typed(
+            "$top",
+            false,
+            "Page size, canonical OData spelling",
+            "integer",
+        )
+        .query_param_typed("limit", false, "Page size, alias of `$top`", "integer")
+        .query_param("cursor", false, "Forward-only CursorV1 continuation token")
         .handler(handlers::list_quotas)
-        .json_response_with_schema::<dto::QuotaPageDto>(openapi, StatusCode::OK, "One page")
+        .json_response_with_schema::<toolkit_odata::Page<dto::QuotaViewDto>>(
+            openapi,
+            StatusCode::OK,
+            "One page",
+        )
         .standard_errors(openapi)
         .register(router, openapi);
+    router = listed;
     // @cpt-end:cpt-cf-quota-enforcement-flow-quota-read:p1:inst-qrd-request
 
     // @cpt-begin:cpt-cf-quota-enforcement-flow-quota-update:p1:inst-qup-request

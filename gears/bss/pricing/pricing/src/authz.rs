@@ -1,8 +1,8 @@
 //! Pricing resource labels and the deny-by-default PEP gate.
 
-use authz_resolver_sdk::PolicyEnforcer;
 use authz_resolver_sdk::models::TenantMode;
 use authz_resolver_sdk::pep::{AccessRequest, ResourceType};
+use authz_resolver_sdk::{AccessDenial, PolicyEnforcer};
 use toolkit_security::{AccessScope, ScopeFilter, SecurityContext, pep_properties};
 use uuid::Uuid;
 
@@ -29,6 +29,9 @@ pub mod labels {
     ];
 }
 /// Independent authoring and governance actions.
+///
+/// Every (label, action) pair a door enforces has its permission in `crate::gts::permissions::all()`
+/// (D-526); a new pair adds its instance in the same change.
 pub mod actions {
     pub const CREATE: &str = "create";
     pub const HOLD: &str = "hold";
@@ -37,6 +40,10 @@ pub mod actions {
     pub const SUBMIT: &str = "submit";
     pub const APPROVE: &str = "approve";
     pub const SETTINGS: &str = "settings";
+    /// A service principal's read of one acceptance receipt, or fulfilment check of it, in an
+    /// explicit tenant's catalog, with that catalog tenant as the decision's context tenant
+    /// (D-555).
+    pub const SERVICE_READ: &str = "service_read";
 }
 /// Resource descriptors retain tenant and resource constraints.
 pub mod resource_types {
@@ -87,9 +94,15 @@ pub enum AuthzError {
     /// The PDP was unreachable or its response could not be compiled.
     #[error("authz unavailable: {0}")]
     Unavailable(String),
+    /// The enforcer returned an outcome class this gate does not know: an
+    /// internal failure (HTTP 500), never a denial or an unavailable PDP. The
+    /// message is generic; the cause is logged where it is classified.
+    #[error("authz internal failure: {0}")]
+    Internal(String),
 }
 
-/// The denial the PDP itself decided.
+/// A denial from the PDP outcome: the PDP's own deny, or a permitted decision the
+/// PEP refuses (an empty scope, uncompilable constraints). `reason` says which.
 #[must_use]
 pub fn pdp_denial(
     ctx: &SecurityContext,
@@ -144,7 +157,7 @@ pub fn cross_tenant_write_denial(
 fn authz_type_schema_json(gts_id: &str, title: &str) -> serde_json::Value {
     serde_json::json!({
         "$id": format!("gts://{gts_id}"),
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$schema": "http://json-schema.org/draft-07/schema#",
         "title": title,
         "type": "object",
     })
@@ -152,8 +165,9 @@ fn authz_type_schema_json(gts_id: &str, title: &str) -> serde_json::Value {
 
 /// Stub type-schemas for every authz label ([`labels::ALL`]). The platform RBAC
 /// role-definition validator resolves a rule's `target_type` through the
-/// types-registry, so registering these at gear init lets a custom catalog role
-/// target any pricing authz label.
+/// types-registry, so publishing these lets a custom catalog role target any
+/// pricing authz label. They are published with the gear's declarations, which
+/// the runtime admits before `init`; a refused document fails the boot.
 #[must_use]
 pub fn authz_label_type_schemas() -> Vec<serde_json::Value> {
     labels::ALL
@@ -226,11 +240,81 @@ pub async fn access_scope(
     owner_tenant_id: Option<OwnerTenant>,
     resource_id: Option<ResourceRef>,
 ) -> Result<AccessScope, AuthzError> {
+    scope_in(
+        enforcer,
+        ctx,
+        rt,
+        action,
+        owner_tenant_id,
+        resource_id,
+        None,
+    )
+    .await
+}
+
+/// The service read path (D-555): a service principal's single-target decision in the
+/// catalog of `catalog`, a tenant that is not its own. The request names `catalog` as the
+/// decision's context tenant, under [`TenantMode::RootOnly`], with the resource and its
+/// owner, so a root-homed principal is decided in the catalog's tenant rather than its own
+/// (where D-523 would scope it). The returned scope must hold `catalog`, as a write's must
+/// hold its target: a scope without it is refused here.
+///
+/// # Errors
+///
+/// As [`access_scope`].
+pub async fn service_access_scope(
+    enforcer: &PolicyEnforcer,
+    ctx: &SecurityContext,
+    rt: &ResourceType,
+    action: &str,
+    catalog: OwnerTenant,
+    resource_id: ResourceRef,
+) -> Result<AccessScope, AuthzError> {
+    scope_in(
+        enforcer,
+        ctx,
+        rt,
+        action,
+        Some(catalog),
+        Some(resource_id),
+        Some(catalog.0),
+    )
+    .await
+}
+
+/// Whether `ctx` is a platform service subject: the platform's service subject type, or its
+/// pre-rename spelling, which an account provisioned before the rename may still carry.
+#[must_use]
+pub fn is_service_subject(ctx: &SecurityContext) -> bool {
+    ctx.subject_type()
+        .is_some_and(|t| SERVICE_SUBJECT_TYPES.contains(&t))
+}
+
+/// The platform service subject types (D-555).
+pub const SERVICE_SUBJECT_TYPES: [&str; 2] = [
+    toolkit_gts::gts_id!("cf.core.security.subject_service.v1~"),
+    toolkit_gts::gts_id!("cf.core.security.subject_service_principal.v1~"),
+];
+
+/// [`access_scope`] and [`service_access_scope`]: `context_tenant`, when given, is the
+/// decision's context tenant.
+async fn scope_in(
+    enforcer: &PolicyEnforcer,
+    ctx: &SecurityContext,
+    rt: &ResourceType,
+    action: &str,
+    owner_tenant_id: Option<OwnerTenant>,
+    resource_id: Option<ResourceRef>,
+    context_tenant: Option<Uuid>,
+) -> Result<AccessScope, AuthzError> {
     let owner_tenant_id = owner_tenant_id.map(|t| t.0);
     let resource_id = resource_id.map(|r| r.0);
     let mut request = AccessRequest::new()
         .require_constraints(true)
         .tenant_mode(TenantMode::RootOnly);
+    if let Some(tenant) = context_tenant {
+        request = request.context_tenant_id(tenant);
+    }
     if let Some(tenant) = owner_tenant_id {
         request = request.resource_property(pep_properties::OWNER_TENANT_ID, tenant);
     }
@@ -241,8 +325,8 @@ pub async fn access_scope(
         .access_scope_with(ctx, rt, action, resource_id, &request)
         .await
         .map_err(|e| match e {
-            authz_resolver_sdk::EnforcerError::Denied { ref deny_reason } => {
-                let reason = deny_reason.as_ref().map_or_else(
+            authz_resolver_sdk::EnforcerError::AccessDenied(AccessDenial::Pdp { ref reason }) => {
+                let reason = reason.as_ref().map_or_else(
                     || e.to_string(),
                     |dr| match &dr.details {
                         Some(details) => format!("{}: {details}", dr.error_code),
@@ -258,6 +342,15 @@ pub async fn access_scope(
                     reason,
                 ))
             }
+            // A PEP-local refusal carries no PDP reason; its Display names it.
+            authz_resolver_sdk::EnforcerError::AccessDenied(_) => denied(pdp_denial(
+                ctx,
+                rt,
+                action,
+                resource_id,
+                owner_tenant_id,
+                e.to_string(),
+            )),
             authz_resolver_sdk::EnforcerError::CompileFailed(ref compile_err) => {
                 // The compiler diagnostic names PDP predicates and properties — an
                 // internal detail, not something the PDP told the caller. It goes
@@ -287,6 +380,14 @@ pub async fn access_scope(
             }
             authz_resolver_sdk::EnforcerError::EvaluationFailed(_) => {
                 AuthzError::Unavailable(e.to_string())
+            }
+            ref unknown => {
+                tracing::error!(
+                    target: "pricing.authz.internal",
+                    error = %unknown,
+                    "authz failed with an unknown outcome"
+                );
+                AuthzError::Internal("authorization failed with an unknown outcome".to_owned())
             }
         })?;
 
@@ -329,7 +430,7 @@ pub async fn grant_scope(
     {
         Ok(scope) => Ok(scope),
         Err(AuthzError::Denied(_)) => Ok(AccessScope::deny_all()),
-        Err(error @ AuthzError::Unavailable(_)) => Err(error),
+        Err(error @ (AuthzError::Unavailable(_) | AuthzError::Internal(_))) => Err(error),
     }
 }
 

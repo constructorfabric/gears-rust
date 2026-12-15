@@ -43,7 +43,10 @@ use bss_ledger_sdk::api::LedgerClientV1;
 use toolkit::api::canonical_prelude::CanonicalError;
 use toolkit::api::odata::OData;
 use toolkit::api::operation_builder::OperationBuilderODataExt;
-use toolkit::api::{OpenApiRegistry, operation_builder::OperationBuilder};
+use toolkit::api::{
+    OpenApiRegistry,
+    operation_builder::{OperationBuilder, ParamSpec},
+};
 use toolkit_odata::Page;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -168,6 +171,11 @@ pub fn router(state: Arc<ApiState>, openapi: &dyn OpenApiRegistry) -> Router {
         .tag(TAG)
         .authenticated()
         .no_license_required()
+        .param(
+            ParamSpec::path("entryId")
+                .format("uuid")
+                .description("The posted entry to reverse."),
+        )
         .json_request::<ReversalRequestDto>(openapi, "Reversal reason + optional target period.")
         .handler(reverse_entry)
         .json_response_with_schema::<PostingRefDto>(
@@ -199,6 +207,11 @@ pub fn router(state: Arc<ApiState>, openapi: &dyn OpenApiRegistry) -> Router {
         .tag(TAG)
         .authenticated()
         .no_license_required()
+        .param(
+            ParamSpec::path("entryId")
+                .format("uuid")
+                .description("The mis-mapped entry to correct."),
+        )
         .json_request::<MappingCorrectionRequestDto>(
             openapi,
             "Correction reason + the corrected lines.",
@@ -232,6 +245,11 @@ pub fn router(state: Arc<ApiState>, openapi: &dyn OpenApiRegistry) -> Router {
         .tag(TAG)
         .authenticated()
         .no_license_required()
+        .param(
+            ParamSpec::path("entryId")
+                .format("uuid")
+                .description("The journal entry to read."),
+        )
         .handler(get_entry)
         .json_response_with_schema::<EntryDto>(openapi, StatusCode::OK, "The entry with its lines")
         .error_401(openapi)
@@ -294,6 +312,11 @@ pub fn router(state: Arc<ApiState>, openapi: &dyn OpenApiRegistry) -> Router {
         .tag(TAG)
         .authenticated()
         .no_license_required()
+        .param(
+            ParamSpec::path("entryId")
+                .format("uuid")
+                .description("The journal entry to annotate."),
+        )
         .json_request::<EntryAnnotationRequestDto>(openapi, "The annotation to set.")
         .handler(set_entry_annotation)
         .no_content_response(
@@ -470,18 +493,17 @@ async fn post_invoice(
     // point-in-time invoice that mints none), and the invoice id to filter by.
     let has_recognition = body.items.iter().any(|it| it.recognition.is_some());
     let invoice_id = body.invoice_id.clone();
-    // (entry, post) PEP gate against the TARGET tenant: a parent posts into a
-    // seller in its authorized subtree; a target outside the caller's scope is a
-    // cross-tenant write and is denied. The returned scope threads into the
+    // (entry, post) PEP gate against the TARGET tenant, in the caller's own
+    // tenant only (`RootOnly`): a target in any other tenant, a descendant's
+    // included, is a cross-tenant write and is denied. The returned scope threads into the
     // scoped post (the SQL-level BOLA filter).
-    let scope = crate::authz::access_scope(
+    let scope = crate::authz::own_tenant_scope(
         &enforcer,
         &ctx,
         &crate::authz::resource_types::ENTRY,
         crate::authz::actions::POST,
         Some(tenant_id),
         None,
-        /* require_constraints */ true,
     )
     .await
     .map_err(authz_error_to_canonical)?;
@@ -609,14 +631,13 @@ async fn reverse_entry(
         .ok_or_else(|| entry_not_found(entry_id))?;
 
     // (entry, reverse) gate against the original's owning tenant.
-    let scope = crate::authz::access_scope(
+    let scope = crate::authz::own_tenant_scope(
         &enforcer,
         &ctx,
         &crate::authz::resource_types::ENTRY,
         crate::authz::actions::REVERSE,
         Some(original.tenant_id),
         None,
-        true,
     )
     .await
     .map_err(authz_error_to_canonical)?;

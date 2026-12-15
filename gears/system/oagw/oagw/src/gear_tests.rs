@@ -6,7 +6,6 @@
 //! the four clients init resolves; the database, when there is one, is a
 //! migrated `SQLite` file, as the runtime's DB phase would leave it.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,16 +14,11 @@ use credstore_sdk::CredStoreClientV1;
 use oagw_sdk::api::ServiceGatewayClientV1;
 use serde_json::{Value, json};
 use tenant_resolver_sdk::{TenantId, TenantResolverClient};
-use toolkit::runtime::{GearManager, GrpcInstallerStore, SystemContext};
 use toolkit::{ClientHub, ConfigProvider, GearCtx};
-use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::{DBProvider, Db};
 use toolkit_security::SecurityContext;
 use tracing_test::traced_test;
-use types_registry_sdk::testing::{MockTypesRegistryClient, make_test_instance};
-use types_registry_sdk::{
-    GtsInstance, GtsTypeSchema, InstanceQuery, RegisterResult, TypeSchemaQuery, TypesRegistryClient,
-};
+use types_registry_sdk::testing_platform::MockTypesRegistry;
 use uuid::Uuid;
 
 use super::*;
@@ -53,6 +47,7 @@ use crate::domain::type_provisioning::{ProvisionedRoute, ProvisionedUpstream};
 use crate::infra::proxy_cache::testing::{ClusterFixture, ScriptedCache, facade, read_log, until};
 use crate::infra::storage::testing::SqliteFile;
 use toolkit::contracts::RunnableCapability;
+use toolkit::gts_publication::GtsPublicationCapability;
 
 const NO_HANDLE_MESSAGE: &str = "gears.oagw.database is configured but no database is available";
 const MEMORY_WARNING: &str = "upstreams and routes are kept in memory and lost on restart";
@@ -70,114 +65,39 @@ impl ConfigProvider for FixedConfig {
     }
 }
 
-/// Types registry that accepts every registration, which is all `init` asks
-/// of it. The SDK mock refuses non-empty registrations and ignores a listing's
-/// pattern; every other call goes to it.
-struct AcceptingTypesRegistry(MockTypesRegistryClient);
+/// The registry instance identifiers of [`one_upstream_registry`].
+const REGISTRY_UPSTREAM: &str =
+    toolkit_gts::gts_id!("cf.core.oagw.upstream.v1~cf.test.oagw.api.v1");
+const REGISTRY_ROUTE: &str = toolkit_gts::gts_id!("cf.core.oagw.route.v1~cf.test.oagw.api.v1");
 
-#[async_trait]
-impl TypesRegistryClient for AcceptingTypesRegistry {
-    async fn register(&self, entities: Vec<Value>) -> Result<Vec<RegisterResult>, CanonicalError> {
-        Ok(entities
-            .iter()
-            .map(|e| RegisterResult::Ok {
-                gts_id: e["$id"].as_str().unwrap_or_default().to_owned(),
-            })
-            .collect())
-    }
-    async fn register_type_schemas(
-        &self,
-        type_schemas: Vec<Value>,
-    ) -> Result<Vec<RegisterResult>, CanonicalError> {
-        self.0.register_type_schemas(type_schemas).await
-    }
-    async fn get_type_schema(&self, type_id: &str) -> Result<GtsTypeSchema, CanonicalError> {
-        self.0.get_type_schema(type_id).await
-    }
-    async fn get_type_schema_by_uuid(
-        &self,
-        type_uuid: Uuid,
-    ) -> Result<GtsTypeSchema, CanonicalError> {
-        self.0.get_type_schema_by_uuid(type_uuid).await
-    }
-    async fn get_type_schemas(
-        &self,
-        type_ids: Vec<String>,
-    ) -> HashMap<String, Result<GtsTypeSchema, CanonicalError>> {
-        self.0.get_type_schemas(type_ids).await
-    }
-    async fn get_type_schemas_by_uuid(
-        &self,
-        type_uuids: Vec<Uuid>,
-    ) -> HashMap<Uuid, Result<GtsTypeSchema, CanonicalError>> {
-        self.0.get_type_schemas_by_uuid(type_uuids).await
-    }
-    async fn list_type_schemas(
-        &self,
-        query: TypeSchemaQuery,
-    ) -> Result<Vec<GtsTypeSchema>, CanonicalError> {
-        self.0.list_type_schemas(query).await
-    }
-    async fn register_instances(
-        &self,
-        instances: Vec<Value>,
-    ) -> Result<Vec<RegisterResult>, CanonicalError> {
-        self.0.register_instances(instances).await
-    }
-    async fn get_instance(&self, id: &str) -> Result<GtsInstance, CanonicalError> {
-        self.0.get_instance(id).await
-    }
-    async fn get_instance_by_uuid(&self, uuid: Uuid) -> Result<GtsInstance, CanonicalError> {
-        self.0.get_instance_by_uuid(uuid).await
-    }
-    async fn get_instances(
-        &self,
-        ids: Vec<String>,
-    ) -> HashMap<String, Result<GtsInstance, CanonicalError>> {
-        self.0.get_instances(ids).await
-    }
-    async fn get_instances_by_uuid(
-        &self,
-        uuids: Vec<Uuid>,
-    ) -> HashMap<Uuid, Result<GtsInstance, CanonicalError>> {
-        self.0.get_instances_by_uuid(uuids).await
-    }
-    async fn list_instances(
-        &self,
-        query: InstanceQuery,
-    ) -> Result<Vec<GtsInstance>, CanonicalError> {
-        // Only the trailing-`*` prefix patterns OAGW lists with.
-        let prefix = query
-            .pattern
-            .as_deref()
-            .map(|p| p.trim_end_matches('*').to_owned());
-        let mut instances = self.0.list_instances(query).await?;
-        if let Some(prefix) = prefix {
-            instances.retain(|i| i.id.as_ref().starts_with(&prefix));
-        }
-        Ok(instances)
-    }
+/// The row ids OAGW provisions [`REGISTRY_UPSTREAM`] and [`REGISTRY_ROUTE`]
+/// into: their registry UUIDs.
+fn registry_row_ids() -> (Uuid, Uuid) {
+    let uuid = |id| gts::GtsId::try_new(id).unwrap().to_uuid();
+    (uuid(REGISTRY_UPSTREAM), uuid(REGISTRY_ROUTE))
 }
 
 /// A fresh hub holding the clients init resolves.
 fn wired_hub() -> Arc<ClientHub> {
     hub_over(
         MockTenantResolverClient::single_tenant(),
-        MockTypesRegistryClient::new(),
+        MockTypesRegistry::new(),
     )
 }
 
 /// A fresh hub holding the clients init resolves, with these tenants and
 /// types-registry content.
-fn hub_over(
-    tenants: MockTenantResolverClient,
-    registry: MockTypesRegistryClient,
-) -> Arc<ClientHub> {
+fn hub_over(tenants: MockTenantResolverClient, registry: MockTypesRegistry) -> Arc<ClientHub> {
+    hub_with(Arc::new(tenants), registry)
+}
+
+/// [`hub_over`] with any tenant resolver.
+fn hub_with(tenants: Arc<dyn TenantResolverClient>, registry: MockTypesRegistry) -> Arc<ClientHub> {
     let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn TenantResolverClient>(Arc::new(tenants));
+    hub.register::<dyn TenantResolverClient>(tenants);
     hub.register::<dyn CredStoreClientV1>(Arc::new(MockCredStoreClient::empty()));
     hub.register::<dyn AuthZResolverApi>(Arc::new(CapturingAuthZResolverClient::new()));
-    hub.register::<dyn TypesRegistryClient>(Arc::new(AcceptingTypesRegistry(registry)));
+    Arc::new(registry).install(&hub);
     hub
 }
 
@@ -195,13 +115,42 @@ fn database_section() -> Value {
 /// crypto provider the runtime bootstrap would have (`init` builds the
 /// upstream engine, whose TLS config fails closed without one under `fips`).
 fn context(section: Value, db: Option<Db>, hub: Arc<ClientHub>) -> GearCtx {
+    context_under(section, db, hub, Default::default())
+}
+
+/// [`context`] with `root` as the runtime's root token.
+fn context_under(
+    section: Value,
+    db: Option<Db>,
+    hub: Arc<ClientHub>,
+    root: tokio_util::sync::CancellationToken,
+) -> GearCtx {
+    let manifest = Arc::new(manifest(&section));
+    unpublished_context(section, db, hub, root).with_gts_publication_manifest_for_test(manifest)
+}
+
+/// The publication manifest the runtime builds for `section`.
+fn manifest(section: &Value) -> toolkit::gts_publication::GtsManifest {
+    OutboundApiGatewayGear::default()
+        .descriptor()
+        .build_gts_manifest(&FixedConfig(section.clone()))
+        .expect("the OAGW manifest builds")
+}
+
+/// As [`context_under`], without the admitted manifest the runtime attaches.
+fn unpublished_context(
+    section: Value,
+    db: Option<Db>,
+    hub: Arc<ClientHub>,
+    root: tokio_util::sync::CancellationToken,
+) -> GearCtx {
     crate::domain::test_support::ensure_crypto_provider();
     let ctx = GearCtx::new(
         OutboundApiGatewayGear::MODULE_NAME,
         Uuid::new_v4(),
         Arc::new(FixedConfig(section)),
         hub,
-        Default::default(),
+        root,
     );
     match db {
         Some(db) => ctx.with_db(DBProvider::new(db)),
@@ -239,6 +188,52 @@ fn assert_warned_once_about_memory(lines: &[&str]) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
+// GTS publication
+// ---------------------------------------------------------------------------
+
+/// The runtime publishes the OAGW catalog before `init`: the manifest is the
+/// catalog, under the gear's name and version.
+#[test]
+fn the_manifest_is_the_oagw_catalog() {
+    let manifest = manifest(&json!({ "config": {} }));
+
+    let expected: Vec<(gts::GtsId, Value)> = crate::gts_declarations()
+        .into_iter()
+        .map(|(id, text)| {
+            (
+                gts::GtsId::try_new(&id).unwrap(),
+                serde_json::from_str(&text).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(manifest.documents(), expected.as_slice());
+    assert_eq!(expected.len(), 23, "7 Type Schemas and 16 Instances");
+    assert_eq!(manifest.publisher_name(), "oagw");
+    assert_eq!(manifest.publisher_version(), env!("CARGO_PKG_VERSION"));
+}
+
+/// Outside the runtime — without an admitted manifest — `init` fails before
+/// serving anything.
+#[tokio::test]
+async fn init_without_an_admitted_manifest_fails() {
+    let hub = wired_hub();
+    let ctx = unpublished_context(
+        json!({ "config": {} }),
+        None,
+        Arc::clone(&hub),
+        Default::default(),
+    );
+
+    let err = init(&ctx).await.err().expect("init refuses");
+
+    assert!(
+        format!("{err:#}").contains("admitted GTS manifest"),
+        "{err:#}"
+    );
+    assert!(hub.get::<dyn ServiceGatewayClientV1>().is_err());
+}
+
+// ---------------------------------------------------------------------------
 // Storage selection
 // ---------------------------------------------------------------------------
 
@@ -258,9 +253,7 @@ async fn init_does_not_need_authz_in_the_hub() {
     let hub = Arc::new(ClientHub::new());
     hub.register::<dyn TenantResolverClient>(Arc::new(MockTenantResolverClient::single_tenant()));
     hub.register::<dyn CredStoreClientV1>(Arc::new(MockCredStoreClient::empty()));
-    hub.register::<dyn TypesRegistryClient>(Arc::new(AcceptingTypesRegistry(
-        MockTypesRegistryClient::new(),
-    )));
+    Arc::new(MockTypesRegistry::new()).install(&hub);
     init(&context(json!({ "config": {} }), None, hub))
         .await
         .expect("init without AuthZ in the hub");
@@ -298,31 +291,8 @@ async fn null_database_counts_as_absent() {
 #[tokio::test]
 async fn post_init_provisions_registry_instances_into_the_root_tenant() {
     let root = Uuid::new_v4();
-    let upstream_id = Uuid::new_v4();
-    let route_id = Uuid::new_v4();
-    let registry = MockTypesRegistryClient::new().with_instances([
-        make_test_instance(
-            &format!("{}{upstream_id}", oagw_sdk::gts::UPSTREAM_SCHEMA),
-            json!({
-                "server": {
-                    "endpoints": [{"host": "api.example.com", "port": 443, "scheme": "https"}]
-                },
-                "protocol": oagw_sdk::HTTP_PROTOCOL_ID,
-                "enabled": true,
-                "tags": [],
-            }),
-        ),
-        make_test_instance(
-            &format!("{}{route_id}", oagw_sdk::gts::ROUTE_SCHEMA),
-            json!({
-                "upstream_id": upstream_id,
-                "match": { "http": { "methods": ["GET"], "path": "/v1" } },
-                "enabled": true,
-                "tags": [],
-                "priority": 0,
-            }),
-        ),
-    ]);
+    let (upstream_id, route_id) = registry_row_ids();
+    let registry = one_upstream_registry();
     let hub = hub_over(
         MockTenantResolverClient::with_siblings(TenantId(root), vec![]),
         registry,
@@ -330,13 +300,7 @@ async fn post_init_provisions_registry_instances_into_the_root_tenant() {
     let gear = init(&context(json!({ "config": {} }), None, hub))
         .await
         .expect("init");
-    gear.post_init(&SystemContext::new(
-        Uuid::new_v4(),
-        Arc::new(GearManager::new()),
-        Arc::new(GrpcInstallerStore::new()),
-    ))
-    .await
-    .expect("post_init");
+    gear.post_init(&post_init_ctx()).await.expect("post_init");
 
     let cp = control_plane(&gear);
     let ctx = provisioning_ctx(root).unwrap();
@@ -358,39 +322,59 @@ async fn post_init_provisions_registry_instances_into_the_root_tenant() {
     );
 }
 
-/// A registry of one upstream with one route.
-fn one_upstream_registry(upstream_id: Uuid, route_id: Uuid) -> MockTypesRegistryClient {
-    MockTypesRegistryClient::new().with_instances([
-        make_test_instance(
-            &format!("{}{upstream_id}", oagw_sdk::gts::UPSTREAM_SCHEMA),
-            json!({
-                "server": {
-                    "endpoints": [{"host": "api.example.com", "port": 443, "scheme": "https"}]
-                },
-                "protocol": oagw_sdk::HTTP_PROTOCOL_ID,
-                "enabled": true,
-                "tags": [],
-            }),
-        ),
-        make_test_instance(
-            &format!("{}{route_id}", oagw_sdk::gts::ROUTE_SCHEMA),
-            json!({
-                "upstream_id": upstream_id,
-                "match": { "http": { "methods": ["GET"], "path": "/v1" } },
-                "enabled": true,
-                "tags": [],
-                "priority": 0,
-            }),
-        ),
-    ])
+/// A registry of one upstream with one route, named [`REGISTRY_UPSTREAM`]
+/// and [`REGISTRY_ROUTE`]; the route names the upstream by its identifier.
+fn one_upstream_registry() -> MockTypesRegistry {
+    let registry = MockTypesRegistry::new();
+    registry.seed(
+        REGISTRY_UPSTREAM,
+        json!({
+            "id": REGISTRY_UPSTREAM,
+            "server": {
+                "endpoints": [{"host": "api.example.com", "port": 443, "scheme": "https"}]
+            },
+            "protocol": oagw_sdk::HTTP_PROTOCOL_ID,
+            "enabled": true,
+            "tags": [],
+        }),
+    );
+    registry.seed(
+        REGISTRY_ROUTE,
+        json!({
+            "id": REGISTRY_ROUTE,
+            "upstream_id": REGISTRY_UPSTREAM,
+            "match": { "http": { "methods": ["GET"], "path": "/v1" } },
+            "enabled": true,
+            "tags": [],
+            "priority": 0,
+        }),
+    );
+    registry
 }
 
-fn system_context() -> SystemContext {
-    SystemContext::new(
-        Uuid::new_v4(),
-        Arc::new(GearManager::new()),
-        Arc::new(GrpcInstallerStore::new()),
-    )
+/// The platform registry API is a consumed contract, wired after `init`:
+/// `init` does not need it, and `post_init` fails without it rather than
+/// provisioning from nothing.
+#[tokio::test]
+async fn post_init_needs_the_consumed_platform_registry_client() {
+    let hub = Arc::new(ClientHub::new());
+    hub.register::<dyn TenantResolverClient>(Arc::new(MockTenantResolverClient::single_tenant()));
+    hub.register::<dyn CredStoreClientV1>(Arc::new(MockCredStoreClient::empty()));
+    let gear = init(&context(json!({ "config": {} }), None, hub))
+        .await
+        .expect("init without the registry client");
+
+    let err = gear.post_init(&post_init_ctx()).await.unwrap_err();
+
+    assert!(
+        format!("{err:#}").contains("types-registry platform client unavailable"),
+        "{err:#}"
+    );
+}
+
+/// The context of `post_init`, which reads nothing from it.
+fn post_init_ctx() -> GearCtx {
+    context(json!({ "config": {} }), None, Arc::new(ClientHub::new()))
 }
 
 async fn health(gear: &OutboundApiGatewayGear, ctx: &GearCtx) -> toolkit::HealthcheckStatus {
@@ -423,15 +407,15 @@ async fn on_a_database_start_reconciles_in_the_background() {
 
     let file = SqliteFile::new();
     let root = Uuid::new_v4();
-    let (upstream_id, route_id) = (Uuid::new_v4(), Uuid::new_v4());
+    let (upstream_id, route_id) = registry_row_ids();
     let hub = hub_over(
         MockTenantResolverClient::with_siblings(TenantId(root), vec![]),
-        one_upstream_registry(upstream_id, route_id),
+        one_upstream_registry(),
     );
     let cluster = ClusterFixture::standalone(&hub);
     let ctx = context(database_section(), Some(file.open().await), hub);
     let gear = init(&ctx).await.expect("init");
-    gear.post_init(&system_context()).await.expect("post_init");
+    gear.post_init(&post_init_ctx()).await.expect("post_init");
 
     let cp = control_plane(&gear);
     let pctx = provisioning_ctx(root).unwrap();
@@ -497,15 +481,15 @@ async fn a_held_lease_delays_neither_startup_nor_shutdown() {
             .unwrap()
     );
     let root = Uuid::new_v4();
-    let upstream_id = Uuid::new_v4();
+    let (upstream_id, _) = registry_row_ids();
     let hub = hub_over(
         MockTenantResolverClient::with_siblings(TenantId(root), vec![]),
-        one_upstream_registry(upstream_id, Uuid::new_v4()),
+        one_upstream_registry(),
     );
     let cluster = ClusterFixture::standalone(&hub);
     let ctx = context(database_section(), Some(db), hub);
     let gear = init(&ctx).await.expect("init");
-    gear.post_init(&system_context()).await.expect("post_init");
+    gear.post_init(&post_init_ctx()).await.expect("post_init");
     gear.start(tokio_util::sync::CancellationToken::new())
         .await
         .expect("start");
@@ -536,28 +520,431 @@ async fn a_held_lease_delays_neither_startup_nor_shutdown() {
     cluster.stop().await;
 }
 
-/// In memory there is nothing to wait for: `post_init` reconciles before
-/// the pod serves, the healthcheck is Healthy at once, and `start` spawns
-/// nothing.
-///
-/// ADR-0018: PERS-BOOT-001.
-#[tokio::test]
-async fn in_memory_post_init_reconciles_and_start_spawns_nothing() {
-    use toolkit::HealthcheckStatus;
-
-    let root = Uuid::new_v4();
-    let hub = hub_over(
-        MockTenantResolverClient::with_siblings(TenantId(root), vec![]),
-        one_upstream_registry(Uuid::new_v4(), Uuid::new_v4()),
+/// `start` after an in-memory `post_init` run that did not fail: the task
+/// waits for the re-check interval (±20%) before its first run, runs once
+/// it has passed, and `stop` ends it.
+async fn assert_in_memory_start_rechecks_after_the_interval(
+    registry: MockTypesRegistry,
+    after_post_init: toolkit::HealthcheckStatus,
+) {
+    const RECHECK: std::time::Duration = std::time::Duration::from_mins(1);
+    let tenants = MockTenantResolverClient::with_siblings(TenantId(Uuid::new_v4()), vec![]);
+    let calls = tenants.calls();
+    let calls = || calls.load(std::sync::atomic::Ordering::SeqCst);
+    let hub = hub_over(tenants, registry);
+    let ctx = context(
+        json!({ "config": { "registry_provisioning": { "recheck_interval": "1m" } } }),
+        None,
+        hub,
     );
-    let ctx = context(json!({ "config": {} }), None, hub);
     let gear = init(&ctx).await.expect("init");
-    gear.post_init(&system_context()).await.expect("post_init");
-    assert_eq!(health(&gear, &ctx).await, HealthcheckStatus::Healthy);
+    gear.post_init(&post_init_ctx()).await.expect("post_init");
+    assert_eq!(health(&gear, &ctx).await, after_post_init);
+    let post_init_calls = calls();
+    assert!(
+        post_init_calls > 0,
+        "post_init's run asks for the root tenant"
+    );
+
     gear.start(tokio_util::sync::CancellationToken::new())
         .await
         .expect("start");
+    assert!(gear.registry_task.lock().is_some(), "the task runs");
+    tokio::time::sleep(RECHECK.mul_f64(0.79)).await;
+    assert_eq!(calls(), post_init_calls, "no run before the re-check");
+    tokio::time::sleep(RECHECK.mul_f64(0.42)).await;
+    assert!(calls() > post_init_calls, "a run after the re-check");
+    assert_eq!(health(&gear, &ctx).await, after_post_init);
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        gear.stop(tokio_util::sync::CancellationToken::new()),
+    )
+    .await
+    .expect("stop ends the task")
+    .expect("stop");
     assert!(gear.registry_task.lock().is_none());
+}
+
+/// In memory `post_init` reconciles before the pod serves, and the
+/// healthcheck is Healthy at once; `start` spawns the re-check task, which
+/// waits for the re-check interval first, and `stop` ends it.
+///
+/// ADR-0018: PERS-BOOT-001, PERS-LOOP-011.
+#[tokio::test(start_paused = true)]
+async fn in_memory_post_init_reconciles_and_start_rechecks_in_the_background() {
+    assert_in_memory_start_rechecks_after_the_interval(
+        one_upstream_registry(),
+        toolkit::HealthcheckStatus::Healthy,
+    )
+    .await;
+}
+
+/// A `post_init` run that skipped an instance (a route on an unknown
+/// upstream) did not fail either: the first run also waits for the re-check.
+///
+/// ADR-0018: PERS-LOOP-011.
+#[tokio::test(start_paused = true)]
+async fn in_memory_start_after_a_not_clean_run_waits_for_the_recheck() {
+    let registry = MockTypesRegistry::new();
+    registry.seed(
+        REGISTRY_ROUTE,
+        json!({
+            "id": REGISTRY_ROUTE,
+            "upstream_id": REGISTRY_UPSTREAM,
+            "match": { "http": { "methods": ["GET"], "path": "/v1" } },
+            "enabled": true,
+            "tags": [],
+            "priority": 0,
+        }),
+    );
+    assert_in_memory_start_rechecks_after_the_interval(
+        registry,
+        toolkit::HealthcheckStatus::Degraded,
+    )
+    .await;
+}
+
+/// A tenant resolver whose root tenant does not exist until `create_root`,
+/// as before account-management's bootstrap; every other call answers.
+struct LateRoot {
+    inner: MockTenantResolverClient,
+    root: TenantId,
+    created: std::sync::atomic::AtomicBool,
+    root_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl LateRoot {
+    fn new(root: Uuid) -> Self {
+        Self {
+            inner: MockTenantResolverClient::with_siblings(TenantId(root), vec![]),
+            root: TenantId(root),
+            created: std::sync::atomic::AtomicBool::new(false),
+            root_calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn create_root(&self) {
+        self.created
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn root_calls(&self) -> usize {
+        self.root_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl TenantResolverClient for LateRoot {
+    async fn get_tenant(
+        &self,
+        ctx: &SecurityContext,
+        id: TenantId,
+    ) -> Result<tenant_resolver_sdk::TenantInfo, tenant_resolver_sdk::TenantResolverError> {
+        self.inner.get_tenant(ctx, id).await
+    }
+    async fn get_root_tenant(
+        &self,
+        ctx: &SecurityContext,
+    ) -> Result<tenant_resolver_sdk::TenantInfo, tenant_resolver_sdk::TenantResolverError> {
+        self.root_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if !self.created.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(tenant_resolver_sdk::TenantResolverError::TenantNotFound {
+                tenant_id: self.root,
+            });
+        }
+        self.inner.get_root_tenant(ctx).await
+    }
+    async fn get_tenants(
+        &self,
+        ctx: &SecurityContext,
+        ids: &[TenantId],
+        options: &tenant_resolver_sdk::GetTenantsOptions,
+    ) -> Result<Vec<tenant_resolver_sdk::TenantInfo>, tenant_resolver_sdk::TenantResolverError>
+    {
+        self.inner.get_tenants(ctx, ids, options).await
+    }
+    async fn get_ancestors(
+        &self,
+        ctx: &SecurityContext,
+        id: TenantId,
+        options: &tenant_resolver_sdk::GetAncestorsOptions,
+    ) -> Result<tenant_resolver_sdk::GetAncestorsResponse, tenant_resolver_sdk::TenantResolverError>
+    {
+        self.inner.get_ancestors(ctx, id, options).await
+    }
+    async fn get_descendants(
+        &self,
+        ctx: &SecurityContext,
+        id: TenantId,
+        options: &tenant_resolver_sdk::GetDescendantsOptions,
+    ) -> Result<tenant_resolver_sdk::GetDescendantsResponse, tenant_resolver_sdk::TenantResolverError>
+    {
+        self.inner.get_descendants(ctx, id, options).await
+    }
+    async fn is_ancestor(
+        &self,
+        ctx: &SecurityContext,
+        ancestor_id: TenantId,
+        descendant_id: TenantId,
+        options: &tenant_resolver_sdk::IsAncestorOptions,
+    ) -> Result<bool, tenant_resolver_sdk::TenantResolverError> {
+        self.inner
+            .is_ancestor(ctx, ancestor_id, descendant_id, options)
+            .await
+    }
+}
+
+/// In memory, a root tenant that does not exist yet (the tr-authz binary
+/// before account-management's bootstrap, #4568) does not fail startup:
+/// `post_init` succeeds with the healthcheck Degraded `failed`, `start`
+/// retries with backoff, and once the root exists the registry rows appear
+/// and the healthcheck turns Healthy. `stop` ends the task.
+///
+/// ADR-0018: PERS-LOOP-011.
+#[tokio::test(start_paused = true)]
+#[traced_test]
+async fn in_memory_startup_survives_a_missing_root_tenant_and_provisions_later() {
+    use toolkit::HealthcheckStatus;
+
+    let root = Uuid::new_v4();
+    let (upstream_id, route_id) = registry_row_ids();
+    let tenants = Arc::new(LateRoot::new(root));
+    let hub = hub_with(tenants.clone(), one_upstream_registry());
+    let ctx = context(json!({ "config": {} }), None, hub);
+    let gear = init(&ctx).await.expect("init");
+    gear.post_init(&post_init_ctx())
+        .await
+        .expect("a missing root tenant does not fail startup");
+    assert!(logs_contain(
+        "Registry provisioning failed at startup; retrying in the background"
+    ));
+    let result = health_result(&gear, &ctx).await;
+    assert_eq!(
+        (result.status, result.code.as_deref()),
+        (
+            HealthcheckStatus::Degraded,
+            Some("registry_provisioning_failed")
+        )
+    );
+    let cp = control_plane(&gear);
+    let pctx = provisioning_ctx(root).unwrap();
+    assert!(cp.get_upstream(&pctx, upstream_id).await.is_err());
+
+    gear.start(tokio_util::sync::CancellationToken::new())
+        .await
+        .expect("start");
+    // The task runs at once, then backs off 1 s, 2 s (±20%).
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    assert!(
+        tenants.root_calls() >= 4,
+        "post_init's run and at least three retries, got {}",
+        tenants.root_calls()
+    );
+    assert_eq!(gear.provisioning.get(), ProvisioningStatus::Failed);
+    // Retries below the backoff cap are expected at startup: warnings only.
+    logs_assert(|lines: &[&str]| {
+        let retries: Vec<_> = lines
+            .iter()
+            .filter(|l| l.contains("Registry provisioning run failed; retrying"))
+            .collect();
+        match retries.iter().find(|l| !l.contains(" WARN ")) {
+            _ if retries.is_empty() => Err("no retry was logged".to_owned()),
+            Some(l) => Err(format!("a retry below the cap logged above WARN: {l}")),
+            None => Ok(()),
+        }
+    });
+
+    tenants.create_root();
+    // The next backoff is at most 8 s (±20%).
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    assert_eq!(health(&gear, &ctx).await, HealthcheckStatus::Healthy);
+    let upstream = cp
+        .get_upstream(&pctx, upstream_id)
+        .await
+        .expect("the upstream is provisioned once the root exists");
+    assert_eq!(upstream.managed_by, ManagedBy::Registry);
+    cp.get_route(&pctx, route_id)
+        .await
+        .expect("the route is provisioned too");
+
+    gear.stop(tokio_util::sync::CancellationToken::new())
+        .await
+        .expect("stop");
+    assert!(gear.registry_task.lock().is_none(), "stop ends the task");
+    let calls = tenants.root_calls();
+    tokio::time::sleep(std::time::Duration::from_mins(10)).await;
+    assert_eq!(tenants.root_calls(), calls, "no run after stop");
+}
+
+/// An empty registry needs no root tenant: startup never asks the tenant
+/// resolver, and the healthcheck is Healthy at once.
+///
+/// ADR-0018: PERS-PROV-019.
+#[tokio::test]
+async fn an_empty_registry_never_calls_the_tenant_resolver() {
+    use toolkit::HealthcheckStatus;
+
+    let tenants = Arc::new(LateRoot::new(Uuid::new_v4()));
+    let hub = hub_with(tenants.clone(), MockTypesRegistry::new());
+    let ctx = context(json!({ "config": {} }), None, hub);
+    let gear = init(&ctx).await.expect("init");
+    gear.post_init(&post_init_ctx()).await.expect("post_init");
+    assert_eq!(health(&gear, &ctx).await, HealthcheckStatus::Healthy);
+    assert_eq!(tenants.root_calls(), 0);
+}
+
+/// An SSE stream on a silent upstream, watching the gear's stream signal.
+fn open_stream(gear: &OutboundApiGatewayGear) -> oagw_sdk::body::BodyStream {
+    let streams = gear.stream_shutdown.get().expect("init sets the signal");
+    crate::infra::proxy::streaming::tests::sse(
+        Box::pin(futures_util::stream::pending::<
+            Result<bytes::Bytes, oagw_sdk::body::BoxError>,
+        >()),
+        std::time::Duration::from_secs(300),
+        streams.subscribe(),
+    )
+}
+
+/// The stream ends with the shutdown error within a second, then ends.
+async fn assert_cut(mut stream: oagw_sdk::body::BodyStream, case: &str) {
+    use futures_util::StreamExt as _;
+    let next = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
+        .await
+        .unwrap_or_else(|_| panic!("{case}: the stream is still open"));
+    crate::infra::proxy::streaming::tests::assert_shutdown_error(next);
+    assert!(stream.next().await.is_none(), "{case}: the stream goes on");
+}
+
+/// A gear after `init` and `post_init`, on a context whose root token is
+/// `root`; not started.
+async fn initialized_gear(root: tokio_util::sync::CancellationToken) -> OutboundApiGatewayGear {
+    let hub = hub_over(
+        MockTenantResolverClient::with_siblings(TenantId(Uuid::new_v4()), vec![]),
+        one_upstream_registry(),
+    );
+    let ctx = context_under(json!({ "config": {} }), None, hub, root);
+    let gear = init(&ctx).await.expect("init");
+    gear.post_init(&post_init_ctx()).await.expect("post_init");
+    gear
+}
+
+/// [`initialized_gear`], started with `root` as the runtime does.
+async fn started_gear(root: tokio_util::sync::CancellationToken) -> OutboundApiGatewayGear {
+    let gear = initialized_gear(root.clone()).await;
+    gear.start(root).await.expect("start");
+    gear
+}
+
+/// `stop` ends the open SSE streams (and WebSocket relays, which watch the
+/// same signal), also one waiting on its upstream; a later `start` lets new
+/// streams run (#4987).
+#[tokio::test]
+async fn stop_ends_open_streams_and_a_later_start_lets_new_ones_run() {
+    use crate::infra::proxy::streaming::wake_flag::WakeFlag;
+    use futures_util::StreamExt as _;
+    let gear = started_gear(tokio_util::sync::CancellationToken::new()).await;
+
+    let mut waiting = open_stream(&gear);
+    let flag = Arc::new(WakeFlag::default());
+    flag.park(std::pin::pin!(waiting.next()));
+    gear.stop(tokio_util::sync::CancellationToken::new())
+        .await
+        .expect("stop");
+    assert!(flag.woken(), "stop wakes a waiting stream");
+    assert_cut(waiting, "waiting when the stop came").await;
+
+    // Opened while stopped, polled only after the restart.
+    let unpolled = open_stream(&gear);
+    gear.start(tokio_util::sync::CancellationToken::new())
+        .await
+        .expect("start again");
+    let restarted = open_stream(&gear);
+    gear.stop(tokio_util::sync::CancellationToken::new())
+        .await
+        .expect("stop");
+    gear.start(tokio_util::sync::CancellationToken::new())
+        .await
+        .expect("start again");
+    assert_cut(unpolled, "opened while stopped, polled after a restart").await;
+    assert_cut(restarted, "polled only after a stop and a start").await;
+
+    let mut fresh = open_stream(&gear);
+    let still_open = tokio::time::timeout(std::time::Duration::from_millis(50), fresh.next()).await;
+    assert!(still_open.is_err(), "a stream opened after start runs");
+}
+
+/// After a stop, the earlier start's shutdown watcher is gone: cancelling
+/// that start's token does not cut the streams of the next start.
+#[tokio::test]
+async fn an_earlier_starts_token_does_not_cut_later_streams() {
+    use futures_util::StreamExt as _;
+    let gear = initialized_gear(tokio_util::sync::CancellationToken::new()).await;
+    let first = tokio_util::sync::CancellationToken::new();
+    gear.start(first.clone()).await.expect("start");
+    gear.stop(tokio_util::sync::CancellationToken::new())
+        .await
+        .expect("stop");
+    let second = tokio_util::sync::CancellationToken::new();
+    gear.start(second.clone()).await.expect("start again");
+    let mut open = open_stream(&gear);
+    first.cancel();
+    let still_open = tokio::time::timeout(std::time::Duration::from_millis(100), open.next()).await;
+    assert!(still_open.is_err(), "the stream must stay open");
+    // Its own start's token does reach it.
+    second.cancel();
+    assert_cut(open, "the current start's cancellation").await;
+}
+
+/// A start after a start without a stop (an anomaly the gear warns about)
+/// stops what the earlier start began, open streams included, on every
+/// storage backend.
+#[tokio::test]
+async fn a_start_without_a_stop_ends_the_open_streams() {
+    let gear = started_gear(tokio_util::sync::CancellationToken::new()).await;
+    let open = open_stream(&gear);
+    gear.start(tokio_util::sync::CancellationToken::new())
+        .await
+        .expect("start again");
+    assert_cut(open, "a repeated start").await;
+}
+
+/// The runtime drains HTTP before it calls `stop`: the open streams end as
+/// soon as its cancellation fires, not at the drain deadline.
+#[tokio::test]
+async fn runtime_shutdown_ends_open_streams_before_stop() {
+    let root = tokio_util::sync::CancellationToken::new();
+    let gear = started_gear(root.clone()).await;
+    let open = open_stream(&gear);
+    root.cancel();
+    assert_cut(open, "runtime cancellation").await;
+}
+
+/// The runtime serves the REST surface before it starts the app gears, so a
+/// stream can open before the first `start`. Runtime shutdown ends it too.
+#[tokio::test]
+async fn runtime_shutdown_ends_a_stream_opened_before_the_first_start() {
+    let root = tokio_util::sync::CancellationToken::new();
+    let gear = initialized_gear(root.clone()).await;
+    let open = open_stream(&gear);
+    gear.start(root.clone()).await.expect("start");
+    root.cancel();
+    assert_cut(open, "runtime cancellation").await;
+}
+
+/// A stream opened before the first `start` is ended by the next `stop`,
+/// though the start gave later streams another token.
+#[tokio::test]
+async fn stop_ends_a_stream_opened_before_the_first_start() {
+    let root = tokio_util::sync::CancellationToken::new();
+    let gear = initialized_gear(root.clone()).await;
+    let open = open_stream(&gear);
+    gear.start(root).await.expect("start");
+    gear.stop(tokio_util::sync::CancellationToken::new())
+        .await
+        .expect("stop");
+    assert_cut(open, "gear stop").await;
 }
 
 // ---------------------------------------------------------------------------
@@ -714,18 +1101,18 @@ async fn booting_twice_through_the_lifecycle_leaves_the_rows_unchanged() {
 
     let file = SqliteFile::new();
     let root = Uuid::new_v4();
-    let (upstream_id, route_id) = (Uuid::new_v4(), Uuid::new_v4());
+    let (upstream_id, route_id) = registry_row_ids();
     let pctx = provisioning_ctx(root).unwrap();
     let all = ListQuery { top: 100, skip: 0 };
     let boot = async || {
         let hub = hub_over(
             MockTenantResolverClient::with_siblings(TenantId(root), vec![]),
-            one_upstream_registry(upstream_id, route_id),
+            one_upstream_registry(),
         );
         let cluster = ClusterFixture::standalone(&hub);
         let ctx = context(database_section(), Some(file.open().await), hub);
         let gear = init(&ctx).await.expect("init");
-        gear.post_init(&system_context()).await.expect("post_init");
+        gear.post_init(&post_init_ctx()).await.expect("post_init");
         gear.start(tokio_util::sync::CancellationToken::new())
             .await
             .expect("start");
@@ -845,7 +1232,7 @@ async fn reconcile(
         &Unattended,
         upstreams,
         routes,
-        root,
+        Some(root),
     )
     .await
 }
@@ -884,15 +1271,15 @@ async fn a_second_start_after_stop_reconciles_again() {
     let file = SqliteFile::new();
     let db = file.open().await;
     let root = Uuid::new_v4();
-    let (upstream_id, route_id) = (Uuid::new_v4(), Uuid::new_v4());
+    let (_, route_id) = registry_row_ids();
     let hub = hub_over(
         MockTenantResolverClient::with_siblings(TenantId(root), vec![]),
-        one_upstream_registry(upstream_id, route_id),
+        one_upstream_registry(),
     );
     let cluster = ClusterFixture::standalone(&hub);
     let ctx = context(database_section(), Some(db.clone()), hub);
     let gear = init(&ctx).await.expect("init");
-    gear.post_init(&system_context()).await.expect("post_init");
+    gear.post_init(&post_init_ctx()).await.expect("post_init");
     let root_token = tokio_util::sync::CancellationToken::new();
     let cp = control_plane(&gear);
     let pctx = provisioning_ctx(root).unwrap();
@@ -944,12 +1331,12 @@ async fn cancelling_the_start_token_ends_the_task() {
     let root = Uuid::new_v4();
     let hub = hub_over(
         MockTenantResolverClient::with_siblings(TenantId(root), vec![]),
-        one_upstream_registry(Uuid::new_v4(), Uuid::new_v4()),
+        one_upstream_registry(),
     );
     let cluster = ClusterFixture::standalone(&hub);
     let ctx = context(database_section(), Some(file.open().await), hub);
     let gear = init(&ctx).await.expect("init");
-    gear.post_init(&system_context()).await.expect("post_init");
+    gear.post_init(&post_init_ctx()).await.expect("post_init");
     let root_token = tokio_util::sync::CancellationToken::new();
     gear.start(root_token.clone()).await.expect("start");
 
@@ -1074,9 +1461,15 @@ async fn resolve_served(
     cp: &dyn ControlPlaneService,
     ctx: &SecurityContext,
 ) -> Result<(Uuid, Uuid), DomainError> {
-    cp.resolve_proxy_target(ctx, "api.example.com", "POST", "/v1/things", Tags::Skip)
-        .await
-        .map(|(upstream, route)| (upstream.id, route.id))
+    cp.resolve_proxy_target(
+        &crate::domain::services::ProxyGrant::for_tests(ctx.clone()),
+        "api.example.com",
+        "POST",
+        "/v1/things",
+        Tags::Skip,
+    )
+    .await
+    .map(|target| (target.upstream.id, target.route.id))
 }
 
 /// Disable `tenant`'s upstream `id` in `db`, behind the gear's back.
@@ -1114,9 +1507,15 @@ async fn on_a_database_proxy_reads_are_cached_and_writes_evict() {
         .expect("init registers the client");
     let cp = control_plane(&gear);
     let resolve = async |alias: &str| {
-        cp.resolve_proxy_target(&ctx(), alias, "POST", "/v1/things", Tags::Skip)
-            .await
-            .map(|(upstream, route)| (upstream.id, route.id))
+        cp.resolve_proxy_target(
+            &crate::domain::services::ProxyGrant::for_tests(ctx().clone()),
+            alias,
+            "POST",
+            "/v1/things",
+            Tags::Skip,
+        )
+        .await
+        .map(|target| (target.upstream.id, target.route.id))
     };
 
     let (upstream, route, server) = served_upstream(&*gw, ctx()).await;
@@ -1197,7 +1596,7 @@ async fn on_a_database_start_connects_the_cache_to_the_cluster_change_log() {
     let cluster = ClusterFixture::standalone(&hub);
     let ctx = context(database_section(), Some(db.clone()), Arc::clone(&hub));
     let gear = init(&ctx).await.expect("init");
-    gear.post_init(&system_context()).await.expect("post_init");
+    gear.post_init(&post_init_ctx()).await.expect("post_init");
     gear.start(tokio_util::sync::CancellationToken::new())
         .await
         .expect("start");
@@ -1272,7 +1671,7 @@ async fn start_error(wire: impl FnOnce(&Arc<ClientHub>) -> ClusterFixture) -> an
     let cluster = wire(&hub);
     let ctx = context(database_section(), Some(file.open().await), hub);
     let gear = init(&ctx).await.expect("init");
-    gear.post_init(&system_context()).await.expect("post_init");
+    gear.post_init(&post_init_ctx()).await.expect("post_init");
     let err = gear
         .start(tokio_util::sync::CancellationToken::new())
         .await
@@ -1322,13 +1721,13 @@ fn database_section_with_cache(proxy_cache: Value) -> Value {
 fn settling_hub(root: Uuid) -> Arc<ClientHub> {
     hub_over(
         MockTenantResolverClient::with_siblings(TenantId(root), vec![]),
-        MockTypesRegistryClient::new(),
+        MockTypesRegistry::new(),
     )
 }
 
 /// `post_init` and `start` (returning at once) on `gear`.
 async fn boot(gear: &OutboundApiGatewayGear) {
-    gear.post_init(&system_context()).await.expect("post_init");
+    gear.post_init(&post_init_ctx()).await.expect("post_init");
     tokio::time::timeout(
         std::time::Duration::from_secs(1),
         gear.start(tokio_util::sync::CancellationToken::new()),
@@ -1891,7 +2290,13 @@ async fn the_cache_takes_its_ttl_and_size_from_the_config() {
     let selects_of = async |alias: &str| {
         recorder.clear();
         let _ = cp
-            .resolve_proxy_target(&sctx(), alias, "POST", "/v1/things", Tags::Skip)
+            .resolve_proxy_target(
+                &crate::domain::services::ProxyGrant::for_tests(sctx().clone()),
+                alias,
+                "POST",
+                "/v1/things",
+                Tags::Skip,
+            )
             .await;
         recorder
             .events()

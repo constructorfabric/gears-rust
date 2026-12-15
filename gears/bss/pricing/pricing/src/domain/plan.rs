@@ -13,7 +13,10 @@
 use super::{
     book::{self, Book},
     price::{self, Price},
-    price_book_entry::{ChargeKind, ReferenceState as EntryReferenceState, validate_entry_kind},
+    price_book_entry::{
+        ChargeKind, Model, ReferenceState as EntryReferenceState, needs_sku_unit,
+        validate_entry_kind,
+    },
 };
 use bss_products_sdk::models::{Lifecycle, Sku, SkuType};
 use std::collections::{BTreeMap, BTreeSet};
@@ -116,6 +119,8 @@ pub struct Entry {
     pub sku_id: Uuid,
     pub charge_kind: ChargeKind,
     pub period: Option<String>,
+    /// The model of every price of the entry (D-427).
+    pub model: Model,
     pub dimension_key: Option<String>,
     pub reference_state: EntryReferenceState,
     pub prices: Vec<Price>,
@@ -253,6 +258,13 @@ pub struct EffectiveRevision {
 pub fn is_due(revision: &StoredRevision, today: Date) -> bool {
     revision.state == RevisionState::Scheduled
         && revision.available_from.is_some_and(|from| from <= today)
+}
+/// The `selling` rule (D-484) on the two stored facts it reads: a plan sells when it has a
+/// published revision, or a scheduled one whose day has come ([`is_due`]'s date half). The plan
+/// list's SQL form is `plan_repo::selling_flag`; every Rust reader applies this one.
+#[must_use]
+pub fn sells_on(published: bool, scheduled_from: Option<Date>, today: Date) -> bool {
+    published || scheduled_from.is_some_and(|from| from <= today)
 }
 /// The instant a due revision reads as published at: 00:00 UTC of its sale date.
 #[must_use]
@@ -495,6 +507,8 @@ struct Tally {
     entry_lost: Found,
     bundle: Found,
     kind_clash: Found,
+    /// `per_unit` items whose recurring or one-time SKU has no unit (D-565).
+    unitless: Found,
     foreign: Found,
     uncovered: Found,
     blocking: BTreeSet<BlockingPrice>,
@@ -534,7 +548,7 @@ fn tally_sku_and_reference(ctx: &PlanContext, item: &Item, name: &str, t: &mut T
     }
     // @cpt-end:cpt-cf-bss-pricing-algo-plans-revision-checks:p1:inst-plans-revision-checks-1
 }
-/// Structure (the prototype's walk up to its entry): charge kind and meter. An item without an
+/// Structure (the prototype's walk up to its entry): charge kind, the SKU's unit and meter. An item without an
 /// entry meters nothing: it is `ITEM_ENTRY_MISSING` (D-467).
 fn tally_structure(sku: &Sku, e: Option<&Entry>, item: &Item, name: &str, t: &mut Tally) {
     // @cpt-begin:cpt-cf-bss-pricing-algo-plans-revision-checks:p1:inst-plans-revision-checks-1
@@ -547,6 +561,14 @@ fn tally_structure(sku: &Sku, e: Option<&Entry>, item: &Item, name: &str, t: &mu
                 e.charge_kind.as_str(),
                 sku.r#type.as_str()
             ),
+            &[item.id],
+        );
+    }
+    if let Some(e) = e
+        && needs_sku_unit(e.charge_kind, e.model, sku.unit.as_deref())
+    {
+        t.unitless.add(
+            format!("{name} - priced per_unit, the SKU has no unit"),
             &[item.id],
         );
     }
@@ -792,6 +814,13 @@ fn entry_rows(ctx: &PlanContext, t: &Tally, sale: Date) -> Vec<Check> {
             "CHARGE_KIND_SKU_TYPE",
             "Every item charges the way its SKU is typed",
             &t.kind_clash,
+            "ok",
+        ),
+        found_row(
+            ctx,
+            "ITEM_SKU_UNIT_MISSING",
+            "Every item priced per unit has a SKU with a unit",
+            &t.unitless,
             "ok",
         ),
         found_row(

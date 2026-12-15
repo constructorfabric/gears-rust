@@ -44,8 +44,8 @@ cpt:
   - [Contract: GTS Registry](#contract-gts-registry)
   - [Entity: PluginBinding](#entity-pluginbinding)
   - [Entity: SecurityContext](#entity-securitycontext)
-  - [Entity: PdpDecision](#entity-pdpdecision)
-  - [Entity: PdpConstraint](#entity-pdpconstraint)
+  - [Entity: EvaluationResponse](#entity-evaluationresponse)
+  - [Entity: AccessScope](#entity-accessscope)
   - [Component: Plugin Host](#component-plugin-host)
   - [Observability: Instrument Bootstrap and Naming Convention](#observability-instrument-bootstrap-and-naming-convention)
   - [Observability: Plugin-Host Instruments](#observability-plugin-host-instruments)
@@ -79,7 +79,7 @@ This feature exists so safety-critical behavior — fail-closed authentication, 
 
 **Principles**: `cpt-cf-usage-collector-principle-fail-closed`, `cpt-cf-usage-collector-principle-pluggable-storage`, `cpt-cf-usage-collector-principle-plugin-resolution-via-client-hub`, `cpt-cf-usage-collector-principle-contract-stability`, `cpt-cf-usage-collector-principle-pdp-centric-authorization`, `cpt-cf-usage-collector-principle-otlp-push-emission`, `cpt-cf-usage-collector-principle-gateway-http-server-instrument-reuse`
 
-**Platform dependencies (foundation-level)**: `toolkit` (gear wiring, `#[toolkit::gear]`, `ClientHub`, and the global `SdkMeterProvider` constructed via `opentelemetry::global::meter_with_scope("usage_collector", …)` at gear bootstrap), `toolkit-gts` (`PluginV1<P>` GTS base type and the `gts_type_schema` derive consumed by `usage-collector-sdk/src/gts.rs` to declare `UsageCollectorPluginSpecV1`), `types-registry-sdk` (`TypesRegistryClient::list_instances` consumed by `GtsPluginSelector` lazily on the first dispatch call after the `types-registry` is consistent — there is no runtime config-change channel that would re-trigger this query), `toolkit-security` (`SecurityContext` propagation), and `toolkit-canonical-errors` (canonical `Problem` envelope on the REST surface; taken by the host crate `usage-collector` only — the SDK crate `usage-collector-sdk` does NOT depend on it, and the host's `From<UsageCollectorError> for CanonicalError` lift in `usage-collector/src/infra/sdk_error_mapping.rs` produces the canonical Problem envelope from the flat SDK error per DESIGN §3.3 Error Envelopes).
+**Platform dependencies (foundation-level)**: `toolkit` (gear wiring, `#[toolkit::gear]`, `ClientHub`, and the global `SdkMeterProvider` constructed via `opentelemetry::global::meter_with_scope("usage_collector", …)` at gear bootstrap), `toolkit-gts` (`PluginV1<P>` GTS base type and the `gts_type_schema` derive consumed by `usage-collector-sdk/src/gts.rs` to declare `UsageCollectorPluginSpecV1`), `types-registry-sdk` (`PlatformTypesRegistryApi::list_instances` consumed by `GtsPluginSelector` lazily on the first dispatch call — there is no runtime config-change channel that would re-trigger this query), `toolkit-security` (`SecurityContext` propagation), and `toolkit-canonical-errors` (canonical `Problem` envelope on the REST surface; taken by the host crate `usage-collector` only — the SDK crate `usage-collector-sdk` does NOT depend on it, and the host's `From<UsageCollectorError> for CanonicalError` lift in `usage-collector/src/infra/sdk_error_mapping.rs` produces the canonical Problem envelope from the flat SDK error per DESIGN §3.3 Error Envelopes).
 
 ### 1.3 Actors
 
@@ -144,7 +144,7 @@ This feature exists so safety-critical behavior — fail-closed authentication, 
 
 **Success Scenarios**:
 
-- With the inbound `SecurityContext` (resolved upstream by the ToolKit gateway on REST or supplied by the caller on the in-process SDK) and the operation's attribution, the domain component handling the call invokes the applicable per-operation PDP authorization helper in `domain/authz.rs` (for example `authorize` for catalog ops or `authorize_usage_record` for the ingestion surface), which calls `cpt-cf-usage-collector-contract-authz-resolver` with the attributes that apply to the operation's resource type (per ADR-0012 / PRD §5.8: the catalog helper uses `require_constraints(false)`, so an unconstrained permit, `allow_all`, is a legitimate happy-path outcome; the ingestion helper uses `require_constraints(true)` and gates the returned scope against the record's attribution tuple — the owning tenant must be pinned by a returned constraint, so an unconstrained `allow_all` permit is denied fail-closed). The helper returns `Ok(())` to the caller on permit and never caches the decision; downstream constraint-intersection lands in Usage Query when its first caller arrives.
+- With the inbound `SecurityContext` (resolved upstream by the ToolKit gateway on REST or supplied by the caller on the in-process SDK) and the operation's attribution, the domain component handling the call invokes the applicable per-operation PDP authorization helper in `domain/authz.rs` (for example `authorize` for catalog ops or `authorize_usage_record` for the ingestion surface), which calls `cpt-cf-usage-collector-contract-authz-resolver` with the attributes that apply to the operation's resource type (per ADR-0012 / PRD §5.8: the catalog helper uses `require_constraints(false)`, so an unconstrained permit, `allow_all`, is a legitimate happy-path outcome; the ingestion helper uses `require_constraints(true)` and gates the returned scope against the record's attribution tuple — the owning tenant must be pinned by a returned constraint, so an unconstrained `allow_all` permit is denied fail-closed). The helper returns `Ok(())` to the caller on permit and never caches the decision; downstream constraint-intersection is owned by Usage Query (`compose_query_with_scope`).
 
 **Error Scenarios**:
 
@@ -159,8 +159,8 @@ This feature exists so safety-critical behavior — fail-closed authentication, 
 3. [x] - `p1` - **TRY** invoke `cpt-cf-usage-collector-contract-authz-resolver` via the shared PDP helper (`enforcer.access_scope_with(...)`) - `inst-pdp-resolver-call`
 4. [x] - `p1` - **CATCH** transport-or-evaluation failure (`EnforcerError::EvaluationFailed`) - `inst-pdp-resolver-catch`
    1. [x] - `p1` - **RETURN** `AuthorizationUnavailable` (no cached decision, no permissive fallback) - `inst-pdp-fail-closed`
-5. [x] - `p1` - **IF** the returned `PdpDecision` is deny **RETURN** `AuthorizationDenied` so the operation is rejected at the boundary - `inst-pdp-deny`
-6. [x] - `p1` - **RETURN** `Ok(())` to the bound domain component without caching the result; the helper does not propagate constraint sets (intersection with user-supplied read filters lands in the read-path features when their first caller arrives) - `inst-pdp-return`
+5. [x] - `p1` - **IF** the returned `EvaluationResponse` decision is deny **RETURN** `AuthorizationDenied` so the operation is rejected at the boundary - `inst-pdp-deny`
+6. [x] - `p1` - **RETURN** `Ok(())` to the bound domain component without caching the result; the helper does not propagate constraint sets (intersection with user-supplied read filters is done on the Usage Query read path: `authorize_list_usage_records` returns the scope and `compose_query_with_scope` AND-merges it into the caller filter) - `inst-pdp-return`
 
 ## 3. Processes / Business Logic (CDSL)
 
@@ -191,7 +191,7 @@ This feature exists so safety-critical behavior — fail-closed authentication, 
 
 **Input**: a reference to the `SecurityContext` (resolved upstream by the ToolKit gateway on REST or supplied by the in-process SDK caller), the operation descriptor, and the operation's attribution (catalog ops carry no resource attributes; usage-record submission adds `OWNER_TENANT_ID`, optional `OWNER_ID`, `resource_type`, `resource_id`).
 
-**Output**: `Ok(())` surfaced to the bound domain component on permit, or `AuthorizationDenied` / `AuthorizationUnavailable` on deny / transport failure. The helper does not propagate a constraint set — constraint intersection with user-supplied read filters lands in Usage Query when its first caller arrives. As a side effect, the helper is the single realization point for the four PDP-helper instruments inventoried in [§3.11.5](../DESIGN.md#3115-operational-metric-inventory-ops-design-002) (`uc_pdp_duration_seconds`, `uc_authz_decisions_total`, `uc_pdp_failures_total`, `uc_pdp_ready`) so every capability feature inherits them without respecifying; the `operation` label derives from the caller-supplied operation descriptor (nine-value gateway set: `ingest`, `query_raw`, `query_aggregated`, `get_record`, `deactivate`, `usage_type_create`, `usage_type_get`, `usage_type_list`, `usage_type_delete`).
+**Output**: `Ok(())` surfaced to the bound domain component on permit, or `AuthorizationDenied` / `AuthorizationUnavailable` on deny / transport failure. The helper does not propagate a constraint set — constraint intersection with user-supplied read filters is done on the Usage Query read path (`authorize_list_usage_records` → `scope_to_odata_filter` → `compose_query_with_scope`). As a side effect, the helper is the single realization point for the four PDP-helper instruments inventoried in [§3.11.5](../DESIGN.md#3115-operational-metric-inventory-ops-design-002) (`uc_pdp_duration_seconds`, `uc_authz_decisions_total`, `uc_pdp_failures_total`, `uc_pdp_ready`) so every capability feature inherits them without respecifying; the `operation` label derives from the caller-supplied operation descriptor (nine-value gateway set: `ingest`, `query_raw`, `query_aggregated`, `get_record`, `deactivate`, `usage_type_create`, `usage_type_get`, `usage_type_list`, `usage_type_delete`).
 
 **Steps**:
 
@@ -202,7 +202,7 @@ This feature exists so safety-critical behavior — fail-closed authentication, 
    1. [x] - `p1` - Observe the elapsed round-trip on `uc_pdp_duration_seconds` (label: `operation`) — failure completions are still completions — and increment `uc_pdp_failures_total` (labels: `operation`, `cause`). **v1 `cause` projection:** the caught `EnforcerError::EvaluationFailed` wraps `AuthZResolverError` (`NoPluginAvailable` / `ServiceUnavailable` / `Internal`), which carries no timeout discriminator, and no host-side PDP-dispatch deadline exists, so every such failure maps to `cause="unreachable"`; `cause="timeout"` is reserved per [§3.11.5](../DESIGN.md#3115-operational-metric-inventory-ops-design-002) and is not emitted until a host-side deadline is introduced (see the limitations note on the PDP-helper DoD). PDP denials are decisions, not failures, and never land on this counter - `inst-algo-pdp-failure-metrics`
    2. [x] - `p1` - **RETURN** `AuthorizationUnavailable`; never serve a cached or permissive decision - `inst-algo-pdp-fail-closed`
 5. [x] - `p1` - Observe the elapsed round-trip on `uc_pdp_duration_seconds` (label: `operation`) and increment `uc_authz_decisions_total` (labels: `operation`, `decision` ∈ `permit` | `deny`) for the **effective** decision: `permit` only once the caller-supplied post-permit gate admits the returned scope (an always-admitting gate on the catalog path; the per-record attribution gate / the LIST scope→OData projection on the `require_constraints(true)` paths), and `deny` when a hard PDP deny OR a gate rejection of a permit-with-constraints (e.g. cross-tenant attribution outside the granted scope) fails the request closed — so the reconnaissance signal is not mislabeled `permit`. Exactly one of this counter or `uc_pdp_failures_total` fires per authorization; failures and timeouts are not decisions and land on `uc_pdp_failures_total` via `inst-algo-pdp-failure-metrics` instead - `inst-algo-pdp-decision-metrics`
-6. [x] - `p1` - **IF** the returned `PdpDecision` is deny (`EnforcerError::Denied` or fail-closed `EnforcerError::CompileFailed`) **RETURN** `AuthorizationDenied` - `inst-algo-pdp-deny`
+6. [x] - `p1` - **IF** the returned `EvaluationResponse` decision is deny (`EnforcerError::AccessDenied` or fail-closed `EnforcerError::CompileFailed`) **RETURN** `AuthorizationDenied` - `inst-algo-pdp-deny`
 7. [x] - `p1` - **RETURN** `Ok(())` to the bound domain component without caching the result - `inst-algo-pdp-return`
 
 ### Plugin SPI Dispatch Instrumentation
@@ -232,7 +232,7 @@ This feature exists so safety-critical behavior — fail-closed authentication, 
 
 - [x] `p1` - **ID**: `cpt-cf-usage-collector-dod-foundation-fr-pluggable-storage`
 
-The system **MUST** materialize the active storage backend exclusively through `cpt-cf-usage-collector-contract-storage-plugin`, resolved through the `PluginV1<UsageCollectorPluginSpecV1>` GTS base + `types-registry` + `ClientHub` scoped registration pattern (SDK declares `UsageCollectorPluginSpecV1` in `usage-collector-sdk/src/gts.rs`; plugins publish through `TypesRegistryClient` and register a scoped `dyn UsageCollectorPluginV1` in `ClientHub` under `ClientScope::gts_id(&instance_id)`; the host's `GtsPluginSelector` lazily resolves the instance on the first dispatch call via `get_or_init` and caches the `GtsInstanceId` for the `Service`'s lifetime; subsequent dispatches reuse the cache via `ClientHub::try_get_scoped`). `[usage_collector].vendor` is read once at `Gear::init`; changing the binding requires a gear restart. There is no in-core fallback path and no parallel cache. Per `cpt-cf-usage-collector-adr-0012-unified-plugin-catalog-and-gts-id-reference`, the bound plugin owns durable storage for both the usage-type catalog and the usage records store, reached exclusively through `cpt-cf-usage-collector-interface-plugin`. The catalog payload shape (`gts_id`, `kind: UsageKind`, `metadata_fields`) is documented in `cpt-cf-usage-collector-feature-usage-type-lifecycle`; the SPI's cross-entity invariants (dedup composite permanence, FK `ON DELETE RESTRICT` enforcement surfaced as `UsageTypeReferenced`, status-only deactivation with depth-1 cascade) are documented in `plugin-spi.md` §"Cross-entity invariants honored by the Plugin SPI". Concrete table shapes are plugin-internal and owned by each plugin's own DESIGN document.
+The system **MUST** materialize the active storage backend exclusively through `cpt-cf-usage-collector-contract-storage-plugin`, resolved through the `PluginV1<UsageCollectorPluginSpecV1>` GTS base + `types-registry` + `ClientHub` scoped registration pattern (SDK declares `UsageCollectorPluginSpecV1` in `usage-collector-sdk/src/gts.rs`; the runtime publishes each plugin's instance (`gts_publication`) before any application `init`, and the plugin binds a scoped `dyn UsageCollectorPluginV1` in `ClientHub` under the admitted instance's `ClientScope::gts_id`; the host's `GtsPluginSelector` lazily resolves the instance on the first dispatch call via `get_or_init` and caches the `GtsInstanceId` for the `Service`'s lifetime; subsequent dispatches reuse the cache via `ClientHub::try_get_scoped`). `[usage_collector].vendor` is read once at `Gear::init`; changing the binding requires a gear restart. There is no in-core fallback path and no parallel cache. Per `cpt-cf-usage-collector-adr-0012-unified-plugin-catalog-and-gts-id-reference`, the bound plugin owns durable storage for both the usage-type catalog and the usage records store, reached exclusively through `cpt-cf-usage-collector-interface-plugin`. The catalog payload shape (`gts_id`, `kind: UsageKind`, `metadata_fields`) is documented in `cpt-cf-usage-collector-feature-usage-type-lifecycle`; the SPI's cross-entity invariants (dedup composite permanence, FK `ON DELETE RESTRICT` enforcement surfaced as `UsageTypeReferenced`, status-only deactivation with depth-1 cascade) are documented in `plugin-spi.md` §"Cross-entity invariants honored by the Plugin SPI". Concrete table shapes are plugin-internal and owned by each plugin's own DESIGN document.
 
 **Implements**:
 
@@ -342,7 +342,7 @@ The system **MUST** fail closed whenever the inbound `SecurityContext` is missin
 **Touches**:
 
 - API: `cpt-cf-usage-collector-interface-rest-api`
-- Entities: `SecurityContext`, `PdpDecision`, `PluginBinding`
+- Entities: `SecurityContext`, `EvaluationResponse`, `PluginBinding`
 
 ### Principle: Pluggable Storage
 
@@ -384,7 +384,7 @@ The system **MUST** evolve every published contract surface — `cpt-cf-usage-co
 
 - [x] `p2` - **ID**: `cpt-cf-usage-collector-dod-foundation-principle-pdp-centric-authorization`
 
-The system **MUST** dispatch every read and write operation through `cpt-cf-usage-collector-contract-authz-resolver` for a permit/deny `PdpDecision` plus the `PdpConstraint` set, never serving a cached decision and never deriving authorization locally.
+The system **MUST** dispatch every read and write operation through `cpt-cf-usage-collector-contract-authz-resolver` for a permit/deny `EvaluationResponse` plus the constraint set it compiles into an `AccessScope`, never serving a cached decision and never deriving authorization locally.
 
 **Implements**:
 
@@ -396,7 +396,7 @@ The system **MUST** dispatch every read and write operation through `cpt-cf-usag
 **Touches**:
 
 - API: `cpt-cf-usage-collector-interface-rest-api`
-- Entities: `PdpDecision`, `PdpConstraint`, `SecurityContext`
+- Entities: `EvaluationResponse`, `AccessScope`, `SecurityContext`
 
 ### Principle: Plugin Resolution via ClientHub
 
@@ -542,7 +542,7 @@ The system **MUST** route every authorization decision through `cpt-cf-usage-col
 **Touches**:
 
 - API: `cpt-cf-usage-collector-interface-rest-api`
-- Entities: `PdpDecision`, `PdpConstraint`
+- Entities: `EvaluationResponse`, `AccessScope`
 
 ### ADR: Pluggable Storage
 
@@ -584,7 +584,7 @@ The system **MUST** publish `cpt-cf-usage-collector-contract-storage-plugin` as 
 
 - [x] `p1` - **ID**: `cpt-cf-usage-collector-dod-foundation-contract-authz-resolver`
 
-The system **MUST** dispatch every operation through `cpt-cf-usage-collector-contract-authz-resolver`, propagate the audit-correlation context on the call (ambient W3C TraceContext via ToolKit's `init_tracing`), and emit a deterministic platform-authorization error envelope on resolver transport failure (`AuthorizationUnavailable`) or PDP deny (`AuthorizationDenied`). The `domain/authz.rs` helpers split by resource type per ADR-0012 / PRD §5.8: the catalog helper (`authorize`) uses `require_constraints(false)` (catalog is platform-global), so an unconstrained permit (`allow_all`) is a legitimate happy-path outcome; the usage-record and list helpers (`authorize_usage_record` / `authorize_list_usage_records`) use `require_constraints(true)` and gate the returned scope against the operation's attribution, so an unconstrained `allow_all` permit is denied fail-closed. Constraint-set intersection with user-supplied read filters lands in Usage Query when its first caller arrives.
+The system **MUST** dispatch every operation through `cpt-cf-usage-collector-contract-authz-resolver`, propagate the audit-correlation context on the call (ambient W3C TraceContext via ToolKit's `init_tracing`), and emit a deterministic platform-authorization error envelope on resolver transport failure (`AuthorizationUnavailable`) or PDP deny (`AuthorizationDenied`). The `domain/authz.rs` helpers split by resource type per ADR-0012 / PRD §5.8: the catalog helper (`authorize`) uses `require_constraints(false)` (catalog is platform-global), so an unconstrained permit (`allow_all`) is a legitimate happy-path outcome; the usage-record and list helpers (`authorize_usage_record` / `authorize_list_usage_records`) use `require_constraints(true)` and gate the returned scope against the operation's attribution, so an unconstrained `allow_all` permit is denied fail-closed. Constraint-set intersection with user-supplied read filters is owned by Usage Query (`compose_query_with_scope`).
 
 **Implements**:
 
@@ -596,7 +596,7 @@ The system **MUST** dispatch every operation through `cpt-cf-usage-collector-con
 **Touches**:
 
 - API: `cpt-cf-usage-collector-interface-rest-api`
-- Entities: `PdpDecision`, `PdpConstraint`
+- Entities: `EvaluationResponse`, `AccessScope`
 
 ### Contract: GTS Registry
 
@@ -653,41 +653,41 @@ The system **MUST** carry the inbound `SecurityContext` (resolved by the ToolKit
 - API: `cpt-cf-usage-collector-interface-rest-api`
 - Entities: `SecurityContext`
 
-### Entity: PdpDecision
+### Entity: EvaluationResponse
 
 - [x] `p1` - **ID**: `cpt-cf-usage-collector-dod-foundation-entity-pdp-decision`
 
-The system **MUST** lift the `PdpDecision` returned by `cpt-cf-usage-collector-contract-authz-resolver` into the appropriate outcome on every call: a permit returns `Ok(())` to the bound domain component, a deny (or fail-closed `CompileFailed`) returns `AuthorizationDenied`, and a transport-or-evaluation failure returns `AuthorizationUnavailable`. The decision is never cached and never derived locally; the explicit `PdpDecision` value type is not materialized in the foundation surface because the shared `domain/authz.rs` helpers collapse the outcome into `Result<(), DomainError>` at the call site.
+The system **MUST** lift the `EvaluationResponse` returned by `cpt-cf-usage-collector-contract-authz-resolver` into the appropriate outcome on every call: a permit returns `Ok(())` to the bound domain component, a deny (or fail-closed `CompileFailed`) returns `AuthorizationDenied`, and a transport-or-evaluation failure returns `AuthorizationUnavailable`. The decision is never cached and never derived locally; the `EvaluationResponse` is not surfaced past the `PolicyEnforcer` because the shared `domain/authz.rs` helpers collapse the outcome into `Result<(), DomainError>` at the call site.
 
 **Implements**:
 
 - `cpt-cf-usage-collector-flow-foundation-pdp-authorize`
 - `cpt-cf-usage-collector-algo-foundation-pdp-authorize`
 
-**Constraints**: `PdpDecision`
+**Constraints**: `EvaluationResponse`
 
 **Touches**:
 
 - API: `cpt-cf-usage-collector-interface-rest-api`
-- Entities: `PdpDecision`
+- Entities: `EvaluationResponse`
 
-### Entity: PdpConstraint
+### Entity: AccessScope
 
 - [ ] `p1` - **ID**: `cpt-cf-usage-collector-dod-foundation-entity-pdp-constraint`
 
-The foundation **MUST NOT** materialize the `PdpConstraint` set as a propagated value type in v1. Per ADR-0012 / PRD §5.8 the catalog helper (`authorize`) calls the resolver with `require_constraints(false)` (catalog is platform-global), so an unconstrained permit (`allow_all`) is a legitimate happy-path outcome; the usage-record / deactivation helper calls with `require_constraints(true)` and consumes the returned scope in place through the `scope_admits_attribution_tuple` gate (a returned constraint must pin the owning tenant; an `allow_all` permit is denied fail-closed). In neither case is a constraint payload propagated to downstream code as a value type. Constraint-set materialization, intersection with user-supplied read filters, and widen-rejection all land in Usage Query when its first caller arrives — that feature owns the surfacing and propagation seam. This DoD remains unchecked until then.
+The foundation **MUST NOT** propagate the returned `AccessScope` as a value type in v1. Per ADR-0012 / PRD §5.8 the catalog helper (`authorize`) calls the resolver with `require_constraints(false)` (catalog is platform-global), so an unconstrained permit (`allow_all`) is a legitimate happy-path outcome; the usage-record / deactivation helper calls with `require_constraints(true)` and consumes the returned scope in place through the `scope_admits_attribution_tuple` gate (a returned constraint must pin the owning tenant; an `allow_all` permit is denied fail-closed). In neither case is a constraint payload propagated to downstream code as a value type. Constraint-set materialization, intersection with user-supplied read filters, and widen-rejection are owned by Usage Query: its `authorize_list_usage_records` helper returns the `AccessScope` to the query path, `scope_to_odata_filter` projects it to an OData predicate, and `compose_query_with_scope` AND-merges that predicate into the caller's `$filter` (intersection-only, so user input cannot widen it).
 
 **Implements**:
 
 - `cpt-cf-usage-collector-flow-foundation-pdp-authorize`
 - `cpt-cf-usage-collector-algo-foundation-pdp-authorize`
 
-**Constraints**: `PdpConstraint`
+**Constraints**: `AccessScope`
 
 **Touches**:
 
 - API: `cpt-cf-usage-collector-interface-rest-api`
-- Entities: `PdpConstraint`
+- Entities: `AccessScope`
 
 ### Component: Plugin Host
 
@@ -757,7 +757,7 @@ The system **MUST** realize the four PDP instruments from [§3.11.5](../DESIGN.m
 
 - `uc_pdp_duration_seconds` histogram — label `operation` (the nine-value gateway set per [§3.11.5](../DESIGN.md#3115-operational-metric-inventory-ops-design-002), enumerated once in the PDP Authorize algorithm Output above), observed on every `access_scope_with` PDP call completion (`inst-algo-pdp-failure-metrics`, `inst-algo-pdp-decision-metrics`); this attributes the PDP share of the 200 ms ingestion budget per [§3.11.2](../DESIGN.md#3112-latency-budgets-perf-design-003).
 - `uc_authz_decisions_total` counter — labels `operation`, `decision` ∈ `permit` | `deny`, incremented on every completed PDP decision (`inst-algo-pdp-decision-metrics`); failures and timeouts are not decisions and land on `uc_pdp_failures_total` instead.
-- `uc_pdp_failures_total` counter — labels `operation`, `cause` ∈ `unreachable` | `timeout`, incremented when the PDP call fails (`inst-algo-pdp-failure-metrics`). Per the v1 `cause` projection defined there, every `AuthZResolverError` maps to `unreachable`; `timeout` is reserved pending a host-side PDP-dispatch deadline (see the limitations note below). PDP denials are **not** failures.
+- `uc_pdp_failures_total` counter — labels `operation`, `cause` ∈ `unreachable` | `timeout` | `internal`, incremented when the PDP call fails (`inst-algo-pdp-failure-metrics`). `cause="internal"` is an `EnforcerError` outcome class the gear does not know (the SDK enum is `#[non_exhaustive]`): an internal failure, not a confirmed PDP unavailability. Per the v1 `cause` projection defined there, every `AuthZResolverError` maps to `unreachable`; `timeout` is reserved pending a host-side PDP-dispatch deadline (see the limitations note below). PDP denials are **not** failures.
 - `uc_pdp_ready` gauge — set to `1` while the `authz-resolver` client is bound in the bootstrap-constructed `PolicyEnforcer`, `0` otherwise (`inst-algo-pdp-ready-gauge`); a structural bootstrap-binding fact, not a per-call lookup or resolver-side probe.
 
 The `operation` label derives from the caller-supplied operation descriptor and is bounded to the nine-value gateway set. These are the backing series for the PDP-unavailability and AuthZ deny-rate-anomaly alert signals in [§3.11.6](../DESIGN.md#3116-alerting-and-error-budget-architecture-ops-design-005), corroborating the fail-closed posture of `cpt-cf-usage-collector-principle-fail-closed`.
@@ -775,7 +775,7 @@ The instrumentation is traced solely through `cpt-cf-usage-collector-algo-founda
 **Touches**:
 
 - Telemetry (specified; **not yet wired** in gear source): `uc_pdp_duration_seconds` histogram, `uc_authz_decisions_total` counter, `uc_pdp_failures_total` counter, `uc_pdp_ready` gauge
-- Entities: `PdpDecision`, `SecurityContext`
+- Entities: `EvaluationResponse`, `SecurityContext`
 
 ### Observability: Label-Cardinality Policy
 
@@ -813,7 +813,7 @@ The system **MUST** provide the **foundation-owned** backing series for the aler
 **Touches**:
 
 - Telemetry (specified; **not yet wired** in gear source): the foundation-owned alert-backing series per [§3.11.6](../DESIGN.md#3116-alerting-and-error-budget-architecture-ops-design-005)
-- Entities: `PluginBinding`, `PdpDecision`
+- Entities: `PluginBinding`, `EvaluationResponse`
 
 ### §2.1-item → DoD-ID Coverage Matrix
 
@@ -844,8 +844,8 @@ Coverage of every DECOMPOSITION §2.1 catalog item:
 | `cpt-cf-usage-collector-contract-gts-registry`                          | Contract          | `cpt-cf-usage-collector-dod-foundation-contract-gts-registry`                          |
 | `PluginBinding`                          | Domain entity     | `cpt-cf-usage-collector-dod-foundation-entity-plugin-binding`                          |
 | `SecurityContext`                        | Domain entity     | `cpt-cf-usage-collector-dod-foundation-entity-security-context`                        |
-| `PdpDecision`                            | Domain entity     | `cpt-cf-usage-collector-dod-foundation-entity-pdp-decision`                            |
-| `PdpConstraint`                          | Domain entity     | `cpt-cf-usage-collector-dod-foundation-entity-pdp-constraint`                          |
+| `EvaluationResponse`                     | Domain entity     | `cpt-cf-usage-collector-dod-foundation-entity-pdp-decision`                            |
+| `AccessScope`                            | Domain entity     | `cpt-cf-usage-collector-dod-foundation-entity-pdp-constraint`                          |
 | `cpt-cf-usage-collector-component-plugin-host`                          | Design component  | `cpt-cf-usage-collector-dod-foundation-component-plugin-host`                          |
 
 Coverage totals: FR=6, NFR=13, Principle=7, Design constraint=4, ADR-derived=3, Contract=3, Domain entity=4, Design component=1 — total 41 DoD entries, zero duplicates. `cpt-cf-usage-collector-fr-tenant-isolation` is intentionally not realized in foundation: tenant-isolation enforcement (PDP-constraint intersection with user-supplied read filters and widen-rejection) lands in the Usage Query feature alongside its first read-path caller; the foundation contract is the surfacing and propagation seam only.
@@ -862,7 +862,7 @@ The five observability DoDs (`cpt-cf-usage-collector-dod-foundation-observabilit
 - [x] `p1` - Platform liveness and readiness probes are handled by the ToolKit host above the gear boundary; the collector exposes no gear-local health endpoints. The foundation-owned instrument `uc_plugin_ready` is visible in the OTLP stream emitted by ToolKit's `SdkMeterProvider` and flips to `0` whenever the bound plugin's structural readiness fact stops holding (selector cache missing OR `ClientHub::try_get_scoped::<dyn UsageCollectorPluginV1>` returns `None`; the SPI exposes no plugin-side `ready()` probe); the companion structural gauge `uc_pdp_ready` is likewise visible and reflects whether the `authz-resolver` client is bound in the bootstrap-constructed `PolicyEnforcer` (a bootstrap-binding fact, effectively constant post-bootstrap — not a per-call lookup) per [§3.11.5](../DESIGN.md#3115-operational-metric-inventory-ops-design-002). The cause-classified counters and duration histograms for PDP and plugin dispatch are foundation-owned per the observability DoDs and are verified by the criteria below.
 - [x] `p1` - All seven foundation-owned instruments (`uc_plugin_ready`, `uc_plugin_accept_errors_total`, `uc_plugin_call_duration_seconds`, `uc_pdp_failures_total`, `uc_pdp_duration_seconds`, `uc_authz_decisions_total`, `uc_pdp_ready`) are constructed at gear bootstrap on `opentelemetry::global::meter_with_scope("usage_collector", …)` and appear in the OTLP stream under their full, literal Prometheus names from [§3.11.5](../DESIGN.md#3115-operational-metric-inventory-ops-design-002) (substitutable `uc_` prefix, `_total` on counters, `_seconds` unit word on histograms, no suffix on the count-only gauges); no `.with_unit(...)` hint is set on any instrument, no in-gear `/metrics` endpoint exists, and the rendered names are identical whether the downstream OTel collector runs with `add_metric_suffixes` on or off.
 - [x] `p1` - Every Plugin SPI dispatch that completes — success or error — contributes exactly one `uc_plugin_call_duration_seconds` sample carrying the dispatched SPI method name as its `operation` label. A completed dispatch that fails with a backend-classified error increments `uc_plugin_accept_errors_total` with `error_category` per the host-side projection in `plugin-spi.md` §"Error Taxonomy": host-side dispatch deadline expiry → `timeout`; plugin-returned `Transient` / `Internal` → `backend_error`. Separately, a structural-unready short-circuit (no scoped plugin client, so **no SPI dispatch occurs**) increments `uc_plugin_accept_errors_total` with `error_category="unready"` and records **no** `uc_plugin_call_duration_seconds` sample — it is not a backend-classified dispatch failure and is not counted among "dispatches that complete". Deterministic domain-typed SPI outcomes (`UsageTypeAlreadyExists`, `UsageTypeNotFound`, `UsageTypeReferenced`, `IdempotencyConflict`, `UsageRecordNotFound`, `UsageRecordAlreadyInactive`) never increment the counter.
-- [x] `p1` - Every `access_scope_with` PDP call contributes exactly one `uc_pdp_duration_seconds` sample labeled with the nine-value gateway `operation`; a completed decision increments `uc_authz_decisions_total` (`operation`, `decision` ∈ `permit` | `deny`) and never increments `uc_pdp_failures_total`; a PDP-call failure increments `uc_pdp_failures_total` (`operation`, `cause="unreachable"` in v1 — every `AuthZResolverError` maps to `unreachable`; `cause="timeout"` is reserved pending a host-side PDP deadline) and never increments `uc_authz_decisions_total`. A PDP deny therefore lands on the decisions counter with `decision="deny"`, corroborating the fail-closed posture without polluting the failure series.
+- [x] `p1` - Every `access_scope_with` PDP call contributes exactly one `uc_pdp_duration_seconds` sample labeled with the nine-value gateway `operation`; a completed decision increments `uc_authz_decisions_total` (`operation`, `decision` ∈ `permit` | `deny`) and never increments `uc_pdp_failures_total`; a PDP-call failure increments `uc_pdp_failures_total` (`operation`, `cause="unreachable"` in v1 — every `AuthZResolverError` maps to `unreachable`; `cause="timeout"` is reserved pending a host-side PDP deadline; `cause="internal"` is an unknown `EnforcerError` outcome class, not a PDP unavailability) and never increments `uc_authz_decisions_total`. A PDP deny therefore lands on the decisions counter with `decision="deny"`, corroborating the fail-closed posture without polluting the failure series.
 - [x] `p1` - No label on any foundation-owned instrument carries an unbounded identifier (`tenant_id`, `resource_id`, `subject_id`, UsageType `gts_id`, `request_id`, `trace_id`, idempotency keys); every label value belongs to the enumerated sets in [§3.11.5](../DESIGN.md#3115-operational-metric-inventory-ops-design-002), and `MetricsConfig.cardinality_limit` in the platform `[opentelemetry]` block is configured as the SDK-level safety net.
 - [x] `p2` - The foundation-owned backing series for the alert signals in [§3.11.6](../DESIGN.md#3116-alerting-and-error-budget-architecture-ops-design-005) — `uc_plugin_ready`, `uc_plugin_accept_errors_total`, `uc_pdp_failures_total`, `uc_pdp_ready`, `uc_authz_decisions_total` — are emitted such that the platform observability stack can express the availability-budget-burn, plugin-unready, and AuthZ-deny-rate-anomaly rules from foundation-owned series alone, and can express the PDP-unavailability rule's numerator (`rate(uc_pdp_failures_total)`) and current-state corroboration (`uc_pdp_ready`) from foundation-owned series — that rule's full ratio additionally depends on the sibling-owned denominator `rate(uc_ingestion_requests_total` + `uc_query_requests_total)` per [§3.11.6](../DESIGN.md#3116-alerting-and-error-budget-architecture-ops-design-005), which lands with the usage-emission and usage-query instruments; alert rules, dashboards, and threshold tuning remain platform-observability-owned.
 - [ ] `p1` - The Plugin SPI (`cpt-cf-usage-collector-interface-plugin`), SDK trait (`cpt-cf-usage-collector-interface-sdk-client`), and REST API (`cpt-cf-usage-collector-interface-rest-api`) are published with the sibling specifications (`plugin-spi.md`, `sdk-trait.md`, `usage-collector-v1.yaml`), accept gateway-resolved `SecurityContext` values at the boundary, operate through `cpt-cf-usage-collector-contract-authz-resolver`, and expose no data path that bypasses `cpt-cf-usage-collector-contract-storage-plugin`.

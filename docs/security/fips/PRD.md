@@ -8,6 +8,9 @@
 
 ### 1.1 Purpose
 
+> **Status: experimental. Release 1.0 makes no FIPS 140-3 claim.** This PRD defines the target posture of the
+> `fips` feature; the open items are tracked in [#3384](https://github.com/constructorfabric/gears-rust/issues/3384).
+
 Gears MUST be deployable into environments that require a FIPS 140-3 cryptographic claim (US federal procurement,
 regulated industries, large enterprise security baselines). This PRD defines what the FIPS-mode build of Gears
 claims, what it does not claim, and the verification gates that make the claim defensible.
@@ -38,8 +41,9 @@ the ADRs in [`adrs/`](adrs/).
 - A single `--features fips` build flag produces a binary whose TLS data plane routes every cryptographic primitive
   through a CMVP-validated module on Linux, macOS, and Windows.
 - The wire-level cipher-suite, key-exchange, and signature-algorithm profile observable from `ClientHello` contains only
-  FIPS-Approved algorithms — no ChaCha20-Poly1305, no X25519, no Ed25519, no MD5, no SHA-1 outside the legacy
-  signature-verify allowance.
+  FIPS-Approved algorithms — no ChaCha20-Poly1305, no Ed25519, no MD5, no SHA-1 outside the legacy
+  signature-verify allowance, and no X25519 except inside the ML-KEM-first hybrid `X25519MLKEM768`
+  ([ADR 0006](adrs/0006-post-quantum-scope.md)).
 - A defensible FIPS-claim audit trail exists end-to-end: linkage smoke, dep-graph regression, runtime OE check (macOS),
   wire-level probe, CMVP cert search per release.
 - The dep graph contains no non-FIPS-validated crypto primitive crate that could be reached at build-time under
@@ -53,7 +57,7 @@ the ADRs in [`adrs/`](adrs/).
 | OE          | Operational Environment — the specific OS version + hardware combination listed on a CMVP certificate. A binary running outside the OE has no valid FIPS claim.       |
 | CAVS        | Cryptographic Algorithm Validation System — NIST's per-algorithm test program. CAVS validation is one prerequisite for the composite CMVP module certification.       |
 | corecrypto  | Apple's user-space cryptographic module, CMVP-validated per macOS release. Accessed via `Security.framework` / `CommonCrypto`.                                        |
-| AWS-LC FIPS | The FIPS-validated build of AWS Labs Cryptography library, CMVP cert #4816. Used as the Linux backend via `rustls/fips`.                                              |
+| AWS-LC FIPS | The FIPS-validated build of AWS Labs Cryptography library: AWS-LC 4 Cryptographic Module, CMVP cert #5596 (static). Used as the Linux backend via `rustls/fips`. Version mapping: [SECURITY.md](../SECURITY.md#linux-module-version). |
 | CNG         | Cryptography Next Generation — Microsoft Windows' OS-supplied crypto framework (`bcrypt.dll` / `ncrypt.dll`), CMVP-validated per Windows build.                       |
 | FIPS-mode   | OS-level configuration that restricts the system crypto to FIPS-Approved algorithms. On Windows: `HKLM\System\CurrentControlSet\Control\Lsa\FipsAlgorithmPolicy = 1`. |
 | HKDF        | HMAC-based Extract-and-Expand Key Derivation Function (RFC 5869). Approved KDF per NIST SP 800-56C.                                                                   |
@@ -195,7 +199,7 @@ appropriate for the running OS (AWS-LC FIPS on Linux, Apple corecrypto on macOS,
 
 #### Inbound HTTPS / mTLS routes through a CMVP-validated module
 
-- [ ] `p1` - **ID**: `cpt-toolkit-fips-fr-inbound-tls`
+- [x] `p1` - **ID**: `cpt-toolkit-fips-fr-inbound-tls`
 
 The system **MUST** support `rustls::ServerConfig` construction over the FIPS provider so that inbound HTTPS termination
 and mTLS client-certificate authentication route every cryptographic primitive — including server-side / client-cert
@@ -214,29 +218,35 @@ signing — through the CMVP-validated module.
 - [ ] `p1` - **ID**: `cpt-toolkit-fips-fr-wire-profile`
 
 The system **MUST** restrict the wire-level cipher-suite list, key-exchange group list, and signature scheme list under
-`--features fips` to FIPS-Approved algorithms: AES-128/256-GCM, ECDHE on NIST P-256/P-384, ECDSA on P-256/P-384/P-521,
+`--features fips` to FIPS-Approved algorithms: AES-128/256-GCM, ECDHE on NIST P-256/P-384, hybrid ML-KEM (FIPS 203)
+key exchange groups as listed in [ADR 0006](adrs/0006-post-quantum-scope.md), ECDSA on P-256/P-384/P-521,
 RSA-PSS and RSA-PKCS#1 v1.5 with SHA-256/384/512, HKDF over SHA-256/384, SHA-2 family hash, HMAC-SHA-2 family.
 
-- **Rationale**: A `ClientHello` that offers a non-Approved algorithm (ChaCha20-Poly1305, X25519, MLKEM, Ed25519) is a
-  wire-level FIPS claim violation even if the negotiated suite is Approved.
+- **Rationale**: A `ClientHello` that offers a non-Approved algorithm (ChaCha20-Poly1305, plain X25519, Ed25519) is a
+  wire-level FIPS claim violation even if the negotiated suite is Approved. A hybrid group is Approved when its first
+  component is Approved and runs in the validated module (NIST SP 800-56C Rev. 2; RFC 10024 §5). So
+  `X25519MLKEM768` is allowed only while its ML-KEM runs in the validated module, and plain X25519 is not.
 - **Actors**: `cpt-toolkit-fips-actor-tls-peer`
 - **Acceptance Evidence**: `tests/fips_provider_invariants.rs` (G-6 regression:
   `fips_provider_has_only_aes_gcm_cipher_suites`, `fips_provider_has_only_nist_kx_groups`,
   `fips_provider_has_only_tls13_protocol`).
+- **Status**: open. The acceptance evidence runs against the macOS provider only. On Linux the `fips` build uses the
+  unfiltered `rustls::crypto::aws_lc_rs::default_provider()` (`libs/toolkit-security/src/provider.rs`), which still
+  offers Ed25519 and ML-DSA-44/65/87 (see §9); tracked in #5672.
 
 #### RSA modulus minimum enforced at key load
 
-- [ ] `p1` - **ID**: `cpt-toolkit-fips-fr-rsa-modulus`
+- [x] `p1` - **ID**: `cpt-toolkit-fips-fr-rsa-modulus`
 
 The system **MUST** reject RSA private keys with modulus < 2048 bits at load time, per NIST FIPS 186-5 §5.1.
 
 - **Rationale**: Apple's `SecKeyCreateWithData` accepts 1024-bit RSA keys silently. Without the check, a weak server key
   would pass through to `SecKeyCreateSignature` and produce technically-valid but FIPS-invalid signatures.
-- **Acceptance Evidence**: `libs/rustls-corecrypto-provider/src/signer/rsa.rs::rsa_1024_key_is_rejected`.
+- **Acceptance Evidence**: `libs/rustls-corecrypto-provider/src/signer/rsa_tests.rs::rsa_1024_key_is_rejected`.
 
 #### TLS 1.2 EMS required under FIPS claim
 
-- [ ] `p1` - **ID**: `cpt-toolkit-fips-fr-tls12-ems`
+- [x] `p1` - **ID**: `cpt-toolkit-fips-fr-tls12-ems`
 
 The system **MUST** set `require_ems = true` on every TLS 1.2 `ClientConfig` / `ServerConfig` constructed under
 `--features fips`, per NIST SP 800-52 Rev. 2 §3.5.
@@ -250,7 +260,7 @@ The system **MUST** set `require_ems = true` on every TLS 1.2 `ClientConfig` / `
 
 #### EC public point read from SEC1, never derived
 
-- [ ] `p1` - **ID**: `cpt-toolkit-fips-fr-ec-publickey-read`
+- [x] `p1` - **ID**: `cpt-toolkit-fips-fr-ec-publickey-read`
 
 The system **MUST NOT** derive an EC public point `Q = d · G` from a private scalar `d` in non-CMVP-validated Rust code
 on macOS. EC keys imported via `cf-gears-rustls-corecrypto-provider` MUST read the public point from the SEC1
@@ -259,7 +269,7 @@ be rejected fail-closed.
 
 - **Rationale**: EC scalar multiplication is itself a cryptographic primitive. Performing it outside Apple corecrypto
   violates the FIPS 140-3 cryptographic boundary; auditors will flag the claim as void.
-- **Acceptance Evidence**: `libs/rustls-corecrypto-provider/src/signer/ec.rs::sec1_without_public_key_is_rejected`,
+- **Acceptance Evidence**: `libs/rustls-corecrypto-provider/src/signer/ec_tests.rs::sec1_without_public_key_is_rejected`,
   `sec1_with_compressed_public_key_is_rejected`.
 
 ### 5.4 Build-Time Dependency Discipline
@@ -286,19 +296,27 @@ CryptoProviders (`rustls-symcrypt`, `rustls-mbedcrypto-provider`, …).
 - [ ] `p1` - **ID**: `cpt-toolkit-fips-fr-macos-oe-check`
 
 The system **MUST** verify the running macOS major version against the active Apple corecrypto CMVP cert OE table at
-`fips_provider()` construction time on macOS. Mismatch under `--features fips` MUST fail closed by panicking the
-process; the env-var `CF_GEARS_FIPS_OE_OVERRIDE=1` downgrades fail-closed to a `tracing::warn!` for CI use on
-pre-release macOS.
+`fips_provider()` construction time on macOS. Mismatch under `--features fips` MUST fail closed: the runtime witness
+`oe::fips_witness_ok()` reports `false`, so every `fips()` of the provider returns `false`. When
+`init_crypto_provider` installs the provider, its post-install `assert!(provider.fips())` stops the process at startup;
+when another rustls provider is already installed, it returns `CryptoProviderError::FipsProviderConflict` before that
+assert, and the caller MUST propagate the error. The env-var
+`CF_GEARS_FIPS_OE_OVERRIDE=1` sets the witness to `true`; it is for CI on a macOS major whose certificate is pending,
+never for production.
 
 - **Rationale**: A binary built with `--features fips` that runs on a macOS version outside the cert's OE has no valid
-  FIPS claim. Panic is the only signal that cannot be silently caught and downgraded by an intermediate `Result`
-  -handling caller.
-- **Verification Method**: Inspection of `libs/rustls-corecrypto-provider/src/oe.rs::validate_oe` + unit tests.
+  FIPS claim. The startup assert cannot be silently caught and downgraded by an intermediate `Result`-handling caller.
+  It is not the only failure path: with another provider already installed, `init_crypto_provider` fails with
+  `FipsProviderConflict` instead, which the bootstrap (`run.rs`, `oop.rs`) propagates with `?`; a caller that discards
+  that `Result` keeps running on the other provider. `tls::apply_fips_hardening` also rejects a provider whose
+  `fips()` is `false`.
+- **Verification Method**: Inspection of `libs/rustls-corecrypto-provider/src/oe.rs` (`validate_oe`,
+  `fips_witness_ok`) and `libs/toolkit/src/bootstrap/crypto.rs` (`init_crypto_provider`) + unit tests.
 - **Acceptance Evidence**: `libs/rustls-corecrypto-provider/src/oe.rs::tests::*`.
 
 #### Windows OS-level FIPS-mode required
 
-- [ ] `p1` - **ID**: `cpt-toolkit-fips-fr-windows-fips-mode`
+- [x] `p1` - **ID**: `cpt-toolkit-fips-fr-windows-fips-mode`
 
 The system **MUST** refuse to install the CNG-backed crypto provider on Windows when the OS-level FIPS-mode flag (
 `HKLM\System\CurrentControlSet\Control\Lsa\FipsAlgorithmPolicy`) is not `1`. The bootstrap MUST detect
@@ -340,7 +358,7 @@ per [§9](#9-acceptance-criteria) MUST show only Apple `Security.framework` on m
 
 #### Memory-safety preservation under FIPS-build
 
-- [ ] `p1` - **ID**: `cpt-toolkit-fips-nfr-memory-safety`
+- [x] `p1` - **ID**: `cpt-toolkit-fips-nfr-memory-safety`
 
 The TLS state machine MUST remain implemented in memory-safe Rust (`rustls`) under `--features fips`. Heartbleed-class
 C-TLS-state-machine vulnerabilities MUST NOT enter Gears' threat model via the FIPS toolchain.
@@ -351,7 +369,7 @@ C-TLS-state-machine vulnerabilities MUST NOT enter Gears' threat model via the F
 
 #### Cross-OS architectural uniformity
 
-- [ ] `p2` - **ID**: `cpt-toolkit-fips-nfr-cross-os-uniformity`
+- [x] `p2` - **ID**: `cpt-toolkit-fips-nfr-cross-os-uniformity`
 
 Adding a new supported OS, or upgrading an existing supported OS to a new major version, MUST NOT require rewriting the
 TLS state machine. Only the crypto-primitive backend behind a `cfg` branch MUST change.
@@ -365,7 +383,7 @@ TLS state machine. Only the crypto-primitive backend behind a `cfg` branch MUST 
 
 #### `--features fips` build flag
 
-- [ ] `p1` - **ID**: `cpt-toolkit-fips-interface-cargo-feature`
+- [x] `p1` - **ID**: `cpt-toolkit-fips-interface-cargo-feature`
 
 - **Type**: Cargo feature on `cf-gears-toolkit`, `cf-gears-toolkit-http`, and `cf-gears-fips-probe`.
 - **Stability**: stable.
@@ -376,7 +394,7 @@ TLS state machine. Only the crypto-primitive backend behind a `cfg` branch MUST 
 
 #### `toolkit::bootstrap::init_crypto_provider`
 
-- [ ] `p1` - **ID**: `cpt-toolkit-fips-interface-init-crypto-provider`
+- [x] `p1` - **ID**: `cpt-toolkit-fips-interface-init-crypto-provider`
 
 - **Type**: Rust public function on `cf-gears-toolkit`.
 - **Stability**: stable.
@@ -388,15 +406,15 @@ TLS state machine. Only the crypto-primitive backend behind a `cfg` branch MUST 
 
 #### `cf_gears_rustls_corecrypto_provider::{default_provider, fips_provider}`
 
-- [ ] `p1` - **ID**: `cpt-toolkit-fips-interface-corecrypto-provider`
+- [x] `p1` - **ID**: `cpt-toolkit-fips-interface-corecrypto-provider`
 
 - **Type**: Rust public functions on `cf-gears-rustls-corecrypto-provider`.
-- **Stability**: unstable (`0.1.x`).
+- **Stability**: unstable (`0.x`; currently `0.2.x`).
 - **Description**: Factory functions returning `rustls::crypto::CryptoProvider`. `default_provider()` returns TLS 1.2 +
   1.3 with `fips() = false`; `fips_provider()` returns TLS 1.3 only with `fips() = true`. Under the crate's own `fips`
   feature, `default_provider()` is aliased to `fips_provider()` for single-entry-point compatibility with the
   `rustls-cng-crypto` pattern.
-- **Breaking Change Policy**: Caret-pinned to `0.1.x`; semver bumps require dep-graph regression review.
+- **Breaking Change Policy**: Caret-pinned in the workspace `Cargo.toml`; semver bumps require dep-graph regression review.
 
 ### 7.2 External Integration Contracts
 
@@ -441,7 +459,8 @@ TLS state machine. Only the crypto-primitive backend behind a `cfg` branch MUST 
    corecrypto on macOS, AWS-LC FIPS on Linux, CNG on Windows).
 3. The HTTP client constructs a `rustls::ClientConfig` with `require_ems = true` (TLS 1.2) and
    `protocol_versions = &[TLS13]` available.
-4. On `GET https://api.partner.example/`, rustls negotiates an AES-GCM cipher suite, P-256 or P-384 kx group, and
+4. On `GET https://api.partner.example/`, rustls negotiates an AES-GCM cipher suite, a key exchange group from the
+   platform's list in [ADR 0006](adrs/0006-post-quantum-scope.md) (a hybrid ML-KEM group or P-256 / P-384), and
    ECDSA / RSA-PSS / RSA-PKCS#1 signature scheme; every primitive routes through the CMVP-validated module.
 
 **Postconditions**:
@@ -503,15 +522,24 @@ TLS state machine. Only the crypto-primitive backend behind a `cfg` branch MUST 
   `Security.framework`.
 - [ ] `dumpbin /imports target/release/cf-gears-fips-probe.exe | findstr /i "bcrypt aws"` on Windows+fips shows only
   `bcrypt.dll`.
-- [ ] `cargo test -p cf-gears-rustls-corecrypto-provider --features fips --test fips_provider_invariants` passes.
+- [x] `cargo test -p cf-gears-rustls-corecrypto-provider --features fips --test fips_provider_invariants` passes.
 - [ ] `cargo run -p cf-gears-fips-probe --features fips -- --url https://www.howsmyssl.com/a/check` reports
-  `given_cipher_suites` containing only AES-GCM, `given_named_groups` only `secp256r1` / `secp384r1`,
-  `post_quantum_key_agreement: false`.
+  `given_cipher_suites` containing only AES-GCM, and `given_named_groups` / `post_quantum_key_agreement` matching
+  the platform's current `fips` row in [ADR 0006](adrs/0006-post-quantum-scope.md) §Platform status (today: Linux also
+  offers `X25519MLKEM768`; macOS and Windows offer only `secp256r1` / `secp384r1`).
 - [ ] Apple corecrypto CMVP cert search
   at <https://csrc.nist.gov/projects/cryptographic-module-validation-program/validated-modules/search> confirms that the
   macOS version targeted by this release is inside the OE of an active corecrypto cert.
 - [ ] Microsoft Windows CNG CMVP cert search confirms the same for the targeted Windows build.
-- [ ] AWS-LC FIPS Provider CMVP cert (#4816) confirms the targeted Linux distribution and kernel are in OE.
+- [ ] AWS-LC 4 CMVP cert (#5596, static; the Linux build links statically) confirms the targeted Linux distribution,
+  kernel and architecture are in OE, and the built AWS-LC FIPS version (`awslc_version_string`) is a release of the
+  validated 4.x branch. The release evidence records both, per [SECURITY.md](../SECURITY.md#linux-module-version).
+- [ ] For each platform, the cited CMVP certificate of the module version actually built lists as Approved every
+  algorithm that the post-quantum parts of the `fips` build's wire offer depend on: ML-KEM for each hybrid group offered or accepted
+  ([ADR 0006](adrs/0006-post-quantum-scope.md) §Platform status; today Linux `X25519MLKEM768`), ECDH on P-256 and
+  P-384 for the P-curve hybrids (`SecP256r1MLKEM768`, `SecP384r1MLKEM1024`; RFC 10024 §5), and ML-DSA for each
+  signature scheme advertised (today Linux ML-DSA-44/65/87). This applies whether or not ADR 0006 claims it yet.
+  If the certificate does not list it, remove it from that platform's `fips` provider or block the release.
 - [ ] Manual smoke on a Windows host: positive case (FIPS-mode on → AES-GCM-only `ClientHello`); negative case (
   FIPS-mode off → bootstrap refusal).
 
@@ -520,7 +548,7 @@ TLS state machine. Only the crypto-primitive backend behind a `cfg` branch MUST 
 | Dependency                                               | Description                                                                                                                                          | Criticality |
 |----------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------|-------------|
 | `rustls` 0.23                                            | TLS state machine (handshake, record layer, alerts). Memory-safe Rust.                                                                               | `p1`        |
-| `aws-lc-fips-sys`                                        | Linux FIPS-validated crypto module (CMVP cert #4816). Activated via `rustls/fips`.                                                                   | `p1`        |
+| `aws-lc-fips-sys`                                        | Linux FIPS-validated crypto module (AWS-LC FIPS 4.x, CMVP cert #5596). Activated via `rustls/fips`.                                                                   | `p1`        |
 | Apple corecrypto / `Security.framework` / `CommonCrypto` | macOS OS-supplied CMVP-validated module. Routed via in-tree `cf-gears-rustls-corecrypto-provider`.                                                         | `p1`        |
 | Microsoft Windows CNG (`bcrypt.dll`)                     | Windows OS-supplied CMVP-validated module. Routed via `rustls-cng-crypto` (community crate, caret-pinned `0.1.x`).                                   | `p1`        |
 | `cf-gears-rustls-fips-shim` (in-tree)                          | Target-conditional feature shim activating `rustls/fips` only on non-macOS, non-Windows targets.                                                     | `p1`        |
@@ -576,8 +604,9 @@ TLS state machine. Only the crypto-primitive backend behind a `cfg` branch MUST 
   use the per-OS facade. Remaining upstream-internal
   crypto and binary-wide policy are tracked by [ADR 0005](adrs/0005-fips-dependency-policy.md),
   `deny-fips.toml` Phase B. Do not equate facade migration with a complete transitive purge.
-- [ ] **TODO-8**: Runtime OE-validation on Linux + Windows. The macOS branch reads `kern.osproductversion` and panics
-  fail-closed on a CMVP-cert OE mismatch. Linux (`/etc/os-release` against the AWS-LC FIPS Provider OE table) and
+- [ ] **TODO-8**: Runtime OE-validation on Linux + Windows. The macOS branch reads `kern.osproductversion` and reports
+  `fips() == false` on a CMVP-cert OE mismatch; `init_crypto_provider` then stops the process with its post-install
+  assert, or returns `FipsProviderConflict` if another provider was installed first. Linux (`/etc/os-release` against the AWS-LC FIPS Provider OE table) and
   Windows (`CurrentBuild` against the CNG CMVP cert table) need an equivalent gate.
 
 ## 14. Traceability
@@ -588,6 +617,7 @@ TLS state machine. Only the crypto-primitive backend behind a `cfg` branch MUST 
     - [ADR 0003 — Windows FIPS via `rustls-cng-crypto`](adrs/0003-windows-fips-via-rustls-cng-crypto.md)
     - [ADR 0004 — macOS server-side TLS via corecrypto](adrs/0004-macos-server-side-tls-via-corecrypto.md)
     - [ADR 0005 — Workspace-level FIPS dependency policy via cargo-deny](adrs/0005-fips-dependency-policy.md)
+    - [ADR 0006 — Post-quantum scope of the FIPS build](adrs/0006-post-quantum-scope.md)
 - **Implementation pointers**:
     - [`libs/toolkit/src/bootstrap/crypto.rs`](../../../libs/toolkit/src/bootstrap/crypto.rs) — provider dispatch +
       install.

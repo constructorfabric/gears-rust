@@ -5,7 +5,7 @@
 //! [`crate::config::MAX_REQUEST_BODY_BYTES`] (`http_body_util::Limited`, not
 //! `BatchConfig::max_payload_bytes` - see that constant's doc comment); the
 //! response body streams back with an idle-timeout on each read (design.md
-//! D9), so long-poll/SSE connections stay open as long as bytes - heartbeat
+//! D9), so streaming and SSE connections stay open as long as bytes - heartbeat
 //! or data - keep arriving.
 
 use axum::body::Body;
@@ -17,9 +17,8 @@ use toolkit_http_proxy::{ProtocolPolicy, ProxyClient, Target, Transport, full_bo
 
 /// Forwarding to `addr` (`host:port`, no scheme) failed - the caller (design
 /// wise `forward.rs`) logs the real cause and maps every variant but
-/// [`ProxyError::BodyTooLarge`] to the "instance unreachable" `503`
-/// (design.md D10, distinct from "no instance registered");
-/// `BodyTooLarge` maps to `413` instead.
+/// [`ProxyError::BodyTooLarge`] to the generic `503`; `BodyTooLarge` maps to
+/// `413` instead.
 #[derive(Debug, thiserror::Error)]
 pub enum ProxyError {
     /// Peer-address resolution (literal parse or `tokio::net::lookup_host`)

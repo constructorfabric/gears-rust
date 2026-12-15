@@ -438,11 +438,12 @@ async fn apply_draws_oldest_grant_first_across_subgrains() {
 
     // Fund the pool, then grant 400 "promo" FIRST and 300 "goodwill" SECOND. The
     // wallet sub-balance projector stamps `first_granted_at` from each grant's
-    // post instant (first-write-wins, per bucket), so promo's stamp is strictly
-    // earlier than goodwill's — apply draws promo first (oldest-grant-first). The
-    // brief sleep makes that ordering immune to a same-instant clock collision
-    // (which would otherwise fall back to the `credit_grant_event_type` ASC
-    // tiebreak, i.e. "goodwill" before "promo").
+    // post instant (first-write-wins, per bucket), so promo's stamp is the
+    // earlier one — apply draws promo first (oldest-grant-first). The two posts
+    // read the wall clock, which can give both the same instant or step back
+    // between them (the `credit_grant_event_type` ASC tiebreak would then put
+    // "goodwill" first), so the test moves promo's stamp a minute before
+    // goodwill's once both are written.
     fund_pool(&provider, &s, "PAY-APPLY-1", 1000).await;
     svc.grant_credit(
         &ctx,
@@ -457,7 +458,6 @@ async fn apply_draws_oldest_grant_first_across_subgrains() {
     )
     .await
     .expect("grant promo");
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     svc.grant_credit(
         &ctx,
         &scope,
@@ -471,6 +471,24 @@ async fn apply_draws_oldest_grant_first_across_subgrains() {
     )
     .await
     .expect("grant goodwill");
+    let filter = format!(
+        "tenant_id='{}' AND payer_tenant_id='{}' AND currency='USD'",
+        s.tenant, s.payer
+    );
+    let moved = raw
+        .execute_raw(pg(format!(
+            "UPDATE bss.ledger_reusable_credit_subbalance SET first_granted_at = \
+             (SELECT first_granted_at FROM bss.ledger_reusable_credit_subbalance \
+              WHERE {filter} AND credit_grant_event_type='goodwill') - interval '1 minute' \
+             WHERE {filter} AND credit_grant_event_type='promo'"
+        )))
+        .await
+        .unwrap();
+    assert_eq!(
+        moved.rows_affected(),
+        1,
+        "promo's stamp moved before goodwill's"
+    );
     assert_eq!(wallet_subgrain(&raw, &s, "promo").await, Some(text(400)));
     assert_eq!(wallet_subgrain(&raw, &s, "goodwill").await, Some(text(300)));
 

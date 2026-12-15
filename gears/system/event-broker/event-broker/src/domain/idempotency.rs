@@ -17,7 +17,7 @@ use crate::domain::error::DomainError;
 use crate::domain::ingest::ProducerMode;
 
 /// Outcome of a producer chain-sequencing check for one incoming event
-/// (`meta.producer_id`, `meta.previous`, `meta.sequence`) against
+/// (`meta.producer`, `meta.previous`, `meta.sequence`) against
 /// `ADR-0004`'s idempotent producer protocol. `SequenceViolation` carries
 /// the run's producer and the broker's current `last_sequence` so the caller
 /// can build the `docs/openapi.yaml` `412` response body without a second
@@ -42,10 +42,9 @@ pub enum ProducerIdempotencyOutcome {
 pub struct ProducerChainCheck {
     pub producer_id: Uuid,
     pub topic: GtsInstanceId,
-    /// The chained-mode link to the prior sequence. Collapsed to `0` when the
-    /// producer omitted it - a monotonic producer never reaches here carrying
-    /// it (the ingest path rejects that shape first), and monotonic checking
-    /// ignores this field entirely.
+    /// The chained-mode link to the prior sequence. The ingest path admits a
+    /// chained publish only with it and a monotonic one only without it, so a
+    /// monotonic check carries `0` here, which monotonic checking ignores.
     pub previous: i64,
     pub sequence: i64,
     /// The producer's registered dedup mode, which decides how `previous`/
@@ -246,6 +245,11 @@ pub struct PublishEnqueue {
     pub ingest_partition: u32,
     pub payload: Vec<u8>,
     pub payload_type: String,
+    /// The synchronous-publish trace this row is enqueued under, or `None` for
+    /// an async publish. When set, the admitted rows are enqueued as one traced
+    /// outbox batch so the waiting publish is told once every one is stored
+    /// (feature 0007 §4.1); every event of one publish shares the same trace.
+    pub trace: Option<Uuid>,
 }
 
 impl PublishEnqueue {
@@ -262,6 +266,7 @@ impl PublishEnqueue {
             ingest_partition,
             payload,
             payload_type: payload_type.to_owned(),
+            trace: None,
         }
     }
 }
@@ -272,6 +277,7 @@ pub struct PublishEnqueueBuilder {
     ingest_partition: u32,
     payload: Vec<u8>,
     payload_type: String,
+    trace: Option<Uuid>,
 }
 
 impl PublishEnqueueBuilder {
@@ -283,6 +289,14 @@ impl PublishEnqueueBuilder {
         self
     }
 
+    /// Enqueues this row under a synchronous-publish `trace`. Left unset, the
+    /// publish is asynchronous and records no trace.
+    #[must_use]
+    pub fn trace(mut self, trace: Uuid) -> Self {
+        self.trace = Some(trace);
+        self
+    }
+
     #[must_use]
     pub fn build(self) -> PublishEnqueue {
         PublishEnqueue {
@@ -290,6 +304,7 @@ impl PublishEnqueueBuilder {
             ingest_partition: self.ingest_partition,
             payload: self.payload,
             payload_type: self.payload_type,
+            trace: self.trace,
         }
     }
 }

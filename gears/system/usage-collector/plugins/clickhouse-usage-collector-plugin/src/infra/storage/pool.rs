@@ -757,6 +757,36 @@ fn squash(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+/// [`squash`] a key expression, then strip every pair of outer parentheses
+/// that encloses the whole of it, so `ClickHouse` 26.8's `(gts_id)` compares
+/// equal to the canonical `gts_id`. `(a), (b)` and `toYYYYMM(created_at)` keep
+/// their parentheses: the first `(` does not close at the last character.
+fn normalize_key(s: &str) -> String {
+    let mut key = squash(s);
+    while key.starts_with('(') && closes_at_end(&key) {
+        key = key[1..key.len() - 1].to_owned();
+    }
+    key
+}
+
+/// Whether the `(` at the start of `s` closes at its last character.
+fn closes_at_end(s: &str) -> bool {
+    let mut depth = 0_u32;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i == s.len() - 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Top-level arguments of the first `<engine>(...)` call in `engine_full`,
 /// whitespace-squashed and with surrounding quotes removed; `None` when the
 /// text holds no well-formed call.
@@ -811,6 +841,8 @@ fn has_version_column(engine_full: &str, engine: &str) -> bool {
 /// `rows` are this database's `system.tables` rows for the four tables the
 /// topology names; `database` is the connected database. Returns one
 /// human-readable problem per deviation — empty when the schema is usable.
+/// A local table's engine is compared by type and version column only: its
+/// Keeper path is the operator's choice and need not match `cluster.zoo_path`.
 /// Pure so the rules are unit-testable without a cluster.
 pub(crate) fn check_cluster_schema(
     rows: &[SystemTableRow],
@@ -829,7 +861,7 @@ pub(crate) fn check_cluster_schema(
     let find = |table: &str| rows.iter().find(|r| r.name == table);
     let mut problems = Vec::new();
 
-    let local_engine = table::cluster_local_engine(None).name();
+    let local_engine = table::cluster_local_engine(None, None).name();
     let records_key = m0001_init::RECORDS_ORDER_BY.join(",");
     let catalog_key = m0001_init::CATALOG_ORDER_BY.join(",");
     for (local, sorting_key, partition_key) in [
@@ -858,13 +890,13 @@ pub(crate) fn check_cluster_schema(
                 version = m0001_init::VERSION_COLUMN,
             ));
         }
-        if squash(&row.sorting_key) != sorting_key {
+        if normalize_key(&row.sorting_key) != normalize_key(sorting_key) {
             problems.push(format!(
-                "local table `{local}` is ORDER BY ({}), expected ({sorting_key})",
+                "local table `{local}` is ORDER BY `{}`, expected ({sorting_key})",
                 row.sorting_key
             ));
         }
-        if squash(&row.partition_key) != partition_key {
+        if normalize_key(&row.partition_key) != normalize_key(partition_key) {
             problems.push(format!(
                 "local table `{local}` is PARTITION BY `{}`, expected `{partition_key}`",
                 row.partition_key

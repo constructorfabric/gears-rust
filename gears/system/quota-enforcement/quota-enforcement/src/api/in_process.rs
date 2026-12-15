@@ -1,4 +1,4 @@
-//! The in-process `QuotaManagerClientV1`: the SDK client trait over the domain
+//! The in-process `QuotaManagerApi`: the SDK client trait over the domain
 //! service, registered in `ClientHub` at `init`. It carries Quota management
 //! and credit, the management-plane counter correction.
 //!
@@ -10,13 +10,17 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use quota_enforcement_sdk::{
-    DeactivateOutcome, PageRequest, PageResult, QuotaEnforcementError, QuotaFilter, QuotaId,
-    QuotaManagerClientV1, QuotaPatch, QuotaSpec, QuotaView,
+    BulkCreateQuotasRequest, BulkCreated, BulkDeactivateQuotasRequest, BulkDeactivated,
+    BulkUpdateQuotasRequest, BulkUpdated, DeactivateOutcome, PageResult, QuotaEnforcementError,
+    QuotaId, QuotaManagerApi, QuotaSpec, QuotaView,
 };
 use toolkit_security::SecurityContext;
 
 use crate::domain::Service;
-use crate::domain::quotas::{CreateQuotaRequest, ListQuotasRequest, UpdateQuotaRequest};
+use crate::domain::quotas::{
+    BulkCreateItem, BulkCreateRequest, BulkDeactivateItem, BulkDeactivateRequest, BulkUpdateItem,
+    BulkUpdateRequest, CreateQuotaRequest, ListQuotasRequest, UpdateQuotaRequest,
+};
 
 /// The gear's own implementation of the manager client.
 pub struct InProcessQuotaManager {
@@ -33,26 +37,25 @@ impl InProcessQuotaManager {
 
 // @cpt-dod:cpt-cf-quota-enforcement-dod-quota-crud:p1
 #[async_trait]
-impl QuotaManagerClientV1 for InProcessQuotaManager {
+impl QuotaManagerApi for InProcessQuotaManager {
     async fn create_quota(
         &self,
         ctx: &SecurityContext,
         spec: QuotaSpec,
     ) -> Result<QuotaId, QuotaEnforcementError> {
-        let quotas = self.service.quotas()?;
+        let quotas = self.service.quotas(ctx)?;
         let request = CreateQuotaRequest::try_from(spec)?;
-        Ok(quotas.create(ctx, request).await?.quota.id)
+        Ok(quotas.create(request).await?.quota.id)
     }
 
     async fn update_quota(
         &self,
         ctx: &SecurityContext,
-        quota_id: QuotaId,
-        patch: QuotaPatch,
+        request: quota_enforcement_sdk::UpdateQuotaRequest,
     ) -> Result<(), QuotaEnforcementError> {
-        let quotas = self.service.quotas()?;
-        let request = UpdateQuotaRequest::try_from(patch)?;
-        quotas.update(ctx, quota_id, request).await?;
+        let quotas = self.service.quotas(ctx)?;
+        let patch = UpdateQuotaRequest::try_from(request.patch)?;
+        quotas.update(request.quota_id, patch).await?;
         Ok(())
     }
 
@@ -61,19 +64,18 @@ impl QuotaManagerClientV1 for InProcessQuotaManager {
         ctx: &SecurityContext,
         quota_id: QuotaId,
     ) -> Result<DeactivateOutcome, QuotaEnforcementError> {
-        let quotas = self.service.quotas()?;
-        Ok(quotas.deactivate(ctx, quota_id).await?)
+        let quotas = self.service.quotas(ctx)?;
+        Ok(quotas.deactivate(quota_id).await?)
     }
 
     async fn read_quotas(
         &self,
         ctx: &SecurityContext,
-        filter: QuotaFilter,
-        page: PageRequest,
+        request: quota_enforcement_sdk::ReadQuotasRequest,
     ) -> Result<PageResult<QuotaView>, QuotaEnforcementError> {
-        let quotas = self.service.quotas()?;
+        let quotas = self.service.quotas(ctx)?;
         Ok(quotas
-            .list(ctx, ListQuotasRequest::from((filter, page)))
+            .list(ListQuotasRequest::from((request.filter, request.page)))
             .await?)
     }
 
@@ -82,8 +84,87 @@ impl QuotaManagerClientV1 for InProcessQuotaManager {
         ctx: &SecurityContext,
         request: quota_enforcement_sdk::CreditRequest,
     ) -> Result<quota_enforcement_sdk::Decision, QuotaEnforcementError> {
-        Ok(self.service.operations()?.credit(ctx, request).await?)
+        Ok(self.service.operations(ctx)?.credit(request).await?)
     }
+
+    async fn bulk_create_quotas(
+        &self,
+        ctx: &SecurityContext,
+        request: BulkCreateQuotasRequest,
+    ) -> Result<BulkCreated, QuotaEnforcementError> {
+        let quotas = self.service.quotas(ctx)?;
+        let items = create_items(request.items);
+        Ok(quotas
+            .bulk_create(BulkCreateRequest {
+                tenant_id: request.tenant_id,
+                idempotency_key: request.idempotency_key,
+                items,
+            })
+            .await?)
+    }
+
+    async fn bulk_update_quotas(
+        &self,
+        ctx: &SecurityContext,
+        request: BulkUpdateQuotasRequest,
+    ) -> Result<BulkUpdated, QuotaEnforcementError> {
+        let quotas = self.service.quotas(ctx)?;
+        let items = update_items(request.items);
+        Ok(quotas
+            .bulk_update(BulkUpdateRequest {
+                tenant_id: request.tenant_id,
+                idempotency_key: request.idempotency_key,
+                items,
+            })
+            .await?)
+    }
+
+    async fn bulk_deactivate_quotas(
+        &self,
+        ctx: &SecurityContext,
+        request: BulkDeactivateQuotasRequest,
+    ) -> Result<BulkDeactivated, QuotaEnforcementError> {
+        let quotas = self.service.quotas(ctx)?;
+        Ok(quotas
+            .bulk_deactivate(BulkDeactivateRequest {
+                tenant_id: request.tenant_id,
+                idempotency_key: request.idempotency_key,
+                items: request
+                    .items
+                    .into_iter()
+                    .map(|item| BulkDeactivateItem {
+                        idempotency_key: item.idempotency_key,
+                        quota_id: item.quota_id,
+                    })
+                    .collect(),
+            })
+            .await?)
+    }
+}
+
+/// The domain items of a bulk create. A spec that does not narrow to a
+/// request carries its error to the item checks, after the envelope's own.
+fn create_items(items: Vec<quota_enforcement_sdk::BulkCreateItem>) -> Vec<BulkCreateItem> {
+    items
+        .into_iter()
+        .map(|item| BulkCreateItem {
+            idempotency_key: item.idempotency_key,
+            request: CreateQuotaRequest::try_from(item.spec),
+        })
+        .collect()
+}
+
+/// The domain items of a bulk update; a patch that does not narrow carries its
+/// error likewise.
+fn update_items(items: Vec<quota_enforcement_sdk::BulkUpdateItem>) -> Vec<BulkUpdateItem> {
+    items
+        .into_iter()
+        .map(|item| BulkUpdateItem {
+            idempotency_key: item.idempotency_key,
+            quota_id: item.quota_id,
+            request: UpdateQuotaRequest::try_from(item.patch),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -103,61 +184,67 @@ impl InProcessQuotaOperator {
     }
 }
 #[async_trait]
-impl quota_enforcement_sdk::QuotaOperatorClientV1 for InProcessQuotaOperator {
+impl quota_enforcement_sdk::QuotaOperatorApi for InProcessQuotaOperator {
     async fn create_policy(
         &self,
         ctx: &SecurityContext,
         spec: quota_enforcement_sdk::PolicySpec,
     ) -> Result<quota_enforcement_sdk::PolicyVersion, QuotaEnforcementError> {
-        Ok(self.service.policies()?.create(ctx, spec).await?)
+        Ok(self.service.policies(ctx)?.create(spec).await?)
     }
     async fn update_policy(
         &self,
         ctx: &SecurityContext,
-        id: quota_enforcement_sdk::PolicyId,
-        patch: quota_enforcement_sdk::PolicyPatch,
+        request: quota_enforcement_sdk::UpdatePolicyRequest,
     ) -> Result<quota_enforcement_sdk::PolicyVersion, QuotaEnforcementError> {
-        Ok(self.service.policies()?.update(ctx, id, patch).await?)
+        Ok(self
+            .service
+            .policies(ctx)?
+            .update(request.id, request.patch)
+            .await?)
     }
     async fn rollback_policy(
         &self,
         ctx: &SecurityContext,
-        id: quota_enforcement_sdk::PolicyId,
-        target_version: u32,
-        comment: Option<String>,
+        request: quota_enforcement_sdk::RollbackPolicyRequest,
     ) -> Result<quota_enforcement_sdk::PolicyVersion, QuotaEnforcementError> {
         Ok(self
             .service
-            .policies()?
-            .rollback(ctx, id, target_version, comment)
+            .policies(ctx)?
+            .rollback(request.id, request.target_version, request.comment)
             .await?)
     }
     async fn delete_policy(
         &self,
         ctx: &SecurityContext,
-        id: quota_enforcement_sdk::PolicyId,
-        comment: Option<String>,
+        request: quota_enforcement_sdk::DeletePolicyRequest,
     ) -> Result<(), QuotaEnforcementError> {
-        Ok(self.service.policies()?.delete(ctx, id, comment).await?)
+        Ok(self
+            .service
+            .policies(ctx)?
+            .delete(request.id, request.comment)
+            .await?)
     }
     async fn read_policy(
         &self,
         ctx: &SecurityContext,
-        id: quota_enforcement_sdk::PolicyId,
-        version: Option<u32>,
+        request: quota_enforcement_sdk::ReadPolicyRequest,
     ) -> Result<quota_enforcement_sdk::PolicyVersion, QuotaEnforcementError> {
-        Ok(self.service.policies()?.read(ctx, &id, version).await?)
+        Ok(self
+            .service
+            .policies(ctx)?
+            .read(&request.id, request.version)
+            .await?)
     }
     async fn list_policy_versions(
         &self,
         ctx: &SecurityContext,
-        id: quota_enforcement_sdk::PolicyId,
-        page: PageRequest,
+        request: quota_enforcement_sdk::ListPolicyVersionsRequest,
     ) -> Result<PageResult<quota_enforcement_sdk::PolicyVersionMeta>, QuotaEnforcementError> {
         Ok(self
             .service
-            .policies()?
-            .list(ctx, &id, Some(page.limit), page.cursor)
+            .policies(ctx)?
+            .list(&request.id, request.limit, request.cursor)
             .await?)
     }
 }
@@ -179,13 +266,13 @@ impl InProcessQuotaEnforcement {
 }
 
 #[async_trait]
-impl quota_enforcement_sdk::QuotaEnforcementClientV1 for InProcessQuotaEnforcement {
+impl quota_enforcement_sdk::QuotaEnforcementApi for InProcessQuotaEnforcement {
     async fn debit(
         &self,
         ctx: &SecurityContext,
         request: quota_enforcement_sdk::DebitRequest,
     ) -> Result<quota_enforcement_sdk::Decision, QuotaEnforcementError> {
-        Ok(self.service.operations()?.debit(ctx, request).await?)
+        Ok(self.service.operations(ctx)?.debit(request).await?)
     }
 
     async fn rollback(
@@ -193,7 +280,7 @@ impl quota_enforcement_sdk::QuotaEnforcementClientV1 for InProcessQuotaEnforceme
         ctx: &SecurityContext,
         request: quota_enforcement_sdk::RollbackRequest,
     ) -> Result<quota_enforcement_sdk::Decision, QuotaEnforcementError> {
-        Ok(self.service.operations()?.rollback(ctx, request).await?)
+        Ok(self.service.operations(ctx)?.rollback(request).await?)
     }
 
     async fn evaluate_preview(
@@ -201,7 +288,7 @@ impl quota_enforcement_sdk::QuotaEnforcementClientV1 for InProcessQuotaEnforceme
         ctx: &SecurityContext,
         request: quota_enforcement_sdk::PreviewRequest,
     ) -> Result<quota_enforcement_sdk::DecisionPreview, QuotaEnforcementError> {
-        Ok(self.service.operations()?.preview(ctx, request).await?)
+        Ok(self.service.operations(ctx)?.preview(request).await?)
     }
 
     async fn acquire_lease(
@@ -209,11 +296,7 @@ impl quota_enforcement_sdk::QuotaEnforcementClientV1 for InProcessQuotaEnforceme
         ctx: &SecurityContext,
         request: quota_enforcement_sdk::AcquireLeaseRequest,
     ) -> Result<quota_enforcement_sdk::AcquireLeaseOutcome, QuotaEnforcementError> {
-        Ok(self
-            .service
-            .operations()?
-            .acquire_lease(ctx, request)
-            .await?)
+        Ok(self.service.operations(ctx)?.acquire_lease(request).await?)
     }
 
     async fn commit_lease(
@@ -221,11 +304,7 @@ impl quota_enforcement_sdk::QuotaEnforcementClientV1 for InProcessQuotaEnforceme
         ctx: &SecurityContext,
         request: quota_enforcement_sdk::CommitLeaseRequest,
     ) -> Result<quota_enforcement_sdk::Decision, QuotaEnforcementError> {
-        Ok(self
-            .service
-            .operations()?
-            .commit_lease(ctx, request)
-            .await?)
+        Ok(self.service.operations(ctx)?.commit_lease(request).await?)
     }
 
     async fn release_lease(
@@ -233,11 +312,7 @@ impl quota_enforcement_sdk::QuotaEnforcementClientV1 for InProcessQuotaEnforceme
         ctx: &SecurityContext,
         request: quota_enforcement_sdk::ReleaseLeaseRequest,
     ) -> Result<quota_enforcement_sdk::Decision, QuotaEnforcementError> {
-        Ok(self
-            .service
-            .operations()?
-            .release_lease(ctx, request)
-            .await?)
+        Ok(self.service.operations(ctx)?.release_lease(request).await?)
     }
 
     async fn batch_debit(
@@ -245,7 +320,7 @@ impl quota_enforcement_sdk::QuotaEnforcementClientV1 for InProcessQuotaEnforceme
         ctx: &SecurityContext,
         request: quota_enforcement_sdk::BatchDebitRequest,
     ) -> Result<quota_enforcement_sdk::BatchDecision, QuotaEnforcementError> {
-        Ok(self.service.operations()?.batch_debit(ctx, request).await?)
+        Ok(self.service.operations(ctx)?.batch_debit(request).await?)
     }
 
     async fn snapshot(
@@ -256,6 +331,6 @@ impl quota_enforcement_sdk::QuotaEnforcementClientV1 for InProcessQuotaEnforceme
         quota_enforcement_sdk::PageResult<quota_enforcement_sdk::QuotaSnapshot>,
         QuotaEnforcementError,
     > {
-        Ok(self.service.operations()?.snapshot(ctx, request).await?)
+        Ok(self.service.operations(ctx)?.snapshot(request).await?)
     }
 }

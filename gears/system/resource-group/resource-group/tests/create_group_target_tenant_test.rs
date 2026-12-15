@@ -24,17 +24,13 @@
 //! - explicit `tenant_id` conflicting with an explicit `parent_id`'s actual
 //!   tenant -> rejected, message does not leak tenant ids (style)
 //!   (`explicit_tenant_id_conflicting_with_parent_tenant_returns_validation_error`)
-//! - a tenant-typed group (`code` starting with `TENANT_RG_TYPE_PATH`) with
+//! - a tenant-typed group (`code` starting with `TENANT_GROUP_TYPE_ID`) with
 //!   an explicit `tenant_id` is a contradiction, rejected outright
 //!   (`tenant_typed_group_with_explicit_tenant_id_returns_validation_error`)
 //! - an explicit `id` combined with a cross-tenant target is rejected as a
 //!   stopgap, even when the `AccessScope` would otherwise permit the
 //!   target tenant
 //!   (`explicit_id_with_foreign_tenant_id_returns_validation_error`)
-//! - `create_group_unscoped` (the seeding entry point): a `req.tenant_id`
-//!   that disagrees with the trusted `tenant_id` argument is a caller bug,
-//!   rejected loudly rather than silently resolved; an absent or agreeing
-//!   value keeps working exactly as seeding relies on.
 //!
 //! `tests/api_rest_test.rs` covers the HTTP-level wire shape (snake_case
 //! `tenant_id`, RFC-9457 problem shape on the negative paths) for the same
@@ -42,6 +38,7 @@
 
 mod common;
 
+use authz_resolver_sdk::test_support::EmptyScopePdp;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -57,35 +54,34 @@ use authz_resolver_sdk::{
 use toolkit::api::canonical_prelude::CanonicalError;
 use toolkit_security::{PlatformSecurityContext, pep_properties};
 
+use common::CreateTypeRequest;
 use resource_group::domain::error::DomainError;
 use resource_group::domain::group_service::{GroupService, QueryProfile};
 use resource_group::infra::storage::group_repo::GroupRepository;
-use resource_group::infra::storage::type_repo::TypeRepository;
-use resource_group_sdk::{CreateGroupRequest, CreateTypeRequest, TENANT_RG_TYPE_PATH};
+use resource_group_sdk::{CreateGroupRequest, TENANT_GROUP_TYPE_ID};
 
 /// Build a `GroupService` wired with a caller-supplied enforcer, otherwise
 /// identical to `common::make_group_service`.
 fn make_group_service_with_enforcer(
     db: Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
     enforcer: PolicyEnforcer,
-) -> GroupService<GroupRepository, TypeRepository> {
+) -> GroupService<GroupRepository> {
     GroupService::new(
         db,
         QueryProfile::default(),
         enforcer,
         Arc::new(GroupRepository),
-        Arc::new(TypeRepository),
-        common::make_types_registry(),
+        common::make_types_catalog(),
     )
 }
 
 /// Build a unique tenant-type code (mirrors
 /// `group_service_test.rs::unique_tenant_type_code`): a code starting with
-/// `TENANT_RG_TYPE_PATH` classifies the group as tenant-typed.
+/// `TENANT_GROUP_TYPE_ID` classifies the group as tenant-typed.
 fn unique_tenant_type_code() -> String {
     format!(
         "{}x.test.tn.i{}.v1~",
-        TENANT_RG_TYPE_PATH,
+        TENANT_GROUP_TYPE_ID,
         Uuid::now_v7().as_simple()
     )
 }
@@ -130,6 +126,14 @@ impl AuthZResolverApi for TargetTenantAllowAuthZ {
             },
         })
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// Permits, but the sole constraint is `InTenantSubtree` rooted at a
@@ -163,6 +167,14 @@ impl AuthZResolverApi for InTenantSubtreeOnlyAuthZ {
                 deny_reason: None,
             },
         })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
 
@@ -487,106 +499,286 @@ async fn explicit_id_with_same_tenant_still_succeeds() {
     assert_eq!(group.id, id);
 }
 
-/// Seeding always calls `create_group_unscoped` with `req.tenant_id: None`
-/// (see `seeding::seed_groups`) -- this pins that shape keeps working.
+/// Empty permits must not become writes, including on the own-tenant shortcut.
 #[tokio::test]
-async fn create_group_unscoped_none_tenant_id_still_works_like_seeding() {
+async fn empty_scope_never_authorizes_group_creation() {
+    use resource_group::domain::repo::GroupRepositoryTrait;
+    struct EmptyBranchAuthZ {
+        target: Uuid,
+        live_tenant: Option<Uuid>,
+    }
+    #[async_trait]
+    impl AuthZResolverApi for EmptyBranchAuthZ {
+        async fn evaluate(
+            &self,
+            _ctx: PlatformSecurityContext,
+            _request: EvaluationRequest,
+        ) -> Result<EvaluationResponse, CanonicalError> {
+            let mut constraints = vec![Constraint {
+                predicates: vec![
+                    Predicate::In(InPredicate::new(
+                        pep_properties::OWNER_TENANT_ID,
+                        [self.target],
+                    )),
+                    Predicate::In(InPredicate::new(
+                        pep_properties::RESOURCE_ID,
+                        Vec::<Uuid>::new(),
+                    )),
+                ],
+            }];
+            if let Some(tenant) = self.live_tenant {
+                constraints.push(Constraint {
+                    predicates: vec![Predicate::In(InPredicate::new(
+                        pep_properties::OWNER_TENANT_ID,
+                        [tenant],
+                    ))],
+                });
+            }
+            Ok(EvaluationResponse {
+                decision: true,
+                context: EvaluationResponseContext {
+                    constraints,
+                    deny_reason: None,
+                },
+            })
+        }
+
+        async fn evaluate_batch(
+            &self,
+            ctx: PlatformSecurityContext,
+            req: authz_resolver_sdk::EvaluationBatchRequest,
+        ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+            authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+        }
+    }
     let db = common::test_db().await;
     let type_svc = common::make_type_service(db.clone());
-    let group_svc = common::make_group_service(db.clone());
-    let tenant_id = Uuid::now_v7();
-    let root_type = common::create_root_type(&type_svc, "vhp2162i").await;
-
-    let group = group_svc
-        .create_group_unscoped(
-            CreateGroupRequest::new(root_type.code, "SeedLikeUsual".to_owned()),
-            tenant_id,
-        )
-        .await
-        .expect("seeding-shaped call (req.tenant_id: None) must still work");
-
-    assert_eq!(group.hierarchy.tenant_id, tenant_id);
-}
-
-/// An `req.tenant_id` that *agrees* with the trusted `tenant_id` argument is
-/// accepted as a no-op -- not every non-`None` value is a bug, only a
-/// disagreeing one.
-#[tokio::test]
-async fn create_group_unscoped_agreeing_tenant_id_succeeds() {
-    let db = common::test_db().await;
-    let type_svc = common::make_type_service(db.clone());
-    let group_svc = common::make_group_service(db.clone());
-    let tenant_id = Uuid::now_v7();
-    let root_type = common::create_root_type(&type_svc, "vhp2162j").await;
-
-    let group = group_svc
-        .create_group_unscoped(
-            CreateGroupRequest::new(root_type.code, "SeedAgree".to_owned())
-                .with_tenant_id(Some(tenant_id)),
-            tenant_id,
-        )
-        .await
-        .expect("req.tenant_id agreeing with the trusted tenant_id argument must succeed");
-
-    assert_eq!(group.hierarchy.tenant_id, tenant_id);
-}
-
-/// A `req.tenant_id` that *disagrees* with the trusted `tenant_id` argument
-/// is a caller bug -- `create_group_unscoped` rejects it loudly rather than
-/// silently picking a winner (see its doc comment for the rationale).
-#[tokio::test]
-async fn create_group_unscoped_mismatched_tenant_id_returns_validation_error() {
-    let db = common::test_db().await;
-    let type_svc = common::make_type_service(db.clone());
-    let group_svc = common::make_group_service(db.clone());
-    let trusted_tenant = Uuid::now_v7();
-    let conflicting_tenant = Uuid::now_v7();
-    let root_type = common::create_root_type(&type_svc, "vhp2162k").await;
-
-    let err = group_svc
-        .create_group_unscoped(
-            CreateGroupRequest::new(root_type.code, "SeedMismatch".to_owned())
-                .with_tenant_id(Some(conflicting_tenant)),
-            trusted_tenant,
-        )
-        .await
-        .expect_err(
-            "req.tenant_id disagreeing with the trusted tenant_id argument must be rejected",
+    let root_type = common::create_root_type(&type_svc, "emptyscope").await;
+    let caller = Uuid::from_u128(1);
+    let foreign = Uuid::from_u128(2);
+    let ctx = common::make_ctx(caller);
+    let mut expected_rows = 0;
+    for (target, live_tenant) in [
+        (caller, None),
+        (foreign, None),
+        (foreign, Some(caller)),
+        (caller, Some(caller)),
+        (foreign, Some(foreign)),
+    ] {
+        let svc = make_group_service_with_enforcer(
+            db.clone(),
+            PolicyEnforcer::new(Arc::new(EmptyBranchAuthZ {
+                target,
+                live_tenant,
+            })),
         );
-
-    assert!(matches!(err, DomainError::Validation { .. }));
+        let result = svc
+            .create_group(
+                &ctx,
+                CreateGroupRequest::new(root_type.code.clone(), "EmptyScope".to_owned())
+                    .with_tenant_id(Some(target)),
+                caller,
+            )
+            .await;
+        if live_tenant == Some(target) {
+            let group = result.expect("a live OR alternative authorizes creation");
+            assert_eq!(group.hierarchy.tenant_id, target);
+            expected_rows += 1;
+        } else if live_tenant.is_none() {
+            // All branches empty: the legacy PEP refuses before any tenant gate.
+            assert!(
+                matches!(result, Err(DomainError::AccessDenied { .. })),
+                "{result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(DomainError::TenantNotFound { .. })),
+                "{result:?}"
+            );
+        }
+        let stored = GroupRepository
+            .list_groups(
+                &db.conn().expect("connection"),
+                &toolkit_security::AccessScope::allow_all(),
+                &toolkit_odata::ODataQuery::new(),
+            )
+            .await
+            .expect("inspect groups after authorization");
+        assert_eq!(
+            stored.items.len(),
+            expected_rows,
+            "a refused create writes no group"
+        );
+    }
 }
 
-/// The tenant-typed contradiction check also applies to the unscoped
-/// (seeding) entry point, even when the conflicting value happens to be
-/// numerically equal to the trusted `tenant_id` argument -- `is_tenant`
-/// alone is sufficient to reject.
 #[tokio::test]
-async fn create_group_unscoped_tenant_typed_with_explicit_tenant_id_rejected() {
+async fn empty_scope_cannot_create_memberships() {
+    use resource_group::domain::membership_service::MembershipService;
+    use resource_group::infra::storage::membership_repo::MembershipRepository;
     let db = common::test_db().await;
-    let type_svc = common::make_type_service(db.clone());
-    let group_svc = common::make_group_service(db.clone());
-    let tenant_id = Uuid::now_v7();
-
-    let tenant_type = type_svc
+    let tenant = Uuid::from_u128(1);
+    let ctx = common::make_ctx(tenant);
+    let seed_types = common::make_type_service(db.clone());
+    let member_type = common::create_root_type(&seed_types, "emptymember").await;
+    let group_type = seed_types
         .create_type_unscoped(CreateTypeRequest {
-            code: unique_tenant_type_code(),
+            code: format!(
+                "{}x.test.emptygroup.i{}.v1~",
+                toolkit_gts::gts_id!("cf.core.rg.group.v1~"),
+                Uuid::now_v7().as_simple()
+            ),
             can_be_root: true,
             allowed_parent_types: vec![],
-            allowed_membership_types: vec![],
+            allowed_membership_types: vec![member_type.code.clone()],
             metadata_schema: None,
         })
         .await
-        .expect("create tenant type");
-
-    let err = group_svc
-        .create_group_unscoped(
-            CreateGroupRequest::new(tenant_type.code, "SeedTenantTypedConflict".to_owned())
-                .with_tenant_id(Some(tenant_id)),
-            tenant_id,
-        )
+        .expect("seed membership-compatible group type");
+    let group = common::create_root_group(
+        &common::make_group_service(db.clone()),
+        &ctx,
+        &group_type.code,
+        "Seed",
+        tenant,
+    )
+    .await;
+    let seed_memberships = common::make_membership_service(db.clone());
+    seed_memberships
+        .add_membership(&ctx, group.id, &member_type.code, "seed")
         .await
-        .expect_err("tenant-typed unscoped create with an explicit tenant_id must be rejected");
+        .expect("seed membership");
+    for live in [false, true] {
+        let pep = PolicyEnforcer::new(Arc::new(EmptyScopePdp { live }));
+        let memberships = MembershipService::new(
+            db.clone(),
+            pep,
+            Arc::new(GroupRepository),
+            common::make_types_catalog(),
+            Arc::new(MembershipRepository),
+        );
+        let added = memberships
+            .add_membership(&ctx, group.id, &member_type.code, "new")
+            .await;
+        assert_eq!(added.is_ok(), live);
+        let removed = memberships
+            .remove_membership(&ctx, group.id, &member_type.code, "seed")
+            .await;
+        assert_eq!(removed.is_ok(), live);
+        if !live {
+            assert!(matches!(added, Err(DomainError::AccessDenied { .. })));
+            assert!(matches!(removed, Err(DomainError::AccessDenied { .. })));
+        }
+        let page = memberships
+            .list_memberships(&ctx, &toolkit_odata::ODataQuery::new())
+            .await
+            .expect("list");
+        assert_eq!(page.items.len(), usize::from(live));
+        let stored = seed_memberships
+            .list_memberships_unscoped(&toolkit_odata::ODataQuery::new())
+            .await
+            .expect("inspect memberships");
+        assert_eq!(stored.items.len(), 1);
+        assert_eq!(
+            stored.items[0].resource_id,
+            if live { "new" } else { "seed" }
+        );
+    }
+}
 
-    assert!(matches!(err, DomainError::Validation { .. }));
+#[tokio::test]
+async fn empty_scope_lists_succeed_and_still_validate_user_filters() {
+    use resource_group::domain::membership_service::MembershipService;
+    use resource_group::infra::storage::membership_repo::MembershipRepository;
+    use toolkit_odata::{ODataQuery, parse_filter_string};
+    let db = common::test_db().await;
+    let tenant = Uuid::from_u128(1);
+    let ctx = common::make_ctx(tenant);
+    let seed_types = common::make_type_service(db.clone());
+    let member_type = common::create_root_type(&seed_types, "emptylist").await;
+    let group_type = seed_types
+        .create_type_unscoped(CreateTypeRequest {
+            code: format!(
+                "{}x.test.emptylistgroup.i{}.v1~",
+                toolkit_gts::gts_id!("cf.core.rg.group.v1~"),
+                Uuid::now_v7().as_simple()
+            ),
+            can_be_root: true,
+            allowed_parent_types: vec![],
+            allowed_membership_types: vec![member_type.code.clone()],
+            metadata_schema: None,
+        })
+        .await
+        .expect("seed membership-compatible group type");
+    let group = common::create_root_group(
+        &common::make_group_service(db.clone()),
+        &ctx,
+        &group_type.code,
+        "Seed",
+        tenant,
+    )
+    .await;
+    common::make_membership_service(db.clone())
+        .add_membership(&ctx, group.id, &member_type.code, "seed")
+        .await
+        .expect("seed membership");
+    let query = |raw: &str| {
+        ODataQuery::new().with_filter(parse_filter_string(raw).expect("parse filter").into_expr())
+    };
+    for live in [false, true] {
+        let pep = PolicyEnforcer::new(Arc::new(EmptyScopePdp { live }));
+        let members = MembershipService::new(
+            db.clone(),
+            pep,
+            Arc::new(GroupRepository),
+            common::make_types_catalog(),
+            Arc::new(MembershipRepository),
+        );
+        // The seeded membership matches the user filter, so only the empty
+        // scope can hide it.
+        let seeded = members
+            .list_memberships(&ctx, &query("resource_id eq 'seed'"))
+            .await
+            .expect("valid user filter");
+        assert_eq!(seeded.items.len(), usize::from(live), "live={live}");
+        let invalid_filter = query("unknown_field eq 'x'");
+        assert!(matches!(
+            members.list_memberships(&ctx, &invalid_filter).await,
+            Err(DomainError::Validation { .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn list_groups_empty_scope_preserves_live_or() {
+    let db = common::test_db().await;
+    let types = common::make_type_service(db.clone());
+    let group_type = common::create_root_type(&types, "emptygrouplist").await;
+    let tenant = Uuid::new_v4();
+    let ctx = common::make_ctx(tenant);
+    let seed = common::make_group_service(db.clone());
+    let own = common::create_root_group(&seed, &ctx, &group_type.code, "Own", tenant).await;
+    let other = Uuid::new_v4();
+    common::create_root_group(
+        &seed,
+        &common::make_ctx(other),
+        &group_type.code,
+        "Other",
+        other,
+    )
+    .await;
+    for live in [false, true] {
+        let svc = make_group_service_with_enforcer(
+            db.clone(),
+            PolicyEnforcer::new(Arc::new(EmptyScopePdp { live })),
+        );
+        let page = svc
+            .list_groups(&ctx, &toolkit_odata::ODataQuery::new())
+            .await
+            .expect("permitted LIST succeeds even when its scope is empty");
+        assert_eq!(page.items.len(), usize::from(live));
+        if live {
+            assert_eq!(page.items[0].id, own.id);
+        }
+    }
 }

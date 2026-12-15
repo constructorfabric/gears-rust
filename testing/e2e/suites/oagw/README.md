@@ -27,6 +27,11 @@ says so with the scenario file's stem:
   decision they check instead. So do tests whose nominal scenario they cannot
   actually reach: 5.1 (static-authz has no permission model), and 7.4-A
   (hyper answers a bad Content-Length before OAGW runs).
+- Some scenarios have no e2e test because the suite cannot reach them, so
+  the uncovered-scenario report lists them: 2.15-D (the suite turns
+  `allow_http_upstream` on for its plain-HTTP mock upstream), 26.4-B (no
+  hostname resolves into a denied IPv6 range) and 26.5 (it needs a public
+  IPv4 destination). Rust tests in the gear cover them.
 - Collection fails on an unknown stem or part, so the links can't go stale.
   The marker follows the `scenario` convention of
   [`types_registry`](../types_registry/README.md). Links are also written to
@@ -70,7 +75,7 @@ From the repository root:
 make e2e-local SUITE=oagw
 
 # The sqlite profile: OAGW on SQLite, with one upstream and two routes
-# provisioned from types-registry `entities` (see e2e.yaml). Only this profile
+# provisioned from instances the suite publishes after startup. Only this profile
 # runs the section 19 (configuration storage) tests; elsewhere they skip.
 make e2e-oagw-sqlite
 

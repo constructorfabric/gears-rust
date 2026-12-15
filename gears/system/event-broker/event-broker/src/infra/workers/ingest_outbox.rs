@@ -55,8 +55,12 @@ impl IngestOutboxHandler {
         }
     }
 
-    /// Appends the message's event; on failure, the backend label and the
-    /// cause of the retry.
+    /// Appends the message's event; on failure, the backend label and the cause
+    /// of the retry. A synchronous row is appended with [`Flush::Sync`] so its
+    /// event is immediately readable once the publish is answered `201` (feature
+    /// 0007 §4.1, AC-2, S2); an async row stays [`Flush::Async`]. The waiting
+    /// publish is released through the row's outbox trace, which the ack counts
+    /// down - not from here.
     async fn append(&self, msg: &OutboxMessage) -> Result<(), (String, RetryCause)> {
         let payload = decode(msg)?;
         let topic = self.topic(&payload.topic).await?;
@@ -73,9 +77,17 @@ impl IngestOutboxHandler {
             },
             topic: &topic.id,
             events: &events,
-            // `Prefer: wait` is answered `501`, so nothing waits on positions
-            // being assigned.
-            flush: Flush::Async,
+            // A `Prefer: wait=N` publish is answered `201` only once its events
+            // are stored and readable, so a sync row is flushed synchronously;
+            // an async row keeps the cheaper async flush. `Flush` governs only
+            // position visibility, never durability: `Ok(Appended)` survives a
+            // crash whichever flush was asked (feature 0007 §2.2 "Durable
+            // first").
+            flush: if payload.stored_wait {
+                Flush::Sync
+            } else {
+                Flush::Async
+            },
         };
         match backend.append(&request).await {
             // `Heads` and `Accepted`: stored; `Duplicate`: stored by an earlier
@@ -135,6 +147,8 @@ impl LeasedMessageHandler for IngestOutboxHandler {
         match self.append(msg).await {
             Ok(()) => {
                 self.metrics.handled(msg.partition_id);
+                // A synchronous publish waiting on this row's trace is released
+                // by the outbox ack counting the trace down, not from here.
                 MessageResult::Ok
             }
             Err((backend, cause)) => {
@@ -147,19 +161,21 @@ impl LeasedMessageHandler for IngestOutboxHandler {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use chrono::{DateTime, Utc};
     use event_broker_sdk::Sequence;
+    use event_broker_sdk::api::Position;
     use event_broker_sdk::backend::{
-        Backend, LogClaim, LogId, Replacing, Retention, TopicPartition, TopicSpec, Wait,
+        AppendRequest, Appended, Backend, BackendError, Dedup, Flush, LogClaim, LogId,
+        Provisioning, Replacing, Retention, TopicPartition, TopicSpec, Wait, Watch,
     };
+    use event_broker_sdk::models::{PartitionRange, TopicSegment};
     use memory_event_broker_plugin::MemoryBackend;
     use opentelemetry::metrics::MeterProvider;
     use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
     use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
-    use toolkit_db::DBProvider;
-    use types_registry_sdk::testing::{MockTypesRegistryClient, make_test_instance};
+    use tokio_util::sync::CancellationToken;
     use uuid::Uuid;
 
     use event_broker_sdk::backend::Partition;
@@ -169,11 +185,14 @@ mod tests {
     use crate::domain::outbox::{INGEST_PAYLOAD_TYPE, INGEST_QUEUE_NAME};
     use crate::infra::metrics::SCOPE;
     use crate::infra::specification::TypesRegistrySpecificationManager;
-    use crate::infra::storage::migrations::Migrator;
     use crate::test_support::SingleBackendResolver;
+    use crate::test_support::gear_db::ScratchSqlite;
+    use crate::test_support::type_registry::registry_holding;
 
     const TOPIC_ID: &str =
         toolkit_gts::gts_id!("cf.core.events.topic.v1~example.eb.ingestoutbox.topic.v1");
+    /// The Registry Reference the tests hand the backend for `TOPIC_ID`.
+    const TOPIC_REFERENCE: Uuid = Uuid::from_u128(0x7091);
     const OUTBOX: OutboxId = OutboxId::new(0x0123_4567_89ab_cdef);
     const RETRIES: &str = "evbk_ingest_append_retries_total";
     const OLDEST_AGE: &str = "evbk_ingest_outbox_oldest_age_seconds";
@@ -257,59 +276,28 @@ mod tests {
     }
 
     /// A fresh `SQLite` gear database, and a DSN that reaches the same file.
-    async fn test_db() -> (Arc<DBProvider<toolkit_db::DbError>>, String) {
-        let mut path = std::env::temp_dir();
-        path.push(format!(
-            "cf-eb-ingestoutbox-test-{}.db",
-            Uuid::now_v7().simple()
-        ));
-        let mut file = path.to_string_lossy().replace('\\', "/");
-        if !file.starts_with('/') {
-            file.insert(0, '/');
-        }
-        let dsn = format!("sqlite://{file}?mode=rwc");
-        let opts = toolkit_db::ConnectOpts {
-            max_conns: Some(1),
-            min_conns: Some(1),
-            ..Default::default()
-        };
-        let db = toolkit_db::connect_db(&dsn, opts)
-            .await
-            .expect("connect sqlite");
-        toolkit_db::migration_runner::run_migrations_for_testing(
-            &db,
-            <Migrator as sea_orm_migration::MigratorTrait>::migrations(),
-        )
-        .await
-        .expect("migrations");
-        (Arc::new(DBProvider::new(db)), dsn)
+    async fn test_db() -> ScratchSqlite {
+        ScratchSqlite::open("cf-eb-ingestoutbox-test").await
     }
 
     fn topic() -> toolkit_gts::GtsInstanceId {
         toolkit_gts::GtsInstanceId::try_new(TOPIC_ID).unwrap()
     }
 
-    /// The handler over a registered topic; `provisioned` decides whether the
-    /// backend holds the topic's log.
-    async fn test_handler(provisioned: bool) -> (IngestOutboxHandler, MemoryBackend, Recorder) {
-        let (handler, backend, recorder, _dsn) = test_handler_with_dsn(provisioned).await;
-        (handler, backend, recorder)
-    }
-
-    /// [`test_handler`], with a DSN that reaches its gear database.
-    async fn test_handler_with_dsn(
+    /// The handler over a registered topic, and its gear database;
+    /// `provisioned` decides whether the backend holds the topic's log.
+    async fn test_handler(
         provisioned: bool,
-    ) -> (IngestOutboxHandler, MemoryBackend, Recorder, String) {
-        let (db, dsn) = test_db().await;
-        let instance = make_test_instance(
-            TOPIC_ID,
-            serde_json::json!({
+    ) -> (IngestOutboxHandler, MemoryBackend, Recorder, ScratchSqlite) {
+        let scratch = test_db().await;
+        let db = Arc::clone(scratch.db());
+        let client: Arc<dyn types_registry_sdk::PlatformTypesRegistryApi> = registry_holding(
+            &[serde_json::json!({
                 "id": TOPIC_ID,
                 "description": "a topic this test drains the outbox into",
-            }),
+            })],
+            &[],
         );
-        let client: Arc<dyn types_registry_sdk::TypesRegistryClient> =
-            Arc::new(MockTypesRegistryClient::new().with_instances(vec![instance]));
         crate::infra::specification::bulk_load(
             &client,
             &db,
@@ -325,6 +313,7 @@ mod tests {
                 .provision(
                     &TopicSpec {
                         topic: topic(),
+                        uuid: TOPIC_REFERENCE,
                         partitions: 1,
                         retention: Retention::default(),
                     },
@@ -342,7 +331,7 @@ mod tests {
             IngestOutboxHandler::new(spec_manager, resolver, OUTBOX, metrics),
             backend,
             recorder,
-            dsn,
+            scratch,
         )
     }
 
@@ -353,12 +342,13 @@ mod tests {
                 "cf.core.events.event.v1~example.eb.ingestoutbox.event.v1~"
             )),
             topic: topic(),
-            tenant_id: Uuid::new_v4(),
+            subject_tenant: Uuid::new_v4(),
             source: "test".to_owned(),
             subject: "subject".to_owned(),
             subject_type: gts::GtsTypeId::new(toolkit_gts::gts_id!(
                 "example.eb.ingestoutbox.subject.v1~"
             )),
+            subject_owner: None,
             occurred_at: chrono::Utc::now(),
             trace_parent: None,
             data: serde_json::json!({"k": "v"}),
@@ -368,6 +358,7 @@ mod tests {
                 previous: Some(0),
                 sequence,
             }),
+            ingest: None,
             partition: None,
             sequence: None,
             sequence_time: None,
@@ -375,13 +366,20 @@ mod tests {
     }
 
     fn test_message(event: &Event) -> OutboxMessage {
+        outbox_message(event, 1, false)
+    }
+
+    /// An outbox row carrying `event` under `seq`, with its payload's
+    /// `stored_wait` set (a `Prefer: wait` publish) or not.
+    fn outbox_message(event: &Event, seq: i64, stored_wait: bool) -> OutboxMessage {
         OutboxMessage {
             partition_id: 0,
-            seq: 1,
+            seq,
             payload: serde_json::to_vec(&IngestPayload {
                 topic: event.topic.clone(),
                 key: "key".to_owned(),
                 event: event.clone(),
+                stored_wait,
             })
             .expect("serialize payload"),
             payload_type: INGEST_PAYLOAD_TYPE.to_owned(),
@@ -396,7 +394,7 @@ mod tests {
     /// is stored once.
     #[tokio::test]
     async fn redelivery_after_append_is_a_duplicate() {
-        let (handler, backend, recorder) = test_handler(true).await;
+        let (handler, backend, recorder, _scratch) = test_handler(true).await;
         let event = test_event(1);
         let msg = test_message(&event);
 
@@ -434,7 +432,7 @@ mod tests {
     /// the message's age reported while it waits.
     #[tokio::test]
     async fn a_topic_not_provisioned_is_retried() {
-        let (handler, _backend, recorder) = test_handler(false).await;
+        let (handler, _backend, recorder, _scratch) = test_handler(false).await;
         let result = handler.handle(&test_message(&test_event(1))).await;
         assert!(matches!(result, MessageResult::Retry), "{result:?}");
         assert_eq!(
@@ -462,7 +460,7 @@ mod tests {
     /// outbox partition, visibly.
     #[tokio::test]
     async fn malformed_payload_is_retried() {
-        let (handler, _backend, recorder) = test_handler(true).await;
+        let (handler, _backend, recorder, _scratch) = test_handler(true).await;
         let msg = OutboxMessage {
             partition_id: 0,
             seq: 1,
@@ -498,7 +496,7 @@ mod tests {
     /// is the operator's call.
     #[tokio::test]
     async fn unregistered_topic_is_retried() {
-        let (handler, _backend, recorder) = test_handler(true).await;
+        let (handler, _backend, recorder, _scratch) = test_handler(true).await;
         let mut event = test_event(1);
         event.topic = toolkit_gts::GtsInstanceId::try_new(toolkit_gts::gts_id!(
             "cf.core.events.topic.v1~example.eb.ingestoutbox.unregistered.v1"
@@ -527,11 +525,160 @@ mod tests {
         );
     }
 
+    /// A [`Backend`] that records the [`Flush`] of every append and otherwise
+    /// delegates to an inner backend, so a test can pin that a traced
+    /// (synchronous) row is appended [`Flush::Sync`] and an untraced row
+    /// [`Flush::Async`].
+    struct RecordingBackend {
+        inner: Arc<dyn Backend>,
+        flushes: Arc<Mutex<Vec<Flush>>>,
+    }
+
+    #[async_trait]
+    impl Backend for RecordingBackend {
+        async fn provision(
+            &self,
+            topic: &TopicSpec,
+            claim: &LogClaim,
+        ) -> Result<Provisioning, BackendError> {
+            self.inner.provision(topic, claim).await
+        }
+
+        async fn append(&self, request: &AppendRequest<'_>) -> Result<Appended, BackendError> {
+            self.flushes.lock().unwrap().push(request.flush);
+            self.inner.append(request).await
+        }
+
+        fn dedup(&self) -> Dedup {
+            self.inner.dedup()
+        }
+
+        fn max_events_per_append(&self) -> usize {
+            self.inner.max_events_per_append()
+        }
+
+        async fn read(
+            &self,
+            at: &TopicPartition,
+            offset: Sequence,
+            max_events: usize,
+            wait: Wait,
+        ) -> Result<Vec<event_broker_sdk::models::Event>, BackendError> {
+            self.inner.read(at, offset, max_events, wait).await
+        }
+
+        async fn resolve(
+            &self,
+            at: &TopicPartition,
+            position: Position,
+        ) -> Result<Sequence, BackendError> {
+            self.inner.resolve(at, position).await
+        }
+
+        fn watch(&self) -> Watch<'_> {
+            self.inner.watch()
+        }
+
+        async fn query(
+            &self,
+            at: &TopicPartition,
+            range: PartitionRange,
+        ) -> Result<Vec<TopicSegment>, BackendError> {
+            self.inner.query(at, range).await
+        }
+
+        async fn start(&self) -> Result<(), BackendError> {
+            self.inner.start().await
+        }
+
+        async fn stop(&self, deadline: CancellationToken) {
+            self.inner.stop(deadline).await;
+        }
+    }
+
+    /// A handler whose backend records every append's [`Flush`], over a
+    /// provisioned memory backend, plus the shared record it appends to and
+    /// its gear database.
+    async fn recording_handler() -> (IngestOutboxHandler, Arc<Mutex<Vec<Flush>>>, ScratchSqlite) {
+        let scratch = test_db().await;
+        let db = Arc::clone(scratch.db());
+        let client: Arc<dyn types_registry_sdk::PlatformTypesRegistryApi> = registry_holding(
+            &[serde_json::json!({
+                "id": TOPIC_ID,
+                "description": "a topic this test drains the outbox into",
+            })],
+            &[],
+        );
+        crate::infra::specification::bulk_load(
+            &client,
+            &db,
+            &crate::test_support::StaticTypesRegistry::empty_config(),
+        )
+        .await
+        .expect("bulk_load");
+        let spec_manager: Arc<dyn SpecificationManager> =
+            Arc::new(TypesRegistrySpecificationManager::new(Arc::clone(&db)));
+        let memory = MemoryBackend::new();
+        memory
+            .provision(
+                &TopicSpec {
+                    topic: topic(),
+                    uuid: TOPIC_REFERENCE,
+                    partitions: 1,
+                    retention: Retention::default(),
+                },
+                &LogClaim {
+                    replacing: Replacing::Nothing,
+                    new: LogId::from_uuid(Uuid::from_u128(1)),
+                },
+            )
+            .await
+            .expect("provision");
+        let flushes = Arc::new(Mutex::new(Vec::new()));
+        let recording = RecordingBackend {
+            inner: Arc::new(memory),
+            flushes: Arc::clone(&flushes),
+        };
+        let resolver = Arc::new(SingleBackendResolver::new(Arc::new(recording)));
+        let (_recorder, metrics) = Recorder::new();
+        (
+            IngestOutboxHandler::new(spec_manager, resolver, OUTBOX, metrics),
+            flushes,
+            scratch,
+        )
+    }
+
+    /// The handler's choice of [`Flush`] is driven by the payload's
+    /// `stored_wait`: a traced (`Prefer: wait`) row is appended [`Flush::Sync`]
+    /// so its `201` is immediately readable (feature 0007 §4.1, AC-2, S2); an
+    /// untraced row keeps the cheaper [`Flush::Async`]. This pins that mapping -
+    /// flipping either arm fails here even though the outcome (`Ok`) is
+    /// unchanged.
+    #[tokio::test]
+    async fn a_traced_row_is_appended_flush_sync_and_an_untraced_row_flush_async() {
+        let (handler, flushes, _scratch) = recording_handler().await;
+
+        // Two distinct fences (seq 1 and 2) so both are genuine appends, not a
+        // duplicate of the other.
+        let traced = outbox_message(&test_event(1), 1, true);
+        let untraced = outbox_message(&test_event(2), 2, false);
+
+        assert!(matches!(handler.handle(&traced).await, MessageResult::Ok));
+        assert!(matches!(handler.handle(&untraced).await, MessageResult::Ok));
+
+        assert_eq!(
+            *flushes.lock().unwrap(),
+            vec![Flush::Sync, Flush::Async],
+            "a traced row is Flush::Sync, an untraced row Flush::Async"
+        );
+    }
+
     /// A topic lookup that cannot be read is retried under a cause of its own,
     /// so an operator can tell a database fault from a deregistered topic.
     #[tokio::test]
     async fn an_outbox_append_during_a_spec_cache_fault_retries_as_specification_unavailable() {
-        let (handler, _backend, recorder, dsn) = test_handler_with_dsn(true).await;
+        let (handler, _backend, recorder, scratch) = test_handler(true).await;
+        let dsn = scratch.dsn().to_owned();
         crate::test_support::tables::drop_table(&dsn, "event_broker_spec_cache").await;
 
         let result = handler.handle(&test_message(&test_event(1))).await;

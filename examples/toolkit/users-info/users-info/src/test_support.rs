@@ -200,6 +200,14 @@ impl AuthZResolverApi for MockAuthZResolver {
             })
         }
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 pub fn build_services(db: Db, config: ServiceConfig) -> Arc<ConcreteAppServices> {
@@ -236,7 +244,7 @@ pub fn build_services_with_authz(
 ///
 /// This is the canonical PDP denial path: the PDP evaluates the request and
 /// explicitly sets `decision=false`. The enforcer converts this into
-/// `EnforcerError::Denied`.
+/// `EnforcerError::AccessDenied`.
 pub struct DenyAllAuthZResolver;
 
 #[async_trait]
@@ -250,6 +258,14 @@ impl AuthZResolverApi for DenyAllAuthZResolver {
             decision: false,
             context: EvaluationResponseContext::default(),
         })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
 
@@ -267,6 +283,14 @@ impl AuthZResolverApi for FailingAuthZResolver {
         _request: EvaluationRequest,
     ) -> Result<EvaluationResponse, CanonicalError> {
         Err(CanonicalError::internal("PDP unavailable").create())
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
 
@@ -355,5 +379,13 @@ impl AuthZResolverApi for OwnerCityAuthZResolver {
                 ..Default::default()
             },
         })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }

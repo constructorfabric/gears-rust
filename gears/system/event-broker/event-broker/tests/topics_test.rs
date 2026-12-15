@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use chrono::DateTime;
 use event_broker::test_support::{EventBrokerHarness, Json, StaticTypesRegistry};
+use event_broker_sdk::Sequence;
 use event_broker_sdk::backend::{Partition, TopicPartition, Wait};
-use event_broker_sdk::{Event, Sequence};
+use event_broker_sdk::models::Event;
 use gts::GtsInstanceId;
 use serde_json::{Value, json};
 
@@ -144,7 +145,7 @@ async fn list_event_types_of_a_topic_returns_a_paged_list() {
                 "topic": TOPIC,
                 "description": null,
                 "allowed_subject_types": [SUBJECT_TYPE],
-                "partition_key": "/tenant_id",
+                "partition_key": "/subject_tenant",
                 "data_schema": {
                     "allOf": [
                         { "type": ["object", "null"] },
@@ -174,7 +175,7 @@ async fn segments_report_the_stored_range() {
             .with_body(Json(&json!({
                 "id": id,
                 "type": EVENT_TYPE,
-                "tenant_id": "0190f1a2-0000-7000-8000-0000000000a1",
+                "subject_tenant": "0190f1a2-0000-7000-8000-0000000000a1",
                 "source": "topics-test",
                 "subject": subject,
                 "subject_type": SUBJECT_TYPE,

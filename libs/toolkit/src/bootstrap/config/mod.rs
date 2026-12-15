@@ -53,6 +53,11 @@ pub struct GearConfig {
     pub runtime: Option<GearRuntime>,
     #[serde(default)] // Used by the CLI
     pub metadata: serde_json::Value,
+    /// Settings for the clients the gear builds through wiring
+    /// (`defaults`, `consumes.<dep>`, `provides.<contract>`); read by
+    /// [`crate::clients_config`].
+    #[serde(default)]
+    pub clients: serde_json::Value,
 }
 
 /// Runtime configuration for a gear (local vs out-of-process).
@@ -81,6 +86,11 @@ pub struct ExecutionConfig {
     /// Environment variables to set for the process.
     #[serde(default)]
     pub environment: HashMap<String, String>,
+    /// How a crashed process is restarted (Profile 2); see
+    /// [`RestartPolicy`](crate::backends::RestartPolicy) for the fields and
+    /// their defaults.
+    #[serde(default)]
+    pub restart: crate::backends::RestartPolicy,
 }
 
 /// Gear runtime kind.
@@ -160,6 +170,9 @@ pub struct OopHttpConfig {
     /// slow dependencies. Mirrors the `api-gateway` `healthcheck_timeout_ms`.
     #[serde(default = "default_healthcheck_timeout_ms")]
     pub healthcheck_timeout_ms: u64,
+    /// Optional limits for request bodies and response creation on published gear routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_limits: Option<crate::runtime::OopRequestLimits>,
     /// Base URL other services use to reach this instance (registered as the
     /// instance's REST endpoint). Defaults to `http://<listen_addr>` with an
     /// unspecified host (`0.0.0.0`) rewritten to `127.0.0.1`.
@@ -267,6 +280,29 @@ pub struct ServerConfig {
     pub name: String,
     #[serde(default = "default_home_dir")]
     pub home_dir: PathBuf, // will be normalized to absolute path
+    /// Per-gear deadline for context construction + `init()` (seconds); absent
+    /// keeps [`DEFAULT_INIT_DEADLINE`](crate::runtime::DEFAULT_INIT_DEADLINE).
+    #[serde(default)]
+    pub init_deadline_secs: Option<u64>,
+    /// Per-gear graceful-shutdown deadline before hard-stop (seconds); absent
+    /// keeps [`DEFAULT_SHUTDOWN_DEADLINE`](crate::runtime::DEFAULT_SHUTDOWN_DEADLINE).
+    #[serde(default)]
+    pub shutdown_deadline_secs: Option<u64>,
+}
+
+impl ServerConfig {
+    /// Configured per-gear init deadline, if set.
+    #[must_use]
+    pub fn init_deadline(&self) -> Option<std::time::Duration> {
+        self.init_deadline_secs.map(std::time::Duration::from_secs)
+    }
+
+    /// Configured per-gear graceful-shutdown deadline, if set.
+    #[must_use]
+    pub fn shutdown_deadline(&self) -> Option<std::time::Duration> {
+        self.shutdown_deadline_secs
+            .map(std::time::Duration::from_secs)
+    }
 }
 
 fn default_server_name() -> String {
@@ -282,6 +318,8 @@ impl Default for ServerConfig {
         Self {
             name: default_server_name(),
             home_dir: default_home_dir(),
+            init_deadline_secs: None,
+            shutdown_deadline_secs: None,
         }
     }
 }
@@ -1294,6 +1332,9 @@ pub struct RenderedGearConfig {
     /// Gear-specific config section (passed as-is)
     #[serde(default)]
     pub config: serde_json::Value,
+    /// The gear's `clients` section (passed as-is).
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub clients: serde_json::Value,
     /// Logging configuration from master host.
     /// `OoP` gear will merge this with local --config (local keys override master keys).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1355,9 +1396,9 @@ pub fn render_gear_config_for_oop(
         None
     };
 
-    // Get the gear's config section (excluding database and runtime)
-    let config = parse_gear_config(app, gear_name)
-        .map(|entry| entry.config)
+    // Get the gear's config and clients sections (excluding database and runtime)
+    let (config, clients) = parse_gear_config(app, gear_name)
+        .map(|entry| (entry.config, entry.clients))
         .unwrap_or_default();
 
     // Pass logging config from master host so OoP gears can merge with their local config
@@ -1373,6 +1414,7 @@ pub fn render_gear_config_for_oop(
     Ok(RenderedGearConfig {
         database,
         config,
+        clients,
         logging: Some(logging),
         opentelemetry,
     })
@@ -1516,6 +1558,24 @@ mod tests {
     /// Helper: platform default subdirectory name.
     fn default_subdir() -> &'static str {
         ".cf-gears"
+    }
+
+    #[test]
+    fn the_clients_section_is_rendered_for_an_oop_gear() {
+        let mut app = AppConfig::default();
+        app.gears.insert(
+            "orders".to_owned(),
+            serde_json::json!({
+                "config": { "k": 1 },
+                "clients": { "consumes": { "billing": { "timeout": "2s" } } },
+            }),
+        );
+        let rendered = render_gear_config_for_oop(&app, "orders", Path::new(".")).unwrap();
+        assert_eq!(rendered.clients["consumes"]["billing"]["timeout"], "2s");
+
+        let json = serde_json::to_string(&rendered).unwrap();
+        let back = RenderedGearConfig::from_json(&json).unwrap();
+        assert_eq!(back.clients, rendered.clients);
     }
 
     #[test]

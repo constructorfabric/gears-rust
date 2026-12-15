@@ -30,7 +30,7 @@ use crate::domain::ports::github::{
 };
 use crate::domain::repo::{
     CommitRecord, ContributorRecord, IssueRecord, PullRequestRecord, PullRequestRepository,
-    SyncWriter, WorkflowRunRecord,
+    RepoSyncStatusRepository, SyncWriter, WorkflowRunRecord,
 };
 use crate::domain::scope::{CollectionMode, ScopeConfig};
 
@@ -225,6 +225,53 @@ impl RunState {
     }
 }
 
+/// The credential a sync names, bound to the repository once Discovery has
+/// read it with that credential (gears-rust#5970).
+#[domain_model]
+pub struct CredentialBinding {
+    pub repo_sync_status: Arc<dyn RepoSyncStatusRepository>,
+    /// The scope the run-status row is written in.
+    pub scope: AccessScope,
+    /// The credential-store key the repository is bound to.
+    pub key: String,
+}
+
+impl CredentialBinding {
+    /// Bind `repo_full_name` to the credential and clear it as the
+    /// candidate. A candidate another sync bound or replaced meanwhile is
+    /// left as it is (gears-rust#6210).
+    ///
+    /// # Errors
+    /// As the run-status table answers, and `Internal` when it holds no row
+    /// for the repository: the sync was claimed with one, so a missing row
+    /// is a bug or a concurrent delete, and the run must not go on as if the
+    /// repository were bound.
+    pub async fn write(&self, repo_full_name: &str) -> Result<(), DomainError> {
+        let bound = self
+            .repo_sync_status
+            .save_credential_key(&self.scope, repo_full_name, &self.key)
+            .await?;
+        if bound {
+            return Ok(());
+        }
+        if self
+            .repo_sync_status
+            .find(&self.scope, repo_full_name)
+            .await?
+            .is_none()
+        {
+            return Err(DomainError::internal(format!(
+                "no run status for {repo_full_name} to bind its credential to"
+            )));
+        }
+        tracing::info!(
+            repository = repo_full_name,
+            "another sync bound or replaced this credential meanwhile; leaving it as it is"
+        );
+        Ok(())
+    }
+}
+
 /// The worker behind every task of one repository sync.
 #[domain_model]
 pub struct MirrorWorker {
@@ -235,6 +282,7 @@ pub struct MirrorWorker {
     pull_requests: Arc<dyn PullRequestRepository>,
     run: Arc<RunState>,
     configured_scope: ScopeConfig,
+    binding: Option<CredentialBinding>,
 }
 
 impl MirrorWorker {
@@ -256,7 +304,18 @@ impl MirrorWorker {
             pull_requests,
             run,
             configured_scope,
+            binding: None,
         }
+    }
+
+    /// Bind the repository to the sync's named credential as soon as
+    /// Discovery has read it, before any later phase runs: a run that stops
+    /// partway leaves the repository bound, so its resume reads with the
+    /// same credential.
+    #[must_use]
+    pub fn with_credential_binding(mut self, binding: Option<CredentialBinding>) -> Self {
+        self.binding = binding;
+        self
     }
 
     fn moves_watermarks(&self) -> bool {
@@ -371,6 +430,13 @@ impl MirrorWorker {
             DomainError::internal("the repository was discovered twice in one sync")
         })?;
         run.tally(|s| s.repository.clone_from(&stored.full_name));
+        // A failed write fails Discovery and so the sync: a repository read
+        // with a tenant credential must not be left to a read without a token.
+        if let Some(binding) = &self.binding {
+            binding
+                .write(&format!("{}/{}", run.owner, run.name))
+                .await?;
+        }
 
         let objects = run.options.scope.objects;
         let seeds = [
@@ -909,12 +975,14 @@ impl MirrorWorker {
             .await?;
 
         let (runs, deployments) = (count(&listing.workflow_runs), count(&listing.deployments));
+        let artifacts = count(&listing.artifacts);
         self.writer
             .write_actions_listing(&run.scope, run.tenant_id, listing)
             .await?;
         run.tally(|s| {
             s.workflow_runs_synced += runs;
             s.deployments_synced += deployments;
+            s.artifacts_synced += artifacts;
         });
         Ok(())
     }

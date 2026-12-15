@@ -83,6 +83,10 @@ application gears run out-of-process. The architecture is built on four pillars:
 | `cpt-cf-adr-rest-first-oop`         | REST as primary OoP protocol; each gear runs its own HTTP server                                     |
 | `cpt-cf-adr-gateway-abstraction`    | GatewayProvider trait abstracts built-in and external gateways                                         |
 | `cpt-cf-adr-instance-addressable-discovery` | Target a specific gear instance (role/shard) via additive directory metadata + targeted resolve; RR stays the default |
+| `cpt-cf-adr-eventual-readiness`     | Runtime-managed self-registration and probes; dependencies gate `/readyz` instead of blocking startup   |
+| `cpt-cf-adr-edge-architecture`      | Two named edge modes (embedded api-gateway, external gateway) with a vendor-independent internal contract |
+| `cpt-cf-adr-optional-service-discovery` | Directory registration optional at runtime; static `clients.consumes.<dep>.endpoint` as the fallback. The static endpoint override already works; the `discovery: none` mode and optional registration are not implemented yet |
+| `cpt-cf-adr-directory-persistence-and-replication` | Instance leases and drain reporting (built); shared storage backends and replicated Flight Control (not built) |
 
 ### 1.3 Architecture Layers
 
@@ -232,7 +236,7 @@ token). `encode_bin` / `decode_bin` (which exclude `bearer_token`) remain in use
 | DeploymentProfile        | Enum: `Embedded`, `SelfHosted`, `K8sNative`. Determines bootstrap behavior.                      |
 | OopWorkerConfig          | Configuration for an OoP gear: gear list, listen address, DirectoryService endpoint, profile. |
 | ServiceEndpoint          | Extended with `rest_url` field. Represents a discovered gear's HTTP endpoint.                   |
-| RegisterInstanceInfo     | Extended with `rest_endpoint` and `openapi_spec` fields for REST service registration.            |
+| RegisterInstanceInfo     | Extended with `rest_endpoint` and `openapi_spec_hash` fields for REST service registration.        |
 | GatewayRouteRegistration | Struct carrying gear name, OpenAPI spec, and target endpoint for gateway registration.          |
 | SecurityContextHeaders   | Helper for single-header tenant-plane propagation (`Authorization: Bearer <jwt>`), re-validated per hop (cpt-cf-adr-two-plane-auth). |
 
@@ -274,14 +278,13 @@ standalone HTTP-serving process.
 
 ##### Current state
 
-The existing implementation (`libs/toolkit/src/bootstrap/oop.rs`, `OopRunOptions` / `run_oop_with_options`) already
-handles:
+The implementation (`libs/toolkit/src/bootstrap/oop.rs`, `OopRunOptions` / `run_oop_with_options` /
+`run_oop_serving`) handles:
 
 - Configuration loading and merging (master-rendered config via `TOOLKIT_MODULE_CONFIG` env var, merged with local config
   field-by-field for DB, key-by-key for logging).
 - Logging initialization with OpenTelemetry support (tracing config from master).
-- gRPC connection to DirectoryService (via `DirectoryGrpcClient::connect`).
-- Heartbeat loop using a child `CancellationToken`.
+- A lazily connecting gRPC client to DirectoryService (`DirectoryGrpcClient::connect_lazy`).
 - Gear lifecycle execution via `run(RunOptions { ... })`.
 - Graceful shutdown driven by a root `CancellationToken` hooked to OS signals.
 
@@ -289,20 +292,17 @@ The host side (`libs/toolkit/src/runtime/host_runtime.rs`, `run_oop_spawn_phase`
 `OopBackend.spawn(OopSpawnConfig)` after grpc-hub is ready, passing `TOOLKIT_DIRECTORY_ENDPOINT` and
 `TOOLKIT_MODULE_CONFIG` env vars.
 
-What is **missing** and needs to be added:
-
-- Starting an Axum HTTP server from the gear's OperationBuilder routes.
-- Framework-managed `/healthz` (liveness), `/readyz` (readiness), and `/health` (diagnostics) probe endpoints.
-- Background self-registration with Flight Control (DirectoryService) — retry with exponential backoff, re-register on
-  connection loss.
-- Background dependency resolution — poll DirectoryService for each `deps` entry, wire REST clients into ClientHub as
-  they become available, gate readiness on all critical deps resolved.
-- Registering REST endpoint and OpenAPI spec with DirectoryService (currently only `grpc_services` are registered via
-  `RegisterInstanceInfo`).
-- SecurityContext reconstruction middleware on the HTTP server.
-- Deregistration from DirectoryService on shutdown (the doc comment says it happens, but the code does not call
-  `deregister_instance` after `run()` returns).
-- GatewayProvider integration (register/deregister public routes).
+Implemented in: the Axum server and the `/healthz` / `/readyz` / `/health` probes (`libs/toolkit/src/runtime/oop_serve.rs`,
+`readiness.rs`); self-registration of the REST endpoint and OpenAPI hash with backoff, lease renewal, drain reporting and
+deregistration on shutdown (`oop_registration.rs`, `presence_manager.rs`); dependency wiring with readiness gating (the
+proxy-wiring phase, `host_runtime.rs`); tenant-plane `security_context_middleware` (`libs/toolkit-http-middleware/src/auth.rs`).
+The bootstrap leaves the tenant `BearerAuthenticator` unset (`build_oop_serve_options` in `libs/toolkit/src/bootstrap/oop.rs`):
+the binary must supply one, or link a gear that registers a `DynBearerAuthenticator` in the `ClientHub` during `init` (the
+`authn-resolver` gear does). An AuthN Resolver running in another process does not install the middleware. Without an
+authenticator, and with the default `oop_http.auth_disabled: false`, a gear that declares tenant routes refuses to start
+(`check_route_auth`, `libs/toolkit/src/runtime/oop_serve.rs`).
+Public routes reach the edge through the directory, not through the bootstrap: the api-gateway polls `ListAllInstances`
+and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
 
 ##### Responsibility scope
 
@@ -364,16 +364,19 @@ What is **missing** and needs to be added:
     - When all critical deps resolved: set readiness = true.
     - In Profile 1: no-op (topo-sort guarantees deps are already in-process).
 - Register the gear's REST endpoint and OpenAPI spec with DirectoryService.
-- **Initialize `InternalCredential`** from configuration (bootstrap token from env, SA token from projected volume) and
-  attach to all system-level outgoing calls automatically.
+- **Build the outbound platform-plane credential** from `oop_http.internal_auth` (a shared secret, or the projected SA
+  token at `present.token_path`) and attach it to all system-level outgoing calls automatically.
 - **Install `InternalAuthMiddleware`** (platform plane) to validate incoming system calls — SA token in the first
   phase; sets `PeerAuthenticated` for workload policy (cpt-cf-adr-platform-plane-auth).
 - Attach `security_context_middleware` (tenant plane) that delegates forwarded-JWT validation to the AuthN Resolver and reconstructs
   `SecurityContext` from the resolver result; it does not perform validation itself.
-- Maintain DirectoryService presence via a **single** background task (`oop_registration::presence_loop`) that owns
-  registration, periodic heartbeats, and idempotent self-heal re-registration — one writer per instance record, so
-  heartbeat and re-registration can never race to conflicting liveness state.
-- Deregister from DirectoryService on graceful shutdown.
+- Maintain DirectoryService presence via a per-process **`PresenceManager`** (`runtime::presence_manager`, ADR-0011)
+  that owns **lease renewal** for every record the process registered, whoever wrote it (the OoP presence writer,
+  grpc-hub's registrar, `RestAdvertiser`, event-broker roles). Each record carries a *lease* (renewed on register and
+  every heartbeat, at `lease_ttl/3`) and a *reported state* (`Starting`/`Serving`/`Draining`) from the process
+  readiness signal; the directory derives the observable `InstanceState` from both at read time. A heartbeat for an
+  unknown instance returns `NOT_FOUND`, so the writer re-registers within one heartbeat.
+- Deregister from DirectoryService on graceful shutdown (owned by the `PresenceManager`, after the drain window).
 - The OoP gear does **not** call `GatewayProvider` itself; edge registration is directory-driven. The built-in edge
   discovers instances via `ListAllInstances` and invokes `GatewayProvider::register_routes()` on their behalf. (An
   external-provider adapter may instead call `GatewayProvider` directly to register/deregister public routes.)
@@ -385,7 +388,9 @@ mirrors `HostRuntime`'s in-process behavior (`libs/toolkit/src/runtime/host_runt
 extended for the cross-process case:
 
 1. **Readiness flip** — set `/readyz` to `503` immediately so kubernetes / gateway upstream pulls the instance out of
-   the load-balancer pool. Do NOT close the HTTP listener yet — in-flight requests must finish.
+   the load-balancer pool. Do NOT close the HTTP listener yet — in-flight requests must finish. The `PresenceManager`
+   reports `Draining` immediately and keeps renewing through the drain, so the directory and edge see `Draining`
+   rather than a record that vanishes at deregister.
 2. **Stop accepting new work** — refuse new requests with `503 Service Unavailable + Retry-After`. Background tasks
    (queue consumers, schedulers) stop pulling new work but keep processing what they hold.
 3. **Drain in-flight requests** — wait up to `drain_timeout` (config, default 30s) for active handlers to complete.
@@ -398,8 +403,9 @@ extended for the cross-process case:
    process this is the in-process `HostRuntime` topo order; across processes it relies on (4) — the orchestrator /
    k8s preStop hook is responsible for ordering pod termination via dependency-aware shutdown, NOT via simultaneous
    `SIGTERM` blasts.
-6. **Stop runtime services** — the presence task (heartbeat + registration/self-heal, stopped when the root token is
-   cancelled) and the internal-auth refresh task.
+6. **Stop runtime services** — the internal-auth refresh task. (The `PresenceManager`'s renewal loop runs on its own
+   token so step 1's `Draining` stays visible for the whole drain; `OopHttpServer::join` quiesces that loop *immediately
+   before* the step-4 deregistration, not after, so an in-flight renewal cannot re-register a record once it is removed.)
 7. **Close HTTP listener and exit.**
 
 In Profile 1 (in-process), steps 1-3 are no-ops (no LB to flip); the reverse-topo STOP loop in `HostRuntime` handles
@@ -433,27 +439,18 @@ endpoints, and callers need to resolve them.
 
 ##### Current state
 
-The existing `DirectoryClient` trait (`libs/system-sdks/sdks/directory/src/api.rs`) defines:
-
-- `resolve_grpc_service(service_name) -> Result<ServiceEndpoint>` — gRPC only
-- `register_instance(RegisterInstanceInfo) -> Result<()>` — registration
-- `deregister_instance(gear, instance_id) -> Result<()>` — deregistration
-- `send_heartbeat(gear, instance_id) -> Result<()>` — health
-
-`RegisterInstanceInfo` currently has:
-
-- `gear: String`, `instance_id: String`, `version: Option<String>`
-- `grpc_services: Vec<(String, ServiceEndpoint)>` — **gRPC services only, no REST**
-
-`ServiceEndpoint` has `uri: String` with constructors for `http()`, `https()`, `uds()`.
+Implemented in: `DirectoryClient::resolve_rest_service` and `RegisterInstanceInfo::rest_endpoint` / `openapi_spec_hash`
+(`libs/system-sdks/sdks/directory/src/api.rs`), served by `LocalDirectoryClient` (`gears/system/service-discovery/src/local_directory_client.rs`) and
+the gRPC client (`libs/system-sdks/sdks/directory/src/grpc/client.rs`).
 
 ##### Responsibility scope
 
 - Extend `RegisterInstanceInfo` with `rest_endpoint: Option<ServiceEndpoint>` (the gear's HTTP base URL) and
-  `openapi_spec: Option<String>` (the gear's OpenAPI JSON).
+  `openapi_spec_hash: Option<String>` (the lowercase-hex SHA-256 of the gear's OpenAPI document).
 - Add `resolve_rest_service(gear_name) -> Result<ServiceEndpoint>` to the `DirectoryClient` trait for REST URL
   resolution.
-- Store and serve per-gear OpenAPI specs for aggregation by api-gateway.
+- Store only the per-gear OpenAPI document hash; the edge fetches the document from each instance's
+  `/.well-known/openapi.json` and verifies it against the hash (ADR-0011).
 
 ##### Responsibility boundaries
 
@@ -487,8 +484,8 @@ The existing `api-gateway` gear (`gears/system/api-gateway/src/gear.rs`) impleme
 - The `OperationSpec` already has `exposed: bool` which can drive which routes are registered in the gateway for
   external access.
 
-**No reverse-proxy capability exists.** All routes are served directly from the shared in-process router. For OoP
-gears, the gateway needs to reverse-proxy requests to remote OoP gears.
+Reverse proxy implemented in: `gears/system/api-gateway/src/proxy.rs` (directory-driven route sync) and
+`libs/toolkit-gateway` (`GatewayProvider`, `ToolKitGatewayProvider`, `ProxyRegistry`, `Forwarder` in `forward.rs`).
 
 ##### Responsibility scope
 
@@ -547,7 +544,7 @@ gears, the gateway needs to reverse-proxy requests to remote OoP gears.
 
 - `cpt-cf-component-oop-bootstrap` — self-registers REST endpoint + OpenAPI spec with `DirectoryService` (the
   built-in edge then drives `register_routes` / `deregister_routes` from that; external adapters may call them directly)
-- `cpt-cf-component-directory-rest` — enumerates gear endpoints (`ListAllInstances`) for edge discovery; the OpenAPI document is fetched per gear via `GetOpenApiSpec`
+- `cpt-cf-component-directory-rest` — enumerates gear endpoints (`ListAllInstances`) for edge discovery; the OpenAPI document is fetched by the edge from each instance's `/.well-known/openapi.json` and verified against `openapi_spec_hash` (ADR-0011)
 
 #### REST Client Codegen
 
@@ -691,10 +688,9 @@ rebuilds the full context (including the bearer token) from it.
   metadata using the key `"x-secctx-bin"`. This works because gRPC binary metadata (keys ending in `-bin`) carries raw
   bytes.
 - For HTTP, raw binary cannot be used in headers — base64 encoding is required.
-- `toolkit-http` (`libs/toolkit-http/src/security.rs`) currently contains only `ERROR_BODY_PREVIEW_LIMIT` — no
-  SecurityContext propagation helpers.
-- The `api-gateway` auth middleware (`authn_middleware`) validates the JWT and inserts SecurityContext into Axum
-  extensions, but does NOT propagate SecurityContext or the original token to downstream calls.
+- Implemented in: `attach_bearer_http` and `attach_internal_token_http` (`libs/toolkit-http/src/security.rs`);
+  `security_context_middleware` (`libs/toolkit-http-middleware/src/auth.rs`); the edge forwards the original
+  `Authorization` header as-is (`libs/toolkit-gateway/src/forward.rs`).
 
 ##### Responsibility scope
 
@@ -732,27 +728,47 @@ contract it carries is defined by the two-plane model ([cpt-cf-adr-two-plane-aut
 
 ##### Current state
 
-No internal authentication exists. The OoP bootstrap connects to DirectoryService via gRPC without any credential. In
-Profile 1 (Embedded), this is not a problem (same process). In Profiles 2 and 3, it is an open attack surface.
+Two credential providers are implemented, selected by `internal_auth` configuration
+(`toolkit_security::InternalAuthConfig`): `shared_secret` (one pre-shared token; dev and single-node) and `kube`
+(projected SA tokens, Profile 3). The Profile 2 bootstrap token minted by Flight Control and mTLS are not implemented
+yet. Profile 1 (Embedded) needs no credential (same process).
 
 ##### Design
 
-The component provides a profile-specific credential abstraction:
+Every participant configures the platform plane through one `internal_auth` block (`InternalAuthConfig`): OoP gears
+under `oop_http.internal_auth`, grpc-hub and api-gateway under their own `internal_auth`.
 
-```rust
-pub enum InternalCredential {
-    /// Profile 1: no auth needed (in-process)
-    None,
-    /// Profile 2 single-node: ephemeral random token from Flight Control
-    BootstrapToken(SecretString),
-    /// Profile 3: k8s ServiceAccount JWT (auto-mounted, auto-rotated)
-    KubeServiceAccountToken { token_path: PathBuf, audience: String },
-    /// Profile 2 multi-node (P2): mTLS client certificate
-    MtlsIdentity { cert: PathBuf, key: PathBuf, ca: PathBuf },
-}
+```yaml
+internal_auth:
+  provider: kube
+  verify:                         # inbound: validate callers' projected SA tokens via TokenReview
+    audiences: [toolkit-internal]
+  present:                        # outbound: the projected SA token this participant attaches
+    token_path: /var/run/secrets/tokens/toolkit-internal/token
+# Dev / single-node alternative, symmetric (accepted inbound, attached outbound):
+#   provider: shared_secret
+#   secret: <token>
 ```
 
-**Profile 2 (single-node)** — Bootstrap Token:
+The two kube blocks are independent, and each participant requires only the one it uses: grpc-hub validates only
+(`verify`); OoP gears register with DirectoryService and validate their own routes (both); the host process and
+`publish-gts` only send (`present`); api-gateway always validates (`verify`) and also sends when its reverse proxy is
+enabled (`present`). A participant missing a block it needs fails startup rather than running that direction
+unauthenticated.
+
+- **Outbound** — `toolkit_contract::runtime::platform_credential::build_internal_token_provider` maps the config to a
+  transport-agnostic `InternalTokenProvider`. Generated clients attach it through
+  `InternalTokenProvider::resolve_for_attach`; hand-written tonic clients (the DirectoryService client, cluster-sdk) wrap
+  it with `internal_auth_interceptor`. A projected token is re-read on rotation by a refresh task bound to the caller's
+  cancellation token.
+- **Inbound** — `toolkit_security::build_inbound_authenticator` builds the validator: the shared secret directly, or a
+  TokenReview validator via `toolkit_k8s_auth::kube_authenticator_builder` (cached, configurable TTL). It is installed
+  as `internal_auth_middleware` (HTTP) or `InternalAuthGrpcLayer` (gRPC).
+
+`toolkit_security::InternalCredential` (`None` / `BootstrapToken` / `KubeServiceAccountToken` / `MtlsIdentity`) is
+unused: the configuration above selects the credential.
+
+**Profile 2 (single-node, planned)** — Bootstrap Token (until then, single-node deployments use `shared_secret`):
 
 1. Flight Control generates a cryptographically random 256-bit token at startup (in-memory only).
 2. Passes it to spawned workers via `TOOLKIT_INTERNAL_TOKEN` env var.
@@ -763,10 +779,10 @@ pub enum InternalCredential {
 **Profile 3 (K8s)** — ServiceAccount Tokens:
 
 1. Each gear pod has a projected SA token with audience `toolkit-internal` (auto-mounted by kubelet).
-2. Gear reads the token from the projected volume at startup and on rotation.
+2. Gear reads the token from `present.token_path` at startup (failing startup if it cannot) and re-reads it on rotation.
 3. Attaches it to system calls as `X-ToolKit-Internal-Token: <sa-token>` (never `Authorization`, to avoid colliding
    with the tenant-plane user JWT).
-4. Flight Control validates via k8s TokenReview API (cached, configurable TTL).
+4. Flight Control validates via k8s TokenReview API against `verify.audiences` (cached, configurable TTL).
 5. Response includes gear identity: `{namespace, serviceAccountName, podName}`.
 
 **One plane per request** (per [cpt-cf-adr-two-plane-auth](ADR/0008-cpt-cf-adr-two-plane-auth.md)): a request carries either the tenant
@@ -864,11 +880,13 @@ belong on the tenant plane — they are *not* candidates for `PlatformSecurityCo
 
 ##### Responsibility scope
 
-- Define the `InternalCredential` enum and `attach_internal_auth` / `validate_internal_auth` helpers.
+- Own `InternalAuthConfig` and its two builders: `build_internal_token_provider` (outbound) and
+  `build_inbound_authenticator` (inbound).
 - Profile 2: Flight Control generates a bootstrap token, passes it to spawned workers via env, and validates it at its `service-discovery` DirectoryService.
-- Profile 3: read projected SA token, attach to calls, validate via TokenReview at Flight Control's `service-discovery`.
-- Provide `InternalAuthMiddleware` for both gRPC (tonic interceptor) and HTTP (Axum middleware) that validates incoming
-  system calls.
+- Profile 3: read the projected SA token at `present.token_path`, attach it to calls, validate via TokenReview against
+  `verify.audiences` at Flight Control's `service-discovery`.
+- Provide `InternalAuthMiddleware` for both gRPC (`InternalAuthGrpcLayer`, a Tower layer, since validation is async)
+  and HTTP (`internal_auth_middleware`, Axum) that validates incoming system calls.
 - All logic lives in ToolKit runtime — gear developers do not interact with internal auth.
 
 ##### Responsibility boundaries
@@ -879,7 +897,8 @@ belong on the tenant plane — they are *not* candidates for `PlatformSecurityCo
 
 ##### Related components (by ID)
 
-- `cpt-cf-component-oop-bootstrap` — initializes `InternalCredential` at startup, attaches to all system calls
+- `cpt-cf-component-oop-bootstrap` — builds the outbound credential and inbound validator from
+  `oop_http.internal_auth` at startup, attaches the credential to all system calls
 - `cpt-cf-component-secctx-http` — coexists on the same requests (different headers, different purpose)
 - `cpt-cf-component-k8s-packaging` — Helm charts configure SA token projection and `TOOLKIT_INTERNAL_TOKEN` env
 
@@ -1003,10 +1022,11 @@ Key design decisions:
 
 | Method               | Request                           | Response                            | Description                                  |
 |----------------------|-----------------------------------|-------------------------------------|----------------------------------------------|
-| `RegisterInstance`   | `RegisterInstanceInfo` (extended) | `RegisterResult`                    | Register gear with REST endpoint + OpenAPI |
+| `RegisterInstance`   | `RegisterInstanceInfo` (extended) | `RegisterResult`                    | Register gear with REST endpoint + `openapi_spec_hash` |
 | `ResolveRestService` | `ResolveRequest { gear_name }`  | `ServiceEndpoint` (with `rest_url`) | Resolve a gear's REST base URL             |
-| `GetOpenApiSpec`     | `SpecRequest { gear_name }`     | `SpecResponse { openapi_json }`     | Retrieve a gear's OpenAPI spec             |
-| `ListAllInstances`   | `ListAllInstancesRequest {}`      | `ListAllInstancesResponse { instances[] }` | Enumerate every registered instance (stable `instance_id` + gear + REST endpoint) for edge discovery — a spec-less snapshot; the OpenAPI document is fetched per gear via `GetOpenApiSpec` |
+| `ListAllInstances`   | `ListAllInstancesRequest {}`      | `ListAllInstancesResponse { instances[] }` | Enumerate every registered instance (stable `instance_id` + gear + REST endpoint + `openapi_spec_hash`) for edge discovery — a spec-less snapshot; the OpenAPI document is fetched from the instance's `/.well-known/openapi.json` |
+
+`GetOpenApiSpec` and `RegisterInstanceRequest.openapi_spec` were removed (ADR-0011): the directory never stores OpenAPI documents, only the `openapi_spec_hash`.
 
 #### GatewayProvider Trait
 
@@ -1061,11 +1081,13 @@ and no bespoke gateway admin API is needed. Notes:
   selection reduces to that one VIP.
 - **Gated + disabled by default** (`gateway_proxy.enabled`), so the Profile 1 in-process monolith is unaffected.
 - **Spec-less discovery snapshot**: `ListAllInstances` returns only instance identity (stable `instance_id` + gear) +
-  REST endpoint, not the full
-  OpenAPI document, so the poll response stays small and bounded regardless of gear count or spec size. Within a single
-  poll the edge fetches a gear's document at most once via `GetOpenApiSpec` (cached for the pass and reused across that
-  gear's instances); each poll reconciles the full snapshot, so a spec change is picked up on the next poll after the
-  gear re-publishes.
+  REST endpoint + the `openapi_spec_hash`, not the full OpenAPI document, so the poll response stays small and bounded
+  regardless of gear count or spec size. When the edge sees a hash it has not cached, it fetches the document directly
+  from the instance's `/.well-known/openapi.json`, verifies the fetched document's SHA-256 against the advertised hash,
+  and caches it by hash (so an unchanged hash is never re-fetched and co-located instances sharing a hash share one
+  copy). Cached documents no instance advertises anymore are dropped. On a hash mismatch — a Service VIP answering from
+  a pod with a different document mid-rollout — the edge keeps the gear's previous routes and retries on the next poll.
+  The edge no longer calls `GetOpenApiSpec` (ADR-0011).
 
 ### 3.4 Internal Dependencies
 
@@ -1185,7 +1207,7 @@ sequenceDiagram
 
     par Background: self-registration (retry with backoff)
         loop Until registered
-            Worker->>Dir: RegisterInstance(name, instance_id, rest_endpoint, openapi_spec)
+            Worker->>Dir: RegisterInstance(name, instance_id, rest_endpoint, openapi_spec_hash)
             alt Flight Control not yet available
                 Dir-->>Worker: connection refused
                 Worker->>Worker: backoff, retry
@@ -1214,9 +1236,12 @@ sequenceDiagram
     Note over Edge: Directory-sync (every sync_interval)
     loop Periodic
         Edge->>Dir: ListAllInstances()
-        Dir-->>Edge: instances[] (instance_id, gear, rest_endpoint) — spec-less snapshot
-        Edge->>Dir: GetOpenApiSpec(gear) [once per gear per poll, deduped across a gear's instances]
-        Dir-->>Edge: openapi_spec
+        Dir-->>Edge: instances[] (instance_id, gear, rest_endpoint, openapi_spec_hash) — spec-less snapshot
+        opt Hash not in the edge's by-hash cache
+            Edge->>Worker: GET {rest_endpoint}/.well-known/openapi.json
+            Worker-->>Edge: openapi document
+            Edge->>Edge: verify SHA-256 == openapi_spec_hash; on mismatch keep old routes and retry next poll; else cache by hash
+        end
         Edge->>Edge: register_routes(gear, instance_id) / prune by instance_id on ProxyRegistry
     end
 
@@ -1293,6 +1318,9 @@ deployment ordering — all pods can be scheduled simultaneously.
 
 **Actors**: `cpt-cf-actor-oop-worker`
 
+> **Planned (P2), not implemented:** `RemoteAuthNPluginClient` and the `#[toolkit::plugin]` macro do not exist yet;
+> plugins are resolved in-process only.
+
 ```mermaid
 sequenceDiagram
     participant Host as Plugin Host Gear<br/>(authn-resolver)
@@ -1314,14 +1342,15 @@ sequenceDiagram
 ```
 
 **Description**: The plugin host gear discovers plugins via types-registry (GTS). For OoP plugins, the GTS instance
-record contains an `endpoint` field. The bootstrap wires a generated remote client (`RemoteAuthNPluginClient`) into
-ClientHub scoped by GTS instance ID. At runtime, `try_get_scoped` returns the remote client, which is indistinguishable
+record contains an `endpoint` field. The bootstrap wires a generated remote client (`RemoteAuthNPluginClient`, planned)
+into ClientHub scoped by GTS instance ID. At runtime, `try_get_scoped` returns the remote client, which is indistinguishable
 from an in-process implementation — the host gear code is unchanged.
 
 ### 3.7 Database schemas & tables
 
 No new database tables. Flight Control's `service-discovery` uses DirectoryService (gRPC, in-memory registry) for
-service discovery state. Persistent state (if needed for multi-host P2) will be addressed in a future ADR.
+service discovery state. Persistence and replication are decided in
+[ADR-0011](ADR/0011-cpt-cf-adr-directory-persistence-and-replication.md) (shared backends not built yet).
 
 ### 3.8 Deployment Topology
 
@@ -1371,10 +1400,29 @@ service discovery state. Persistent state (if needed for multi-host P2) will be 
 └────────────┘  └────────────┘
 ```
 
-- Flight Control runs system gears and optionally some application gears.
+- Flight Control runs selected core gears: gears in the system gear group and its application AuthN resolver/plugin. Core gears are all gears under `gears/system/`; only the `system` capability selects the early startup group.
 - OoP gears are separate processes on the same host (UDS) or remote hosts (TCP, P2: mTLS).
 - api-gateway reverse-proxies public OoP routes via `ToolKitGatewayProvider`.
 - DirectoryService tracks all gear endpoints.
+
+**Child restart.** The local process backend (`libs/toolkit/src/backends/local.rs`) supervises each child it
+spawns, as Kubernetes does for pods in Profile 3:
+
+- It assigns the instance id and passes it in `TOOLKIT_INSTANCE_ID`; the child registers under it.
+- Any exit it did not request (exit code 0 included) is a crash. The host then deregisters every directory record
+  of that id at once, instead of leaving them until the lease expires, and the backend restarts the child under the
+  same id after an exponential backoff.
+- A stop requested by the backend, or host shutdown, is neither restarted nor reported as a failure, and does not
+  wait for the directory call. A failed `wait` on the child is not a crash: the child is killed before any report or
+  restart, so two processes never share one id.
+- Once `max_restarts` restarts fall within `window_secs` (failed respawns count), the child is given up: it stays
+  down and an error is logged. Flight Control stays in rotation but reports itself degraded (ADR-0005): `/readyz`
+  stays `200`, the `readiness` check on `/health` is `degraded` with code `oop_child_failed` and names the gear, and
+  its directory presence stays `Serving`. This lasts until Flight Control restarts.
+- The schedule is set per gear in `runtime.execution.restart`. Defaults: 5 restarts per 60 s (at most 1000),
+  backoff from 500 ms doubling to 30 s. The window must exceed the summed backoff of `max_restarts` restarts, or a
+  crash loop would never be given up; configuration that breaks this is refused. `max_restarts: 0` means no
+  restarts: the first unrequested exit gives the child up as above.
 
 #### Profile 3: K8s Native
 
@@ -1477,7 +1525,7 @@ conventions into reusable named templates.
 | Health probes      | `/healthz` (liveness), `/readyz` (readiness), `/health` (diagnostics) — provided by ToolKit runtime | `health.liveness.*`, `health.readiness.*`         |
 | Gear config      | `TOOLKIT_MODULE_CONFIG` from ConfigMap                                     | `gearConfig` (arbitrary map → JSON)             |
 | Directory endpoint | `TOOLKIT_DIRECTORY_ENDPOINT` env var                                       | `global.directoryEndpoint`                        |
-| Internal auth      | Projected SA token volume (audience: `toolkit-internal`) for Profile 3     | `internalAuth.audience`, `internalAuth.tokenPath` |
+| Internal auth      | Projected SA token volume (audience: `toolkit-internal`) for Profile 3; gear config points `internal_auth.present.token_path` at it | `saToken.enabled`, `saToken.audience`, `saToken.mountPath`, `saToken.fileName` |
 | Resources          | requests/limits block                                                     | `resources.requests.*`, `resources.limits.*`      |
 | Labels             | `app.kubernetes.io/*` standard labels                                     | Automatic from chart metadata                     |
 | Image pull secrets | Global pull secrets for private registries                                | `global.imagePullSecrets`                         |
@@ -1899,10 +1947,10 @@ Flight Control itself.** OoP gears register with Flight Control's directory and 
 
 | Component | Role | State | Notes |
 |-----------|------|-------|-------|
-| service-discovery (DirectoryService) | Service registration + discovery | No DB; in-memory registry. Gears re-register on heartbeat, so restart recovery is handled. | Serves gRPC via grpc-hub; its REST surface (co-hosted on api-gateway) enables k8s-native discovery. **One per installation** — see below. |
+| service-discovery (DirectoryService) | Service registration + discovery | No DB; in-memory, lease-based registry (ADR-0011). Each record carries a lease renewed by register/heartbeat and a reported state; the observable state is derived at read time and a `stateful` sweeper drops records past `ttl + grace`. A heartbeat for an unknown instance returns `NOT_FOUND`, so a worker re-registers within one heartbeat after a restart. `lease.ttl`/`lease.grace` default to 30s. | Serves gRPC via grpc-hub; its REST surface (co-hosted on api-gateway) enables k8s-native discovery. **One per installation** — see below. |
 | grpc-hub | gRPC transport for the directory + platform-plane RPCs | Stateless. | Hosts the DirectoryService gRPC endpoint. |
 | api-gateway | Edge + REST host: reverse-proxies exposed OoP routes and co-hosts the other control-plane gears' REST routes (directory, types-registry) on one HTTP server | No DB; in-memory route table populated from directory registrations. | Built-in edge in Profile 2 and Profile 3 Mode A; in Mode B an external gateway (Kong/Tyk) replaces the edge. |
-| types-registry | GTS catalogue | In-memory (link-time inventory + config seed + runtime registrations). Shared/DB persistence is a future optimization for multi-instance. | `post_init` graph validation must see a consistent view across distributed registrations. |
+| types-registry | GTS catalogue | Database-backed admission and reads; the legacy in-memory catalogue remains during migration. | System startup prepares registry seeds; application GTS publication waits for admission before application `init`. Legacy finalization runs after application `init`. |
 | authn-resolver | Edge JWT validation (bearer token → tenant `SecurityContext`) | No DB; JWKS cache only. | Stateless. Runs at the edge here and also embeds in each OoP pod for per-hop re-validation. |
 
 ##### One directory per installation

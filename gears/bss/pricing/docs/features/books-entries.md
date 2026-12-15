@@ -145,7 +145,7 @@ request must resolve its own evidence. Confirmation recovery preserves the origi
 - [ ] `p1` - **ID**: `cpt-cf-bss-pricing-algo-books-entries-book-and-key`
 
 1. [ ] - `p1` - Validate the currency against the currency table (an ISO 4217 code with a scale, or a configured non-ISO code, else 400 BOOK_CURRENCY_INVALID, D-529) and a nonempty validity interval; scope code uniqueness to tenant. - `inst-books-entries-book-and-key-1`
-2. [ ] - `p1` - Derive charge_kind from the current SKU; recurring accepts month/year, usage and one_time require null period; the model must be one the charge kind allows (D-386, D-427). - `inst-books-entries-book-and-key-2`
+2. [ ] - `p1` - Derive charge_kind from the current SKU; recurring accepts month/year, usage and one_time require null period; the model must be one the charge kind allows (D-386, D-427), and per_unit on a recurring or one-time SKU needs the SKU's unit (MODEL_NEEDS_SKU_UNIT, D-565). - `inst-books-entries-book-and-key-2`
 3. [ ] - `p1` - Enforce the book/SKU/kind/coalesced-period/model/policy-digest unique index and map races to a conflict. - `inst-books-entries-book-and-key-3`
 4. [ ] - `p1` - PATCH name/validity or permitted entry overrides conditionally; reject currency edits and dimension changes after valued prices exist. - `inst-books-entries-book-and-key-4`
 

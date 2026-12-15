@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use gts::{GtsId, GtsIdPattern, GtsInstanceId, GtsTypeId};
 use toolkit_security::SecurityContext;
 
 use crate::api::EventBrokerApi;
 use crate::error::EventBrokerError;
-use crate::models::EventType;
+use crate::models::{EventType, EventTypeQuery, TopicQuery};
 
 #[derive(Clone)]
 pub(crate) struct PreparedEventType {
@@ -39,19 +40,29 @@ impl PreparedEventType {
         let errors = self
             .validator
             .iter_errors(data)
-            .map(|err| err.to_string())
+            // `to_string()` and `masked()` can both quote instance values or keys.
+            .map(|err| format!("{} at {}", err.kind().keyword(), err.schema_path()))
             .collect::<Vec<_>>();
         if errors.is_empty() {
             Ok(())
         } else {
             Err(EventBrokerError::EventDataInvalid {
-                type_id: self.type_id.clone(),
+                event_type: self.type_id.clone(),
                 errors,
                 detail: "event payload failed schema validation".to_owned(),
             })
         }
     }
 }
+
+/// Maximum ids per `list_topics` call: the broker rejects a `$filter` over
+/// 8 KiB with `400 FILTER_TOO_LONG` (`MAX_FILTER_LEN` in
+/// `libs/toolkit/src/api/odata.rs`), and the filter is `id in ('a','b',...)`:
+/// 8 bytes for the wrapper, and per id the two quotes plus one separator comma
+/// over the id's encoded length. A validated GTS instance id is at most
+/// `GTS_ID_MAX_LENGTH` = 1024 bytes, so `(8192 - 8) / (1024 + 3) = 7` ids fit
+/// one filter.
+pub(crate) const IDS_PER_FILTER_CHUNK: usize = 7;
 
 pub(crate) struct ProducerSchemaCache {
     /// Topics confirmed to exist at the broker.
@@ -84,7 +95,7 @@ impl ProducerSchemaCache {
     ) -> Result<(), EventBrokerError> {
         self.prepare_topics(broker, ctx, topics).await?;
 
-        let event_types = broker.list_event_types(ctx).await?;
+        let event_types = list_all_event_types(broker, ctx).await?;
         let selected = event_types
             .into_iter()
             .filter(|event_type| {
@@ -96,7 +107,7 @@ impl ProducerSchemaCache {
 
         if selected.is_empty() {
             return Err(EventBrokerError::EventTypeUnknown {
-                type_id: patterns.join(","),
+                event_type: patterns.join(","),
                 detail: "declared producer event type patterns matched zero event types".to_owned(),
             });
         }
@@ -108,7 +119,7 @@ impl ProducerSchemaCache {
             let prepared = PreparedEventType::new(event_type)?;
             if !declared_topics.contains(&prepared.topic) {
                 return Err(EventBrokerError::TypeNotInDeclaredTopic {
-                    type_id: prepared.type_id,
+                    event_type: prepared.type_id,
                     expected_topic: topics.join(","),
                     detail: "resolved event type belongs to a topic not declared on producer"
                         .to_owned(),
@@ -130,11 +141,21 @@ impl ProducerSchemaCache {
     ) -> Result<(), EventBrokerError> {
         self.ensure_declared(patterns, type_id).await?;
         self.prepare_topics(broker, ctx, topics).await?;
-        let event_type = broker.get_event_type(ctx, type_id).await?;
+
+        let id = GtsTypeId::try_new(type_id)
+            .map_err(|_| EventBrokerError::unknown_event_type(type_id))?;
+        let page = broker
+            .list_event_types(ctx, EventTypeQuery::new().id(id))
+            .await?;
+        let event_type = page
+            .items
+            .into_iter()
+            .next()
+            .ok_or_else(|| EventBrokerError::unknown_event_type(type_id))?;
         let prepared = PreparedEventType::new(&event_type)?;
         if !topics.iter().any(|topic| topic == &prepared.topic) {
             return Err(EventBrokerError::TypeNotInDeclaredTopic {
-                type_id: type_id.to_owned(),
+                event_type: type_id.to_owned(),
                 expected_topic: topics.join(","),
                 detail: "event type belongs to a topic not declared on producer".to_owned(),
             });
@@ -165,7 +186,7 @@ impl ProducerSchemaCache {
             Ok(())
         } else {
             Err(EventBrokerError::EventTypeNotDeclared {
-                type_id: type_id.to_owned(),
+                event_type: type_id.to_owned(),
                 detail: "this event type does not match any declared event_type_patterns"
                     .to_owned(),
             })
@@ -204,7 +225,7 @@ impl ProducerSchemaCache {
             .get(type_id)
             .cloned()
             .ok_or_else(|| EventBrokerError::SchemaNotPrepared {
-                type_id: type_id.to_owned(),
+                event_type: type_id.to_owned(),
                 detail: "schema must be prepared before validating this event".to_owned(),
             })
     }
@@ -238,7 +259,32 @@ impl ProducerSchemaCache {
         }
 
         let declared = topics.iter().cloned().collect::<HashSet<_>>();
-        let remote = broker.list_topics(ctx).await?;
+        // A declared topic that is not a valid GTS instance id cannot be named
+        // in the broker's `id` filter; it stays uncached and fails the
+        // `TopicNotFound` check below.
+        let valid_ids: Vec<GtsInstanceId> = topics
+            .iter()
+            .filter_map(|topic| GtsInstanceId::try_new(topic).ok())
+            .collect();
+        let mut remote = Vec::new();
+        // One `list_topics` call per chunk of ids: a filter over every
+        // declared id can pass the broker's 8 KiB `$filter` budget only while
+        // the id count stays within `IDS_PER_FILTER_CHUNK`. Each chunk pages
+        // like the single query did, and the pages merge into one list.
+        for chunk in valid_ids.chunks(IDS_PER_FILTER_CHUNK) {
+            let mut query = TopicQuery::new();
+            for id in chunk {
+                query = query.id(id.clone());
+            }
+            loop {
+                let page = broker.list_topics(ctx, query.clone()).await?;
+                remote.extend(page.items);
+                let Some(next) = page.next_cursor else {
+                    break;
+                };
+                query = query.cursor(next);
+            }
+        }
         let mut cached = self.topics.write().await;
         for topic in remote {
             let id = topic.id.into_string();
@@ -258,10 +304,38 @@ impl ProducerSchemaCache {
     }
 }
 
-pub(crate) fn gts_pattern_matches(pattern: &str, type_id: &str) -> bool {
-    if let Some(prefix) = pattern.strip_suffix(".*") {
-        type_id.starts_with(prefix)
-    } else {
-        pattern == type_id
+/// Lists every event type the broker serves, one page at a time: the pattern
+/// match over them is client-side, so no filter can narrow the listing.
+async fn list_all_event_types(
+    broker: &Arc<dyn EventBrokerApi>,
+    ctx: &SecurityContext,
+) -> Result<Vec<EventType>, EventBrokerError> {
+    let mut event_types = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut query = EventTypeQuery::new();
+        if let Some(next) = cursor.clone() {
+            query = query.cursor(next);
+        }
+        let page = broker.list_event_types(ctx, query).await?;
+        cursor = page.next_cursor.clone();
+        event_types.extend(page.items);
+        if cursor.is_none() {
+            break;
+        }
     }
+    Ok(event_types)
 }
+
+/// Matches by the GTS library rule (derived-type coverage, trailing `*`), as
+/// the consumer does; an unparsable pattern matches nothing.
+pub(crate) fn gts_pattern_matches(pattern: &str, type_id: &str) -> bool {
+    let (Ok(pattern), Ok(id)) = (GtsIdPattern::try_new(pattern), GtsId::try_new(type_id)) else {
+        return false;
+    };
+    id.matches_pattern(&pattern)
+}
+
+#[cfg(test)]
+#[path = "schema_cache_tests.rs"]
+mod tests;

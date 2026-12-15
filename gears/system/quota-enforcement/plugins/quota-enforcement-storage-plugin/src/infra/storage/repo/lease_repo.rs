@@ -1,10 +1,11 @@
 //! `qe_leases`, `qe_lease_holds`, and `qe_lease_capacity_counters`.
 //!
 //! Lock rank (ADR-0002, extended to every row kind this plugin takes): Quota
-//! rows, then idempotency records, then lease rows, then capacity rows, then
-//! counter rows, then hold rows under their counter. Every function here says
-//! which rank it belongs to, because a caller that takes them out of order can
-//! deadlock against one that does not.
+//! rows, then idempotency records, then lease rows, then capacity rows (taken by
+//! acquisitions only), then counter rows (the waiting paths ascending by
+//! `(quota_id, period_id)`), then hold rows under their counter. Every function
+//! here says which rank it belongs to, because a caller that takes them out of
+//! order can deadlock against one that does not.
 //!
 //! Holds are immutable once written, apart from `returned_at`. That is what
 //! lets a settlement read them unlocked to learn the metric and the plan, and
@@ -48,10 +49,8 @@ pub struct NewLease<'a> {
     pub tenant_id: Uuid,
     /// The metric the hold is on.
     pub metric: &'a str,
-    /// The acquisition's idempotency subject key.
-    pub subject_key: &'a [u8],
-    /// The attribution the acquisition was authorized under.
-    pub attribution_hash: &'a [u8],
+    /// The attribution digest the acquisition was admitted under.
+    pub attribution_digest: &'a [u8],
     /// The acquisition's own idempotency key.
     pub idem_key: &'a str,
     /// What the caller reserved.
@@ -77,8 +76,7 @@ pub async fn insert_lease(
             token: ActiveValue::Set(lease.token),
             tenant_id: ActiveValue::Set(lease.tenant_id),
             metric: ActiveValue::Set(lease.metric.to_owned()),
-            subject_key: ActiveValue::Set(lease.subject_key.to_vec()),
-            attribution_hash: ActiveValue::Set(lease.attribution_hash.to_vec()),
+            attribution_digest: ActiveValue::Set(lease.attribution_digest.to_vec()),
             idem_key: ActiveValue::Set(lease.idem_key.to_owned()),
             state: ActiveValue::Set(STATE_ACTIVE.to_owned()),
             reserved_amount: ActiveValue::Set(lease.reserved_amount),
@@ -103,20 +101,18 @@ pub async fn insert_lease(
 pub async fn insert_hold(
     runner: &impl DBRunner,
     scope: &AccessScope,
-    token: Uuid,
-    tenant_id: Uuid,
-    quota_id: Uuid,
-    held_amount: i64,
-    period_id: Option<Uuid>,
+    hold: lease_hold::Model,
 ) -> Result<(), ScopeError> {
     secure_insert::<lease_hold::Entity>(
         lease_hold::ActiveModel {
-            lease_token: ActiveValue::Set(token),
-            quota_id: ActiveValue::Set(quota_id),
-            tenant_id: ActiveValue::Set(tenant_id),
-            held_amount: ActiveValue::Set(held_amount),
-            period_id: ActiveValue::Set(period_id),
-            returned_at: ActiveValue::Set(None),
+            lease_token: ActiveValue::Set(hold.lease_token),
+            quota_id: ActiveValue::Set(hold.quota_id),
+            tenant_id: ActiveValue::Set(hold.tenant_id),
+            held_amount: ActiveValue::Set(hold.held_amount),
+            period_id: ActiveValue::Set(hold.period_id),
+            chain: ActiveValue::Set(hold.chain),
+            position: ActiveValue::Set(hold.position),
+            returned_at: ActiveValue::Set(hold.returned_at),
         },
         scope,
         runner,
@@ -237,9 +233,10 @@ pub async fn mark_hold_returned(
 /// How many leases on `(tenant, metric)` are live at `now`: active, and not
 /// yet past their expiry.
 ///
-/// This is what admits an acquisition, rather than the maintained
-/// `active_count`, so an expired lease frees the cap the instant its TTL
-/// passes and without any sweep (I4, I7).
+/// This is what admits an acquisition, so an expired lease frees the cap the
+/// instant its TTL passes and without any sweep (I4, I7). On Postgres, Read
+/// Committed makes it see every lease an earlier holder of the capacity row
+/// committed; on SQLite the single writer does.
 ///
 /// # Errors
 ///
@@ -337,9 +334,55 @@ fn expired_tokens(scope: &AccessScope, now: OffsetDateTime) -> SelectStatement {
         .into_query()
 }
 
-/// Active leases holding `quota_id` that have not expired, locked in token
-/// order (rank 3). The deactivation cascade resolves exactly these; expired
-/// ones are already released (I4) and belong to the sweeper.
+/// Active leases holding `quota_id` that have not expired, in token order.
+/// The deactivation cascade resolves exactly these; expired ones are already
+/// released (I4) and belong to the sweeper.
+fn active_on_quota_query(
+    scope: &AccessScope,
+    quota_id: Uuid,
+    now: OffsetDateTime,
+) -> sea_orm::Select<lease::Entity> {
+    unsettled_on_quota_query(scope, quota_id).filter(lease::Column::ExpiryAt.gt(now))
+}
+
+/// The leases in state `active` with a hold on `quota_id` not yet returned,
+/// expired or not, in token order.
+fn unsettled_on_quota_query(scope: &AccessScope, quota_id: Uuid) -> sea_orm::Select<lease::Entity> {
+    // A subquery, not a bound token list: the unreturned holds have no upper bound.
+    let holders = lease_hold::Entity::find()
+        .filter(lease_hold::Column::QuotaId.eq(quota_id))
+        .filter(lease_hold::Column::ReturnedAt.is_null())
+        .secure()
+        .scope_with(scope)
+        .into_inner()
+        .select_only()
+        .column(lease_hold::Column::LeaseToken)
+        .into_query();
+    lease::Entity::find()
+        .filter(lease::Column::Token.in_subquery(holders))
+        .filter(lease::Column::State.eq(STATE_ACTIVE))
+        .order_by(lease::Column::Token, Order::Asc)
+}
+
+/// [`unsettled_on_quota_query`], read without a lock: what a caller must know
+/// before it takes rank 3.
+///
+/// # Errors
+///
+/// The scope or database error of the read.
+pub async fn unsettled_on_quota(
+    runner: &impl DBRunner,
+    scope: &AccessScope,
+    quota_id: Uuid,
+) -> Result<Vec<lease::Model>, ScopeError> {
+    unsettled_on_quota_query(scope, quota_id)
+        .secure()
+        .scope_with(scope)
+        .all(runner)
+        .await
+}
+
+/// The live leases holding `quota_id`, locked in token order (rank 3).
 ///
 /// # Errors
 ///
@@ -351,23 +394,11 @@ pub async fn active_on_quota_for_update(
     now: OffsetDateTime,
     wait: RowWait,
 ) -> Result<Vec<lease::Model>, ScopeError> {
-    // A subquery, not a bound token list: the unreturned holds have no upper bound.
-    let holders = lease_hold::Entity::find()
-        .filter(lease_hold::Column::QuotaId.eq(quota_id))
-        .filter(lease_hold::Column::ReturnedAt.is_null())
+    wait.apply(active_on_quota_query(scope, quota_id, now))
         .secure()
         .scope_with(scope)
-        .into_inner()
-        .select_only()
-        .column(lease_hold::Column::LeaseToken)
-        .into_query();
-    let query = lease::Entity::find()
-        .filter(lease::Column::Token.in_subquery(holders))
-        .filter(lease::Column::State.eq(STATE_ACTIVE))
-        .filter(lease::Column::ExpiryAt.gt(now))
-        .order_by(lease::Column::Token, Order::Asc);
-    let query = wait.apply(query);
-    query.secure().scope_with(scope).all(runner).await
+        .all(runner)
+        .await
 }
 
 /// Up to `batch_size` leases expired at or before `before`, locked (rank 3).
@@ -508,33 +539,6 @@ pub async fn lock_capacity_row(
     .scope_with(scope)
     .one(runner)
     .await
-}
-
-/// Move the diagnostic active-lease count by `delta`, flooring at zero.
-///
-/// # Errors
-///
-/// The scope or database error of the update.
-pub async fn bump_active_count(
-    runner: &impl DBRunner,
-    scope: &AccessScope,
-    tenant_id: Uuid,
-    metric: &str,
-    current: i32,
-    delta: i32,
-    now: OffsetDateTime,
-) -> Result<(), ScopeError> {
-    let next = current.saturating_add(delta).max(0);
-    lease_capacity_counter::Entity::update_many()
-        .col_expr(lease_capacity_counter::Column::ActiveCount, next.into())
-        .col_expr(lease_capacity_counter::Column::UpdatedAt, now.into())
-        .filter(lease_capacity_counter::Column::TenantId.eq(tenant_id))
-        .filter(lease_capacity_counter::Column::Metric.eq(metric))
-        .secure()
-        .scope_with(scope)
-        .exec(runner)
-        .await?;
-    Ok(())
 }
 
 /// Whether any live lease still holds capacity against `period_id`.

@@ -1,9 +1,19 @@
 """Shared helpers for OAGW E2E tests."""
+import os
 import re
 import uuid
 from typing import Optional
 
 import httpx
+
+from ..types_registry.helpers import (
+    PLATFORM_API,
+    RECEIPT,
+    get_entity,
+    gts_uuid,
+    submit_and_poll,
+    walk,
+)
 
 # ---------------------------------------------------------------------------
 # OAGW GTS type catalog — mirrors the Rust catalog in domain/type_catalog.rs
@@ -13,10 +23,15 @@ import httpx
 UPSTREAM_SCHEMA = "gts.cf.core.oagw.upstream.v1~"
 ROUTE_SCHEMA = "gts.cf.core.oagw.route.v1~"
 
-# The types-registry entities of the suite's sqlite profile (e2e.yaml).
-REGISTRY_UPSTREAM_ID = f"{UPSTREAM_SCHEMA}5e0a1900-0000-4000-8000-000000000001"
-REGISTRY_ROUTE_ID = f"{ROUTE_SCHEMA}5e0a1900-0000-4000-8000-000000000002"
-BARE_UUID_ROUTE_ID = f"{ROUTE_SCHEMA}5e0a1900-0000-4000-8000-000000000003"
+# The sqlite profile's post-startup registry instances (`registry_fixtures`),
+# and the OAGW resource IDs of the rows provisioned from them: a row's ID is
+# its instance's registry UUID.
+REGISTRY_UPSTREAM_GTS_ID = f"{UPSTREAM_SCHEMA}cf.e2e.oagw.registry_upstream.v1"
+REGISTRY_ROUTE_GTS_ID = f"{ROUTE_SCHEMA}cf.e2e.oagw.registry_route.v1"
+BARE_UUID_ROUTE_GTS_ID = f"{ROUTE_SCHEMA}cf.e2e.oagw.bare_uuid_route.v1"
+REGISTRY_UPSTREAM_ID = f"{UPSTREAM_SCHEMA}{gts_uuid(REGISTRY_UPSTREAM_GTS_ID)}"
+REGISTRY_ROUTE_ID = f"{ROUTE_SCHEMA}{gts_uuid(REGISTRY_ROUTE_GTS_ID)}"
+BARE_UUID_ROUTE_ID = f"{ROUTE_SCHEMA}{gts_uuid(BARE_UUID_ROUTE_GTS_ID)}"
 PROTOCOL_SCHEMA = "gts.cf.core.oagw.protocol.v1~"
 AUTH_PLUGIN_SCHEMA = "gts.cf.core.oagw.auth_plugin.v1~"
 GUARD_PLUGIN_SCHEMA = "gts.cf.core.oagw.guard_plugin.v1~"
@@ -27,13 +42,17 @@ PROXY_SCHEMA = "gts.cf.core.oagw.proxy.v1~"
 HTTP_PROTOCOL_ID = "gts.cf.core.oagw.protocol.v1~cf.core.oagw.http.v1"
 GRPC_PROTOCOL_ID = "gts.cf.core.oagw.protocol.v1~cf.core.oagw.grpc.v1"
 
-# Auth plugin instances (6)
+# Auth plugin instances (7)
 NOOP_AUTH_PLUGIN_ID = "gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.noop.v1"
 APIKEY_AUTH_PLUGIN_ID = "gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.apikey.v1"
 BASIC_AUTH_PLUGIN_ID = "gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.basic.v1"
 BEARER_AUTH_PLUGIN_ID = "gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.bearer.v1"
 OAUTH2_CLIENT_CRED_AUTH_PLUGIN_ID = "gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.oauth2_client_cred.v1"
 OAUTH2_CLIENT_CRED_BASIC_AUTH_PLUGIN_ID = "gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.oauth2_client_cred_basic.v1"
+AWS_SIGV4_AUTH_PLUGIN_ID = "gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.aws_sigv4.v1"
+OAUTH2_CLIENT_CRED_PRIVATE_KEY_JWT_AUTH_PLUGIN_ID = (
+    "gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.oauth2_client_cred_private_key_jwt.v1"
+)
 
 # Guard plugin instances (3)
 TIMEOUT_GUARD_PLUGIN_ID = "gts.cf.core.oagw.guard_plugin.v1~cf.core.oagw.timeout.v1"
@@ -56,7 +75,8 @@ OAGW_INSTANCES = [
     HTTP_PROTOCOL_ID, GRPC_PROTOCOL_ID,
     NOOP_AUTH_PLUGIN_ID, APIKEY_AUTH_PLUGIN_ID, BASIC_AUTH_PLUGIN_ID,
     BEARER_AUTH_PLUGIN_ID, OAUTH2_CLIENT_CRED_AUTH_PLUGIN_ID,
-    OAUTH2_CLIENT_CRED_BASIC_AUTH_PLUGIN_ID,
+    OAUTH2_CLIENT_CRED_BASIC_AUTH_PLUGIN_ID, AWS_SIGV4_AUTH_PLUGIN_ID,
+    OAUTH2_CLIENT_CRED_PRIVATE_KEY_JWT_AUTH_PLUGIN_ID,
     TIMEOUT_GUARD_PLUGIN_ID, CORS_GUARD_PLUGIN_ID, REQUIRED_HEADERS_GUARD_PLUGIN_ID,
     LOGGING_TRANSFORM_PLUGIN_ID, METRICS_TRANSFORM_PLUGIN_ID,
     REQUEST_ID_TRANSFORM_PLUGIN_ID,
@@ -65,23 +85,79 @@ OAGW_INSTANCES = [
 ALL_OAGW_GTS_IDS = OAGW_SCHEMAS + OAGW_INSTANCES
 
 
-async def list_oagw_types(
-    client: httpx.AsyncClient,
-    base_url: str,
-    headers: dict,
-) -> list[dict]:
-    """List all OAGW entities registered in the types-registry via REST API.
+def registry_fixtures() -> list[tuple[str, dict]]:
+    """The sqlite profile's upstream and two routes, as `(GTS ID, body)`.
 
-    Queries with namespace=oagw to scope to OAGW entities.
-    Returns the list of entity dicts from the response.
+    One route names its upstream by instance identifier, the other by the
+    bare UUID of the row provisioned from it.
     """
-    resp = await client.get(
-        f"{base_url}/types-registry/v1/entities",
-        headers=headers,
-        params={"namespace": "oagw"},
-    )
-    resp.raise_for_status()
-    return resp.json().get("entities", [])
+    return [
+        (
+            REGISTRY_UPSTREAM_GTS_ID,
+            {
+                "id": REGISTRY_UPSTREAM_GTS_ID,
+                "alias": "e2e-registry-upstream",
+                "server": {"endpoints": [{"host": "127.0.0.1", "port": 19876, "scheme": "http"}]},
+                "protocol": HTTP_PROTOCOL_ID,
+                "tags": ["e2e-registry"],
+            },
+        ),
+        (
+            REGISTRY_ROUTE_GTS_ID,
+            {
+                "id": REGISTRY_ROUTE_GTS_ID,
+                "upstream_id": REGISTRY_UPSTREAM_GTS_ID,
+                "match": {"http": {"methods": ["GET"], "path": "/v1/models"}},
+                "tags": ["e2e-registry"],
+            },
+        ),
+        (
+            BARE_UUID_ROUTE_GTS_ID,
+            {
+                "id": BARE_UUID_ROUTE_GTS_ID,
+                "upstream_id": gts_uuid(REGISTRY_UPSTREAM_GTS_ID),
+                "match": {"http": {"methods": ["GET"], "path": "/v1/bare-uuid"}},
+            },
+        ),
+    ]
+
+
+def platform_headers() -> dict:
+    """The types registry's platform plane: the internal token alone."""
+    return {"X-ToolKit-Internal-Token": os.getenv("E2E_INTERNAL_TOKEN", "e2e-internal-token")}
+
+
+async def publish_registry_fixtures(base_url: str) -> None:
+    """Publish `registry_fixtures` through the platform API and wait for
+    admission. An existing instance is revised at its current version, so
+    runs sharing a registry database republish the same content."""
+    async with httpx.AsyncClient(
+        base_url=base_url.rstrip("/") + "/", headers=platform_headers(), timeout=10.0
+    ) as platform:
+        candidates = []
+        for gts_id, content in registry_fixtures():
+            candidate = {"gts_id": gts_id, "content": content}
+            current = await get_entity(platform, PLATFORM_API, gts_id, select="origin")
+            if current.status_code == 200:
+                candidate["expected_resource_version"] = current.json()["origin"]["resource_version"]
+            else:
+                assert current.status_code == 404, f"read of '{gts_id}': {current.status_code} {current.text}"
+            candidates.append(candidate)
+        operation = await submit_and_poll(platform, PLATFORM_API, candidates, RECEIPT)
+    refused = [i for i in operation["items"] if i["status"] not in ("succeeded", "unchanged")]
+    assert not refused, f"the types registry refused OAGW fixtures: {refused}"
+
+
+async def list_oagw_types(base_url: str) -> list[dict]:
+    """Every active OAGW entity in the types registry, through paged platform
+    discovery (`gts_id`, `kind`, ...)."""
+    async with httpx.AsyncClient(
+        base_url=base_url.rstrip("/") + "/", headers=platform_headers(), timeout=10.0
+    ) as platform:
+        pages = await walk(
+            platform, PLATFORM_API, {"pattern": "gts.cf.core.oagw.*", "limit": 100}
+        )
+    return [item for page in pages for item in page["items"]]
 
 
 def unique_alias(prefix: str = "e2e") -> str:
@@ -363,6 +439,77 @@ def assert_problem(
     if detail_contains is not None:
         assert detail_contains in (body.get("detail") or ""), body
     return body
+
+
+# A fixed W3C traceparent: a request that sends it gets a `trace_id` in its
+# Problem Details body whatever the server's tracing setup.
+TRACEPARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+
+
+def traced(headers: dict) -> dict:
+    """``headers`` plus :data:`TRACEPARENT`."""
+    return {**headers, "traceparent": TRACEPARENT}
+
+
+def assert_problem_body(resp: httpx.Response, expected: dict) -> None:
+    """Assert ``resp`` is a Problem Details response produced by OAGW's
+    Management API whose body is exactly ``expected`` plus a ``trace_id``.
+
+    Send the request with :func:`traced` headers. ``trace_id`` is only checked
+    to be a W3C trace id: with server-side tracing it is the server span's.
+    """
+    assert resp.status_code == expected["status"], (
+        f"expected {expected['status']}, got {resp.status_code}: {resp.text[:500]}"
+    )
+    ct = resp.headers.get("content-type", "")
+    assert ct.startswith("application/problem+json"), f"content-type {ct!r}: {resp.text[:300]}"
+    assert resp.headers.get("x-oagw-error-source") is None, resp.headers
+    body = resp.json()
+    trace_id = body.pop("trace_id", None)
+    assert isinstance(trace_id, str) and re.fullmatch(r"[0-9a-f]{32}", trace_id), resp.text
+    assert body == expected, resp.text
+
+
+def assert_gateway_problem_body(resp: httpx.Response, expected: dict) -> None:
+    """Assert ``resp`` is a Problem Details response the proxy produced
+    (``X-OAGW-Error-Source: gateway``) whose body is exactly ``expected``
+    plus a ``trace_id``. Send the request with :func:`traced` headers."""
+    assert resp.status_code == expected["status"], (
+        f"expected {expected['status']}, got {resp.status_code}: {resp.text[:500]}"
+    )
+    ct = resp.headers.get("content-type", "")
+    assert ct.startswith("application/problem+json"), f"content-type {ct!r}: {resp.text[:300]}"
+    assert resp.headers.get("x-oagw-error-source") == "gateway", resp.headers
+    body = resp.json()
+    trace_id = body.pop("trace_id", None)
+    assert isinstance(trace_id, str) and re.fullmatch(r"[0-9a-f]{32}", trace_id), resp.text
+    assert body == expected, resp.text
+
+
+def service_unavailable(status: int, instance: str, retry_after: int, reason: str) -> dict:
+    """The gateway's 502/503 body: canonical ``service_unavailable`` with a
+    retry hint and a reason."""
+    return {
+        "type": err_type("service_unavailable"),
+        "title": "Service Unavailable",
+        "status": status,
+        "detail": "Service temporarily unavailable",
+        "instance": instance,
+        "context": {"retry_after_seconds": retry_after, "reason": reason},
+    }
+
+
+def credential_not_found(instance: str) -> dict:
+    """The gateway's 401 for a secret the upstream's auth config references
+    that is missing or not accessible."""
+    return {
+        "type": err_type("unauthenticated"),
+        "title": "Unauthenticated",
+        "status": 401,
+        "detail": "Authentication required",
+        "instance": instance,
+        "context": {"reason": "AUTH_CREDENTIAL_NOT_FOUND"},
+    }
 
 
 # ---------------------------------------------------------------------------

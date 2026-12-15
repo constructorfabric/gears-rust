@@ -7,8 +7,9 @@
 //! - single node: one `ReplacingMergeTree` table under the logical name, with
 //!   the single-node insert dedup window;
 //! - cluster: a shard-local [`cluster_local_engine`] table under the
-//!   configured local name, plus a `Distributed` table under the logical name
-//!   over it, sharded by the table's sharding key; both `ON CLUSTER`;
+//!   configured local name and, when configured, Keeper path, plus a
+//!   `Distributed` table under the logical name over it, sharded by the
+//!   table's sharding key; both `ON CLUSTER`;
 //! - the TTL interval, from the configured retention.
 
 use anyhow::Context as _;
@@ -20,17 +21,24 @@ use crate::infra::storage::topology::Topology;
 /// the insert dedup token effective on async inserts (through
 /// `replicated_deduplication_window`) and the data highly available.
 ///
-/// No Keeper arguments: the server's `default_replica_path` /
-/// `default_replica_name` apply (`/clickhouse/tables/{uuid}/{shard}`,
-/// `{replica}`), which is why cluster DDL must run `ON CLUSTER`: that hands
-/// every host the same table UUID and therefore the same Keeper path.
+/// Without `zoo_path` there are no Keeper arguments: the server's
+/// `default_replica_path` / `default_replica_name` apply
+/// (`/clickhouse/tables/{uuid}/{shard}`, `{replica}`), which is why cluster
+/// DDL must run `ON CLUSTER`: that hands every host the same table UUID and
+/// therefore the same Keeper path. With `zoo_path` (the configured
+/// `cluster.zoo_path`) the table is created under that path, with
+/// [`LOCAL_REPLICA_NAME`] as its replica name.
 #[must_use]
-pub fn cluster_local_engine(version: Option<&'static str>) -> Engine {
+pub fn cluster_local_engine(zoo_path: Option<&str>, version: Option<&'static str>) -> Engine {
     Engine::ReplicatedReplacingMergeTree {
-        keeper: None,
+        keeper: zoo_path.map(|path| (path.to_owned(), LOCAL_REPLICA_NAME.to_owned())),
         version,
     }
 }
+
+/// Replica name of a shard-local table created under a configured Keeper
+/// path: the macro `default_replica_name` defaults to.
+pub const LOCAL_REPLICA_NAME: &str = "{replica}";
 
 /// `<column> + INTERVAL <secs> SECOND DELETE`, the TTL of a table expired
 /// after `secs`.
@@ -166,7 +174,11 @@ impl Table {
                 }
                 Ok(vec![table.to_sql()])
             }
-            Topology::Cluster { name: cluster, .. } => {
+            Topology::Cluster {
+                name: cluster,
+                zoo_path,
+                ..
+            } => {
                 let local = topology
                     .local_table(self.name)
                     .with_context(|| format!("no local table is configured for `{}`", self.name))?;
@@ -176,7 +188,7 @@ impl Table {
                 let local_table = self.storage_table(
                     local,
                     Some(cluster),
-                    cluster_local_engine(self.version),
+                    cluster_local_engine(zoo_path.as_deref(), self.version),
                     retention_secs,
                 );
                 let distributed = CreateTable::new(self.name)

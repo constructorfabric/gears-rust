@@ -58,6 +58,7 @@ fn upstream(tenant_id: Uuid, alias: &str) -> Upstream {
         headers: None,
         plugins: None,
         rate_limit: None,
+        circuit_breaker: None,
         cors: None,
         tags: vec![],
         managed_by: ManagedBy::Registry,
@@ -136,6 +137,7 @@ impl Fixture {
         let metrics = Arc::new(CacheMetrics::default());
         let cache = Arc::new(ProxyConfigCache::new(
             Duration::from_secs(60),
+            Duration::ZERO,
             100,
             metrics.clone(),
         ));

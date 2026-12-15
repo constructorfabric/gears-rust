@@ -196,8 +196,7 @@ async fn recovery_skips_missing_catalog_beyond_first_page_and_retries_after_regi
             .unwrap()
             .unwrap();
         assert_eq!(
-            serde_json::to_value(&after).unwrap(),
-            serde_json::to_value(before).unwrap(),
+            after, *before,
             "a missing catalog must defer without altering attempts, checkpoint or lease"
         );
     }

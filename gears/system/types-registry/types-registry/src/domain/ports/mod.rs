@@ -651,6 +651,9 @@ pub struct EntityPage {
     /// The last returned `gts_id` when another row matches, else `None`. A page
     /// with a continuation is always full.
     pub next_after: Option<String>,
+    /// The row fetched past the page to decide `next_after`, so a caller can check
+    /// it as well as the page.
+    pub lookahead: Option<EntityRow>,
 }
 
 impl EntityPage {
@@ -659,6 +662,7 @@ impl EntityPage {
         Self {
             items: Vec::new(),
             next_after: None,
+            lookahead: None,
         }
     }
 }
@@ -789,6 +793,17 @@ pub trait TypeSchemaStore: Send + Sync {
         scope: &AccessScope,
         entity_ids: &[i64],
     ) -> Result<Vec<CurrentDocument>, ScopeError>;
+
+    /// The effective traits schema of one entity's current type schema row, as
+    /// stored JSON. Only that column is read: the compatibility baseline needs
+    /// none of the other materialized documents [`Self::find_current_schema`] loads.
+    /// `None` when the entity has no current row visible under `scope`.
+    async fn current_traits_schema(
+        &self,
+        tx: &DbTx<'_>,
+        scope: &AccessScope,
+        entity_id: i64,
+    ) -> Result<Option<String>, ScopeError>;
 
     async fn find_current_schema(
         &self,

@@ -50,6 +50,27 @@ fn matrix_6_every_kind_model_pair() {
         }
     }
 }
+/// D-565, over every charge kind, model and unit: only a `per_unit` price of a recurring or one-time
+/// SKU needs the SKU's unit, and a blank unit is none.
+#[test]
+fn only_a_per_unit_price_of_a_counted_sku_needs_its_unit() {
+    for &kind in ChargeKind::ALL {
+        for &model in Model::ALL {
+            let counts = kind != ChargeKind::Usage && model == Model::PerUnit;
+            for unit in [None, Some(""), Some("  ")] {
+                assert_eq!(
+                    needs_sku_unit(kind, model, unit),
+                    counts,
+                    "{kind:?}/{model:?}/{unit:?}"
+                );
+            }
+            assert!(
+                !needs_sku_unit(kind, model, Some("seat")),
+                "{kind:?}/{model:?}"
+            );
+        }
+    }
+}
 #[test]
 fn prototype_l178_template_allowed() {
     assert!(validate_template("{sku} - {period}").is_ok());

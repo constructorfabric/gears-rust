@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 /// Persisted run aggregate: execution state, public run view and delivery bookkeeping.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Journal {
     /// Execution engine state for stages, instances and reversal.
     pub execution: super::execution::ExecutionState,

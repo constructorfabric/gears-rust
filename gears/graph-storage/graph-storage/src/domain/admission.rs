@@ -38,6 +38,12 @@ use graph_storage_sdk::models::{
 use crate::config::GraphStorageConfig;
 use crate::domain::error::DomainError;
 
+/// How many values `edge_discriminators` may carry. Every one is a bind
+/// parameter of the edge scan on every hop, and `PostgreSQL` accepts at most
+/// 65 535 per statement: past that the scan fails and the walk would answer
+/// `Internal` instead of a refusal the caller can act on.
+pub const EDGE_DISCRIMINATORS_MAX: usize = 1_000;
+
 fn exceeded(what: impl Into<String>) -> DomainError {
     DomainError::LimitExceeded { what: what.into() }
 }
@@ -120,6 +126,21 @@ pub fn admit_identifier(
 /// database meets unbounded. The bound on `type_id` was missing for as long
 /// as this was a list of fields someone remembered to write down, while
 /// every field beside it was checked.
+/// Bring an ingest batch to its canonical form before anything reads it.
+///
+/// An empty discriminator is no discriminator: the edge key already hashes
+/// the two alike (`identity::derive_edge_key`), so the stored column must
+/// agree, or one edge identity reads back as `Some("")` or `None` by which
+/// write came first and an `edge_discriminators` filter matches some of its
+/// rows and not others.
+pub fn normalize_ingest(request: &mut IngestRequest) {
+    for edge in &mut request.edges {
+        if edge.discriminator.as_deref() == Some("") {
+            edge.discriminator = None;
+        }
+    }
+}
+
 pub fn admit_ingest(cfg: &GraphStorageConfig, request: &IngestRequest) -> Result<(), DomainError> {
     let IngestRequest {
         nodes,
@@ -385,6 +406,9 @@ pub fn admit_traverse(
         edge_type_patterns,
         node_type_patterns,
         max_nodes,
+        direction: _,
+        edge_discriminators,
+        include_edge_payload: _,
     } = request;
     let depth = *depth;
     if seeds.is_empty() {
@@ -431,6 +455,75 @@ pub fn admit_traverse(
     for (index, pattern) in node_type_patterns.iter().enumerate() {
         admit_identifier(cfg, &format!("node_type_patterns[{index}]"), pattern)?;
     }
+    if edge_discriminators.len() > EDGE_DISCRIMINATORS_MAX {
+        return Err(exceeded(format!(
+            "edge_discriminators carries {} values; the bound is {EDGE_DISCRIMINATORS_MAX}",
+            edge_discriminators.len()
+        )));
+    }
+    // Held to the bound ingest holds a discriminator to: a longer value can
+    // match no stored edge, and every one is bound into the edge scan.
+    for (index, discriminator) in edge_discriminators.iter().enumerate() {
+        admit_identifier(cfg, &format!("edge_discriminators[{index}]"), discriminator)?;
+        // Ingest stores an empty discriminator as none, so `""` can match no
+        // edge; refused rather than answered with an empty walk.
+        if discriminator.is_empty() {
+            return Err(DomainError::invalid(format!(
+                "edge_discriminators[{index}] is empty; an edge ingested with an empty \
+                 discriminator has none, and no list matches an edge without one"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The edge listing's request, held to the bounds traversal holds the same
+/// fields to: every identifier to `identifier_max_bytes`, the discriminator
+/// list to `EDGE_DISCRIMINATORS_MAX` with no empty value, and the page to
+/// `1..=edge_list_max_page`. Every field is named, so one added to the
+/// request is a compile error here until it is admitted.
+pub fn admit_node_edges(
+    cfg: &GraphStorageConfig,
+    request: &graph_storage_sdk::models::NodeEdgesRequest,
+) -> Result<(), DomainError> {
+    let graph_storage_sdk::models::NodeEdgesRequest {
+        node_key,
+        direction: _,
+        edge_type_patterns,
+        discriminators,
+        limit,
+        cursor,
+    } = request;
+    admit_identifier(cfg, "node_key", node_key)?;
+    for (index, pattern) in edge_type_patterns.iter().enumerate() {
+        admit_identifier(cfg, &format!("edge_type_patterns[{index}]"), pattern)?;
+    }
+    if discriminators.len() > EDGE_DISCRIMINATORS_MAX {
+        return Err(exceeded(format!(
+            "discriminators carries {} values; the bound is {EDGE_DISCRIMINATORS_MAX}",
+            discriminators.len()
+        )));
+    }
+    for (index, discriminator) in discriminators.iter().enumerate() {
+        admit_identifier(cfg, &format!("discriminators[{index}]"), discriminator)?;
+        if discriminator.is_empty() {
+            return Err(DomainError::invalid(format!(
+                "discriminators[{index}] is empty; an edge ingested with an empty \
+                 discriminator has none, and no list matches an edge without one"
+            )));
+        }
+    }
+    let max_page = cfg.edge_list_max_page;
+    if let Some(limit) = *limit
+        && (limit == 0 || limit > max_page)
+    {
+        return Err(exceeded(format!(
+            "limit {limit} is outside 1..={max_page} (edge_list_max_page)"
+        )));
+    }
+    if let Some(cursor) = cursor {
+        admit_identifier(cfg, "cursor", cursor)?;
+    }
     Ok(())
 }
 
@@ -443,6 +536,8 @@ pub fn admit_neighborhood(
         depth,
         node_budget,
         include_phantoms: _,
+        direction: _,
+        include_edge_payload: _,
     } = request;
     let depth = *depth;
     // The same ceiling bounded walks use, and for the same reason: both drive
@@ -527,6 +622,81 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     })
 }
 
+/// What an edge-listing cursor is bound to: the node, the direction and the
+/// filters as the caller spelled them, sorted. A cursor carries the storage
+/// id the previous page ended on, and that position means something only in
+/// the listing that produced it -- replayed under another node or another
+/// filter it would skip edges or start mid-way without saying so.
+///
+/// The patterns are bound, not the types they resolved to, so a type
+/// registered between two pages does not invalidate a cursor; the new type's
+/// edges simply appear on the pages still to come.
+#[must_use]
+pub fn edge_listing_identity(
+    node_key: &str,
+    direction: graph_storage_sdk::models::Direction,
+    edge_type_patterns: &[String],
+    discriminators: &[String],
+) -> String {
+    let mut patterns: Vec<&str> = edge_type_patterns.iter().map(String::as_str).collect();
+    patterns.sort_unstable();
+    patterns.dedup();
+    let mut discriminators: Vec<&str> = discriminators.iter().map(String::as_str).collect();
+    discriminators.sort_unstable();
+    discriminators.dedup();
+    let mut text = format!("{node_key}\n{direction:?}\n");
+    for pattern in patterns {
+        text.push_str(pattern);
+        text.push('\n');
+    }
+    text.push('\n');
+    for discriminator in discriminators {
+        text.push_str(discriminator);
+        text.push('\n');
+    }
+    format!("{:016x}", fnv1a_64(text.as_bytes()))
+}
+
+/// The cursor that continues an edge listing after the edge with storage id
+/// `after`.
+#[must_use]
+pub fn edge_cursor(epoch: i64, after: i64, identity: &str) -> String {
+    format!("{epoch}.{after}.{identity}")
+}
+
+/// The `source_epoch` an edge-listing cursor was minted on and the storage
+/// id it continues after.
+///
+/// The epoch is checked against the page the store answers, not here: a
+/// cursor from an abandoned timeline is a stale cursor, not a malformed one.
+///
+/// # Errors
+///
+/// [`DomainError::InvalidArgument`] when the cursor is not one this listing
+/// minted: malformed, or minted for another node, direction or filter.
+pub fn edge_cursor_position(cursor: &str, identity: &str) -> Result<(i64, i64), DomainError> {
+    let mut parts = cursor.splitn(3, '.');
+    let parsed = match (parts.next(), parts.next(), parts.next()) {
+        (Some(epoch), Some(after), Some(bound)) => epoch
+            .parse::<i64>()
+            .ok()
+            .zip(after.parse::<i64>().ok())
+            .map(|(epoch, after)| (epoch, after, bound)),
+        _ => None,
+    };
+    match parsed {
+        Some((epoch, after, bound)) if bound == identity && after >= 0 => Ok((epoch, after)),
+        Some(_) => Err(DomainError::invalid(
+            "the cursor was minted by another edge listing; send the same node_key, \
+             direction, edge_type_pattern and discriminator it was minted with, or \
+             start again without a cursor",
+        )),
+        None => Err(DomainError::invalid(
+            "the cursor is not an edge-listing cursor",
+        )),
+    }
+}
+
 /// A page is the continuation of the listing that minted its cursor, and
 /// only of that listing: same `$filter`, same selected types.
 ///
@@ -571,6 +741,41 @@ pub fn bind_listing_to_cursor(
     }
     query.filter_hash = identity;
     Ok(query)
+}
+/// A count of a listing: the projection's bounds, and nothing a page needs.
+///
+/// A count has no pages, so an ordering, a page size, a cursor or a column
+/// selection cannot apply to it; each is refused by name rather than
+/// ignored, so a caller who believes one narrowed the count is told it did
+/// not.
+pub fn admit_count(
+    cfg: &GraphStorageConfig,
+    type_patterns: &[String],
+    query: &toolkit_odata::ODataQuery,
+) -> Result<(), DomainError> {
+    admit_projection(cfg, type_patterns, query)?;
+    let toolkit_odata::ODataQuery {
+        filter: _,
+        order,
+        limit,
+        cursor,
+        filter_hash: _,
+        select,
+    } = query;
+    for (present, option) in [
+        (!order.0.is_empty(), "$orderby"),
+        (limit.is_some(), "$top"),
+        (cursor.is_some(), "cursor"),
+        (select.is_some(), "$select"),
+    ] {
+        if present {
+            return Err(DomainError::invalid(format!(
+                "a count has no pages, so {option} does not apply to it; send the $filter and \
+                 type_pattern of the listing alone"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The tabular projection: the type patterns it is narrowed to, and the
@@ -808,6 +1013,8 @@ mod tests {
             depth,
             node_budget: None,
             include_phantoms: true,
+            direction: None,
+            include_edge_payload: false,
         }
     }
 
@@ -923,6 +1130,30 @@ mod tests {
         admit_neighborhood(&loosened, &neighborhood(0)).expect_err("depth 0 is not a walk");
     }
 
+    /// The discriminator list is bounded by count as well as by length: each
+    /// value is a bind parameter of every hop's edge scan.
+    #[test]
+    fn edge_discriminators_are_bounded_by_count() {
+        use graph_storage_sdk::models::TraverseRequest;
+
+        use super::{DomainError, EDGE_DISCRIMINATORS_MAX};
+
+        let cfg = GraphStorageConfig::default();
+        let walk = |count: usize| TraverseRequest {
+            seeds: vec!["root".to_owned()],
+            depth: 1,
+            edge_discriminators: (0..count).map(|i| format!("d{i}")).collect(),
+            ..TraverseRequest::default()
+        };
+        admit_traverse(&cfg, &walk(EDGE_DISCRIMINATORS_MAX)).expect("the bound itself is admitted");
+        let refusal = admit_traverse(&cfg, &walk(EDGE_DISCRIMINATORS_MAX + 1))
+            .expect_err("one value over the bound is refused");
+        assert!(
+            matches!(refusal, DomainError::LimitExceeded { ref what } if what.contains("edge_discriminators")),
+            "refused as a limit naming the field: {refusal}"
+        );
+    }
+
     /// The two endpoints answer the same question the same way.
     #[test]
     fn neighborhood_and_traversal_refuse_the_same_depths() {
@@ -938,6 +1169,9 @@ mod tests {
             edge_type_patterns: Vec::new(),
             node_type_patterns: Vec::new(),
             max_nodes: None,
+            direction: None,
+            edge_discriminators: Vec::new(),
+            include_edge_payload: false,
         };
         for depth in 0..=8u8 {
             assert_eq!(

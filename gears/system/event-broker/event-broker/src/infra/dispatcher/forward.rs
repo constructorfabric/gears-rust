@@ -1,7 +1,7 @@
 //! Resolve-and-forward seam shared by `proxy::handle`/`router::handle`
 //! (`eb-dispatcher-routing`). Any real per-instance routing algorithm beyond
-//! random selection (topic-pattern matching, cache-based consumer-group
-//! ownership, failover) is #4438's job (design.md D1).
+//! round-robin selection is tracked elsewhere: topic-affinity routing in #5701,
+//! cache-based consumer-group ownership and failover in #4438 (design.md D1).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,7 +9,7 @@ use std::time::Duration;
 use axum::extract::Request;
 use axum::response::Response;
 use toolkit::api::canonical_prelude::CanonicalError;
-use toolkit::directory::{DirectoryClient, DirectoryNotFound};
+use toolkit::directory::DirectoryClient;
 use toolkit_canonical_errors::Http;
 use toolkit_http_proxy::{ProxyClient, ProxyClientConfig};
 
@@ -19,9 +19,15 @@ use crate::config::MAX_REQUEST_BODY_BYTES;
 
 /// Idle-read timeout on the proxied response body (design.md D9): reset on
 /// every byte received (heartbeat or data), not tied to total connection
-/// duration. 60s sits comfortably above the consumer SDK's own ~50s
-/// self-heal window (`DESIGN.md:1825`).
-const IDLE_READ_TIMEOUT: Duration = Duration::from_mins(1);
+/// duration. It also bounds the wait for the *response head*, so it must sit
+/// above the two things a dispatched route can legitimately hold before its
+/// first byte: the consumer SDK's ~50s stream self-heal window (`DESIGN.md`
+/// "Streaming connection - proxy interaction") - the binding constraint - and
+/// a synchronous `Prefer: wait=N` publish, capped at
+/// `config::checks::MAX_PUBLISH_WAIT_SECS` (50s) on an ingest upstream. 90s
+/// clears the self-heal window with margin, and the publish cap sits well under
+/// it.
+const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Bound on the TCP connect to a resolved instance. Unlike the idle-read
 /// timeout this covers only the handshake, so a short value cannot cut off a
@@ -128,10 +134,10 @@ impl Role {
 }
 
 /// Resolves an instance of `role` via `DirectoryService` and forwards `req`
-/// to it. Both failure cases (no instance registered, resolved instance
-/// unreachable, or the directory itself unavailable) construct a
-/// `CanonicalError::ServiceUnavailable` with a distinguishing `detail`
-/// (design.md D10) - no retry in either path.
+/// to it. Every failure (no instance registered, the directory itself
+/// unavailable, or the resolved instance unreachable) answers the generic
+/// `CanonicalError::ServiceUnavailable` body; which one it was, with the role
+/// and the underlying error, goes to a `warn` log line - no retry in any path.
 ///
 /// # Errors
 /// Returns `CanonicalError::ServiceUnavailable` when no `role` instance is
@@ -154,17 +160,7 @@ pub async fn forward(
         .await
         .map_err(|err| {
             tracing::warn!(error = %err, gear = name, "directory resolution failed");
-            if err.downcast_ref::<DirectoryNotFound>().is_some() {
-                CanonicalError::service_unavailable()
-                    .with_detail(format!("no {name} instance registered"))
-                    .create()
-            } else {
-                CanonicalError::service_unavailable()
-                    .with_detail(format!(
-                        "service discovery unavailable for {name} instances"
-                    ))
-                    .create()
-            }
+            CanonicalError::service_unavailable().create()
         })?;
 
     proxy_client::proxy(
@@ -183,9 +179,7 @@ pub async fn forward(
                     .with_override(Http::status_code(413))
                     .create()
             }
-            _ => CanonicalError::service_unavailable()
-                .with_detail(format!("resolved {name} instance unreachable"))
-                .create(),
+            _ => CanonicalError::service_unavailable().create(),
         }
     })
 }

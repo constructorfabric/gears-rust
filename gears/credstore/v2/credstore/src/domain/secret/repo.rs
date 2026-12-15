@@ -27,8 +27,8 @@ use uuid::Uuid;
 
 use crate::domain::error::DomainError;
 use crate::domain::secret::model::{
-    CleanupDebt, DeleteVerification, Fallback, HealedCreates, IntentCommit, NewDeclaredSecret,
-    NewSecret, SecretRow, WriteAttempt, WriteVerification,
+    CleanupDebt, DeleteVerification, Fallback, HealedCreates, IntentCommit, MetadataWrite,
+    NewDeclaredSecret, NewSecret, SecretRow, WriteAttempt, WriteVerification,
 };
 
 #[async_trait]
@@ -57,6 +57,7 @@ pub trait SecretRepo: Send + Sync {
     /// or a `tenant` row of `req_tenant`), same resolution predicate and
     /// nearest-tenant order as [`Self::resolve_for_get`]. Private rows, the
     /// caller's own included, never take part.
+    /// Its heal flags are not computed ([`SecretRow::heal`] is the default).
     async fn resolve_non_private(
         &self,
         req_tenant: TenantId,
@@ -71,7 +72,9 @@ pub trait SecretRepo: Send + Sync {
     /// `declared`/`inherit` and its validator even though such a row never
     /// resolves), plus every ancestor's `shared` row that passes the
     /// resolution predicate above (an ancestor's `declared`/`inherit` row is
-    /// invisible here, exactly as it is to a value read). One SQL query;
+    /// invisible here, exactly as it is to a value read). One SQL query, and
+    /// every row carries the heal flags ([`SecretRow::heal`]) computed by
+    /// it, so a point read needs no second lookup of the decisive row;
     /// `Service` reduces the hierarchy in
     /// memory (ADR-0005 "Reducing a reference to one item": nearest
     /// resolvable row wins; a `declared`/`none` winner blocks). Unclamped by
@@ -209,8 +212,9 @@ pub trait SecretRepo: Send + Sync {
     /// * [`IntentCommit::Lost`] — the insert hit the reference's create-only
     ///   uniqueness (a definite loss): the intent deletion commits anyway,
     ///   together with the tasks [`cleanup_tasks`] selects for
-    ///   `DeadContent::LostWrite { row_exists: false, .. }` (the fresh record
-    ///   id can never get a row).
+    ///   `DeadContent::LostWrite { .. }`; `row_exists` is read in the same
+    ///   transaction (as in `switch_value`). On the usual reference conflict
+    ///   this is the purge of the fresh key.
     /// * [`IntentCommit::IntentLost`] — the intent was already healed; the
     ///   transaction changed nothing.
     ///
@@ -283,7 +287,9 @@ pub trait SecretRepo: Send + Sync {
     /// `COUNT`) are deleted (`lease_until < now()` re-checked in the DELETE;
     /// an intent another instance already took is skipped) and the tasks
     /// [`cleanup_tasks`] selects for `DeadContent::DeadKey { .. }` are
-    /// recorded for each distinct key, all in ONE transaction. Finds
+    /// recorded for each distinct key, all in ONE transaction. At most
+    /// `HEAL_BATCH` intents are healed per call; the rest are healed by the
+    /// next access to the same reference. Finds
     /// nothing without writing anything. The caller executes the returned
     /// debts after the commit.
     async fn heal_failed_creates(
@@ -292,49 +298,48 @@ pub trait SecretRepo: Send + Sync {
         reference: &SecretRef,
     ) -> Result<HealedCreates, DomainError>;
 
-    /// The pending cleanup debts of the record `key` (a point lookup on
-    /// `(tenant_id, record_id)`), for heal on access.
-    async fn pending_debts(&self, key: &StoreKey) -> Result<Vec<CleanupDebt>, DomainError>;
+    /// At most `limit` pending cleanup debts of the record `key`, oldest
+    /// first (a point lookup on `(tenant_id, record_id)`), for heal on
+    /// access. The rest stay for the next access to the record.
+    async fn pending_debts(
+        &self,
+        key: &StoreKey,
+        limit: u64,
+    ) -> Result<Vec<CleanupDebt>, DomainError>;
 
     /// Deletes the debt row `id` after its execution succeeded. Deleting an
     /// already-deleted row affects nothing and is not an error.
     async fn delete_debt(&self, id: Uuid) -> Result<(), DomainError>;
 
     /// Metadata-only update (ADR-0007, "PATCH: merge, never creates", with no `value` key): ONE
-    /// transaction — `UPDATE … SET sharing, fallback, expires_at, version =
-    /// version + 1, updated_at = now() WHERE id = ? [AND version = ?]`;
-    /// never touches `value_version` or `status`. 0 rows affected →
+    /// transaction — `UPDATE … SET <named columns>, version = version + 1,
+    /// updated_at = now() WHERE id = ? [AND version = ?]`, where the named
+    /// columns are the ones `meta` sets; a column `meta` leaves `None` keeps
+    /// its stored value (a concurrent write to it is not reverted); never
+    /// touches `value_version` or `status`. 0 rows affected →
     /// `Ok(None)` (version mismatch or the row vanished).
     async fn update_metadata(
         &self,
         scope: &AccessScope,
         id: Uuid,
         expected_version: Option<i64>,
-        sharing: SharingMode,
-        fallback: Fallback,
-        expires_at: Option<OffsetDateTime>,
+        meta: MetadataWrite,
     ) -> Result<Option<SecretRow>, DomainError>;
 
     /// Secret removal (ADR-0007, "PATCH: merge, never creates", `{"secret": null}`): ONE transaction —
     /// the compare-and-set `UPDATE … SET value_version = NULL, status =
-    /// declared, sharing, fallback, expires_at, version = version + 1,
+    /// declared, <named columns>, version = version + 1,
     /// updated_at = now() WHERE id = ? [AND version = ?]` plus, when the row
     /// held a value version `old`, the tasks [`cleanup_tasks`] selects for
     /// `DeadContent::Removed { old, .. }` (with `destroy_supported`). 0 rows affected → `Ok(None)`. Returns the
     /// post-write (now `declared`) row and the debts it recorded. No intent
     /// (there is no `put`) and never a store call.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one CAS with every field it may update, plus the plugin's destroy capability"
-    )]
     async fn remove_value(
         &self,
         scope: &AccessScope,
         id: Uuid,
         expected_version: Option<i64>,
-        sharing: SharingMode,
-        fallback: Fallback,
-        expires_at: Option<OffsetDateTime>,
+        meta: MetadataWrite,
         destroy_supported: bool,
     ) -> Result<Option<(SecretRow, Vec<CleanupDebt>)>, DomainError>;
 
@@ -393,13 +398,21 @@ pub trait SecretRepo: Send + Sync {
     ) -> Result<WriteVerification<SecretRow>, DomainError>;
 
     /// Verification of [`Self::delete_by_id`] after an ambiguous commit: ONE
-    /// transaction that locks the record row by id (`SELECT … FOR UPDATE`; a
-    /// pending delete holds the lock). No row → [`DeleteVerification::Committed`];
-    /// a row → the delete runs again with the same precondition
-    /// ([`DeleteVerification::Retried`], or
-    /// [`DeleteVerification::PreconditionFailed`] when the row changed). The
-    /// retried delete records its cleanup debt through `cleanup_tasks`
-    /// (`DeadContent::DeadKey`), exactly like [`Self::delete_by_id`].
+    /// transaction that locks the record row by `(tenant_id, id)` (`SELECT …
+    /// FOR UPDATE`; a pending delete holds the lock). The locking read does
+    /// not apply `scope`, so that one read tells a deleted row from one the
+    /// scope does not admit:
+    ///
+    /// * no row → [`DeleteVerification::Committed`];
+    /// * a row `scope` does not admit → [`DeleteVerification::NotFound`],
+    ///   whatever its version; nothing is deleted;
+    /// * a row `scope` admits → the delete runs again under `scope` with the
+    ///   same precondition ([`DeleteVerification::Retried`], or
+    ///   [`DeleteVerification::PreconditionFailed`] when the row changed).
+    ///
+    /// The retried delete records its cleanup debt through `cleanup_tasks`
+    /// (`DeadContent::DeadKey`), exactly like [`Self::delete_by_id`]. `Err`
+    /// means the verification itself failed: the outcome stays unknown.
     async fn verify_delete(
         &self,
         scope: &AccessScope,

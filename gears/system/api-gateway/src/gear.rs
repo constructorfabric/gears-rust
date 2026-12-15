@@ -2,6 +2,9 @@
 //!
 //! Contains the `ApiGateway` gear struct and its trait implementations.
 
+#[path = "bootstrap.rs"]
+mod bootstrap;
+
 use async_trait::async_trait;
 use std::sync::{Arc, OnceLock};
 
@@ -9,7 +12,6 @@ use arc_swap::ArcSwap;
 use dashmap::DashMap;
 
 use anyhow::Result;
-use axum::error_handling::HandleErrorLayer;
 use axum::http::Method;
 use axum::middleware::from_fn_with_state;
 use axum::{Extension, Router, extract::DefaultBodyLimit, middleware::from_fn, routing::get};
@@ -19,7 +21,6 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use toolkit::api::{OpenApiRegistry, OpenApiRegistryImpl, RouteAuth};
 use toolkit::lifecycle::ReadySignal;
-use tower::{BoxError, ServiceBuilder};
 use tower_http::{
     catch_panic::CatchPanicLayer,
     limit::RequestBodyLimitLayer,
@@ -27,35 +28,19 @@ use tower_http::{
 };
 use tracing::debug;
 
-use crate::middleware::errors::ApiGatewayGatewayError;
-
-/// Map a `tower::timeout` `Elapsed` (or any other unexpected `BoxError`)
-/// into a canonical `application/problem+json` response.
-async fn timeout_to_canonical(err: BoxError) -> axum::response::Response {
-    use axum::response::IntoResponse;
-
-    if err.is::<tower::timeout::error::Elapsed>() {
-        let canonical =
-            ApiGatewayGatewayError::deadline_exceeded("Request exceeded 30s timeout").create();
-        return canonical.into_response();
-    }
-
-    let canonical = toolkit_canonical_errors::CanonicalError::internal(format!(
-        "request pipeline error: {err}"
-    ))
-    .create();
-    canonical.into_response()
-}
-
 use authn_resolver_sdk::AuthNResolverClient;
 
 use cf_system_sdks::directory::{DirectoryClient, DirectoryGrpcClient};
 
 use crate::config::{ApiGatewayConfig, GatewayProxyConfig, HealthServeMode};
 use crate::middleware::auth;
+use toolkit_contract::runtime::platform_credential::{
+    OutboundCredentialError, build_internal_token_provider, internal_auth_interceptor,
+};
 use toolkit_http_middleware::internal_auth_middleware;
 use toolkit_security::constants::{DEFAULT_SUBJECT_ID, DEFAULT_TENANT_ID};
 use toolkit_security::{DynInternalAuthenticator, InternalAuthConfig, SecurityContext};
+use toolkit_transport_grpc::InternalAuthInterceptor;
 
 use crate::middleware;
 use crate::router_cache::RouterCache;
@@ -104,6 +89,10 @@ pub struct ApiGateway {
     /// task and read by the Forwarder fallback; empty/unused when
     /// `gateway_proxy` is disabled.
     pub(crate) proxy_registry: Arc<toolkit_gateway::ProxyRegistry>,
+    /// The reverse proxy's outbound platform-plane credential for its
+    /// `DirectoryService` polls, built at `init` (`None` when the proxy is
+    /// disabled or no `internal_auth` is configured).
+    proxy_credential: Mutex<Option<InternalAuthInterceptor>>,
 
     /// Base URL other pods use to reach this gateway, published once the main
     /// listener binds (from `serve`). Read by the runtime's directory-register
@@ -111,6 +100,8 @@ pub struct ApiGateway {
     /// REST providers. Write-once/read-many, so `OnceLock` (lock-free reads),
     /// matching `healthcheck_registry`/`health_router`; unset until the server binds.
     pub(crate) bound_endpoint: OnceLock<String>,
+    /// Early HTTP listener, route publication and startup cleanup.
+    bootstrap: bootstrap::BootstrapServer,
 }
 
 impl Default for ApiGateway {
@@ -129,7 +120,9 @@ impl Default for ApiGateway {
             registered_routes: DashMap::new(),
             registered_handlers: DashMap::new(),
             proxy_registry: Arc::new(toolkit_gateway::ProxyRegistry::new()),
+            proxy_credential: Mutex::new(None),
             bound_endpoint: OnceLock::new(),
+            bootstrap: bootstrap::BootstrapServer::default(),
         }
     }
 }
@@ -140,6 +133,80 @@ const HEALTHZ_PATH: &str = "/healthz";
 const READYZ_PATH: &str = "/readyz";
 
 impl ApiGateway {
+    async fn configure_transport(&self, ctx: &toolkit::GearCtx) -> anyhow::Result<()> {
+        let cfg = ctx.config_or_default::<crate::config::ApiGatewayConfig>()?;
+        // Fail init on invalid CORS combinations (wildcard+credentials):
+        // tower-http would otherwise assert-panic during eager router
+        // layering — a startup crash-loop with no pointer at the config.
+        crate::cors::validate_cors_config(&cfg).map_err(|e| anyhow::anyhow!(e))?;
+        // Fail fast when health.serve needs a separate listener but health.bind_addr is
+        // missing or unparseable, rather than crashing later in serve() after other gears
+        // have started.
+        Self::health_bind_addr(&cfg)?;
+        // Fail fast on an enabled reverse proxy with no directory_endpoint, rather than
+        // starting a proxy that silently serves 404 for every out-of-process route.
+        cfg.gateway_proxy
+            .validate()
+            .map_err(|e| anyhow::anyhow!(e))?;
+        // Likewise for an enabled proxy that has no outbound credential to
+        // present on its DirectoryService polls.
+        cfg.validate_proxy_credential()
+            .map_err(|e| anyhow::anyhow!(e))?;
+        // Fail fast on a zero request timeout, which would 504 every request.
+        cfg.defaults.validate().map_err(|e| anyhow::anyhow!(e))?;
+        self.config.store(Arc::new(cfg.clone()));
+
+        debug!(
+            "Effective api_gateway configuration:\n{:#?}",
+            self.config.load()
+        );
+
+        // Build the reverse proxy's outbound credential, so an unreadable token
+        // file fails init (as it does for OoP gears, the host and publish-gts)
+        // instead of leaving the proxy retrying behind a ready gateway. A local
+        // file read, so it goes before the inbound validator's cluster client.
+        // Its refresh task stops with the gear's cancellation token.
+        *self.proxy_credential.lock() = Self::proxy_credential(&cfg, ctx.cancellation_token())
+            .await
+            .map_err(|e| anyhow::anyhow!("gateway_proxy: {e}"))?;
+
+        // Build the inbound platform-plane authenticator (None in Profile 1), or
+        // take the one the host registered in the ClientHub (`RunOptions::with_clients`).
+        // Done here so a misconfigured `internal_auth` fails init rather than
+        // surfacing later as a per-request 500 on co-hosted internal routes.
+        let injected = ctx.client_hub().try_get_local::<DynInternalAuthenticator>();
+        *self.internal_authenticator.lock() =
+            select_internal_authenticator(cfg.internal_auth.as_ref(), injected).await?;
+
+        Ok(())
+    }
+
+    /// The reverse proxy's outbound platform-plane credential: `None` when the
+    /// proxy is disabled (a gateway that never polls the directory needs no
+    /// outbound credential, so no token file is read) or without
+    /// `internal_auth` (Profile 1, polls without a credential).
+    ///
+    /// # Errors
+    /// Returns [`OutboundCredentialError`] when the credential cannot be built,
+    /// e.g. the projected token file cannot be read.
+    async fn proxy_credential(
+        cfg: &ApiGatewayConfig,
+        cancel: &CancellationToken,
+    ) -> Result<Option<InternalAuthInterceptor>, OutboundCredentialError> {
+        if !cfg.gateway_proxy.enabled {
+            return Ok(None);
+        }
+        let Some(internal_auth) = &cfg.internal_auth else {
+            return Ok(None);
+        };
+        let provider = build_internal_token_provider(internal_auth, cancel).await?;
+        tracing::info!("attaching platform-plane credential to edge DirectoryService polls");
+        Ok(Some(internal_auth_interceptor(
+            Some(&provider),
+            "directory",
+        )))
+    }
+
     /// Nest `router` under `prefix`. Returns `router` unchanged when `prefix` is empty.
     ///
     /// Auth matching is keyed on unprefixed `OperationBuilder` paths, so the caller must
@@ -223,7 +290,9 @@ impl ApiGateway {
             registered_routes: DashMap::new(),
             registered_handlers: DashMap::new(),
             proxy_registry: Arc::new(toolkit_gateway::ProxyRegistry::new()),
+            proxy_credential: Mutex::new(None),
             bound_endpoint: OnceLock::new(),
+            bootstrap: bootstrap::BootstrapServer::default(),
         }
     }
 
@@ -380,6 +449,7 @@ impl ApiGateway {
         &self,
         mut router: Router,
         authn_client: Option<Arc<dyn AuthNResolverClient>>,
+        bootstrap: bool,
     ) -> Result<(Router, middleware::throttling::ThrottleKeyPruner)> {
         // Build route policy once
         let route_policy = self.build_route_policy_from_specs()?;
@@ -403,7 +473,8 @@ impl ApiGateway {
         // Fail fast on invalid throttling configuration (undefined zone refs, zero limits, etc.).
         config.validate_throttling()?;
 
-        // Collect specs once; used by MIME validation + throttling maps.
+        // Collect specs once; used by MIME validation, throttling, and
+        // per-route timeout maps.
         let specs: Vec<_> = self
             .openapi_registry
             .operation_specs
@@ -466,7 +537,9 @@ impl ApiGateway {
         let plane_policy = route_policy.clone();
 
         // 10) Auth
-        if config.auth_disabled {
+        if bootstrap {
+            router = bootstrap::restrict_to_system_routes(router, route_policy);
+        } else if config.auth_disabled {
             // Build security contexts for compatibility during migration
             let default_security_context = SecurityContext::builder()
                 .subject_id(DEFAULT_SUBJECT_ID)
@@ -551,15 +624,25 @@ impl ApiGateway {
         router = router.layer(RequestBodyLimitLayer::new(config.defaults.body_limit_bytes));
         router = router.layer(DefaultBodyLimit::max(config.defaults.body_limit_bytes));
 
-        // 6) Timeout — emits canonical `deadline_exceeded` Problem with
-        //    `application/problem+json` body when the inner service exceeds
-        //    the deadline. Layer position is unchanged (between BodyLimit
-        //    and CatchPanic).
-        router = router.layer(
-            ServiceBuilder::new()
-                .layer(HandleErrorLayer::new(timeout_to_canonical))
-                .timeout(Duration::from_secs(30)),
-        );
+        // 6) Timeout — per-route resolution of `defaults.request_timeout`:
+        //    operations declaring `.request_timeout(..)` or
+        //    `.no_request_timeout()` override the default, and proxied routes
+        //    inherit the deadline their upstream gear published. Emits a
+        //    canonical `deadline_exceeded` Problem with an
+        //    `application/problem+json` body when the deadline expires. Layer
+        //    position is unchanged (between BodyLimit and CatchPanic).
+        router = router.layer(from_fn_with_state(
+            middleware::request_timeout::build_request_timeout_state(
+                &specs,
+                config.defaults.request_timeout,
+                config.defaults.max_request_timeout,
+                config
+                    .gateway_proxy
+                    .enabled
+                    .then(|| Arc::clone(&self.proxy_registry)),
+            ),
+            middleware::request_timeout::request_timeout_middleware,
+        ));
 
         // 5) CatchPanic (converts panics to 500 before metrics sees them)
         router = router.layer(CatchPanicLayer::new());
@@ -583,6 +666,13 @@ impl ApiGateway {
 
         // 3.5) Structured access log (runs after push_req_id populates XRequestId extension)
         router = router.layer(from_fn(middleware::access_log::access_log_middleware));
+
+        // 3.1) Client address for handlers (`toolkit::http::ClientIp`),
+        // resolved as for IP-keyed throttling.
+        router = router.layer(from_fn_with_state(
+            config.trusted_proxy_hops,
+            middleware::client_ip::client_ip_middleware,
+        ));
 
         // 3) Record request_id into span + extensions and scope it for outbound
         // propagation (requires span to exist first => must be inner to Trace)
@@ -702,7 +792,7 @@ impl ApiGateway {
             router = self.mount_proxy_fallback(router)?;
         }
 
-        let (router, pruner) = self.apply_middleware_stack(router, authn_client)?;
+        let (router, pruner) = self.apply_middleware_stack(router, authn_client, false)?;
 
         let prefix = Self::normalize_prefix_path(&config.prefix_path)?;
         let router = Self::apply_prefix(router, &prefix);
@@ -780,19 +870,7 @@ impl ApiGateway {
         }
     }
 
-    /// Background HTTP server: bind, notify ready, serve until cancelled.
-    ///
-    /// This method is the lifecycle entry-point generated by the macro
-    /// (`#[toolkit::gear(..., lifecycle(...))]`).
-    pub(crate) async fn serve(
-        self: Arc<Self>,
-        cancel: CancellationToken,
-        ready: ReadySignal,
-    ) -> anyhow::Result<()> {
-        let cfg = self.get_cached_config();
-        let addr = Self::parse_bind_address(&cfg.bind_addr)?;
-        let router = self.get_or_build_router()?;
-
+    fn start_key_pruner(&self, cancel: &CancellationToken) {
         // Bound the throttling keyed stores: spawn the periodic pruner produced
         // during middleware build, tied to the lifecycle token so it stops on
         // shutdown. Without this the keyed stores grow one entry per distinct
@@ -821,6 +899,27 @@ impl ApiGateway {
                     }
                 }
             });
+        }
+    }
+
+    /// Lifecycle entry: serve on the bootstrap or newly bound listener until cancelled.
+    pub(crate) async fn serve(
+        self: Arc<Self>,
+        cancel: CancellationToken,
+        ready: ReadySignal,
+    ) -> anyhow::Result<()> {
+        let cfg = self.get_cached_config();
+        let addr = Self::parse_bind_address(&cfg.bind_addr)?;
+        let router = self.get_or_build_router()?;
+
+        self.start_key_pruner(&cancel);
+
+        if self.bootstrap.cancellation_token().is_some() {
+            if cfg.gateway_proxy.enabled {
+                self.start_proxy_sync(&cfg, cancel.clone());
+            }
+            ready.notify();
+            return self.bootstrap.serve(cancel).await;
         }
 
         // Bind the main socket.
@@ -966,16 +1065,12 @@ impl ApiGateway {
     /// throughout, and startup does not block on the first connection.
     fn start_proxy_sync(&self, cfg: &ApiGatewayConfig, cancel: CancellationToken) {
         let proxy_cfg = cfg.gateway_proxy.clone();
-        // The platform-plane credential is the single top-level `internal_auth`
-        // (outbound direction): the same block that gates inbound validation
-        // supplies the credential attached to directory polls.
-        let internal_auth = cfg.internal_auth.clone();
+        // Built at `init` from the top-level `internal_auth` (outbound
+        // direction); its clones share one token reader and refresh task.
+        let credential = self.proxy_credential.lock().clone();
         let registry = Arc::clone(&self.proxy_registry);
         tokio::spawn(Self::proxy_sync_supervisor(
-            proxy_cfg,
-            internal_auth,
-            registry,
-            cancel,
+            proxy_cfg, credential, registry, cancel,
         ));
     }
 
@@ -986,7 +1081,7 @@ impl ApiGateway {
     /// spinning.
     async fn proxy_sync_supervisor(
         cfg: GatewayProxyConfig,
-        internal_auth: Option<InternalAuthConfig>,
+        credential: Option<InternalAuthInterceptor>,
         registry: Arc<toolkit_gateway::ProxyRegistry>,
         cancel: CancellationToken,
     ) {
@@ -998,26 +1093,44 @@ impl ApiGateway {
         }
 
         let interval = Duration::from_secs(cfg.sync_interval_secs);
-        if let Some(directory) =
-            Self::connect_with_backoff(&cfg, internal_auth.as_ref(), &cancel).await
-        {
+        if let Some(directory) = Self::connect_with_backoff(&cfg, credential, &cancel).await {
             // Drive the sync loop through the `GatewayProvider` trait so the
             // edge is pluggable (built-in reverse proxy here; a Kong/Tyk adapter
             // for Mode B). The built-in provider writes into the shared registry
             // the `Forwarder` reads.
             let provider: Arc<dyn toolkit_gateway::GatewayProvider> =
                 Arc::new(toolkit_gateway::ToolKitGatewayProvider::new(registry));
-            crate::proxy::spawn_directory_sync(provider, directory, interval, cancel);
+            // The edge fetches each gear's OpenAPI document directly from the
+            // instance (ADR-0011); build the dedicated fetch client once.
+            let Some(fetcher) = Self::build_spec_fetcher() else {
+                return;
+            };
+            crate::proxy::spawn_directory_sync(provider, directory, fetcher, interval, cancel);
             tracing::info!("reverse-proxy directory-sync started");
+        }
+    }
+
+    /// Build the edge's `OpenAPI` spec fetcher, logging and returning `None` on
+    /// failure (the reverse proxy then stays inactive rather than panicking).
+    fn build_spec_fetcher() -> Option<Arc<dyn crate::proxy::SpecFetcher>> {
+        match crate::proxy::HttpSpecFetcher::new() {
+            Ok(fetcher) => Some(Arc::new(fetcher)),
+            Err(err) => {
+                tracing::error!(error = %err, "reverse proxy inactive: could not build the OpenAPI spec-fetch client");
+                None
+            }
         }
     }
 
     /// Retry [`connect_directory`](Self::connect_directory) with exponential
     /// backoff until it succeeds (returning the client) or `cancel` fires
-    /// (returning `None`).
+    /// (returning `None`). Only the connection is retried: the reverse proxy is
+    /// optional and must not block startup on a directory outage. Everything
+    /// knowable at startup (no `directory_endpoint`, an unusable or unreadable
+    /// credential) already failed `init`.
     async fn connect_with_backoff(
         cfg: &GatewayProxyConfig,
-        internal_auth: Option<&InternalAuthConfig>,
+        credential: Option<InternalAuthInterceptor>,
         cancel: &CancellationToken,
     ) -> Option<Arc<dyn DirectoryClient>> {
         const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
@@ -1025,7 +1138,7 @@ impl ApiGateway {
 
         let mut backoff = INITIAL_BACKOFF;
         loop {
-            match Self::connect_directory(cfg, internal_auth).await {
+            match Self::connect_directory(cfg, credential.clone()).await {
                 Ok(directory) => return Some(directory),
                 Err(err) => tracing::warn!(
                     error = %err,
@@ -1050,26 +1163,24 @@ impl ApiGateway {
         }
     }
 
-    /// Connect to the `DirectoryService`, attaching the platform-plane
-    /// credential when configured.
+    /// Connect to the `DirectoryService`, attaching `interceptor` (the
+    /// platform-plane credential) when there is one.
     ///
     /// # Errors
     /// Returns an error if `directory_endpoint` is unset or the connection fails.
     async fn connect_directory(
         cfg: &GatewayProxyConfig,
-        internal_auth: Option<&InternalAuthConfig>,
+        interceptor: Option<InternalAuthInterceptor>,
     ) -> anyhow::Result<Arc<dyn DirectoryClient>> {
         let endpoint = cfg.directory_endpoint.clone().ok_or_else(|| {
             anyhow::anyhow!("gateway_proxy.enabled but directory_endpoint is unset")
         })?;
 
-        let client = if let Some(internal_auth) = internal_auth {
-            let interceptor =
-                toolkit_transport_grpc::build_internal_auth_interceptor(internal_auth).await?;
-            tracing::info!("attaching platform-plane credential to edge DirectoryService polls");
-            DirectoryGrpcClient::connect_with_interceptor(endpoint.clone(), interceptor).await?
-        } else {
-            DirectoryGrpcClient::connect(endpoint.clone()).await?
+        let client = match interceptor {
+            Some(interceptor) => {
+                DirectoryGrpcClient::connect_with_interceptor(endpoint.clone(), interceptor).await?
+            }
+            None => DirectoryGrpcClient::connect(endpoint.clone()).await?,
         };
         Ok(Arc::new(client))
     }
@@ -1215,81 +1326,25 @@ impl ApiGateway {
     }
 }
 
-// Manual implementation of Gear trait with config loading
-#[async_trait]
-impl toolkit::Gear for ApiGateway {
-    async fn init(&self, ctx: &toolkit::context::GearCtx) -> anyhow::Result<()> {
-        let cfg = ctx.config_or_default::<crate::config::ApiGatewayConfig>()?;
-        // Fail init on invalid CORS combinations (wildcard+credentials):
-        // tower-http would otherwise assert-panic during eager router
-        // layering — a startup crash-loop with no pointer at the config.
-        crate::cors::validate_cors_config(&cfg).map_err(|e| anyhow::anyhow!(e))?;
-        // Fail fast when health.serve needs a separate listener but health.bind_addr is
-        // missing or unparseable, rather than crashing later in serve() after other gears
-        // have started.
-        Self::health_bind_addr(&cfg)?;
-        // Fail fast on an enabled reverse proxy with no directory_endpoint, rather than
-        // starting a proxy that silently serves 404 for every out-of-process route.
-        cfg.gateway_proxy
-            .validate()
-            .map_err(|e| anyhow::anyhow!(e))?;
-        self.config.store(Arc::new(cfg.clone()));
-
-        debug!(
-            "Effective api_gateway configuration:\n{:#?}",
-            self.config.load()
-        );
-
-        if cfg.auth_disabled {
-            tracing::info!(
-                tenant_id = %DEFAULT_TENANT_ID,
-                "Auth-disabled mode enabled with default tenant"
-            );
-        } else {
-            // Resolve AuthN Resolver client from ClientHub
-            let authn_client = ctx.client_hub().get::<dyn AuthNResolverClient>()?;
-            *self.authn_client.lock() = Some(authn_client);
-            tracing::info!("AuthN Resolver client resolved from ClientHub");
+impl ApiGateway {
+    fn publish_serving_router(&self, router: &Router, bootstrap: bool) {
+        // Keep the finalized router to be used by `serve()`.
+        if !bootstrap {
+            *self.final_router.lock() = Some(router.clone());
         }
-
-        // Build the inbound platform-plane authenticator (None in Profile 1).
-        // Done here so a misconfigured `internal_auth` fails init rather than
-        // surfacing later as a per-request 500 on co-hosted internal routes.
-        *self.internal_authenticator.lock() =
-            build_internal_authenticator(cfg.internal_auth.as_ref()).await?;
-
-        Ok(())
-    }
-}
-
-// REST host role: prepare/finalize the router, but do not start the server here.
-impl toolkit::contracts::ApiGatewayCapability for ApiGateway {
-    fn bound_endpoint(&self) -> Option<String> {
-        self.bound_endpoint.get().cloned()
-    }
-
-    fn rest_prepare(
-        &self,
-        _ctx: &toolkit::context::GearCtx,
-        router: axum::Router,
-        hc_registry: Arc<toolkit::RestHealthcheckRegistry>,
-    ) -> anyhow::Result<axum::Router> {
-        // Store for use when health routes are added in rest_finalize. A second set
-        // means rest_prepare ran twice — a lifecycle bug; fail fast rather than mask it.
-        if self.healthcheck_registry.set(hc_registry).is_err() {
-            anyhow::bail!("healthcheck_registry already set; rest_prepare called more than once");
+        if let Some(cancel) = self.bootstrap.cancellation_token() {
+            self.start_key_pruner(cancel);
+            // Materialize routes once; direct Router dispatch would rebuild them per request.
+            self.bootstrap.publish(router.clone());
         }
-
-        tracing::debug!("REST host prepared base router");
-        Ok(router)
     }
 
-    fn rest_finalize(
+    fn finalize_rest_router(
         &self,
-        _ctx: &toolkit::context::GearCtx,
-        mut router: axum::Router,
+        mut router: Router,
         hc_registry: Arc<toolkit::RestHealthcheckRegistry>,
-    ) -> anyhow::Result<axum::Router> {
+        bootstrap: bool,
+    ) -> anyhow::Result<Router> {
         let config = self.get_cached_config();
 
         if config.enable_docs {
@@ -1318,7 +1373,7 @@ impl toolkit::contracts::ApiGatewayCapability for ApiGateway {
         // gear pod. The route table is kept current by the directory-sync task started in
         // `serve()`. Mounted BEFORE the middleware stack so proxied requests traverse the
         // same auth / tracing / error-mapping layers as native routes.
-        if config.gateway_proxy.enabled {
+        if config.gateway_proxy.enabled && !bootstrap {
             router = self.mount_proxy_fallback(router)?;
         }
 
@@ -1326,7 +1381,7 @@ impl toolkit::contracts::ApiGatewayCapability for ApiGateway {
         // unprefixed OperationBuilder paths; layers run before nest() strips the prefix).
         tracing::debug!("Applying middleware stack to finalized router");
         let authn_client = self.authn_client.lock().clone();
-        let (stacked, pruner) = self.apply_middleware_stack(router, authn_client)?;
+        let (stacked, pruner) = self.apply_middleware_stack(router, authn_client, bootstrap)?;
         router = stacked;
         // Hand the keyed-store pruner paired with this router to `serve`,
         // which owns the lifecycle CancellationToken needed to bound the
@@ -1335,12 +1390,116 @@ impl toolkit::contracts::ApiGatewayCapability for ApiGateway {
 
         let prefix = Self::normalize_prefix_path(&config.prefix_path)?;
         router = Self::apply_prefix(router, &prefix);
+        if bootstrap && !prefix.is_empty() {
+            // nest() inherits explicit system fallbacks, but not the inner default fallback.
+            router = router.fallback(|| async { bootstrap::starting_response() });
+        }
 
-        // Keep the finalized router to be used by `serve()`.
-        *self.final_router.lock() = Some(router.clone());
+        self.publish_serving_router(&router, bootstrap);
 
         tracing::info!("REST host finalized router with OpenAPI endpoints and auth middleware");
         Ok(router)
+    }
+}
+
+// Manual implementation of Gear trait with config loading
+#[async_trait]
+impl toolkit::Gear for ApiGateway {
+    async fn init(&self, ctx: &toolkit::context::GearCtx) -> anyhow::Result<()> {
+        if self.bootstrap.cancellation_token().is_none() {
+            self.configure_transport(ctx).await?;
+        }
+        let cfg = self.get_cached_config();
+        if cfg.auth_disabled {
+            tracing::info!(
+                tenant_id = %DEFAULT_TENANT_ID,
+                "Auth-disabled mode enabled with default tenant"
+            );
+        } else {
+            // Resolve AuthN Resolver client from ClientHub
+            let authn_client = ctx.client_hub().get::<dyn AuthNResolverClient>()?;
+            *self.authn_client.lock() = Some(authn_client);
+            tracing::info!("AuthN Resolver client resolved from ClientHub");
+        }
+
+        Ok(())
+    }
+}
+
+// REST hosting before and after application preparation.
+#[async_trait]
+impl toolkit::contracts::ApiGatewayCapability for ApiGateway {
+    async fn rest_bootstrap(
+        &self,
+        ctx: &toolkit::GearCtx,
+        hc_registry: Arc<toolkit::RestHealthcheckRegistry>,
+        cancel: CancellationToken,
+    ) -> anyhow::Result<Option<Router>> {
+        self.configure_transport(ctx).await?;
+        let cfg = self.get_cached_config();
+        let base = self.rest_prepare(ctx, Router::new(), Arc::clone(&hc_registry))?;
+        let mut probes = Router::new().fallback(|| async { bootstrap::starting_response() });
+        if matches!(
+            cfg.health.serve,
+            HealthServeMode::Main | HealthServeMode::Both
+        ) {
+            probes = probes.merge(Self::health_routes(
+                hc_registry,
+                Duration::from_millis(cfg.healthcheck_timeout_ms),
+            ));
+        }
+        let prefix = Self::normalize_prefix_path(&cfg.prefix_path)?;
+        self.bootstrap.publish(Self::apply_prefix(probes, &prefix));
+        let addr = Self::parse_bind_address(&cfg.bind_addr)?;
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let bound = listener.local_addr()?;
+        let health_bound = self.bind_health_listener(&cfg).await?;
+        self.bootstrap.start(listener, health_bound, &cancel)?;
+        self.publish_bound_endpoint(&cfg, bound);
+        Ok(Some(base))
+    }
+
+    fn rest_finalize_bootstrap(
+        &self,
+        _ctx: &toolkit::GearCtx,
+        router: Router,
+        hc_registry: Arc<toolkit::RestHealthcheckRegistry>,
+    ) -> anyhow::Result<()> {
+        self.finalize_rest_router(router, hc_registry, true)
+            .map(drop)
+    }
+
+    async fn rest_shutdown_bootstrap(&self) -> anyhow::Result<()> {
+        self.bootstrap.shutdown().await
+    }
+
+    fn bound_endpoint(&self) -> Option<String> {
+        self.bound_endpoint.get().cloned()
+    }
+
+    fn rest_prepare(
+        &self,
+        _ctx: &toolkit::context::GearCtx,
+        router: axum::Router,
+        hc_registry: Arc<toolkit::RestHealthcheckRegistry>,
+    ) -> anyhow::Result<axum::Router> {
+        // Store for use when health routes are added in rest_finalize. A second set
+        // means rest_prepare ran twice — a lifecycle bug; fail fast rather than mask it.
+        if self.healthcheck_registry.set(hc_registry).is_err() {
+            anyhow::bail!("healthcheck_registry already set; rest_prepare called more than once");
+        }
+
+        tracing::debug!("REST host prepared base router");
+        Ok(router)
+    }
+
+    fn rest_finalize(
+        &self,
+        _ctx: &toolkit::context::GearCtx,
+        router: axum::Router,
+        hc_registry: Arc<toolkit::RestHealthcheckRegistry>,
+    ) -> anyhow::Result<axum::Router> {
+        self.finalize_rest_router(router, hc_registry, false)
     }
 
     fn as_registry(&self) -> &dyn toolkit::contracts::OpenApiRegistry {
@@ -1394,63 +1553,46 @@ impl OpenApiRegistry for ApiGateway {
     }
 }
 
-/// Build the inbound platform-plane validator from configuration.
-///
-/// Shared-secret is built directly; kube (`TokenReview`) requires the
-/// `k8s-auth` feature and uses the shared
-/// `toolkit_k8s_auth::build_cached_k8s_authenticator` (also used by `grpc-hub`
-/// and the `OoP` bootstrap) so all three agree on what `provider: kube` means
-/// and how it is cached. Without the feature, `provider: kube` is a hard error
-/// rather than a silent enforcement downgrade. `Ok(None)` only when no
-/// `internal_auth` is configured (Profile 1).
-#[cfg_attr(not(feature = "k8s-auth"), allow(clippy::unused_async))]
+/// Build the inbound platform-plane validator from configuration, via the
+/// shared [`toolkit_security::build_inbound_authenticator`] (also used by
+/// `grpc-hub` and the `OoP` bootstrap). `provider: kube` needs the `k8s-auth`
+/// feature; without it, it is a hard error rather than a silent enforcement
+/// downgrade. `Ok(None)` only when no `internal_auth` is configured (Profile 1).
 async fn build_internal_authenticator(
     cfg: Option<&InternalAuthConfig>,
 ) -> Result<Option<DynInternalAuthenticator>> {
-    let Some(cfg) = cfg else {
-        return Ok(None);
-    };
-
-    // Shared-secret (and any future dependency-light provider) builds here. An
-    // unusable secret fails the build rather than falling through to the kube
-    // branch, which would report the wrong problem.
-    match cfg.build_authenticator()? {
-        toolkit_security::BuiltAuthenticator::Built(auth) => {
-            tracing::info!("Initializing shared-secret platform-plane authenticator");
-            return Ok(Some(auth));
-        }
-        toolkit_security::BuiltAuthenticator::RequiresExternalBackend => {}
-    }
-
     #[cfg(feature = "k8s-auth")]
-    {
-        if cfg.is_kube() {
-            tracing::info!("Initializing Kubernetes TokenReview platform-plane authenticator");
-            let audiences = cfg.kube_audiences().unwrap_or_default().to_vec();
-            let auth = toolkit_k8s_auth::build_cached_k8s_authenticator(
-                audiences,
-                Some(toolkit_security::DEFAULT_TOKEN_REVIEW_CACHE_TTL),
-                None,
-            )
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!("failed to init Kubernetes TokenReview authenticator: {e}")
-            })?;
-            return Ok(Some(auth));
-        }
-    }
+    let kube = Some(toolkit_k8s_auth::kube_authenticator_builder(
+        Some(toolkit_security::DEFAULT_TOKEN_REVIEW_CACHE_TTL),
+        None,
+    ));
     #[cfg(not(feature = "k8s-auth"))]
-    {
-        if cfg.is_kube() {
-            anyhow::bail!(
-                "api-gateway internal_auth provider=kube requires the `k8s-auth` feature"
-            );
-        }
-    }
+    let kube = None;
+    toolkit_security::build_inbound_authenticator(cfg, kube)
+        .await
+        .map_err(|e| anyhow::anyhow!("api-gateway: {e}"))
+}
 
-    anyhow::bail!(
-        "internal_auth is configured but no authenticator could be built for the selected provider"
-    )
+/// The inbound platform-plane validator: the one the host registered in the
+/// `ClientHub` as a [`DynInternalAuthenticator`] (a host-built validator, such
+/// as an `OAuth2` client-credentials one, that no `InternalAuthConfig`
+/// provider describes), else the one `internal_auth` configures. Both at once
+/// is an error, so neither can silently replace the other. An injected
+/// validator covers the inbound direction only: with `internal_auth` unset,
+/// the reverse proxy's `DirectoryService` polls carry no credential, as in
+/// Profile 1.
+async fn select_internal_authenticator(
+    cfg: Option<&InternalAuthConfig>,
+    injected: Option<Arc<DynInternalAuthenticator>>,
+) -> Result<Option<DynInternalAuthenticator>> {
+    match (cfg, injected) {
+        (Some(_), Some(_)) => Err(anyhow::anyhow!(
+            "api-gateway: `internal_auth` is configured and the host also registered a \
+             platform-plane authenticator; configure one of them"
+        )),
+        (None, Some(injected)) => Ok(Some(DynInternalAuthenticator::clone(&injected))),
+        (cfg, None) => build_internal_authenticator(cfg).await,
+    }
 }
 
 /// Enrich throttled operations with their zones' numeric limits.
@@ -1674,13 +1816,68 @@ mod tests {
     #[tokio::test]
     async fn build_internal_authenticator_rejects_kube_without_feature() {
         let cfg = InternalAuthConfig::Kube {
-            audiences: vec!["toolkit-internal".to_owned()],
-            token_path: None,
+            verify: Some(toolkit_security::KubeVerify {
+                audiences: vec!["toolkit-internal".to_owned()],
+            }),
+            present: None,
         };
         let err = build_internal_authenticator(Some(&cfg))
             .await
             .expect_err("kube provider must error without the k8s-auth feature");
         assert!(err.to_string().contains("k8s-auth"));
+    }
+
+    fn shared_secret_config() -> InternalAuthConfig {
+        InternalAuthConfig::SharedSecret {
+            secret: "dev-internal-token".to_owned().into(),
+            peer_name: "toolkit-internal".to_owned(),
+        }
+    }
+
+    async fn shared_secret_authenticator() -> Arc<DynInternalAuthenticator> {
+        let auth = build_internal_authenticator(Some(&shared_secret_config()))
+            .await
+            .unwrap()
+            .expect("shared-secret authenticator");
+        Arc::new(auth)
+    }
+
+    /// A host-registered validator is used when `internal_auth` is not set.
+    #[tokio::test]
+    async fn select_internal_authenticator_takes_the_injected_one() {
+        let injected = shared_secret_authenticator().await;
+        let auth = select_internal_authenticator(None, Some(injected))
+            .await
+            .unwrap();
+        assert!(auth.is_some());
+    }
+
+    /// Configuration and injection at once fail init: neither may silently
+    /// replace the other.
+    #[tokio::test]
+    async fn select_internal_authenticator_refuses_config_and_injection() {
+        let injected = shared_secret_authenticator().await;
+        let err = select_internal_authenticator(Some(&shared_secret_config()), Some(injected))
+            .await
+            .expect_err("config and injection together must fail");
+        assert!(err.to_string().contains("configure one of them"), "{err}");
+    }
+
+    /// Without an injected validator, configuration decides, as before.
+    #[tokio::test]
+    async fn select_internal_authenticator_falls_back_to_config() {
+        assert!(
+            select_internal_authenticator(None, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            select_internal_authenticator(Some(&shared_secret_config()), None)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// Profile 1 (no inbound authenticator): the middleware stack still builds
@@ -1693,7 +1890,7 @@ mod tests {
         };
         let api = ApiGateway::new(config);
         let _router = api
-            .apply_middleware_stack(Router::new(), None)
+            .apply_middleware_stack(Router::new(), None, false)
             .expect("stack builds without a platform-plane authenticator");
     }
 
@@ -1717,8 +1914,93 @@ mod tests {
         *api.internal_authenticator.lock() = Some(auth);
 
         let _router = api
-            .apply_middleware_stack(Router::new(), None)
+            .apply_middleware_stack(Router::new(), None, false)
             .expect("stack builds with the platform-plane layer");
+    }
+
+    /// Serve one request for `/slow` (a handler that sleeps `handler_delay`)
+    /// through the full middleware stack configured with `request_timeout`.
+    async fn call_slow_route(
+        request_timeout: Duration,
+        handler_delay: Duration,
+    ) -> axum::response::Response {
+        use tower::ServiceExt;
+
+        let mut config = ApiGatewayConfig {
+            auth_disabled: true,
+            ..Default::default()
+        };
+        config.defaults.request_timeout = request_timeout;
+        let api = ApiGateway::new(config);
+        let router = Router::new().route(
+            "/slow",
+            axum::routing::get(move || async move {
+                tokio::time::sleep(handler_delay).await;
+                "done"
+            }),
+        );
+        let (router, _pruner) = api
+            .apply_middleware_stack(router, None, false)
+            .expect("stack builds");
+        router
+            .oneshot(
+                axum::extract::Request::builder()
+                    .uri("/slow")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// The timeout layer uses `defaults.request_timeout`: a handler slower
+    /// than the configured deadline gets the canonical 504.
+    #[tokio::test]
+    async fn request_timeout_from_config_cuts_off_slow_handler() {
+        let resp = call_slow_route(Duration::from_millis(50), Duration::from_secs(5)).await;
+        assert_eq!(resp.status(), http::StatusCode::GATEWAY_TIMEOUT);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            body.contains("50ms"),
+            "detail should name the deadline: {body}"
+        );
+    }
+
+    /// A handler within the configured deadline completes normally.
+    #[tokio::test]
+    async fn request_timeout_from_config_lets_handler_finish() {
+        let resp = call_slow_route(Duration::from_secs(5), Duration::from_millis(50)).await;
+        assert_eq!(resp.status(), http::StatusCode::OK);
+    }
+
+    /// `init` refuses a zero `defaults.request_timeout`.
+    #[tokio::test]
+    async fn init_rejects_zero_request_timeout() {
+        struct Provider(serde_json::Value);
+        impl toolkit::config::ConfigProvider for Provider {
+            fn get_gear_config(&self, _gear: &str) -> Option<&serde_json::Value> {
+                Some(&self.0)
+            }
+        }
+        let ctx = toolkit::context::GearCtx::new(
+            "api-gateway",
+            uuid::Uuid::new_v4(),
+            Arc::new(Provider(serde_json::json!({
+                "config": {
+                    "bind_addr": "127.0.0.1:0",
+                    "defaults": { "request_timeout": "0s" }
+                }
+            }))),
+            Arc::new(toolkit::ClientHub::new()),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let err = toolkit::Gear::init(&ApiGateway::default(), &ctx)
+            .await
+            .expect_err("zero request_timeout must fail init");
+        assert!(err.to_string().contains("request_timeout"), "{err}");
     }
 
     /// `build_router` always builds fresh: an earlier revision short-circuited
@@ -1767,12 +2049,11 @@ mod tests {
         assert!(err.to_string().contains("directory_endpoint"));
     }
 
-    /// `connect_directory` takes the credential-attach branch when an
-    /// `internal_auth` config is supplied: the shared-secret interceptor is
-    /// built and attached before the connect attempt. The endpoint is
-    /// unreachable, so the connect itself fails after exhausting retries — but
-    /// the outbound platform-plane path (`cpt-cf-adr-two-plane-auth`) is
-    /// exercised.
+    /// `connect_directory` takes the credential-attach branch when given an
+    /// interceptor: the shared-secret credential is built and attached before
+    /// the connect attempt. The endpoint is unreachable, so the connect itself
+    /// fails after exhausting retries — but the outbound platform-plane path
+    /// (`cpt-cf-adr-two-plane-auth`) is exercised.
     #[tokio::test]
     async fn connect_directory_attaches_internal_auth_credential() {
         let cfg = GatewayProxyConfig {
@@ -1787,7 +2068,17 @@ mod tests {
             secret: "dev-internal-token".to_owned().into(),
             peer_name: "toolkit-internal".to_owned(),
         };
-        let result = ApiGateway::connect_directory(&cfg, Some(&internal)).await;
+        let interceptor = ApiGateway::proxy_credential(
+            &proxy_config(true, Some(internal)),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("shared secret builds");
+        assert!(
+            interceptor.is_some(),
+            "internal_auth must yield a credential"
+        );
+        let result = ApiGateway::connect_directory(&cfg, interceptor).await;
         assert!(
             result.is_err(),
             "connect must fail against an unreachable directory endpoint"
@@ -1806,6 +2097,120 @@ mod tests {
         };
         let registry = Arc::new(toolkit_gateway::ProxyRegistry::new());
         ApiGateway::proxy_sync_supervisor(cfg, None, registry, CancellationToken::new()).await;
+    }
+
+    fn kube_internal_auth(token_path: Option<std::path::PathBuf>) -> InternalAuthConfig {
+        InternalAuthConfig::Kube {
+            verify: Some(toolkit_security::KubeVerify {
+                audiences: vec!["toolkit-internal".to_owned()],
+            }),
+            present: token_path.map(|token_path| toolkit_security::KubePresent { token_path }),
+        }
+    }
+
+    fn unique_token_path(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir()
+            .join(format!("gw-cred-{tag}-{}-{n}", std::process::id()))
+            .join("token")
+    }
+
+    fn proxy_config(enabled: bool, internal_auth: Option<InternalAuthConfig>) -> ApiGatewayConfig {
+        ApiGatewayConfig {
+            gateway_proxy: GatewayProxyConfig {
+                enabled,
+                directory_endpoint: Some("http://127.0.0.1:1".to_owned()),
+                ..Default::default()
+            },
+            internal_auth,
+            ..Default::default()
+        }
+    }
+
+    /// No outbound credential is built (and no token file read) when nothing
+    /// would use it: no `internal_auth` (Profile 1), or the proxy disabled.
+    #[tokio::test]
+    async fn proxy_credential_is_none_when_unused() {
+        let cancel = CancellationToken::new();
+        assert!(
+            ApiGateway::proxy_credential(&proxy_config(true, None), &cancel)
+                .await
+                .expect("Profile 1 needs no credential")
+                .is_none()
+        );
+        // The token file does not exist: success proves it was never read.
+        let unreadable = kube_internal_auth(Some(unique_token_path("proxy-off")));
+        assert!(
+            ApiGateway::proxy_credential(&proxy_config(false, Some(unreadable)), &cancel)
+                .await
+                .expect("a disabled proxy reads no token file")
+                .is_none()
+        );
+    }
+
+    /// `kube` without a `present` block would leave the edge's directory polls
+    /// unauthenticated, so no credential is built. (`validate_proxy_credential`
+    /// already refuses this config; this pins the builder's own answer.)
+    #[tokio::test]
+    async fn proxy_credential_requires_kube_present_block() {
+        let err = ApiGateway::proxy_credential(
+            &proxy_config(true, Some(kube_internal_auth(None))),
+            &CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("kube without a present block must not connect unauthenticated");
+        assert!(
+            matches!(
+                err,
+                OutboundCredentialError::Config(
+                    toolkit_security::InvalidOutboundAuth::MissingKubePresent
+                )
+            ),
+            "got {err:?}"
+        );
+    }
+
+    /// An unreadable token file fails the build (and so `init`), naming the
+    /// file, instead of being retried behind a ready gateway.
+    #[tokio::test]
+    async fn proxy_credential_fails_on_an_unreadable_token() {
+        let path = unique_token_path("unreadable");
+        let err = ApiGateway::proxy_credential(
+            &proxy_config(true, Some(kube_internal_auth(Some(path.clone())))),
+            &CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("a missing token file cannot be read");
+        assert!(
+            matches!(err, OutboundCredentialError::TokenUnreadable { .. }),
+            "got {err:?}"
+        );
+        assert!(
+            err.to_string().contains(&path.display().to_string()),
+            "error must name the token file: {err}"
+        );
+    }
+
+    /// A readable token file yields the credential.
+    #[tokio::test]
+    async fn proxy_credential_reads_the_projected_token() {
+        let path = unique_token_path("readable");
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&path, "kube.sa.jwt").await.unwrap();
+        let credential = ApiGateway::proxy_credential(
+            &proxy_config(true, Some(kube_internal_auth(Some(path.clone())))),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("a readable token builds");
+        assert!(credential.is_some());
+        tokio::fs::remove_dir_all(path.parent().unwrap()).await.ok();
     }
 
     /// `start_proxy_sync` spawns the supervisor task; with no endpoint the task

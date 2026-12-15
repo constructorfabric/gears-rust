@@ -1,7 +1,7 @@
 [package]
 name = "cf-gears-oagw"
 description = "OAGW module - discovers and routes to plugins"
-version = "0.6.2"
+version = "0.10.2"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -20,6 +20,7 @@ path = "src/lib.rs"
 # FIPS-140-3: compile TLS deps with FIPS-approved cipher suites only
 fips = ["toolkit-http/fips", "toolkit-http-proxy/fips"]
 test-utils = [
+    "authz-resolver-sdk/test-util",
     "toolkit-http-proxy/test-utils",
     "axum/ws",
     "credstore-sdk/test-util",
@@ -50,12 +51,14 @@ cluster = ["dep:cluster-sdk"]
 grpc-client = ["cluster", "cluster-sdk/grpc-client"]
 
 [dependencies]
-oagw-sdk = { path = "../oagw-sdk", package="cf-gears-oagw-sdk", version = "0.5.16", features = ["axum"] }
+oagw-sdk = { path = "../oagw-sdk", package="cf-gears-oagw-sdk", version = "0.8.1", features = ["axum"] }
 toolkit = { workspace = true }
 toolkit-auth = { workspace = true }
 toolkit-canonical-errors = { workspace = true, features = ["axum"] }
 toolkit-gts = { workspace = true }
 toolkit-http = { workspace = true }
+# Upstream circuit breakers, with their OpenTelemetry observer.
+toolkit-resilience = { workspace = true, features = ["otel"] }
 toolkit-security = { workspace = true }
 toolkit-macros = { workspace = true }
 toolkit-utils = { workspace = true, features = ["humantime-serde"] }
@@ -72,9 +75,9 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
 gts = { workspace = true }
+schemars = { workspace = true }
 utoipa = { workspace = true }
-types-registry-sdk = { workspace = true }
-types-registry = { workspace = true }
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
 tenant-resolver-sdk = { workspace = true }
 tenant-resolver = { workspace = true }
@@ -88,6 +91,7 @@ opentelemetry = { workspace = true }
 heck = { workspace = true }
 # CP deps
 dashmap = { workspace = true }
+zeroize = { workspace = true }
 parking_lot = { workspace = true }
 psl = { workspace = true }
 thiserror = { workspace = true }
@@ -99,12 +103,15 @@ sea-orm-migration = { workspace = true }
 time = { workspace = true }
 # DP deps
 form_urlencoded = "1"
+percent-encoding = { workspace = true }
+unicode-normalization = { workspace = true }
 lru = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }
 tokio = { workspace = true, features = ["time"] }
 tokio-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
+h2 = { workspace = true }
 # Upstream proxy engine (ADR-0019)
 toolkit-http-proxy = { workspace = true }
 http-body-util = { workspace = true }
@@ -116,11 +123,14 @@ rustls-pki-types = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true }
 
 [dev-dependencies]
+authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 cf-gears-oagw = { path = ".", features = ["test-utils"] }
 credstore-sdk = { workspace = true, features = ["test-util"] }
-toolkit = { workspace = true, features = ["bootstrap"] }
+toolkit = { workspace = true, features = ["bootstrap", "test-support"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 types-registry-sdk = { workspace = true, features = ["test-util"] }
+# The real registry, for managed admission of the OAGW catalog.
+types-registry = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "net", "test-util"] }
 tower = { workspace = true, features = ["util"] }
 hyper = { workspace = true }
@@ -129,6 +139,9 @@ http-body-util = { workspace = true }
 async-trait = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 httpmock = { workspace = true }
+# Verify the private_key_jwt client assertions the OAuth2 plugin signs.
+jsonwebtoken = { workspace = true }
+toolkit-security = { workspace = true, features = ["jwt"] }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 futures-util = { workspace = true }
@@ -136,6 +149,8 @@ toolkit-db = { workspace = true, features = ["sqlite", "pg", "test-support"] }
 testcontainers = { workspace = true }
 test-containers = { workspace = true }
 tracing-test = { workspace = true }
+# Capture every crate's events in the private_key_jwt leak tests.
+tracing-subscriber = { workspace = true }
 # Seeded random writes for the proxy cache's model test (ADR-0020).
 rand = { workspace = true }
 # Properties of the proxy cache's change-log decoder (ADR-0020).

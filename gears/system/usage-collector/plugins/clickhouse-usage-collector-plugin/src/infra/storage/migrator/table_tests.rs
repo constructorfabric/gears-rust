@@ -2,10 +2,16 @@ use super::{Table, cluster_local_engine, ttl_expr};
 use crate::infra::storage::topology::{CATALOG_TABLE, RECORDS_TABLE, Topology};
 
 fn cluster(records_local: &str, catalog_local: &str) -> Topology {
+    cluster_at(records_local, catalog_local, None)
+}
+
+/// [`cluster`] with the local tables under a configured Keeper path.
+fn cluster_at(records_local: &str, catalog_local: &str, zoo_path: Option<&str>) -> Topology {
     Topology::Cluster {
         name: "uc".to_owned(),
         records_local: records_local.to_owned(),
         catalog_local: catalog_local.to_owned(),
+        zoo_path: zoo_path.map(str::to_owned),
         insert_quorum: None,
     }
 }
@@ -62,6 +68,27 @@ fn cluster_is_a_replicated_local_table_behind_a_distributed_one() {
     );
 }
 
+/// A configured Keeper path becomes the local table's first engine argument,
+/// with the `{replica}` replica name; the `Distributed` table is unaffected.
+#[test]
+fn cluster_local_table_uses_the_configured_zoo_path() {
+    let topology = cluster_at("rec_l", "cat_l", Some("/p/{shard}/{table}"));
+    let ddl = table(RECORDS_TABLE).to_ddl(&topology, 60).unwrap();
+    assert!(
+        ddl[0].contains(
+            "\nENGINE = ReplicatedReplacingMergeTree('/p/{shard}/{table}', '{replica}', v)\n"
+        ),
+        "{}",
+        ddl[0]
+    );
+    assert_eq!(
+        ddl[1],
+        "CREATE TABLE IF NOT EXISTS usage_records ON CLUSTER uc\n\
+         AS rec_l\n\
+         ENGINE = Distributed(uc, currentDatabase(), rec_l, cityHash64(id))"
+    );
+}
+
 /// Swapped default names land where configured.
 #[test]
 fn cluster_uses_the_local_table_configured_for_the_logical_one() {
@@ -99,7 +126,7 @@ fn ttl_uses_the_column_directly() {
         "created_at + INTERVAL 5 SECOND DELETE"
     );
     assert_eq!(
-        cluster_local_engine(None).name(),
+        cluster_local_engine(None, None).name(),
         "ReplicatedReplacingMergeTree"
     );
 }

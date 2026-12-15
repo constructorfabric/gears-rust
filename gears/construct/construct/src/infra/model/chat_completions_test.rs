@@ -24,6 +24,7 @@ const TOOL_CALLS: &str = include_str!("fixtures/chat_tool_calls.json");
 const STRUCTURED: &str = include_str!("fixtures/chat_structured.json");
 const CONTENT_FILTER: &str = include_str!("fixtures/chat_content_filter.json");
 const PROMPT_MARKER: &str = "1. work_history: Acme, teacher";
+const SUBJECT: Uuid = Uuid::from_u128(0x5b1e_c7a0_0000_4000_8000_0000_0000_0001);
 
 #[resource_error("gts.cf.core.oagw.proxy.v1~")]
 struct ProxyError;
@@ -216,6 +217,7 @@ fn planner_request() -> ModelRequest {
         }],
         answer: AnswerKind::Text,
         max_output_tokens: Some(512),
+        subject_id: SUBJECT,
     }
 }
 
@@ -233,6 +235,7 @@ fn verdict_request() -> ModelRequest {
             }),
         },
         max_output_tokens: None,
+        subject_id: SUBJECT,
     }
 }
 
@@ -290,6 +293,7 @@ async fn the_request_goes_to_the_upstream_in_chat_completions_form() {
                 },
             }],
             "max_completion_tokens": 512,
+            "user": SUBJECT.to_string(),
         })
     );
 }
@@ -529,6 +533,50 @@ async fn an_oagw_failure_maps_by_its_kind_and_names_only_the_kind() {
             .complete(&context(), &planner_request())
             .await;
         assert_eq!(got, Err(expected));
+    }
+}
+
+/// SREF-SDK-008: an `X-OAGW-Secret-Ref` rejection (`InvalidSecretRef`, each
+/// code) maps to a refusal that names only the kind.
+#[tokio::test]
+async fn an_invalid_secret_ref_is_a_refusal() {
+    let failures: [Failure; 3] = [
+        || {
+            ProxyError::invalid_argument()
+                .with_field_violation(
+                    oagw_sdk::SECRET_REF_HEADER,
+                    "bad",
+                    oagw_sdk::field::INVALID_SECRET_REF,
+                )
+                .create()
+        },
+        || {
+            ProxyError::invalid_argument()
+                .with_field_violation(
+                    oagw_sdk::SECRET_REF_HEADER,
+                    "not here",
+                    oagw_sdk::field::SECRET_REF_NOT_ALLOWED,
+                )
+                .create()
+        },
+        || {
+            ProxyError::invalid_argument()
+                .with_field_violation(
+                    oagw_sdk::SECRET_REF_HEADER,
+                    "send one",
+                    oagw_sdk::field::SECRET_REF_REQUIRED,
+                )
+                .create()
+        },
+    ];
+    for failure in failures {
+        let got = model_behind(FakeGateway::failing(failure))
+            .complete(&context(), &planner_request())
+            .await;
+        assert_eq!(
+            got,
+            Err(ModelError::Refused("OAGW InvalidSecretRef".to_owned()))
+        );
     }
 }
 

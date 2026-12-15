@@ -165,6 +165,7 @@ Throughout, `tenant` omitted means the caller's own tenant, which for a platform
    3. [x] - `p1` - Record its outcome: the old and new value, scope and operation on success, or the error that rejected it; a failing change stores nothing and does not stop the others, and every rejected entry — at the gate, at validation or at commit — publishes `event_value_change_failed` under the batch's change set - `inst-vw-batch-7`
 6. [x] - `p1` - Evict the local cache for every committed change, then publish the committed keys under the change set id - `inst-vw-batch-8`
 7. [x] - `p1` - **RETURN** `200` with one entry per change; the status reflects that every item was answered, and the caller reads the outcomes - `inst-vw-batch-9`
+8. [x] - `p1` - On every exit, **IF** the caller is non-interactive and a batch entry's declaration requires step-up → count `settings_step_up_total` by `operation` `batch` and `result` `service_principal` for the refusal made before the entries are judged - `inst-vw-batch-11`
 
 ### Revert a Value
 
@@ -289,12 +290,12 @@ Throughout, `tenant` omitted means the caller's own tenant, which for a platform
 
 - [x] `p1` - **ID**: `cpt-cf-settings-service-algo-value-writes-commit`
 
-**Input**: A declaration, a target tenant, the new value or a removal, the `If-Match` tag the caller presented, the actor and the change set id
+**Input**: A declaration, a target tenant, the new value or a removal, the `If-Match` tag the caller presented, the actor and the change set id, and the kind of change for the per-type counter
 
 **Output**: The committed change with its old and new value and new tag, or the reason it stored nothing
 
 **Steps**:
-1. [x] - `p1` - **IF** the change carries a value → validate it through the Type Validator against `value_type_id`, including the size cap and numeric canonicality; **IF** invalid → **RETURN** rejected with field-level detail, nothing stored - `inst-vw-commit-1`
+1. [x] - `p1` - **IF** the change carries a value **AND** the setting is declared by its own published type **AND** that type, as this process holds it, disagrees with the declaration's `has_secret_trait` → **RETURN** `409` `secretness_changed`, nothing stored anywhere: the row alone would decide where a credential is held, and a declaration its own type no longer agrees with is not a rule to store one by. **IF** the change carries a value → validate it through the Type Validator against `value_type_id`, including the size cap and numeric canonicality; **IF** invalid → **RETURN** rejected with field-level detail, nothing stored - `inst-vw-commit-1`
 2. [x] - `p1` - Judge the caller's `If-Match` against the current row before anything leaves the process — a stale or missing tag is refused here, so a refused write creates no store entry and no intent row; the commit judges it again under its lock, which is the check that decides — then, **IF** the declaration has the `secret` trait **AND** the change carries a value → hand the plaintext to the Secret Manager port before the transaction opens, since the Credential Store cannot join it, and take back a `secret_ref` unique to this write; **IF** nothing is bound to the port or the store cannot answer → **RETURN** rejected `503`; plaintext is never written to `value`, and a transaction that then fails releases the entry again - `inst-vw-commit-4`
 3. [x] - `p1` - Begin one transaction for this change alone; a request of several changes never shares one - `inst-vw-commit-2`
 4. [x] - `p1` - DB: SELECT the declaration row again under a share lock held to the commit — a retire or a major upgrade already under way holds that row for update, so the read waits for it and sees the outcome, and one that starts later waits for this commit and retains or copies this value; **IF** its `status` is `retired` → **RETURN** rejected as retired, nothing stored; the row written below and its audit record take this read's `data_classification` and secret trait, never the gate's snapshot; the caller's own effective access is derived again from the restriction rows on the chain the gate resolved — a restriction change takes the declaration row for update, so one under way is seen once it commits and one that starts later waits for this commit — **IF** `hidden` → **RETURN** `404`, **IF** otherwise not `overridable` → **RETURN** `403`; **IF** the declaration came to require step-up since the gate and no verified step-up stands behind this write → **RETURN** the `401` challenge — then DB: SELECT the scope's own row for the declaration, if any, and compute its value state tag; **IF** the presented tag does not match → **RETURN** rejected `412`, nothing stored, the stored value being the other writer's - `inst-vw-commit-3`
@@ -304,6 +305,7 @@ Throughout, `tenant` omitted means the caller's own tenant, which for a platform
 8. [x] - `p1` - Evict the local cache for the key at the target, key-wide when the scope class is `cascading`, so descendants re-resolve lazily - `inst-vw-commit-8`
 9. [x] - `p1` - Publish `event_value_changed` through the Change Publisher port, and on a rejection `event_value_change_failed` with the reason and the change set id — minted before the gate, so a refusal at the gate carries it too — so a failed change is a durable notification an operator can join to its request; a validation failure's reason is its field and code only, never the message, which may name part of the submitted value; count the outcome on `settings_value_writes_total` - `inst-vw-commit-9`
 10. [x] - `p1` - **RETURN** the old value, the new value, the scope and the new tag - `inst-vw-commit-10`
+11. [x] - `p1` - On every exit of this algorithm, count `settings_changes_total` by `change_type` — the kind of change from the Input: `clone` for a cloned value, else `set` for the `create` and `change` operations of step 6 (an adopted staged secret included), `revert`, `remove` — and `outcome` beside `settings_value_writes_total`: `committed` after the durable commit of step 7, `rejected` on a rejection at the gate, at validation or at commit, never inside the transaction; an entry whose kind cannot be determined — an unrecognised operation, a refusal on its text — counts on `settings_value_writes_total` only; a batch counts each entry it judges - `inst-vw-commit-11`
 
 ### Value State Tag
 
@@ -484,7 +486,7 @@ A write to a `secret`-trait declaration **MUST** hand the plaintext to the Secre
 
 - [x] `p1` - **ID**: `cpt-cf-settings-service-dod-value-writes-observability`
 
-Every committed change **MUST** publish `event_value_changed` and every rejected one — at the gate, at validation or at commit — `event_value_change_failed` with its reason and its change set id — for a validation failure the field and code only, since the event travels further than the answer and the value may be a credential or personal data — and the service **MUST** expose `settings_value_writes_total` by result, `settings_value_write_failure_ratio` for the platform dashboards, and `settings_step_up_total` by operation and result.
+Every committed change **MUST** publish `event_value_changed` and every rejected one — at the gate, at validation or at commit — `event_value_change_failed` with its reason and its change set id — for a validation failure the field and code only, since the event travels further than the answer and the value may be a credential or personal data — and the service **MUST** expose `settings_value_writes_total` by result, from which the platform dashboards derive `settings_value_write_failure_ratio` (not emitted by the gear), and `settings_step_up_total` by operation and result, with `settings_changes_total` by `change_type` and `outcome` as the per-type breakdown of the first.
 
 **Implements**:
 - `cpt-cf-settings-service-algo-value-writes-commit`
@@ -532,3 +534,6 @@ Every committed change **MUST** publish `event_value_changed` and every rejected
 - [x] An overwrite by a platform administrator over a row a tenant set withholds the new setter from the tenant reader, and an overwrite by the tenant over a platform-set row shows it
 - [x] The effective value embedded in a validate, revert or remove response is rendered for the reader: the scopes above its tenant collapsed into one `above` entry, `source_scope` and `fallback_scope` absent when above, and a setter off the path from the reader tenant to the entry's scope withheld
 - [x] Set, batch and clone responses carry no provenance and are unchanged
+- [x] A set, a revert, a remove and a clone each count one change of their type on `settings_changes_total`, `committed` or `rejected`, and a batch of three counts three; an entry refused on its text counts on `settings_value_writes_total` only
+- [x] A batch by a non-interactive caller touching a declaration that requires step-up counts one `settings_step_up_total` outcome under `batch`/`service_principal`
+- [x] A change whose commit fails counts `rejected`, not `committed`

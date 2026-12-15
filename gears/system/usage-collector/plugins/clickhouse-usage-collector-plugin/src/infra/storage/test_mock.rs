@@ -74,6 +74,7 @@ pub fn cluster_topology() -> Topology {
         name: "uc".to_owned(),
         records_local: "usage_records_local".to_owned(),
         catalog_local: "usage_type_catalog_local".to_owned(),
+        zoo_path: None,
         insert_quorum: None,
     }
 }

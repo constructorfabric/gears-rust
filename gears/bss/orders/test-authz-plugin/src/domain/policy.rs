@@ -19,8 +19,8 @@ use toolkit_macros::domain_model;
 use uuid::Uuid;
 
 use crate::config::{
-    ConfigError, Grant, OrdersTestAuthZPluginConfig, PredicateSpec, Rule, SubjectMatch,
-    UUID_PROPERTIES,
+    ConfigError, Grant, OrdersTestAuthZPluginConfig, PredicateSpec, ResourceTypeMatch, Rule,
+    SubjectMatch, UUID_PROPERTIES,
 };
 
 /// The wildcard token: a trailing resource-type suffix, or the sole action.
@@ -181,14 +181,12 @@ impl Policy {
             return permit(Vec::new());
         }
 
-        let deny_reason = failure.map(|f| DenyReason {
-            error_code: match f {
-                DelegationFailure::Required => DELEGATION_PROOF_REQUIRED,
-                DelegationFailure::Invalid => DELEGATION_PROOF_INVALID,
-            }
-            .to_owned(),
-            details: None,
-        });
+        // Every denial carries an error code (required for batch evaluation).
+        let deny_reason = Some(DenyReason::new(match failure {
+            Some(DelegationFailure::Required) => DELEGATION_PROOF_REQUIRED,
+            Some(DelegationFailure::Invalid) => DELEGATION_PROOF_INVALID,
+            None => DenyReason::INSUFFICIENT_PERMISSIONS,
+        }));
         EvaluationResponse {
             decision: false,
             context: EvaluationResponseContext {
@@ -308,7 +306,10 @@ impl SubjectMatcher {
 }
 
 impl Matcher {
-    fn new(resource_type: &str) -> Self {
+    fn new(resource_type: &str, matching: ResourceTypeMatch) -> Self {
+        if matching == ResourceTypeMatch::Prefix {
+            return Self::Prefix(resource_type.to_owned());
+        }
         match resource_type.strip_suffix(WILDCARD) {
             Some(prefix) => Self::Prefix(prefix.to_owned()),
             None => Self::Exact(resource_type.to_owned()),
@@ -353,7 +354,7 @@ impl From<&Rule> for CompiledRule {
     fn from(rule: &Rule) -> Self {
         Self {
             subject: SubjectMatcher::from(&rule.subject),
-            resource: Matcher::new(&rule.resource_type),
+            resource: Matcher::new(&rule.resource_type, rule.resource_type_match),
             actions: Actions::new(&rule.actions),
             paths: rule
                 .paths
@@ -379,7 +380,7 @@ impl From<&Grant> for CompiledGrant {
     fn from(grant: &Grant) -> Self {
         Self {
             subject: SubjectMatcher::from(&grant.subject),
-            resource: Matcher::new(&grant.resource_type),
+            resource: Matcher::new(&grant.resource_type, grant.resource_type_match),
             action: Actions::new(std::slice::from_ref(&grant.action)),
         }
     }

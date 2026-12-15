@@ -22,7 +22,8 @@ use crate::reason::DenialReason;
 pub struct PluginInfo {
     /// Plugin id.
     pub id: &'static str,
-    /// The plugin verifies its evidence.
+    /// The plugin verifies its evidence. A plugin that does not gets the
+    /// evidence in `verify` without its bytes.
     pub verifies_evidence: bool,
     /// Version of the trust material that the plugin uses now.
     pub trust_material_version: Option<String>,
@@ -91,24 +92,71 @@ pub struct CallerIdentity {
 #[non_exhaustive]
 pub enum AdmissionInput {
     /// The `issue` intake.
+    #[non_exhaustive]
     Issue {
         /// Tenant that will hold the roots.
         holder_tenant_id: Uuid,
-        /// One entry per root.
-        grants: Vec<GrantTerms>,
+        /// One entry per root. The plugin admits each root under its id; the
+        /// gear finds the roots by these ids.
+        grants: Vec<RequestedRoot>,
         /// The roots form one pack.
         as_pack: bool,
         /// The caller.
         caller: CallerIdentity,
-        /// Idempotency token of the request. With the caller's tenant it is the
-        /// replay key of the evidence.
+        /// Idempotency token of the request. With the caller's tenant and
+        /// subject it is the replay key of the evidence.
         idempotency_token: String,
     },
     /// The `import` intake.
+    #[non_exhaustive]
     Import {
         /// Evidence bytes.
         bytes: Vec<u8>,
     },
+}
+
+impl AdmissionInput {
+    /// The input of the `import` intake.
+    #[must_use]
+    pub fn import(bytes: Vec<u8>) -> Self {
+        Self::Import { bytes }
+    }
+
+    /// The input of the `issue` intake.
+    #[must_use]
+    pub fn issue(
+        holder_tenant_id: Uuid,
+        grants: Vec<RequestedRoot>,
+        as_pack: bool,
+        caller: CallerIdentity,
+        idempotency_token: impl Into<String>,
+    ) -> Self {
+        Self::Issue {
+            holder_tenant_id,
+            grants,
+            as_pack,
+            caller,
+            idempotency_token: idempotency_token.into(),
+        }
+    }
+}
+
+/// A root that `issue` asks for: its id and its terms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RequestedRoot {
+    /// The id that the root gets.
+    pub id: GrantId,
+    /// Terms of the root.
+    pub terms: GrantTerms,
+}
+
+impl RequestedRoot {
+    /// A root with its id and terms.
+    #[must_use]
+    pub fn new(id: GrantId, terms: GrantTerms) -> Self {
+        Self { id, terms }
+    }
 }
 
 impl fmt::Debug for AdmissionInput {
@@ -336,7 +384,8 @@ pub struct StoredEvidence {
     pub plugin_id: String,
     /// The intake it came through.
     pub intake: Intake,
-    /// The exact bytes that the plugin admitted.
+    /// The exact bytes that the plugin admitted. Empty in `verify` when the
+    /// plugin does not verify evidence ([`PluginInfo::verifies_evidence`]).
     pub bytes: Vec<u8>,
 }
 
@@ -535,6 +584,7 @@ pub trait GrantAdmissionPluginV1: Send + Sync {
     /// checks freshness and the clock mark against `instant`, not against the
     /// system clock. If `evidence` does not name `root_id` exactly once, the
     /// outcome is [`VerifyOutcome::Denied`] with [`PluginDenial::Duplicated`].
+    /// A plugin that does not verify evidence gets `evidence` with empty bytes.
     ///
     /// # Errors
     ///

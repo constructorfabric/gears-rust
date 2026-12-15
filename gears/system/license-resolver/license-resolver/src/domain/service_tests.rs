@@ -5,13 +5,20 @@ use license_resolver_sdk::{FieldViolation, LicenseResolverError};
 use serde_json::json;
 
 use super::*;
+use crate::domain::ContractRegistry;
+use crate::domain::principal::PrincipalMapper;
 use crate::domain::test_support::{
-    FailureKind, FakeContractRegistry, MODEL_USAGE_RESOURCE, MockPlugin, RecordingMetrics,
-    USER_SUBJECT, conforming_request, counting_hub_with_registry_only, empty_hub,
-    hub_with_registry_and_plugin, hub_without_plugin_instances, request, resource, subject,
+    FailureKind, FakeContractRegistry, MODEL_USAGE_RESOURCE, MockPlugin, OPERATOR_PRINCIPAL,
+    RecordingMetrics, SEAT_SUBJECT, USER_PRINCIPAL, USER_SUBJECT, conforming_request,
+    counting_hub_with_registry_only, empty_hub, hub_with_registry_and_plugin,
+    hub_without_plugin_instances, model_usage, principal_mapping, request, resource, subject,
     test_instance_id, test_tenant,
 };
 use crate::domain::validation::ContractValidator;
+use uuid::Uuid;
+
+/// Principal type mapped to a Subject contract whose schema requires metadata.
+const METADATA_PRINCIPAL: &str = "needs-metadata";
 
 const VENDOR: &str = "constructorfabric";
 
@@ -20,10 +27,18 @@ fn service_with(
     registry: FakeContractRegistry,
     metrics: Arc<RecordingMetrics>,
 ) -> Service {
+    let registry: Arc<dyn ContractRegistry> = Arc::new(registry);
     Service::new(
         hub,
         VENDOR.to_owned(),
-        ContractValidator::new(Arc::new(registry)),
+        ContractValidator::new(registry.clone()),
+        PrincipalMapper::new(
+            principal_mapping(&[
+                (USER_PRINCIPAL, SEAT_SUBJECT),
+                (METADATA_PRINCIPAL, USER_SUBJECT),
+            ]),
+            registry,
+        ),
         metrics as Arc<dyn LicenseMetrics>,
     )
 }
@@ -78,7 +93,7 @@ async fn conforming_request_reaches_the_plugin_unchanged() {
     let seen = plugin.seen();
     assert_eq!(seen.len(), 1, "the plugin must be called exactly once");
     assert_eq!(seen[0], sent, "the request must be forwarded unchanged");
-    assert_eq!(seen[0].context.tenant_id, test_tenant());
+    assert_eq!(seen[0].tenant_id, test_tenant());
 }
 
 #[tokio::test]
@@ -112,7 +127,7 @@ async fn plugin_selection_is_memoized_across_checks() {
             .expect("conforming check succeeds");
     }
     assert_eq!(
-        registry.list_instance_calls(),
+        registry.calls(types_registry_sdk::testing_platform::Call::List),
         1,
         "discovery must be memoized after the first resolution"
     );
@@ -387,5 +402,238 @@ async fn an_unvalidated_contract_type_never_becomes_a_metric_label() {
             UNVALIDATED_CONTRACT.to_owned(),
             CheckOutcome::InvalidRequest
         )]
+    );
+}
+
+#[tokio::test]
+async fn a_mapped_principal_reaches_the_plugin_as_a_subject() {
+    let plugin = MockPlugin::granting();
+    let (svc, metrics) = wired_service(plugin.clone());
+    let principal_id = Uuid::from_u128(7);
+
+    let decision = svc
+        .is_principal_licensed(
+            test_tenant(),
+            PrincipalSubject::new(OPERATOR_PRINCIPAL, principal_id),
+            model_usage(),
+            LicenseCheckContext::default(),
+        )
+        .await
+        .expect("mapped principal check succeeds");
+
+    assert!(decision.granted);
+    let seen = plugin.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].subject,
+        subject(SEAT_SUBJECT, Some(&principal_id.to_string()), json!({}))
+    );
+    assert_eq!(seen[0].resource, model_usage());
+    assert_eq!(seen[0].tenant_id, test_tenant());
+    assert_eq!(metrics.latency_count(), 1);
+}
+
+#[tokio::test]
+async fn an_unmapped_principal_is_not_granted_without_the_plugin() {
+    let plugin = MockPlugin::granting();
+    let (svc, metrics) = wired_service(plugin.clone());
+
+    let decision = svc
+        .is_principal_licensed(
+            test_tenant(),
+            PrincipalSubject::new("app", Uuid::from_u128(7)),
+            model_usage(),
+            LicenseCheckContext::default(),
+        )
+        .await
+        .expect("an unmapped principal is a decision");
+
+    assert!(!decision.granted);
+    assert_eq!(
+        decision.diagnostics.get("reason").and_then(|v| v.as_str()),
+        Some("principal_not_mapped")
+    );
+    assert!(plugin.seen().is_empty());
+    assert_eq!(
+        metrics.checks(),
+        vec![(
+            UNVALIDATED_CONTRACT.to_owned(),
+            CheckOutcome::PrincipalNotMapped
+        )]
+    );
+    assert_eq!(metrics.latency_count(), 1);
+}
+
+#[tokio::test]
+async fn an_anonymous_principal_is_not_mapped() {
+    for (principal_id, tenant_id) in [
+        (Uuid::nil(), test_tenant()),
+        (Uuid::from_u128(7), Uuid::nil()),
+    ] {
+        let plugin = MockPlugin::granting();
+        let (svc, metrics) = wired_service(plugin.clone());
+
+        let decision = svc
+            .is_principal_licensed(
+                tenant_id,
+                PrincipalSubject::new(OPERATOR_PRINCIPAL, principal_id),
+                model_usage(),
+                LicenseCheckContext::default(),
+            )
+            .await
+            .expect("an anonymous principal is a decision");
+
+        assert!(!decision.granted);
+        assert!(plugin.seen().is_empty());
+        assert_eq!(
+            metrics.checks(),
+            vec![(
+                UNVALIDATED_CONTRACT.to_owned(),
+                CheckOutcome::PrincipalNotMapped
+            )]
+        );
+    }
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_backend_rejection_of_a_mapped_subject_is_not_logged_as_misconfiguration() {
+    let (svc, _metrics) =
+        wired_service(MockPlugin::failing(LicenseResolverError::InvalidRequest {
+            violations: vec![FieldViolation::new(
+                "subject/id",
+                "seat is held elsewhere",
+                "SEAT_HELD",
+            )],
+        }));
+
+    let err = svc
+        .is_principal_licensed(
+            test_tenant(),
+            PrincipalSubject::new(OPERATOR_PRINCIPAL, Uuid::from_u128(7)),
+            model_usage(),
+            LicenseCheckContext::default(),
+        )
+        .await
+        .expect_err("the backend rejects the subject");
+
+    assert!(
+        matches!(err, DomainError::ContractViolation { .. }),
+        "got: {err:?}"
+    );
+    assert!(!logs_contain("principal_subject_types maps"));
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_mapped_type_that_requires_metadata_is_an_invalid_request() {
+    let plugin = MockPlugin::granting();
+    let (svc, _metrics) = wired_service(plugin.clone());
+
+    let err = svc
+        .is_principal_licensed(
+            test_tenant(),
+            PrincipalSubject::new(METADATA_PRINCIPAL, Uuid::from_u128(7)),
+            model_usage(),
+            LicenseCheckContext::default(),
+        )
+        .await
+        .expect_err("empty metadata does not conform");
+
+    assert!(
+        matches!(err, DomainError::ContractViolation { .. }),
+        "got: {err:?}"
+    );
+    assert!(plugin.seen().is_empty());
+    assert!(logs_contain(
+        "principal_subject_types maps to a Subject contract type"
+    ));
+}
+
+#[tokio::test]
+async fn an_unresolvable_principal_mapping_fails_closed() {
+    let metrics = Arc::new(RecordingMetrics::default());
+    let svc = service_with(
+        hub_with_registry_and_plugin(
+            &test_instance_id(),
+            VENDOR,
+            MockPlugin::granting() as Arc<dyn LicenseResolverPluginClient>,
+        ),
+        FakeContractRegistry::failing(FailureKind::Unavailable),
+        metrics.clone(),
+    );
+
+    let err = svc
+        .is_principal_licensed(
+            test_tenant(),
+            PrincipalSubject::new(OPERATOR_PRINCIPAL, Uuid::from_u128(7)),
+            model_usage(),
+            LicenseCheckContext::default(),
+        )
+        .await
+        .expect_err("the mapping cannot be determined");
+
+    assert!(
+        matches!(err, DomainError::TypesRegistryUnavailable(_)),
+        "got: {err:?}"
+    );
+    assert_eq!(metrics.checks().len(), 1);
+    assert_eq!(metrics.latency_count(), 1);
+}
+
+/// In a shared registry another host's instance can outrank this host's own.
+/// It has no client here, so it is not a candidate.
+#[tokio::test]
+async fn a_better_ranked_instance_without_a_local_client_is_skipped() {
+    let ours = test_instance_id();
+    let foreign = format!(
+        "{}test.license_resolver.foreign.instance.v1",
+        LicenseResolverPluginSpecV1::gts_type_id()
+    );
+    let (hub, registry) = counting_hub_with_registry_only(&ours, VENDOR);
+    registry.seed(
+        &foreign,
+        json!({ "id": foreign, "vendor": VENDOR, "priority": -5, "properties": {} }),
+    );
+    let plugin = MockPlugin::granting();
+    hub.register_scoped::<dyn LicenseResolverPluginClient>(
+        ClientScope::gts_id(&ours),
+        plugin.clone() as Arc<dyn LicenseResolverPluginClient>,
+    );
+    let svc = service_with(
+        hub,
+        FakeContractRegistry::with_test_contracts(),
+        Arc::new(RecordingMetrics::default()),
+    );
+
+    svc.is_licensed(conforming_request())
+        .await
+        .expect("the locally bound instance answers");
+    assert_eq!(plugin.seen().len(), 1, "the local instance was chosen");
+}
+
+/// Another host's malformed instance must not hide that this host's own one
+/// is not bound yet.
+#[tokio::test]
+async fn a_malformed_foreign_instance_does_not_hide_a_missing_binding() {
+    let foreign = format!(
+        "{}test.license_resolver.foreign.instance.v1",
+        LicenseResolverPluginSpecV1::gts_type_id()
+    );
+    let (hub, registry) = counting_hub_with_registry_only(&test_instance_id(), VENDOR);
+    registry.seed(&foreign, json!({ "id": foreign, "vendor": 7 }));
+    let svc = service_with(
+        hub,
+        FakeContractRegistry::with_test_contracts(),
+        Arc::new(RecordingMetrics::default()),
+    );
+
+    let err = svc
+        .is_licensed(conforming_request())
+        .await
+        .expect_err("nothing is bound");
+    assert!(
+        matches!(&err, DomainError::PluginUnavailable { gts_id, .. } if *gts_id == test_instance_id()),
+        "got: {err:?}"
     );
 }

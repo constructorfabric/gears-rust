@@ -2,14 +2,15 @@ use async_trait::async_trait;
 use toolkit_security::SecurityContext;
 
 use crate::api::{
-    EventBrokerApi, FrameStream, IngestOutcome, JoinRequest, ProducerCursors, ProducerMode,
+    Ack, EventBrokerApi, FrameStream, IngestOutcome, JoinRequest, ProducerCursors, ProducerMode,
     SeekPosition, SeekResult, SubscriptionAssignment,
 };
 use crate::error::EventBrokerError;
+use crate::gts::EventV1;
 use crate::ids::{ConsumerGroupId, ProducerId, SubscriptionId};
 use crate::models::{
-    ConsumerGroup, ConsumerGroupQuery, CreateConsumerGroupRequest, Event, EventType, Page,
-    PartitionRange, ResetScope, Subscription, Topic, TopicSegment,
+    ConsumerGroup, ConsumerGroupQuery, CreateConsumerGroupRequest, EventType, EventTypeQuery, Page,
+    PartitionRange, ResetScope, Subscription, Topic, TopicQuery, TopicSegment,
 };
 
 /// The `EventBrokerApi` surface for unit-test doubles. A double implements
@@ -33,7 +34,8 @@ pub(crate) trait BrokerStub: Send + Sync {
     async fn publish(
         &self,
         _ctx: &SecurityContext,
-        _event: &Event,
+        _event: &EventV1,
+        _ack: Ack,
     ) -> Result<IngestOutcome, EventBrokerError> {
         unimplemented!("{} does not stub publish", std::any::type_name::<Self>())
     }
@@ -41,7 +43,8 @@ pub(crate) trait BrokerStub: Send + Sync {
     async fn publish_batch(
         &self,
         _ctx: &SecurityContext,
-        _events: &[Event],
+        _events: &[EventV1],
+        _ack: Ack,
     ) -> Result<IngestOutcome, EventBrokerError> {
         unimplemented!(
             "{} does not stub publish_batch",
@@ -171,7 +174,11 @@ pub(crate) trait BrokerStub: Send + Sync {
         unimplemented!("{} does not stub seek", std::any::type_name::<Self>())
     }
 
-    async fn list_topics(&self, _ctx: &SecurityContext) -> Result<Vec<Topic>, EventBrokerError> {
+    async fn list_topics(
+        &self,
+        _ctx: &SecurityContext,
+        _query: TopicQuery,
+    ) -> Result<Page<Topic>, EventBrokerError> {
         unimplemented!(
             "{} does not stub list_topics",
             std::any::type_name::<Self>()
@@ -194,20 +201,10 @@ pub(crate) trait BrokerStub: Send + Sync {
     async fn list_event_types(
         &self,
         _ctx: &SecurityContext,
-    ) -> Result<Vec<EventType>, EventBrokerError> {
+        _query: EventTypeQuery,
+    ) -> Result<Page<EventType>, EventBrokerError> {
         unimplemented!(
             "{} does not stub list_event_types",
-            std::any::type_name::<Self>()
-        )
-    }
-
-    async fn get_event_type(
-        &self,
-        _ctx: &SecurityContext,
-        _id: &str,
-    ) -> Result<EventType, EventBrokerError> {
-        unimplemented!(
-            "{} does not stub get_event_type",
             std::any::type_name::<Self>()
         )
     }
@@ -227,17 +224,19 @@ impl<T: BrokerStub> EventBrokerApi for T {
     async fn publish(
         &self,
         ctx: &SecurityContext,
-        event: &Event,
+        event: &EventV1,
+        ack: Ack,
     ) -> Result<IngestOutcome, EventBrokerError> {
-        BrokerStub::publish(self, ctx, event).await
+        BrokerStub::publish(self, ctx, event, ack).await
     }
 
     async fn publish_batch(
         &self,
         ctx: &SecurityContext,
-        events: &[Event],
+        events: &[EventV1],
+        ack: Ack,
     ) -> Result<IngestOutcome, EventBrokerError> {
-        BrokerStub::publish_batch(self, ctx, events).await
+        BrokerStub::publish_batch(self, ctx, events, ack).await
     }
 
     async fn get_producer_cursors(
@@ -338,8 +337,12 @@ impl<T: BrokerStub> EventBrokerApi for T {
         BrokerStub::seek(self, ctx, id, topology_version, positions).await
     }
 
-    async fn list_topics(&self, ctx: &SecurityContext) -> Result<Vec<Topic>, EventBrokerError> {
-        BrokerStub::list_topics(self, ctx).await
+    async fn list_topics(
+        &self,
+        ctx: &SecurityContext,
+        query: TopicQuery,
+    ) -> Result<Page<Topic>, EventBrokerError> {
+        BrokerStub::list_topics(self, ctx, query).await
     }
 
     async fn list_topic_segments(
@@ -355,15 +358,8 @@ impl<T: BrokerStub> EventBrokerApi for T {
     async fn list_event_types(
         &self,
         ctx: &SecurityContext,
-    ) -> Result<Vec<EventType>, EventBrokerError> {
-        BrokerStub::list_event_types(self, ctx).await
-    }
-
-    async fn get_event_type(
-        &self,
-        ctx: &SecurityContext,
-        id: &str,
-    ) -> Result<EventType, EventBrokerError> {
-        BrokerStub::get_event_type(self, ctx, id).await
+        query: EventTypeQuery,
+    ) -> Result<Page<EventType>, EventBrokerError> {
+        BrokerStub::list_event_types(self, ctx, query).await
     }
 }

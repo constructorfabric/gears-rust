@@ -189,9 +189,12 @@ pub(crate) fn router(state: Arc<ApiState>, openapi: &dyn OpenApiRegistry) -> Rou
              moving onto the identity wrapper of that meter in the same unit (P-D-251). Every \
              other move of the ref or the unit, or a type change away from usage, is 409 \
              METERING_IMMUTABLE, on usage_type_ref when the ref moves and on unit when only the \
-             unit moves. Refusals include 400 NOTE_TOO_LONG on \
+             unit moves. A published recurring or one-time SKU keeps the unit it has: a change \
+             that would rename or remove it then is 409 SKU_UNIT_IMMUTABLE (P-D-286). Refusals \
+             include 400 NOTE_TOO_LONG on \
              a longer note, 400 GENERATION_MISMATCH, 400 UNIT_STALE after a refresh, 403 \
              SOD_VIOLATION, 409 DUPLICATE_VOTE, and the apply's 409 METERING_IMMUTABLE, \
+             SKU_UNIT_IMMUTABLE, \
              DERIVED_UNIT_MISMATCH or DERIVED_USAGE_TYPE_UNKNOWN.",
         )
         .tag("Approval units")

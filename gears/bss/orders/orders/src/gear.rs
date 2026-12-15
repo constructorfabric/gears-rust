@@ -61,7 +61,17 @@ const BIND_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// `authn_resolver` is a dependency (D-194): a configured commercial identity must be able to
 /// authenticate at init, and the resolver publishes `AuthNResolverClient` in its own `init`, so
 /// without the edge the init order of the two gears would be arbitrary.
-#[toolkit::gear(name = "bss-orders", deps = [authz_resolver, authn_resolver, types_registry, tenant_resolver, event_broker], capabilities = [db, rest, stateful], lifecycle(entry = "serve", stop_timeout = "30s"))]
+///
+/// Its GTS declarations — the permission catalog, the resource, error, reason and category types,
+/// the category instances (`entities`) and the event contract (the crate's collector) — are
+/// published by the runtime and admitted before any application `init`.
+#[toolkit::gear(
+    name = "bss-orders",
+    deps = [authz_resolver, authn_resolver, tenant_resolver, event_broker],
+    capabilities = [db, rest, stateful],
+    lifecycle(entry = "serve", stop_timeout = "30s"),
+    gts_publication(crates = [crate], entities = Self::gts_entities)
+)]
 pub struct BssOrdersGear {
     runtime: ArcSwapOption<OrdersRuntime>,
     running: Arc<AtomicBool>,
@@ -441,6 +451,15 @@ impl BssOrdersGear {
         self.engine.load_full()
     }
 }
+impl BssOrdersGear {
+    /// The publication's config-free documents beyond the crate's collector.
+    fn gts_entities(
+        _: &toolkit::gts_publication::GtsPublicationInputs<'_>,
+    ) -> anyhow::Result<Vec<(types_registry_sdk::GtsId, serde_json::Value)>> {
+        crate::gts::publication_entities()
+    }
+}
+
 #[async_trait]
 impl Gear for BssOrdersGear {
     async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
@@ -452,14 +471,14 @@ impl Gear for BssOrdersGear {
             .config_expanded()
             .context("bss-orders: explicit config required")?;
         config.validate()?;
+        // The declarations were published and admitted before `init`: refuse to run without the
+        // admitted manifest, before anything is registered in the ClientHub.
+        ctx.gts_publication_manifest()
+            .context("bss-orders: GTS declarations must be admitted before init")?;
         let resolver = ctx
             .client_hub()
             .get::<dyn authz_resolver_sdk::AuthZResolverApi>()
             .context("bss-orders: AuthZResolverApi required")?;
-        let registry = ctx
-            .client_hub()
-            .get::<dyn types_registry_sdk::TypesRegistryClient>()
-            .context("bss-orders: TypesRegistryClient required")?;
         let db = ctx
             .db_required()
             .context("bss-orders: database required")?
@@ -477,12 +496,6 @@ impl Gear for BssOrdersGear {
         // Foundation §3.4 step 1: duplicate expanded keys, unknown guard rows/reasons, unowned
         // reasons and unclassified authored fields refuse startup.
         let registries = crate::infra::engine::Registries::compile()?;
-        tokio::time::timeout(
-            std::time::Duration::from_millis(u64::from(config.dependency_timeout_ms)),
-            crate::gts::register(registry.as_ref()),
-        )
-        .await
-        .context("bss-orders: registry initialization timed out")??;
         let enforcer = authz_resolver_sdk::PolicyEnforcer::new(resolver).with_deadline(
             std::time::Duration::from_millis(u64::from(config.dependency_timeout_ms)),
         );
@@ -617,9 +630,8 @@ impl Gear for BssOrdersGear {
         // DESIGN 02 §3.7/§3.8: the policy channel promotes the configured date-policy rows with
         // the deployment, and startup refuses a missing or invalid platform default. It is the
         // only init step with a persistent effect, so it runs after every fallible step (the
-        // registry registration, the worker connection attestation, the settings): a start that
-        // fails earlier writes nothing (review finding 186). It is bounded like the registry
-        // step (finding 45). The promotion is one transaction under the namespace lock: an
+        // worker connection attestation, the settings): a start that fails earlier writes nothing
+        // (review finding 186). It is bounded like the other dependency steps (finding 45). The promotion is one transaction under the namespace lock: an
         // elapse before its commit rolls it back; one during the commit leaves it either applied
         // or not, and the next start's compare-and-apply converges on the same plan.
         tokio::time::timeout(

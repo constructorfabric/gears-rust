@@ -1,10 +1,12 @@
 //! `DomainError` → `CanonicalError`/`Problem` mapping (`domain/error.rs`'s
-//! reserved path). Category choice matches `docs/DESIGN.md`'s Hard-Error
-//! Catalog (`cpt-cf-evbk-interface-error-codes`). `SequenceViolation`/
-//! `BatchTooLarge` keep their canonical `FailedPrecondition`/`InvalidArgument`
-//! category (dispatch-relevant fields - `type`/`title` - stay put) but carry a
-//! `TransportOverride` so the wire `status` matches `docs/openapi.yaml`'s
-//! literal `412`/`413` instead of the category default of `400`
+//! reserved path). Category choice matches `docs/DESIGN.md` "Error Response
+//! Format" (`cpt-cf-evbk-interface-error-codes`). `SchemaViolation` (`422`),
+//! `SequenceViolation` and `TopologyVersionMismatch` (`412`), `BatchTooLarge`
+//! and `EventTooLarge` (`413`), and `PositionsNotSet`, `StreamingInProgress`,
+//! `ConsumerGroupHasActiveMembers` and `PartitionNotAssigned` (`409`) keep their
+//! canonical category (dispatch-relevant fields - `type`/`title` - stay put) but
+//! carry a `TransportOverride` so the wire `status` matches `docs/openapi.yaml`'s
+//! literal status instead of the category default
 //! (`gears-rust#4465`/`canonical-error-transport-overrides`, which added the
 //! escape hatch this needed).
 
@@ -106,7 +108,7 @@ fn conflict(code: ErrorCode, message: String, resource: String) -> CanonicalErro
         )
         .with_precondition_violation(
             resource,
-            "one stream per subscription; DELETE is the only permitted concurrent call",
+            "one stream per subscription; a second stream or a SEEK is refused while it is open",
             reason,
         ),
         // Minimal body for the topology-version mismatch: the subscription
@@ -131,6 +133,31 @@ fn conflict(code: ErrorCode, message: String, resource: String) -> CanonicalErro
     match code.wire_override() {
         Some(status) => builder.with_override(Http::status_code(status)).create(),
         None => builder.create(),
+    }
+}
+
+/// An error and every `source()` below it, joined as `outer: inner: ..`, for
+/// a server-side log line (the fields' own formatter may print only the
+/// outermost `Display`). A source whose text ends the text of the link above it
+/// is skipped: sea-orm's and sqlx's database errors print their cause as
+/// `"<prefix>: {0}"`.
+struct SourceChain<'a>(&'a (dyn std::error::Error + 'static));
+
+impl std::fmt::Display for SourceChain<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut printed = self.0.to_string();
+        let mut above = printed.clone();
+        let mut source = self.0.source();
+        while let Some(err) = source {
+            let text = err.to_string();
+            if !above.ends_with(&text) {
+                printed.push_str(": ");
+                printed.push_str(&text);
+            }
+            above = text;
+            source = err.source();
+        }
+        f.write_str(&printed)
     }
 }
 
@@ -216,7 +243,7 @@ impl From<DomainError> for CanonicalError {
                 last_sequence,
             } => {
                 // A precondition violation is a fixed `{type, subject,
-                // description}` shape, so the run's `index`, `producer_id`,
+                // description}` shape, so the run's `index`, `producer`,
                 // `topic` and committed `last_sequence` (feature 0001 §5.2)
                 // ride in `description` as text, `last_sequence` last: the
                 // SDK reads the resync point as the description's last number.
@@ -226,7 +253,7 @@ impl From<DomainError> for CanonicalError {
                     .with_precondition_violation(
                         "(producer)",
                         format!(
-                            "index={index} producer_id={producer_id} topic={topic} \
+                            "index={index} producer={producer_id} topic={topic} \
                              last_sequence={last_sequence}"
                         ),
                         reasons::SEQUENCE_MISMATCH,
@@ -255,11 +282,13 @@ impl From<DomainError> for CanonicalError {
                 )
                 .create(),
 
+            // The fields and the reason are the ones the SDK reads its `BatchTooLarge`
+            // back by.
             DomainError::BatchTooLarge { count, max } => {
                 let message = format!("batch too large: {count} events (max {max})");
                 // `docs/openapi.yaml` documents this as a literal `413`.
                 EventBrokerResourceError::invalid_argument()
-                    .with_format(message)
+                    .with_field_violation("batch.count", message, reasons::BATCH_TOO_LARGE)
                     .with_override(Http::status_code(413))
                     .create()
             }
@@ -268,8 +297,32 @@ impl From<DomainError> for CanonicalError {
                 let message = format!("batch payload too large: {bytes} bytes (max {max})");
                 // `docs/openapi.yaml` documents this as a literal `413`.
                 EventBrokerResourceError::invalid_argument()
-                    .with_format(message)
+                    .with_field_violation("batch.bytes", message, reasons::BATCH_TOO_LARGE)
                     .with_override(Http::status_code(413))
+                    .create()
+            }
+
+            // The description ends with the size and the limit, which the SDK reads
+            // back; it carries nothing of the event.
+            DomainError::EventTooLarge { index, bytes, max } => {
+                // `docs/openapi.yaml` documents this as a literal `413`.
+                EventBrokerResourceError::invalid_argument()
+                    .with_field_violation(
+                        format!("events[{index}]"),
+                        format!("{bytes} bytes encoded, over the limit of {max}"),
+                        reasons::EVENT_TOO_LARGE,
+                    )
+                    .with_override(Http::status_code(413))
+                    .create()
+            }
+
+            DomainError::PartitionKeyTooLong { index, bytes, max } => {
+                EventBrokerResourceError::invalid_argument()
+                    .with_field_violation(
+                        format!("events[{index}].partition_key"),
+                        format!("{bytes} bytes, over the limit of {max}"),
+                        reasons::PARTITION_KEY_TOO_LONG,
+                    )
                     .create()
             }
 
@@ -282,17 +335,32 @@ impl From<DomainError> for CanonicalError {
                 .with_quota_violation_retry_after_seconds(u64::from(retry_after_secs))
                 .create(),
 
-            DomainError::StorageUnavailable { reason, .. } => CanonicalError::service_unavailable()
-                .with_detail(reason)
-                .create(),
+            // A 5xx body names no cause: the backend kind, a topic id or a
+            // driver message is for the operator. It is logged here, which the
+            // REST and the in-process `LocalBroker` paths both pass, and the
+            // wire carries the category's generic detail.
+            fault @ DomainError::StorageUnavailable { .. } => {
+                tracing::warn!(
+                    error = %SourceChain(&fault),
+                    "answering 503 with the generic body"
+                );
+                CanonicalError::service_unavailable().create()
+            }
 
-            DomainError::Internal(detail) => CanonicalError::internal(detail).create(),
+            DomainError::Internal(detail) => {
+                tracing::error!(error = %detail, "answering 500 with the generic body");
+                CanonicalError::internal(detail).create()
+            }
             DomainError::Unimplemented(detail) => {
                 ConsumerGroupResourceError::unimplemented(detail).create()
             }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "error_tests.rs"]
+mod error_tests;
 
 /// Round-trip guard for the six `#[resource_error(gts_id!(...))]` literals
 /// above against `event-broker-sdk::gts`'s constants - the proc-macro cannot

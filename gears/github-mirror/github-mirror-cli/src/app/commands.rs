@@ -15,7 +15,7 @@ use github_mirror::domain::repo::{
     ListingFilter, PageWindow, RepoSyncStatusRecord, SyncSessionRecord,
 };
 use github_mirror::domain::scope::{CollectionMode, SyncScope};
-use github_mirror::domain::service::{Service, SyncRequest};
+use github_mirror::domain::service::{CredentialRef, Service, SyncRequest};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use toolkit_odata::{CursorV1, ODataQuery};
@@ -69,6 +69,8 @@ pub struct SyncFlags<'a> {
     pub force: ForceMode,
     /// Tasks in flight inside this sync.
     pub max_concurrent: Option<NonZeroUsize>,
+    /// The credential-store secret that holds the GitHub token for this sync.
+    pub credential: Option<&'a CredentialRef>,
     /// Only entities updated after this cutoff.
     pub since: Option<&'a str>,
     /// Object types to collect, comma-separated.
@@ -130,6 +132,7 @@ pub fn sync_request(service: &Service, flags: &SyncFlags<'_>) -> Result<SyncRequ
         force: flags.force,
         since: flags.since.map(parse_since).transpose()?,
         max_concurrent_tasks: flags.max_concurrent,
+        credential: flags.credential.cloned(),
     })
 }
 
@@ -237,7 +240,7 @@ pub async fn query(
                 .await?
                 .0
                 .items,
-            CommitDto::from,
+            |c| CommitDto::new(c, owner, name),
         )?,
         Entity::Contributors => rows(
             service
@@ -309,7 +312,7 @@ async fn query_one(
                 .list_comments(ctx, owner, name, number, window)
                 .await?
                 .items,
-            CommentDto::from,
+            |c| CommentDto::new(c, service.api_base_url(), owner, name),
         ),
         Entity::ReviewThreads => rows(
             service
@@ -382,7 +385,9 @@ async fn conversations(
     {
         let members = service.conversation_comments(ctx, &conversation).await?;
         let comments = if members.review_comments.is_empty() {
-            rows(members.comments, CommentDto::from)?
+            rows(members.comments, |c| {
+                CommentDto::new(c, service.api_base_url(), owner, name)
+            })?
         } else {
             rows(members.review_comments, ReviewCommentDto::from)?
         };
@@ -411,8 +416,12 @@ async fn conversations(
 }
 
 /// The token's REST and GraphQL quotas.
-pub async fn check_rate_limit(service: &Service, ctx: &SecurityContext) -> Result<Value> {
-    let quotas = service.rate_limit(ctx).await?;
+pub async fn check_rate_limit(
+    service: &Service,
+    ctx: &SecurityContext,
+    credential: Option<&CredentialRef>,
+) -> Result<Value> {
+    let quotas = service.rate_limit(ctx, credential.cloned()).await?;
     let now = chrono::Utc::now();
     let rows: Vec<Value> = quotas
         .iter()

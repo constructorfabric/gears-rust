@@ -9,9 +9,14 @@
 //!   grants. [`GrantEvaluatorV1`] — decides which grants satisfy a check.
 //!   The binary links exactly one of each; see [`register_admission_plugin!`]
 //!   and [`register_evaluator!`].
-//! - [`error`] — discriminators of the `CanonicalError`s of the contract.
+//! - [`error`] — discriminators of the `CanonicalError`s of the contract;
+//!   [`limits`] — size limits of the requests.
 //! - [`RecipientProjectionV1`] — the GTS type that recipient rules address.
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+
+// `license-enforcement` publishes these declarations
+// (`gts_publication(crates = [license_enforcement_sdk])`).
+toolkit_gts::declare_gts_inventory!();
 
 pub mod admission;
 pub mod contract;
@@ -20,6 +25,7 @@ pub mod error;
 pub mod evaluator;
 pub mod gts;
 pub mod ids;
+pub mod limits;
 mod link;
 pub mod models;
 pub mod reason;
@@ -29,7 +35,7 @@ pub use admission::{
     Admission, AdmissionError, AdmissionInput, AdmissionPluginRegistration, AdmittedRoot,
     CallerIdentity, Expect, GrantAdmissionPluginV1, Intake, Intakes, MaterialError, MaterialWrite,
     NewEvidence, PluginDenial, PluginFault, PluginInfo, PluginMaterial, RejectionReason,
-    RevocationState, RootFields, StoredEvidence, Verification, VerifyOutcome,
+    RequestedRoot, RevocationState, RootFields, StoredEvidence, Verification, VerifyOutcome,
     linked_admission_plugin,
 };
 pub use contract::{LicenseEnforcementApi, license_enforcement_api_ir};

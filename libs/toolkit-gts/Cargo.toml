@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-toolkit-gts"
-version = "0.1.7"
+version = "0.3.2"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -30,3 +30,6 @@ inventory = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 schemars = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+declarations_fixture = { package = "cf-gears-toolkit-gts-declarations-fixture", path = "../toolkit-gts-macros/tests/fixtures/declaring-crate" }

@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-toolkit-contract"
-version = "0.4.3"
+version = "0.5.4"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -31,13 +31,17 @@ runtime-client = [
     "dep:rand",
     "dep:async-stream",
     "dep:secrecy",
+    "dep:toolkit-resilience",
+    "dep:tower",
 ]
-# Client-side REST: gates the `runtime::resolving` module here, and in the SDK
-# crate the `rest_contract` codegen puts both the generated `<Trait>RestClient`
-# and its directory-resolving wrapper `<Trait>RestResolvingClient` behind this
-# same name. The wrapper is a thin layer over the plain client and needs no
-# dependencies of its own, so splitting it into its own feature bought nothing.
+# Client-side REST. In the SDK crate the `rest_contract` codegen puts both the
+# generated `<Trait>RestClient` and its directory-resolving wrapper
+# `<Trait>RestResolvingClient` behind this same name. The wrapper's runtime
+# (`runtime::resolving`) is shared with gRPC and lives under `runtime-client`.
 rest-client = ["runtime-client"]
+# FIPS build of the REST transport. `require_tls` follows toolkit-http's
+# default either way; this feature exists so `make test-fips` can test it.
+fips = ["runtime-client", "toolkit-http/fips"]
 # OpenTelemetry in generated clients. Activates `toolkit-http/otel`, which makes
 # the transport actually inject W3C `traceparent` (real distributed-trace
 # propagation) AND enables RED client metrics (`http.client.request.duration`)
@@ -72,6 +76,17 @@ grpc-client = [
     "dep:toolkit-security",
     "dep:toolkit-transport-grpc",
 ]
+# Platform-plane outbound credential from `internal_auth` config
+# (`runtime::platform_credential`): the config -> `InternalTokenProvider` mapping
+# and the gRPC interceptor adapter over it. The rotating projected-token reader
+# lives in toolkit-transport-grpc, hence that dependency.
+platform-credential = [
+    "runtime-client",
+    "dep:secrecy",
+    "dep:tokio-util",
+    "dep:toolkit-security",
+    "dep:toolkit-transport-grpc",
+]
 
 [dependencies]
 toolkit-contract-macros.workspace = true
@@ -93,6 +108,7 @@ toolkit-http = { workspace = true, optional = true }
 http-body = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["time", "macros"], optional = true }
+tokio-util = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 futures-core = { workspace = true, optional = true }
@@ -108,18 +124,24 @@ toolkit-canonical-errors = { workspace = true, optional = true }
 # before the handler runs — and rejected as an RFC 9457 Problem, like every
 # other error the generated server produces.
 axum = { workspace = true, optional = true }
+# Circuit breaker in front of every remote call a generated client makes.
+toolkit-resilience = { workspace = true, features = ["serde", "tower"], optional = true }
+tower = { workspace = true, features = ["util"], optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
 parking_lot.workspace = true
 futures-core.workspace = true
 futures-util.workspace = true
 bytes.workspace = true
 axum.workspace = true
 toolkit-http.workspace = true
+toolkit-resilience = { workspace = true }
 secrecy.workspace = true
 toolkit-security.workspace = true
 uuid = { workspace = true, features = ["v4"] }
+# Drives the interceptor adapter in `runtime::platform_credential` tests.
+tonic.workspace = true
 # Dev-only cycle (Cargo permits dev-dependency cycles): `toolkit` regular-depends
 # on this crate, but the generated `register_<trait>_routes()` server codegen
 # (feature = "rest-server") references `::toolkit::api::{OperationBuilder,

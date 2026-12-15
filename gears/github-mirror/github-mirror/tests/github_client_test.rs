@@ -977,6 +977,22 @@ async fn fetch_repository_maps_github_payloads_into_records() {
     server
         .mock_async(|when, then| {
             when.method("GET")
+                .path("/repos/rust-lang/rust/actions/workflows");
+            then.status(200)
+                .json_body(json!({ "total_count": 0, "workflows": [] }));
+        })
+        .await;
+    server
+        .mock_async(|when, then| {
+            when.method("GET")
+                .path("/repos/rust-lang/rust/actions/artifacts");
+            then.status(200)
+                .json_body(json!({ "total_count": 0, "artifacts": [] }));
+        })
+        .await;
+    server
+        .mock_async(|when, then| {
+            when.method("GET")
                 .path("/repos/rust-lang/rust/actions/runs/81/jobs");
             then.status(200).json_body(gh_workflow_jobs_json());
         })
@@ -1986,18 +2002,23 @@ async fn a_403_with_only_retry_after_is_retried_as_a_rate_limit() {
 
 #[tokio::test]
 async fn a_403_with_only_an_exhausted_quota_is_retried_as_a_rate_limit() {
-    let reset = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("the clock is after 1970")
-        .as_secs()
-        + 2;
     let server = MockServer::start_async().await;
     let limited = server
-        .mock_async(move |when, then| {
+        .mock_async(|when, then| {
             when.method("GET").path("/repos/acme/limited");
-            then.status(403)
-                .header("x-ratelimit-remaining", "0")
-                .header("x-ratelimit-reset", reset.to_string());
+            then.respond_with(|_| {
+                // Start the quota window when the response is sent, after client setup.
+                let reset = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("the clock is after 1970")
+                    .as_secs()
+                    + 2;
+                httpmock::HttpMockResponse::builder()
+                    .status(403)
+                    .header("x-ratelimit-remaining", "0")
+                    .header("x-ratelimit-reset", reset.to_string())
+                    .build()
+            });
         })
         .await;
     served_after_one_rate_limited_answer(&server, limited).await;
@@ -2657,6 +2678,105 @@ async fn the_stop_bound_and_the_since_filter_are_applied_separately() {
         "a bounded walk never saw the whole listing, so reconciliation must not \
          treat what it stored as the full set"
     );
+}
+
+#[tokio::test]
+async fn the_issue_events_walk_stops_at_the_first_page_older_than_the_last_sync() {
+    let server = MockServer::start_async().await;
+    let page_two = format!(
+        "{}/repos/rust-lang/rust/issues/events?page=2",
+        server.base_url()
+    );
+    let page_three = format!(
+        "{}/repos/rust-lang/rust/issues/events?page=3",
+        server.base_url()
+    );
+    let event = |id: i64, created_at: &str| {
+        json!({
+            "id": id, "event": "labeled",
+            "actor": { "login": "grace" }, "label": { "name": "bug" },
+            "commit_id": null, "created_at": created_at, "issue": { "number": 11 }
+        })
+    };
+
+    for path in [
+        "/repos/rust-lang/rust/issues",
+        "/repos/rust-lang/rust/issues/comments",
+    ] {
+        server
+            .mock_async(move |when, then| {
+                when.method("GET").path(path);
+                then.status(200).json_body(json!([]));
+            })
+            .await;
+    }
+    let first_page_body = json!([
+        event(1, "2026-08-25T00:00:00Z"),
+        event(2, "2026-08-18T00:00:00Z"),
+    ]);
+    let second_page_body = json!([
+        event(3, "2026-08-15T00:00:00Z"),
+        event(4, "2026-08-12T00:00:00Z"),
+    ]);
+    let third_page_body = json!([event(5, "2026-08-05T00:00:00Z")]);
+    let first_page = server
+        .mock_async(move |when, then| {
+            when.method("GET")
+                .path("/repos/rust-lang/rust/issues/events")
+                .query_param_exists("per_page");
+            then.status(200)
+                .header("link", format!("<{page_two}>; rel=\"next\""))
+                .json_body(first_page_body);
+        })
+        .await;
+    let second_page = server
+        .mock_async(move |when, then| {
+            when.method("GET")
+                .path("/repos/rust-lang/rust/issues/events")
+                .query_param("page", "2");
+            then.status(200)
+                .header("link", format!("<{page_three}>; rel=\"next\""))
+                .json_body(second_page_body);
+        })
+        .await;
+    let third_page = server
+        .mock_async(move |when, then| {
+            when.method("GET")
+                .path("/repos/rust-lang/rust/issues/events")
+                .query_param("page", "3");
+            then.status(200).json_body(third_page_body);
+        })
+        .await;
+
+    let client = GithubClient::new(server.base_url(), None).expect("client must build");
+    let options = opts(ScopeConfig::default());
+
+    let first_sync = walk_issues(&client, "rust-lang", "rust", 42, None, None, &options)
+        .await
+        .expect("the first sync must walk");
+    let ids: Vec<i64> = first_sync.issue_events.iter().map(|e| e.id).collect();
+    assert_eq!(
+        ids,
+        [1, 2, 3, 4, 5],
+        "with no last sync, every page is read"
+    );
+    third_page.assert_calls_async(1).await;
+
+    let last_sync = Some(instant("2026-08-20T00:00:00Z"));
+    let repeat_sync = walk_issues(&client, "rust-lang", "rust", 42, last_sync, None, &options)
+        .await
+        .expect("the repeat sync must walk");
+    let ids: Vec<i64> = repeat_sync.issue_events.iter().map(|e| e.id).collect();
+    assert_eq!(
+        ids,
+        [1, 2, 3, 4],
+        "page one holds an event newer than the last sync, page two holds none, \
+         so the walk ends after page two"
+    );
+    assert!(repeat_sync.swept_to_end);
+    first_page.assert_calls_async(2).await;
+    second_page.assert_calls_async(2).await;
+    third_page.assert_calls_async(1).await;
 }
 
 /// Review threads are the one part of a pull that only GraphQL serves. A

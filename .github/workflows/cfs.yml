@@ -17,6 +17,10 @@ on:
       - '.gears-dna/gears.mk'
       - 'gears-rust.mk'
   workflow_call:
+    secrets:
+      GEARS_CI_APP_PRIVATE_KEY:
+        description: gears-rust-ci App private key; absent means fall back to GITHUB_TOKEN
+        required: false
   workflow_dispatch:
 
 concurrency:
@@ -38,8 +42,6 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
-      GITHUB_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -55,13 +57,52 @@ jobs:
 
       - name: Setup pipx
         run: |
+          # GitHub-hosted images preset PIPX_HOME=/opt/pipx, a group-writable
+          # shared dir that pipx refuses to install into ("Cannot write the
+          # shared pip path"). Keep pipx state per-user; ~/.local/bin is the
+          # bin dir gears.mk already puts on PATH.
+          echo "PIPX_HOME=$HOME/.local/pipx" >> "$GITHUB_ENV"
+          echo "PIPX_BIN_DIR=$HOME/.local/bin" >> "$GITHUB_ENV"
           python -m pip install --user pipx
           python -m pipx ensurepath
 
+      # Own App budget, separate from the shared GITHUB_TOKEN pool (GitHub App per workflow family)
+      - name: Mint gears-rust-ci app token
+        id: app
+        # Unset variable, or a fork/Dependabot run without secrets: skip and fall back to GITHUB_TOKEN.
+        if: >-
+          vars.GEARS_CI_APP_CLIENT_ID != '' &&
+          github.actor != 'dependabot[bot]' &&
+          !github.event.pull_request.head.repo.fork
+        continue-on-error: true  # a bad key or missing install must never fail the job
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.GEARS_CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GEARS_CI_APP_PRIVATE_KEY }}
+          permission-contents: read
+      - name: Report API token source
+        shell: bash
+        env:
+          APP_TOKEN_SET: ${{ steps.app.outputs.token != '' }}
+          MINT_OUTCOME: ${{ steps.app.outcome }}
+          API_TOKEN: ${{ steps.app.outputs.token || github.token }}
+        run: |
+          if [ "$APP_TOKEN_SET" = true ]; then src=gears-rust-ci; echo "::notice::GitHub API token: gears-rust-ci app"
+          elif [ "$MINT_OUTCOME" = failure ]; then src=github-token; echo "::warning::gears-rust-ci app token mint failed; using GITHUB_TOKEN"
+          else src=github-token; echo "::notice::GitHub API token: GITHUB_TOKEN (gears-rust-ci app not configured or fork run)"; fi
+          # GET /rate_limit is free; one sample per job gives a per-token time series (see the API limits plan).
+          core=$(curl -fsS -m 10 -H "Authorization: Bearer $API_TOKEN" -H "Accept: application/vnd.github+json" \
+            https://api.github.com/rate_limit 2>/dev/null | tr -d ' \n' | sed -n 's/.*"core":{\([^}]*\)}.*/\1/p' | tr -d '"' | tr ',' ' ' | sed 's/:/=/g') || true
+          echo "RATE-APP ts=$(date -u +%Y-%m-%dT%H:%M:%SZ) token=$src workflow=$GITHUB_WORKFLOW job=$GITHUB_JOB ${core:-unavailable}"
+
       - name: Validate artifacts
+        env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token || github.token }}
         run: make cfs-validate
 
       - name: Validate registered kits
+        env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token || github.token }}
         run: make cfs-validate-kits
 
       - name: Detect local kit changes
@@ -94,4 +135,6 @@ jobs:
 
       - name: Validate local Gears kit
         if: steps.local_kit_changes.outputs.changed == 'true'
+        env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token || github.token }}
         run: make cfs-validate-kit-local

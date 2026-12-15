@@ -33,8 +33,7 @@ use account_management_sdk::{
 use serde_json::json;
 use time::OffsetDateTime;
 use toolkit_security::SecurityContext;
-use types_registry_sdk::testing::MockTypesRegistryClient;
-use types_registry_sdk::{GtsTypeId, GtsTypeSchema};
+use types_registry_sdk::testing_platform::{MockTypesRegistry, Seed};
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
@@ -45,11 +44,37 @@ use crate::domain::user::test_support::{FakeIdpUserProvisioner, FakeUserOutcome}
 
 const USER_SCHEMA: &str = gts_id!("cf.core.am.user.v1~");
 
+#[tokio::test]
+async fn mandatory_tenant_type_read_preserves_caller_refusals_before_user_creation() {
+    use crate::infra::types_registry::test_helpers::{at_the_boundary, refusals};
+    use types_registry_sdk::testing_platform::{Call, Fault};
+
+    for (refusal, status) in refusals() {
+        let tenants = Arc::new(FakeTenantRepo::new());
+        let tenant_id = Uuid::from_u128(0x1);
+        seed_tenant(&tenants, tenant_id, None, TenantStatus::Active, "acme");
+        let registry = Arc::new(registry_with_test_tenant_type());
+        seed_user_schema(&registry);
+        registry.inject(Fault::on(Call::BatchResolve).fail(refusal));
+        let idp = Arc::new(FakeIdpUserProvisioner::new());
+        let service = UserService::new(tenants, idp.clone(), registry.clone(), mock_enforcer());
+
+        let error = service
+            .create_user(&ctx(), tenant_id, payload("alice"))
+            .await
+            .expect_err("the caller cannot resolve the tenant type");
+
+        assert_eq!(at_the_boundary(error).1, Some(status));
+        assert_eq!(idp.create_call_count(), 0);
+        assert_eq!(registry.platform_calls(Call::BatchResolve), 0);
+    }
+}
+
 /// Canonical chained `tenant_type` every seeded tenant carries. The
-/// matching `GtsTypeSchema` is pre-registered in [`make_service`]'s
-/// `MockTypesRegistryClient` so `UserService::resolve_active_tenant`
+/// matching Type Schema is pre-registered in [`make_service`]'s
+/// `MockTypesRegistry` so `UserService::resolve_active_tenant`
 /// can resolve the typed `GtsTypeId` via
-/// `get_type_schema_by_uuid` (mandatory after the IdP-metadata
+/// `resolve_type_id` (mandatory after the IdP-metadata
 /// isolation refactor — a missing schema now surfaces as
 /// `ServiceUnavailable` instead of `Option::None`). Tests that need
 /// a specific failure shape override the registry stub.
@@ -61,19 +86,12 @@ fn test_tenant_type_uuid() -> Uuid {
         .to_uuid()
 }
 
-/// Minimal `GtsTypeSchema` matching [`TEST_TENANT_TYPE_ID`]. The body
-/// is an empty object — `resolve_active_tenant` only reads `type_id`
-/// off the result, so the schema content does not affect any tests.
-/// Derived chains require a parent reference; we build one
-/// recursively up to the base.
-fn test_tenant_type_schema() -> GtsTypeSchema {
-    fn build(type_id: &str) -> GtsTypeSchema {
-        let parent = GtsTypeSchema::derive_parent_type_id(type_id)
-            .map(|p| std::sync::Arc::new(build(p.as_ref())));
-        GtsTypeSchema::try_new(GtsTypeId::new(type_id), json!({}), None, parent)
-            .expect("synthetic tenant_type schema is valid")
-    }
-    build(TEST_TENANT_TYPE_ID)
+/// A registry holding [`TEST_TENANT_TYPE_ID`]. `resolve_active_tenant`
+/// only reads the identifier, so the content does not affect any tests.
+fn registry_with_test_tenant_type() -> MockTypesRegistry {
+    let registry = MockTypesRegistry::new();
+    registry.seed(TEST_TENANT_TYPE_ID, json!({ "type": "object" }));
+    registry
 }
 
 // ---- helpers -------------------------------------------------------
@@ -111,54 +129,21 @@ fn ctx_for(root: Uuid) -> SecurityContext {
         .expect("ctx")
 }
 
-fn user_schema() -> GtsTypeSchema {
-    let body = json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["id", "username"],
-        "properties": {
-            "id": { "type": "string", "format": "uuid" },
-            "username": { "type": "string", "minLength": 1, "maxLength": 255 },
-            "email": { "type": "string", "format": "email" },
-            "display_name": { "type": "string", "minLength": 1, "maxLength": 255 },
-        },
-    });
-    GtsTypeSchema::try_new(GtsTypeId::new(USER_SCHEMA), body, None, None)
-        .expect("synthetic user schema is valid")
+fn seed_user_schema(registry: &MockTypesRegistry) {
+    registry.seed(
+        USER_SCHEMA,
+        <account_management_sdk::gts::UserV1 as gts::GtsSchema>::gts_schema_with_refs(),
+    );
 }
 
 fn make_service(tenants: Arc<FakeTenantRepo>, idp: Arc<FakeIdpUserProvisioner>) -> UserService {
-    // Registry pre-loaded with [`TEST_TENANT_TYPE_ID`] so
-    // `resolve_active_tenant` (which now treats `tenant_type` as
-    // mandatory) can resolve the seeded tenants' chained type, AND
-    // with the `gts.cf.core.am.user.v1~` user-projection schema so
-    // `validate_new_user_payload_via_gts` reaches the registered-
-    // schema path. `create_user` is fail-closed on a missing user
-    // schema (see `validate_new_user_payload_via_gts` doc), so any
-    // happy-path test would otherwise short-circuit to
-    // `ServiceUnavailable` before reaching the IdP. A dedicated test
-    // (`create_user_without_registered_user_schema_returns_service_unavailable`)
-    // pins the fail-closed behaviour with a registry that omits the
-    // user schema.
-    let types_registry = Arc::new(
-        MockTypesRegistryClient::new()
-            .with_type_schemas([test_tenant_type_schema(), user_schema()]),
-    );
-    UserService::new(tenants, idp, types_registry, mock_enforcer())
-}
-
-fn make_service_without_user_schema(
-    tenants: Arc<FakeTenantRepo>,
-    idp: Arc<FakeIdpUserProvisioner>,
-) -> UserService {
-    // Mirrors `make_service` but omits the `gts.cf.core.am.user.v1~`
-    // schema so `validate_new_user_payload_via_gts` exercises its
-    // fail-closed arm. Drives the
-    // `create_user_without_registered_user_schema_returns_service_unavailable`
-    // service-layer contract test.
-    let types_registry =
-        Arc::new(MockTypesRegistryClient::new().with_type_schemas([test_tenant_type_schema()]));
-    UserService::new(tenants, idp, types_registry, mock_enforcer())
+    // Only the mandatory tenant type is needed; User command validation is local.
+    UserService::new(
+        tenants,
+        idp,
+        Arc::new(registry_with_test_tenant_type()),
+        mock_enforcer(),
+    )
 }
 
 fn seed_tenant(
@@ -237,6 +222,28 @@ async fn create_user_happy_path_returns_projection() {
     assert_eq!(calls[0].1, "alice");
 }
 
+/// A tenant whose type was deleted keeps its identifier: the request
+/// read resolves the tombstone and the `IdP` is called as usual.
+#[tokio::test]
+async fn create_user_under_a_tenant_of_a_deleted_type_resolves_its_type() {
+    let tenants = Arc::new(FakeTenantRepo::new());
+    let tenant_id = Uuid::from_u128(0x1);
+    seed_tenant(&tenants, tenant_id, None, TenantStatus::Active, "acme");
+    let types_registry = Arc::new(MockTypesRegistry::new());
+    types_registry
+        .seed_entity(Seed::new(TEST_TENANT_TYPE_ID, json!({ "type": "object" })).deleted());
+    seed_user_schema(&types_registry);
+    let idp = Arc::new(FakeIdpUserProvisioner::new());
+    idp.set_create_projection(IdpUser::new(Uuid::from_u128(0xABCD), "alice"));
+    let svc = UserService::new(tenants, idp.clone(), types_registry, mock_enforcer());
+
+    svc.create_user(&ctx(), tenant_id, payload("alice"))
+        .await
+        .expect("a deleted tenant type still resolves");
+
+    assert_eq!(idp.create_call_count(), 1);
+}
+
 /// Mirror of [`create_user_happy_path_returns_projection`] with
 /// the `gts.cf.core.am.user.v1~` user-projection schema actually
 /// registered in the types registry. Pins that the service-layer
@@ -256,7 +263,9 @@ async fn create_user_happy_path_with_registered_user_schema_returns_projection()
             .with_email("alice@example.com")
             .with_display_name("Alice"),
     );
-    let svc = make_service(tenants, idp.clone());
+    let registry = Arc::new(registry_with_test_tenant_type());
+    seed_user_schema(&registry);
+    let svc = UserService::new(tenants, idp.clone(), registry, mock_enforcer());
 
     let projection = svc
         .create_user(&ctx(), tenant_id, payload("alice"))
@@ -270,50 +279,102 @@ async fn create_user_happy_path_with_registered_user_schema_returns_projection()
     assert_eq!(
         idp.create_call_count(),
         1,
-        "IdP must be called once when the registered schema admits the payload"
+        "registered resource metadata does not replace the command contract"
     );
 }
 
-/// Service-layer contract test for the fail-closed
-/// `validate_new_user_payload_via_gts` arm: when the registry has no
-/// `gts.cf.core.am.user.v1~` entry, `create_user` MUST surface
-/// `ServiceUnavailable` rather than degrading to length-only checks.
-/// Pins that the deployment cliff (`format: email` and future
-/// `pattern` rules silently disabled before catalog seed) cannot
-/// recur.
+/// Fixed command validation does not depend on the User resource catalogue.
 #[tokio::test]
-async fn create_user_without_registered_user_schema_returns_service_unavailable() {
+async fn create_user_validation_does_not_require_a_user_resource_schema() {
     let tenants = Arc::new(FakeTenantRepo::new());
     let tenant_id = Uuid::from_u128(0x1);
     seed_tenant(&tenants, tenant_id, None, TenantStatus::Active, "acme");
-
     let idp = Arc::new(FakeIdpUserProvisioner::new());
-    let svc = make_service_without_user_schema(tenants, idp.clone());
-
-    let err = svc
+    let user_id = Uuid::from_u128(0xABCF);
+    idp.set_create_projection(IdpUser::new(user_id, "alice"));
+    let svc = make_service(tenants, idp.clone());
+    let result = svc
         .create_user(&ctx(), tenant_id, payload("alice"))
         .await
-        .expect_err(
-            "user schema unregistered MUST fail closed -- no AM-side fallback gate \
-             exists for users, so degrading to length-only would silently disable \
-             format/pattern rules until the catalog is seeded",
-        );
+        .expect("a valid command needs no User resource schema");
+    assert_eq!(result.id, user_id);
+    assert_eq!(idp.create_call_count(), 1);
+}
 
-    match err {
-        DomainError::ServiceUnavailable { detail, .. } => {
-            assert!(
-                detail.contains(USER_SCHEMA) && detail.contains("catalog"),
-                "ServiceUnavailable.detail must name the missing schema and the \
-                 catalog-seed remediation; got: {detail}"
-            );
+#[tokio::test]
+async fn invalid_email_is_rejected_locally_without_a_user_resource_schema() {
+    let tenants = Arc::new(FakeTenantRepo::new());
+    let tenant_id = Uuid::from_u128(0x1);
+    seed_tenant(&tenants, tenant_id, None, TenantStatus::Active, "acme");
+    let idp = Arc::new(FakeIdpUserProvisioner::new());
+    let svc = make_service(tenants, idp.clone());
+    let error = svc
+        .create_user(
+            &ctx(),
+            tenant_id,
+            IdpNewUser::new("alice").with_email("not-an-email"),
+        )
+        .await
+        .expect_err("invalid DTO");
+    assert!(matches!(error, DomainError::Validation { .. }), "{error:?}");
+    assert_eq!(idp.create_call_count(), 0);
+}
+
+#[tokio::test]
+async fn update_user_validation_does_not_require_a_user_resource_schema() {
+    let tenants = Arc::new(FakeTenantRepo::new());
+    let tenant_id = Uuid::from_u128(0x1);
+    seed_tenant(&tenants, tenant_id, None, TenantStatus::Active, "acme");
+    let idp = Arc::new(FakeIdpUserProvisioner::new());
+    let user_id = Uuid::from_u128(0xABCF);
+    idp.set_update_projection(IdpUser::new(user_id, "alice"));
+    let svc = make_service(tenants, idp.clone());
+    svc.update_user(
+        &ctx(),
+        tenant_id,
+        user_id,
+        IdpUserPatch::new()
+            .with_first_name(None)
+            .with_last_name(None)
+            .with_email(None),
+    )
+    .await
+    .expect("a clear-only command needs no User resource schema");
+    assert_eq!(idp.update_call_count(), 1);
+}
+
+#[tokio::test]
+async fn given_and_family_name_bounds_precede_create_and_update_provider_calls() {
+    for first_name in [true, false] {
+        for invalid in [String::new(), "x".repeat(256)] {
+            let tenants = Arc::new(FakeTenantRepo::new());
+            let tenant_id = Uuid::from_u128(0x1);
+            seed_tenant(&tenants, tenant_id, None, TenantStatus::Active, "acme");
+            let idp = Arc::new(FakeIdpUserProvisioner::new());
+            let svc = make_service(tenants, idp.clone());
+            let mut create = payload("alice");
+            let mut patch = IdpUserPatch::new();
+            if first_name {
+                create.first_name = Some(invalid.clone());
+                patch.first_name = Some(Some(invalid));
+            } else {
+                create.last_name = Some(invalid.clone());
+                patch.last_name = Some(Some(invalid));
+            }
+            let error = svc
+                .create_user(&ctx(), tenant_id, create)
+                .await
+                .expect_err("profile bound");
+            assert!(matches!(error, DomainError::Validation { .. }), "{error:?}");
+            let error = svc
+                .update_user(&ctx(), tenant_id, Uuid::from_u128(0xABC), patch)
+                .await
+                .expect_err("set-value profile bound");
+            assert!(matches!(error, DomainError::Validation { .. }), "{error:?}");
+            assert_eq!(idp.create_call_count(), 0);
+            assert_eq!(idp.update_call_count(), 0);
         }
-        other => panic!("expected ServiceUnavailable, got {other:?}"),
     }
-    assert_eq!(
-        idp.create_call_count(),
-        0,
-        "fail-closed validation MUST run before any IdP call"
-    );
 }
 
 #[tokio::test]
@@ -478,12 +539,19 @@ async fn create_user_idp_rejects_payload_maps_to_validation() {
 
 // ---- delete_user ---------------------------------------------
 
+/// Make `user_id` a user of the tenant the fake `IdP` is asked about, so
+/// `delete_user`'s membership check finds it and the deletion proceeds.
+fn seed_member(idp: &FakeIdpUserProvisioner, user_id: Uuid) {
+    idp.set_list_items(vec![IdpUser::new(user_id, "member")]);
+}
+
 #[tokio::test]
 async fn delete_user_happy_path_removed() {
     let tenants = Arc::new(FakeTenantRepo::new());
     let tenant_id = Uuid::from_u128(0x30);
     seed_tenant(&tenants, tenant_id, None, TenantStatus::Active, "acme");
     let idp = Arc::new(FakeIdpUserProvisioner::new());
+    seed_member(&idp, Uuid::from_u128(0xBEEF));
     let svc = make_service(tenants, idp.clone());
 
     let user_id = Uuid::from_u128(0xBEEF);
@@ -507,6 +575,7 @@ async fn delete_user_retry_remains_idempotent() {
     let tenant_id = Uuid::from_u128(0x34);
     seed_tenant(&tenants, tenant_id, None, TenantStatus::Active, "acme");
     let idp = Arc::new(FakeIdpUserProvisioner::new());
+    seed_member(&idp, Uuid::from_u128(0xBEEF_BEEF));
     let svc = make_service(tenants, idp.clone());
 
     let user_id = Uuid::from_u128(0xBEEF_BEEF);
@@ -532,6 +601,7 @@ async fn delete_user_idp_unavailable_does_not_become_idempotent_success() {
     let tenant_id = Uuid::from_u128(0x32);
     seed_tenant(&tenants, tenant_id, None, TenantStatus::Active, "acme");
     let idp = Arc::new(FakeIdpUserProvisioner::new());
+    seed_member(&idp, Uuid::from_u128(0xDEAD));
     idp.set_delete_outcome(FakeUserOutcome::Unavailable);
     let svc = make_service(tenants, idp);
 
@@ -552,6 +622,7 @@ async fn delete_user_unsupported_passes_through() {
     let tenant_id = Uuid::from_u128(0x33);
     seed_tenant(&tenants, tenant_id, None, TenantStatus::Active, "acme");
     let idp = Arc::new(FakeIdpUserProvisioner::new());
+    seed_member(&idp, Uuid::from_u128(0xBEEF));
     idp.set_delete_outcome(FakeUserOutcome::Unsupported);
     let svc = make_service(tenants, idp);
 
@@ -1228,10 +1299,13 @@ async fn user_ops_forward_tenant_idp_metadata_into_tenant_context_on_every_call(
         expected,
         "delete_user MUST forward tenant_idp_metadata blob on the IdP call"
     );
+    // Two list calls reach the IdP: `delete_user`'s membership check, then
+    // the listing itself. Both must carry the blob.
     assert_eq!(
         idp.list_metadata_snapshots(),
-        expected,
-        "list_users MUST forward tenant_idp_metadata blob on the IdP call"
+        vec![expected[0].clone(), expected[0].clone()],
+        "delete_user's membership check and list_users MUST forward \
+         tenant_idp_metadata blob on the IdP call"
     );
 }
 
@@ -1279,21 +1353,20 @@ async fn create_user_rejects_oversized_profile_fields_no_idp_call() {
 //
 //   1. `list_groups($filter = tenant_id eq T AND type eq
 //      USER_GROUP_RG_TYPE_CODE)` — drain all pages.
-//   2. For each group: `remove_membership(group_id, USER_RG_TYPE_CODE,
-//      user_id)`. `NotFound` is idempotent success.
+//   2. Remove the AM user type family in each group.
+//      `NotFound` is idempotent success.
 //
 // The cleanup short-circuits when the service is constructed without
 // `with_rg_membership_cleanup`; the tests below wire a minimal fake
-// RG client around `list_groups` + `remove_membership`.
+// RG client around `list_groups` + `remove_resource_memberships`.
 
 mod cleanup {
     use super::*;
-    use account_management_sdk::gts::{USER_GROUP_RG_TYPE_CODE, USER_RG_TYPE_CODE};
+    use account_management_sdk::gts::{USER_GROUP_RG_TYPE_CODE, USER_RESOURCE_TYPE};
     use async_trait::async_trait;
     use resource_group_sdk::{
-        CreateGroupRequest, CreateTypeRequest, GroupHierarchy, ResourceGroup, ResourceGroupClient,
-        ResourceGroupMembership, ResourceGroupType, ResourceGroupWithDepth, UpdateGroupRequest,
-        UpdateTypeRequest,
+        CreateGroupRequest, GroupHierarchy, ResourceGroup, ResourceGroupClient,
+        ResourceGroupMembership, ResourceGroupWithDepth, UpdateGroupRequest,
     };
     use std::sync::Mutex;
     use toolkit_canonical_errors::{CanonicalError, resource_error};
@@ -1315,7 +1388,7 @@ mod cleanup {
             .create()
     }
 
-    // -- minimal RG fake focused on list_groups + remove_membership --
+    // -- minimal RG fake focused on list_groups + remove_resource_memberships --
 
     enum ListBehaviour {
         Pages(Vec<Page<ResourceGroup>>),
@@ -1415,6 +1488,16 @@ mod cleanup {
         async fn remove_membership(
             &self,
             _ctx: &SecurityContext,
+            _group_id: Uuid,
+            _resource_type: &str,
+            _resource_id: &str,
+        ) -> Result<(), CanonicalError> {
+            unreachable!("deprovision uses the stored AM user type family");
+        }
+
+        async fn remove_resource_memberships(
+            &self,
+            _ctx: &SecurityContext,
             group_id: Uuid,
             resource_type: &str,
             resource_id: &str,
@@ -1441,42 +1524,6 @@ mod cleanup {
             unreachable!(
                 "cleanup uses list_groups(tenant) + per-group remove, never list_memberships"
             )
-        }
-        async fn create_type(
-            &self,
-            _ctx: &SecurityContext,
-            _request: CreateTypeRequest,
-        ) -> Result<ResourceGroupType, CanonicalError> {
-            unreachable!()
-        }
-        async fn get_type(
-            &self,
-            _ctx: &SecurityContext,
-            _code: &str,
-        ) -> Result<ResourceGroupType, CanonicalError> {
-            unreachable!()
-        }
-        async fn list_types(
-            &self,
-            _ctx: &SecurityContext,
-            _query: &ODataQuery,
-        ) -> Result<Page<ResourceGroupType>, CanonicalError> {
-            unreachable!()
-        }
-        async fn update_type(
-            &self,
-            _ctx: &SecurityContext,
-            _code: &str,
-            _request: UpdateTypeRequest,
-        ) -> Result<ResourceGroupType, CanonicalError> {
-            unreachable!()
-        }
-        async fn delete_type(
-            &self,
-            _ctx: &SecurityContext,
-            _code: &str,
-        ) -> Result<(), CanonicalError> {
-            unreachable!()
         }
         async fn create_group(
             &self,
@@ -1547,8 +1594,7 @@ mod cleanup {
         // through `delete_user` fails with the fixed
         // `ServiceUnavailable { detail: "tenant type resolution is temporarily
         // unavailable" }` before the RG-cleanup path ever runs.
-        let types_registry =
-            Arc::new(MockTypesRegistryClient::new().with_type_schemas([test_tenant_type_schema()]));
+        let types_registry = Arc::new(registry_with_test_tenant_type());
         let rg: Arc<dyn ResourceGroupClient + Send + Sync> = rg;
         UserService::new(tenants, idp, types_registry, mock_enforcer())
             .with_rg_membership_cleanup(rg)
@@ -1577,6 +1623,7 @@ mod cleanup {
         let group_b = Uuid::from_u128(0xC4);
 
         let idp = Arc::new(FakeIdpUserProvisioner::new());
+        seed_member(&idp, user_id);
         idp.set_delete_outcome(FakeUserOutcome::Ok);
         let rg = Arc::new(FakeMembershipRgClient::with_groups(vec![
             user_group(group_a, tenant_id),
@@ -1594,8 +1641,8 @@ mod cleanup {
         assert!(
             removed
                 .iter()
-                .all(|(_, t, r)| t == USER_RG_TYPE_CODE && r == &user_str),
-            "every remove targets the deprovisioned user under USER_RG_TYPE_CODE"
+                .all(|(_, t, r)| t == USER_RESOURCE_TYPE && r == &user_str),
+            "every remove targets the deprovisioned user under USER_RESOURCE_TYPE"
         );
         let group_ids: std::collections::HashSet<Uuid> =
             removed.iter().map(|(g, _, _)| *g).collect();
@@ -1613,6 +1660,7 @@ mod cleanup {
         let user_id = Uuid::from_u128(0xE2);
 
         let idp = Arc::new(FakeIdpUserProvisioner::new());
+        seed_member(&idp, user_id);
         idp.set_delete_outcome(FakeUserOutcome::Ok);
         let rg = Arc::new(FakeMembershipRgClient::empty());
         let svc = make_service_with_cleanup(tenants, idp, Arc::clone(&rg));
@@ -1660,6 +1708,7 @@ mod cleanup {
         let user_id = Uuid::from_u128(0xA2);
 
         let idp = Arc::new(FakeIdpUserProvisioner::new());
+        seed_member(&idp, user_id);
         idp.set_delete_outcome(FakeUserOutcome::Ok);
         let rg = Arc::new(FakeMembershipRgClient::with_list_error(
             CanonicalError::internal("connection refused").create(),
@@ -1720,6 +1769,7 @@ mod cleanup {
         };
 
         let idp = Arc::new(FakeIdpUserProvisioner::new());
+        seed_member(&idp, user_id);
         idp.set_delete_outcome(FakeUserOutcome::Ok);
         let rg = Arc::new(FakeMembershipRgClient::with_paged_groups(vec![
             page1, page2,
@@ -1756,6 +1806,7 @@ mod cleanup {
         let group_a = Uuid::from_u128(0xB3);
 
         let idp = Arc::new(FakeIdpUserProvisioner::new());
+        seed_member(&idp, user_id);
         idp.set_delete_outcome(FakeUserOutcome::Ok);
         let rg = Arc::new(
             FakeMembershipRgClient::with_groups(vec![user_group(group_a, tenant_id)])
@@ -1774,4 +1825,315 @@ mod cleanup {
             other => panic!("expected ServiceUnavailable, got {other:?}"),
         }
     }
+}
+
+// ---- who registry reads are made for --------------------------
+
+/// Two callers through one shared service: the tenant guard's
+/// `tenant_type` reads are made for
+/// exactly the caller of each flow, and none reaches the platform API.
+#[tokio::test]
+async fn every_registry_read_names_the_requests_caller() {
+    use crate::infra::types_registry::test_helpers::{CallerSpy, assert_only_caller, caller_in};
+
+    let tenants = Arc::new(FakeTenantRepo::new());
+    let tenant_id = Uuid::from_u128(0x70);
+    seed_tenant(&tenants, tenant_id, None, TenantStatus::Active, "acme");
+    let idp = Arc::new(FakeIdpUserProvisioner::new());
+    let user_id = Uuid::from_u128(0xF00D);
+    idp.set_create_projection(IdpUser::new(user_id, "alice"));
+    idp.set_update_projection(IdpUser::new(user_id, "alice"));
+    idp.set_list_items(vec![IdpUser::new(user_id, "alice")]);
+    let registry = Arc::new(registry_with_test_tenant_type());
+    seed_user_schema(&registry);
+    let spy = CallerSpy::for_requests(registry);
+    let svc = UserService::new(tenants, idp, spy.clone(), mock_enforcer());
+
+    for n in [1, 2] {
+        let ctx = caller_in(n, ctx_subject_root());
+        svc.create_user(&ctx, tenant_id, payload("alice"))
+            .await
+            .expect("create");
+        svc.update_user(&ctx, tenant_id, user_id, email_patch("new@example.com"))
+            .await
+            .expect("update");
+        svc.list_users(&ctx, tenant_id, ListUsersQuery::new(pagination()))
+            .await
+            .expect("list");
+        svc.get_user(&ctx, tenant_id, user_id).await.expect("get");
+        svc.delete_user(&ctx, tenant_id, user_id)
+            .await
+            .expect("delete");
+        // Every operation reads only the tenant type; DTO validation is local.
+        assert_eq!(spy.callers().len(), 5);
+        assert_only_caller(&spy.callers(), &ctx);
+        spy.clear();
+    }
+    assert_eq!(spy.platform_reads(), 0);
+}
+
+// ---------------------------------------------------------------------
+// Principal-lifecycle delivery on delete
+// ---------------------------------------------------------------------
+
+/// Notifier double: records each delivered event and answers with a fixed
+/// result.
+struct RecordingLifecycle {
+    result: std::sync::Mutex<Result<(), account_management_sdk::PrincipalLifecycleHookError>>,
+    seen: std::sync::Mutex<Vec<account_management_sdk::PrincipalLifecycleEvent>>,
+}
+
+impl RecordingLifecycle {
+    fn answering(
+        result: Result<(), account_management_sdk::PrincipalLifecycleHookError>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            result: std::sync::Mutex::new(result),
+            seen: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Answer every later delivery with `result`.
+    fn answer(&self, result: Result<(), account_management_sdk::PrincipalLifecycleHookError>) {
+        *self.result.lock().expect("lock") = result;
+    }
+
+    fn seen(&self) -> Vec<account_management_sdk::PrincipalLifecycleEvent> {
+        self.seen.lock().expect("lock").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::domain::principal_lifecycle::PrincipalLifecycleNotifier for RecordingLifecycle {
+    async fn notify(
+        &self,
+        _ctx: &SecurityContext,
+        event: &account_management_sdk::PrincipalLifecycleEvent,
+    ) -> Result<(), account_management_sdk::PrincipalLifecycleHookError> {
+        self.seen.lock().expect("lock").push(event.clone());
+        self.result.lock().expect("lock").clone()
+    }
+}
+
+#[tokio::test]
+async fn delete_user_delivers_user_deprovisioned_after_the_idp_removed_the_user() {
+    let tenants = Arc::new(FakeTenantRepo::new());
+    let tenant_id = Uuid::from_u128(0x40);
+    seed_tenant(&tenants, tenant_id, None, TenantStatus::Active, "acme");
+    let idp = Arc::new(FakeIdpUserProvisioner::new());
+    seed_member(&idp, Uuid::from_u128(0x4040));
+    let lifecycle = RecordingLifecycle::answering(Ok(()));
+    let svc = make_service(tenants, idp.clone()).with_principal_lifecycle(lifecycle.clone());
+    let user_id = Uuid::from_u128(0x4040);
+
+    svc.delete_user(&ctx(), tenant_id, user_id)
+        .await
+        .expect("delete succeeds");
+
+    assert_eq!(idp.delete_call_count(), 1);
+    assert_eq!(
+        lifecycle.seen(),
+        vec![
+            account_management_sdk::PrincipalLifecycleEvent::UserDeprovisioned {
+                tenant_id,
+                user_id
+            }
+        ]
+    );
+}
+
+#[tokio::test]
+async fn delete_user_hook_failure_is_retryable_and_the_retry_redelivers() {
+    let tenants = Arc::new(FakeTenantRepo::new());
+    let tenant_id = Uuid::from_u128(0x41);
+    seed_tenant(&tenants, tenant_id, None, TenantStatus::Active, "acme");
+    let idp = Arc::new(FakeIdpUserProvisioner::new());
+    seed_member(&idp, Uuid::from_u128(0x4141));
+    let lifecycle = RecordingLifecycle::answering(Err(
+        account_management_sdk::PrincipalLifecycleHookError::Retryable {
+            detail: "hook store down".to_owned(),
+        },
+    ));
+    let svc = make_service(tenants, idp).with_principal_lifecycle(lifecycle.clone());
+    let user_id = Uuid::from_u128(0x4141);
+
+    for _ in 0..2 {
+        let err = svc
+            .delete_user(&ctx(), tenant_id, user_id)
+            .await
+            .expect_err("a failing hook fails the delete");
+        assert!(
+            matches!(err, DomainError::ServiceUnavailable { .. }),
+            "{err:?}"
+        );
+    }
+    // The IdP delete is idempotent, so each retry reaches the hooks again.
+    assert_eq!(lifecycle.seen().len(), 2);
+}
+
+#[tokio::test]
+async fn delete_user_idp_failure_delivers_nothing() {
+    // A user the IdP could not remove still exists: no hook may hear that
+    // it is gone.
+    let tenants = Arc::new(FakeTenantRepo::new());
+    let tenant_id = Uuid::from_u128(0x42);
+    seed_tenant(&tenants, tenant_id, None, TenantStatus::Active, "acme");
+    let idp = Arc::new(FakeIdpUserProvisioner::new());
+    seed_member(&idp, Uuid::from_u128(0x4242));
+    idp.set_delete_outcome(FakeUserOutcome::Unavailable);
+    let lifecycle = RecordingLifecycle::answering(Ok(()));
+    let svc = make_service(tenants, idp).with_principal_lifecycle(lifecycle.clone());
+
+    svc.delete_user(&ctx(), tenant_id, Uuid::from_u128(0x4242))
+        .await
+        .expect_err("IdP failure surfaces");
+
+    assert_eq!(lifecycle.seen(), Vec::new());
+}
+
+// ---------------------------------------------------------------------
+// Membership gate and the record of unfinished deletions
+// ---------------------------------------------------------------------
+
+/// A service with a lifecycle notifier and a record of unfinished
+/// deletions wired, over a fresh tenant `tenant_id`.
+fn gated_service(
+    tenant_id: Uuid,
+    idp: Arc<FakeIdpUserProvisioner>,
+    lifecycle: Arc<RecordingLifecycle>,
+    pending: Arc<crate::domain::user::test_support::FakePendingDeprovisions>,
+) -> UserService {
+    let tenants = Arc::new(FakeTenantRepo::new());
+    seed_tenant(&tenants, tenant_id, None, TenantStatus::Active, "acme");
+    make_service(tenants, idp)
+        .with_principal_lifecycle(lifecycle)
+        .with_pending_deprovisions(pending)
+}
+
+#[tokio::test]
+async fn delete_user_of_another_tenant_is_a_silent_no_op() {
+    // The caller administers `tenant_id`; the user is not in it (another
+    // tenant's user, or one the IdP never had). The response must match a
+    // real deletion, but nothing may happen: no IdP delete, and above all
+    // no event telling other gears to drop a user that still exists.
+    let tenant_id = Uuid::from_u128(0x50);
+    let idp = Arc::new(FakeIdpUserProvisioner::new());
+    let lifecycle = RecordingLifecycle::answering(Ok(()));
+    let pending = Arc::new(crate::domain::user::test_support::FakePendingDeprovisions::default());
+    let svc = gated_service(tenant_id, idp.clone(), lifecycle.clone(), pending.clone());
+    let stranger = Uuid::from_u128(0x5050);
+
+    svc.delete_user(&ctx(), tenant_id, stranger)
+        .await
+        .expect("same Ok(()) as a real deletion");
+
+    assert_eq!(idp.delete_call_count(), 0, "no IdP delete for a stranger");
+    assert_eq!(lifecycle.seen(), Vec::new(), "no event for a stranger");
+    assert!(!pending.contains(tenant_id, stranger));
+}
+
+#[tokio::test]
+async fn a_finished_deletion_leaves_no_record() {
+    let tenant_id = Uuid::from_u128(0x51);
+    let user_id = Uuid::from_u128(0x5151);
+    let idp = Arc::new(FakeIdpUserProvisioner::new());
+    seed_member(&idp, user_id);
+    let lifecycle = RecordingLifecycle::answering(Ok(()));
+    let pending = Arc::new(crate::domain::user::test_support::FakePendingDeprovisions::default());
+    let svc = gated_service(tenant_id, idp, lifecycle.clone(), pending.clone());
+
+    svc.delete_user(&ctx(), tenant_id, user_id)
+        .await
+        .expect("delete succeeds");
+
+    assert_eq!(lifecycle.seen().len(), 1);
+    assert!(!pending.contains(tenant_id, user_id), "record cleared");
+}
+
+#[tokio::test]
+async fn a_retry_finishes_a_deletion_the_idp_already_carried_out() {
+    // First attempt: the user is in the tenant, the IdP deletes it, then a
+    // hook fails. The deletion stays recorded.
+    let tenant_id = Uuid::from_u128(0x52);
+    let user_id = Uuid::from_u128(0x5252);
+    let idp = Arc::new(FakeIdpUserProvisioner::new());
+    seed_member(&idp, user_id);
+    let lifecycle = RecordingLifecycle::answering(Err(
+        account_management_sdk::PrincipalLifecycleHookError::Retryable {
+            detail: "hook store down".to_owned(),
+        },
+    ));
+    let pending = Arc::new(crate::domain::user::test_support::FakePendingDeprovisions::default());
+    let svc = gated_service(tenant_id, idp.clone(), lifecycle.clone(), pending.clone());
+
+    let err = svc
+        .delete_user(&ctx(), tenant_id, user_id)
+        .await
+        .expect_err("the failing hook fails the delete");
+    assert!(
+        matches!(err, DomainError::ServiceUnavailable { .. }),
+        "{err:?}"
+    );
+    assert!(
+        pending.contains(tenant_id, user_id),
+        "deletion still recorded"
+    );
+
+    // The IdP no longer has the user, and the hook has recovered. The
+    // retry must still reach the hook, because the record says the
+    // deletion is unfinished.
+    idp.set_list_items(Vec::new());
+    lifecycle.answer(Ok(()));
+
+    svc.delete_user(&ctx(), tenant_id, user_id)
+        .await
+        .expect("the retry finishes the deletion");
+
+    assert_eq!(
+        lifecycle.seen(),
+        vec![
+            account_management_sdk::PrincipalLifecycleEvent::UserDeprovisioned {
+                tenant_id,
+                user_id
+            };
+            2
+        ]
+    );
+    assert_eq!(
+        idp.delete_call_count(),
+        2,
+        "the retry re-ran the IdP delete"
+    );
+    assert!(!pending.contains(tenant_id, user_id), "record cleared");
+
+    // Once finished, a further DELETE is the stranger case again.
+    svc.delete_user(&ctx(), tenant_id, user_id)
+        .await
+        .expect("Ok(())");
+    assert_eq!(
+        lifecycle.seen().len(),
+        2,
+        "no event after the deletion finished"
+    );
+}
+
+#[tokio::test]
+async fn an_idp_failure_keeps_the_deletion_recorded() {
+    // The IdP could not delete the user, which therefore still exists: no
+    // event, but the record stays so a retry carries on.
+    let tenant_id = Uuid::from_u128(0x53);
+    let user_id = Uuid::from_u128(0x5353);
+    let idp = Arc::new(FakeIdpUserProvisioner::new());
+    seed_member(&idp, user_id);
+    idp.set_delete_outcome(FakeUserOutcome::Unavailable);
+    let lifecycle = RecordingLifecycle::answering(Ok(()));
+    let pending = Arc::new(crate::domain::user::test_support::FakePendingDeprovisions::default());
+    let svc = gated_service(tenant_id, idp, lifecycle.clone(), pending.clone());
+
+    svc.delete_user(&ctx(), tenant_id, user_id)
+        .await
+        .expect_err("IdP failure surfaces");
+
+    assert_eq!(lifecycle.seen(), Vec::new());
+    assert!(pending.contains(tenant_id, user_id));
 }

@@ -38,7 +38,16 @@ GEARS_JUNIT_ENRICH := tools/scripts/junit_enrich.py
 # Keep in sync with the `Install cargo-shear` step in shear-nightly.yml.
 SHEAR_VERSION ?= 1.13.1
 
+# shellcheck-py version installed into the venv by `make setup` (ships the shellcheck binary).
+# Keep in sync with the `Install shellcheck` step in githooks.yml.
+SHELLCHECK_PY_VERSION ?= 0.11.0.1
+
 CI := 1
+
+# Auto-install git hooks on any make run (idempotent, silent unless it installs something;
+# skipped in CI or with GEARS_NO_HOOKS=1; see .githooks/install.sh).
+_HOOKS_MSG := $(shell sh $(dir $(lastword $(MAKEFILE_LIST))).githooks/install.sh --quiet 2>/dev/null)
+$(if $(_HOOKS_MSG),$(info $(_HOOKS_MSG)))
 
 # Python helper scripts must run inside a repository-managed virtual environment.
 # PYTHON_BOOTSTRAP (gears.mk) is used only to create that environment;
@@ -46,16 +55,42 @@ CI := 1
 PY_ENV_DIR ?= .venv
 ifeq ($(OS),Windows_NT)
 PYTHON ?= $(PY_ENV_DIR)/Scripts/python
+SHELLCHECK ?= $(PY_ENV_DIR)/Scripts/shellcheck
 else
 PYTHON ?= $(PY_ENV_DIR)/bin/python
+SHELLCHECK ?= $(PY_ENV_DIR)/bin/shellcheck
 endif
-PY_ENV_STAMP := $(PY_ENV_DIR)/.requirements-stamp
+# The stamp name carries the shellcheck pin, so bumping SHELLCHECK_PY_VERSION re-runs py-env.
+PY_ENV_STAMP := $(PY_ENV_DIR)/.requirements-stamp-shellcheck-$(SHELLCHECK_PY_VERSION)
 PY_REQUIREMENTS := testing/requirements.txt testing/e2e/requirements.txt
 
 OPENAPI_PORT ?= 8087
 OPENAPI_URL ?= http://127.0.0.1:$(OPENAPI_PORT)/openapi.json
+# Bootstrap can serve a partial document before application routes are attached.
+OPENAPI_READY_URL ?= $(patsubst %/openapi.json,%/readyz,$(OPENAPI_URL))
 OPENAPI_OUT ?= docs/api/api.json
 OPENAPI_CONFIG ?= config/e2e-local.yaml
+# Gears that keep their data in graph storage need PostgreSQL 16+ with pgvector to start.
+# `make openapi GEAR=<one of them>` runs a throwaway pgvector container on a free local port
+# and points the `pg_graph` server of OPENAPI_CONFIG at it (host, port, user and password), so no
+# config edit is needed. The container's database is `graph_storage`, the one the config names.
+# An EXIT trap removes the container however the recipe ends, including Ctrl-C under dash.
+OPENAPI_PG_GEARS ?= graph-storage construct
+OPENAPI_PG_IMAGE ?= pgvector/pgvector:0.8.7-pg18
+OPENAPI_GEAR_NEEDS_PG := $(filter $(GEAR),$(OPENAPI_PG_GEARS))
+OPENAPI_PG_UP = command -v docker >/dev/null || { echo "docker is required: GEAR=$(GEAR) needs PostgreSQL with pgvector"; exit 1; }; \
+	PG_CID=$$(docker run -d --rm -e POSTGRES_PASSWORD=graph -e POSTGRES_DB=graph_storage -p 127.0.0.1::5432 $(OPENAPI_PG_IMAGE)) && \
+	trap 'docker rm -f "$$PG_CID" >/dev/null 2>&1' EXIT && trap 'exit 130' INT TERM && \
+	echo "Started $(OPENAPI_PG_IMAGE) for GEAR=$(GEAR)" && \
+	for i in $$(seq 1 60); do \
+		docker exec $$PG_CID pg_isready -q -h 127.0.0.1 -U postgres -d graph_storage && break; \
+		sleep 1; \
+	done && \
+	docker exec $$PG_CID pg_isready -q -h 127.0.0.1 -U postgres -d graph_storage || { echo "PostgreSQL did not become ready"; exit 1; }; \
+	export APP__DATABASE__SERVERS__PG_GRAPH__HOST=127.0.0.1 \
+		APP__DATABASE__SERVERS__PG_GRAPH__PORT=$$(docker port $$PG_CID 5432/tcp | head -n1 | sed 's/.*://') \
+		APP__DATABASE__SERVERS__PG_GRAPH__USER=postgres \
+		APP__DATABASE__SERVERS__PG_GRAPH__PASSWORD=graph
 
 EMPTY :=
 SPACE := $(EMPTY) $(EMPTY)
@@ -64,7 +99,7 @@ COMMA := ,
 EXAMPLE_SERVER_BIN ?= cf-gears-example-server
 EXAMPLE_SERVER_DEBUG_BINARY ?= target/debug/$(EXAMPLE_SERVER_BIN)
 EXAMPLE_SERVER_MANIFEST ?= apps/cf-gears-example-server/Cargo.toml
-EXAMPLE_SERVER_FEATURE_EXCLUDES ?= default fips k8s otel oop-example timescaledb-usage-collector clickhouse-usage-collector magika graph-storage quota-enforcement
+EXAMPLE_SERVER_FEATURE_EXCLUDES ?= default fips k8s otel oop-example timescaledb-usage-collector clickhouse-usage-collector magika graph-storage construct quota-enforcement quota-resolver
 EXAMPLE_SERVER_ALL_FEATURES := $(strip $(shell cargo gears ls features --manifest $(EXAMPLE_SERVER_MANIFEST) 2>/dev/null))
 EXAMPLE_SERVER_FEATURES ?= $(subst $(SPACE),$(COMMA),$(filter-out $(EXAMPLE_SERVER_FEATURE_EXCLUDES),$(EXAMPLE_SERVER_ALL_FEATURES)))
 EXAMPLE_SERVER_FEATURE_ARGS ?= $(if $(EXAMPLE_SERVER_FEATURES),--features $(EXAMPLE_SERVER_FEATURES),)
@@ -78,7 +113,7 @@ GTS_VALIDATOR_MIN_VERSION ?= 0.16.1
 
 # -------- Set up --------
 
-.PHONY: setup py-env
+.PHONY: setup py-env shellcheck install-hooks uninstall-hooks
 
 py-env: $(PY_ENV_STAMP)
 	$(call print_target_banner)
@@ -88,11 +123,27 @@ $(PY_ENV_STAMP): $(PY_REQUIREMENTS)
 	$(PYTHON_BOOTSTRAP) -m venv $(PY_ENV_DIR)
 	$(PYTHON) -m pip install --upgrade pip
 	$(PYTHON) -m pip install -r testing/requirements.txt -r testing/e2e/requirements.txt
+	$(PYTHON) -m pip install shellcheck-py==$(SHELLCHECK_PY_VERSION)
 	@mkdir -p $(dir $(PY_ENV_STAMP))
 	@cat $(PY_REQUIREMENTS) > $(PY_ENV_STAMP)
 
+## Lint the git hook scripts with the pinned shellcheck (installed by setup)
+shellcheck: py-env
+	$(call print_target_banner)
+	@$(SHELLCHECK) -s sh -x .githooks/install.sh .githooks/lib.sh .githooks/pre-commit .githooks/pre-push .githooks/tests/run.sh
+
+## Install git hooks (pre-commit, pre-push) as symlinks into the git hooks dir
+install-hooks:
+	$(call print_target_banner)
+	@sh .githooks/install.sh
+
+## Remove the git hooks installed by install-hooks (only symlinks into .githooks)
+uninstall-hooks:
+	$(call print_target_banner)
+	@sh .githooks/install.sh --uninstall
+
 ## Install all required development tools
-setup: .setup-stamp py-env
+setup: .setup-stamp py-env install-hooks
 	$(call print_target_banner)
 
 # Re-run setup when a makefile changes (prerequisites are set at the end of this file),
@@ -271,6 +322,8 @@ GEAR_SERVER_OPTIONAL_FEATURES := $(if $(GEAR_HAS_SERVER_FEATURE),$(filter-out $(
 # Extra local-dev plugins a gear needs to start (GEAR_SERVER_EXTRA_FEATURES_<gear>).
 # mini-chat registers OAGW upstreams whose secret_ref OAGW checks in credstore.
 GEAR_SERVER_EXTRA_FEATURES_mini-chat ?= static-credstore
+# construct stores its facts in graph storage, which needs PostgreSQL (see gears/construct/QUICKSTART.md).
+GEAR_SERVER_EXTRA_FEATURES_construct ?= graph-storage
 GEAR_SERVER_EXTRA_FEATURES := $(GEAR_SERVER_EXTRA_FEATURES_$(GEAR))
 GEAR_SERVER_FEATURES ?= $(GEAR_SERVER_OPTIONAL_FEATURES)$(if $(GEAR_SERVER_OPTIONAL_FEATURES),$(COMMA),)$(GEAR_SERVER_BASE_FEATURES)$(if $(GEAR_SERVER_EXTRA_FEATURES),$(COMMA)$(GEAR_SERVER_EXTRA_FEATURES),)
 GEAR_SERVER_FEATURE_ARGS := $(if $(GEAR),$(if $(GEAR_HAS_SERVER_FEATURE),--no-default-features --features $(GEAR_SERVER_FEATURES),),$(EXAMPLE_SERVER_FEATURE_ARGS))
@@ -320,23 +373,23 @@ ifeq ($(GEAR_HAS_SERVER_FEATURE),)
 else
 	@command -v curl >/dev/null || (echo "curl is required to generate OpenAPI spec" && exit 1)
 	@echo "Starting cf-gears-example-server to generate OpenAPI spec..."
-	@mkdir -p $$(dirname "$(if $(GEAR),$(GEAR_OPENAPI_TMP),$(OPENAPI_OUT))") && \
-	$(call start_server_and_wait,$(EXAMPLE_SERVER_DEBUG_BINARY) --config $(OPENAPI_CONFIG) --port $(OPENAPI_PORT),$(OPENAPI_URL),300) && \
+	@$(if $(OPENAPI_GEAR_NEEDS_PG),$(OPENAPI_PG_UP) && )( \
+	mkdir -p $$(dirname "$(GEAR_OPENAPI_TMP)") && \
+	$(call start_server_and_wait,$(EXAMPLE_SERVER_DEBUG_BINARY) --config $(OPENAPI_CONFIG) --port $(OPENAPI_PORT),$(OPENAPI_READY_URL),300) && \
 	echo "Fetching OpenAPI spec..." && \
-	curl -fsS "$(OPENAPI_URL)" -o "$(if $(GEAR),$(GEAR_OPENAPI_TMP),$(OPENAPI_OUT))" && \
-	if [ -n "$(GEAR)" ]; then \
-		echo "Merging $(GEAR) OpenAPI into $(OPENAPI_OUT)..." && \
-		$(PYTHON) tools/scripts/merge_openapi_json.py "$(OPENAPI_OUT)" "$(GEAR_OPENAPI_TMP)"; \
-	fi && \
+	curl -fsS "$(OPENAPI_URL)" -o "$(GEAR_OPENAPI_TMP)" && \
+	echo "Merging $(GEAR) OpenAPI into $(OPENAPI_OUT)..." && \
+	$(PYTHON) tools/scripts/merge_openapi_json.py "$(OPENAPI_OUT)" "$(GEAR_OPENAPI_TMP)" && \
 	echo "Sorting OpenAPI JSON for deterministic ordering..." && \
 	$(PYTHON) tools/scripts/sort_openapi_json.py "$(OPENAPI_OUT)" && \
-	echo "OpenAPI spec saved to $(OPENAPI_OUT)"
+	echo "OpenAPI spec saved to $(OPENAPI_OUT)" \
+	)
 endif
 else
 	@command -v curl >/dev/null || (echo "curl is required to generate OpenAPI spec" && exit 1)
 	@echo "Starting cf-gears-example-server to generate OpenAPI spec..."
 	@mkdir -p $$(dirname "$(OPENAPI_OUT)") && \
-	$(call start_server_and_wait,$(EXAMPLE_SERVER_DEBUG_BINARY) --config $(OPENAPI_CONFIG) --port $(OPENAPI_PORT),$(OPENAPI_URL),300) && \
+	$(call start_server_and_wait,$(EXAMPLE_SERVER_DEBUG_BINARY) --config $(OPENAPI_CONFIG) --port $(OPENAPI_PORT),$(OPENAPI_READY_URL),300) && \
 	echo "Fetching OpenAPI spec..." && \
 	curl -fsS "$(OPENAPI_URL)" -o "$(OPENAPI_OUT)" && \
 	echo "Sorting OpenAPI JSON for deterministic ordering..." && \
@@ -368,7 +421,7 @@ arch_status_svg_update: py-env
 
 # -------- Tests --------
 
-.PHONY: test-no-macros test-macros test-db test-integration test-graph-storage test-graph-storage-pg test-cluster-k8s coverage-cluster-k8s test-durable-execution-pg coverage-durable-execution-pg test-eb-pg test-eb-sqlite test-eb-mysql test-eb-mariadb test-eb-kafka test-github-mirror-db test-github-mirror-scale test-fips
+.PHONY: test-no-macros test-macros test-db test-integration test-graph-storage test-graph-storage-pg test-cluster-k8s coverage-cluster-k8s test-durable-execution-pg coverage-durable-execution-pg test-eb-pg test-eb-sqlite test-eb-mysql test-eb-mariadb test-eb-kafka test-github-mirror-db test-fips
 
 # Run the workspace tests except the macro test crates (CI test job)
 test-no-macros: install-tools
@@ -380,6 +433,7 @@ test-macros: install-tools
 	$(call print_target_banner)
 	$(call nextest_run,macros-db,-p cf-gears-toolkit-db-macros)
 	$(call nextest_run,macros-toolkit,-p cf-gears-toolkit-macros-tests)
+	$(call nextest_run,macros-gts-lto,-p cf-gears-toolkit-gts-macros --test release_lto --run-ignored ignored-only)
 
 ## Run the graph-storage gear's database-free suites
 ## Unit tests, the in-memory conformance lane, the domain-service and REST
@@ -458,8 +512,8 @@ test-eb-kafka: install-tools
 
 TOOLKIT_DB_LANES := toolkit-db-sqlite toolkit-db-pg toolkit-db-pgq toolkit-db-mysql
 INTEGRATION_LANES := $(TOOLKIT_DB_LANES) users-info-pg usage-collector-pg usage-collector-ch \
-	types-registry-db oagw-db oagw-cluster cluster-pg cluster-redis rg-pg settings-service-pg \
-	pricing-pg coord-pg products-pg ledger-pg orders-pg eb-gear-db
+	types-registry-db oagw-db oagw-cluster cluster-pg cluster-redis rg-pg settings-service-pg credstore-pg credstore-vault construct-pg \
+	pricing-pg coord-pg products-pg ledger-pg orders-pg eb-gear-db eb-sdk-db quota-enforcement-pg license-enforcement-pg model-registry-pg
 
 ## toolkit-db on SQLite; the examples must still build after the tests.
 lane_args_toolkit-db-sqlite = -p cf-gears-toolkit-db --features sqlite,integration
@@ -506,6 +560,14 @@ lane_args_types-registry-db = -p cf-gears-types-registry --features integration 
 ## it the PostgreSQL and MySQL tests skip.
 lane_args_eb-gear-db = -p cf-gears-event-broker --features integration -E 'binary(/_backends_test$$/)'
 lane_env_eb-gear-db = EB_TEST_REQUIRE_DOCKER=1
+
+## The event-broker SDK's consumer offset store (`LocalDbOffsetManager`) on
+## SQLite and PostgreSQL: its DDL and a commit/load round trip (Docker
+## required; the test starts its own container). EB_TEST_REQUIRE_DOCKER=1
+## turns an unreachable Docker into a failure; without it the PostgreSQL test
+## skips.
+lane_args_eb-sdk-db = -p cf-gears-event-broker-sdk --features db,integration -E 'binary(/_backends_test$$/)'
+lane_env_eb-sdk-db = EB_TEST_REQUIRE_DOCKER=1
 
 ## OAGW's database tier: the repository conformance suite, the
 ## migration tests and the proxy cache tests on PostgreSQL and MySQL, and the
@@ -560,13 +622,68 @@ lane_args_cluster-redis = -p cf-redis-cluster-plugin --features integration --re
 lane_args_rg-pg = -p cf-gears-resource-group --features integration
 
 ## The settings-service gear's PostgreSQL suites: the migration chain, the
-## refused category delete and the declaration purge (Docker required; each
+## refused category delete, the declaration purge and the history read over a
+## subtree (Docker required; each
 ## spins up its own postgres container via testcontainers -- see
 ## gears/settings-service/settings-service/tests/pg_*_test.rs). The
 ## suites beside the gear's migrations run on SQLite, where a statement
 ## PostgreSQL refuses can still pass; this lane runs the chain a stand's startup
 ## runs, on the backend it runs it on.
-lane_args_settings-service-pg = -p cf-gears-settings-service --features integration --test pg_migrations_test --test pg_category_delete_test --test pg_declaration_purge_test
+lane_args_settings-service-pg = -p cf-gears-settings-service --features integration --test pg_migrations_test --test pg_category_delete_test --test pg_declaration_purge_test --test pg_audit_history_test
+
+## The credstore v2 gear's PostgreSQL migration suite (Docker required; spins up
+## its own postgres container via testcontainers -- see
+## gears/credstore/v2/credstore/tests/pg_migrations_test.rs). The SQLite suite
+## beside `m0002_value_versions` runs a table rebuild; PostgreSQL gets in-place
+## DDL (`DO` blocks, `pg_constraint` look-ups) that suite never executes; this
+## lane runs the migration on the backend it ships on.
+## CREDSTORE_PG_REQUIRE_DOCKER=1 turns an unreachable Docker into a failure;
+## otherwise the test skips silently.
+lane_args_credstore-pg = -p cf-gears-credstore-v2 --features integration --test pg_migrations_test
+lane_env_credstore-pg = CREDSTORE_PG_REQUIRE_DOCKER=1
+
+## The credstore v2 Vault plugin's Docker suites: the SDK conformance suite and
+## the plugin's own behaviour tests against a real `hashicorp/vault` dev server
+## (Docker required; every test starts its own container via testcontainers --
+## see gears/credstore/v2/plugins/vault-credstore-plugin/docs/TESTING.md).
+## `--run-ignored ignored-only` because every test in them is ignored by default
+## (a plain `cargo test` has no Docker); `ignored-only` runs exactly those and
+## nothing else, as in the pricing-pg and coord-pg lanes.
+## VAULT_CREDSTORE_REQUIRE_DOCKER=1 turns an unreachable Docker into a failure;
+## otherwise each test returns early and the lane reports `ok` on a run that
+## tested nothing.
+## `--test-threads 4`: under nextest every test is its own process, so the
+## fixture's semaphore of 4 containers does not apply; the thread limit keeps at
+## most 4 containers running at once.
+lane_args_credstore-vault = -p cf-gears-vault-credstore-plugin-v2 --run-ignored ignored-only --no-fail-fast --test-threads 4
+lane_env_credstore-vault = VAULT_CREDSTORE_REQUIRE_DOCKER=1
+
+## Construct's erasure storage on PostgreSQL (Docker required; spins up its own
+## postgres container via testcontainers -- see
+## gears/construct/construct/tests/pg_erasure_test.rs): the `m006` migration,
+## whose column and index look-ups differ by backend, and the erasure's mark,
+## which `finish` matches by a timestamp PostgreSQL keeps to the microsecond.
+## CONSTRUCT_PG_REQUIRE_DOCKER=1 turns an unreachable Docker into a failure.
+lane_args_construct-pg = -p cf-gears-construct --features integration --test pg_erasure_test
+lane_env_construct-pg = CONSTRUCT_PG_REQUIRE_DOCKER=1
+
+## The model-registry gear on PostgreSQL (Docker required; every harness spins
+## up its own postgres container via testcontainers -- see
+## gears/model-registry/model-registry/tests/common/mod.rs). With
+## `integration` the service and REST suites that the default run executes on
+## SQLite run on PostgreSQL instead, next to the PostgreSQL-only migration and
+## concurrency suites (tests/pg_*_test.rs).
+## MODEL_REGISTRY_PG_REQUIRE_DOCKER=1 turns an unreachable Docker into a
+## failure; otherwise the suites fall back to SQLite or skip.
+lane_args_model-registry-pg = -p cf-gears-model-registry --features integration
+lane_env_model-registry-pg = MODEL_REGISTRY_PG_REQUIRE_DOCKER=1
+
+## The license-enforcement gear's unit suite on PostgreSQL (Docker required;
+## every test gets its own database on one shared, named postgres container,
+## `license-enforcement-pg-harness`, which is reused across runs — remove it
+## with `docker rm -fv` to start clean): the row locks, lock order and snapshot
+## reads that SQLite does not exercise.
+lane_args_license-enforcement-pg = -p cf-gears-license-enforcement --features integration --lib
 
 ## bss-pricing's Postgres tier (Docker required; each suite spins up its own
 ## postgres container via testcontainers).
@@ -656,6 +773,11 @@ lane_args_ledger-pg = -p cf-gears-bss-ledger --run-ignored ignored-only -E 'not 
 ## lib tests. The unit tier (`make test`) keeps the tests that need neither.
 ## `--no-fail-fast` for the reason the pricing lane gives.
 lane_args_orders-pg = -p cf-gears-bss-orders --features gate-dev-stubs --run-ignored all --no-fail-fast
+
+## The Quota Enforcement storage plugin's PostgreSQL suites (Docker required;
+## each test spins up its own postgres container via testcontainers): the row
+## locks, NOWAIT stripes and idempotency races SQLite cannot show.
+lane_args_quota-enforcement-pg = -p cf-gears-quota-enforcement-storage-plugin --features postgres
 
 # run_lane(lane): the lane's nextest run, then its post command if it has one.
 run_lane = $(call nextest_run,$(1),$(lane_args_$(1)),$(lane_env_$(1)))$(if $(lane_post_$(1)),$(newline)$(lane_post_$(1)))
@@ -788,33 +910,34 @@ test-fips: install-tools
 	$(call print_target_banner)
 	cargo test -p cf-gears-toolkit-security --features fips,jwt,internal-auth-cache --lib --test jwt_no_backend_fallback
 	cargo test -p cf-gears-toolkit-auth --features toolkit-security/fips --lib providers::jwks
+	cargo test -p cf-gears-toolkit-contract --features fips,rest-client,rest-server,grpc-client,otel,canonical-errors
 	cargo nextest run -p cf-gears-toolkit -p cf-gears-toolkit-http -p cf-gears-toolkit-http-proxy -p cf-gears-oagw -p cf-gears-clickhouse-usage-collector-plugin \
 		--features cf-gears-toolkit/bootstrap,cf-gears-toolkit/fips,cf-gears-toolkit-http/fips,cf-gears-toolkit-http-proxy/fips,cf-gears-oagw/fips
 
 GM_PG_TAG := $(shell sed -n 's/^pub const POSTGRES_TAG: &str = "\(.*\)";/\1/p' libs/test-containers/src/lib.rs)
 GM_MARIADB_TAG := $(shell sed -n 's/^pub const MARIADB_TAG: &str = "\(.*\)";/\1/p' libs/test-containers/src/lib.rs)
-GM_PG_URL := postgres://postgres:pass@127.0.0.1:55432/postgres
-GM_MARIADB_URL := mysql://root:root@127.0.0.1:53306/mysql
 
 ## Run the github-mirror gear's suite on PostgreSQL and MariaDB (Docker required)
+##
+## Docker picks the host ports (`127.0.0.1::<port>`), read back with `docker port`.
+## A fixed host port lies in the kernel's ephemeral range and can already be held
+## by a container or connection of an earlier lane on the same runner.
 test-github-mirror-db: install-tools
 	$(call print_target_banner)
 	@docker rm -f gm-test-postgres gm-test-mariadb >/dev/null 2>&1 || true
-	docker run -d --name gm-test-postgres -e POSTGRES_PASSWORD=pass -p 55432:5432 postgres:$(GM_PG_TAG)
-	docker run -d --name gm-test-mariadb -e MARIADB_ROOT_PASSWORD=root -p 53306:3306 mariadb:$(GM_MARIADB_TAG)
+	docker run -d --name gm-test-postgres -e POSTGRES_PASSWORD=pass -p 127.0.0.1::5432 postgres:$(GM_PG_TAG)
+	docker run -d --name gm-test-mariadb -e MARIADB_ROOT_PASSWORD=root -p 127.0.0.1::3306 mariadb:$(GM_MARIADB_TAG)
 	@for i in $$(seq 1 120); do docker exec gm-test-postgres pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break; sleep 1; done; \
 		docker exec gm-test-postgres pg_isready -h 127.0.0.1 -U postgres
 	@for i in $$(seq 1 120); do docker exec gm-test-mariadb mariadb-admin ping -h 127.0.0.1 -uroot -proot >/dev/null 2>&1 && break; sleep 1; done; \
 		docker exec gm-test-mariadb mariadb-admin ping -h 127.0.0.1 -uroot -proot
-	GM_TEST_DATABASE_URL=$(GM_PG_URL) cargo nextest run -p cf-gears-github-mirror --features integration --no-fail-fast; pg=$$?; \
-	GM_TEST_DATABASE_URL=$(GM_MARIADB_URL) cargo nextest run -p cf-gears-github-mirror --features integration --no-fail-fast; maria=$$?; \
+	pg_addr=$$(docker port gm-test-postgres 5432/tcp) && maria_addr=$$(docker port gm-test-mariadb 3306/tcp) \
+		|| { docker rm -f gm-test-postgres gm-test-mariadb >/dev/null; exit 1; }; \
+	echo "PostgreSQL on $$pg_addr, MariaDB on $$maria_addr"; \
+	GM_TEST_DATABASE_URL=postgres://postgres:pass@$$pg_addr/postgres cargo nextest run -p cf-gears-github-mirror --features integration --no-fail-fast; pg=$$?; \
+	GM_TEST_DATABASE_URL=mysql://root:root@$$maria_addr/mysql cargo nextest run -p cf-gears-github-mirror --features integration --no-fail-fast; maria=$$?; \
 	docker rm -f gm-test-postgres gm-test-mariadb >/dev/null; \
 	test $$pg -eq 0 && test $$maria -eq 0
-
-## Run the github-mirror gear's 110,000-entity interrupt-and-resume test (SQLite, minutes)
-test-github-mirror-scale: install-tools
-	$(call print_target_banner)
-	cargo nextest run -p cf-gears-github-mirror --test scale_resume_test --run-ignored ignored-only
 
 ## Cross-compile gate for the Windows+FIPS path (Windows handshake
 ## verification is the manual runbook in cf-gears-fips-probe/README.md). Catches
@@ -951,7 +1074,7 @@ longhaul-eb-pg:
 
 # -------- E2E tests --------
 
-.PHONY: e2e e2e-local e2e-local-smoke e2e-docker e2e-docker-smoke e2e-tr-authz e2e-oagw-sqlite e2e-usage-collector e2e-event-broker e2e-event-broker-pg e2e-event-broker-sqlite e2e-event-broker-mysql e2e-event-broker-mariadb e2e-event-broker-kafka e2e-oop
+.PHONY: e2e e2e-local e2e-local-smoke e2e-docker e2e-docker-smoke e2e-tr-authz e2e-oagw-sqlite e2e-usage-collector e2e-event-broker e2e-event-broker-pg e2e-event-broker-sqlite e2e-event-broker-mysql e2e-event-broker-mariadb e2e-event-broker-kafka e2e-oop e2e-event-broker-expense-reports
 
 E2E_TARGET ?=
 # E2E selectors for `make e2e-local`:
@@ -1061,51 +1184,164 @@ e2e-orders: py-env
 	$(call print_target_banner)
 	$(PYTHON) tools/scripts/run_e2e.py --suite bss-orders -- $(E2E_TARGET)
 
-## Run event-broker E2E tests (its own standalone binary, not a cf-gears-example-server feature)
-e2e-event-broker: py-env
+# Keep literal path characters out of Make and shell expansion.
+export EB_E2E_TARGET_DIR := $(if $(filter @/%,$(firstword @$(value CARGO_TARGET_DIR))),,$(CURDIR)/)$(or $(value CARGO_TARGET_DIR),target)
+# Intermediate artifacts are shared through one build dir.
+# Final binaries land per role: the broker and the cutover-current feature variants in eb-e2e,
+# each staged to its consumer path; the event-broker variant builds into the base target dir.
+# Cargo treats braces in an explicit build-dir as templates, so use its defaults for literal brace paths.
+EB_E2E_BUILD_DIR := $(if $(or $(findstring {,$(EB_E2E_TARGET_DIR)),$(findstring },$(EB_E2E_TARGET_DIR))),,CARGO_BUILD_BUILD_DIR="$${CARGO_BUILD_BUILD_DIR:-$$EB_E2E_TARGET_DIR}")
+EB_E2E_BROKER := "$$EB_E2E_TARGET_DIR/eb-e2e/cf-gears-event-broker-server"
+EB_E2E_EXECUTABLES := E2E_BINARY=$(EB_E2E_BROKER) \
+	E2E_FLIGHT_CONTROL_BINARY="$$EB_E2E_TARGET_DIR/debug/test-flight-control" \
+	EVENTCTL_BINARY="$$EB_E2E_TARGET_DIR/debug/eventctl"
+EB_E2E_REMOTE_CORE := "$$EB_E2E_TARGET_DIR/eb-e2e/remote-core/debug/test-flight-control"
+
+.PHONY: e2e-event-broker-build
+e2e-event-broker-build:
+	$(EB_E2E_BUILD_DIR) cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
+		-p cf-gears-event-broker-server --bin cf-gears-event-broker-server --features e2e-flight-control
+	cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR" \
+		-p test-flight-control --bin test-flight-control --features event-broker
+	cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR" \
+		-p cf-gears-event-broker-cli --bin eventctl
+	# Keep the launcher path stable across Cargo builds.
+	set -e; \
+		dir="$$EB_E2E_TARGET_DIR/eb-e2e"; \
+		broker="$$dir/cf-gears-event-broker-server"; \
+		mkdir -p "$$dir"; \
+		if [ -d "$$broker" ]; then \
+			printf 'Event Broker executable path is a directory: %s\n' "$$broker" >&2; \
+			exit 1; \
+		fi; \
+		staged=$$(mktemp "$$dir/.cf-gears-event-broker-server.XXXXXX"); \
+		trap 'rm -f "$$staged"' EXIT; \
+		trap 'exit 1' HUP INT TERM; \
+		cp -p "$$dir/debug/cf-gears-event-broker-server" "$$staged"; \
+		mv -f "$$staged" "$$broker"; \
+		trap - EXIT
+
+## Run Event Broker split-process Rust integration tests
+.PHONY: test-event-broker-cutover
+test-event-broker-cutover: e2e-event-broker-build
+	$(EB_E2E_EXECUTABLES) $(EB_E2E_BUILD_DIR) \
+		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" -p cf-gears-event-broker-server \
+		--features e2e-flight-control --test standalone_integration_tests \
+		--test consumer_group_rebalance_integration_tests -- --test-threads=1
+	env -u E2E_BINARY E2E_FLIGHT_CONTROL_BINARY="$$EB_E2E_TARGET_DIR/debug/test-flight-control" \
+		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR" -p cf-gears-event-broker-server \
+		--no-default-features --features process-tests --test process_cutover \
+		the_default_broker_refuses_tenant_serving_with_a_reachable_directory -- --exact
+
+## Run the current-source cutover matrix and the remote Cluster JOIN smoke test
+.PHONY: test-event-broker-cutover-current
+test-event-broker-cutover-current: py-env e2e-event-broker-build
+	$(EB_E2E_BUILD_DIR) cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
+		-p test-flight-control --bin test-flight-control --no-default-features --features core
+	# Each variant build overwrites the shared eb-e2e/debug binary; stage each one
+	# to the consumer path that names its feature set before building the next.
+	set -e; \
+		dir="$$EB_E2E_TARGET_DIR/eb-e2e/core-only/debug"; \
+		bin="$$dir/test-flight-control"; \
+		mkdir -p "$$dir"; \
+		if [ -d "$$bin" ]; then \
+			printf 'core-only test-flight-control path is a directory: %s\n' "$$bin" >&2; \
+			exit 1; \
+		fi; \
+		staged=$$(mktemp "$$dir/.test-flight-control.XXXXXX"); \
+		trap 'rm -f "$$staged"' EXIT; \
+		trap 'exit 1' HUP INT TERM; \
+		cp -p "$$EB_E2E_TARGET_DIR/eb-e2e/debug/test-flight-control" "$$staged"; \
+		mv -f "$$staged" "$$bin"; \
+		trap - EXIT
+	$(EB_E2E_BUILD_DIR) cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
+		-p test-flight-control --bin test-flight-control --features event-broker-remote-cluster
+	set -e; \
+		dir="$$EB_E2E_TARGET_DIR/eb-e2e/remote-core/debug"; \
+		bin="$$dir/test-flight-control"; \
+		mkdir -p "$$dir"; \
+		if [ -d "$$bin" ]; then \
+			printf 'remote-core test-flight-control path is a directory: %s\n' "$$bin" >&2; \
+			exit 1; \
+		fi; \
+		staged=$$(mktemp "$$dir/.test-flight-control.XXXXXX"); \
+		trap 'rm -f "$$staged"' EXIT; \
+		trap 'exit 1' HUP INT TERM; \
+		cp -p "$$EB_E2E_TARGET_DIR/eb-e2e/debug/test-flight-control" "$$staged"; \
+		mv -f "$$staged" "$$bin"; \
+		trap - EXIT
+	# The historical MIME comparator needs a gateway from outside this checkout.
+	env -u E2E_LEGACY_GATEWAY_BINARY $(EB_E2E_EXECUTABLES) $(EB_E2E_BUILD_DIR) \
+		E2E_REMOTE_FLIGHT_CONTROL_BINARY=$(EB_E2E_REMOTE_CORE) \
+		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" -p cf-gears-event-broker-server \
+		--features e2e-flight-control --test process_cutover -- --test-threads=1 --exact \
+		--skip ingress::the_gateway_and_worker_apply_the_route_specific_mime_and_credential_policy
+	TEST_FLIGHT_CONTROL_TEST_BINARY="$$EB_E2E_TARGET_DIR/eb-e2e/core-only/debug/test-flight-control" \
+		$(EB_E2E_BUILD_DIR) cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
+		-p test-flight-control --no-default-features --features core --test core_process_tests
+	TEST_FLIGHT_CONTROL_TEST_BINARY="$$EB_E2E_TARGET_DIR/debug/test-flight-control" \
+		$(EB_E2E_BUILD_DIR) cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
+		-p test-flight-control --features event-broker --test policy_process_tests --bin test-flight-control
+	TEST_FLIGHT_CONTROL_TEST_BINARY=$(EB_E2E_REMOTE_CORE) $(EB_E2E_BUILD_DIR) \
+		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
+		-p test-flight-control --features event-broker-remote-cluster --test policy_process_tests \
+		--bin test-flight-control
+	E2E_BINARY=$(EB_E2E_BROKER) E2E_FLIGHT_CONTROL_BINARY=$(EB_E2E_REMOTE_CORE) \
+		E2E_CLUSTER_MODE=remote EB_E2E_BACKEND=memory $(PYTHON) -m pytest \
+		testing/e2e/suites/event_broker/test_consumer_subscriptions.py::test_cold_join_fresh_group_returns_201 -vv
+
+## Build the expense-reports example's four binaries and run its process tests against them
+.PHONY: test-event-broker-expense-reports
+test-event-broker-expense-reports:
+	$(EB_E2E_BUILD_DIR) cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR/ebxr" \
+		-p cf-gears-flight-control -p cf-gears-event-broker-server \
+		-p expense-pdp -p reports \
+		--bin flight-control --bin cf-gears-event-broker-server \
+		--bin expense-pdp-oop --bin reports-oop \
+		--no-default-features --features cf-gears-flight-control/oidc-authn,cf-gears-event-broker-server/oidc-authn
+	EBXR_BIN_DIR="$$EB_E2E_TARGET_DIR/ebxr/debug" $(EB_E2E_BUILD_DIR) \
+		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/ebxr" \
+		-p event-broker-expense-reports-process-tests --features process-tests
+
+## Run the full Event Broker E2E suite on the default memory backend
+e2e-event-broker: py-env e2e-event-broker-build
 	$(call print_target_banner)
-	cargo build -p cf-gears-event-broker --bin cf-gears-event-broker-server
-	E2E_BINARY=target/debug/cf-gears-event-broker-server \
+	$(EB_E2E_EXECUTABLES) \
 		$(PYTHON) -m pytest testing/e2e/suites/event_broker/ -vv
 
 ## Run event-broker E2E tests on the PostgreSQL storage backend (Docker required)
 ## The backend-sensitive tests of e2e-event-broker, with a PostgreSQL sidecar.
-e2e-event-broker-pg: py-env
+e2e-event-broker-pg: py-env e2e-event-broker-build
 	$(call print_target_banner)
-	cargo build -p cf-gears-event-broker --bin cf-gears-event-broker-server
-	EB_E2E_BACKEND=postgres E2E_BINARY=target/debug/cf-gears-event-broker-server \
+	EB_E2E_BACKEND=postgres $(EB_E2E_EXECUTABLES) \
 		$(PYTHON) -m pytest testing/e2e/suites/event_broker/ -vv -m backend_sensitive
 
 ## Run event-broker E2E tests on the SQLite storage backend
 ## The backend-sensitive tests of e2e-event-broker, the events in a file under the server's home.
-e2e-event-broker-sqlite: py-env
+e2e-event-broker-sqlite: py-env e2e-event-broker-build
 	$(call print_target_banner)
-	cargo build -p cf-gears-event-broker --bin cf-gears-event-broker-server
-	EB_E2E_BACKEND=sqlite E2E_BINARY=target/debug/cf-gears-event-broker-server \
+	EB_E2E_BACKEND=sqlite $(EB_E2E_EXECUTABLES) \
 		$(PYTHON) -m pytest testing/e2e/suites/event_broker/ -vv -m backend_sensitive
 
 ## Run event-broker E2E tests on the MySQL storage backend (Docker required)
 ## The backend-sensitive tests of e2e-event-broker, with a MySQL sidecar.
-e2e-event-broker-mysql: py-env
+e2e-event-broker-mysql: py-env e2e-event-broker-build
 	$(call print_target_banner)
-	cargo build -p cf-gears-event-broker --bin cf-gears-event-broker-server
-	EB_E2E_BACKEND=mysql E2E_BINARY=target/debug/cf-gears-event-broker-server \
+	EB_E2E_BACKEND=mysql $(EB_E2E_EXECUTABLES) \
 		$(PYTHON) -m pytest testing/e2e/suites/event_broker/ -vv -m backend_sensitive
 
 ## Run event-broker E2E tests on the MySQL storage backend on MariaDB (Docker required)
 ## The backend-sensitive tests of e2e-event-broker, with a MariaDB sidecar.
-e2e-event-broker-mariadb: py-env
+e2e-event-broker-mariadb: py-env e2e-event-broker-build
 	$(call print_target_banner)
-	cargo build -p cf-gears-event-broker --bin cf-gears-event-broker-server
-	EB_E2E_BACKEND=mariadb E2E_BINARY=target/debug/cf-gears-event-broker-server \
+	EB_E2E_BACKEND=mariadb $(EB_E2E_EXECUTABLES) \
 		$(PYTHON) -m pytest testing/e2e/suites/event_broker/ -vv -m backend_sensitive
 
 ## Run event-broker E2E tests on the Kafka storage backend (Docker required)
 ## The backend-sensitive tests of e2e-event-broker, with a single-node Kafka sidecar.
-e2e-event-broker-kafka: py-env
+e2e-event-broker-kafka: py-env e2e-event-broker-build
 	$(call print_target_banner)
-	cargo build -p cf-gears-event-broker --bin cf-gears-event-broker-server
-	EB_E2E_BACKEND=kafka E2E_BINARY=target/debug/cf-gears-event-broker-server \
+	EB_E2E_BACKEND=kafka $(EB_E2E_EXECUTABLES) \
 		$(PYTHON) -m pytest testing/e2e/suites/event_broker/ -vv -m backend_sensitive
 
 ## Run the out-of-process (loopback, no-k8s) E2E suite
@@ -1120,10 +1356,23 @@ e2e-oop: py-env
 	$(call print_target_banner)
 	cargo build -p cf-gears-flight-control --bin flight-control
 	cargo build -p hello --features oop_module --bin hello-oop
-	cargo build -p cf-api-contracts --features oop_module --bin api-contracts-oop
+	cargo build -p cf-api-contracts --features oop_module,grpc-server --bin api-contracts-oop
 	cargo build -p cf-api-contracts-consumer --features oop_module --bin api-contracts-consumer-oop
+	cargo build -p cf-api-contracts-grpc-consumer --features oop_module --bin api-contracts-grpc-consumer-oop
 	OOP_E2E=1 $(PYTHON) -m pytest testing/e2e/suites/oop \
 		-o timeout_func_only=true --timeout=30 -vv
+
+## Run the expense-reports example's Compose E2E suite (Docker required)
+# The suite is self-managed and opt-in: its conftest builds the example's image
+# through the example's own compose.yaml, starts the whole stack (Keycloak
+# included) and tears it down, so it runs pytest directly. `timeout_func_only`
+# keeps the per-test timeout from counting the fixture's build and boot. The
+# 420 s per-test cap is a bound for the longest test (a feed that ends at its
+# 240 s lifetime and then reopens), not a latency target.
+e2e-event-broker-expense-reports: py-env
+	$(call print_target_banner)
+	EBXR_E2E=1 $(PYTHON) -m pytest testing/e2e/suites/event_broker_expense_reports \
+		-o timeout_func_only=true --timeout=420 -vv
 
 # -------- Code coverage --------
 

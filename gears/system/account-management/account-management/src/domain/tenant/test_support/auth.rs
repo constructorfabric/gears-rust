@@ -24,7 +24,7 @@
 //!   extension layer.
 //! * [`deny_all_enforcer`] wires [`DenyAllAuthZResolver`], which
 //!   models a PDP that refuses every evaluation with
-//!   `decision: false`. Used to pin the `EnforcerError::Denied →
+//!   `decision: false`. Used to pin the `EnforcerError::AccessDenied →
 //!   DomainError::CrossTenantDenied` mapping at every caller-facing
 //!   service seam: a regression that drops the `self.authorize(...)`
 //!   call from a public method (or wires it past the deny path)
@@ -123,6 +123,14 @@ impl AuthZResolverApi for MockAuthZResolver {
         );
         Ok(permit_with_subtree(root))
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// Build a permissive [`PolicyEnforcer`] for tests. Pairs with
@@ -167,6 +175,14 @@ impl AuthZResolverApi for ConstraintBearingAuthZResolver {
         let _ = request;
         Ok(permit_with_subtree(self.root_tenant_id))
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// Build a [`PolicyEnforcer`] backed by [`ConstraintBearingAuthZResolver`].
@@ -185,7 +201,7 @@ pub fn constraint_bearing_enforcer(root_tenant_id: uuid::Uuid) -> PolicyEnforcer
 /// no constraints. Drives the [`crate::domain::error::DomainError::CrossTenantDenied`]
 /// regression tests: every caller-facing service method that runs
 /// through `self.authorize(...)` MUST propagate
-/// `EnforcerError::Denied → DomainError::CrossTenantDenied`. A
+/// `EnforcerError::AccessDenied → DomainError::CrossTenantDenied`. A
 /// regression that strips the `authorize` call from a public method
 /// (or wires it past the deny path) surfaces here as a lifted /
 /// non-`CrossTenantDenied` error.
@@ -207,6 +223,14 @@ impl AuthZResolverApi for DenyAllAuthZResolver {
                 deny_reason: None,
             },
         })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
 
@@ -294,6 +318,14 @@ impl AuthZResolverApi for SchemaSelectiveAuthZResolver {
             None => Ok(permit_with_subtree(root)),
         }
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// Build a [`PolicyEnforcer`] backed by [`SchemaSelectiveAuthZResolver`].
@@ -345,6 +377,14 @@ impl AuthZResolverApi for SchemaUnavailableAuthZResolver {
                     .to_owned(),
             )
             .create())
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
 

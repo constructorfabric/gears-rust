@@ -23,6 +23,22 @@ What a systematic audit of this gear's database behavior found, how it was
 found, and how to repeat it on another module. The detection tooling is meant
 to be reused — this gear is the worked example, not the point.
 
+> **Superseded in part (2026-11, [#5939](https://github.com/constructorfabric/gears-rust/pull/5939)).**
+> This report records the code as audited on `perf/db-tx-isolation` (PR #4613)
+> and is kept unchanged as history. Resource-group has since dropped its local
+> type definitions: they are read from types-registry, and the
+> `gts_type_allowed_parent` and `gts_type_allowed_membership` tables,
+> `gts_type.metadata_schema`, `type_service.rs` and `type_repo.rs` are gone.
+> `gts_type` remains only as an identity dictionary (SMALLINT key ↔ GTS
+> identifier) behind the unchanged `gts_type_id` foreign keys, served by
+> `infra/storage/gts_type_dict.rs`: keys are resolved per page in one
+> bind-chunked batch, type filters match keys in a SQL subquery, and a new key
+> is written only inside the write transaction that first uses it. The findings
+> and notes about the removed code — RG-02, RG-03, RG-07, RG-11, RG-12, RG-13,
+> the `type_repo.rs` half of RG-08, finding (b), `load_full_types_batch`, and the
+> tests named for them — describe code that no longer exists; they were retired
+> with it rather than re-fixed.
+
 ## Scope of this branch
 
 Two terms recur in the Status column below and are worth fixing before they
@@ -98,7 +114,7 @@ work added two findings that code comments reference by letter rather than by
 
 | ID | Kind | Where | Status |
 |----|------|-------|--------|
-| (a) | redundant-io | `group_repo.rs` `find_model_by_id_scoped` — the membership tenant gate needed a scoped single-row read; reusing the unscoped `find_model_by_id` plus a separate scope check would have cost an extra statement per call (`repo.rs`, `membership_service.rs`) | Fixed on the source branch; not in this one — it serves the membership tenant gate |
+| (a) | redundant-io | `group_repo.rs` `find_model_by_id_scoped` — the membership tenant gate needed a scoped single-row read; reusing the unscoped `find_model_by_id` plus a separate scope check would have cost an extra statement per call (`repo.rs`, `membership_service.rs`) | Fixed: `find_model_by_id_scoped` backs the membership tenant gate |
 | (b) | n-plus-one | `type_repo.rs` — one `resolve_id` per value while resolving a type filter, and one violation lookup per candidate parent in the hierarchy safety check (slope 2.0) | Fixed: `collect_type_filter_paths` + a single `WHERE schema_id IN (...)`, and `find_groups_violating_removed_parents` |
 
 | (c) | n-plus-one | `group_service.rs` `classify_children_for_delete` — the non-force delete rejection resolved each blocking child's type path with its own `SELECT`, memoized per `gts_type_id`, so the cost grew with the number of *distinct* child types. Landed after this report, in the unfinished `name blocking children on delete` commit | Fixed on the source branch; not in this one — the code it fixes arrived with an unrelated feature |

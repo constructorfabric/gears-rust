@@ -18,7 +18,16 @@ struct PricingRuntime {
     state: Arc<crate::api::rest::authoring::AuthoringState>,
 }
 
-#[toolkit::gear(name = "bss-pricing", capabilities = [db, rest, stateful], deps = [types_registry, authz_resolver], lifecycle(entry = "serve", stop_timeout = "30s"))]
+// GTS: the runtime publishes the permission catalog (this crate's collector)
+// and the authz-label stub Type Schemas (`entities`) before any application
+// `init`; `init` refuses to run without the admitted manifest.
+#[toolkit::gear(
+    name = "bss-pricing",
+    capabilities = [db, rest, stateful],
+    deps = [authz_resolver],
+    lifecycle(entry = "serve", stop_timeout = "30s"),
+    gts_publication(crates = [crate], entities = Self::authz_label_entities),
+)]
 pub struct BssPricingGear {
     runtime: ArcSwapOption<PricingRuntime>,
 }
@@ -28,6 +37,29 @@ impl Default for BssPricingGear {
         Self {
             runtime: ArcSwapOption::from(None),
         }
+    }
+}
+
+impl BssPricingGear {
+    /// The publication's built documents: the authz-label stub Type Schemas
+    /// (mandatory — a custom role can target a label only once its type is
+    /// admitted).
+    fn authz_label_entities(
+        _inputs: &toolkit::gts_publication::GtsPublicationInputs<'_>,
+    ) -> anyhow::Result<Vec<(types_registry_sdk::GtsId, serde_json::Value)>> {
+        crate::authz::authz_label_type_schemas()
+            .into_iter()
+            .map(|schema| {
+                let id = schema
+                    .get("$id")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|uri| uri.strip_prefix("gts://"))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("bss-pricing: authz label schema without a gts:// $id")
+                    })?;
+                Ok((types_registry_sdk::GtsId::try_new(id)?, schema))
+            })
+            .collect()
     }
 }
 
@@ -124,31 +156,13 @@ impl Gear for BssPricingGear {
         };
         let enforcer = Arc::new(authz_resolver_sdk::PolicyEnforcer::new(authz_client));
 
-        // Register the authz-label stub schemas so RBAC role definitions
-        // targeting the catalog labels pass target-type validation. Mandatory:
-        // without them no custom catalog role can be defined, and the labels
-        // deliberately sit outside `gts.cf.resources.*` where no built-in role
-        // would cover them either — a silent skip would leave the whole
-        // authoring surface ungrantable.
-        let registry = ctx
-            .client_hub()
-            .get::<dyn types_registry_sdk::TypesRegistryClient>()
-            .context(
-                "bss-pricing: TypesRegistryClient absent from ClientHub; \
-                 types-registry module must be registered",
-            )?;
-        let results = registry
-            .register(crate::authz::authz_label_type_schemas())
-            .await
-            .context("bss-pricing: register authz label schemas")?;
-        for result in results {
-            if let types_registry_sdk::RegisterResult::Err { gts_id, error } = result {
-                anyhow::bail!(
-                    "bss-pricing: failed to register authz label {}: {error}",
-                    gts_id.as_deref().unwrap_or("?")
-                );
-            }
-        }
+        // The authz-label stub schemas (RBAC role definitions targeting the
+        // catalog labels need them for target-type validation; without them no
+        // custom catalog role can be defined) were published with the gear's
+        // declarations before `init`: refuse to run without the admitted
+        // manifest.
+        ctx.gts_publication_manifest()
+            .context("bss-pricing: GTS declarations must be admitted before init")?;
 
         let state = Arc::new(
             crate::api::rest::authoring::AuthoringState::new(db, ctx.client_hub())

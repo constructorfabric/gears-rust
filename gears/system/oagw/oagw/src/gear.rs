@@ -3,10 +3,8 @@ use std::time::Duration;
 
 use crate::config::{OagwConfig, ProxyCacheConfig, RegistryProvisioningConfig, TokenCacheConfig};
 use crate::domain::ssrf::SsrfGuard;
-use crate::domain::type_catalog::oagw_gts_entities;
 use crate::domain::type_provisioning::TypeProvisioningService;
 use crate::infra::type_provisioning::TypeProvisioningServiceImpl;
-#[cfg(feature = "cluster")]
 use anyhow::Context;
 use async_trait::async_trait;
 use authz_resolver_sdk::PolicyEnforcer;
@@ -18,16 +16,15 @@ use sea_orm_migration::MigrationTrait;
 use tenant_resolver_sdk::TenantResolverClient;
 use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
-#[cfg(feature = "cluster")]
 use toolkit::client_hub::ClientHub;
-use toolkit::contracts::{RunnableCapability, SystemCapability};
+use toolkit::contracts::RunnableCapability;
 use toolkit::{
     DatabaseCapability, Gear, GearCtx, Healthcheck, HealthcheckResult, HealthcheckStatus,
     RestApiCapability,
 };
 use toolkit_db::DBProvider;
 use tracing::{Instrument, error, info, info_span, warn};
-use types_registry_sdk::{RegisterResult, RegisterSummary, TypesRegistryClient};
+use types_registry_sdk::PlatformTypesRegistryApi;
 
 use crate::api::rest::routes;
 use crate::domain::ports::OagwMetricsPort;
@@ -50,7 +47,7 @@ use crate::infra::proxy_cache::{
     ProxyConfigCache, WriteHook,
 };
 #[cfg(feature = "cluster")]
-use crate::infra::proxy_cache::{ChangeFeed, WatchHealth, WatchStatus};
+use crate::infra::proxy_cache::{ChangeFeed, StaleHealth, WatchHealth, WatchStatus};
 use crate::infra::storage::{
     DbRegistryRowRepo, DbRegistryStateStore, DbRouteRepo, DbUpstreamRepo, InMemoryRegistryRowRepo,
     InMemoryRouteRepo, InMemoryUpstreamRepo, Migrator,
@@ -71,14 +68,18 @@ pub struct AppState {
 
 /// Outbound API Gateway gear: wires repos, services, and routes.
 #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
+#[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "oagw",
-    deps = [types_registry, credstore, tenant_resolver],
-    capabilities = [system, db, rest, stateful]
+    deps = [credstore, tenant_resolver],
+    capabilities = [db, rest, stateful],
+    gts_publication(crates = [crate]),
 )]
 pub struct OutboundApiGatewayGear {
     state: arc_swap::ArcSwapOption<AppState>,
-    registry_client: OnceLock<Arc<dyn TypesRegistryClient>>,
+    /// The hub `init` ran with: the consumed registry client is wired into it
+    /// after `init`, before `post_init`.
+    hub: OnceLock<Arc<ClientHub>>,
     tenant_resolver: OnceLock<Arc<dyn TenantResolverClient>>,
     type_provisioning: OnceLock<Arc<dyn TypeProvisioningService>>,
     registry_provisioner: OnceLock<Arc<dyn RegistryProvisioner>>,
@@ -89,10 +90,15 @@ pub struct OutboundApiGatewayGear {
     /// This process: the registry lease owner, and the origin of the proxy
     /// configuration changes it publishes.
     owner: uuid::Uuid,
-    /// The registry run `start` drives on a database backend.
+    /// The registry run `start` drives in the background.
     registry_job: OnceLock<RegistryJob>,
     /// The running registry task, from `start` to `stop`.
     registry_task: parking_lot::Mutex<Option<(CancellationToken, tokio::task::JoinHandle<()>)>>,
+    /// The Data Plane's stream shutdown signal: `stop` ends open SSE streams
+    /// and WebSocket relays with it, `start` gives new streams a fresh token.
+    stream_shutdown: OnceLock<crate::infra::proxy::streaming::StreamShutdown>,
+    /// Whether streams run under a `start` that no `stop` ended yet.
+    streams_started: std::sync::atomic::AtomicBool,
     /// Where provisioning stands, for the healthcheck.
     provisioning: ProvisioningState,
     /// What `start` connects to the cluster on a database with the cache
@@ -133,7 +139,7 @@ impl Default for OutboundApiGatewayGear {
     fn default() -> Self {
         Self {
             state: arc_swap::ArcSwapOption::from(None),
-            registry_client: OnceLock::new(),
+            hub: OnceLock::new(),
             tenant_resolver: OnceLock::new(),
             type_provisioning: OnceLock::new(),
             registry_provisioner: OnceLock::new(),
@@ -143,6 +149,8 @@ impl Default for OutboundApiGatewayGear {
             owner: uuid::Uuid::new_v4(),
             registry_job: OnceLock::new(),
             registry_task: parking_lot::Mutex::new(None),
+            stream_shutdown: OnceLock::new(),
+            streams_started: std::sync::atomic::AtomicBool::new(false),
             provisioning: ProvisioningState::default(),
             #[cfg(feature = "cluster")]
             cache_sync: OnceLock::new(),
@@ -210,6 +218,7 @@ impl OutboundApiGatewayGear {
             // cluster change log for the other replicas (ADR-0020).
             let cache = Arc::new(ProxyConfigCache::new(
                 proxy_cache.ttl,
+                proxy_cache.max_stale,
                 proxy_cache.max_entries,
                 Arc::clone(metrics),
             ));
@@ -262,6 +271,10 @@ impl OutboundApiGatewayGear {
 #[async_trait]
 impl Gear for OutboundApiGatewayGear {
     async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
+        // The runtime admits the OAGW catalog (`gts_publication`) before
+        // `init`; without it, nothing is wired.
+        ctx.gts_publication_manifest()
+            .context("oagw: GTS declarations must be admitted before init")?;
         let cfg: OagwConfig = ctx.config_or_default()?;
         cfg.validate()
             .map_err(|e| anyhow::anyhow!("invalid OAGW config: {e}"))?;
@@ -276,11 +289,11 @@ impl Gear for OutboundApiGatewayGear {
 
         // -- Metrics --
         let metrics_prefix = cfg.metrics.effective_prefix("oagw");
-        let scope = opentelemetry::InstrumentationScope::builder("oagw").build();
-        let metrics: Arc<dyn OagwMetricsPort> = Arc::new(OagwMetricsMeter::new(
-            &opentelemetry::global::meter_with_scope(scope),
-            &metrics_prefix,
-        ));
+        let meter = opentelemetry::global::meter_with_scope(
+            opentelemetry::InstrumentationScope::builder("oagw").build(),
+        );
+        let metrics: Arc<dyn OagwMetricsPort> =
+            Arc::new(OagwMetricsMeter::new(&meter, &metrics_prefix));
 
         // -- Control Plane init --
         let Repositories {
@@ -330,6 +343,19 @@ impl Gear for OutboundApiGatewayGear {
         // the enforcer resolves it from the hub per call.
         let policy_enforcer = PolicyEnforcer::from_hub(ctx.client_hub());
 
+        // Shared by the Control Plane, which drops the buckets a write makes
+        // stale, and the Data Plane, which enforces the limits.
+        let rate_limiter = Arc::new(crate::domain::rate_limit::RateLimiter::new());
+        // Likewise for the circuit breakers: the Control Plane drops a deleted
+        // upstream's. Their metrics are the toolkit's
+        // `resilience.circuit_breaker.*`, named `{alias}/{upstream id}`. No
+        // gear prefix: every gear's breakers share these names and dashboards.
+        let breaker_metrics =
+            toolkit_resilience::metrics::otel::OtelCircuitBreakerMetrics::new(&meter);
+        let circuit_breakers = Arc::new(
+            crate::domain::circuit_breaker::CircuitBreakers::new()
+                .with_observer(Arc::new(breaker_metrics)),
+        );
         let cp_impl = Arc::new(
             ControlPlaneServiceImpl::new(
                 upstream_repo,
@@ -340,7 +366,10 @@ impl Gear for OutboundApiGatewayGear {
                 ssrf_guard.clone(),
                 proxy_reader,
             )
-            .with_metrics(metrics.clone()),
+            .with_metrics(metrics.clone())
+            .with_rate_limiter(rate_limiter.clone())
+            .with_circuit_breakers(circuit_breakers.clone())
+            .with_allow_http_upstream(cfg.allow_http_upstream),
         );
         // The registry reconcile only; handlers and the SDK get `cp`.
         self.registry_provisioner
@@ -397,14 +426,24 @@ impl Gear for OutboundApiGatewayGear {
             backend_selector.clone(),
             engine,
             metrics.clone(),
+            // Shared with the Control Plane (see above).
+            rate_limiter,
+            circuit_breakers,
         )
         .with_request_timeout(Duration::from_secs(cfg.proxy_timeout_secs))
         .with_max_body_size(cfg.max_body_size_bytes)
+        .with_request_retry_buffer(cfg.request_retry_buffer_bytes)
         .with_allow_http_upstream(cfg.allow_http_upstream)
         .with_websocket_idle_timeout(Duration::from_secs(cfg.websocket_idle_timeout_secs))
         .with_websocket_close_timeout(Duration::from_secs(cfg.websocket_close_timeout_secs))
-        .with_streaming_idle_timeout(Duration::from_secs(cfg.streaming_idle_timeout_secs));
-        dp_impl.spawn_rate_limit_sweeper(ctx.cancellation_token().clone());
+        .with_streaming_idle_timeout(Duration::from_secs(cfg.streaming_idle_timeout_secs))
+        // The REST surface serves before the start phase: a stream opened in
+        // that window must end at shutdown too.
+        .with_streams_under(ctx.cancellation_token());
+        dp_impl.spawn_idle_sweeper(ctx.cancellation_token().clone());
+        self.stream_shutdown
+            .set(dp_impl.stream_shutdown())
+            .map_err(|_| anyhow::anyhow!("stream shutdown signal already set"))?;
         let dp: Arc<dyn DataPlaneService> = Arc::new(dp_impl);
 
         // -- Facade (for external SDK consumers) --
@@ -417,36 +456,9 @@ impl Gear for OutboundApiGatewayGear {
         ctx.client_hub()
             .register::<dyn ServiceGatewayClientV1>(oagw.clone());
 
-        // -- Types Registry: register GTS schemas and builtin instances --
-        let registry = ctx.client_hub().get::<dyn TypesRegistryClient>()?;
-        let entities = oagw_gts_entities();
-        let entity_count = entities.len();
-        let results = registry.register(entities).await?;
-        let summary = RegisterSummary::from_results(&results);
-        if !summary.all_succeeded() {
-            for result in &results {
-                if let RegisterResult::Err { gts_id, error } = result {
-                    tracing::error!(
-                        gts_id = gts_id.as_deref().unwrap_or("<unknown>"),
-                        error = %error,
-                        "Failed to register OAGW GTS entity"
-                    );
-                }
-            }
-            anyhow::bail!(
-                "OAGW type registration failed: {}/{} entities failed",
-                summary.failed,
-                summary.total()
-            );
-        }
-        info!(
-            count = entity_count,
-            "Registered OAGW GTS entities in types-registry"
-        );
-
-        self.registry_client
-            .set(registry)
-            .map_err(|_| anyhow::anyhow!("TypesRegistryClient already set"))?;
+        self.hub
+            .set(ctx.client_hub())
+            .map_err(|_| anyhow::anyhow!("client hub already set"))?;
 
         self.tenant_resolver
             .set(tenant_resolver)
@@ -467,16 +479,25 @@ impl Gear for OutboundApiGatewayGear {
 
         Ok(())
     }
+
+    async fn post_init(&self, _ctx: &GearCtx) -> anyhow::Result<()> {
+        self.prepare_registry_provisioning().await
+    }
 }
 
-#[async_trait]
-impl SystemCapability for OutboundApiGatewayGear {
-    async fn post_init(&self, _sys: &toolkit::runtime::SystemContext) -> anyhow::Result<()> {
+impl OutboundApiGatewayGear {
+    /// `post_init`: prepare the registry provisioning once every gear of the
+    /// group initialized, for `start`'s background task; in memory, also
+    /// reconcile once now.
+    async fn prepare_registry_provisioning(&self) -> anyhow::Result<()> {
+        // The platform registry API is a consumed contract, wired after
+        // `init` (locally or remotely).
         let registry = self
-            .registry_client
+            .hub
             .get()
-            .ok_or_else(|| anyhow::anyhow!("TypesRegistryClient not set — init() must run first"))?
-            .clone();
+            .ok_or_else(|| anyhow::anyhow!("client hub not set — init() must run first"))?
+            .get::<dyn PlatformTypesRegistryApi>()
+            .context("oagw: types-registry platform client unavailable")?;
 
         let tenant_resolver = self
             .tenant_resolver
@@ -506,24 +527,29 @@ impl SystemCapability for OutboundApiGatewayGear {
             gate: self.registry_gate()?,
             jitter,
         };
-        if job.gate.is_some() {
-            // A database: the background task (`start`) reconciles, so a
-            // held lease or a failing dependency never delays startup; the
-            // pod serves what the database holds meanwhile.
-            self.registry_job
-                .set(job)
-                .map_err(|_| anyhow::anyhow!("registry job already set"))?;
-        } else {
-            // In memory: the store starts empty and no other process shares
-            // it, so fill it before serving; an infrastructure error fails
-            // startup.
+        // The background task (`start`) reconciles, so a held lease or a
+        // failing dependency never fails startup; the pod serves what the
+        // store holds meanwhile.
+        if job.gate.is_none() {
+            // In memory the store starts empty, so try to fill it before
+            // serving (each call bounded by the call timeout). A dependency
+            // may not answer yet (the root tenant before account-management
+            // creates it): the task retries.
             let outcome = job
                 .run_once(&CancellationToken::new())
                 .instrument(info_span!("oagw_registry_provisioning"))
                 .await;
+            if let Err(e) = &outcome {
+                warn!(
+                    error = %format!("{e:#}"),
+                    "Registry provisioning failed at startup; retrying in the background"
+                );
+            }
             self.provisioning.record(&outcome);
-            outcome?;
         }
+        self.registry_job
+            .set(job)
+            .map_err(|_| anyhow::anyhow!("registry job already set"))?;
 
         self.type_provisioning
             .set(provisioning)
@@ -556,10 +582,10 @@ impl OutboundApiGatewayGear {
     }
 }
 
-/// On a database backend: the proxy configuration change feed, with the
-/// cache enabled (ADR-0020 *Cluster Setup*), and the registry reconcile's background task (ADR-0018
-/// *Provisioning from the Types Registry*). Pattern of the cluster gear: its
-/// own child token and join handle per `start`.
+/// The registry reconcile's background task (ADR-0018 *Provisioning from
+/// the Types Registry*), and on a database backend with the cache enabled
+/// the proxy configuration change feed (ADR-0020 *Cluster Setup*). Pattern
+/// of the cluster gear: its own child token and join handle per `start`.
 #[async_trait]
 impl RunnableCapability for OutboundApiGatewayGear {
     async fn start(&self, cancel: CancellationToken) -> anyhow::Result<()> {
@@ -570,7 +596,7 @@ impl RunnableCapability for OutboundApiGatewayGear {
             self.stop(deadline_after(RESTART_STOP_GRACE)).await?;
         }
         // What can fail comes first, so a failing `start` leaves nothing
-        // running. In memory, `post_init` already reconciled.
+        // running.
         let registry = match self.registry_job.get() {
             Some(job) => Some((
                 job,
@@ -601,6 +627,15 @@ impl RunnableCapability for OutboundApiGatewayGear {
             })?;
             *self.change_feed.lock() = Some(feed);
         }
+        // After every step that can fail. Streams opened from now on end at
+        // the next `stop`, or as soon as the runtime starts shutting down:
+        // it drains HTTP before it calls `stop`, and an open stream would
+        // hold the drain until its deadline.
+        if let Some(streams) = self.stream_shutdown.get() {
+            streams.resume_streams(&cancel);
+            self.streams_started
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         let Some((job, config)) = registry else {
             return Ok(());
         };
@@ -609,6 +644,18 @@ impl RunnableCapability for OutboundApiGatewayGear {
         // start), and `stop` cancels only this `start`'s child, so a
         // stop→start cycle gets a live one.
         let token = cancel.child_token();
+        // In memory the last run (`post_init`'s, or the task's before a
+        // stop) already reconciled: unless it failed or was cut off
+        // (`Pending`), the first run waits for the re-check, as after any run.
+        let first_wait = if job.gate.is_none()
+            && matches!(
+                self.provisioning.get(),
+                ProvisioningStatus::Settled | ProvisioningStatus::NotClean
+            ) {
+            (job.jitter)(config.recheck_interval)
+        } else {
+            Duration::ZERO
+        };
         let span = info_span!(
             "oagw_registry_provisioning",
             owner = %self.owner,
@@ -617,6 +664,7 @@ impl RunnableCapability for OutboundApiGatewayGear {
         let handle = tokio::spawn(
             run_registry_loop(
                 job.clone(),
+                first_wait,
                 config.recheck_interval,
                 self.provisioning.clone(),
                 token.clone(),
@@ -629,6 +677,13 @@ impl RunnableCapability for OutboundApiGatewayGear {
     }
 
     async fn stop(&self, deadline: CancellationToken) -> anyhow::Result<()> {
+        // First: an open SSE stream or WebSocket relay would otherwise run
+        // until its peer or its idle timeout ends it.
+        if let Some(streams) = self.stream_shutdown.get() {
+            streams.end_streams();
+        }
+        self.streams_started
+            .store(false, std::sync::atomic::Ordering::Release);
         let task = self.registry_task.lock().take();
         if let Some((token, handle)) = task {
             stop_registry_task(token, handle, deadline.clone()).await;
@@ -650,7 +705,12 @@ impl RunnableCapability for OutboundApiGatewayGear {
 impl OutboundApiGatewayGear {
     /// Whether a task of an earlier `start` still runs.
     fn running(&self) -> bool {
-        let running = self.registry_task.lock().is_some();
+        // Started streams count too, so a start after a start without a stop
+        // ends the open streams in every storage mode.
+        let running = self.registry_task.lock().is_some()
+            || self
+                .streams_started
+                .load(std::sync::atomic::Ordering::Acquire);
         #[cfg(feature = "cluster")]
         let running = running || self.change_feed.lock().is_some();
         running
@@ -677,7 +737,7 @@ async fn stop_registry_task(
     mut handle: tokio::task::JoinHandle<()>,
     deadline: CancellationToken,
 ) {
-    // The run stops between writes and releases its lease.
+    // The run stops between writes and, on a database, releases its lease.
     token.cancel();
     tokio::select! {
         joined = &mut handle => log_registry_task_end(joined),
@@ -739,8 +799,8 @@ impl DatabaseCapability for OutboundApiGatewayGear {
 }
 
 /// The gear's readiness: on a database with the cache enabled the proxy
-/// configuration change log watch and the cluster requirements, then
-/// registry provisioning. The worst part decides the status and the code;
+/// configuration change log watch, the cluster requirements and the cache's
+/// stale answers, then registry provisioning. The worst part decides the status and the code;
 /// on a tie, the earlier part. The message joins those of every part that is
 /// not healthy, in order, so a second degraded part is not hidden.
 struct OagwHealth(Vec<Arc<dyn Healthcheck>>);
@@ -937,8 +997,8 @@ fn severity(status: HealthcheckStatus) -> u8 {
 }
 
 impl OutboundApiGatewayGear {
-    /// On a database with the cache enabled: the change log watch and the
-    /// cluster requirements.
+    /// On a database with the cache enabled: the change log watch, the
+    /// cluster requirements and stale answers.
     #[cfg(feature = "cluster")]
     fn cache_health(&self) -> Vec<Arc<dyn Healthcheck>> {
         let mut parts: Vec<Arc<dyn Healthcheck>> = Vec::new();
@@ -947,6 +1007,7 @@ impl OutboundApiGatewayGear {
             parts.push(Arc::new(ClusterHealth::new(
                 cluster_sdk::cluster_readiness(Arc::clone(&sync.hub)),
             )));
+            parts.push(Arc::new(StaleHealth(Arc::clone(sync.hook.cache()))));
         }
         parts
     }

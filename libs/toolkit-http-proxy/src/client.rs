@@ -8,7 +8,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{HeaderValue, Method, Request, Response, StatusCode, Uri, Version, header};
+use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, Version, header};
 use http_body::Body as _;
 use hyper::body::Incoming;
 use hyper::client::conn::http1;
@@ -16,7 +16,10 @@ use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use tokio_util::sync::DropGuard;
 
-use crate::body::{BodySettings, Hold, OnEnd, ProxyBody, ReplayableBody, ResponseBody, full_body};
+use crate::body::{
+    BodySettings, Hold, OnEnd, ProxyBody, ReplayableBody, ResponseBody, full_body,
+    with_sanitized_trailers,
+};
 use crate::config::ProxyClientConfig;
 use crate::connect::{KillableIo, connect};
 use crate::error::{ErrorKind, ProxyError};
@@ -25,6 +28,7 @@ use crate::idle::IdleTimer;
 use crate::observe::{ConnectionInfo, NoopObserver, Observer};
 use crate::pool::{ConnHandle, H1Conn, H2Lease, Pool, PoolKey, reap_loop};
 use crate::protocol_cache::{CachedProtocol, ProtocolCache};
+use crate::replay::ReplayTee;
 use crate::sanitize::{self, RequestKind};
 use crate::target::{ProtocolPolicy, Target, Transport};
 use crate::timer::Timers;
@@ -101,6 +105,34 @@ enum Plan {
     Negotiate,
 }
 
+/// Where a resend's body comes from.
+enum Replay {
+    /// The whole body (empty, or the caller's [`ReplayableBody`]).
+    Copy(Bytes),
+    /// What a [`crate::replay_tee`] body has copied so far, then its rest.
+    Tee(ReplayTee),
+}
+
+impl Replay {
+    /// The resend's body; `None` when the tee's copy is incomplete.
+    fn body(&self) -> Option<ProxyBody> {
+        match self {
+            Self::Copy(bytes) => Some(full_body(bytes.clone())),
+            Self::Tee(tee) => tee.resume(),
+        }
+    }
+}
+
+impl Drop for Replay {
+    /// `send` is done with the request: a response head arrived or it
+    /// failed for good. A tee's copy is no longer needed.
+    fn drop(&mut self) {
+        if let Self::Tee(tee) = self {
+            tee.release();
+        }
+    }
+}
+
 /// What a retry must avoid: the connection the first attempt failed on.
 #[derive(Debug, Clone, Copy)]
 struct Retry {
@@ -121,6 +153,10 @@ enum DispatchError {
         head: Box<http::request::Parts>,
         err: ProxyError,
         http1: bool,
+        /// The upstream may have processed this attempt (a stale
+        /// keep-alive connection, a graceful `GOAWAY`), unlike a refused
+        /// stream: an error from the resend must say so.
+        may_have_been_processed: bool,
     },
     Failed(ProxyError),
 }
@@ -204,24 +240,54 @@ impl ProxyClient {
         target: &Target,
         req: Request<ProxyBody>,
     ) -> Result<Response<ResponseBody>, ProxyError> {
-        let (mut parts, body) = req.into_parts();
-        // Fields the head's `Connection` nominated: HTTP/2 request trailers
-        // lose them too (HTTP/1.1 sends no request trailers: `Trailer` is
-        // never forwarded on requests).
-        let hop = sanitize::connection_nominated(&parts.headers);
-        if !hop.is_empty() {
-            parts.extensions.insert(sanitize::HopFields(hop.into()));
+        let (mut parts, mut body) = req.into_parts();
+        // Fields the head's `Connection` nominated: the request trailers
+        // lose them too.
+        // Read before sanitizing: a declaration whose every name is filtered
+        // out still announces trailers, which a resent copy would lose.
+        let declared_trailers = parts.headers.contains_key(header::TRAILER);
+        // Allocated only when `Connection` nominated something; shared by
+        // the HTTP/2 upload and the trailer wrapper.
+        let nominated = sanitize::connection_nominated(&parts.headers);
+        let hop: Option<Arc<[HeaderName]>> = (!nominated.is_empty()).then(|| nominated.into());
+        if let Some(hop) = &hop {
+            parts
+                .extensions
+                .insert(sanitize::HopFields(Arc::clone(hop)));
         }
         sanitize::sanitize_request_headers(&mut parts.headers, RequestKind::Regular);
-        // A body that can be sent again: an empty one, or the caller's copy.
-        let replay = if body.is_end_stream() {
-            Some(Bytes::new())
+        // HTTP/1.1 sends only the request trailers `Trailer` declares, and
+        // the sanitized declaration names none that trailers must not carry.
+        // The frames are sanitized as well, as on HTTP/2, which also drops
+        // what a `Connection` field inside the trailers nominates, and the
+        // body is chunked even when its length is known, so the trailers go
+        // out.
+        if parts.headers.contains_key(header::TRAILER) {
+            body = with_sanitized_trailers(body, hop.unwrap_or_default());
+        }
+        // A body that can be sent again: an empty one, the caller's copy, or
+        // a tee's copy if it is still complete when a resend is due. A copy
+        // holds the data only, so a request that declares trailers is not
+        // resent from it (see [`ReplayableBody`]).
+        let mut replay = if body.is_end_stream() {
+            Some(Replay::Copy(Bytes::new()))
+        } else if declared_trailers {
+            None
+        } else if let Some(copy) = parts.extensions.get::<ReplayableBody>() {
+            Some(Replay::Copy(copy.0.clone()))
         } else {
             parts
                 .extensions
-                .get::<ReplayableBody>()
-                .map(|copy| copy.0.clone())
+                .get::<ReplayTee>()
+                .cloned()
+                .map(Replay::Tee)
         };
+        if !matches!(replay, Some(Replay::Tee(_)))
+            && let Some(tee) = parts.extensions.get::<ReplayTee>()
+        {
+            // The tee's copy will never be resent: stop holding it.
+            tee.release();
+        }
         let mut req = Request::from_parts(parts, body);
         let key = PoolKey::of(target);
 
@@ -233,10 +299,20 @@ impl ProxyClient {
         //   reused connection turned out stale: resend it with its
         //   replayable body.
         let mut retry: Option<Retry> = None;
+        // Set when the first attempt may have been processed: whatever the
+        // resend then fails with, even a connect error, the request may
+        // have reached the upstream.
+        let mut may_have_been_processed = false;
         loop {
-            let acquired = self.acquire(target, &key, retry).await?;
+            let acquired = self.acquire(target, &key, retry).await.map_err(|e| {
+                e.after_attempt_that_may_have_been_processed(may_have_been_processed)
+            })?;
             let reused = acquired.reused;
             let generation = acquired.conn.generation;
+            if replay.is_some() && !may_resend(&acquired, req.method(), retry) {
+                // Dropping a tee frees its copy before the upload starts.
+                replay = None;
+            }
             let failed_generation = Some(Retry {
                 failed_generation: generation,
                 http1: false,
@@ -251,12 +327,18 @@ impl ProxyClient {
                     req = *back;
                     retry = failed_generation;
                 }
-                Err(DispatchError::Resend { head, err, http1 }) if retry.is_none() => {
-                    let Some(body) = replay.clone() else {
+                Err(DispatchError::Resend {
+                    head,
+                    err,
+                    http1,
+                    may_have_been_processed: processed,
+                }) if retry.is_none() => {
+                    let Some(body) = replay.as_ref().and_then(Replay::body) else {
                         return Err(err);
                     };
                     tracing::debug!(target = %target, error = %err, "upstream did not process the request, sending it again");
-                    req = Request::from_parts(*head, full_body(body));
+                    req = Request::from_parts(*head, body);
+                    may_have_been_processed = processed;
                     retry = Some(Retry {
                         failed_generation: generation,
                         http1,
@@ -266,7 +348,11 @@ impl ProxyClient {
                     DispatchError::Unsent(_, err)
                     | DispatchError::Resend { err, .. }
                     | DispatchError::Failed(err),
-                ) => return Err(err),
+                ) => {
+                    return Err(
+                        err.after_attempt_that_may_have_been_processed(may_have_been_processed)
+                    );
+                }
             }
         }
     }
@@ -703,6 +789,7 @@ impl ProxyClient {
                             head,
                             err: ProxyError::from_hyper(e.into_error()),
                             http1: false,
+                            may_have_been_processed: true,
                         },
                         (None, _) => DispatchError::Failed(ProxyError::from_hyper(e.into_error())),
                     }),
@@ -779,6 +866,7 @@ impl ProxyClient {
                                 head: sent_head,
                                 err,
                                 http1: fallback,
+                                may_have_been_processed: refusal == Some(Refusal::GoingAway),
                             }
                         } else {
                             DispatchError::Failed(err)
@@ -809,6 +897,19 @@ fn reused_h1(conn: H1Conn) -> Acquired {
         reused: true,
         connect_time: None,
     }
+}
+
+/// Whether this attempt may end in a [`DispatchError::Resend`], which needs
+/// the replayable body. Only the first attempt is resent. On HTTP/1.1 only a
+/// stale keep-alive connection resends, and only an idempotent request; any
+/// other retry there is [`DispatchError::Unsent`], which hands the unread
+/// body back.
+fn may_resend(acquired: &Acquired, method: &Method, retry: Option<Retry>) -> bool {
+    retry.is_none()
+        && match acquired.sender {
+            Sender::H1(_) => acquired.reused && is_idempotent(method),
+            Sender::H2(_) => true,
+        }
 }
 
 /// A copy of the request head (everything but the body).

@@ -32,24 +32,21 @@ fn memory_strategy_serializes_summarized_with_flat_field() {
 #[test]
 fn memory_strategy_deserializes_three_flat_shapes() {
     let full: MemoryStrategy = serde_json::from_value(json!({"type": "full"})).unwrap();
-    assert!(matches!(full, MemoryStrategy::Full));
+    assert_eq!(full, MemoryStrategy::Full);
 
     let sliding: MemoryStrategy =
         serde_json::from_value(json!({"type": "sliding_window", "window_size": 3})).unwrap();
-    assert!(matches!(
-        sliding,
-        MemoryStrategy::SlidingWindow { window_size: 3 }
-    ));
+    assert_eq!(sliding, MemoryStrategy::SlidingWindow { window_size: 3 });
 
     let summarized: MemoryStrategy =
         serde_json::from_value(json!({"type": "summarized", "recent_messages_to_keep": 4}))
             .unwrap();
-    assert!(matches!(
+    assert_eq!(
         summarized,
         MemoryStrategy::Summarized {
             recent_messages_to_keep: 4
         }
-    ));
+    );
 }
 
 #[test]
@@ -76,19 +73,19 @@ fn memory_strategy_rejects_unknown_type() {
 #[test]
 fn read_returns_full_when_metadata_is_null() {
     let meta = Value::Null;
-    assert!(matches!(read_memory_strategy(&meta), MemoryStrategy::Full));
+    assert_eq!(read_memory_strategy(&meta), MemoryStrategy::Full);
 }
 
 #[test]
 fn read_returns_full_when_metadata_is_empty_object() {
     let meta = json!({});
-    assert!(matches!(read_memory_strategy(&meta), MemoryStrategy::Full));
+    assert_eq!(read_memory_strategy(&meta), MemoryStrategy::Full);
 }
 
 #[test]
 fn read_returns_full_when_key_absent() {
     let meta = json!({"other": "value"});
-    assert!(matches!(read_memory_strategy(&meta), MemoryStrategy::Full));
+    assert_eq!(read_memory_strategy(&meta), MemoryStrategy::Full);
 }
 
 #[test]
@@ -96,7 +93,7 @@ fn read_returns_full_when_stored_value_is_garbage() {
     // Defensive fall-through: a corrupted persisted value MUST NOT block
     // message dispatch. We silently downgrade to Full.
     let meta = json!({"memory_strategy": {"type": "no_such"}});
-    assert!(matches!(read_memory_strategy(&meta), MemoryStrategy::Full));
+    assert_eq!(read_memory_strategy(&meta), MemoryStrategy::Full);
 }
 
 #[test]
@@ -111,22 +108,7 @@ fn read_round_trip_three_shapes() {
     for s in cases {
         let mut meta = Value::Null;
         write_memory_strategy(&mut meta, &s);
-        match (&s, read_memory_strategy(&meta)) {
-            (MemoryStrategy::Full, MemoryStrategy::Full) => {}
-            (
-                MemoryStrategy::SlidingWindow { window_size: a },
-                MemoryStrategy::SlidingWindow { window_size: b },
-            ) if a == &b => {}
-            (
-                MemoryStrategy::Summarized {
-                    recent_messages_to_keep: a,
-                },
-                MemoryStrategy::Summarized {
-                    recent_messages_to_keep: b,
-                },
-            ) if a == &b => {}
-            (lhs, rhs) => panic!("round-trip mismatch: {lhs:?} vs {rhs:?}"),
-        }
+        assert_eq!(read_memory_strategy(&meta), s);
     }
 }
 

@@ -2016,3 +2016,211 @@ async fn ch_status_filter_shapes_read_the_resolved_status_under_final() {
         );
     }
 }
+
+/// The empty-set projection must select no rows while retaining the engine's
+/// normal empty-input aggregate result, and must not suppress a live OR branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (testcontainers)"]
+async fn ch_empty_authorization_set_preserves_list_and_aggregate_semantics() {
+    let Some((_h, store)) = setup_with_type(VCPU_GTS, &[]).await else {
+        panic!("Docker is required for this explicitly selected integration test");
+    };
+    let allowed = Uuid::from_u128(0x5852_000A);
+    let excluded = Uuid::from_u128(0x5852_000B);
+    let mut expected_ids = Vec::new();
+    for (i, tenant, value) in [(0, allowed, 4), (1, allowed, 6), (2, excluded, 100)] {
+        let mut record = record_at(
+            VCPU_GTS,
+            tenant,
+            0x5852_0000 + u128::try_from(i).unwrap(),
+            i,
+        );
+        record.value = Decimal::new(value, 0);
+        if tenant == allowed {
+            expected_ids.push(record.id);
+        }
+        store.create(record).await.expect("seed both tenants");
+    }
+    let tenant_eq = |id| {
+        Expr::Compare(
+            Box::new(Expr::Identifier("tenant_id".into())),
+            CompareOperator::Eq,
+            Box::new(Expr::Value(Value::Uuid(id))),
+        )
+    };
+    let eq = tenant_eq(Uuid::nil());
+    let empty = tenant_eq(excluded).and(eq.clone().and(Expr::Not(Box::new(eq))));
+    for with_alternative in [false, true] {
+        let filter = if with_alternative {
+            empty.clone().or(tenant_eq(allowed))
+        } else {
+            empty.clone()
+        };
+        let query = ODataQuery::new()
+            .with_filter(filter)
+            .with_order(created_at_id_asc());
+        let page = store
+            .list(common::fixture_gts_id(VCPU_GTS), &query, &[])
+            .await
+            .expect("list with an empty authorization branch");
+        let ids: Vec<_> = page.items.iter().map(|record| record.id).collect();
+        assert_eq!(
+            ids,
+            if with_alternative {
+                expected_ids.clone()
+            } else {
+                vec![]
+            }
+        );
+        assert!(page.page_info.next_cursor.is_none());
+
+        // Compare against an ordinary tenant scope with the same survivor
+        // set, so the assertion preserves each backend's aggregate semantics.
+        let reference = ODataQuery::new().with_filter(tenant_eq(if with_alternative {
+            allowed
+        } else {
+            Uuid::from_u128(0x5852_000C)
+        }));
+        for op in [
+            AggregationOp::Sum,
+            AggregationOp::Count,
+            AggregationOp::Min,
+            AggregationOp::Max,
+            AggregationOp::Avg,
+        ] {
+            for group_by in [vec![], vec![AggregationDimension::TenantId]] {
+                let spec = AggregationSpec { op, group_by };
+                let expected = store
+                    .aggregate(
+                        common::fixture_gts_id(VCPU_GTS),
+                        &reference,
+                        &[],
+                        spec.clone(),
+                    )
+                    .await
+                    .expect("reference aggregate");
+                let actual = store
+                    .aggregate(common::fixture_gts_id(VCPU_GTS), &query, &[], spec)
+                    .await
+                    .expect("aggregate with an empty authorization branch");
+                assert_eq!(
+                    actual, expected,
+                    "OR alternative={with_alternative}, op={op:?}"
+                );
+                if with_alternative && matches!(op, AggregationOp::Sum) {
+                    assert_eq!(actual.buckets[0].value, Some(BigDecimal::from(10)));
+                }
+            }
+        }
+    }
+}
+
+// ── OData text functions ─────────────────────────────────────────────────────
+
+/// One text-function case: (function, field, needle, the ids of the rows it
+/// must match, sorted).
+type TextCase = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+);
+
+/// `<name>(<field>, '<needle>')`, as the parser builds it.
+fn text_fn(name: &str, field: &str, needle: &str) -> Expr {
+    Expr::Function(
+        name.to_owned(),
+        vec![
+            Expr::Identifier(field.to_owned()),
+            Expr::Value(Value::String(needle.to_owned())),
+        ],
+    )
+}
+
+/// `startswith` / `endswith` / `contains` narrow `list` and `aggregate` on a
+/// `String` column (`resource_id`) and on the `Enum8` `status` column. The
+/// latter is the case the translator resolves itself: sent as
+/// `startsWith(status, …)` it would be an `ILLEGAL_TYPE_OF_ARGUMENT` server
+/// error, so a `200` here proves the resolution runs end to end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (testcontainers)"]
+async fn ch_list_and_aggregate_apply_text_functions_to_string_and_enum_columns() {
+    let Some((_h, store)) = setup_with_type(VCPU_GTS, &[]).await else {
+        return;
+    };
+    let tenant = Uuid::from_u128(0x2003_000A);
+
+    for (i, resource_id) in ["vm-1", "vm-2", "db-1"].into_iter().enumerate() {
+        let i = i64::try_from(i).expect("tiny");
+        store
+            .create(common::fixture_usage_record_with_resource_at(
+                VCPU_GTS,
+                tenant,
+                &format!("idem-2003-{i}"),
+                Decimal::new(i + 1, 0),
+                common::fixture_created_at_offset(i),
+                resource_id,
+            ))
+            .await
+            .expect("create record");
+    }
+
+    let tenant_eq = Expr::Compare(
+        Box::new(Expr::Identifier("tenant_id".to_owned())),
+        CompareOperator::Eq,
+        Box::new(Expr::Value(Value::Uuid(tenant))),
+    );
+    let filter = |name: &str, field: &str, needle: &str| {
+        Expr::And(
+            Box::new(tenant_eq.clone()),
+            Box::new(text_fn(name, field, needle)),
+        )
+    };
+
+    let cases: [TextCase; 7] = [
+        ("startswith", "resource_id", "vm-", &["vm-1", "vm-2"]),
+        ("endswith", "resource_id", "-1", &["db-1", "vm-1"]),
+        ("contains", "resource_id", "b-", &["db-1"]),
+        // `%` is an ordinary character, not a LIKE wildcard.
+        ("contains", "resource_id", "%", &[]),
+        ("startswith", "status", "act", &["db-1", "vm-1", "vm-2"]),
+        ("contains", "status", "active", &["db-1", "vm-1", "vm-2"]),
+        ("startswith", "status", "zzz", &[]),
+    ];
+    for (name, field, needle, expected) in cases {
+        let query = ODataQuery::new()
+            .with_order(created_at_id_asc())
+            .with_filter(filter(name, field, needle));
+        let page = store
+            .list(common::fixture_gts_id(VCPU_GTS), &query, &[])
+            .await
+            .unwrap_or_else(|e| panic!("list with {name}({field}, {needle:?}): {e}"));
+        let mut got: Vec<&str> = page
+            .items
+            .iter()
+            .map(|r| r.resource_ref.resource_id())
+            .collect();
+        got.sort_unstable();
+        assert_eq!(got, expected, "list with {name}({field}, {needle:?})");
+    }
+
+    // The aggregate path shares the translator: SUM over the `vm-` rows only.
+    let result = store
+        .aggregate(
+            common::fixture_gts_id(VCPU_GTS),
+            &ODataQuery::new().with_filter(filter("startswith", "resource_id", "vm-")),
+            &[],
+            AggregationSpec {
+                op: AggregationOp::Sum,
+                group_by: Vec::new(),
+            },
+        )
+        .await
+        .expect("aggregate with a text function");
+    assert_eq!(result.buckets.len(), 1);
+    assert_eq!(
+        result.buckets[0].value,
+        Some(BigDecimal::from(3_i64)),
+        "SUM over vm-1 (1) and vm-2 (2) only"
+    );
+}

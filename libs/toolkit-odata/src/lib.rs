@@ -23,7 +23,7 @@ pub mod ast {
     use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
     use uuid::Uuid;
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum Expr {
         And(Box<Expr>, Box<Expr>),
         Or(Box<Expr>, Box<Expr>),
@@ -46,6 +46,16 @@ pub mod ast {
         #[must_use]
         pub fn and(self, other: Expr) -> Expr {
             Expr::And(Box::new(self), Box::new(other))
+        }
+
+        /// Build a predicate that never selects a row: `self AND NOT self`.
+        ///
+        /// Use a deterministic predicate valid for the target schema. This keeps
+        /// field/type validation intact on backends that reject bare booleans or
+        /// empty IN lists. SQL NULL may yield UNKNOWN, which also excludes a row.
+        #[must_use]
+        pub fn contradiction(self) -> Expr {
+            self.clone().and(!self)
         }
 
         /// Combine two expressions with OR: `expr1 or expr2`
@@ -80,7 +90,7 @@ pub mod ast {
         Le,
     }
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum Value {
         Null,
         Bool(bool),
@@ -128,13 +138,13 @@ impl SortDir {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrderKey {
     pub field: String,
     pub dir: SortDir,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[must_use]
 pub struct ODataOrderBy(pub Vec<OrderKey>);
 
@@ -361,7 +371,7 @@ pub fn validate_cursor_against(
 }
 
 // Cursor v1
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CursorV1 {
     pub k: Vec<String>,
     pub o: SortDir,
@@ -472,7 +482,7 @@ mod base64_url {
 }
 
 // The unified ODataQuery struct as single source of truth
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[must_use]
 pub struct ODataQuery {
     pub filter: Option<Box<ast::Expr>>,

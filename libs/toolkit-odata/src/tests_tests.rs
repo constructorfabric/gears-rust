@@ -17,11 +17,7 @@ fn test_cursor_v1_encode_decode_round_trip() {
     let encoded = cursor.encode().expect("encode should succeed");
     let decoded = CursorV1::decode(&encoded).expect("decode should succeed");
 
-    assert_eq!(decoded.k, cursor.k);
-    assert_eq!(decoded.o, cursor.o);
-    assert_eq!(decoded.s, cursor.s);
-    assert_eq!(decoded.f, cursor.f);
-    assert_eq!(decoded.d, cursor.d);
+    assert_eq!(decoded, cursor);
 }
 
 #[test]
@@ -37,10 +33,7 @@ fn test_cursor_v1_encode_decode_without_filter_hash() {
     let encoded = cursor.encode().expect("encode should succeed");
     let decoded = CursorV1::decode(&encoded).expect("decode should succeed");
 
-    assert_eq!(decoded.k, cursor.k);
-    assert_eq!(decoded.o, cursor.o);
-    assert_eq!(decoded.s, cursor.s);
-    assert_eq!(decoded.f, cursor.f);
+    assert_eq!(decoded, cursor);
 }
 
 #[test]

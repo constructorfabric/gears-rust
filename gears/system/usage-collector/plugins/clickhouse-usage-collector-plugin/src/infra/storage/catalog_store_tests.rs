@@ -682,6 +682,69 @@ async fn list_rejects_a_filter_naming_a_field_outside_the_allowlist() {
     );
 }
 
+// ── Mocked backend: text functions reach the statement text ──────────────────
+
+mod text_functions_mocked {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use clickhouse::test::Mock;
+    use tokio_util::sync::CancellationToken;
+    use toolkit_odata::ODataQuery;
+    use toolkit_odata::ast::{Expr, Value};
+
+    use super::ChCatalogStore;
+    use crate::domain::ports::CatalogStore;
+    use crate::infra::metrics::Metrics;
+    use crate::infra::storage::test_mock::{capture, client};
+    use crate::infra::storage::topology::Topology;
+
+    fn store(mock: &Mock) -> ChCatalogStore {
+        ChCatalogStore::new(
+            client(mock),
+            CancellationToken::new(),
+            Arc::new(Metrics::new()),
+            Duration::from_secs(5),
+            Topology::SingleNode,
+        )
+    }
+
+    /// `<name>(<field>, '<needle>')`, as the parser builds it.
+    fn text_fn(name: &str, field: &str, needle: &str) -> Expr {
+        Expr::Function(
+            name.to_owned(),
+            vec![
+                Expr::Identifier(field.to_owned()),
+                Expr::Value(Value::String(needle.to_owned())),
+            ],
+        )
+    }
+
+    /// `startswith(gts_id, …)` is the `String` column path — the function with
+    /// the needle bound — and `startswith(kind, …)` the `Enum8` path, resolved
+    /// to the equality the column serves.
+    #[tokio::test]
+    async fn list_sends_text_functions_as_clickhouse_predicates() {
+        let mock = Mock::new();
+        let sent = capture(&mock);
+        let query = ODataQuery::new().with_filter(Expr::And(
+            Box::new(text_fn("startswith", "gts_id", "gts.cf")),
+            Box::new(text_fn("startswith", "kind", "c")),
+        ));
+
+        let page = store(&mock)
+            .list(&query)
+            .await
+            .expect("an empty answer is an empty page");
+
+        assert!(page.items.is_empty());
+        let sql = sent.query().await;
+        assert!(sql.contains("startsWith(gts_id, 'gts.cf')"), "{sql}");
+        assert!(sql.contains("kind = 'counter'"), "{sql}");
+        assert!(!sql.contains("startsWith(kind"), "{sql}");
+    }
+}
+
 // ── Live tests: `ClickHouse`-backed paths (require live server) ───────────────
 //
 // These tests exercise SQL paths that need a live `ClickHouse` server to return

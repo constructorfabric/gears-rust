@@ -63,8 +63,8 @@ the implementation substrate.
 
 **Why now, before there is a consumer.** Nothing in the repository uses SQL/PGQ today; a
 repo-wide search for `GRAPH_TABLE` / `pgq` / property-graph vocabulary returns only
-considered-and-rejected mentions of graph *databases*
-([authorization/DESIGN.md:156](../../authorization/DESIGN.md#L156),
+mentions of graph *databases* as a vendor policy storage option or a design alternative
+([authorization plugin roles](../../authorization/DESIGN.md#plugin-roles),
 `gears/chat-engine/docs/ADR/0001-message-tree-structure.md:27`). But there is one tracked,
 first-class requirement: IRM's `cpt-cf-infrastructure-resource-manager-fr-graph-query`
 (`p2`, Planned —
@@ -218,7 +218,7 @@ documented properties of SQL/PGQ make it unsafe for this ORM:
   manual applies `LABEL person` to both `customers` and `employees`.
 - Label disjunction is part of the pattern language: `(IS label1|label2)` matches either.
 
-Security in this ORM is decided per entity — `E::resolve_property` maps a PEP property to a
+Security in this ORM is decided per entity — `E::SCOPE.resolve_property` maps a PEP property to a
 column of one concrete table. A label-addressed element therefore potentially has *several
 different* security mappings, and the builder would have to pick one. Every pattern element is
 consequently addressed by a Rust entity type, and the emitted `IS` names a label the platform
@@ -235,7 +235,7 @@ resolve drops its whole constraint
 ([cond.rs:98](../../../../libs/toolkit-db/src/secure/cond.rs#L98)), and if every constraint
 drops, the result is `deny_all()` — `WHERE false`
 ([cond.rs:66-83](../../../../libs/toolkit-db/src/secure/cond.rs#L66-L83)). It does **not**
-consult `ScopableEntity::IS_UNRESTRICTED`; that flag short-circuits only the write path
+check `EntityScope::Unrestricted`; that variant short-circuits only the write path
 ([db_ops.rs:68](../../../../libs/toolkit-db/src/secure/db_ops.rs#L68)).
 
 Now consider the platform's existing edge-shaped tables. Every one of them declares no
@@ -248,6 +248,10 @@ resolvable scope dimension:
 | `resource_group_membership` | [resource_group_membership.rs:10](../../../../gears/system/resource-group/resource-group/src/infra/storage/entity/resource_group_membership.rs#L10) | `no_tenant, no_resource, no_owner, no_type` |
 | `gts_type_allowed_parent` | `.../entity/gts_type_allowed_parent.rs` | `no_tenant, no_resource, no_owner, no_type` |
 | `gts_type_allowed_membership` | `.../entity/gts_type_allowed_membership.rs` | `no_tenant, no_resource, no_owner, no_type` |
+
+> **Historical inventory.** The [Types Registry migration](https://github.com/constructorfabric/gears-rust/pull/5939)
+> dropped both `gts_type_allowed_*` tables. The `gts_type` dictionary still
+> uses the same scope flags and stores `id`, `schema_id` and `created_at`.
 
 This is deliberate and correct for those tables — a closure row references *two* tenants, so
 there is no single row-owning tenant to filter on. But it means that used as a graph element
@@ -328,7 +332,7 @@ duplicate the compiler:
 AccessScope
     |
     v
-ScopableEntity::resolve_property()      <- unchanged: which column means what
+EntityScope::resolve_property()         <- unchanged: which column means what
     |
     v
 column addressing                        <- the only new degree of freedom
@@ -484,10 +488,12 @@ against a live PostgreSQL 19 beta 2 server by @vasylcf (probe branch
 - **PostgreSQL 19 is pre-GA.** The image-tag half of this blocker is resolved: every fixture
   now starts through [`libs/test-containers`](../../../../libs/test-containers/src/lib.rs),
   which pins `POSTGRES_GRAPH_TAG` for the SQL/PGQ lane and exposes `postgres_graph()` to start
-  it. Live coverage is `libs/toolkit-db/tests/pg/secure_graph.rs`, run by `make test-integration LANE=toolkit-db-pgq` and
-  by the CI `integration` job with `GEARS_TEST_PG_GRAPH_REQUIRED=1`, so an unavailable image
-  fails that lane rather than letting the isolation suite pass vacuously; locally the default
-  is still a skip while the tag is a pre-GA beta that Docker Hub may withdraw at GA.
+  it. Live coverage is `libs/toolkit-db/tests/pg/secure_graph.rs`, run by `make test-integration LANE=toolkit-db-pgq`,
+  which the CI `integration` job runs. That job does not set `GEARS_TEST_PG_GRAPH_REQUIRED`, so
+  an unavailable image skips the suite there as it does locally (`graph_lane_required` in
+  `libs/test-containers`); setting `GEARS_TEST_PG_GRAPH_REQUIRED=1` makes it fail instead. In
+  CI only the `test-graph-storage` job sets it, for the graph-storage gear's own suite on a
+  PostgreSQL 18 + pgvector image, not for this lane.
 - **Privileges give no isolation help — and no escalation risk.** Verbatim from the
   documentation: *"Access to the base relations underlying the `GRAPH_TABLE` clause is
   determined by the permissions of the user executing the query, rather than the property
@@ -656,7 +662,7 @@ broken code.
 
 - Good, because scope is embedded in every element pattern — isolation is a compile-time
   guarantee, not a review obligation.
-- Good, because it reuses `build_scope_condition` and `ScopableEntity::resolve_property`
+- Good, because it reuses `build_scope_condition` and `EntityScope::resolve_property`
   unchanged in meaning; only column addressing is generalised.
 - Good, because it adds no raw-SQL surface to gear code, and no `Statement`/`ConnectionTrait`
   escape from `toolkit-db`.

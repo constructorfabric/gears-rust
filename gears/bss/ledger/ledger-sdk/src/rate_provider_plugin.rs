@@ -1,12 +1,15 @@
 //! GTS schema for the FX rate-provider *composite* plugin the ledger discovers.
 //!
-//! The external `bss-rate-provider` core gear registers a `PluginV1` instance of
-//! this type in the types-registry (and a scoped [`crate::RateProviderV1`] client
-//! keyed by the instance id). The ledger's `RateSyncJob` discovers it each tick
-//! (`list_instances` + vendor/priority select + `get_scoped`), falling back to
-//! [`crate::UnconfiguredRateProviderV1`] when none is registered.
+//! The ledger owns this Type Schema: `bss-ledger` publishes it
+//! (`gts_publication(crates = [.., bss_ledger_sdk])`). The external
+//! `bss-rate-provider` core gear publishes a `PluginV1` instance of it and binds
+//! a scoped [`crate::RateProviderV1`] client to the instance id. The ledger's
+//! `RateSyncJob` discovers it each tick (platform `list_instances` +
+//! vendor/priority select + `get_scoped`), falling back to
+//! [`crate::UnconfiguredRateProviderV1`] when none is published.
 
-use toolkit_gts::{PluginV1, gts_type_schema};
+use toolkit_gts::PluginV1;
+use toolkit_gts::local::gts_type_schema;
 
 /// GTS type for the composite rate-provider plugin instance.
 ///

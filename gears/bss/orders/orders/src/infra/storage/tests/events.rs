@@ -13,8 +13,8 @@ use crate::infra::broker::{self, BindFailure, BoundProducer, ProducerSettings};
 use crate::infra::events::payload::{
     LineRef, OrderCancelled, OrderHeld, OrderResumed, OrderSubmitted,
 };
+use crate::infra::events::test_support::{ManagedRegistry, encoded_max_events, max_events};
 use crate::infra::events::test_support::{Root, root};
-use crate::infra::events::test_support::{encoded_max_events, max_events, registry_client};
 use crate::infra::events::{
     self as events, EventEnqueueError, EventKind, EventSink, OrderSummary, QUEUE, TOPIC, TxEvents,
 };
@@ -35,11 +35,12 @@ use toolkit_security::AccessScope;
 const BROKER_PARTITIONS: u32 = 4;
 const ROOT: u128 = 1_000;
 const PRODUCER: u128 = 1_100;
+const PRODUCER_TENANT: u128 = 1_101;
 
 fn settings() -> ProducerSettings {
     ProducerSettings {
         subject_id: u(PRODUCER),
-        tenant_id: u(1_101),
+        tenant_id: u(PRODUCER_TENANT),
     }
 }
 /// Fast retries, plus a short idle poll: after a restart nothing signals a message that is
@@ -53,7 +54,8 @@ fn fast_retry() -> toolkit_db::outbox::WorkerTuning {
 }
 
 /// Explicit grants at the broker's PEP: only the Orders producer may produce the Orders event
-/// family, and only under the platform-root tenant. `granted` revokes the tenant grant.
+/// family, and only under the platform-root tenant, besides registration in the producer's own
+/// tenant. `granted` revokes the platform-root grant.
 fn grants(granted: Arc<AtomicBool>) -> Arc<ScriptedPdp> {
     ScriptedPdp::new(move |request| {
         let producer = request.subject.id == u(PRODUCER);
@@ -72,15 +74,18 @@ fn grants(granted: Arc<AtomicBool>) -> Arc<ScriptedPdp> {
                         .is_some_and(|t| t.starts_with(events::EVENT_BASE))
             }
             "gts.cf.core.events.request.v1~" => {
+                let owner = request
+                    .resource
+                    .properties
+                    .get("owner_tenant_id")
+                    .and_then(serde_json::Value::as_str);
+                // Registration asks for `produce` in the producer's own tenant; publish asks
+                // under the platform root, which `granted` revokes.
                 producer
                     && produce
-                    && granted.load(Ordering::SeqCst)
-                    && request
-                        .resource
-                        .properties
-                        .get("owner_tenant_id")
-                        .and_then(serde_json::Value::as_str)
-                        == Some(u(ROOT).to_string().as_str())
+                    && (owner == Some(u(PRODUCER_TENANT).to_string().as_str())
+                        || (granted.load(Ordering::SeqCst)
+                            && owner == Some(u(ROOT).to_string().as_str())))
             }
             _ => false,
         };
@@ -92,6 +97,9 @@ pub(super) struct Env {
     pub(super) pg: Pg,
     pub(super) db: Db,
     harness: EventBrokerHarness,
+    /// The registry the broker loads the Orders topic and event types from; kept for the
+    /// harness's lifetime.
+    _registry: ManagedRegistry,
     faulty: Arc<FaultInjectingBroker>,
     pdp: Arc<ScriptedPdp>,
     granted: Arc<AtomicBool>,
@@ -140,8 +148,9 @@ impl Env {
         let (db, _) = pg.role("runtime").await?;
         let granted = Arc::new(AtomicBool::new(true));
         let pdp = grants(Arc::clone(&granted));
+        let registry = ManagedRegistry::admitted().await;
         let harness = EventBrokerHarness::builder()
-            .with_types_registry_client(registry_client(), &[(TOPIC, partitions)])
+            .with_types_registry_client(registry.platform(), &[(TOPIC, partitions)])
             .with_policy_enforcer(authz_resolver_sdk::PolicyEnforcer::new(
                 Arc::clone(&pdp) as Arc<dyn authz_resolver_sdk::AuthZResolverApi>
             ))
@@ -152,6 +161,7 @@ impl Env {
             pg,
             db,
             harness,
+            _registry: registry,
             faulty,
             pdp,
             granted,
@@ -170,7 +180,7 @@ impl Env {
         .await
         .unwrap()
     }
-    pub(super) async fn stored(&self) -> Vec<event_broker_sdk::Event> {
+    pub(super) async fn stored(&self) -> Vec<event_broker_sdk::models::Event> {
         let mut all = Vec::new();
         for partition in 0..self.partitions {
             let at = TopicPartition::new(
@@ -187,7 +197,7 @@ impl Env {
         }
         all
     }
-    pub(super) async fn wait_stored(&self, n: usize) -> Vec<event_broker_sdk::Event> {
+    pub(super) async fn wait_stored(&self, n: usize) -> Vec<event_broker_sdk::models::Event> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             let stored = self.stored().await;
@@ -368,11 +378,11 @@ async fn committed_transitions_deliver_root_tenant_events_routed_by_order() -> a
     let mut partitions = std::collections::BTreeSet::new();
     for event in &stored {
         assert_eq!(
-            event.type_id.as_ref(),
-            <events::OrderEvent<OrderSubmitted> as event_broker_sdk::TypedEvent>::TYPE_ID
+            event.event_type.as_ref(),
+            <events::OrderEvent<OrderSubmitted> as toolkit_gts::GtsSchema>::TYPE_ID
         );
         assert_eq!(
-            event.tenant_id,
+            event.subject_tenant,
             u(ROOT),
             "explicit platform-root envelope tenant"
         );
@@ -727,7 +737,7 @@ async fn accepted_persisted_and_duplicate_outcomes_acknowledge_once() -> anyhow:
 fn assert_same_message(first: &DeliveredPublish, retry: &DeliveredPublish) {
     assert_eq!(retry.event_id, first.event_id, "original event id");
     let (a, b) = (first.meta.as_ref().unwrap(), retry.meta.as_ref().unwrap());
-    assert_eq!(b.producer_id, a.producer_id, "stable producer identity");
+    assert_eq!(b.producer, a.producer, "stable producer identity");
     assert_eq!(b.sequence, a.sequence, "stable meta.sequence");
 }
 
@@ -988,7 +998,7 @@ async fn a_forgotten_producer_re_registers_and_delivers() -> anyhow::Result<()> 
         .delivered_publishes()
         .into_iter()
         .filter(|p| p.subject == u(700).to_string())
-        .map(|p| (p.event_id, p.meta.and_then(|m| m.producer_id), p.outcome))
+        .map(|p| (p.event_id, p.meta.and_then(|m| m.producer), p.outcome))
         .collect();
     let cancel = attempts[1].0;
     assert_eq!(
@@ -1040,10 +1050,13 @@ async fn root_tenant_grant_is_required_and_rejection_advances() -> anyhow::Resul
                 .map(str::to_owned)
         })
         .collect();
-    assert!(!tenants.is_empty());
+    assert!(tenants.iter().any(|t| *t == u(ROOT).to_string()));
     assert!(
-        tenants.iter().all(|t| *t == u(ROOT).to_string()),
-        "the broker authorized only the root envelope tenant: {tenants:?}"
+        tenants
+            .iter()
+            .all(|t| *t == u(ROOT).to_string() || *t == u(PRODUCER_TENANT).to_string()),
+        "the broker authorized only the root envelope tenant and, at registration, the \
+         producer's own tenant: {tenants:?}"
     );
     bound.stop().await;
     Ok(())
@@ -1405,9 +1418,19 @@ async fn every_event_is_stored_whatever_the_broker_partition_count() -> anyhow::
             .all(|p| p.outcome == DeliveredOutcome::Accepted && !p.ack_lost),
         "no duplicate or sequence-violation answer"
     );
+    // A leased processor also raises `attempts` for as long as it holds a partition's lease:
+    // acquiring it counts one attempt as a crash marker, and the release after an idle poll or
+    // the acknowledgement resets it. The test workers re-poll every 200 ms, so a processor in
+    // the middle of an idle poll is not a retry. A real retry records `last_error` and gives the
+    // lease up; a crash leaves `attempts > 0` on a lease nobody renews, which expires. Taking an
+    // expired lease over adds to the attempts the crash left, so a live lease above one attempt
+    // is a crash too: only a single attempt on a live lease is the healthy in-flight state.
     let errors = count(
         &env.pg,
-        "SELECT count(*) AS n FROM toolkit_outbox_processor WHERE last_error IS NOT NULL OR attempts > 0",
+        "SELECT count(*) AS n FROM toolkit_outbox_processor \
+         WHERE last_error IS NOT NULL \
+            OR attempts > 1 \
+            OR (attempts = 1 AND (locked_by IS NULL OR locked_until < now()))",
     )
     .await;
     assert_eq!(errors, 0, "no retry or error is visible on the queue");

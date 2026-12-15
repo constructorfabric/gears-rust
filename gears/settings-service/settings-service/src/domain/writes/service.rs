@@ -26,6 +26,7 @@ use crate::domain::access::{AccessRepository, TenantAccess};
 use crate::domain::category::{DomainVisibility, is_visible};
 use crate::domain::declaration::{Declaration, DeclarationRepository};
 use crate::domain::error::DomainError;
+use crate::domain::metric_labels::{ChangeType, Outcome, StepUpResult};
 use crate::domain::ports::{
     ChangePublisher, SecretManager, StepUpOperation, ValueEvent, WriteMetrics,
 };
@@ -131,6 +132,17 @@ pub enum Change {
     Revert,
     /// Remove the scope's own row.
     Remove,
+}
+
+/// The kind of change a [`Change`] is, for `settings_changes_total`:
+/// a stored or adopted value counts as `set`.
+#[must_use]
+pub fn change_type_of(change: &Change) -> ChangeType {
+    match change {
+        Change::Set(_) | Change::AdoptSecret { .. } => ChangeType::Set,
+        Change::Revert => ChangeType::Revert,
+        Change::Remove => ChangeType::Remove,
+    }
 }
 
 /// A change after staging: validated, and with a secret already in the store.
@@ -448,6 +460,45 @@ where
         Ok(declaration)
     }
 
+    /// Refuse a set when the declaration and the setting's own type disagree
+    /// on whether its value is a secret.
+    ///
+    /// A setting declared by its own type takes `has_secret_trait` from the
+    /// type once, when it is first declared. A later document of the same type
+    /// that says otherwise is refused as a declaration and leaves the row as
+    /// it was, so the two can disagree for as long as that build runs. The row
+    /// alone would then send a credential inline, in plaintext. A set is
+    /// refused instead; reads, reverts and removals go on.
+    ///
+    /// A setting declared by a call names a separate value type, which cannot
+    /// change under the declaration, and is not looked up again here.
+    async fn secret_boundary_holds(&self, declaration: &Declaration) -> Result<(), DomainError> {
+        let declared_by_type =
+            SettingKey::parse(&declaration.key).is_ok_and(|key| key.is_declared_by_type());
+        if !declared_by_type {
+            return Ok(());
+        }
+        let traits = self
+            .validator
+            .resolve_traits(&declaration.value_type_id)
+            .await?;
+        if traits.secret == declaration.has_secret_trait {
+            return Ok(());
+        }
+        Err(DomainError::Conflict {
+            detail: format!(
+                "secretness_changed: `{}` is declared {} and its type says otherwise; no value \
+                 is taken until the owning gear publishes a type that agrees with the declaration",
+                declaration.key,
+                if declaration.has_secret_trait {
+                    "a secret"
+                } else {
+                    "not a secret"
+                }
+            ),
+        })
+    }
+
     /// The write gate order, after authorization — which the caller decided
     /// first, without consulting step-up: the declaration, the target, the
     /// caller's own access, and step-up last.
@@ -526,7 +577,8 @@ where
             // A setting that needs a person to confirm it is by definition not
             // one a machine may set: refused before any validation.
             if !actor.is_interactive() {
-                self.metrics.step_up(operation, "service_principal");
+                self.metrics
+                    .step_up(operation, StepUpResult::ServicePrincipal);
                 return Err(denied());
             }
             // @cpt-end:cpt-cf-settings-service-algo-value-writes-gates:p1:inst-vw-gate-4
@@ -601,12 +653,13 @@ where
         {
             Ok(()) => {
                 // @cpt-begin:cpt-cf-settings-service-algo-value-writes-step-up:p1:inst-vw-su-6
-                self.metrics.step_up(operation, "verified");
+                self.metrics.step_up(operation, StepUpResult::Verified);
                 Ok(())
                 // @cpt-end:cpt-cf-settings-service-algo-value-writes-step-up:p1:inst-vw-su-6
             }
             Err(refusal) => {
-                self.metrics.step_up(operation, refusal.code());
+                self.metrics
+                    .step_up(operation, StepUpResult::from(&refusal));
                 match refusal {
                     // Not a verdict on the token: the platform's AuthN could
                     // not be asked. Unavailable tells the client to retry; a
@@ -683,6 +736,11 @@ where
                 pending_id,
             } => {
                 // @cpt-begin:cpt-cf-settings-service-flow-secret-values-stage:p1:inst-sv-stage-8
+                // Staged under the declaration as it was then. The type may
+                // have left the secret side since — a restart falls inside a
+                // token's life — and a reference is filed under no setting
+                // whose type no longer agrees with its row.
+                self.secret_boundary_holds(declaration).await?;
                 // Validated and stored when it was staged; the store leg is
                 // skipped and the reference goes on to the commit as any
                 // secret's would, the token's row consumed there.
@@ -700,6 +758,11 @@ where
         // @cpt-begin:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-1
         // @cpt-begin:cpt-cf-settings-service-flow-secret-values-set:p1:inst-sv-set-1
         // @cpt-begin:cpt-cf-settings-service-flow-secret-values-set:p1:inst-sv-set-2
+        // Where the value is held is decided by the row. For a setting
+        // declared by its own type the row is checked against that type
+        // first: a declaration the type no longer agrees with is not a rule
+        // to store a credential by.
+        self.secret_boundary_holds(declaration).await?;
         // A secret is still a typed value: validated like any other, before
         // anything is stored anywhere.
         self.validator
@@ -1063,7 +1126,15 @@ where
     }
 
     /// What follows a durable commit, in this order: evict, then publish.
-    pub async fn after_commit(&self, committed: &Committed, actor: &WriteActor) {
+    ///
+    /// `change_type` is the kind of change the coordinator knows, for
+    /// `settings_changes_total`; `None` counts nothing there.
+    pub async fn after_commit(
+        &self,
+        committed: &Committed,
+        actor: &WriteActor,
+        change_type: Option<ChangeType>,
+    ) {
         // @cpt-begin:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-8
         self.resolver.cache().invalidate(
             &committed.key,
@@ -1080,8 +1151,13 @@ where
                 change_set_id: committed.change_set_id,
             })
             .await;
-        self.metrics.value_write("committed");
+        self.metrics.value_write(Outcome::Committed);
         // @cpt-end:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-9
+        // @cpt-begin:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-11
+        if let Some(change_type) = change_type {
+            self.metrics.change(change_type, Outcome::Committed);
+        }
+        // @cpt-end:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-11
         // @cpt-begin:cpt-cf-settings-service-flow-secret-values-remove:p1:inst-sv-remove-3
         // @cpt-begin:cpt-cf-settings-service-flow-secret-values-set:p1:inst-sv-set-8
         // @cpt-dod:cpt-cf-settings-service-dod-secret-values-cleanup:p1
@@ -1106,6 +1182,10 @@ where
     }
 
     /// What follows a rejection: a durable notification and a count.
+    ///
+    /// `change_type` is the kind of change that was refused, when it can be
+    /// told; `None` — an unrecognised operation, a refusal on the entry's
+    /// text — counts on the write signal only.
     pub async fn after_rejection(
         &self,
         key: &str,
@@ -1113,6 +1193,7 @@ where
         actor: &WriteActor,
         reason: &DomainError,
         change_set_id: Uuid,
+        change_type: Option<ChangeType>,
     ) {
         // An internal fault's diagnostic stays in this process's log; the event
         // may travel further than the log does.
@@ -1133,7 +1214,19 @@ where
                 change_set_id,
             })
             .await;
-        self.metrics.value_write("rejected");
+        self.metrics.value_write(Outcome::Rejected);
+        // @cpt-begin:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-11
+        if let Some(change_type) = change_type {
+            self.metrics.change(change_type, Outcome::Rejected);
+        }
+        // @cpt-end:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-11
+    }
+
+    /// Count the refusal of a non-interactive caller before a batch's entries
+    /// are judged, as the gate counts one for a single change.
+    pub fn count_service_principal_refusal(&self, operation: StepUpOperation) {
+        self.metrics
+            .step_up(operation, StepUpResult::ServicePrincipal);
     }
 
     /// The read-only report: validity with field-level detail, the current

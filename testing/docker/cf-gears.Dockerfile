@@ -4,7 +4,7 @@
 # testing/docker/docker-compose.yml. The build context is the repository root.
 #
 # Stage 1: Builder
-FROM rust:1.99.1-bookworm@sha256:e12566d5abc17a0da741628782cdb504b68b8961f5bfcf677936bf3e8b32de29 AS builder
+FROM rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS builder
 
 # Cargo features for the composed binary. ci.py forwards --features here;
 # empty means `default = []`, i.e. a server with no optional gears.
@@ -24,9 +24,8 @@ WORKDIR /build
 #
 # Enumerating is what rotted the previous version of this file: it silently
 # lost `tools/` (whose gts-analyze and xtask are declared workspace members, so
-# Cargo could not load the workspace at all), `.cargo/config.toml` (which pins
-# PDFIUM_VERSION — load-bearing, an upstream PDFIUM release has broken
-# golden-markdown tests before) and `Gears.toml`.
+# Cargo could not load the workspace at all), `.cargo/config.toml` and
+# `Gears.toml`.
 #
 # .dockerignore already keeps target/, .git, .github, .venv, data and logs out.
 COPY . .
@@ -48,7 +47,7 @@ RUN set -eux; \
 # runners where this repo already needs jlumbroso/free-disk-space elsewhere.
 
 # Stage 2: Runtime — must match the builder's base OS.
-FROM debian:13.7-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
+FROM debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \

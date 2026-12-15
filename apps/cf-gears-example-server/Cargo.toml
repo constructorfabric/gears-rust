@@ -28,9 +28,12 @@ oagw = ["dep:api_egress"]
 oagw-embedded = ["oagw", "api_egress/cluster", "dep:cluster", "grpc-hub"]
 credstore = ["dep:credstore"]
 graph-storage = ["dep:graph-storage"]
+construct = ["dep:construct", "graph-storage"]
 settings-service = ["dep:settings_service", "credstore"]
 # Demo contributor: sample declarations registered through the SDK at init.
-# FIPS-140-3: use the AWS-LC FIPS-validated crypto module for all cryptographic operations
+# FIPS-140-3: TLS and toolkit_security::crypto use the OS crypto module (Linux: AWS-LC FIPS, macOS: corecrypto, Windows: CNG).
+# On macOS and Windows toolkit_security::crypto has no AES-256-GCM route: Aes256Gcm::new returns UnsupportedAlgorithm.
+# See docs/security/SECURITY.md.
 fips = ["toolkit/fips", "oagw", "api_egress?/fips"]
 users-info-example = ["dep:users-info"]
 oop-example = ["dep:calculator-gateway", "dep:calculator"]
@@ -51,19 +54,30 @@ static-idp = ["dep:static-idp-plugin"]
 file-storage = ["dep:file_storage"]
 # The FX rate-provider subsystem: the core gear + its source plugins. Independent
 # of bss-ledger — the ledger discovers the composite lazily at runtime via the
-# types-registry, so neither feature requires the other.
+# types-registry, so neither feature requires the other. A *configured* core gear
+# publishes its composite instance under the ledger-owned
+# `RateProviderPluginSpecV1`: without `bss-ledger` here, that type must already be
+# admitted by a ledger deployment sharing the registry.
 bss-rate-provider = [
     "dep:bss_rate_provider",
     "dep:bss_rate_provider_ecb_plugin",
     "dep:bss_rate_provider_http_json_plugin",
 ]
 bss-ledger = ["dep:bss_ledger"]
+model-registry = ["dep:model_registry"]
 usage-collector = ["dep:usage_collector"]
-timescaledb-usage-collector = ["dep:timescaledb_usage_collector_plugin"]
-clickhouse-usage-collector = ["dep:clickhouse_usage_collector_plugin"]
-# Quota Enforcement gear, its storage plugin, and the platform cluster gear it
-# elects its sweepers on (with grpc-hub, which cluster requires). Opt-in.
+# A storage backend brings its host: usage-collector publishes the plugin spec
+# the backend's instance is admitted under.
+timescaledb-usage-collector = ["usage-collector", "dep:timescaledb_usage_collector_plugin"]
+clickhouse-usage-collector = ["usage-collector", "dep:clickhouse_usage_collector_plugin"]
+# Quota Resolver gateway; runs without a backend, quota operations then fail
+# until a plugin is registered.
+quota-resolver = ["dep:quota_resolver"]
+# Quota Enforcement gear, its storage plugin, the Quota Resolver whose backend it
+# is, and the platform cluster gear it elects its sweepers on (with grpc-hub,
+# which cluster requires). Opt-in.
 quota-enforcement = [
+    "quota-resolver",
     "dep:quota_enforcement",
     "dep:quota_enforcement_storage_plugin",
     "dep:cluster",
@@ -74,12 +88,17 @@ quota-enforcement = [
 magika = ["file_parser/magika"]
 bss-products = ["dep:bss_products"]
 # Orders requires the Event Broker gear (D-200) and the plugins its standalone deployment
-# resolves: the standalone cluster cache and the SQLite event-log backend.
+# resolves: the standalone cluster cache and the SQLite event-log backend. Event Broker
+# consumes the cluster gear through `cluster-sdk` with no `deps` edge, so a host that runs EB
+# must link `cluster` itself (with grpc-hub, which cluster requires) or enable
+# `cluster-sdk/grpc-client`; a standalone orders host links it here.
 # Orders E2E/development hosts only; ordinary bss-orders builds do not enable this.
 bss-orders-test-authz = ["bss-orders", "dep:bss-orders-test-authz-plugin"]
 bss-orders = [
     "dep:bss_orders",
     "dep:event_broker",
+    "dep:cluster",
+    "grpc-hub",
     "dep:standalone-cluster-plugin",
     "dep:sqlite-event-broker-plugin",
 ]
@@ -138,6 +157,9 @@ tokio = { workspace = true }
 clap = { workspace = true }
 serde_json = { workspace = true }
 
+# Optional construct gear
+construct = { package = "cf-gears-construct", path = "../../gears/construct/construct", optional = true }
+
 # Optional mini-chat gear
 mini-chat = { package = "cf-gears-mini-chat", path = "../../gears/mini-chat/mini-chat", optional = true }
 
@@ -158,6 +180,8 @@ bss_rate_provider_http_json_plugin = { package = "cf-gears-bss-rate-provider-htt
 usage_collector = { package = "cf-gears-usage-collector", path = "../../gears/system/usage-collector/usage-collector", optional = true }
 timescaledb_usage_collector_plugin = { package = "cf-gears-timescaledb-usage-collector-plugin", path = "../../gears/system/usage-collector/plugins/timescaledb-usage-collector-plugin", optional = true }
 clickhouse_usage_collector_plugin = { package = "cf-gears-clickhouse-usage-collector-plugin", path = "../../gears/system/usage-collector/plugins/clickhouse-usage-collector-plugin", optional = true }
+# Optional Quota Resolver gateway
+quota_resolver = { package = "cf-gears-quota-resolver", path = "../../gears/system/quota-resolver/quota-resolver", optional = true }
 # Optional Quota Enforcement gear + its plugins
 quota_enforcement = { package = "cf-gears-quota-enforcement", path = "../../gears/system/quota-enforcement/quota-enforcement", optional = true }
 quota_enforcement_storage_plugin = { package = "cf-gears-quota-enforcement-storage-plugin", path = "../../gears/system/quota-enforcement/plugins/quota-enforcement-storage-plugin", optional = true }
@@ -178,6 +202,9 @@ admission-control = { package = "cf-gears-admission-control", path = "../../gear
 
 # Optional Policy Engine gear (an admission-control engine plugin)
 policy-engine = { package = "cf-gears-policy-engine", path = "../../gears/system/policy-engine/policy-engine", optional = true }
+
+# Optional Model Registry gear
+model_registry = { package = "cf-gears-model-registry", path = "../../gears/model-registry/model-registry", optional = true }
 
 # Optional example module
 users-info = { path = "../../examples/toolkit/users-info/users-info", optional = true }

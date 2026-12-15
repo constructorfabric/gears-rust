@@ -1,11 +1,11 @@
 use quota_enforcement_sdk::{
     LEASE_RESOURCE, LeaseToken, OPERATION_RESOURCE, POLICY_RESOURCE, PolicyId, QUOTA_RESOURCE,
+    QuotaMetadataViolation,
 };
 use toolkit_canonical_errors::{CanonicalError, Problem};
 use uuid::Uuid;
 
 use crate::domain::error::{Dependency, DomainError, PluginKind, ResourceKind};
-use crate::domain::ports::metrics::ValidationReason;
 use quota_enforcement_sdk::engine::DebitPlanInvariant;
 
 fn status(err: DomainError) -> u16 {
@@ -32,16 +32,16 @@ fn every_variant_family_maps_to_its_documented_status() {
         ),
         (
             DomainError::ProjectionNotResolvable {
-                projection: "gts.x~".to_owned(),
+                metric: "gts.x~".to_owned(),
             },
             400,
         ),
         (
-            DomainError::CatalogInvalid {
-                reason: ValidationReason::Abstract,
-                subject: "gts.x~".to_owned(),
+            DomainError::PolicyEvaluationFailed {
+                engine_id: "cel".to_owned(),
+                detail: "no such key: regions".to_owned(),
             },
-            503,
+            400,
         ),
         (
             DomainError::LeaseNotActive {
@@ -153,14 +153,11 @@ fn every_variant_family_maps_to_its_documented_status() {
         (DomainError::CapMustBeNonNegative { cap: -1 }, 400),
         (DomainError::ThresholdsRequireBoundedCap, 400),
         (
-            DomainError::ConstraintContractMismatch {
-                contract: "gts.x~".to_owned(),
-            },
-            400,
-        ),
-        (
-            DomainError::MetricClassificationInvalid {
-                metric: "gts.m".to_owned(),
+            DomainError::QuotaMetadataRejected {
+                violations: vec![QuotaMetadataViolation {
+                    path: String::new(),
+                    reason: "not empty".to_owned(),
+                }],
             },
             400,
         ),
@@ -337,18 +334,29 @@ fn quota_lifecycle_rejections_carry_their_tokens_and_subjects() {
             "notification_thresholds",
         ),
         (
-            DomainError::ConstraintContractMismatch {
-                contract: "gts.cf.core.qe.constraint.v1~x.y.z.w.v1~".to_owned(),
+            DomainError::QuotaMetadataRejected {
+                violations: vec![QuotaMetadataViolation {
+                    path: "/regions".to_owned(),
+                    reason: "must be a list".to_owned(),
+                }],
             },
-            "CONSTRAINT_CONTRACT_MISMATCH",
-            "metadata",
+            "QUOTA_METADATA_REJECTED",
+            "metadata/regions",
         ),
         (
-            DomainError::MetricClassificationInvalid {
-                metric: "gts.cf.core.qe.metric_type.v1~cf.test.qe.m.v1".to_owned(),
+            DomainError::ProjectionNotResolvable {
+                metric: "gts.cf.core.quota.metric.v1~cf.test.qe.m.v1~".to_owned(),
             },
-            "METRIC_CLASSIFICATION_INVALID",
-            "gts.cf.core.qe.metric_type.v1~cf.test.qe.m.v1",
+            "PROJECTION_NOT_RESOLVABLE",
+            "gts.cf.core.quota.metric.v1~cf.test.qe.m.v1~",
+        ),
+        (
+            DomainError::PolicyEvaluationFailed {
+                engine_id: "cel".to_owned(),
+                detail: "no such key".to_owned(),
+            },
+            "POLICY_EVALUATION_FAILED",
+            "policy",
         ),
     ];
     for (err, token, subject) in cases {
@@ -407,6 +415,146 @@ fn engine_failures_map_to_their_canonical_classes_and_leak_no_engine_detail() {
             .expect("json")
             .contains("ENGINE_COST_EXCEEDED")
     );
+}
+
+#[test]
+fn a_bulk_item_error_keeps_its_category_and_names_the_item() {
+    let field = CanonicalError::from(
+        DomainError::InvalidArgument {
+            field: "cap",
+            reason: "CAP_MUST_BE_NON_NEGATIVE",
+        }
+        .at_item(3),
+    );
+    assert_eq!(field.status_code(), 400);
+    let rendered = serde_json::to_string(&Problem::from(field)).expect("json");
+    assert!(rendered.contains("items[3].cap"), "{rendered}");
+
+    let precondition = CanonicalError::from(
+        DomainError::CapBelowConsumed {
+            new_cap: 5,
+            consumed: 9,
+        }
+        .at_item(1),
+    );
+    assert_eq!(
+        precondition.status_code(),
+        status(DomainError::CapBelowConsumed {
+            new_cap: 5,
+            consumed: 9
+        })
+    );
+    let rendered = serde_json::to_string(&Problem::from(precondition)).expect("json");
+    assert!(rendered.contains("items[1].cap"), "{rendered}");
+    assert!(rendered.contains("CAP_BELOW_CONSUMED"), "{rendered}");
+
+    let missing = CanonicalError::from(
+        DomainError::NotFound {
+            kind: ResourceKind::Quota,
+            id: Uuid::nil().to_string(),
+        }
+        .at_item(0),
+    );
+    assert_eq!(missing.status_code(), 404);
+    assert!(
+        missing.detail().starts_with("items[0]: "),
+        "{}",
+        missing.detail()
+    );
+
+    let internal = CanonicalError::from(DomainError::Internal("secret".to_owned()).at_item(2));
+    assert!(
+        !internal.detail().contains("items[2]") && !internal.detail().contains("secret"),
+        "an internal error stays opaque: {}",
+        internal.detail()
+    );
+}
+
+// The variants the status table does not reach: each keeps its documented
+// status and names its own precondition token or dependency on the wire.
+#[test]
+fn the_remaining_variants_map_to_their_status_and_their_own_token() {
+    let cases: Vec<(DomainError, u16, &str)> = vec![
+        (
+            DomainError::OverCommitNotAuthorized {
+                reserved: 5,
+                actual: 9,
+            },
+            400,
+            "OVER_COMMIT_NOT_AUTHORIZED",
+        ),
+        (
+            DomainError::ReturnExceedsCharge {
+                requested: 9,
+                remaining: 5,
+            },
+            400,
+            "RETURN_EXCEEDS_CHARGE",
+        ),
+        (
+            DomainError::ReturnNotApplicable,
+            400,
+            "RETURN_NOT_APPLICABLE",
+        ),
+        (
+            DomainError::MetricTypeMismatch {
+                requested: "gts.a".to_owned(),
+                charged: "gts.b".to_owned(),
+            },
+            400,
+            "METRIC_TYPE_MISMATCH",
+        ),
+        (
+            DomainError::MetricNotRegistered {
+                metric: "gts.m".to_owned(),
+            },
+            400,
+            "METRIC_NOT_REGISTERED",
+        ),
+        (
+            DomainError::MetricNotQuotaGated {
+                metric: "gts.m".to_owned(),
+            },
+            400,
+            "METRIC_NOT_QUOTA_GATED",
+        ),
+        (
+            DomainError::PolicyScopeOccupied {
+                scope: quota_enforcement_sdk::PolicyScope::Global,
+            },
+            409,
+            "POLICY_SCOPE_OCCUPIED",
+        ),
+        (
+            DomainError::InvalidPluginInstance {
+                kind: PluginKind::Storage,
+                gts_id: "gts.x".to_owned(),
+                reason: "bad".to_owned(),
+            },
+            503,
+            "plugin unavailable",
+        ),
+        (
+            DomainError::PluginClientNotRegistered {
+                kind: PluginKind::Storage,
+                gts_id: "gts.x".to_owned(),
+            },
+            503,
+            "plugin unavailable",
+        ),
+        (
+            DomainError::ClusterUnavailable("down".to_owned()),
+            503,
+            "cluster unavailable",
+        ),
+    ];
+    for (err, expected, token) in cases {
+        let label = format!("{err:?}");
+        let problem = Problem::from(CanonicalError::from(err));
+        assert_eq!(problem.status, Some(expected), "{label}");
+        let body = serde_json::to_string(&problem).expect("problem serializes");
+        assert!(body.contains(token), "{label}: {body}");
+    }
 }
 
 #[test]

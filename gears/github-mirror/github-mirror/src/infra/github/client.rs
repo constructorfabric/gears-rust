@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::hash_map::Entry;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use toolkit_security::AccessScope;
@@ -19,12 +19,12 @@ use crate::domain::ports::github::{
     PullListing, RateLimitQuota, RepoRef, SHARED_CACHE_PARTITION,
 };
 use crate::domain::repo::{
-    BranchRecord, CheckRunRecord, CommentRecord, CommitCommentRecord, CommitFileRecord,
-    CommitRecord, CommitStatusRecord, ContributorRecord, DeploymentRecord, IssueEventRecord,
-    IssueReactionRecord, IssueRecord, IssueTimelineEventRecord, LabelRecord, MilestoneRecord,
-    PullRequestCommitRecord, PullRequestFileRecord, PullRequestRecord, ReleaseRecord, RepoRecord,
-    ReviewCommentRecord, ReviewRecord, ReviewThreadRecord, TagRecord, WorkflowJobRecord,
-    WorkflowRunRecord,
+    ArtifactRecord, BranchRecord, CheckRunRecord, CommentRecord, CommitCommentRecord,
+    CommitFileRecord, CommitRecord, CommitStatusRecord, ContributorRecord, DeploymentRecord,
+    IssueEventRecord, IssueReactionRecord, IssueRecord, IssueTimelineEventRecord, LabelRecord,
+    MilestoneRecord, PullRequestCommitRecord, PullRequestFileRecord, PullRequestRecord,
+    ReleaseRecord, RepoRecord, ReviewCommentRecord, ReviewRecord, ReviewThreadRecord, TagRecord,
+    WorkflowJobRecord, WorkflowRecord, WorkflowRunRecord,
 };
 use crate::domain::scope::InlineCommentSnippets;
 use crate::domain::sync::telemetry::{GithubApi, RequestOutcome, SessionTelemetry, TelemetryEntry};
@@ -304,7 +304,7 @@ impl QuotaProbe for RateLimitProbe {
             .get(&self.url)
             .header("Accept", ACCEPT_JSON)
             .header("X-GitHub-Api-Version", GITHUB_API_VERSION);
-        if let Some(token) = self.token.get().await.ok()? {
+        if let Some(token) = self.token.get() {
             request = request.bearer_auth(token.expose());
         }
         let body: serde_json::Value = request
@@ -391,29 +391,11 @@ fn cache_partition(options: &FetchOptions) -> (AccessScope, uuid::Uuid) {
     }
 }
 
-/// Where the client gets its GitHub token the first time it needs one.
-#[async_trait]
-pub(crate) trait TokenSource: Send + Sync {
-    async fn token(&self) -> Result<Option<SecretString>, DomainError>;
-}
-
-struct Token {
-    value: tokio::sync::OnceCell<Option<SecretString>>,
-    source: OnceLock<Arc<dyn TokenSource>>,
-}
+struct Token(Option<SecretString>);
 
 impl Token {
-    async fn get(&self) -> Result<Option<&SecretString>, DomainError> {
-        let value = self
-            .value
-            .get_or_try_init(|| async {
-                match self.source.get() {
-                    Some(source) => source.token().await,
-                    None => Ok(None),
-                }
-            })
-            .await?;
-        Ok(value.as_ref())
+    fn get(&self) -> Option<&SecretString> {
+        self.0.as_ref()
     }
 }
 
@@ -431,18 +413,20 @@ fn refuse_cleartext(api_base_url: &str, parsed: &url::Url) -> Result<(), DomainE
 /// GitHub REST client for the mirror (gears-rust#4630).
 ///
 /// Conditional requests, `Link`-header pagination and per-token rate-limit
-/// admission (ADR-0003) are in. The token comes from gear config as a
-/// temporary shortcut until credstore integration (#4534).
+/// admission (ADR-0003) are in. One client reads with one token: the gear's
+/// own client with none, and one client per credential a sync names
+/// (gears-rust#5970, see [`crate::infra::github::credentials`]).
 pub struct GithubClient {
     http: reqwest::Client,
     api_base_url: String,
     api_origin: url::Origin,
     token: Arc<Token>,
     cache: Arc<dyn HttpCache>,
-    /// Ceiling on requests in flight, shared by every sync using this client.
+    /// Ceiling on requests in flight, shared by every sync using this client
+    /// and by every client [`Self::with_shared_permits`] handed it to.
     /// GitHub's secondary rate limit reacts to concurrency, so the ceiling is
     /// global rather than per sync.
-    permits: Semaphore,
+    permits: Arc<Semaphore>,
     /// The token's admission controller: every request is admitted here
     /// before it takes a shared permit, so a token that is backing off or out
     /// of budget never occupies capacity another token could use.
@@ -502,10 +486,7 @@ impl GithubClient {
                 redacted_word(&api_base_url)
             )));
         }
-        let token = Arc::new(Token {
-            value: tokio::sync::OnceCell::new_with(token.map(Some)),
-            source: OnceLock::new(),
-        });
+        let token = Arc::new(Token(token));
         let controller = Arc::new(RateLimitController::new());
         controller.set_quota_probe(Arc::new(RateLimitProbe {
             http: http.clone(),
@@ -518,24 +499,13 @@ impl GithubClient {
             api_origin,
             token,
             cache,
-            permits: Semaphore::new(DEFAULT_MAX_CONCURRENT_REQUESTS),
+            permits: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_REQUESTS)),
             controller,
             max_cap: u32::try_from(DEFAULT_MAX_CONCURRENT_REQUESTS).unwrap_or(u32::MAX),
             metrics: GithubRequestMetrics::from_global(),
             upstream_backoff: UPSTREAM_BACKOFF,
             max_retry_sleep: MAX_RETRY_SLEEP,
         })
-    }
-
-    /// Read the token from `source` on the first GitHub request instead of a fixed one.
-    pub(crate) fn set_token_source(&self, source: Arc<dyn TokenSource>) -> Result<(), DomainError> {
-        let parsed = url::Url::parse(&self.api_base_url)
-            .map_err(|e| DomainError::internal(format!("invalid GitHub API base URL: {e}")))?;
-        refuse_cleartext(&self.api_base_url, &parsed)?;
-        self.token
-            .source
-            .set(source)
-            .map_err(|_| DomainError::internal("the GitHub client already has a token source"))
     }
 
     #[must_use]
@@ -552,8 +522,20 @@ impl GithubClient {
 
     /// Cap the requests this client keeps in flight at `max`.
     #[must_use]
-    pub fn with_max_concurrent_requests(mut self, max: std::num::NonZeroUsize) -> Self {
-        self.permits = Semaphore::new(max.get());
+    pub fn with_max_concurrent_requests(self, max: std::num::NonZeroUsize) -> Self {
+        self.with_shared_permits(Arc::new(Semaphore::new(max.get())), max)
+    }
+
+    /// Take request permits from `permits`, which holds `max` of them and
+    /// may be shared with other clients, so the ceiling on requests in
+    /// flight stays one across every token the gear reads with.
+    #[must_use]
+    pub fn with_shared_permits(
+        mut self,
+        permits: Arc<Semaphore>,
+        max: std::num::NonZeroUsize,
+    ) -> Self {
+        self.permits = permits;
         self.max_cap = u32::try_from(max.get()).unwrap_or(u32::MAX);
         self
     }
@@ -818,7 +800,7 @@ impl GithubClient {
         self.check_origin(url)?;
         let key = CacheKey::compute("GET", url, ACCEPT_JSON);
         let cached = self.cached_entry(options, url, &key).await;
-        let token = self.token.get().await?;
+        let token = self.token.get();
         let sent = Sent {
             api: GithubApi::Rest,
             url,
@@ -1158,7 +1140,7 @@ impl GithubClient {
             url: &url,
             etag_used: false,
         };
-        let token = self.token.get().await?;
+        let token = self.token.get();
 
         let mut attempt: u32 = 0;
         let mut upstream_attempt: u32 = 0;
@@ -1774,6 +1756,43 @@ struct GhWorkflowRunsPage {
 }
 
 #[derive(Debug, Deserialize)]
+struct GhArtifactWorkflowRun {
+    id: Option<i64>,
+    head_branch: Option<String>,
+    head_sha: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhArtifact {
+    id: i64,
+    name: String,
+    size_in_bytes: i64,
+    expired: bool,
+    created_at: Option<String>,
+    updated_at: Option<String>,
+    expires_at: Option<String>,
+    workflow_run: Option<GhArtifactWorkflowRun>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhArtifactsPage {
+    artifacts: Vec<GhArtifact>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhWorkflow {
+    id: i64,
+    name: String,
+    path: String,
+    state: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhWorkflowsPage {
+    workflows: Vec<GhWorkflow>,
+}
+
+#[derive(Debug, Deserialize)]
 struct GhPullFile {
     filename: String,
     /// The file's unified diff; GitHub omits it for very large diffs.
@@ -1936,6 +1955,7 @@ struct GhCommit {
     author: Option<GhActor>,
     #[serde(default, deserialize_with = "actor_or_none")]
     committer: Option<GhActor>,
+    html_url: Option<String>,
 }
 
 fn repository_record(r: GhRepository) -> RepoRecord {
@@ -2417,6 +2437,35 @@ fn workflow_run_record(repo_id: i64, w: GhWorkflowRun) -> WorkflowRunRecord {
     }
 }
 
+fn workflow_record(repo_id: i64, w: GhWorkflow) -> WorkflowRecord {
+    WorkflowRecord {
+        id: w.id,
+        repo_id,
+        name: w.name,
+        path: w.path,
+        state: w.state,
+    }
+}
+
+fn artifact_record(repo_id: i64, a: GhArtifact) -> ArtifactRecord {
+    let (workflow_run_id, head_branch, head_sha) = a
+        .workflow_run
+        .map_or((None, None, None), |r| (r.id, r.head_branch, r.head_sha));
+    ArtifactRecord {
+        id: a.id,
+        repo_id,
+        name: a.name,
+        size_in_bytes: a.size_in_bytes,
+        expired: a.expired,
+        workflow_run_id,
+        head_branch,
+        head_sha,
+        created_at: a.created_at,
+        updated_at: a.updated_at,
+        expires_at: a.expires_at,
+    }
+}
+
 fn pull_request_file_record(
     repo_id: i64,
     pull_number: i64,
@@ -2471,6 +2520,8 @@ const REVIEW_THREAD_PAGES: usize = 20;
 const MAX_REDIRECTS: usize = 10;
 
 const WORKFLOW_RUN_PAGES: usize = 10;
+
+const ARTIFACT_PAGES: usize = 10;
 
 fn review_threads_variables(
     owner: &str,
@@ -2565,6 +2616,7 @@ fn pull_request_commit_record(
         committer_login: c.committer.map(|a| a.login),
         authored_at: c.commit.author.and_then(|p| p.date),
         committed_at: c.commit.committer.and_then(|p| p.date),
+        html_url: c.html_url,
     }
 }
 
@@ -2700,6 +2752,7 @@ fn commit_record(repo_id: i64, c: GhCommit) -> CommitRecord {
         committed_at: c.commit.committer.and_then(|p| p.date),
         additions: 0,
         deletions: 0,
+        html_url: c.html_url,
     }
 }
 
@@ -2836,7 +2889,17 @@ impl GithubPort for GithubClient {
                     .into_iter()
                     .map(|e| issue_event_record(repo_id, e))
                     .collect();
-                listing.next = continue_after(&stages, stage, page.next);
+                let all_older_than_last_sync = !listing.issue_events.is_empty()
+                    && listing
+                        .issue_events
+                        .iter()
+                        .all(|e| older_than(&e.created_at, updated_after));
+                let next_page = if all_older_than_last_sync {
+                    None
+                } else {
+                    page.next
+                };
+                listing.next = continue_after(&stages, stage, next_page);
             }
         }
         listing.swept_to_end = listing.next.is_none();
@@ -2959,7 +3022,7 @@ impl GithubPort for GithubClient {
             // `since`, so the bound is applied here: once a whole page sits
             // below the watermark, every later page does too and the walk
             // moves on to the next stage.
-            let past_the_bound = !records.is_empty()
+            let all_older_than_last_sync = !records.is_empty()
                 && records
                     .iter()
                     .all(|p| older_than(&p.updated_at, updated_after));
@@ -2967,7 +3030,11 @@ impl GithubPort for GithubClient {
                 .into_iter()
                 .filter(|p| within_since(&p.state, &p.updated_at, options.since))
                 .collect();
-            let next_page = if past_the_bound { None } else { page.next };
+            let next_page = if all_older_than_last_sync {
+                None
+            } else {
+                page.next
+            };
             listing
                 .complete
                 .set(Listing::PullRequests, next_page.is_none() && !bounded);
@@ -3407,7 +3474,7 @@ impl GithubPort for GithubClient {
         Ok(listing)
     }
 
-    /// Workflow runs and deployments; jobs are per run, see
+    /// Workflow runs, deployments and artifacts; jobs are per run, see
     /// [`Self::refine_workflow_run`].
     async fn list_actions(
         &self,
@@ -3423,6 +3490,18 @@ impl GithubPort for GithubClient {
             return Ok(ActionsListing::default());
         }
 
+        let workflows = match self
+            .get_json_all_wrapped(
+                &format!("/repos/{owner}/{name}/actions/workflows?per_page={FIRST_PAGE_SIZE}"),
+                options,
+                |page: GhWorkflowsPage| page.workflows,
+            )
+            .await
+        {
+            Ok(workflows) => workflows,
+            Err(DomainError::NotFound | DomainError::AccessLost(_)) => Vec::new(),
+            Err(error) => return Err(error),
+        };
         let runs = self
             .get_json_newest_wrapped(
                 &format!("/repos/{owner}/{name}/actions/runs?per_page={FIRST_PAGE_SIZE}"),
@@ -3437,8 +3516,25 @@ impl GithubPort for GithubClient {
                 options,
             )
             .await?;
+        let artifacts = match self
+            .get_json_newest_wrapped(
+                &format!("/repos/{owner}/{name}/actions/artifacts?per_page={FIRST_PAGE_SIZE}"),
+                options,
+                ARTIFACT_PAGES,
+                |page: GhArtifactsPage| page.artifacts,
+            )
+            .await
+        {
+            Ok(artifacts) => artifacts,
+            Err(DomainError::NotFound | DomainError::AccessLost(_)) => Vec::new(),
+            Err(error) => return Err(error),
+        };
 
         Ok(ActionsListing {
+            workflows: workflows
+                .into_iter()
+                .map(|w| workflow_record(repo_id, w))
+                .collect(),
             workflow_runs: runs
                 .into_iter()
                 .map(|w| workflow_run_record(repo_id, w))
@@ -3446,6 +3542,10 @@ impl GithubPort for GithubClient {
             deployments: deployments
                 .into_iter()
                 .map(|d| deployment_record(repo_id, d))
+                .collect(),
+            artifacts: artifacts
+                .into_iter()
+                .map(|a| artifact_record(repo_id, a))
                 .collect(),
         })
     }
@@ -3518,7 +3618,7 @@ impl GithubPort for GithubClient {
             .get(&url)
             .header("Accept", ACCEPT_JSON)
             .header("X-GitHub-Api-Version", GITHUB_API_VERSION);
-        if let Some(token) = self.token.get().await? {
+        if let Some(token) = self.token.get() {
             request = request.bearer_auth(token.expose());
         }
         let body: serde_json::Value = request

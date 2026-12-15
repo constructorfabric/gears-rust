@@ -365,7 +365,7 @@ fn metadata_filter_binds_key_and_every_value() {
 
     assert_eq!(clauses, vec!["metadata[?] IN (?, ?)".to_owned()]);
     assert_eq!(ctx.binds.len(), 3, "one key bind plus one bind per value");
-    assert!(matches!(&ctx.binds[0], SqlBind::Str(s) if s == "region"));
+    assert_eq!(ctx.binds[0], SqlBind::Str("region".into()));
 }
 
 /// A caller `$filter` is translated conjunct by conjunct into the single
@@ -424,12 +424,12 @@ fn push_filter_appends_every_conjunct_in_order_with_its_binds() {
     );
 
     assert_eq!(ctx.binds.len(), 5);
-    assert!(matches!(&ctx.binds[2], SqlBind::Uuid(u) if *u == tenant));
+    assert_eq!(ctx.binds[2], SqlBind::Uuid(tenant));
     assert!(matches!(
         &ctx.binds[3],
         SqlBind::DateTime64Micros(1_767_225_600_000_000)
     ));
-    assert!(matches!(&ctx.binds[4], SqlBind::Str(s) if s == "active"));
+    assert_eq!(ctx.binds[4], SqlBind::Str("active".into()));
 }
 
 /// An empty `AND` — which the gateway can send — adds no clause and no bind,
@@ -750,8 +750,8 @@ fn catalog_lookup_sql_binds_one_str_per_distinct_gts_id() {
     );
     assert_eq!(ctx.binds.len(), 2, "one bind per distinct gts_id");
     // `BTreeSet` order: RAM_GTS sorts before VCPU_GTS.
-    assert!(matches!(&ctx.binds[0], SqlBind::Str(s) if s == RAM_GTS));
-    assert!(matches!(&ctx.binds[1], SqlBind::Str(s) if s == VCPU_GTS));
+    assert_eq!(ctx.binds[0], SqlBind::Str(RAM_GTS.into()));
+    assert_eq!(ctx.binds[1], SqlBind::Str(VCPU_GTS.into()));
     assert!(
         !sql.contains(VCPU_GTS),
         "identifiers are bound, never inlined into the SQL text"
@@ -2191,5 +2191,121 @@ mod mocked {
                 "slot {i} must carry the insert failure: {outcome:?}"
             );
         }
+    }
+}
+
+// ── Mocked backend: text functions reach the statement text ──────────────────
+//
+// The translator's unit tests pin the fragments; these pin that `list` and
+// `aggregate` carry them into the statement they issue, with the needle bound
+// (the client inlines binds as escaped literals) and the `Enum8` `status`
+// column resolved to the `IN` it serves rather than handed to a function
+// `ClickHouse` would refuse.
+
+mod text_functions_mocked {
+    use std::sync::Arc;
+
+    use clickhouse::test::Mock;
+    use toolkit_odata::ODataQuery;
+    use toolkit_odata::ast::{CompareOperator, Expr, Value};
+    use usage_collector_sdk::{AggregationOp, AggregationSpec};
+    use uuid::Uuid;
+
+    use super::{created_at_id_asc, vcpu_gts};
+    use crate::domain::ports::RecordStore;
+    use crate::infra::metrics::Metrics;
+    use crate::infra::storage::record_store::ChRecordStore;
+    use crate::infra::storage::test_mock::{capture, client};
+
+    fn store(mock: &Mock) -> ChRecordStore {
+        ChRecordStore::new(
+            client(mock),
+            Arc::new(Metrics::new()),
+            std::time::Duration::from_secs(5),
+            true,
+        )
+    }
+
+    /// `<name>(<field>, '<needle>')`, as the parser builds it.
+    fn text_fn(name: &str, field: &str, needle: &str) -> Expr {
+        Expr::Function(
+            name.to_owned(),
+            vec![
+                Expr::Identifier(field.to_owned()),
+                Expr::Value(Value::String(needle.to_owned())),
+            ],
+        )
+    }
+
+    /// The gateway shape — tenant scope first — plus one text function on a
+    /// `String` column and one on the `Enum8` column.
+    fn filter() -> Expr {
+        Expr::And(
+            Box::new(Expr::Compare(
+                Box::new(Expr::Identifier("tenant_id".to_owned())),
+                CompareOperator::Eq,
+                Box::new(Expr::Value(Value::Uuid(Uuid::from_u128(7)))),
+            )),
+            Box::new(Expr::And(
+                Box::new(text_fn("startswith", "resource_id", "vm-")),
+                Box::new(text_fn("contains", "status", "active")),
+            )),
+        )
+    }
+
+    fn assert_text_predicates(sql: &str) {
+        assert!(
+            sql.contains("startsWith(resource_id, 'vm-')"),
+            "the String column gets the function with the needle bound: {sql}"
+        );
+        assert!(
+            sql.contains("status IN ('active', 'inactive')"),
+            "the Enum8 column is resolved to the IN it serves: {sql}"
+        );
+        assert!(
+            !sql.contains("position(status"),
+            "an Enum8 column never reaches a text function: {sql}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_sends_text_functions_as_clickhouse_predicates() {
+        let mock = Mock::new();
+        let sent = capture(&mock);
+        let query = ODataQuery::new()
+            .with_order(created_at_id_asc())
+            .with_filter(filter());
+
+        let page = store(&mock)
+            .list(vcpu_gts(), &query, &[])
+            .await
+            .expect("an empty answer is an empty page");
+
+        assert!(page.items.is_empty());
+        assert_text_predicates(&sent.query().await);
+    }
+
+    #[tokio::test]
+    async fn aggregate_sends_text_functions_as_clickhouse_predicates() {
+        let mock = Mock::new();
+        let sent = capture(&mock);
+        let query = ODataQuery::new().with_filter(filter());
+
+        // The statement is what is under test; an empty answer may or may not
+        // decode as a bucket, and neither outcome is a translation failure.
+        store(&mock)
+            .aggregate(
+                vcpu_gts(),
+                &query,
+                &[],
+                AggregationSpec {
+                    op: AggregationOp::Sum,
+                    group_by: Vec::new(),
+                },
+            )
+            .await
+            .ok();
+
+        assert_text_predicates(&sent.query().await);
     }
 }

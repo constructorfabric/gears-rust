@@ -1,8 +1,8 @@
 //! Shared test infrastructure for domain-layer unit tests.
 //!
-//! GTS registry: use `MockTypesRegistryClient` and `make_test_instance` from
-//! `types_registry_sdk::testing` directly (gated on the `test-util`
-//! dev-dependency feature).
+//! GTS registry: use `MockTypesRegistry` from
+//! `types_registry_sdk::testing_platform` (gated on the `test-util`
+//! dev-dependency feature); [`hub_registry_only`] seeds one plugin instance.
 //!
 //! PDP: this module exposes `AuthZResolverApi` fakes plus `PolicyEnforcer`
 //! constructors that let tests pin every outcome (permit + constraints, deny,
@@ -241,6 +241,14 @@ impl AuthZResolverApi for CountingTenantPermitResolver {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(permit_scoped_to_request_tenant(&request))
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// Counting PDP fake that always permits with a fixed string-equality
@@ -285,6 +293,14 @@ impl AuthZResolverApi for CountingPermitResolver {
             self.value.clone(),
         ))
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// Counting PDP fake that always permits with NO constraints (an
@@ -328,6 +344,14 @@ impl AuthZResolverApi for CountingAllowAllResolver {
             },
         })
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// PDP fake that captures the most-recent [`EvaluationRequest`] it received
@@ -369,6 +393,14 @@ impl AuthZResolverApi for CapturingTenantPermitResolver {
         *self.last_request.lock().expect("mutex") = Some(request);
         Ok(response)
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// PDP fake that permits but returns an EMPTY constraint set. With
@@ -392,10 +424,18 @@ impl AuthZResolverApi for PermitEmptyConstraintsResolver {
             },
         })
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// PDP fake that denies every evaluation (`decision: false`), surfacing as
-/// `EnforcerError::Denied` (`deny`).
+/// `EnforcerError::AccessDenied` (`deny`).
 #[derive(Debug, Default)]
 pub struct DenyAllResolver;
 
@@ -413,6 +453,14 @@ impl AuthZResolverApi for DenyAllResolver {
                 deny_reason: None,
             },
         })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
 
@@ -434,6 +482,14 @@ impl AuthZResolverApi for UnreachableResolver {
                 "usage-collector test fake: simulated authz-resolver transport failure".to_owned(),
             )
             .create())
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
 
@@ -473,6 +529,14 @@ impl AuthZResolverApi for CountingUnreachableResolver {
             )
             .create())
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// Wrap a `dyn AuthZResolverApi` in a `PolicyEnforcer` for tests, mirroring
@@ -494,8 +558,7 @@ pub fn enforcer_for(authz: Arc<dyn AuthZResolverApi>) -> PolicyEnforcer {
 
 use toolkit::client_hub::{ClientHub, ClientScope};
 use toolkit_security::SecurityContext;
-use types_registry_sdk::TypesRegistryClient;
-use types_registry_sdk::testing::{MockTypesRegistryClient, make_test_instance};
+use types_registry_sdk::testing_platform::MockTypesRegistry;
 use usage_collector_sdk::UsageCollectorPluginSpecV1;
 
 use crate::domain::Service;
@@ -517,21 +580,17 @@ fn plugin_instance_content(gts_id: &str, vendor: &str) -> serde_json::Value {
     })
 }
 
-/// Wire a fresh [`ClientHub`] with a `MockTypesRegistryClient` advertising
-/// one usage-collector plugin instance and a scoped client binding the
-/// supplied `plugin` under that instance id.
+/// Wire a fresh [`ClientHub`] with a [`MockTypesRegistry`] advertising one
+/// usage-collector plugin instance and a scoped client binding the supplied
+/// `plugin` under that instance id.
 #[must_use]
 pub fn hub_with_plugin(
     plugin: Arc<dyn UsageCollectorPluginV1>,
     suffix: &str,
     vendor: &str,
 ) -> Arc<ClientHub> {
-    let hub = Arc::new(ClientHub::default());
+    let hub = hub_registry_only(suffix, vendor);
     let instance_id = usage_collector_instance_id(suffix);
-    let instance = make_test_instance(&instance_id, plugin_instance_content(&instance_id, vendor));
-    let registry: Arc<dyn TypesRegistryClient> =
-        Arc::new(MockTypesRegistryClient::new().with_instances([instance]));
-    hub.register::<dyn TypesRegistryClient>(registry);
     hub.register_scoped::<dyn UsageCollectorPluginV1>(ClientScope::gts_id(&instance_id), plugin);
     hub
 }
@@ -620,16 +679,15 @@ pub fn service_with_metrics(
 
 /// Wire a [`ClientHub`] whose types-registry advertises one usage-collector
 /// plugin instance but does **not** register a scoped client under it, so
-/// `Service::get_plugin` resolves an instance id yet fails with
-/// `PluginUnavailable` — the structural-unready path.
+/// `Service::get_plugin` fails during resolution with `PluginUnavailable` and
+/// caches nothing — the structural-unready path.
 #[must_use]
 pub fn hub_registry_only(suffix: &str, vendor: &str) -> Arc<ClientHub> {
     let hub = Arc::new(ClientHub::default());
     let instance_id = usage_collector_instance_id(suffix);
-    let instance = make_test_instance(&instance_id, plugin_instance_content(&instance_id, vendor));
-    let registry: Arc<dyn TypesRegistryClient> =
-        Arc::new(MockTypesRegistryClient::new().with_instances([instance]));
-    hub.register::<dyn TypesRegistryClient>(registry);
+    let registry = Arc::new(MockTypesRegistry::new());
+    registry.seed(&instance_id, plugin_instance_content(&instance_id, vendor));
+    registry.install(&hub);
     hub
 }
 
@@ -883,6 +941,8 @@ pub struct HappyPathPlugin {
     deactivate_input: Mutex<Option<Uuid>>,
     delete_usage_type_input: Mutex<Option<UsageTypeGtsId>>,
     create_usage_type_input: Mutex<Option<UsageType>>,
+    /// The last `ODataQuery` forwarded to `query_aggregated_usage_records`.
+    query_aggregated_usage_records_input: Mutex<Option<ODataQuery>>,
     /// Every `ODataQuery` ever forwarded to `list_usage_types`, in call
     /// order. Lets handler tests pin that the handler forwarded the
     /// query unchanged to the service (and hence to the SPI).
@@ -923,6 +983,7 @@ impl HappyPathPlugin {
             deactivate_input: Mutex::new(None),
             delete_usage_type_input: Mutex::new(None),
             create_usage_type_input: Mutex::new(None),
+            query_aggregated_usage_records_input: Mutex::new(None),
             list_usage_types_inputs: Mutex::new(Vec::new()),
             get_usage_type_inputs: Mutex::new(Vec::new()),
             get_usage_record_inputs: Mutex::new(Vec::new()),
@@ -1029,6 +1090,12 @@ impl HappyPathPlugin {
     pub fn last_create_records_input(&self) -> Option<Vec<UsageRecord>> {
         self.create_records_input.lock().expect("mutex").clone()
     }
+    pub fn last_query_aggregated_usage_records_input(&self) -> Option<ODataQuery> {
+        self.query_aggregated_usage_records_input
+            .lock()
+            .expect("mutex")
+            .clone()
+    }
     pub fn last_deactivate_input(&self) -> Option<Uuid> {
         *self.deactivate_input.lock().expect("mutex")
     }
@@ -1090,10 +1157,14 @@ impl UsageCollectorPluginV1 for HappyPathPlugin {
     async fn query_aggregated_usage_records(
         &self,
         _gts_id: UsageTypeGtsId,
-        _query: &ODataQuery,
+        query: &ODataQuery,
         _metadata_filter: &[MetadataFilter],
         _aggregation: AggregationSpec,
     ) -> Result<AggregationResult, UsageCollectorPluginError> {
+        *self
+            .query_aggregated_usage_records_input
+            .lock()
+            .expect("mutex") = Some(query.clone());
         self.query_aggregated_usage_records_response
             .lock()
             .expect("mutex")

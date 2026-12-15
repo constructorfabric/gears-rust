@@ -9,11 +9,13 @@ paths:
     get:
       description: 'Upward-rooted collection read (ADR-0005): one reduced item per reference, from the
         caller''s tenant and its ancestor chain only. `$filter` accepts `reference`/ `type` (SQL-clamped,
-        eq/in) and `sharing`/`fallback`/`expires_at` (applied after reduction); `$orderby` accepts only
-        `reference`. Naming `secret` in `$select` requires `read_secret` and adds each item''s secret
-        to the same paginated read (ADR-0004); on the collection `secret` may be combined only with `reference`,
-        `type`, `expires_at` (otherwise 400 `SECRET_SELECT_FIELDS`); an expired item is returned without
-        its secret; an item whose stored version the backend cannot return fails the whole request.'
+        eq/in) and `sharing`/`fallback` (eq only) and `expires_at` (applied after reduction); `$orderby`
+        accepts only `reference`. Naming `secret` in `$select` requires `read_secret` and adds each item''s
+        secret to the same paginated read (ADR-0004); on the collection `secret` may be combined only
+        with `reference`, `type`, `expires_at` (otherwise 400 `SECRET_SELECT_FIELDS`), and `$filter` is
+        then limited to `reference`, `type`, `expires_at` (a predicate on `sharing` or `fallback` is 400
+        `INVALID_FILTER`); an expired item is returned without its secret; an item whose stored version
+        the backend cannot return fails the whole request.'
       operationId: credstore.list_credentials
       parameters:
       - description: Page size
@@ -48,23 +50,7 @@ paths:
 
           - reference asc
 
-          - reference desc
-
-          - type asc
-
-          - type desc
-
-          - sharing asc
-
-          - sharing desc
-
-          - fallback asc
-
-          - fallback desc
-
-          - expires_at asc
-
-          - expires_at desc'
+          - reference desc'
         in: query
         name: $orderby
         required: false
@@ -83,6 +69,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/Page_CredentialDto'
           description: A page of reduced credential items (items additionally carry `secret` when selected)
+          headers:
+            Cache-Control:
+              description: Always `no-store`
+              schema:
+                type: string
         '400':
           content:
             application/problem+json:
@@ -178,14 +169,6 @@ paths:
         allowedFields:
         - reference asc
         - reference desc
-        - type asc
-        - type desc
-        - sharing asc
-        - sharing desc
-        - fallback asc
-        - fallback desc
-        - expires_at asc
-        - expires_at desc
   /credstore/v1/credentials/{ref}:
     delete:
       description: Delete the record and its value, releasing the reference at once.
@@ -284,6 +267,16 @@ paths:
               schema:
                 $ref: '#/components/schemas/CredentialDto'
           description: The resolved credential, carrying `secret` only when `$select` names it
+          headers:
+            Cache-Control:
+              description: Always `no-store`
+              schema:
+                type: string
+            ETag:
+              description: Strong `"<id>.<version>"` validator of the caller's own row; weak when the
+                caller has no row of its own
+              schema:
+                type: string
         '400':
           content:
             application/problem+json:
@@ -360,6 +353,11 @@ paths:
       responses:
         '204':
           description: Credential updated
+          headers:
+            ETag:
+              description: Validator of the updated credential; send it back as `If-Match`
+              schema:
+                type: string
         '400':
           content:
             application/problem+json:
@@ -452,6 +450,22 @@ paths:
       responses:
         '201':
           description: Credential created (see Location/ETag headers)
+          headers:
+            ETag:
+              description: Validator of the created credential; send it back as `If-Match`
+              schema:
+                type: string
+            Location:
+              description: URL of the created credential
+              schema:
+                type: string
+        '204':
+          description: Credential replaced
+          headers:
+            ETag:
+              description: Validator of the replaced credential; send it back as `If-Match`
+              schema:
+                type: string
         '400':
           content:
             application/problem+json:
@@ -498,10 +512,16 @@ components:
     CredentialDto:
       description: 'Response body for both `GET /credstore/v1/credentials/{ref}` and each item
 
-        of `GET /credstore/v1/credentials` (ADR-0004, "Read actions follow the
-        projection"): one shape for both addresses. `secret` is populated only when `$select` names it (point
+        of the metadata `GET /credstore/v1/credentials` (the secret collection read
 
-        read or collection read), and only for an item the caller may
+        serves [`SecretListItemDto`], the same wire fields) (ADR-0004, "Read actions follow the
+
+        projection": why one item shape, and why writes do not follow `$select`): one shape for both
+
+        addresses. `secret` is populated only on the point read, when `$select` names it (the
+
+        collection read carries the secret in [`SecretListItemDto`]), and only for an item the caller
+        may
 
         read; absent from the wire entirely otherwise — including when the item''s
 
@@ -581,7 +601,7 @@ components:
       type: object
     CredentialPatchDto:
       additionalProperties: false
-      description: 'Request body for `PATCH /credstore/v1/credentials/{ref}` (ADR-0007): an
+      description: 'Request body for `PATCH /credstore/v1/credentials/{ref}` (ADR-0004): an
 
         RFC 7396 JSON Merge Patch. Every field is tri-state (`Option<Option<T>>`):
 
@@ -618,7 +638,9 @@ components:
           - 'null'
       type: object
     CredentialStatusDto:
-      description: 'The caller''s own-row status for the REST transport layer (ADR-0004).'
+      description: 'The caller''s own-row status for the REST transport layer (ADR-0004, "Read
+
+        actions follow the projection").'
       enum:
       - none
       - declared
@@ -626,7 +648,7 @@ components:
       - expired
       type: string
     FallbackDto:
-      description: Suppression policy for the REST transport layer (ADR-0008).
+      description: Suppression policy for the REST transport layer (ADR-0004, "Suppression").
       enum:
       - inherit
       - none
@@ -634,7 +656,7 @@ components:
     InheritanceStatusDto:
       description: 'The effective-row inheritance status for the REST transport layer
 
-        (ADR-0004).'
+        (ADR-0004, "Read actions follow the projection").'
       enum:
       - own
       - inherited
@@ -730,13 +752,13 @@ components:
 
             SECRET_REQUIRED` — but once present it is tri-state: a string writes a
 
-            value, an explicit `null` writes none (ADR-0007).'
+            value, an explicit `null` writes none (ADR-0007, "PUT: whole replace, secret tri-state").'
           type:
           - string
           - 'null'
         sharing:
           $ref: '#/components/schemas/SharingModeDto'
-          description: Sharing mode — required (ADR-0007).
+          description: Sharing mode — required (ADR-0004).
         type:
           description: 'Full GTS type id. Required on create; on replace it must equal the
 

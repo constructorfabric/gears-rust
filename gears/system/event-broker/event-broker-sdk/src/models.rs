@@ -45,11 +45,11 @@ pub struct EventType {
     pub data_schema: serde_json::Value,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsumerGroup {
     pub id: ConsumerGroupId,
-    pub tenant_id: Uuid,
-    pub owner_principal_id: Uuid,
+    pub tenant: Uuid,
+    pub owner_principal: Uuid,
     pub kind: ConsumerGroupKind,
     pub description: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -100,7 +100,7 @@ pub struct PartitionRange {
     pub limit: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopicSegment {
     pub topic: String,
     pub partition: u32,
@@ -122,23 +122,25 @@ pub struct Page<T> {
     pub limit: u32,
 }
 
-/// Query parameters for [`EventBrokerApi::list_consumer_groups`](crate::api::EventBrokerApi::list_consumer_groups).
+/// Query parameters for
+/// [`EventBrokerApi::list_consumer_groups`](crate::api::EventBrokerApi::list_consumer_groups).
 /// Built fluently; `ConsumerGroupQuery::default()` requests the first page with the
-/// broker's default limit and no filter/order.
+/// broker's default limit and no filter. The listing has one fixed order, by id.
 ///
 /// ```ignore
-/// let q = ConsumerGroupQuery::new().limit(50).filter("name eq 'orders'");
+/// let q = ConsumerGroupQuery::new().limit(50).kind(ConsumerGroupKind::Anonymous);
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct ConsumerGroupQuery {
     /// Max items per page (broker default when unset).
     pub limit: Option<u32>,
-    /// Opaque pagination cursor from a previous page's `next_cursor`.
+    /// A cursor from a previous page's `next_cursor` or `prev_cursor`; valid only with the same
+    /// `ids` and `kind`.
     pub cursor: Option<String>,
-    /// Filter expression (backend-defined grammar).
-    pub filter: Option<String>,
-    /// Ordering expression (backend-defined grammar).
-    pub orderby: Option<String>,
+    /// Only these groups (any of them); empty means no id filter.
+    pub ids: Vec<ConsumerGroupId>,
+    /// Only groups of this kind.
+    pub kind: Option<ConsumerGroupKind>,
 }
 
 impl ConsumerGroupQuery {
@@ -156,14 +158,109 @@ impl ConsumerGroupQuery {
         self.cursor = Some(cursor.into());
         self
     }
+    /// Adds `id` to the groups the listing keeps.
     #[must_use]
-    pub fn filter(mut self, filter: impl Into<String>) -> Self {
-        self.filter = Some(filter.into());
+    pub fn id(mut self, id: ConsumerGroupId) -> Self {
+        self.ids.push(id);
         self
     }
     #[must_use]
-    pub fn orderby(mut self, orderby: impl Into<String>) -> Self {
-        self.orderby = Some(orderby.into());
+    pub fn kind(mut self, kind: ConsumerGroupKind) -> Self {
+        self.kind = Some(kind);
+        self
+    }
+}
+
+/// Query parameters for
+/// [`EventBrokerApi::list_topics`](crate::api::EventBrokerApi::list_topics).
+/// Built fluently; `TopicQuery::default()` requests the first page with the
+/// broker's default limit and no filter. The listing has one fixed order, by id.
+///
+///
+/// ```ignore
+/// let q = TopicQuery::new().limit(50).id(topic_id);
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct TopicQuery {
+    /// Max items per page (broker default when unset).
+    pub limit: Option<u32>,
+    /// A cursor from a previous page's `next_cursor` or `prev_cursor`; valid only with the
+    /// same `ids`.
+    pub cursor: Option<String>,
+    /// Only these topics (any of them); empty means no id filter.
+    pub ids: Vec<GtsInstanceId>,
+}
+
+impl TopicQuery {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    #[must_use]
+    pub fn limit(mut self, limit: u32) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+    #[must_use]
+    pub fn cursor(mut self, cursor: impl Into<String>) -> Self {
+        self.cursor = Some(cursor.into());
+        self
+    }
+    /// Adds `id` to the topics the listing keeps.
+    #[must_use]
+    pub fn id(mut self, id: GtsInstanceId) -> Self {
+        self.ids.push(id);
+        self
+    }
+}
+
+/// Query parameters for
+/// [`EventBrokerApi::list_event_types`](crate::api::EventBrokerApi::list_event_types).
+/// Built fluently; `EventTypeQuery::default()` requests the first page with the
+/// broker's default limit and no filter. The listing has one fixed order, by id.
+///
+///
+/// ```ignore
+/// let q = EventTypeQuery::new().limit(50).topic(topic_id);
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct EventTypeQuery {
+    /// Max items per page (broker default when unset).
+    pub limit: Option<u32>,
+    /// A cursor from a previous page's `next_cursor` or `prev_cursor`; valid only with the
+    /// same `ids` and `topics`.
+    pub cursor: Option<String>,
+    /// Only these event types (any of them); empty means no id filter.
+    pub ids: Vec<GtsTypeId>,
+    /// Only the event types of these topics (any of them); empty means no topic filter.
+    pub topics: Vec<GtsInstanceId>,
+}
+
+impl EventTypeQuery {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    #[must_use]
+    pub fn limit(mut self, limit: u32) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+    #[must_use]
+    pub fn cursor(mut self, cursor: impl Into<String>) -> Self {
+        self.cursor = Some(cursor.into());
+        self
+    }
+    /// Adds `id` to the event types the listing keeps.
+    #[must_use]
+    pub fn id(mut self, id: GtsTypeId) -> Self {
+        self.ids.push(id);
+        self
+    }
+    /// Adds `topic` to the topics the listing keeps the event types of.
+    #[must_use]
+    pub fn topic(mut self, topic: GtsInstanceId) -> Self {
+        self.topics.push(topic);
         self
     }
 }
@@ -180,26 +277,25 @@ pub enum ResetScope<'a> {
     Topic(&'a str),
 }
 
-/// The event envelope. Matches `gts.cf.core.events.event.v1~.schema.json` in the design and is the
-/// parameter/return type on the public [`EventBrokerApi`](crate::api::EventBrokerApi)
-/// (publish/storage side). Broker-stamped fields (`partition`, `sequence`,
-/// `sequence_time`) are `None` on publish payloads; the broker populates them on
-/// receipt. `sequence` is the only ordering key the wire carries - there is no
-/// separate `offset` on an event; a consumer's offset is the `sequence` it has
+/// The backend record of an event: what a storage backend appends (`backend::KeyedEvent`)
+/// and reads back. A transport publishes an [`EventV1`](crate::gts::EventV1) instead.
+/// Broker-stamped fields (`partition`, `sequence`, `sequence_time`) are `None` until the
+/// backend assigns them. `sequence` is the only ordering key the wire carries - there is
+/// no separate `offset` on an event; a consumer's offset is the `sequence` it has
 /// processed.
 ///
-/// This is a plain domain type with no serde derives - construct it via field
-/// init. Wire (de)serialization is the transport's concern: the `outbox` async
-/// producer round-trips it through its own `OutboxEvent` DTO, and an HTTP backend
-/// owns its own wire mapping.
-#[derive(Debug, Clone)]
+/// This is a plain domain type with no serde derives - construct it via field init. Each
+/// backend owns its own (de)serialization.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
     pub id: Uuid,
-    pub type_id: GtsTypeId,
-    pub tenant_id: Uuid,
+    pub event_type: GtsTypeId,
+    pub subject_tenant: Uuid,
     pub source: String,
     pub subject: String,
     pub subject_type: GtsTypeId,
+    /// The principal that owns the event; `None` for a tenant-wide event.
+    pub subject_owner: Option<Uuid>,
     pub occurred_at: DateTime<Utc>,
     pub trace_parent: Option<String>,
     pub data: Option<serde_json::Value>,
@@ -209,57 +305,49 @@ pub struct Event {
     pub sequence: Option<Sequence>,
     pub sequence_time: Option<DateTime<Utc>>,
 
-    // Publisher-only (writeOnly; stripped on read)
+    // Chain metadata a backend record can carry; the broker's backend conversions leave it unset.
     pub meta: Option<ProducerMeta>,
+
+    /// Who published the event, stamped by the broker at ingest; `None` for an anonymous
+    /// publisher. A backend stores it, and the broker never delivers it.
+    pub ingest: Option<IngestStamp>,
+}
+
+/// The publisher of an event as the broker saw it at ingest: the caller's tenant and
+/// principal. Internal to the broker, for audit and limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IngestStamp {
+    pub tenant: Uuid,
+    pub actor: Uuid,
 }
 
 impl Event {
     /// Resolves an event type's partition-key JSON Pointer against this event,
     /// yielding the value to hash for partition selection.
     ///
-    /// A JSON string resolves to its contents; any other scalar to its JSON form,
-    /// so a numeric or boolean member is still hashable. The broker checks at
-    /// event-type registration that the pointer names a declared member, so a
-    /// pointer resolving to nothing here means the event omitted an optional one.
-    ///
     /// # Errors
-    /// [`EventBrokerError::Internal`] when the pointer resolves to nothing, to
-    /// null, or to a container rather than a scalar.
+    ///
+    /// As [`resolve_partition_input`].
     pub fn partition_input(&self, pointer: &str) -> Result<String, EventBrokerError> {
-        let unusable = |detail: &str| {
-            EventBrokerError::Internal(format!("partition-key pointer `{pointer}` {detail}"))
-        };
-        match self
-            .addressable()
-            .pointer(pointer)
-            .ok_or_else(|| unusable("resolves to no member of the event"))?
-        {
-            serde_json::Value::String(text) => Ok(text.clone()),
-            serde_json::Value::Null => Err(unusable("resolves to null")),
-            value @ (serde_json::Value::Number(_) | serde_json::Value::Bool(_)) => {
-                Ok(value.to_string())
-            }
-            _ => Err(unusable(
-                "resolves to an object or array, which has no stable hash input",
-            )),
-        }
+        resolve_partition_input(&self.addressable(), pointer)
     }
 
     /// The event as its base schema declares it.
     ///
     /// [`Event`] carries no serde derives, and a pointer addresses schema member
-    /// names rather than Rust field names, so the mapping lives here - one home
-    /// for it, shared by the producer computing a partition locally and by a
-    /// broker deriving one at ingest. Only publish-time members appear: a pointer
+    /// names rather than Rust field names, so the mapping lives here; a broker
+    /// derives a partition from it at ingest. A producer resolves the same members on
+    /// an [`EventV1`](crate::gts::EventV1). Only publish-time members appear: a pointer
     /// into a server-stamped one could never resolve on the way in.
     fn addressable(&self) -> serde_json::Value {
         serde_json::json!({
             "id": self.id,
-            "type": self.type_id,
-            "tenant_id": self.tenant_id,
+            "type": self.event_type,
+            "subject_tenant": self.subject_tenant,
             "source": self.source,
             "subject": self.subject,
             "subject_type": self.subject_type,
+            "subject_owner": self.subject_owner,
             "occurred_at": self.occurred_at,
             "trace_parent": self.trace_parent,
             "data": self.data,
@@ -267,12 +355,48 @@ impl Event {
     }
 }
 
-/// Publisher-only chain/idempotency metadata stamped onto an [`Event`] before
-/// publish (`writeOnly`; the broker strips it on read).
-#[derive(Debug, Clone)]
+/// Resolves a partition-key JSON Pointer against an event's addressable view (its
+/// publish-time members by their schema names), yielding the value to hash for
+/// partition selection.
+///
+/// A JSON string resolves to its contents; any other scalar to its JSON form,
+/// so a numeric or boolean member is still hashable. The broker checks at
+/// event-type registration that the pointer names a declared member, so a
+/// pointer resolving to nothing here means the event omitted an optional one.
+///
+/// # Errors
+///
+/// [`EventBrokerError::Internal`] when the pointer resolves to nothing, to
+/// null, or to a container rather than a scalar.
+pub(crate) fn resolve_partition_input(
+    addressable: &serde_json::Value,
+    pointer: &str,
+) -> Result<String, EventBrokerError> {
+    let unusable = |detail: &str| {
+        EventBrokerError::Internal(format!("partition-key pointer `{pointer}` {detail}"))
+    };
+    match addressable
+        .pointer(pointer)
+        .ok_or_else(|| unusable("resolves to no member of the event"))?
+    {
+        serde_json::Value::String(text) => Ok(text.clone()),
+        serde_json::Value::Null => Err(unusable("resolves to null")),
+        value @ (serde_json::Value::Number(_) | serde_json::Value::Bool(_)) => {
+            Ok(value.to_string())
+        }
+        _ => Err(unusable(
+            "resolves to an object or array, which has no stable hash input",
+        )),
+    }
+}
+
+/// Chain metadata a backend record can carry. The broker's backend conversions never set it
+/// and the plugins do not store it; a publish carries [`EventMeta`](crate::gts::EventMeta)
+/// instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProducerMeta {
     pub version: u8,
-    pub producer_id: Option<uuid::Uuid>,
+    pub producer: Option<uuid::Uuid>,
     pub previous: Option<i64>,
     pub sequence: Option<i64>,
 }

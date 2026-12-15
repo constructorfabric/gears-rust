@@ -2,8 +2,10 @@
 //!
 //! Declares every permission the usage-collector can be granted as a
 //! well-known GTS instance of [`AuthzPermissionV1`] via [`gts_instance!`]. Each
-//! invocation submits an [`InventoryInstance`] to the process-wide
-//! `toolkit-gts` inventory; `types-registry::init()` aggregates them at boot.
+//! invocation submits an [`InventoryInstance`] to this crate's collector, which
+//! the gear publishes itself (`gts_publication(...)`, admitted before any
+//! `init`), and to the process-wide inventory an embedded `types-registry`
+//! still aggregates.
 //!
 //! `resource_type` values are the concrete catalog / ingestion type ids from
 //! the `usage_collector_sdk` resource consts — exact ids, not wildcards, since
@@ -17,9 +19,10 @@
 //!
 //! [`AuthzPermissionV1`]: toolkit_gts::AuthzPermissionV1
 //! [`InventoryInstance`]: toolkit_gts::InventoryInstance
-//! [`gts_instance!`]: toolkit_gts::gts_instance
+//! [`gts_instance!`]: toolkit_gts::local::gts_instance
 
-use toolkit_gts::{AuthzPermissionV1, gts_instance};
+use toolkit_gts::AuthzPermissionV1;
+use toolkit_gts::local::gts_instance;
 use usage_collector_sdk::{USAGE_RECORD_RESOURCE, USAGE_TYPE_RESOURCE};
 
 use crate::domain::authz::{usage_record, usage_type};
@@ -174,5 +177,20 @@ mod tests {
             );
         }
         assert_eq!(actual.len(), EXPECTED_PERMISSION_IDS.len());
+    }
+
+    /// The gear publishes this crate's collector (`gts_publication(...)`):
+    /// every permission has to be in it, and nothing else.
+    #[test]
+    fn the_crate_collector_holds_exactly_the_catalogue() {
+        let declared: std::collections::BTreeSet<String> = crate::gts_declarations()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let expected: std::collections::BTreeSet<String> = EXPECTED_PERMISSION_IDS
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        assert_eq!(declared, expected);
     }
 }

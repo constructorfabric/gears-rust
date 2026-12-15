@@ -28,9 +28,6 @@ use toolkit::{Gear, GearCtx};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
 use tower::ServiceExt;
-use types_registry_sdk::{
-    GtsInstance, GtsTypeSchema, InstanceQuery, RegisterResult, TypeSchemaQuery, TypesRegistryClient,
-};
 use uuid::Uuid;
 
 /// A permitting PDP whose compiled scope is the one tenant. Both gears authorize through it.
@@ -57,6 +54,14 @@ impl AuthZResolverApi for FlatIn {
             },
         })
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// No usage type is known: the flow sells a recurring SKU.
@@ -75,78 +80,6 @@ impl UsageTypeCatalog for NoUsageTypes {
         _cursor: Option<&str>,
     ) -> Result<UsageTypePage, CanonicalError> {
         Ok(UsageTypePage::default())
-    }
-}
-
-/// The `TypesRegistryClient` Products' init registers its authz labels with.
-struct Accepting;
-#[async_trait]
-impl TypesRegistryClient for Accepting {
-    async fn register(&self, _entities: Vec<Value>) -> Result<Vec<RegisterResult>, CanonicalError> {
-        Ok(Vec::new())
-    }
-    async fn register_type_schemas(
-        &self,
-        _type_schemas: Vec<Value>,
-    ) -> Result<Vec<RegisterResult>, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_type_schema(&self, _type_id: &str) -> Result<GtsTypeSchema, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_type_schema_by_uuid(
-        &self,
-        _type_uuid: Uuid,
-    ) -> Result<GtsTypeSchema, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_type_schemas(
-        &self,
-        _type_ids: Vec<String>,
-    ) -> std::collections::HashMap<String, Result<GtsTypeSchema, CanonicalError>> {
-        std::collections::HashMap::new()
-    }
-    async fn get_type_schemas_by_uuid(
-        &self,
-        _type_uuids: Vec<Uuid>,
-    ) -> std::collections::HashMap<Uuid, Result<GtsTypeSchema, CanonicalError>> {
-        std::collections::HashMap::new()
-    }
-    async fn list_type_schemas(
-        &self,
-        _query: TypeSchemaQuery,
-    ) -> Result<Vec<GtsTypeSchema>, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn register_instances(
-        &self,
-        _instances: Vec<Value>,
-    ) -> Result<Vec<RegisterResult>, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_instance(&self, _id: &str) -> Result<GtsInstance, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_instance_by_uuid(&self, _uuid: Uuid) -> Result<GtsInstance, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_instances(
-        &self,
-        _ids: Vec<String>,
-    ) -> std::collections::HashMap<String, Result<GtsInstance, CanonicalError>> {
-        std::collections::HashMap::new()
-    }
-    async fn get_instances_by_uuid(
-        &self,
-        _uuids: Vec<Uuid>,
-    ) -> std::collections::HashMap<Uuid, Result<GtsInstance, CanonicalError>> {
-        std::collections::HashMap::new()
-    }
-    async fn list_instances(
-        &self,
-        _query: InstanceQuery,
-    ) -> Result<Vec<GtsInstance>, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
     }
 }
 
@@ -207,7 +140,6 @@ impl Deployment {
         let products_db = database(&products_dir, gear.migrations()).await;
         let hub = Arc::new(toolkit::ClientHub::new());
         hub.register::<dyn AuthZResolverApi>(Arc::new(FlatIn { tenant }));
-        hub.register::<dyn TypesRegistryClient>(Arc::new(Accepting));
         hub.register::<dyn UsageTypeCatalog>(Arc::new(NoUsageTypes));
         let ctx = GearCtx::new(
             "bss-products",
@@ -216,7 +148,13 @@ impl Deployment {
             hub.clone(),
             tokio_util::sync::CancellationToken::new(),
         )
-        .with_db(toolkit_db::DBProvider::new(products_db));
+        .with_db(toolkit_db::DBProvider::new(products_db))
+        // The manifest the runtime would have published, and admitted, before `init`.
+        .with_gts_publication_manifest_for_test(Arc::new(
+            toolkit::gts_publication::GtsPublicationCapability::descriptor(&gear)
+                .build_gts_manifest(&NoConfig)
+                .unwrap(),
+        ));
         gear.init(&ctx).await.unwrap();
         let products = gear
             .register_rest(&ctx, Router::new(), &OpenApiRegistryImpl::new())
@@ -368,7 +306,7 @@ async fn an_archived_book_releases_its_sku_which_then_retires_and_archives() {
         .products(
             Method::POST,
             "/skus",
-            Some(json!({"code": "SEAT", "name": "Seat", "type": "recurring"})),
+            Some(json!({"code": "SEAT", "name": "Seat", "type": "recurring", "unit": "seat"})),
             None,
         )
         .await;

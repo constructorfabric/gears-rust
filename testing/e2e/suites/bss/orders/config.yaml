@@ -429,7 +429,10 @@ gears:
         # the event's tenant (the seller: every seeded row is the seller's), and the property-less
         # `event_type` check in `unconditional_grants` below (the concrete event GTS resource,
         # `gts.cf.core.events.event.v1~cf.bss.<gear>.*`, #5383). Without them each publish is denied
-        # and retried in the server log; no Orders assertion depends on them.
+        # and retried in the server log; no Orders assertion depends on them. Producer registration
+        # is checked against the producer's own tenant, here the nil tenant, which this policy (like
+        # the static plugin) refuses, so these producers do not register in this suite either; the
+        # nil-tenant producers are #5955 and #5956.
         - id: "e2e-pricing-producer-seller-produce"
           subject: { id: "00000000-0000-0f01-0000-627373722d70", tenant_id: "00000000-0000-0000-0000-000000000000" }
           resource_type: "gts.cf.core.events.request.v1~"

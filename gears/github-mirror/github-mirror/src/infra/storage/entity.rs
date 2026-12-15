@@ -340,6 +340,7 @@ pub mod commits {
         pub committed_at: Option<String>,
         pub additions: i64,
         pub deletions: i64,
+        pub html_url: Option<String>,
         /// When a sync last wrote this row. Doubles as the
         /// deletion-reconciliation watermark; `None` on rows from before
         /// the column existed.
@@ -860,6 +861,14 @@ pub mod repo_sync_status {
         pub last_session_id: Option<Uuid>,
         /// RFC3339 time of the last run that completed.
         pub last_synced_at: Option<String>,
+        /// Credential-store key of the credential that last read the
+        /// repository, in this row's tenant; `NULL` when no credential read it.
+        pub credential_key: Option<String>,
+        /// The candidate: credential-store key a sync named, written when it
+        /// is accepted and cleared once Discovery binds it, so a resume
+        /// finds it before Discovery has bound it (gears-rust#6210).
+        pub credential_key_pending: Option<String>,
+        pub scope_json: Option<String>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -936,6 +945,8 @@ pub mod active_syncs {
         pub owner_id: Uuid,
         pub scope_json: String,
         pub since: Option<String>,
+        /// Credential-store key the run reads with; `NULL` for no token.
+        pub credential_key: Option<String>,
         pub updated_at: String,
     }
 
@@ -1266,6 +1277,62 @@ pub mod deployments {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+pub mod artifacts {
+    use super::{DeriveEntityModel, DerivePrimaryKey, DeriveRelation, EnumIter, Scopable, Uuid};
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Scopable)]
+    #[sea_orm(table_name = "gm_artifacts")]
+    #[secure(tenant_col = "tenant_id", resource_col = "id", no_owner, no_type)]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub tenant_id: Uuid,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: i64,
+        pub repo_id: i64,
+        pub name: String,
+        pub size_in_bytes: i64,
+        pub expired: bool,
+        pub workflow_run_id: Option<i64>,
+        pub head_branch: Option<String>,
+        pub head_sha: Option<String>,
+        pub created_at: Option<String>,
+        pub updated_at: Option<String>,
+        pub expires_at: Option<String>,
+        pub extracted_at: Option<DateTimeUtc>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub mod workflows {
+    use super::{DeriveEntityModel, DerivePrimaryKey, DeriveRelation, EnumIter, Scopable, Uuid};
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Scopable)]
+    #[sea_orm(table_name = "gm_workflows")]
+    #[secure(tenant_col = "tenant_id", resource_col = "id", no_owner, no_type)]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub tenant_id: Uuid,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: i64,
+        pub repo_id: i64,
+        pub name: String,
+        pub path: String,
+        pub state: String,
+        pub extracted_at: Option<DateTimeUtc>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 pub mod pull_request_commits {
     use super::{DeriveEntityModel, DerivePrimaryKey, DeriveRelation, EnumIter, Scopable, Uuid};
     use sea_orm::entity::prelude::*;
@@ -1294,6 +1361,7 @@ pub mod pull_request_commits {
         /// GitHub's own stamps, kept verbatim (see the module doc).
         pub authored_at: Option<String>,
         pub committed_at: Option<String>,
+        pub html_url: Option<String>,
         /// When a sync last wrote this row. Doubles as the
         /// deletion-reconciliation watermark; `None` on rows from before
         /// the column existed.

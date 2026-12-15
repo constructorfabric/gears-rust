@@ -43,7 +43,7 @@ The architecture makes the insecure path harder than the secure one. Gear develo
 
 1. **Static checks** — Custom lints and CI workflows catch violations at build time (e.g. domain layer importing infra, raw SQL outside migrations).
 2. **Authentication** — API Gateway validates tokens and injects `SecurityContext` into every request. Gears never parse tokens.
-3. **Authorization** — Handlers call `PolicyEnforcer`, which queries the PDP plugin. The PDP returns a decision plus row-level constraints, compiled into an `AccessScope`.
+3. **Authorization** — Domain services call `PolicyEnforcer`, which queries the PDP plugin. The PDP returns a decision plus row-level constraints, compiled into an `AccessScope`.
 4. **Database scoping** — Gears access the database through `SecureConn`, which applies `AccessScope` as automatic WHERE clauses to implement tenant-level isolation and ABAC. Raw connections are not exposed.
 5. **Credentials storage** — vendors can use the `credstore` gear to manage secrets.
 6. **Outbound traffic** — External HTTP goes through `oagw`, which centralizes credential injection and egress policy.
@@ -65,8 +65,15 @@ This is a shift-left quality mechanism: the repository pushes correctness, consi
 Constructor Fabric Gears organizes its codebase into three tiers:
 
 - **Toolkit** (`libs/`) — a set of libraries providing the low-level substrate: API middleware, DB access, error definitions, transport abstractions, security primitives, observability, macros, and shared utilities.
-- **System gears** (`gears/system/`) — Pre-built system gears that form the control plane: inbound/outbound API gateway, authn/authz resolvers, tenant resolver, resource groups, type registry, node registry, usage collection, and related cross-cutting services.
+- **Core gears** (`gears/system/`) — Pre-built core gears that form the control plane: inbound/outbound API gateway, authn/authz resolvers, tenant resolver, resource groups, type registry, node registry, usage collection, and related cross-cutting services.
 - **Service gears** (`gears/`) — Ready-to-use and vendor-developed business gears built on top of the platform: serverless runtime, GenAI subsystems, event system, chat engine, file parser, and domain-specific services.
+
+**Core gears** means all gears under `gears/system/`, including their plugins. The directory
+may be renamed to `gears/core/` in the future. The **system gear group** contains gears with
+the runtime `system` capability: currently Types Registry, Service Discovery, Cluster and gRPC Hub. The other core
+gears, including the API Gateway, resolvers and plugins, belong to the application gear group.
+See [the system capability](toolkit_unified_system/08_lifecycle_stateful_tasks.md#the-system-capability)
+for its startup guarantees and restrictions.
 
 See: [GEARS.md](GEARS.md)
 
@@ -90,7 +97,7 @@ Constructor Fabric Gears composes systems by declaration and discovery rather th
 
 Gears do not invent their own startup and shutdown semantics. The platform defines an explicit lifecycle with ordered phases, barrier points, and dependency-aware teardown, and gears integrate into that lifecycle through capabilities.
 
-**How.** `HostRuntime` runs a shared sequence of phases including `pre_init`, DB migration, `init`, `post_init`, REST wiring, gRPC wiring, start/stop, and OoP orchestration. System gears run first where required, `post_init` is a barrier phase that begins only after all `init` hooks complete, and shutdown runs in reverse dependency order with a platform deadline for graceful stop. Cancellation tokens propagate through the runtime so background work cooperates with shutdown rather than outliving the host.
+**How.** `HostRuntime` runs a shared sequence of phases including `pre_init`, DB migration, `init`, `post_init`, REST wiring, gRPC wiring, start/stop, and OoP orchestration. The few platform gears with the `system` capability form the system gear group, which completes its startup before the application gear group is prepared; within each group `post_init` is a barrier phase that begins only after all of the group's `init` hooks complete, and shutdown runs in reverse dependency order (the application gear group first) with a platform deadline for graceful stop. Cancellation tokens propagate through the runtime so background work cooperates with shutdown rather than outliving the host.
 
 **Why.** This gives all gears one predictable operational model. Contributors can rely on stable ordering guarantees, shared cancellation semantics, and consistent startup/shutdown behavior instead of encoding lifecycle assumptions ad hoc in each gear.
 
@@ -253,13 +260,13 @@ The repository maps directly to the three-tier gear hierarchy described in §3.2
   - Libraries providing the low-level substrate: API middleware, DB access, error definitions, transport abstractions, security primitives, observability, macros, and shared utilities.
   - This layer defines the engineering rules and runtime substrate that higher tiers reuse.
 
-- **`gears/system/` — System gears**
-  - Control-plane and cross-cutting system gears: API ingress, gear orchestration, authn/authz, tenancy, resource groups, types registry, nodes registry, outbound API gateway, and related services.
+- **`gears/system/` — Core gears**
+  - Control-plane and cross-cutting core gears: API ingress, gear orchestration, authn/authz, tenancy, resource groups, types registry, nodes registry, outbound API gateway, and related services.
   - These gears carry much of the architectural weight of the repository because they establish the runtime model and platform guarantees.
 
 - **`gears/` — Service gears**
   - Outside `gears/system/`, the broader `gears/` tree contains business and domain gears that deliver product functionality: serverless runtime, GenAI subsystems, event system, chat engine, file parser, and more (see [GEARS.md ](GEARS.md ) for the full inventory and roadmap).
-  - All service gears follow the same ToolKit patterns, SDK conventions, and security model established by the toolkit and system gear tiers.
+  - All service gears follow the same ToolKit patterns, SDK conventions, and security model established by the toolkit and core gear tiers.
 
 Additional assembly lives in `apps/`, where executable applications compose gears into examples of runnable systems.
 
@@ -327,8 +334,9 @@ sequenceDiagram
     GW->>Lic: Validate license feature for route
     Lic-->>GW: Allowed / Denied
     GW->>Mod: Handler(SecurityContext)
-    Mod->>AuthZ: PolicyEnforcer → AccessScope
-    AuthZ-->>Mod: AccessScope + row-level constraints
+    Mod->>AuthZ: PolicyEnforcer → EvaluationRequest
+    AuthZ-->>Mod: decision + row-level constraints
+    Mod->>Mod: PolicyEnforcer compiles constraints → AccessScope
     Mod->>DB: Entity::find().secure().scope_with(&scope)
     DB-->>Mod: Scoped query results
     Mod-->>GW: Response
@@ -431,11 +439,11 @@ See more in: [arch/authorization/TENANT_MODEL.md](arch/authorization/TENANT_MODE
 
 ### 10.3 Authorization and Role Model
 
-Constructor Fabric Gears uses a PEP → PDP → `AccessScope` pipeline for authorization. Domain services act as the PEP: they receive `SecurityContext`, build an `AccessRequest`, and call `PolicyEnforcer`, which delegates to the AuthZ resolver client. The PDP returns a decision plus constraints, and those constraints are compiled into an `AccessScope` that the secure DB layer applies as scoped query conditions. In practice, this means gear business logic does not embed policy engines or hard-code role semantics; it consumes platform authorization results expressed as tenant, resource, owner, and type filters.
+Constructor Fabric Gears uses a PEP → PDP → `AccessScope` pipeline for authorization. Domain services act as the PEP: they receive `SecurityContext`, build an `AccessRequest`, and call `PolicyEnforcer`, which delegates to the AuthZ resolver client. The PDP returns a decision plus constraints, and those constraints are compiled into an `AccessScope` that the secure DB layer applies as scoped query conditions. In practice, this means gear business logic does not embed policy engines or hard-code role semantics; it consumes platform authorization results expressed as row-level filters over resource properties (such as tenant, resource, and owner).
 
 - [x] `gears/system/authz-resolver/` provides a PDP client abstraction via `authz-resolver-sdk`.
-- [x] `PolicyEnforcer` wraps `AuthZResolverApi`; domain services call `policy_enforcer.access_scope_with(ctx, resource_type, action, resource_id, properties)`.
-- [x] `AccessScope` carries four constraint dimensions: tenant, resource, owner, and type.
+- [x] `PolicyEnforcer` wraps `AuthZResolverApi`; domain services call `policy_enforcer.access_scope_with(ctx, resource_type, action, resource_id, &access_request)`.
+- [x] `AccessScope` is an OR of constraints, each an AND of filters over resource properties (e.g. `owner_tenant_id`, `id`, `owner_id`, or custom `pep_prop` properties); the `type` dimension has no property name, so no scope can address it.
 - [x] `ScopableEntity` requires each DB entity to declare which column maps to each scope dimension.
 - [x] `pep_properties` defines `OWNER_TENANT_ID` and `RESOURCE_ID`, and these properties are used in current gears.
 - [x] `authz-resolver` plugs in via `ClientHub`; the platform does not hard-code a specific PDP.
@@ -443,7 +451,7 @@ Constructor Fabric Gears uses a PEP → PDP → `AccessScope` pipeline for autho
 - [ ] A default `authz-resolver` implementation with a built-in role model.
 - [ ] Custom role definition by tenant admins.
 - [ ] Documentation for attaching existing policy managers to Constructor Fabric Gears.
-- [ ] Documentation of which resource types and actions each system gear exposes.
+- [ ] Documentation of which resource types and actions each core gear exposes.
 - [ ] A platform-level role catalog with roles available out of the box.
 
 Example PEP call pattern from `gears/simple-user-settings/simple-user-settings/src/domain/service.rs`:

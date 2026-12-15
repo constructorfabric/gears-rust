@@ -25,19 +25,20 @@ use event_broker::EventBrokerConfig;
 use event_broker::domain::specification::{ProvisioningLimits, SpecificationManager, TopicState};
 use event_broker::infra::specification::{TypesRegistrySpecificationManager, bulk_load};
 use event_broker::test_support::module_boot::migrated_gear_db;
+use event_broker::test_support::type_registry::registry_holding;
 use event_broker::test_support::{EventBrokerHarness, SingleBackendResolver, StaticTypesRegistry};
 use event_broker_sdk::backend::{
     AppendRequest, Appended, Backend, BackendError, Dedup, LogClaim, Provisioning, Replacing,
     Retention, TopicPartition, TopicSpec, Wait, Watch,
 };
-use event_broker_sdk::{Event, PartitionRange, Position, Sequence, TopicSegment};
+use event_broker_sdk::models::Event;
+use event_broker_sdk::{PartitionRange, Position, Sequence, TopicSegment};
 use serde_json::json;
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use toolkit_db::{DBProvider, DbError};
 use toolkit_gts::GtsInstanceId;
-use types_registry_sdk::TypesRegistryClient;
-use types_registry_sdk::testing::{MockTypesRegistryClient, make_test_instance};
+use types_registry_sdk::PlatformTypesRegistryApi;
 
 use support::matrix::{Engine, Matrix};
 
@@ -293,11 +294,9 @@ async fn load(db: &Arc<DBProvider<DbError>>, settings: serde_json::Value) {
         "topics": { "gts.cf.core.events.topic.v1~": settings },
     }))
     .expect("the test configuration deserializes");
-    let client: Arc<dyn TypesRegistryClient> = Arc::new(
-        MockTypesRegistryClient::new().with_instances([make_test_instance(
-            TOPIC,
-            json!({ "id": TOPIC, "description": "a topic to provision" }),
-        )]),
+    let client: Arc<dyn PlatformTypesRegistryApi> = registry_holding(
+        &[json!({ "id": TOPIC, "description": "a topic to provision" })],
+        &[],
     );
     bulk_load(&client, db, &config).await.expect("bulk_load");
 }
@@ -316,10 +315,11 @@ async fn a_lost_retention_record_is_provisioned_again_when_its_call_was_applied_
         return;
     };
     let gear_db = matrix.gear_db();
-    let (one_db, two_db) = (
-        Arc::new(migrated_gear_db(&gear_db).await),
-        Arc::new(migrated_gear_db(&gear_db).await),
+    let (one_migrated, two_migrated) = (
+        migrated_gear_db(&gear_db).await,
+        migrated_gear_db(&gear_db).await,
     );
+    let (one_db, two_db) = (Arc::clone(one_migrated.db()), Arc::clone(two_migrated.db()));
     load(
         &one_db,
         json!({ "partitions": 4, "retention": { "duration": "1d" } }),
@@ -383,10 +383,16 @@ async fn a_lost_retention_record_is_provisioned_again_when_its_call_was_applied_
     let &[(_, LogClaim { new: log, .. }), ..] = calls.as_slice() else {
         panic!("expected provision calls: {calls:?}")
     };
+    let topic = one
+        .get_topic(&GtsInstanceId::try_new(TOPIC).unwrap())
+        .await
+        .expect("the topic reads")
+        .expect("the topic is loaded");
     let call = |hours: u64, replacing: Replacing| {
         (
             TopicSpec {
                 topic: GtsInstanceId::try_new(TOPIC).unwrap(),
+                uuid: topic.uuid,
                 partitions: 4,
                 retention: Retention {
                     max_age: Some(Duration::from_hours(hours)),
@@ -410,7 +416,7 @@ async fn a_lost_retention_record_is_provisioned_again_when_its_call_was_applied_
         ]
     );
     assert_eq!(
-        one.topic_state(&GtsInstanceId::try_new(TOPIC).unwrap())
+        one.topic_state(&topic)
             .await
             .expect("the topic binding reads"),
         Some(TopicState::Provisioned { log, partitions: 4 })

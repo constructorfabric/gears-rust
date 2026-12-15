@@ -6,14 +6,14 @@
 //! DESIGN leaves the mechanism to the plugin. This one never lets a transaction
 //! queue behind another:
 //!
-//! - Every row lock the budgeted primitives take — debit, credit, rollback and
-//!   the three lease operations — is `FOR UPDATE ... NOWAIT`
+//! - Every row lock the budgeted primitives take — debit, credit, return,
+//!   rollback and the three lease operations — is `FOR UPDATE ... NOWAIT`
 //!   ([`RowWait::Nowait`](super::repo::RowWait)). A held row is refused at
 //!   once with `PostgreSQL`'s `lock_not_available` (SQLSTATE `55P03`).
 //! - [`with_budget`] then rolls the whole transaction back, sleeps for the
 //!   shorter of its backoff and what remains of the budget, and runs it again,
 //!   until it succeeds or the budget is spent. No attempt starts once the
-//!   deadline has passed, so at the 0 ms platform default there is no retry:
+//!   deadline has passed, so with a 0 ms budget there is no retry:
 //!   the first refusal is the answer.
 //!
 //! The budget is a deadline, so it bounds the operation's total wait across
@@ -44,17 +44,22 @@
 //! transaction or be lost apart from it. A second writer of the scope is
 //! refused and retries under its budget; once it gets in, the winner's record
 //! is committed, so its `replay_of` answers and its delete and insert meet no
-//! open transaction. A rollback locks two stripes, its own scope's and the
-//! original's, deduplicated and in ascending order. The retention sweeper
-//! takes a stripe the same way but `SKIP LOCKED`, and deletes only a record
-//! still expired, so it neither waits on a writer nor removes a replacement.
+//! open transaction, with one exception: a return whose key still names a
+//! charge the retention sweeper is deleting waits for that delete, which
+//! removes the key's return record by cascade. A return locks two stripes, its charge's and its return
+//! key's, deduplicated and in ascending order. The retention sweeper takes the
+//! stripes of a whole batch in one statement but `SKIP LOCKED`, and deletes
+//! only the records still expired, or the charges still
+//! deleted, whose stripes it took, so it neither waits on a writer nor removes
+//! a replacement.
 //!
 //! **Unrelated scopes can share a stripe.** They then serialize like two
-//! writers of one scope: at the 0 ms default the second is refused with
+//! writers of one scope: with a 0 ms budget the second is refused with
 //! `LEASE_CONTENTION_TIMEOUT` although nothing it touches is contended, and
 //! with a positive budget it waits for the first. With 65 536 stripes the
 //! chance is about one in 65 536 per pair of concurrent writers. A retention
-//! pass holding a stripe for its one delete has the same effect.
+//! pass holding the stripes of its batch for its delete has the same
+//! effect on the writers that share them.
 //!
 //! A period row's first insert needs no such lock: the Quota row lock already
 //! serializes its writers. The capacity row is created with its first Quota
@@ -70,7 +75,8 @@ use quota_enforcement_sdk::{BatchTimer, IdempotencyScope, StorageError};
 use sea_orm::{DbErr, RuntimeErr};
 use toolkit_db::secure::{DBRunner, ScopeError};
 
-use super::consumption_store::{SqlConsumptionStore, TxError};
+use super::config_cache::ConfigSnapshot;
+use super::consumption_store::TxError;
 
 /// `PostgreSQL`'s `lock_not_available`: what a `NOWAIT` read on a held row gets.
 const LOCK_NOT_AVAILABLE: &str = "55P03";
@@ -101,14 +107,12 @@ impl ContentionBudget {
         }
     }
 
-    /// The budget with the earlier deadline: a primitive spanning several
-    /// metrics waits no longer than the strictest of them allows.
-    pub(super) fn stricter(self, other: Self) -> Self {
-        if other.deadline < self.deadline {
-            other
-        } else {
-            self
-        }
+    /// The strictest budget of `metrics` in `config`, else the `*` default, starting now.
+    pub(super) fn of<'a>(
+        config: &ConfigSnapshot,
+        metrics: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        Self::starting_now(config.strictest_contention_timeout(metrics))
     }
 
     fn remaining(self) -> Duration {
@@ -130,6 +134,36 @@ impl ContentionBudget {
     }
 }
 
+/// A transaction error the stripe lock and the retry loop can work with.
+///
+/// Each store keeps its own transaction error; implementing this for it lets
+/// the store take a stripe and retry a refused lock without converting into
+/// another store's error type.
+pub(super) trait ContentionError: From<ScopeError> {
+    /// Whether this is a `NOWAIT` read that met a held row.
+    fn is_lock_not_available(&self) -> bool;
+    /// The contention budget ran out on refused locks.
+    fn contention_timeout() -> Self;
+    /// A stripe the migration did not create.
+    fn missing_stripe(stripe: i32) -> Self;
+}
+
+impl ContentionError for TxError {
+    fn is_lock_not_available(&self) -> bool {
+        is_lock_not_available(self)
+    }
+
+    fn contention_timeout() -> Self {
+        Self::Storage(StorageError::LeaseContentionTimeout)
+    }
+
+    fn missing_stripe(stripe: i32) -> Self {
+        Self::Storage(StorageError::Internal(format!(
+            "idempotency stripe {stripe} is missing"
+        )))
+    }
+}
+
 /// Run `attempt` — one whole transaction — until it no longer meets a held row
 /// or the budget is spent.
 ///
@@ -138,17 +172,30 @@ impl ContentionBudget {
 ///
 /// # Errors
 ///
-/// `LeaseContentionTimeout` once the budget is spent on refused locks, and any
+/// The contention timeout once the budget is spent on refused locks, and any
 /// other error of `attempt` unchanged.
-pub(super) async fn with_budget<T, F, Fut>(
+pub(super) async fn with_budget<T, E, F, Fut>(
     budget: ContentionBudget,
-    attempt: F,
-) -> Result<T, TxError>
+    mut attempt: F,
+) -> Result<T, E>
 where
+    E: ContentionError,
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T, TxError>>,
+    Fut: Future<Output = Result<T, E>>,
 {
-    with_budget_within(budget, None, attempt).await
+    let mut backoff = FIRST_BACKOFF;
+    loop {
+        match attempt().await {
+            // The transaction has already rolled back, so the pause holds no
+            // row lock of ours.
+            Err(error) if error.is_lock_not_available() => {
+                if !budget.pause(&mut backoff, None).await {
+                    return Err(E::contention_timeout());
+                }
+            }
+            other => return other,
+        }
+    }
 }
 
 /// [`with_budget`] that also answers to a batch timer. Once an attempt has
@@ -191,11 +238,16 @@ where
 }
 
 /// Whether `error` is a `NOWAIT` read that met a held row.
+pub(super) fn is_lock_not_available(error: &TxError) -> bool {
+    matches!(error, TxError::Scope(scope) if scope_lock_not_available(scope))
+}
+
+/// Whether a scoped query met a held row under `NOWAIT`.
 ///
 /// The driver's SQLSTATE first, then the message for an error that was
 /// re-wrapped on the way here and lost its typed shape.
-pub(super) fn is_lock_not_available(error: &TxError) -> bool {
-    let TxError::Scope(ScopeError::Db(db_error)) = error else {
+pub(super) fn scope_lock_not_available(error: &ScopeError) -> bool {
+    let ScopeError::Db(db_error) = error else {
         return false;
     };
     if let DbErr::Exec(RuntimeErr::SqlxError(driver)) | DbErr::Query(RuntimeErr::SqlxError(driver)) =
@@ -208,18 +260,18 @@ pub(super) fn is_lock_not_available(error: &TxError) -> bool {
     db_error.to_string().contains("could not obtain lock on")
 }
 
-/// Lock the stripes of `scopes` (rank 2): deduplicated, in ascending order,
-/// each `NOWAIT`, so a held one fails the transaction with
+/// Lock the stripes of `scopes` (rank 2): deduplicated, in ascending order, in
+/// one `NOWAIT` statement, so a held one fails the transaction with
 /// `lock_not_available` for [`with_budget`] to retry.
 ///
 /// # Errors
 ///
 /// The refused lock or any other database error; `Internal` for a stripe the
 /// migration did not create.
-pub(super) async fn lock_scopes(
+pub(super) async fn lock_scopes<E: ContentionError>(
     tx: &impl DBRunner,
     scopes: &[&IdempotencyScope],
-) -> Result<(), TxError> {
+) -> Result<(), E> {
     let mut stripes: Vec<i32> = scopes
         .iter()
         .map(|of| {
@@ -228,39 +280,10 @@ pub(super) async fn lock_scopes(
         .collect();
     stripes.sort_unstable();
     stripes.dedup();
-    for stripe in stripes {
-        if !super::repo::idempotency_repo::lock_stripe(tx, stripe).await? {
-            return Err(TxError::Storage(StorageError::Internal(format!(
-                "idempotency stripe {stripe} is missing"
-            ))));
-        }
-    }
-    Ok(())
-}
-
-impl SqlConsumptionStore {
-    /// The contention budget configured for `metric` — its own row, else the
-    /// platform default — starting now. `None` reads the platform default,
-    /// for a primitive that cannot learn its metric before it locks.
-    pub(super) async fn contention_budget(
-        &self,
-        metric: Option<&str>,
-    ) -> Result<ContentionBudget, StorageError> {
-        let conn = self.db.conn().map_err(|error| {
-            super::consumption_store::unavailable("read contention timeout", "config", &error)
-        })?;
-        let configured = super::repo::config_repo::read_contention_timeout(
-            &conn,
-            metric.unwrap_or(crate::infra::storage::entity::DEFAULT_KEY),
-        )
-        .await
-        .map_err(|error| {
-            super::consumption_store::unavailable("read contention timeout", "config", &error)
-        })?;
-        let millis = u64::try_from(configured.unwrap_or(0)).unwrap_or(0);
-        Ok(ContentionBudget::starting_now(Duration::from_millis(
-            millis,
-        )))
+    let locked = super::repo::idempotency_repo::lock_stripes(tx, &stripes).await?;
+    match stripes.iter().find(|stripe| !locked.contains(stripe)) {
+        Some(missing) => Err(E::missing_stripe(*missing)),
+        None => Ok(()),
     }
 }
 

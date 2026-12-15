@@ -1,30 +1,11 @@
-"""E2E fixtures for the event-broker gear (design.md D8, task group 11).
-
-event-broker has its OWN standalone binary (`cf-gears-event-broker-server`),
-not a feature flag on `cf-gears-example-server` - gated on `E2E_BINARY`
-exactly like mini-chat/usage-collector, so running the shared `make
-e2e-local` suite never boots a second server for routes it doesn't serve.
-
-Run it with: make e2e-event-broker
-
-`types-registry`'s config-seeded `entities:` are committed to queryable
-storage once, at boot (`post_init`), with no live-refresh path (see
-`config/event-broker-standalone.yaml`'s own header comment) - registering a
-NEW topic at runtime via `POST /types-registry/v1/entities` would NOT become
-visible to event-broker's own specification cache without a full restart.
-So every test that shares the session-scoped `test_env` server gets its own
-PRE-PROVISIONED topic baked into the config at session-setup time (below),
-rather than registering one for itself at test time - there is no other way
-to get per-test topic isolation against a server that boots once for the
-whole session.
-"""
+"""Event Broker fixtures for the worker and its separate Flight Control host."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import os
-import tempfile
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -33,16 +14,20 @@ from pathlib import Path
 import httpx
 import pytest
 
-from lib.orchestrator import GearTestEnv
 from lib.sidecars import KafkaSidecar, MariaDbSidecar, MySqlSidecar, PostgresSidecar
+
+from .topology import (
+    OWNER_SUBJECT,
+    OWNER_TENANT,
+    OWNER_TOKEN,
+    FlightControlBrokerEnv,
+    own_sidecars,
+    replace_once,
+)
 
 # ── Constants ─────────────────────────────────────────────────────────────
 
 HERE = Path(__file__).resolve().parent
-PROJECT_ROOT = Path(__file__).resolve().parents[4]
-CONFIG = PROJECT_ROOT / "config" / "event-broker-standalone.yaml"
-
-SERVER_PORT = 8089
 API_BASE = "/event-broker/v1"
 REQUEST_TIMEOUT = 5.0
 
@@ -56,6 +41,8 @@ TRACE_ID = "0af7651916cd43dd8448eb211c80319c"
 TRACEPARENT = f"00-{TRACE_ID}-b7ad6b7169203331-01"
 
 SUBJECT_TYPE = "gts.cf.e2e.event_broker.subject.v1~"
+# A second subject type, admitted only by the subject-selector topic's event type.
+SUBJECT_TYPE_OTHER = "gts.cf.e2e.event_broker.subject_other.v1~"
 
 # Active streaming topic: tests publish events here and verify delivery via
 # the SSE or multipart stream. Each test generates a unique tenant_id so
@@ -106,7 +93,7 @@ EVENT_TYPE_STRICT = "gts.cf.core.events.event.v1~cf.e2e.event_broker.strict.v1~"
 # "latest" is the last seeded event's sequence, which the fixture records.
 TOPIC_PREFILLED = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.prefilled.v1"
 EVENT_TYPE_PREFILLED = "gts.cf.core.events.event.v1~cf.e2e.event_broker.prefilled.v1~"
-PREFILLED_TENANT_ID = "e2e00000-0000-0000-0000-000000000000"
+PREFILLED_TENANT_ID = OWNER_TENANT
 PREFILLED_COUNT = 100
 # How long the prefill fixture waits for its batch to become durable.
 PREFILL_INGEST_TIMEOUT = 30.0
@@ -116,15 +103,26 @@ PREFILL_INGEST_TIMEOUT = 30.0
 # the session. RETENTION_SEGMENT_EVENTS old events fill exactly one storage
 # segment on the backends that expire whole segments (the backend block below
 # sets their segment size to it), so every backend removes exactly those.
+# Its age bound, TOPIC_RETENTION_AGE_S, is longer than the other age-bounded
+# topics' RETENTION_DURATION_S: its test reads one event after the old ones
+# aged out, and that read needs room before the event ages out too.
 TOPIC_RETENTION = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.retention.v1"
 EVENT_TYPE_RETENTION = "gts.cf.core.events.event.v1~cf.e2e.event_broker.retention.v1~"
 RETENTION_DURATION_S = 8
+TOPIC_RETENTION_AGE_S = 12
 RETENTION_SEGMENT_EVENTS = 1000
 
-# Drained topic: the same age bound as TOPIC_RETENTION, for the test that lets
-# every stored event age out and checks "latest" still names the last one.
+# Drained topic: RETENTION_DURATION_S, for the test that lets every stored
+# event age out and checks "latest" still names the last one.
 TOPIC_DRAIN = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.drain.v1"
 EVENT_TYPE_DRAIN = "gts.cf.core.events.event.v1~cf.e2e.event_broker.drain.v1~"
+
+# Slow-publish topic: RETENTION_DURATION_S, for the test that publishes one
+# batch for longer than that and reads it back whole. A topic of its own: a
+# stream seeked to "earliest" on a topic holding other tests' events is sent
+# `control:progress` frames for them.
+TOPIC_SLOW_PUBLISH = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.slow_publish.v1"
+EVENT_TYPE_SLOW_PUBLISH = "gts.cf.core.events.event.v1~cf.e2e.event_broker.slow_publish.v1~"
 
 # Byte-bounded topic: RETENTION_BYTES per partition and the default age, so
 # only the byte bound removes anything during the session.
@@ -141,12 +139,120 @@ EVENT_TYPE_PROGRESS = "gts.cf.core.events.event.v1~cf.e2e.event_broker.progress.
 PROGRESS_DRIFT_THRESHOLD = 500
 PROGRESS_MIN_INTERVAL_S = 1
 
-# Shared xfail marker for tests that require real auth enforcement.
-# The standalone config sets ``auth_disabled: true``; these tests document the
-# expected behaviour and will pass once a multi-tenant config is wired.
+# Keyed topic: its event type partitions on `/data/k`, a member a publisher sets,
+# so a test can send a partition key over the broker's 1024-byte cap.
+TOPIC_KEYED = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.keyed.v1"
+EVENT_TYPE_KEYED = "gts.cf.core.events.event.v1~cf.e2e.event_broker.keyed.v1~"
+KEYED_POINTER = "/data/k"
+
+# Subject-selector topic: one partition, and an event type admitting both
+# SUBJECT_TYPE and SUBJECT_TYPE_OTHER, so a test publishes one event of each in
+# order and checks that a subject-type selector delivers only its own.
+TOPIC_SUBJECT_SELECTOR = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.subject_selector.v1"
+EVENT_TYPE_SUBJECT_SELECTOR = "gts.cf.core.events.event.v1~cf.e2e.event_broker.subject_selector.v1~"
+
+# Selector-matching topics (`test_selector_matching.py`): one partition each, and
+# one per type family, so a test publishes excluded events and then an admitted
+# sentinel on the same partition, and no family sees another's types.
+#
+# Exact selector: a type and a sibling of it.
+TOPIC_SEL_EXACT = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.sel_exact.v1"
+EVENT_TYPE_SEL_EXACT = "gts.cf.core.events.event.v1~cf.e2e.event_broker.sel_exact.v1~"
+EVENT_TYPE_SEL_EXACT_SIBLING = "gts.cf.core.events.event.v1~cf.e2e.event_broker.sel_exact_sibling.v1~"
+# A type family: a base, two types derived from it, one derived from the first of
+# those (two levels below the base), and a type of another family.
+TOPIC_SEL_FAMILY = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.sel_family.v1"
+EVENT_TYPE_SEL_BASE = "gts.cf.core.events.event.v1~cf.e2e.event_broker.sel_base.v1~"
+EVENT_TYPE_SEL_EXPRESS = EVENT_TYPE_SEL_BASE + "cf.e2e.event_broker.sel_express.v1~"
+EVENT_TYPE_SEL_RUSH = EVENT_TYPE_SEL_BASE + "cf.e2e.event_broker.sel_rush.v1~"
+EVENT_TYPE_SEL_PRIORITY = EVENT_TYPE_SEL_EXPRESS + "cf.e2e.event_broker.sel_priority.v1~"
+EVENT_TYPE_SEL_OTHER = "gts.cf.core.events.event.v1~cf.e2e.event_broker.sel_other.v1~"
+# Prefix wildcard: two types under the `cf.e2e.sel_prefix` namespace and an
+# outsider on the same topic. The suite's own namespace would cover the outsider
+# too, so the types under the prefix use a namespace of their own.
+TOPIC_SEL_PREFIX = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.sel_prefix.v1"
+EVENT_TYPE_SEL_PREFIX_PATTERN = "gts.cf.core.events.event.v1~cf.e2e.sel_prefix.*"
+EVENT_TYPE_SEL_PREFIX_CREATED = "gts.cf.core.events.event.v1~cf.e2e.sel_prefix.created.v1~"
+EVENT_TYPE_SEL_PREFIX_PLACED = "gts.cf.core.events.event.v1~cf.e2e.sel_prefix.placed.v1~"
+EVENT_TYPE_SEL_PREFIX_OUTSIDER = "gts.cf.core.events.event.v1~cf.e2e.event_broker.sel_prefix_outsider.v1~"
+# No match: a wildcard no type of the topic falls under, and a sentinel type a
+# second interest names.
+TOPIC_SEL_NOMATCH = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.sel_nomatch.v1"
+EVENT_TYPE_SEL_NOMATCH_PATTERN = "gts.cf.core.events.event.v1~cf.e2e.sel_nothing.*"
+EVENT_TYPE_SEL_NOMATCH = "gts.cf.core.events.event.v1~cf.e2e.event_broker.sel_nomatch.v1~"
+EVENT_TYPE_SEL_NOMATCH_SENTINEL = "gts.cf.core.events.event.v1~cf.e2e.event_broker.sel_nomatch_sentinel.v1~"
+# Late types: the base is seeded; the types derived from it are admitted by the
+# tests while the server runs, after their JOIN.
+TOPIC_SEL_LATE = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.sel_late.v1"
+EVENT_TYPE_SEL_LATE = "gts.cf.core.events.event.v1~cf.e2e.event_broker.sel_late.v1~"
+EVENT_TYPE_SEL_LATE_ALLOWED = EVENT_TYPE_SEL_LATE + "cf.e2e.event_broker.sel_late_allowed.v1~"
+EVENT_TYPE_SEL_LATE_DENIED = EVENT_TYPE_SEL_LATE + "cf.e2e.event_broker.sel_late_denied.v1~"
+# Subject-type selectors: an event type allowing a base subject type (and so its
+# derived subject types) and an outsider, and a sentinel type a second interest
+# names. One derived subject type sits under the `cf` vendor, the other under
+# another vendor; subject types need no registration, publish checks only the
+# allowed patterns.
+TOPIC_SEL_SUBJECT = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.sel_subject.v1"
+EVENT_TYPE_SEL_SUBJECT = "gts.cf.core.events.event.v1~cf.e2e.event_broker.sel_subject.v1~"
+EVENT_TYPE_SEL_SUBJECT_SENTINEL = "gts.cf.core.events.event.v1~cf.e2e.event_broker.sel_subject_sentinel.v1~"
+SUBJECT_TYPE_SEL_CUSTOMER = "gts.cf.e2e.event_broker.sel_customer.v1~"
+SUBJECT_TYPE_SEL_MEMBER = SUBJECT_TYPE_SEL_CUSTOMER + "cf.e2e.event_broker.sel_member.v1~"
+SUBJECT_TYPE_SEL_PARTNER = SUBJECT_TYPE_SEL_CUSTOMER + "fabrikam.e2e.event_broker.sel_member.v1~"
+SUBJECT_TYPE_SEL_CUSTOMER_PREFIX = SUBJECT_TYPE_SEL_CUSTOMER + "cf.*"
+SUBJECT_TYPE_SEL_SUPPLIER = "gts.cf.e2e.event_broker.sel_supplier.v1~"
+SUBJECT_TYPE_SEL_AUDITOR = "gts.cf.e2e.event_broker.sel_auditor.v1~"
+
+# Ownership-filter topics: one partition each, written only by their own test,
+# so a stream read from "earliest" holds exactly the events that test published.
+# TOPIC_OWNERSHIP carries events of the default tenant with and without an owner;
+# TOPIC_SUBTREE carries events of tenants other than the caller's.
+TOPIC_OWNERSHIP = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.ownership.v1"
+EVENT_TYPE_OWNERSHIP = "gts.cf.core.events.event.v1~cf.e2e.event_broker.ownership.v1~"
+TOPIC_SUBTREE = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.subtree.v1"
+EVENT_TYPE_SUBTREE = "gts.cf.core.events.event.v1~cf.e2e.event_broker.subtree.v1~"
+
+# Shared names for scenarios that reference the session actor's identity.
+DEFAULT_TENANT_ID = OWNER_TENANT
+DEFAULT_SUBJECT_ID = OWNER_SUBJECT
+
+# Shared markers for scenarios carried forward from the co-hosted fixture.
 XFAIL_AUTH_DISABLED = pytest.mark.xfail(
     reason="standalone config sets auth_disabled: true; tenant isolation is not enforced",
     strict=True,
+)
+
+# For tests whose scenario denies one event type to the caller: the suite's
+# policy allows every type, so the event is delivered and the test fails.
+XFAIL_NO_ACTION_AWARE_PDP = pytest.mark.xfail(
+    reason="the suite runs no action-aware PDP; denying one event type needs one",
+    strict=True,
+)
+
+# Flight Control maps these bearers through the shipped static AuthN plugin.
+# Principal A: a fixed non-nil subject in the shared e2e tenant.
+TOKEN_PRINCIPAL_A = OWNER_TOKEN
+# Principal B: a second fixed non-nil subject in the same tenant as A.
+TOKEN_PRINCIPAL_B = "eb-e2e-principal-b"
+TOKEN_BARRIER = "eb-e2e-barrier"
+# The nil-subject identity: subject id is the nil UUID, tenant the shared one.
+TOKEN_NIL_SUBJECT = "eb-e2e-nil-subject"
+# The nil-tenant identity: a fixed non-nil subject whose tenant id is the nil
+# UUID, which the shipped policies refuse.
+TOKEN_NIL_TENANT = "eb-e2e-nil-tenant"
+
+
+API_GATEWAY_AUTH_DISABLED = False
+
+# For tests that send a static token: under an auth-disabled config the gateway
+# ignores the token and injects its own default identity, so the test is a
+# strict xfail; under any other config it runs unmarked.
+XFAIL_UNLESS_STATIC_TOKENS = (
+    pytest.mark.xfail(
+        reason="config sets api-gateway auth_disabled: true; static tokens are not read",
+        strict=True,
+    )
+    if API_GATEWAY_AUTH_DISABLED
+    else (lambda test: test)
 )
 
 # Quotas and caps - rate limits, consumer-group capacity, interest counts - are
@@ -167,14 +273,26 @@ _TOPIC_PARTITIONS = {
     TOPIC_FRESH: 1,
     TOPIC_RETENTION: 1,
     TOPIC_DRAIN: 1,
+    TOPIC_SLOW_PUBLISH: 1,
     TOPIC_BYTES: 1,
     TOPIC_PROGRESS: 1,
+    TOPIC_KEYED: 1,
+    TOPIC_SUBJECT_SELECTOR: 1,
+    TOPIC_SEL_EXACT: 1,
+    TOPIC_SEL_FAMILY: 1,
+    TOPIC_SEL_PREFIX: 1,
+    TOPIC_SEL_NOMATCH: 1,
+    TOPIC_SEL_LATE: 1,
+    TOPIC_SEL_SUBJECT: 1,
+    TOPIC_OWNERSHIP: 1,
+    TOPIC_SUBTREE: 1,
 }
 
 # Topics bounded tighter than the default retention: their `retention` block.
 _TOPIC_RETENTION = {
-    TOPIC_RETENTION: {"duration": f"{RETENTION_DURATION_S}s"},
+    TOPIC_RETENTION: {"duration": f"{TOPIC_RETENTION_AGE_S}s"},
     TOPIC_DRAIN: {"duration": f"{RETENTION_DURATION_S}s"},
+    TOPIC_SLOW_PUBLISH: {"duration": f"{RETENTION_DURATION_S}s"},
     TOPIC_BYTES: {"size_bytes": RETENTION_BYTES},
 }
 
@@ -191,19 +309,62 @@ def group_seek_positions(entries) -> dict:
     return out
 
 
+def _await_log_line(env: FlightControlBrokerEnv, text: str) -> None:
+    deadline = time.monotonic() + 10
+    while True:
+        log = env.log()
+        if text in log:
+            return
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, f"{text!r} not in the worker log: {log[-2000:]}"
+        time.sleep(min(0.2, remaining))
+
+
 def _topic_instance(topic_id: str) -> dict:
     """A topic as `types-registry` holds it: an instance of the topic base."""
     return {"id": topic_id, "description": "a topic this E2E suite publishes to"}
 
 
-def _derived_event_type(type_id: str, topic_id: str) -> dict:
+def _derived_event_type(
+    type_id: str,
+    topic_id: str,
+    subject_types: list[str] | None = None,
+    parent: str = "gts.cf.core.events.event.v1~",
+) -> dict:
     """An event type as `types-registry` holds it: a derived *type schema*.
 
     Its traits are what govern the type - the topic its events land on, the
     subject types they may declare, and the member of an event that decides its
-    partition. `data` narrows to the base's own `["object", "null"]`: an empty
-    schema would be *wider* than the base, and registration refuses a derived
-    type that widens.
+    partition. `subject_types` lists the allowed subject types; `None` means
+    `[SUBJECT_TYPE]`. `data` narrows to the base's own `["object", "null"]`: an
+    empty schema would be *wider* than the base, and registration refuses a
+    derived type that widens. `parent` is the type it derives from, the event
+    base unless it sits deeper in a chain; its traits are set in full all the
+    same.
+    """
+    if subject_types is None:
+        subject_types = [SUBJECT_TYPE]
+    return {
+        "$id": f"gts://{type_id}",
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "x-gts-traits": {
+            "topic": topic_id,
+            "allowed_subject_types": subject_types,
+            "partition_key": "/subject_tenant",
+        },
+        "type": "object",
+        "allOf": [
+            {"$ref": f"gts://{parent}"},
+            {"type": "object", "properties": {"data": {"type": ["object", "null"]}}},
+        ],
+    }
+
+
+def _keyed_event_type(type_id: str, topic_id: str) -> dict:
+    """An event type partitioned on ``data.k`` (``KEYED_POINTER``).
+
+    Registration admits a pointer only to a member the schema declares, so its
+    ``data`` declares ``k`` as a string; that is narrower than the base.
     """
     return {
         "$id": f"gts://{type_id}",
@@ -211,12 +372,20 @@ def _derived_event_type(type_id: str, topic_id: str) -> dict:
         "x-gts-traits": {
             "topic": topic_id,
             "allowed_subject_types": [SUBJECT_TYPE],
-            "partition_key": "/tenant_id",
+            "partition_key": KEYED_POINTER,
         },
         "type": "object",
         "allOf": [
             {"$ref": "gts://gts.cf.core.events.event.v1~"},
-            {"type": "object", "properties": {"data": {"type": ["object", "null"]}}},
+            {
+                "type": "object",
+                "properties": {
+                    "data": {
+                        "type": ["object", "null"],
+                        "properties": {"k": {"type": "string"}},
+                    }
+                },
+            },
         ],
     }
 
@@ -234,7 +403,7 @@ def _strict_event_type(type_id: str, topic_id: str) -> dict:
         "x-gts-traits": {
             "topic": topic_id,
             "allowed_subject_types": [SUBJECT_TYPE],
-            "partition_key": "/tenant_id",
+            "partition_key": "/subject_tenant",
         },
         "type": "object",
         "allOf": [
@@ -272,13 +441,50 @@ _EXTRA_ENTITIES = [
     _derived_event_type(EVENT_TYPE_RETENTION, TOPIC_RETENTION),
     _topic_instance(TOPIC_DRAIN),
     _derived_event_type(EVENT_TYPE_DRAIN, TOPIC_DRAIN),
+    _topic_instance(TOPIC_SLOW_PUBLISH),
+    _derived_event_type(EVENT_TYPE_SLOW_PUBLISH, TOPIC_SLOW_PUBLISH),
     _topic_instance(TOPIC_BYTES),
     _derived_event_type(EVENT_TYPE_BYTES, TOPIC_BYTES),
     _topic_instance(TOPIC_PROGRESS),
     _derived_event_type(EVENT_TYPE_PROGRESS, TOPIC_PROGRESS),
+    _topic_instance(TOPIC_KEYED),
+    _keyed_event_type(EVENT_TYPE_KEYED, TOPIC_KEYED),
+    _topic_instance(TOPIC_SUBJECT_SELECTOR),
+    _derived_event_type(
+        EVENT_TYPE_SUBJECT_SELECTOR,
+        TOPIC_SUBJECT_SELECTOR,
+        subject_types=[SUBJECT_TYPE, SUBJECT_TYPE_OTHER],
+    ),
+    _topic_instance(TOPIC_SEL_EXACT),
+    _derived_event_type(EVENT_TYPE_SEL_EXACT, TOPIC_SEL_EXACT),
+    _derived_event_type(EVENT_TYPE_SEL_EXACT_SIBLING, TOPIC_SEL_EXACT),
+    _topic_instance(TOPIC_SEL_FAMILY),
+    _derived_event_type(EVENT_TYPE_SEL_BASE, TOPIC_SEL_FAMILY),
+    _derived_event_type(EVENT_TYPE_SEL_EXPRESS, TOPIC_SEL_FAMILY, parent=EVENT_TYPE_SEL_BASE),
+    _derived_event_type(EVENT_TYPE_SEL_RUSH, TOPIC_SEL_FAMILY, parent=EVENT_TYPE_SEL_BASE),
+    _derived_event_type(EVENT_TYPE_SEL_PRIORITY, TOPIC_SEL_FAMILY, parent=EVENT_TYPE_SEL_EXPRESS),
+    _derived_event_type(EVENT_TYPE_SEL_OTHER, TOPIC_SEL_FAMILY),
+    _topic_instance(TOPIC_SEL_PREFIX),
+    _derived_event_type(EVENT_TYPE_SEL_PREFIX_CREATED, TOPIC_SEL_PREFIX),
+    _derived_event_type(EVENT_TYPE_SEL_PREFIX_PLACED, TOPIC_SEL_PREFIX),
+    _derived_event_type(EVENT_TYPE_SEL_PREFIX_OUTSIDER, TOPIC_SEL_PREFIX),
+    _topic_instance(TOPIC_SEL_NOMATCH),
+    _derived_event_type(EVENT_TYPE_SEL_NOMATCH, TOPIC_SEL_NOMATCH),
+    _derived_event_type(EVENT_TYPE_SEL_NOMATCH_SENTINEL, TOPIC_SEL_NOMATCH),
+    _topic_instance(TOPIC_SEL_LATE),
+    _derived_event_type(EVENT_TYPE_SEL_LATE, TOPIC_SEL_LATE),
+    _topic_instance(TOPIC_SEL_SUBJECT),
+    _derived_event_type(
+        EVENT_TYPE_SEL_SUBJECT,
+        TOPIC_SEL_SUBJECT,
+        subject_types=[SUBJECT_TYPE_SEL_CUSTOMER, SUBJECT_TYPE_SEL_SUPPLIER],
+    ),
+    _derived_event_type(EVENT_TYPE_SEL_SUBJECT_SENTINEL, TOPIC_SEL_SUBJECT),
+    _topic_instance(TOPIC_OWNERSHIP),
+    _derived_event_type(EVENT_TYPE_OWNERSHIP, TOPIC_OWNERSHIP),
+    _topic_instance(TOPIC_SUBTREE),
+    _derived_event_type(EVENT_TYPE_SUBTREE, TOPIC_SUBTREE),
 ]
-
-_TEMP_HOME = tempfile.mkdtemp(prefix="cf-gears-e2e-event-broker-")
 
 # ── Storage backend ───────────────────────────────────────────────────────
 #
@@ -325,15 +531,14 @@ def backend_sidecars() -> list:
     return [named()]
 
 
-def _backend_block(sidecars, namespace: str, home_dir: str) -> tuple[str, str]:
+def _backend_block(sidecars: dict, namespace: str, home_dir: Path) -> tuple[str, str]:
     """`(type, settings lines)` of the `backends.main` entry for `BACKEND`.
 
     `namespace` keeps one server's events apart from another's on a shared
     medium: the PostgreSQL schema, the MySQL database, the Kafka topic prefix,
     the SQLite file name in `home_dir`.
     """
-    sidecars = list(sidecars.values() if isinstance(sidecars, dict) else sidecars)
-    server = next((sc for sc in sidecars if sc.name == BACKEND), None)
+    server = sidecars.get(BACKEND)
     indent = "          "
     if BACKEND == "memory":
         return MEMORY_BACKEND, ""
@@ -382,21 +587,12 @@ _COMMITTED_ENTRY = (
 )
 
 
-def patch_backend(config_text: str, sidecars, namespace: str, home_dir: str) -> str:
-    """Point the committed config's one registry entry, `backends.main`, at `BACKEND`.
-
-    Always replaces the entry, memory included. `sidecars` is whatever the
-    caller holds - `GearTestEnv.sidecars` (a list) or `RunningTestEnv.sidecars`
-    (a dict); `namespace` and `home_dir` are the server's own (see
-    `_backend_block`).
-    """
-    assert config_text.count(_COMMITTED_ENTRY) == 1, (
-        "the committed config no longer names the sqlite backend entry the "
-        "backend switch replaces"
-    )
+def patch_backend(config_text: str, sidecars: dict, namespace: str, home_dir: Path) -> str:
+    """Point the worker's main entry at its own storage namespace."""
     backend_type, settings = _backend_block(sidecars, namespace, home_dir)
-    return config_text.replace(
-        _COMMITTED_ENTRY, f'        main:\n          type: "{backend_type}"\n' + settings
+    return replace_once(
+        config_text, _COMMITTED_ENTRY, f'        main:\n          type: "{backend_type}"\n'
+        + settings,
     )
 
 
@@ -416,17 +612,6 @@ def pytest_configure(config):
     )
 
 
-# ── Environment gate ──────────────────────────────────────────────────────
-
-@pytest.fixture(scope="session", autouse=True)
-def _require_dedicated_binary():
-    if not os.environ.get("E2E_BINARY"):
-        pytest.skip(
-            "E2E_BINARY not set — run these tests via: make e2e-event-broker",
-            allow_module_level=True,
-        )
-
-
 def pytest_collection_modifyitems(items):
     """Exclude this suite's own session-fixture (server boot) startup cost
     from pytest.ini's global 10s per-test timeout - matches
@@ -443,16 +628,8 @@ def pytest_collection_modifyitems(items):
 
 # ── Test environment ──────────────────────────────────────────────────────
 
-def _patch_config(config_text: str, env: GearTestEnv) -> str:
-    config_text = patch_backend(config_text, env.sidecars, "evbk_e2e", _TEMP_HOME)
-    config_text = config_text.replace(
-        'home_dir: "~/.cf-gears-event-broker"',
-        f'home_dir: "{Path(_TEMP_HOME).as_posix()}"',
-    )
-    config_text = config_text.replace(
-        'bind_addr: "127.0.0.1:8080"',
-        f'bind_addr: "127.0.0.1:{SERVER_PORT}"',
-    )
+def _patch_config(config_text: str, home_dir: Path, sidecars: dict, namespace: str) -> str:
+    config_text = patch_backend(config_text, sidecars, namespace, home_dir)
     # Each topic's partition count is configuration, not part of the entity.
     settings = "".join(
         f'        "{topic}":\n          partitions: {count}\n'
@@ -464,7 +641,7 @@ def _patch_config(config_text: str, env: GearTestEnv) -> str:
         )
         for topic, count in _TOPIC_PARTITIONS.items()
     )
-    config_text = config_text.replace("      topics:\n", "      topics:\n" + settings, 1)
+    config_text = replace_once(config_text, "      topics:\n", "      topics:\n" + settings)
     # The block is read whole, so the other settings restate their defaults.
     streaming = (
         "      streaming:\n"
@@ -476,75 +653,183 @@ def _patch_config(config_text: str, env: GearTestEnv) -> str:
     )
     anchor = "      backends:"
     assert config_text.count(anchor) == 1 and "      streaming:" not in config_text
-    config_text = config_text.replace(anchor, streaming + anchor, 1)
-    extra = "".join(f"        - {json.dumps(e)}\n" for e in _EXTRA_ENTITIES)
-    return config_text.replace("entities:\n", "entities:\n" + extra)
+    return replace_once(config_text, anchor, streaming + anchor)
 
 
 @pytest.fixture(scope="session")
-def gear_test_env() -> GearTestEnv:
-    return GearTestEnv(
-        binary="cf-gears-event-broker-server",
-        config_path=CONFIG,
-        config_patch=_patch_config,
-        port=SERVER_PORT,
-        health_path="/readyz",
-        health_timeout=30,
-        env={"RUST_LOG": os.environ.get("RUST_LOG", "info,event_broker=debug")},
-        sidecars=backend_sidecars(),
-        log_suffix="event-broker",
+def test_env(tmp_path_factory):
+    root = tmp_path_factory.mktemp("event-broker-session")
+    namespace = f"evbk_e2e_{uuid.uuid4().hex[:8]}"
+    pair = FlightControlBrokerEnv(
+        root,
+        broker_config=lambda text, home, sidecars: _patch_config(
+            text, home, sidecars, namespace,
+        ),
+        documents=_EXTRA_ENTITIES,
     )
+    with own_sidecars(backend_sidecars(), redact=pair.redact) as sidecars:
+        pair.sidecars = sidecars
+        with pair:
+            yield pair
 
 
-# How long a fresh server may take to provision its topics on the backend.
+@pytest.fixture(scope="session")
+def _scoped_env(tmp_path_factory, test_env):
+    root = tmp_path_factory.mktemp("event-broker-scoped-session")
+    namespace = f"evbk_e2e_{uuid.uuid4().hex[:8]}"
+    subject = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    with FlightControlBrokerEnv(
+        root,
+        broker_config=lambda text, home, sidecars: _patch_config(
+            text, home, sidecars, namespace,
+        ),
+        documents=_EXTRA_ENTITIES,
+        narrowing_policy=True,
+        additional_grants=(
+            {
+                "subject_id": subject,
+                "action": "consume",
+                "resource": TOPIC_SEL_EXACT,
+                "event_types": [EVENT_TYPE_SEL_EXACT_SIBLING],
+            },
+            {
+                "subject_id": subject,
+                "action": "consume",
+                "resource": TOPIC_SUBJECT_SELECTOR,
+                "subject_types": [SUBJECT_TYPE_OTHER],
+            },
+            {
+                "subject_id": subject,
+                "action": "consume",
+                "resource": TOPIC_SEL_FAMILY,
+                "event_types": [EVENT_TYPE_SEL_BASE, EVENT_TYPE_SEL_RUSH],
+            },
+        ),
+        sidecars=test_env.sidecars,
+    ) as pair:
+        wait_provisioned(
+            f"{pair.base_url}{API_BASE}",
+            {
+                TOPIC_SEL_EXACT: EVENT_TYPE_SEL_EXACT,
+                TOPIC_SUBJECT_SELECTOR: EVENT_TYPE_SUBJECT_SELECTOR,
+                TOPIC_SEL_FAMILY: EVENT_TYPE_SEL_BASE,
+            },
+        )
+        yield pair
+
+
+def public_headers(token: str | None = OWNER_TOKEN) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"} if token is not None else {}
+
+
 PROVISION_TIMEOUT = 60.0
+PROBE_EVENT_ID = "00000000-0000-0000-0000-000000000101"
+PROBE_PRODUCER_ID = "00000000-0000-0000-0000-000000000102"
 
 
 def wait_provisioned(base_url: str, event_types: dict[str, str]) -> None:
-    """Block until every topic of `event_types` (topic -> an event type of
-    it) is provisioned on the storage backend.
-
-    The server is already ready (`/readyz`), but provisioning goes on past the
-    start phase: a backend may answer `Pending` first, and a remote one takes
-    a round trip per topic, so a test could otherwise get a 503 publishing.
-    The probe has no side effect: a publish naming an unregistered producer is
-    refused 404 only after the topic's provisioning check, which answers 503
-    before.
-    """
-    import time
-
+    """Verify each admitted topic is readable and reaches producer lookup."""
     deadline = time.monotonic() + PROVISION_TIMEOUT
 
-    def settle(probe, what: str) -> None:
-        while True:
-            resp = probe()
-            if resp.status_code == 404:
-                return
-            assert resp.status_code == 503, resp.text
-            assert time.monotonic() < deadline, (
-                f"{what} not ready within {PROVISION_TIMEOUT}s: {resp.text}"
-            )
-            time.sleep(0.2)
+    def remaining() -> float:
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            raise AssertionError(
+                f"topic {topic!r} for event type {event_type!r} did not provision within "
+                f"{PROVISION_TIMEOUT}s (last observation: {last_observation})"
+            ) from None
+        return min(REQUEST_TIMEOUT, budget)
 
-    with httpx.Client(base_url=base_url, timeout=REQUEST_TIMEOUT) as client:
+    def request(send, path, **kwargs) -> httpx.Response:
+        try:
+            return send(path, timeout=remaining(), **kwargs)
+        except httpx.TimeoutException:
+            remaining()
+            raise
+
+    with httpx.Client(
+        base_url=base_url,
+        headers={**public_headers(), "traceparent": TRACEPARENT},
+        trust_env=False,
+    ) as client:
         for topic, event_type in event_types.items():
-            settle(
-                lambda: client.post(
+            last_observation = "no probe response"
+            while True:
+                response = request(
+                    client.post,
                     "/events",
                     json={
-                        "id": str(uuid.uuid4()),
+                        "id": PROBE_EVENT_ID,
                         "type": event_type,
-                        "tenant_id": str(uuid.uuid4()),
+                        "subject_tenant": OWNER_TENANT,
                         "source": "e2e-probe",
                         "subject": "probe",
                         "subject_type": SUBJECT_TYPE,
-                        "occurred_at": datetime.now(timezone.utc).isoformat(),
-                        "data": {"strict_field": "probe"},
-                        "meta": {"version": 1, "producer_id": str(uuid.uuid4()), "previous": 0, "sequence": 1},
+                        "occurred_at": "2026-01-01T00:00:00Z",
+                        "data": {"strict_field": "probe", "k": "probe"},
+                        "meta": {
+                            "version": 1,
+                            "producer": PROBE_PRODUCER_ID,
+                            "previous": 0,
+                            "sequence": 1,
+                        },
                     },
-                ),
-                f"topic {topic}",
+                )
+                if response.status_code == 503:
+                    last_observation = "HTTP 503 (unavailable)"
+                else:
+                    reply = (
+                        response.status_code,
+                        response.headers.get("content-type"),
+                        response.json(),
+                    )
+                    if reply != (
+                        404,
+                        "application/problem+json",
+                        {
+                            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.not_found.v1~",
+                            "title": "Not Found",
+                            "status": 404,
+                            "detail": f"event type '{event_type}' is not registered",
+                            "instance": "/event-broker/v1/events",
+                            "trace_id": TRACE_ID,
+                            "context": {
+                                "resource_type": "gts.cf.core.events.event_type.v1~",
+                                "resource_name": event_type,
+                            },
+                        },
+                    ):
+                        break
+                    last_observation = "HTTP 404 (event type is not registered)"
+                time.sleep(min(0.2, remaining()))
+            assert reply == (
+                404,
+                "application/problem+json",
+                {
+                    "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.not_found.v1~",
+                    "title": "Not Found",
+                    "status": 404,
+                    "detail": "the producer is not registered or its registration has expired",
+                    "instance": "/event-broker/v1/events",
+                    "trace_id": TRACE_ID,
+                    "context": {
+                        "resource_type": "gts.cf.core.events.producer.v1~",
+                        "resource_name": PROBE_PRODUCER_ID,
+                    },
+                },
             )
+            last_observation = "HTTP 404 (unknown producer)"
+            admitted = request(
+                client.get,
+                "/topics/segments",
+                params={"topic": topic, "partition": 0},
+            )
+            last_observation = f"topic read returned HTTP {admitted.status_code}"
+            remaining()
+            assert admitted.status_code == 200, admitted.text
+            manifest = admitted.json()
+            assert isinstance(manifest, dict), manifest
+            assert (manifest.get("topic"), manifest.get("partition")) == (topic, 0)
 
 
 # Every suite topic, with one event type of it for the provisioning probe.
@@ -558,30 +843,123 @@ _TOPIC_EVENT_TYPES = {
     TOPIC_FRESH: EVENT_TYPE_FRESH,
     TOPIC_RETENTION: EVENT_TYPE_RETENTION,
     TOPIC_DRAIN: EVENT_TYPE_DRAIN,
+    TOPIC_SLOW_PUBLISH: EVENT_TYPE_SLOW_PUBLISH,
     TOPIC_BYTES: EVENT_TYPE_BYTES,
     TOPIC_PROGRESS: EVENT_TYPE_PROGRESS,
+    TOPIC_KEYED: EVENT_TYPE_KEYED,
+    TOPIC_SUBJECT_SELECTOR: EVENT_TYPE_SUBJECT_SELECTOR,
+    TOPIC_SEL_EXACT: EVENT_TYPE_SEL_EXACT,
+    TOPIC_SEL_FAMILY: EVENT_TYPE_SEL_BASE,
+    TOPIC_SEL_PREFIX: EVENT_TYPE_SEL_PREFIX_CREATED,
+    TOPIC_SEL_NOMATCH: EVENT_TYPE_SEL_NOMATCH,
+    TOPIC_SEL_LATE: EVENT_TYPE_SEL_LATE,
+    TOPIC_SEL_SUBJECT: EVENT_TYPE_SEL_SUBJECT_SENTINEL,
+    TOPIC_OWNERSHIP: EVENT_TYPE_OWNERSHIP,
+    TOPIC_SUBTREE: EVENT_TYPE_SUBTREE,
 }
 
 
+@pytest.fixture(scope="session")
+def _action_grants_env(tmp_path_factory, test_env):
+    root = tmp_path_factory.mktemp("event-broker-action-grants")
+    namespace = f"evbk_e2e_{uuid.uuid4().hex[:8]}"
+    with FlightControlBrokerEnv(
+        root,
+        broker_config=lambda text, home, sidecars: _patch_config(
+            text, home, sidecars, namespace,
+        ),
+        documents=_EXTRA_ENTITIES,
+        narrowing_policy=True,
+        sidecars=test_env.sidecars,
+    ) as pair:
+        wait_provisioned(f"{pair.base_url}{API_BASE}", _TOPIC_EVENT_TYPES)
+        yield pair
+
+
 @pytest.fixture(scope="session", autouse=True)
-def _topics_provisioned(_require_dedicated_binary, test_env):
+def _topics_provisioned(test_env):
     wait_provisioned(f"{test_env.base_url}{API_BASE}", _TOPIC_EVENT_TYPES)
 
 
 # ── HTTP helpers ──────────────────────────────────────────────────────────
 
-@pytest.fixture
-def api(test_env):
+def _api_for_env(test_env):
     """Async client factory bound to the running server's event-broker API."""
 
-    def _client() -> httpx.AsyncClient:
+    def _client(token: str | None = OWNER_TOKEN) -> httpx.AsyncClient:
         return httpx.AsyncClient(
             base_url=f"{test_env.base_url}{API_BASE}",
             timeout=REQUEST_TIMEOUT,
-            headers={"traceparent": TRACEPARENT},
+            headers={**public_headers(token), "traceparent": TRACEPARENT},
+            trust_env=False,
         )
 
     return _client
+
+
+@pytest.fixture
+def api(test_env):
+    return _api_for_env(test_env)
+
+
+@pytest.fixture
+def _action_grants_api(_action_grants_env):
+    return _api_for_env(_action_grants_env)
+
+
+@pytest.fixture
+def _scoped_api(_scoped_env):
+    return _api_for_env(_scoped_env)
+
+
+EVENT_TYPE_DEMO_GREETING = "gts.cf.core.events.event.v1~cf.core.demo.greeting.v1~"
+UNKNOWN_SEGMENTS_TOPIC = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.nonexistent.v1"
+
+
+def _private_policy_api(test_env, tmp_path, grants, topic, event_type):
+    namespace = f"evbk_e2e_policy_{uuid.uuid4().hex[:8]}"
+    with FlightControlBrokerEnv(
+        tmp_path,
+        broker_config=lambda text, home, sidecars: _patch_config(
+            text, home, sidecars, namespace,
+        ),
+        documents=_EXTRA_ENTITIES,
+        narrowing_policy=True,
+        additional_grants=grants,
+        sidecars=test_env.sidecars,
+    ) as pair:
+        wait_provisioned(f"{pair.base_url}{API_BASE}", {topic: event_type})
+        yield _api_for_env(pair)
+
+
+@pytest.fixture
+def _barrier_publish_api(test_env, tmp_path):
+    principal = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+    yield from _private_policy_api(
+        test_env, tmp_path,
+        (
+            {
+                "subject_id": principal,
+                "action": "produce",
+                "resource": "gts.cf.core.events.request.v1~",
+            },
+            {
+                "subject_id": principal,
+                "action": "produce",
+                "resource": EVENT_TYPE_DEMO_GREETING,
+            },
+        ),
+        TOPIC_STREAM, EVENT_TYPE_STREAM,
+    )
+
+
+@pytest.fixture
+def _unknown_segments_api(test_env, tmp_path):
+    yield from _private_policy_api(
+        test_env, tmp_path,
+        ({"subject_id": OWNER_SUBJECT, "action": "consume", "resource": UNKNOWN_SEGMENTS_TOPIC},),
+        TOPIC_STRICT, EVENT_TYPE_STRICT,
+    )
 
 
 @dataclass(frozen=True)
@@ -615,7 +993,7 @@ async def prefilled_topic(test_env) -> Prefilled:
         {
             "id": str(uuid.uuid4()),
             "type": EVENT_TYPE_PREFILLED,
-            "tenant_id": PREFILLED_TENANT_ID,
+            "subject_tenant": PREFILLED_TENANT_ID,
             "source": "e2e-prefill",
             "subject": "prefill-subject",
             "subject_type": SUBJECT_TYPE,
@@ -623,7 +1001,9 @@ async def prefilled_topic(test_env) -> Prefilled:
         }
         for _ in range(PREFILLED_COUNT)
     ]
-    async with httpx.AsyncClient(base_url=base_url, timeout=REQUEST_TIMEOUT) as client:
+    async with httpx.AsyncClient(
+        base_url=base_url, timeout=REQUEST_TIMEOUT, headers=public_headers(), trust_env=False,
+    ) as client:
         pub_resp = await client.post("/events:batch", json={"events": published})
         assert pub_resp.status_code == 202
 
@@ -637,7 +1017,8 @@ async def prefilled_topic(test_env) -> Prefilled:
                 "interests": [
                     {
                         "topic": TOPIC_PREFILLED,
-                        "tenant_id": PREFILLED_TENANT_ID,
+                        "subject_tenant": PREFILLED_TENANT_ID,
+                        "ownership_filter": "entire_tenant",
                         "types": [EVENT_TYPE_PREFILLED],
                     }
                 ],
@@ -657,8 +1038,10 @@ async def prefilled_topic(test_env) -> Prefilled:
     # publish that acks only once durable removes the wait, but is not
     # implemented yet.
     delivered: list[dict] = []
-    async with httpx.AsyncClient(base_url=base_url, timeout=None) as stream_client:
-        async with stream_client.stream("GET", f"/events:sse?subscription_id={sub_id}") as resp:
+    async with httpx.AsyncClient(
+        base_url=base_url, timeout=None, headers=public_headers(), trust_env=False,
+    ) as stream_client:
+        async with stream_client.stream("GET", f"/events:sse?subscription={sub_id}") as resp:
             assert resp.status_code == 200
             reader = SseFrameReader(resp)
             await reader.await_kind("topology", timeout=5)
@@ -670,7 +1053,9 @@ async def prefilled_topic(test_env) -> Prefilled:
                     f"delivered within {PREFILL_INGEST_TIMEOUT}s"
                 )
                 delivered.append((await reader.await_kind("event", timeout=remaining))["payload"])
-    async with httpx.AsyncClient(base_url=base_url, timeout=REQUEST_TIMEOUT) as client:
+    async with httpx.AsyncClient(
+        base_url=base_url, timeout=REQUEST_TIMEOUT, headers=public_headers(), trust_env=False,
+    ) as client:
         assert (await client.delete(f"/subscriptions/{sub_id}")).status_code == 204
 
     assert [e["id"] for e in delivered] == [e["id"] for e in published]

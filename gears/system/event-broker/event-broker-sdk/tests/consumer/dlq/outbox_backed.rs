@@ -4,13 +4,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::Utc;
 use event_broker_sdk::consumer::LOCAL_DB_OFFSET_STORE_MIGRATION_SQL;
 use event_broker_sdk::dlq::{ConsumerDlqOutbox, DeadLetterEnvelope, DeadLetterRecord};
 use event_broker_sdk::gts_id;
 use event_broker_sdk::{
-    CommitOffsetInTx, ConsumerGroupId, Fallback, LocalDbOffsetManager, OffsetStore, Position,
-    RawEvent, TopicId,
+    CommitOffsetInTx, ConsumerGroupId, Delivery, EventV1, Fallback, GtsInstanceId,
+    LocalDbOffsetManager, OffsetStore, Position, StoredPosition,
 };
 use sea_orm::{ConnectionTrait, Database, Statement};
 use toolkit_db::outbox::{
@@ -24,7 +23,6 @@ const DLQ_QUEUE: &str = "showcase-consumer-dlq";
 const DLQ_PARTITIONS: u32 = 4;
 const TOPIC_GTS: &str = gts_id!("cf.core.events.topic.v1~example.showcase.outbox.dlq.v1");
 const EVENT_TYPE_GTS: &str = gts_id!("cf.core.events.event.v1~example.showcase.outbox.dlq.v1~");
-const GROUP_GTS: &str = gts_id!("cf.core.events.consumer_group.v1~example.showcase.outbox.dlq.v1");
 
 static DB_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -113,43 +111,50 @@ async fn fixture() -> DlqOutboxFixture {
     }
 }
 
-fn rejected_event(offset: i64) -> RawEvent {
-    RawEvent {
-        id: Uuid::new_v4(),
-        type_id: event_broker_sdk::GtsTypeId::new(EVENT_TYPE_GTS),
-        topic: event_broker_sdk::GtsInstanceId::try_new(TOPIC_GTS).unwrap(),
-        tenant_id: Uuid::nil(),
-        subject: format!("dlq-order-{offset}"),
-        subject_type: event_broker_sdk::GtsTypeId::new("gts.x.eb.test.subject.v1~"),
+fn rejected_event(offset: i64) -> EventV1 {
+    EventV1::builder_for(
+        event_broker_sdk::GtsTypeId::new(EVENT_TYPE_GTS),
+        serde_json::json!({ "reject": true, "offset": offset }),
+    )
+    .id(Uuid::from_u128(u128::try_from(offset).unwrap()))
+    .subject_tenant(Uuid::nil())
+    .subject(format!("dlq-order-{offset}"))
+    .subject_type_of(event_broker_sdk::GtsTypeId::new(
+        "gts.x.eb.test.subject.v1~",
+    ))
+    .occurred_at("2026-01-02T03:04:05Z".parse().unwrap())
+    .build()
+    .unwrap()
+    .stamp_position(StoredPosition {
         partition: 0,
         sequence: Sequence::assigned(offset),
-        offset: Sequence::assigned(offset),
-        occurred_at: Utc::now(),
-        sequence_time: Utc::now(),
-        trace_parent: None,
-        data: serde_json::json!({ "reject": true, "offset": offset }),
-    }
+        sequence_time: "2026-01-02T03:04:06Z".parse().unwrap(),
+    })
 }
 
-fn dead_letter(event: &RawEvent, group: ConsumerGroupId) -> DeadLetterRecord {
-    DeadLetterRecord::builder(event, "permanent validation failure")
-        .group_id(group)
-        .topic_id(TopicId::from_gts(&event.topic))
+/// The delivery every rejected event came on: partition 0 of the showcase topic.
+fn delivery() -> Delivery {
+    Delivery::new(GtsInstanceId::try_new(TOPIC_GTS).unwrap(), 0, 1)
+}
+
+fn dead_letter(event: &EventV1, group: ConsumerGroupId) -> DeadLetterRecord {
+    DeadLetterRecord::builder(event, &delivery(), "permanent validation failure")
+        .consumer_group(group)
         .attempts(6)
         .build()
 }
 
-fn coordinates() -> (ConsumerGroupId, TopicId) {
+fn coordinates() -> (ConsumerGroupId, GtsInstanceId) {
     (
-        ConsumerGroupId::from_gts(GROUP_GTS),
-        TopicId::from_gts(TOPIC_GTS),
+        ConsumerGroupId::new(Uuid::from_u128(1)),
+        GtsInstanceId::try_new(TOPIC_GTS).unwrap(),
     )
 }
 
 async fn load_position(
     manager: &LocalDbOffsetManager,
     group: &ConsumerGroupId,
-    topic: &TopicId,
+    topic: &GtsInstanceId,
     partition: u32,
 ) -> Position {
     manager
@@ -167,7 +172,7 @@ async fn wait_for_envelope(envelopes: &Arc<Mutex<Vec<DeadLetterEnvelope>>>) -> D
 async fn if_i_want_a_single_queue_dlq_i_enqueue_to_the_consumer_dlq_outbox() {
     let fixture = fixture().await;
     let helper = fixture.helper();
-    let (group, topic) = coordinates();
+    let (group, _) = coordinates();
     let event = rejected_event(10);
     let record = dead_letter(&event, group);
     let conn = fixture.db.conn().expect("db conn");
@@ -179,12 +184,14 @@ async fn if_i_want_a_single_queue_dlq_i_enqueue_to_the_consumer_dlq_outbox() {
     wake.fire();
 
     let envelope = wait_for_envelope(&fixture.envelopes).await;
-    assert_eq!(envelope.group_id, Some(group));
-    assert_eq!(envelope.topic_id, Some(topic));
+    assert_eq!(envelope.consumer_group, Some(group));
     assert_eq!(envelope.topic, TOPIC_GTS);
-    assert_eq!(envelope.subject, event.subject);
-    assert_eq!(envelope.subject_type, event.subject_type);
-    assert_eq!(envelope.payload, event.data);
+    assert_eq!(envelope.subject, event.subject().to_owned());
+    assert_eq!(envelope.subject_type, *event.subject_type());
+    assert_eq!(
+        envelope.payload,
+        serde_json::json!({ "reject": true, "offset": 10 })
+    );
     assert_eq!(envelope.reason, "permanent validation failure");
 
     fixture.stop().await;
@@ -199,8 +206,10 @@ async fn if_i_want_transactional_dlq_i_enqueue_and_commit_offset_in_the_same_tx(
         Fallback::Earliest,
     ));
     let (group, topic) = coordinates();
+    let tx_topic = topic.clone();
     let event = rejected_event(20);
     let record = dead_letter(&event, group);
+    let offset = event.sequence().expect("a delivered event is stamped");
     let tx_manager = Arc::clone(&manager);
 
     let wake = fixture
@@ -212,7 +221,7 @@ async fn if_i_want_transactional_dlq_i_enqueue_and_commit_offset_in_the_same_tx(
                     .await
                     .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
                 tx_manager
-                    .commit_in_tx(tx, &group, &topic, event.partition, event.offset)
+                    .commit_in_tx(tx, &group, &tx_topic, delivery().partition(), offset)
                     .await
                     .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
                 Ok(wake)
@@ -223,10 +232,13 @@ async fn if_i_want_transactional_dlq_i_enqueue_and_commit_offset_in_the_same_tx(
     wake.fire();
 
     let envelope = wait_for_envelope(&fixture.envelopes).await;
-    assert_eq!(envelope.offset, event.offset);
     assert_eq!(
-        load_position(&manager, &group, &topic, event.partition).await,
-        Position::Exact(event.offset)
+        envelope.offset,
+        event.sequence().expect("a delivered event is stamped")
+    );
+    assert_eq!(
+        load_position(&manager, &group, &topic, delivery().partition()).await,
+        Position::Exact(event.sequence().expect("a delivered event is stamped"))
     );
 
     fixture.stop().await;
@@ -241,8 +253,10 @@ async fn if_the_dlq_transaction_rolls_back_neither_handoff_nor_offset_is_durable
         Fallback::Earliest,
     ));
     let (group, topic) = coordinates();
+    let tx_topic = topic.clone();
     let event = rejected_event(30);
     let record = dead_letter(&event, group);
+    let offset = event.sequence().expect("a delivered event is stamped");
     let tx_manager = Arc::clone(&manager);
 
     // Capture the enqueue Wake so we can wake the sequencer AFTER the
@@ -260,7 +274,7 @@ async fn if_the_dlq_transaction_rolls_back_neither_handoff_nor_offset_is_durable
                     .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
                 *capture.lock().unwrap() = Some(handle);
                 tx_manager
-                    .commit_in_tx(tx, &group, &topic, event.partition, event.offset)
+                    .commit_in_tx(tx, &group, &tx_topic, delivery().partition(), offset)
                     .await
                     .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
                 Err(toolkit_db::DbError::InvalidConfig(
@@ -275,10 +289,16 @@ async fn if_the_dlq_transaction_rolls_back_neither_handoff_nor_offset_is_durable
     if let Some(wake) = captured.lock().unwrap().take() {
         wake.fire();
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(fixture.envelopes.lock().unwrap().is_empty());
+    // Re-check across one outbox drain pass (20 x 10 ms) before asserting.
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            fixture.envelopes.lock().unwrap().is_empty(),
+            "a post-rollback wake must not sequence anything"
+        );
+    }
     assert_eq!(
-        load_position(&manager, &group, &topic, event.partition).await,
+        load_position(&manager, &group, &topic, delivery().partition()).await,
         Position::Earliest
     );
 
@@ -294,8 +314,10 @@ async fn if_the_main_transaction_rolled_back_i_open_a_new_tx_for_dlq_and_offset_
         Fallback::Earliest,
     ));
     let (group, topic) = coordinates();
+    let tx_topic = topic.clone();
     let event = rejected_event(40);
     let record = dead_letter(&event, group);
+    let offset = event.sequence().expect("a delivered event is stamped");
 
     let business_result: Result<(), toolkit_db::DbError> = fixture
         .db
@@ -319,7 +341,7 @@ async fn if_the_main_transaction_rolled_back_i_open_a_new_tx_for_dlq_and_offset_
                     .await
                     .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
                 tx_manager
-                    .commit_in_tx(tx, &group, &topic, event.partition, event.offset)
+                    .commit_in_tx(tx, &group, &tx_topic, delivery().partition(), offset)
                     .await
                     .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
                 Ok(wake)
@@ -330,10 +352,13 @@ async fn if_the_main_transaction_rolled_back_i_open_a_new_tx_for_dlq_and_offset_
     wake.fire();
 
     let envelope = wait_for_envelope(&fixture.envelopes).await;
-    assert_eq!(envelope.offset, event.offset);
     assert_eq!(
-        load_position(&manager, &group, &topic, event.partition).await,
-        Position::Exact(event.offset)
+        envelope.offset,
+        event.sequence().expect("a delivered event is stamped")
+    );
+    assert_eq!(
+        load_position(&manager, &group, &topic, delivery().partition()).await,
+        Position::Exact(event.sequence().expect("a delivered event is stamped"))
     );
 
     fixture.stop().await;
@@ -351,8 +376,10 @@ async fn if_dlq_handoff_fails_i_do_not_commit_the_source_offset() {
         Fallback::Earliest,
     ));
     let (group, topic) = coordinates();
+    let tx_topic = topic.clone();
     let event = rejected_event(50);
     let record = dead_letter(&event, group);
+    let offset = event.sequence().expect("a delivered event is stamped");
     let tx_manager = Arc::clone(&manager);
 
     let result: Result<(), toolkit_db::DbError> = fixture
@@ -364,7 +391,7 @@ async fn if_dlq_handoff_fails_i_do_not_commit_the_source_offset() {
                     .await
                     .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
                 tx_manager
-                    .commit_in_tx(tx, &group, &topic, event.partition, event.offset)
+                    .commit_in_tx(tx, &group, &tx_topic, delivery().partition(), offset)
                     .await
                     .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
                 Ok(())
@@ -375,7 +402,7 @@ async fn if_dlq_handoff_fails_i_do_not_commit_the_source_offset() {
     assert!(result.is_err());
     assert!(fixture.envelopes.lock().unwrap().is_empty());
     assert_eq!(
-        load_position(&manager, &group, &topic, event.partition).await,
+        load_position(&manager, &group, &topic, delivery().partition()).await,
         Position::Earliest
     );
 

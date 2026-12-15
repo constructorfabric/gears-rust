@@ -75,6 +75,14 @@ impl AuthZResolverApi for TenantScopingAuthZ {
             }),
         }
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// Always denies access.
@@ -98,6 +106,14 @@ impl AuthZResolverApi for DenyAllAuthZ {
             },
         })
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// Always allows with no constraints (unconstrained access).
@@ -117,6 +133,14 @@ impl AuthZResolverApi for AllowAllAuthZ {
                 deny_reason: None,
             },
         })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
 
@@ -183,7 +207,7 @@ async fn enforcer_different_tenants_get_different_scopes() {
     assert!(!scope_b.contains_uuid(pep_properties::OWNER_TENANT_ID, tenant_a));
 }
 
-/// Deny-all plugin returns `EnforcerError::Denied`.
+/// Deny-all plugin returns `EnforcerError::AccessDenied`.
 // Scenario: L2-AuthZ-03 - Deny-all returns denied error
 #[tokio::test]
 async fn enforcer_deny_all_returns_denied_error() {
@@ -197,7 +221,12 @@ async fn enforcer_deny_all_returns_denied_error() {
     assert!(result.is_err(), "should be denied");
     let err = result.unwrap_err();
     assert!(
-        matches!(err, authz_resolver_sdk::EnforcerError::Denied { .. }),
+        matches!(
+            err,
+            authz_resolver_sdk::EnforcerError::AccessDenied(
+                authz_resolver_sdk::AccessDenial::Pdp { .. }
+            )
+        ),
         "expected Denied error, got: {err:?}"
     );
 }
@@ -286,6 +315,14 @@ async fn enforcer_passes_resource_id_to_pdp() {
                     deny_reason: None,
                 },
             })
+        }
+
+        async fn evaluate_batch(
+            &self,
+            ctx: PlatformSecurityContext,
+            req: authz_resolver_sdk::EvaluationBatchRequest,
+        ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+            authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
         }
     }
 
@@ -383,6 +420,14 @@ async fn full_chain_list_groups_calls_enforcer_with_correct_params() {
                 },
             })
         }
+
+        async fn evaluate_batch(
+            &self,
+            ctx: PlatformSecurityContext,
+            req: authz_resolver_sdk::EvaluationBatchRequest,
+        ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+            authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+        }
     }
 
     let mock = Arc::new(CapturingTenantAuthZ {
@@ -454,8 +499,10 @@ async fn full_chain_deny_all_blocks_list_groups() {
     assert!(
         matches!(
             result.unwrap_err(),
-            authz_resolver_sdk::EnforcerError::Denied { .. }
+            authz_resolver_sdk::EnforcerError::AccessDenied(
+                authz_resolver_sdk::AccessDenial::Pdp { .. }
+            )
         ),
-        "should be EnforcerError::Denied"
+        "should be EnforcerError::AccessDenied"
     );
 }

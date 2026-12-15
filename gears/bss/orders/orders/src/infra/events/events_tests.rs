@@ -9,58 +9,151 @@ use super::test_support::*;
 use super::*;
 use crate::domain::failure::FailureReason;
 use bss_orders_sdk::catalog::OrderState;
-use event_broker_sdk::TypedEvent;
 use serde_json::{Value, json};
+use toolkit_gts::GtsSchema;
+use toolkit_security::PlatformSecurityContext;
+use types_registry_sdk::{
+    AdmissionFailure, AdmissionFailureReason, GtsId, GtsIdPattern, GtsTypeId, ListEntitiesRequest,
+    PlatformTypesRegistryApiExt, ReadOptions, ReconcileOutcome, ReconcileStop,
+};
 
 fn rooted<K: EventKind>(summary: OrderSummary, detail: K) -> OrderEvent<K> {
     OrderEvent::rooted(RootTenant(u(1)), summary, detail)
 }
 
-/// The real registry admits the whole Orders contract in the startup commit and resolves each
-/// final type with the declared topic, subject type and `/subject` routing (DESIGN §4.7).
+/// The Orders publication carries the whole event contract: the topic instance, the abstract
+/// family base and the eleven final types, declared to the crate's collector. A document left out
+/// of the collector would be missing here even while the process-wide inventory still lists it.
+#[test]
+fn the_orders_manifest_carries_the_event_contract() {
+    let manifest = orders_manifest();
+    let ids: Vec<&str> = manifest
+        .documents()
+        .iter()
+        .map(|(id, _)| id.as_ref())
+        .collect();
+    for id in [TOPIC, EVENT_BASE, ORDER_SUBJECT_TYPE]
+        .into_iter()
+        .chain(EVENT_TYPE_IDS)
+    {
+        assert!(ids.contains(&id), "{id} is published: {ids:?}");
+    }
+    assert_eq!(manifest.publisher_name(), "bss-orders");
+}
+
+/// Event Broker and Orders publish concurrently, as the runtime runs their publications, and the
+/// real registry admits the Orders contract on top of the broker's bases: the listed documents are
+/// exactly the ones `schema` builds, with the traits Event Broker reads (DESIGN §4.7).
 #[tokio::test]
-async fn the_real_registry_commits_and_resolves_the_event_contract() {
-    let client = registry_client();
-    let topic = client.get_instance(TOPIC).await.unwrap();
-    assert_eq!(topic.id.as_ref(), TOPIC);
-    let base = client.get_type_schema(EVENT_BASE).await.unwrap();
-    assert!(
-        base.effective_traits().get("topic").is_none(),
-        "the abstract family base declares no publishable traits"
-    );
-    let subject = client.get_type_schema(ORDER_SUBJECT_TYPE).await.unwrap();
-    assert_eq!(subject.type_id.as_ref(), ORDER_SUBJECT_TYPE);
-    let listed = client
-        .list_type_schemas(
-            types_registry_sdk::TypeSchemaQuery::new().with_pattern(format!("{EVENT_BASE}*")),
+async fn the_real_registry_admits_and_resolves_the_event_contract() {
+    let registry = ManagedRegistry::admitted().await;
+    let mock = registry.platform();
+    let ctx = PlatformSecurityContext::outbound_marker();
+    let subject = mock
+        .get_type_schema(
+            &ctx,
+            &GtsTypeId::try_new(ORDER_SUBJECT_TYPE).unwrap(),
+            ReadOptions::default(),
         )
         .await
         .unwrap();
-    let mut finals: Vec<&str> = listed
-        .iter()
-        .map(|s| s.type_id.as_ref())
-        .filter(|id| *id != EVENT_BASE)
-        .collect();
-    finals.sort_unstable();
-    let mut expected = EVENT_TYPE_IDS.to_vec();
+    assert_eq!(subject.type_id.as_ref(), ORDER_SUBJECT_TYPE);
+
+    let family = GtsIdPattern::try_new(&format!("{EVENT_BASE}*")).unwrap();
+    let schemas = mock
+        .list_type_schemas(&ctx, ListEntitiesRequest::matching(family))
+        .await
+        .unwrap();
+    let mut listed: Vec<&str> = schemas.iter().map(|s| s.type_id.as_ref()).collect();
+    listed.sort_unstable();
+    let mut expected = vec![EVENT_BASE];
+    expected.extend(EVENT_TYPE_IDS);
     expected.sort_unstable();
-    assert_eq!(finals, expected, "exactly the eleven final event types");
-    for id in EVENT_TYPE_IDS {
-        let schema = client.get_type_schema(id).await.unwrap();
-        let traits = schema.effective_traits();
-        assert_eq!(traits["topic"], json!(TOPIC), "{id}");
-        assert_eq!(traits["partition_key"], json!(PARTITION_KEY), "{id}");
-        assert_eq!(
-            traits["allowed_subject_types"],
-            json!([ORDER_SUBJECT_TYPE]),
-            "{id}"
-        );
-        let parent = schema
-            .parent
-            .as_ref()
-            .expect("derived from the family base");
-        assert_eq!(parent.type_id.as_ref(), EVENT_BASE, "{id}");
+    assert_eq!(
+        listed, expected,
+        "the family base and the eleven final types"
+    );
+    for schema in &schemas {
+        let id = schema.type_id.as_ref();
+        if id == EVENT_BASE {
+            assert_eq!(
+                schema.effective_traits,
+                Some(json!({"allowed_subject_types": [], "partition_key": "/subject_tenant"})),
+                "the abstract family base declares no publishable traits"
+            );
+            assert_eq!(schema.content, Some(schema::abstract_base()), "{id}");
+        } else {
+            let uri = format!("gts://{id}");
+            let final_types = schema::final_types();
+            let matches: Vec<&Value> = final_types
+                .iter()
+                .filter(|document| document["$id"] == uri.as_str())
+                .collect();
+            let [expected] = matches.as_slice() else {
+                panic!("exactly one final type for {id}, got {matches:#?}");
+            };
+            assert_eq!(schema.content.as_ref(), Some(*expected), "{id}");
+            assert_eq!(
+                schema.effective_traits,
+                Some(json!({
+                    "topic": TOPIC,
+                    "partition_key": PARTITION_KEY,
+                    "allowed_subject_types": [ORDER_SUBJECT_TYPE],
+                })),
+                "{id}"
+            );
+        }
     }
+
+    let topics = mock
+        .list_instances(
+            &ctx,
+            ListEntitiesRequest::matching(GtsIdPattern::try_new(TOPIC).unwrap()),
+        )
+        .await
+        .unwrap();
+    let [topic] = topics.as_slice() else {
+        panic!("exactly the Orders topic, got {topics:#?}");
+    };
+    assert_eq!(topic.id.as_ref(), TOPIC);
+    assert_eq!(
+        topic.content,
+        Some(json!({
+            "id": TOPIC,
+            "description": "Orders internal lifecycle events: platform-root tenancy, one partition stream per order (D-95, D-200).",
+            "retention": null,
+        }))
+    );
+}
+
+/// The real registry validates what a publication carries, which the inventory-seeded double
+/// never did: a topic instance that does not conform to the broker's topic type is refused.
+#[tokio::test]
+async fn the_real_registry_refuses_a_nonconforming_contract() {
+    let registry = ManagedRegistry::admitted().await;
+    let topic = GtsId::try_new("gts.cf.core.events.topic.v1~cf.bss.orders.invalid.v1").unwrap();
+    let error = registry
+        .try_publish(
+            "bss-orders-invalid",
+            vec![(topic.clone(), json!({"id": topic.as_ref(), "retention": 7}))],
+        )
+        .await
+        .expect_err("a nonconforming topic instance is refused");
+    // The refusal is the registry's judgement of this instance, not a deadline or read failure.
+    let report = error
+        .report()
+        .expect("a reconciled refusal carries its report");
+    assert_eq!(report.stop, ReconcileStop::Completed, "{report:?}");
+    let Some(ReconcileOutcome::Rejected(cause)) = report.outcomes.get(&topic) else {
+        panic!("the topic instance is rejected: {report:?}");
+    };
+    let failure = AdmissionFailure::from_canonical(cause)
+        .unwrap_or_else(|| panic!("an admission failure: {cause:?}"));
+    assert_eq!(
+        failure.reason,
+        AdmissionFailureReason::InvalidValue,
+        "{failure:?}"
+    );
 }
 
 /// The envelope mapping of §4.4: type, root tenant, source, canonical order-UUID subject.
@@ -78,11 +171,8 @@ fn typed_events_map_the_envelope_exactly() {
         OrderEvent::<OrderSubmitted>::TYPE_ID,
         "gts.cf.core.events.event.v1~cf.bss.orders.event.v1~cf.bss.orders.submitted.v1~"
     );
-    assert_eq!(OrderEvent::<OrderSubmitted>::SOURCE, "bss-orders");
-    assert_eq!(
-        OrderEvent::<OrderSubmitted>::SUBJECT_TYPE,
-        "gts.cf.bss.orders.order.v1~"
-    );
+    assert_eq!(SOURCE, "bss-orders");
+    assert_eq!(ORDER_SUBJECT_TYPE, "gts.cf.bss.orders.order.v1~");
     assert_eq!(event.subject(), "0b6f0c52-6b0e-4ad8-9f5d-0c2b0d6a1e9f");
     assert_eq!(
         event.tenant_id(),
@@ -604,4 +694,24 @@ fn closed_enumerations_and_evidence_use_registered_tokens() {
     let ordinary = serde_json::to_value(ordinary_evidence(0)).unwrap();
     assert!(ordinary.get("operator_attestation").is_none());
     assert_eq!(ordinary["no_active_subscription_remains"], json!(true));
+}
+
+/// A producer refusal keeps the SDK error as its source, so a caller walking the chain reaches
+/// the SDK error and whatever it keeps in turn.
+#[test]
+fn a_producer_refusal_keeps_the_sdk_error_as_its_source() {
+    use std::error::Error as _;
+
+    let refused = EventEnqueueError::Producer(EventBrokerError::Internal("probe".to_owned()));
+
+    let Some(source) = refused.source() else {
+        panic!("expected a source, got {refused:?}");
+    };
+    let Some(sdk) = source.downcast_ref::<EventBrokerError>() else {
+        panic!("expected an EventBrokerError source, got {source:?}");
+    };
+    assert_eq!(
+        (sdk.kind(), sdk.to_string().as_str()),
+        ("Internal", "internal: probe")
+    );
 }
