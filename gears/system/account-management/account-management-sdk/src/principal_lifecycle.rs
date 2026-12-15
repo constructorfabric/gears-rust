@@ -48,6 +48,13 @@
 //! )?;
 //! ```
 //!
+//! The vendor passed to `build_registration` must be admitted by the
+//! types-registry's `registration_policy` for the instance's GTS region: by
+//! default only the platform vendor `cf` is admitted, so an example vendor
+//! like `acme` needs a `registration_policy` entry in the deployment's
+//! types-registry config (see the `types-registry-sdk` README). Without it,
+//! publication is refused and application startup fails.
+//!
 //! Publish through the gear's publication rather than a runtime write with
 //! the legacy `TypesRegistryClient`: AM discovers hooks in the platform
 //! catalogue (`PlatformTypesRegistryApi`), which legacy writes made after
