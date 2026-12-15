@@ -74,7 +74,18 @@ permission on the advisory can merge ([GitHub docs][gh-fork-merge]).
    ([RELEASING.md](../RELEASING.md#releasing-automated)), so a bump merged
    with the fix would publish the fixed crate before the advisory; the fix's
    own version reaches `main` later, through the Release PR that is the patch
-   release (step 9).
+   release (step 9). The no-bump rule covers the fix's own diff only: a
+   publish that failed leaves its version in the manifests, unpublished, on
+   `main` until a later push retries it
+   ([RELEASING.md](../RELEASING.md#how-the-flow-works)). The merge of the fix
+   is such a push — without a further check it publishes an affected crate's
+   unfixed version, and creates its GitHub Release, while the advisory is
+   still private. Checklist 9 closes this: before merging, every affected
+   crate's manifest version must already be on crates.io. When one is not,
+   publish it first — re-running the release workflow publishes whatever the
+   target branch carries
+   ([RELEASING.md](../RELEASING.md#emergency--manual-release)) — and merge
+   only after checklist 9 passes.
 
 7. **Publish the advisory.** The merge makes the fix public, so publication
    follows promptly and does not wait for public CI (step 8). The fixed
@@ -116,8 +127,9 @@ is a touched crate and `<test>` is the regression test.
 | 4 | Formatting | `cargo fmt --all --check` | `make fmt`, run by [fmt.yml](../../.github/workflows/fmt.yml) |
 | 5 | Dependencies changed | `make security` — `deny` plus the FIPS dependency policy | the blocking `cargo deny check` gate in [ci.yml](../../.github/workflows/ci.yml#L1355); the `deny` target in [gears.mk](../../.gears-dna/gears.mk#L750); the `fips-policy` target, which the repository says to run on every PR that touches dependencies ([gears.mk](../../.gears-dna/gears.mk#L760)) |
 | 6 | Architecture lints | `make dylint` | the "Run architecture lints" step in [ci.yml](../../.github/workflows/ci.yml#L1621); part of the standard CI target set in [gears.mk](../../.gears-dna/gears.mk#L76) |
-| 7 | Change to a shared crate — anything under `libs/` or any crate other workspace crates depend on | `make test` — the workspace run (`cargo nextest run --workspace`) | the `test` target in [gears.mk](../../.gears-dna/gears.mk#L846). Rows 1-2 scope to `-p <crate>`, which builds the crate and its dependencies but no reverse dependent, and the fork runs no CI |
+| 7 | Change to a shared crate — anything under `libs/` or any crate other workspace crates depend on | `make GEAR= GEAR_TEST_ARGS= test` — the workspace run (`cargo nextest run --workspace`) | the `test` target in [gears.mk](../../.gears-dna/gears.mk#L846). Rows 1-2 scope to `-p <crate>`, which builds the crate and its dependencies but no reverse dependent, and the fork runs no CI. `GEAR` and `GEAR_TEST_ARGS` are `?=` defaults ([gears.mk](../../.gears-dna/gears.mk#L91-L92)), so the empty command-line assignments are what keep the run workspace-wide |
 | 8 | Fix branch changes no crate version | `git diff origin/main...HEAD -- '*Cargo.toml'` shows no `version` change | the release flow in [RELEASING.md](../RELEASING.md#releasing-automated): `release-plz release` publishes every manifest version not yet on crates.io on every push to `main` |
+| 9 | Affected crates' manifest versions are already on crates.io | `cargo info <crate>@<version>` for each affected crate — a version absent from crates.io fails with `could not find` | the release flow in [RELEASING.md](../RELEASING.md#how-the-flow-works): a failed publish leaves a manifest version on `main` for a later push to publish — the merge is that push (step 6) |
 
 For a change confined to one gear, `make GEAR=<gear> gear-ci` runs the fmt,
 clippy and test lanes scoped to that gear and its reverse dependencies — the
