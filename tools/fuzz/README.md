@@ -49,16 +49,18 @@ python scripts/ci.py fuzz-run fuzz_odata_filter --seconds 300
 
 ## Fuzz Targets
 
-| Target | Priority | Component | Description |
-|--------|----------|-----------|-------------|
-| `fuzz_odata_filter` | HIGH | OData parsing | Fuzzes $filter query string parser |
-| `fuzz_odata_cursor` | HIGH | Pagination | Fuzzes cursor decoder (base64+JSON) |
-| `fuzz_yaml_config` | HIGH | Configuration | Fuzzes YAML config parser |
-| `fuzz_html_parser` | MEDIUM | file_parser | Fuzzes HTML document parser |
-| `fuzz_pdf_parser` | MEDIUM | file_parser | Fuzzes PDF document parser |
-| `fuzz_json_config` | MEDIUM | Configuration | Fuzzes JSON parser |
-| `fuzz_odata_orderby` | MEDIUM | OData parsing | Fuzzes $orderby token parser |
-| `fuzz_markdown_parser` | LOW | file_parser | Fuzzes Markdown parser |
+| Target | Priority | Component | Description | Status |
+|--------|----------|-----------|-------------|--------|
+| `fuzz_odata_filter` | HIGH | OData parsing | Fuzzes $filter query string parser | Implemented |
+| `fuzz_odata_cursor` | HIGH | Pagination | Fuzzes cursor decoder (base64+JSON) | Implemented |
+| `fuzz_odata_orderby` | MEDIUM | OData parsing | Fuzzes $orderby token parser | Implemented |
+| `fuzz_http_proxy_sanitize` | HIGH | OAGW proxy | Fuzzes the request-header sanitizer | Implemented |
+| `fuzz_html_parser` | MEDIUM | file_parser | Fuzzes HTML document parser | Implemented |
+| `fuzz_yaml_config` | HIGH | Configuration | Fuzzes YAML config parser | Planned |
+| `fuzz_pdf_parser` | MEDIUM | file_parser | Fuzzes PDF document parser | Planned |
+
+Which primary untrusted input each target covers, which inputs are not yet covered and why, and
+the crash-triage record: [`docs/security/fuzz-coverage.md`](../../docs/security/fuzz-coverage.md).
 
 ## Continuous Fuzzing in CI
 
@@ -136,3 +138,11 @@ Make sure all dependencies are available:
 cd fuzz
 cargo check --all
 ```
+
+## Sources
+
+- [`.github/workflows/clusterfuzzlite.yml`](../../.github/workflows/clusterfuzzlite.yml) — the PR fuzz job (build, run, crash artifacts)
+- [`.clusterfuzzlite/build.sh`](../../.clusterfuzzlite/build.sh), [`.clusterfuzzlite/Dockerfile`](../../.clusterfuzzlite/Dockerfile) — what CI builds and on which base image
+- [`.gears-dna/gears.mk`](../../.gears-dna/gears.mk), [`gears-rust.mk`](../../gears-rust.mk) — the `make fuzz*` targets and `FUZZ_DIR := tools/fuzz`
+- [`fuzz_targets/`](fuzz_targets/) — the harnesses themselves
+- [Fuzzing coverage of primary untrusted inputs](../../docs/security/fuzz-coverage.md) — which inputs each target covers, gaps and dispositions, crash triage

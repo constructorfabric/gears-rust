@@ -627,14 +627,18 @@ Gears use [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) with [ClusterFuz
 | `fuzz_odata_filter` | HIGH | OData `$filter` query parser | Implemented |
 | `fuzz_odata_cursor` | HIGH | Pagination cursor decoder (base64+JSON) | Implemented |
 | `fuzz_odata_orderby` | MEDIUM | OData `$orderby` token parser | Implemented |
+| `fuzz_http_proxy_sanitize` | HIGH | OAGW request-header sanitizer | Implemented |
+| `fuzz_html_parser` | MEDIUM | HTML document parser | Implemented |
 | `fuzz_yaml_config` | HIGH | YAML configuration parser | Planned |
-| `fuzz_html_parser` | MEDIUM | HTML document parser | Planned |
 | `fuzz_pdf_parser` | MEDIUM | PDF document parser | Planned |
 
+Which primary untrusted input each target covers, which inputs are not yet covered and why,
+and the crash-triage record, are tracked in [fuzz-coverage.md](./fuzz-coverage.md).
+
 **CI integration:**
-- **On pull requests:** ClusterFuzzLite runs with address sanitizer for 10 minutes per target
-- **On main branch / nightly:** Extended 1-hour runs per target
-- Crash artifacts and SARIF results uploaded for triage
+- **On pull requests:** ClusterFuzzLite runs with address sanitizer, 600 seconds per run in code-change mode
+- **On manual dispatch:** the same job on demand
+- A failed run uploads its crash inputs as an artifact for triage; no corpus or coverage is uploaded (`NO_CLUSTERFUZZ_DEPLOYMENT=1`); longer scheduled runs and corpus wiring are tracked in [#6445](https://github.com/constructorfabric/gears-rust/issues/6445)
 
 **Local usage:**
 ```bash
@@ -798,7 +802,7 @@ The following areas have been identified for future hardening:
    - Detecting a discarded PDP-derived `AccessScope` or an unjustified production `AccessScope::allow_all()`
    - Detecting protected service paths with no `PolicyEnforcer` gate and direct external clients that bypass OAGW
 
-6. **Fuzz target expansion** — current implemented targets cover OData parsers (`fuzz_odata_filter`, `fuzz_odata_cursor`, `fuzz_odata_orderby`). Planned targets: `fuzz_yaml_config`, `fuzz_html_parser`, `fuzz_pdf_parser`, `fuzz_json_config`, `fuzz_markdown_parser`
+6. **Fuzz target expansion** — implemented targets cover the OData parsers, the OAGW request-header sanitizer and the HTML document parser (`fuzz_odata_filter`, `fuzz_odata_cursor`, `fuzz_odata_orderby`, `fuzz_http_proxy_sanitize`, `fuzz_html_parser`); the remaining inputs without a target, and why, are tracked in [fuzz-coverage.md](./fuzz-coverage.md) §4
 
 7. **Kani formal verification** — expand use of the [Kani Rust Verifier](https://model-checking.github.io/kani/) for proving safety properties on critical code paths (`make kani`)
 
@@ -807,3 +811,11 @@ The following areas have been identified for future hardening:
 ---
 
 *This document is maintained alongside the codebase. For implementation-level security guidelines, see [`guidelines/SECURITY.md`](../../guidelines/SECURITY.md). For the authorization architecture, see [`docs/arch/authorization/DESIGN.md`](../arch/authorization/DESIGN.md).*
+
+## Sources
+
+- [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml), [`codeql.yml`](../../.github/workflows/codeql.yml), [`clusterfuzzlite.yml`](../../.github/workflows/clusterfuzzlite.yml), [`dependabot.yml`](../../.github/dependabot.yml), [`scorecard.yml`](../../.github/workflows/scorecard.yml), [`publish-artifacts.yml`](../../.github/workflows/publish-artifacts.yml) — the CI workflows behind §6–§12
+- [`deny.toml`](../../deny.toml), [`deny-fips.toml`](../../deny-fips.toml), [`clippy.toml`](../../clippy.toml), [`dylint.toml`](../../dylint.toml) — the dependency, FIPS and lint policies behind §6–§9
+- [`tools/fuzz/`](../../tools/fuzz/) — the fuzz targets behind §10
+- [Fuzzing coverage of primary untrusted inputs](./fuzz-coverage.md) — the input-to-target map, crash triage process and crash record
+- [`guidelines/SECURITY.md`](../../guidelines/SECURITY.md), [`docs/arch/authorization/DESIGN.md`](../arch/authorization/DESIGN.md) — implementation-level guidance and the authorization design

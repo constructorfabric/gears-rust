@@ -359,16 +359,18 @@ attacks.
 
 ### 6.2 Targets
 
-| Target | Priority | Component |
-|--------|----------|-----------|
-| `fuzz_odata_filter` | HIGH | OData `$filter` parser |
-| `fuzz_odata_cursor` | HIGH | Cursor pagination decoder |
-| `fuzz_yaml_config` | HIGH | YAML config parser |
-| `fuzz_html_parser` | MEDIUM | HTML document parser |
-| `fuzz_pdf_parser` | MEDIUM | PDF document parser |
-| `fuzz_json_config` | MEDIUM | JSON config parser |
-| `fuzz_odata_orderby` | MEDIUM | OData `$orderby` parser |
-| `fuzz_markdown_parser` | LOW | Markdown parser |
+| Target | Priority | Component | Status |
+|--------|----------|-----------|--------|
+| `fuzz_odata_filter` | HIGH | OData `$filter` parser | Implemented |
+| `fuzz_odata_cursor` | HIGH | Cursor pagination decoder | Implemented |
+| `fuzz_odata_orderby` | MEDIUM | OData `$orderby` parser | Implemented |
+| `fuzz_http_proxy_sanitize` | HIGH | OAGW request-header sanitizer | Implemented |
+| `fuzz_html_parser` | MEDIUM | HTML document parser | Implemented |
+| `fuzz_yaml_config` | HIGH | YAML config parser | Planned |
+| `fuzz_pdf_parser` | MEDIUM | PDF document parser | Planned |
+
+Which primary untrusted input each target covers, which inputs are not yet covered and why, and
+the crash-triage record: [`docs/security/fuzz-coverage.md`](security/fuzz-coverage.md).
 
 ### 6.3 Running
 
@@ -568,3 +570,11 @@ Before opening a PR, verify:
 - `cargo-gears-lints` (in the `cf-cli` repository) — architecture lint catalog and development notes
 - [guidelines/SECURITY.md](../guidelines/SECURITY.md) — secure coding practices
 - [docs/QUICKSTART_GUIDE.md](./QUICKSTART_GUIDE.md) — getting started with the project
+
+## Sources
+
+- [`.github/workflows/clusterfuzzlite.yml`](../.github/workflows/clusterfuzzlite.yml), [`.clusterfuzzlite/build.sh`](../.clusterfuzzlite/build.sh) — the CI fuzz build and run steps cited in §6
+- [`.gears-dna/gears.mk`](../.gears-dna/gears.mk), [`gears-rust.mk`](../gears-rust.mk) — the `make fuzz*` targets and `FUZZ_DIR`
+- [`tools/fuzz/`](../tools/fuzz/) — the fuzz targets, harnesses and corpus
+- [Fuzzing coverage of primary untrusted inputs](security/fuzz-coverage.md) — the input-to-target map, crash triage process and crash record
+- [Security in Gears](security/SECURITY.md) — §10 continuous fuzzing, §11 scanners
