@@ -14,7 +14,7 @@ use crate::infra::events::payload::{
     LineRef, OrderCancelled, OrderHeld, OrderResumed, OrderSubmitted,
 };
 use crate::infra::events::test_support::{ManagedRegistry, encoded_max_events, max_events};
-use crate::infra::events::test_support::{Root, root};
+use crate::infra::events::test_support::{root, root_outage, root_with};
 use crate::infra::events::{
     self as events, EventEnqueueError, EventKind, EventSink, OrderSummary, QUEUE, TOPIC, TxEvents,
 };
@@ -29,7 +29,7 @@ use event_broker_sdk::{EventBrokerApi, GtsInstanceId, Sequence};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
-use tenant_resolver_sdk::TenantResolverClient;
+use tenant_resolver_sdk::{TenantInfo, TenantResolverApi, TenantStatus};
 use toolkit_security::AccessScope;
 
 const BROKER_PARTITIONS: u32 = 4;
@@ -171,7 +171,7 @@ impl Env {
     pub(super) async fn bind(&self) -> BoundProducer {
         Box::pin(broker::bind(
             Some(Arc::clone(&self.faulty) as Arc<dyn EventBrokerApi>),
-            Some(root(ROOT, None)),
+            Some(root(ROOT)),
             self.db.clone(),
             &settings(),
             Duration::from_secs(10),
@@ -1069,7 +1069,7 @@ async fn binding_fails_closed_without_each_prerequisite() -> anyhow::Result<()> 
     let env = Env::new().await?;
     let limit = Duration::from_secs(5);
     let attempt = |broker: Option<Arc<dyn EventBrokerApi>>,
-                   tenants: Option<Arc<dyn TenantResolverClient>>,
+                   tenants: Option<Arc<dyn TenantResolverApi>>,
                    db: Db| async move {
         Box::pin(broker::bind(broker, tenants, db, &settings(), limit, None))
             .await
@@ -1078,7 +1078,7 @@ async fn binding_fails_closed_without_each_prerequisite() -> anyhow::Result<()> 
     };
     let real = || Some(Arc::clone(&env.faulty) as Arc<dyn EventBrokerApi>);
     assert_eq!(
-        attempt(None, Some(root(ROOT, None)), env.db.clone()).await,
+        attempt(None, Some(root(ROOT)), env.db.clone()).await,
         Some(BindFailure::BrokerUnavailable)
     );
     assert_eq!(
@@ -1086,23 +1086,32 @@ async fn binding_fails_closed_without_each_prerequisite() -> anyhow::Result<()> 
         Some(BindFailure::TenantResolverUnavailable)
     );
     assert_eq!(
-        attempt(real(), Some(Arc::new(Root(None))), env.db.clone()).await,
+        attempt(real(), Some(root_outage()), env.db.clone()).await,
         Some(BindFailure::RootTenantUnavailable)
     );
     assert_eq!(
-        attempt(real(), Some(root(ROOT, Some(1))), env.db.clone()).await,
+        attempt(
+            real(),
+            Some(root_with(TenantInfo::new(
+                tenant_resolver_sdk::TenantId(u(ROOT)),
+                "root",
+                TenantStatus::Suspended,
+            ))),
+            env.db.clone()
+        )
+        .await,
         Some(BindFailure::RootTenantInvalid)
     );
     // A broker that never loaded the Orders contract: schema preparation fails.
     let bare = EventBrokerHarness::builder().build().await;
     assert_eq!(
-        attempt(Some(bare.broker()), Some(root(ROOT, None)), env.db.clone()).await,
+        attempt(Some(bare.broker()), Some(root(ROOT)), env.db.clone()).await,
         Some(BindFailure::SchemaPreparation)
     );
     // No platform producer-registration table: durable registration fails.
     let unmigrated = Pg::bare().await?;
     assert_eq!(
-        attempt(real(), Some(root(ROOT, None)), unmigrated.db.clone()).await,
+        attempt(real(), Some(root(ROOT)), unmigrated.db.clone()).await,
         Some(BindFailure::ProducerRegistration)
     );
     assert_eq!(

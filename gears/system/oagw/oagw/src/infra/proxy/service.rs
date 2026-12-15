@@ -2859,6 +2859,7 @@ fn domain_error_type_name(err: &DomainError) -> &'static str {
         DomainError::CredentialStoreUnavailable { .. } => "CredentialStoreUnavailable",
         DomainError::IdpUnavailable { .. } => "IdpUnavailable",
         DomainError::IdpInvalidResponse { .. } => "IdpInvalidResponse",
+        DomainError::TenantResolverUnavailable { .. } => "TenantResolverUnavailable",
         DomainError::DownstreamError { .. } => "DownstreamError",
         DomainError::ProtocolError { .. } => "ProtocolError",
         DomainError::UpstreamDisabled { .. } => "UpstreamDisabled",

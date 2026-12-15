@@ -25,12 +25,11 @@ admission-control-sdk = { workspace = true }
 toolkit-policy-evaluation = { workspace = true }
 
 # Platform SDKs
-tenant-resolver-sdk = { workspace = true }
+tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
 types-registry-sdk = { workspace = true, features = ["rest-client"] }
 authz-resolver-sdk = { workspace = true }
 
 # Same-process dependencies whose clients init resolves.
-tenant-resolver = { workspace = true }
 authz-resolver = { workspace = true }
 
 # ToolKit dependencies
@@ -77,6 +76,7 @@ lru = { workspace = true }
 
 [dev-dependencies]
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }
 toolkit = { workspace = true, features = ["test-support"] }
 tokio-util = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

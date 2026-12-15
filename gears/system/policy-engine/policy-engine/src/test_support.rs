@@ -123,11 +123,7 @@ impl FakeTree {
 
 #[async_trait]
 impl HierarchyPort for FakeTree {
-    async fn ancestors(
-        &self,
-        _ctx: &SecurityContext,
-        tenant: TenantId,
-    ) -> Result<Vec<Uuid>, PortError> {
+    async fn ancestors(&self, tenant: TenantId) -> Result<Vec<Uuid>, PortError> {
         self.call()?;
         let mut chain = Vec::new();
         let mut next = Some(tenant.0);
@@ -141,7 +137,6 @@ impl HierarchyPort for FakeTree {
 
     async fn is_reachable(
         &self,
-        _ctx: &SecurityContext,
         from_tenant: TenantId,
         target_tenant: TenantId,
         barrier: BarrierMode,
@@ -151,7 +146,7 @@ impl HierarchyPort for FakeTree {
         self.reaches(from_tenant.0, target_tenant.0, barrier)
     }
 
-    async fn subtree(&self, _ctx: &SecurityContext, root: TenantId) -> Result<Subtree, PortError> {
+    async fn subtree(&self, root: TenantId) -> Result<Subtree, PortError> {
         self.call()?;
         self.subtree_calls.fetch_add(1, Ordering::SeqCst);
         self.node(root.0)?;

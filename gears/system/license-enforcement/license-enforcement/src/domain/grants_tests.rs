@@ -352,7 +352,7 @@ async fn issue_is_refused_by_the_pdp() {
 async fn issue_for_another_tenant_fails_closed_without_tenant_resolver() {
     let env = env().await;
     env.hub
-        .remove::<dyn tenant_resolver_sdk::TenantResolverClient>()
+        .remove::<dyn tenant_resolver_sdk::TenantResolverApi>()
         .unwrap();
     let tenant = Uuid::now_v7();
     let err = env
@@ -366,94 +366,46 @@ async fn issue_for_another_tenant_fails_closed_without_tenant_resolver() {
     );
 }
 
-/// Answers `is_ancestor` with a fixed error; nothing else is called.
-struct FailingResolver(fn() -> tenant_resolver_sdk::TenantResolverError);
-
-#[async_trait::async_trait]
-impl tenant_resolver_sdk::TenantResolverClient for FailingResolver {
-    async fn get_tenant(
-        &self,
-        _: &SecurityContext,
-        _: tenant_resolver_sdk::TenantId,
-    ) -> Result<tenant_resolver_sdk::TenantInfo, tenant_resolver_sdk::TenantResolverError> {
-        unreachable!()
-    }
-
-    async fn get_root_tenant(
-        &self,
-        _: &SecurityContext,
-    ) -> Result<tenant_resolver_sdk::TenantInfo, tenant_resolver_sdk::TenantResolverError> {
-        unreachable!()
-    }
-
-    async fn get_tenants(
-        &self,
-        _: &SecurityContext,
-        _: &[tenant_resolver_sdk::TenantId],
-        _: &tenant_resolver_sdk::GetTenantsOptions,
-    ) -> Result<Vec<tenant_resolver_sdk::TenantInfo>, tenant_resolver_sdk::TenantResolverError>
-    {
-        unreachable!()
-    }
-
-    async fn get_ancestors(
-        &self,
-        _: &SecurityContext,
-        _: tenant_resolver_sdk::TenantId,
-        _: &tenant_resolver_sdk::GetAncestorsOptions,
-    ) -> Result<tenant_resolver_sdk::GetAncestorsResponse, tenant_resolver_sdk::TenantResolverError>
-    {
-        unreachable!()
-    }
-
-    async fn get_descendants(
-        &self,
-        _: &SecurityContext,
-        _: tenant_resolver_sdk::TenantId,
-        _: &tenant_resolver_sdk::GetDescendantsOptions,
-    ) -> Result<tenant_resolver_sdk::GetDescendantsResponse, tenant_resolver_sdk::TenantResolverError>
-    {
-        unreachable!()
-    }
-
-    async fn is_ancestor(
-        &self,
-        _: &SecurityContext,
-        _: tenant_resolver_sdk::TenantId,
-        _: tenant_resolver_sdk::TenantId,
-        _: &tenant_resolver_sdk::IsAncestorOptions,
-    ) -> Result<bool, tenant_resolver_sdk::TenantResolverError> {
-        Err((self.0)())
-    }
-}
-
+/// Only a tenant `NotFound` means "not in the subtree"; any other error of the
+/// resolver, a `NotFound` of another resource included, fails closed as
+/// `DependencyUnavailable`.
 #[tokio::test]
 async fn issue_for_an_unknown_holder_is_an_invalid_argument() {
-    use tenant_resolver_sdk::{TenantId, TenantResolverClient, TenantResolverError};
+    use tenant_resolver_sdk::testing::{MockTenantResolver, Operation};
+    use tenant_resolver_sdk::{TenantId, TenantResolverApi, tenant_not_found};
+    use toolkit_canonical_errors::{CanonicalError, resource_error};
+
+    /// A resource other than a tenant: its `NotFound` is not absence.
+    #[resource_error(gts_id!("cf.core.test.other.v1~"))]
+    struct Other;
 
     let cases = [
+        (tenant_not_found(TenantId(Uuid::nil())), true),
         (
-            FailingResolver(|| TenantResolverError::TenantNotFound {
-                tenant_id: TenantId(Uuid::nil()),
-            }),
-            true,
-        ),
-        (FailingResolver(|| TenantResolverError::Unauthorized), true),
-        (
-            FailingResolver(|| TenantResolverError::ServiceUnavailable("down".into())),
+            Other::not_found("route not found")
+                .with_resource(Uuid::nil().to_string())
+                .create(),
             false,
         ),
+        (
+            Other::permission_denied().with_reason("DENIED").create(),
+            false,
+        ),
+        (CanonicalError::service_unavailable().create(), false),
     ];
-    for (resolver, invalid) in cases {
+    for (error, invalid) in cases {
         let env = env().await;
+        let resolver = Arc::new(MockTenantResolver::with_tenants([]));
+        resolver.fail(Operation::IsAncestor, error);
         env.hub
-            .register::<dyn TenantResolverClient>(Arc::new(resolver));
+            .register::<dyn TenantResolverApi>(Arc::clone(&resolver) as Arc<dyn TenantResolverApi>);
         let tenant = Uuid::now_v7();
         let err = env
             .grants
             .issue(&ctx(tenant), Uuid::now_v7(), vec![terms()], false, token())
             .await
             .unwrap_err();
+        assert_eq!(resolver.calls(Operation::IsAncestor), 1);
         if invalid {
             assert_eq!(reasons(&err), [reason::HOLDER_NOT_IN_SUBTREE]);
         } else {

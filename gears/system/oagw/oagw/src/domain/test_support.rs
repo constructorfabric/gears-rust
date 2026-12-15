@@ -1,6 +1,5 @@
 //! Test utilities for CP and DP integration tests.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,14 +20,20 @@ use authz_resolver_sdk::{
 };
 use credstore_sdk::CredStoreClientV1;
 use oagw_sdk::api::ServiceGatewayClientV1;
+use tenant_resolver_sdk::testing::MockTenantResolver;
+#[cfg(test)]
+use tenant_resolver_sdk::testing::Operation;
 use tenant_resolver_sdk::{
-    GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsResponse,
-    GetTenantsOptions, IsAncestorOptions, TenantId, TenantInfo, TenantRef, TenantResolverClient,
-    TenantResolverError, TenantStatus,
+    GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsPage,
+    GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions, GetTenantResponse,
+    GetTenantsRequest, GetTenantsResponse, IsAncestorOptions, IsAncestorResponse, TenantId,
+    TenantInfo, TenantRef, TenantResolverApi, TenantStatus,
 };
 use toolkit::api::canonical_prelude::CanonicalError;
 use toolkit::client_hub::ClientHub;
-use toolkit_security::{PlatformSecurityContext, SecurityContext};
+use toolkit_security::PlatformSecurityContext;
+#[cfg(test)]
+use toolkit_security::SecurityContext;
 
 /// Build an allow-all `PolicyEnforcer` for tests.
 pub fn allow_all_enforcer() -> PolicyEnforcer {
@@ -414,390 +419,197 @@ impl CredStoreClientV1 for StalledCredStore {
     }
 }
 
+/// A tenant resolver that refuses OAGW itself (`Unauthenticated`) on every
+/// call, as a resolver that rejects OAGW's workload token would.
 #[cfg(test)]
-/// A tenant resolver that refuses OAGW itself (`Unauthorized`) on every
-/// call, as a misconfigured resolver client would.
-pub struct UnauthorizedTenantResolver;
+pub fn unauthorized_tenant_resolver() -> MockTenantResolver {
+    let mock = MockTenantResolver::new();
+    for op in [
+        Operation::GetTenant,
+        Operation::GetRootTenant,
+        Operation::GetTenants,
+        Operation::GetAncestors,
+        Operation::GetDescendants,
+        Operation::IsAncestor,
+    ] {
+        mock.fail(
+            op,
+            CanonicalError::unauthenticated()
+                .with_reason("TENANT_RESOLVER_CALL_UNAUTHENTICATED")
+                .create(),
+        );
+    }
+    mock
+}
 
-#[cfg(test)]
-#[async_trait]
-impl TenantResolverClient for UnauthorizedTenantResolver {
-    async fn get_tenant(
-        &self,
-        _ctx: &SecurityContext,
-        _id: TenantId,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        Err(TenantResolverError::Unauthorized)
-    }
-    async fn get_root_tenant(
-        &self,
-        _ctx: &SecurityContext,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        Err(TenantResolverError::Unauthorized)
-    }
-    async fn get_tenants(
-        &self,
-        _ctx: &SecurityContext,
-        _ids: &[TenantId],
-        _options: &GetTenantsOptions,
-    ) -> Result<Vec<TenantInfo>, TenantResolverError> {
-        Err(TenantResolverError::Unauthorized)
-    }
-    async fn get_ancestors(
-        &self,
-        _ctx: &SecurityContext,
-        _id: TenantId,
-        _options: &GetAncestorsOptions,
-    ) -> Result<GetAncestorsResponse, TenantResolverError> {
-        Err(TenantResolverError::Unauthorized)
-    }
-    async fn get_descendants(
-        &self,
-        _ctx: &SecurityContext,
-        _id: TenantId,
-        _options: &GetDescendantsOptions,
-    ) -> Result<GetDescendantsResponse, TenantResolverError> {
-        Err(TenantResolverError::Unauthorized)
-    }
-    async fn is_ancestor(
-        &self,
-        _ctx: &SecurityContext,
-        _ancestor_id: TenantId,
-        _descendant_id: TenantId,
-        _options: &IsAncestorOptions,
-    ) -> Result<bool, TenantResolverError> {
-        Err(TenantResolverError::Unauthorized)
+/// An active, non-self-managed tenant named after its id, under `parent`.
+fn test_tenant(id: TenantId, parent: Option<TenantId>) -> TenantInfo {
+    let info = TenantInfo::new(
+        id,
+        format!("tenant-{}", &id.to_string()[..8]),
+        TenantStatus::Active,
+    );
+    match parent {
+        Some(parent) => info.with_parent_id(parent),
+        None => info,
     }
 }
 
-/// Mock `TenantResolverClient` for tests.
-///
-/// By default operates in single-tenant mode: every tenant is a root with no
-/// ancestors and no descendants.  Use [`MockTenantResolverClient::with_hierarchy`]
-/// to configure a parent→child chain for hierarchy tests.
-pub struct MockTenantResolverClient {
-    /// Map from tenant_id → (TenantInfo, ordered ancestors [parent..root]).
-    tenants: HashMap<TenantId, (TenantInfo, Vec<TenantRef>)>,
-    /// How many calls it answered, of any method.
-    calls: Arc<std::sync::atomic::AtomicUsize>,
-}
+/// Tenant trees for tests, as the SDK's [`MockTenantResolver`] (real
+/// semantics: an unknown tenant is a tenant `NotFound`).
+pub struct TestTenants;
 
-impl MockTenantResolverClient {
-    /// Create a single-tenant resolver: any tenant_id is treated as a root
-    /// tenant with no ancestors.
-    pub fn single_tenant() -> Self {
-        Self::from_tenants(HashMap::new())
-    }
-
-    fn from_tenants(tenants: HashMap<TenantId, (TenantInfo, Vec<TenantRef>)>) -> Self {
-        Self {
-            tenants,
-            calls: Arc::default(),
-        }
-    }
-
-    /// A counter of the calls this resolver answers, of any method; take it
-    /// before handing the resolver over.
-    pub fn calls(&self) -> Arc<std::sync::atomic::AtomicUsize> {
-        Arc::clone(&self.calls)
-    }
-
-    /// Add `child` under `parent`, which must already be configured. Its
-    /// ancestors are `parent` and the parent's ancestors.
+impl TestTenants {
+    /// A chain ordered root-first: `[root, parent, child]`.
     #[must_use]
-    pub fn with_child(mut self, child: TenantId, parent: TenantId) -> Self {
-        let (parent_info, parent_ancestors) = self
-            .tenants
-            .get(&parent)
-            .cloned()
-            .unwrap_or_else(|| panic!("with_child: parent {parent} is not configured"));
-        let info = TenantInfo {
-            id: child,
-            name: format!("tenant-{}", &child.to_string()[..8]),
-            status: TenantStatus::Active,
-            tenant_type: None,
-            parent_id: Some(parent),
-            self_managed: false,
-        };
-        let mut ancestors = vec![TenantRef::from(parent_info)];
-        ancestors.extend(parent_ancestors);
-        self.tenants.insert(child, (info, ancestors));
-        self
+    pub fn hierarchy(chain: Vec<TenantId>) -> MockTenantResolver {
+        MockTenantResolver::with_tenants(Self::chain(&chain))
     }
 
-    /// Create a resolver where `parent` has multiple direct `children`.
-    ///
-    /// Each child sees `[parent]` as its ancestor chain. Parent has no
-    /// ancestors (it's the root).
-    pub fn with_siblings(parent: TenantId, children: Vec<TenantId>) -> Self {
-        let mut tenants = HashMap::new();
-        let parent_info = TenantInfo {
-            id: parent,
-            name: format!("tenant-{}", &parent.to_string()[..8]),
-            status: TenantStatus::Active,
-            tenant_type: None,
-            parent_id: None,
-            self_managed: false,
-        };
-        tenants.insert(parent, (parent_info, vec![]));
-        for &child in &children {
-            let info = TenantInfo {
-                id: child,
-                name: format!("tenant-{}", &child.to_string()[..8]),
-                status: TenantStatus::Active,
-                tenant_type: None,
-                parent_id: Some(parent),
-                self_managed: false,
-            };
-            let ancestors = vec![TenantRef {
-                id: parent,
-                status: TenantStatus::Active,
-                tenant_type: None,
-                parent_id: None,
-                self_managed: false,
-            }];
-            tenants.insert(child, (info, ancestors));
-        }
-        Self::from_tenants(tenants)
+    /// The tenants of [`Self::hierarchy`].
+    #[must_use]
+    pub fn chain(chain: &[TenantId]) -> Vec<TenantInfo> {
+        chain
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| test_tenant(id, i.checked_sub(1).map(|p| chain[p])))
+            .collect()
     }
 
-    /// Create a resolver with two independent trees (separate roots).
-    ///
-    /// Each root has its own set of direct children. The trees share no
-    /// ancestry. Used for testing cross-tree isolation.
-    pub fn with_two_trees(
+    /// `parent`, a root, with direct `children`.
+    #[must_use]
+    pub fn siblings(parent: TenantId, children: Vec<TenantId>) -> MockTenantResolver {
+        MockTenantResolver::with_tenants(Self::family(parent, &children))
+    }
+
+    /// The tenants of [`Self::siblings`].
+    #[must_use]
+    pub fn family(parent: TenantId, children: &[TenantId]) -> Vec<TenantInfo> {
+        std::iter::once(test_tenant(parent, None))
+            .chain(children.iter().map(|&c| test_tenant(c, Some(parent))))
+            .collect()
+    }
+
+    /// Two independent trees (separate roots), each root with direct
+    /// children, for cross-tree isolation tests.
+    #[must_use]
+    pub fn two_trees(
         root_a: TenantId,
         children_a: Vec<TenantId>,
         root_b: TenantId,
         children_b: Vec<TenantId>,
-    ) -> Self {
-        let mut resolver = Self::with_siblings(root_a, children_a);
-        let parent_info = TenantInfo {
-            id: root_b,
-            name: format!("tenant-{}", &root_b.to_string()[..8]),
-            status: TenantStatus::Active,
-            tenant_type: None,
-            parent_id: None,
-            self_managed: false,
-        };
-        resolver.tenants.insert(root_b, (parent_info, vec![]));
-        for &child in &children_b {
-            let info = TenantInfo {
-                id: child,
-                name: format!("tenant-{}", &child.to_string()[..8]),
-                status: TenantStatus::Active,
-                tenant_type: None,
-                parent_id: Some(root_b),
-                self_managed: false,
-            };
-            let ancestors = vec![TenantRef {
-                id: root_b,
-                status: TenantStatus::Active,
-                tenant_type: None,
-                parent_id: None,
-                self_managed: false,
-            }];
-            resolver.tenants.insert(child, (info, ancestors));
-        }
-        resolver
+    ) -> MockTenantResolver {
+        let mut tenants = Self::family(root_a, &children_a);
+        tenants.extend(Self::family(root_b, &children_b));
+        MockTenantResolver::with_tenants(tenants)
     }
 
-    /// Create a resolver with an explicit hierarchy.
-    ///
-    /// `chain` is ordered root-first: `[root, parent, child]`.  Each entry
-    /// gets ancestors derived automatically from its position in the chain.
-    pub fn with_hierarchy(chain: Vec<TenantId>) -> Self {
-        let mut tenants = HashMap::new();
-        for (i, &id) in chain.iter().enumerate() {
-            let parent_id = if i == 0 { None } else { Some(chain[i - 1]) };
-            let info = TenantInfo {
-                id,
-                name: format!("tenant-{}", &id.to_string()[..8]),
-                status: TenantStatus::Active,
-                tenant_type: None,
-                parent_id,
-                self_managed: false,
-            };
-            // Ancestors for this tenant: walk backwards from parent to root.
-            let ancestors: Vec<TenantRef> = (0..i)
-                .rev()
-                .map(|j| {
-                    let anc_id = chain[j];
-                    let anc_parent = if j == 0 { None } else { Some(chain[j - 1]) };
-                    TenantRef {
-                        id: anc_id,
-                        status: TenantStatus::Active,
-                        tenant_type: None,
-                        parent_id: anc_parent,
-                        self_managed: false,
-                    }
-                })
-                .collect();
-            tenants.insert(id, (info, ancestors));
-        }
-        Self::from_tenants(tenants)
+    /// `child` under `parent`, for extending a tree built from
+    /// [`Self::chain`] or [`Self::family`].
+    #[must_use]
+    pub fn child(child: TenantId, parent: TenantId) -> TenantInfo {
+        test_tenant(child, Some(parent))
+    }
+}
+
+/// A tenant resolver for tests that do not configure tenants: every tenant
+/// is a root of its own, with no ancestors and no descendants.
+///
+/// Kept as a double on [`TenantResolverApi`] instead of the SDK's
+/// [`MockTenantResolver`], which answers only the tenants it is seeded with:
+/// these tests make up tenant ids per request and never declare them. Like
+/// an unseeded tree it has no root tenant (`get_root_tenant` is `Internal`),
+/// so a test that needs one fails loudly.
+#[derive(Default)]
+pub struct SingleTenantResolver {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl SingleTenantResolver {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Add `child` under `parent`, which must already be known.
-    pub fn add_child(&mut self, parent: TenantId, child: TenantId) {
-        let Some((parent_info, parent_ancestors)) = self.tenants.get(&parent).cloned() else {
-            panic!("add_child: unknown parent {parent}");
-        };
-        let mut ancestors = vec![TenantRef::from(parent_info)];
-        ancestors.extend(parent_ancestors);
-        let info = TenantInfo {
-            id: child,
-            name: format!("tenant-{}", &child.to_string()[..8]),
-            status: TenantStatus::Active,
-            tenant_type: None,
-            parent_id: Some(parent),
-            self_managed: false,
-        };
-        self.tenants.insert(child, (info, ancestors));
+    /// How many calls it answered, of any method.
+    #[must_use]
+    pub fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn count(&self) {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn root(id: TenantId) -> TenantInfo {
+        test_tenant(id, None)
     }
 }
 
 #[async_trait]
-impl TenantResolverClient for MockTenantResolverClient {
+impl TenantResolverApi for SingleTenantResolver {
     async fn get_tenant(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: PlatformSecurityContext,
         id: TenantId,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if let Some((info, _)) = self.tenants.get(&id) {
-            return Ok(info.clone());
-        }
-        // Single-tenant fallback: synthesize a root tenant.
-        Ok(TenantInfo {
-            id,
-            name: format!("tenant-{}", &id.to_string()[..8]),
-            status: TenantStatus::Active,
-            tenant_type: None,
-            parent_id: None,
-            self_managed: false,
-        })
+        _options: GetTenantOptions,
+    ) -> Result<GetTenantResponse, CanonicalError> {
+        self.count();
+        Ok(GetTenantResponse::new(Self::root(id)))
     }
 
     async fn get_root_tenant(
         &self,
-        _ctx: &SecurityContext,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // The SDK contract says `get_root_tenant` MUST return a tenant with
-        // `parent_id == None`. If no configured tenant has `parent_id == None`
-        // we surface an Internal error instead of silently synthesizing one,
-        // so tests that expect a root tenant fail loudly when the mock is
-        // set up without one.
-        self.tenants
-            .values()
-            .find(|(info, _)| info.parent_id.is_none())
-            .map(|(info, _)| TenantInfo {
-                parent_id: None,
-                ..info.clone()
-            })
-            .ok_or_else(|| {
-                TenantResolverError::Internal(
-                    "MockTenantResolverClient: no configured tenant has parent_id = None"
-                        .to_owned(),
-                )
-            })
+        _ctx: PlatformSecurityContext,
+        _options: GetRootTenantOptions,
+    ) -> Result<GetRootTenantResponse, CanonicalError> {
+        self.count();
+        Err(CanonicalError::internal("SingleTenantResolver: no root tenant is configured").create())
     }
 
     async fn get_tenants(
         &self,
-        ctx: &SecurityContext,
-        ids: &[TenantId],
-        _options: &GetTenantsOptions,
-    ) -> Result<Vec<TenantInfo>, TenantResolverError> {
-        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut result = Vec::new();
-        for &id in ids {
-            result.push(self.get_tenant(ctx, id).await?);
-        }
-        Ok(result)
+        _ctx: PlatformSecurityContext,
+        req: GetTenantsRequest,
+    ) -> Result<GetTenantsResponse, CanonicalError> {
+        self.count();
+        Ok(GetTenantsResponse::new(
+            req.ids.into_iter().map(Self::root).collect(),
+        ))
     }
 
     async fn get_ancestors(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: PlatformSecurityContext,
         id: TenantId,
-        _options: &GetAncestorsOptions,
-    ) -> Result<GetAncestorsResponse, TenantResolverError> {
-        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if let Some((info, ancestors)) = self.tenants.get(&id) {
-            return Ok(GetAncestorsResponse {
-                tenant: TenantRef::from(info.clone()),
-                ancestors: ancestors.clone(),
-            });
-        }
-        // Single-tenant fallback: root tenant with no ancestors.
-        Ok(GetAncestorsResponse {
-            tenant: TenantRef {
-                id,
-                status: TenantStatus::Active,
-                tenant_type: None,
-                parent_id: None,
-                self_managed: false,
-            },
-            ancestors: vec![],
-        })
+        _options: GetAncestorsOptions,
+    ) -> Result<GetAncestorsResponse, CanonicalError> {
+        self.count();
+        Ok(GetAncestorsResponse::new(
+            TenantRef::from(Self::root(id)),
+            Vec::new(),
+        ))
     }
 
     async fn get_descendants(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: PlatformSecurityContext,
         id: TenantId,
-        options: &GetDescendantsOptions,
-    ) -> Result<GetDescendantsResponse, TenantResolverError> {
-        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let tenant_ref = if let Some((info, _)) = self.tenants.get(&id) {
-            TenantRef::from(info.clone())
-        } else {
-            TenantRef {
-                id,
-                status: TenantStatus::Active,
-                tenant_type: None,
-                parent_id: None,
-                self_managed: false,
-            }
-        };
-        // The whole subtree, as the real resolver returns it (pre-order,
-        // children unordered), down to `max_depth`.
-        let mut descendants: Vec<TenantRef> = Vec::new();
-        let mut stack: Vec<(TenantId, u32)> = vec![(id, 0)];
-        while let Some((parent, depth)) = stack.pop() {
-            if options.max_depth.is_some_and(|max| depth >= max) {
-                continue;
-            }
-            for (info, _) in self.tenants.values() {
-                if info.parent_id == Some(parent) {
-                    descendants.push(TenantRef::from(info.clone()));
-                    stack.push((info.id, depth + 1));
-                }
-            }
-        }
-        Ok(GetDescendantsResponse {
-            tenant: tenant_ref,
-            descendants,
-        })
+        options: GetDescendantsOptions,
+    ) -> Result<GetDescendantsPage, CanonicalError> {
+        self.count();
+        tenant_resolver_sdk::paginate(TenantRef::from(Self::root(id)), Vec::new(), &options)
     }
 
     async fn is_ancestor(
         &self,
-        _ctx: &SecurityContext,
-        ancestor_id: TenantId,
-        descendant_id: TenantId,
-        _options: &IsAncestorOptions,
-    ) -> Result<bool, TenantResolverError> {
-        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if ancestor_id == descendant_id {
-            return Ok(false);
-        }
-        if let Some((_, ancestors)) = self.tenants.get(&descendant_id) {
-            return Ok(ancestors.iter().any(|a| a.id == ancestor_id));
-        }
-        Ok(false)
+        _ctx: PlatformSecurityContext,
+        _ancestor_id: TenantId,
+        _descendant_id: TenantId,
+        _options: IsAncestorOptions,
+    ) -> Result<IsAncestorResponse, CanonicalError> {
+        self.count();
+        Ok(IsAncestorResponse::new(false))
     }
 }
 
@@ -811,7 +623,7 @@ pub use crate::domain::gts_helpers::{
 pub struct TestCpBuilder {
     credentials: Vec<(String, String)>,
     credstore: Option<Arc<dyn CredStoreClientV1>>,
-    tenant_resolver: Option<MockTenantResolverClient>,
+    tenant_resolver: Option<Arc<dyn TenantResolverApi>>,
     circuit_breakers: Option<Arc<CircuitBreakers>>,
 }
 
@@ -850,9 +662,10 @@ impl TestCpBuilder {
         self
     }
 
-    /// Override the tenant resolver (for hierarchy tests).
+    /// Override the tenant resolver (for hierarchy tests; by default every
+    /// tenant is a root, [`SingleTenantResolver`]).
     #[must_use]
-    pub fn with_tenant_resolver(mut self, resolver: MockTenantResolverClient) -> Self {
+    pub fn with_tenant_resolver(mut self, resolver: Arc<dyn TenantResolverApi>) -> Self {
         self.tenant_resolver = Some(resolver);
         self
     }
@@ -866,10 +679,9 @@ impl TestCpBuilder {
     ) -> Arc<dyn ControlPlaneService> {
         let upstream_repo = Arc::new(InMemoryUpstreamRepo::new());
         let route_repo = Arc::new(InMemoryRouteRepo::new());
-        let tenant_resolver: Arc<dyn TenantResolverClient> = Arc::new(
-            self.tenant_resolver
-                .unwrap_or_else(MockTenantResolverClient::single_tenant),
-        );
+        let tenant_resolver = self
+            .tenant_resolver
+            .unwrap_or_else(|| Arc::new(SingleTenantResolver::new()));
         let credstore: Arc<dyn CredStoreClientV1> = self
             .credstore
             .unwrap_or_else(|| Arc::new(MockCredStoreClient::with_secrets(self.credentials)));

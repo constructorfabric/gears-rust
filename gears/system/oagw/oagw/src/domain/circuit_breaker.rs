@@ -430,6 +430,7 @@ pub fn outcome_of_error(err: &DomainError) -> Outcome {
         | DomainError::CredentialStoreUnavailable { .. }
         | DomainError::IdpUnavailable { .. }
         | DomainError::IdpInvalidResponse { .. }
+        | DomainError::TenantResolverUnavailable { .. }
         | DomainError::GuardRejected { .. }
         | DomainError::CorsOriginNotAllowed { .. }
         | DomainError::CorsMethodNotAllowed { .. }

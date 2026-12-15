@@ -1,19 +1,22 @@
 //! `TenantHierarchy` over the tenant resolver, resolved from `ClientHub` at
-//! first use.
+//! each call.
 //!
-//! The tenant resolver SDK publishes no REST projection, so its client cannot
-//! be a `#[toolkit::consumes]` field; it is looked up in the hub when first
-//! asked for, and an unwired resolver is unavailability, not a guess.
+//! The resolver is looked up in the hub when asked for ([`HubTenantResolver`]),
+//! so this gear keeps no `deps` edge to it, and an unwired resolver is
+//! unavailability, not a guess. It is on the platform plane: every read is made
+//! as the platform, whatever the request caller.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use tenant_resolver_sdk::{
-    BarrierMode, GetAncestorsOptions, GetDescendantsOptions, IsAncestorOptions, TenantId,
-    TenantResolverClient, TenantResolverError, TenantStatus,
+    BarrierMode, GetAllDescendantsOptions, GetAncestorsOptions, GetTenantOptions,
+    HubTenantResolver, IsAncestorOptions, TenantId, TenantResolverApi, TenantResolverApiExt,
+    TenantStatus, is_tenant_not_found,
 };
 use toolkit::ClientHub;
-use toolkit_security::SecurityContext;
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_security::PlatformSecurityContext;
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
@@ -21,49 +24,43 @@ use crate::domain::resolution::{Subtree, TenantHierarchy};
 
 /// The adapter.
 pub struct HubTenantHierarchy {
-    hub: Arc<ClientHub>,
+    tenants: HubTenantResolver,
 }
 
 impl HubTenantHierarchy {
     /// Resolve the tenant resolver through this hub.
     #[must_use]
-    pub fn new(hub: Arc<ClientHub>) -> Self {
-        Self { hub }
-    }
-
-    fn client(&self) -> Result<Arc<dyn TenantResolverClient>, DomainError> {
-        self.hub
-            .get::<dyn TenantResolverClient>()
-            .map_err(|e| DomainError::dependency_unavailable("tenant resolver", "be reached", e))
+    pub fn new(hub: &Arc<ClientHub>) -> Self {
+        Self {
+            tenants: HubTenantResolver::new(hub),
+        }
     }
 }
 
 /// The deepest level a descendants request asks the resolver for: well above
-/// the design's ten-level anchor, and the one bound the resolver's SDK offers
-/// on the request itself. A node found at this depth may have children below
+/// the design's ten-level anchor. A node found at this depth may have children below
 /// it, so a walk that reaches it reports itself cut.
 pub const SUBTREE_DEPTH_CEILING: u32 = 32;
 
-fn map(err: TenantResolverError) -> DomainError {
-    match err {
-        TenantResolverError::TenantNotFound { .. } => DomainError::NotFound { resource: "tenant" },
-        other => DomainError::dependency_unavailable("tenant resolver", "answer", other),
+fn map(err: CanonicalError) -> DomainError {
+    if is_tenant_not_found(&err) {
+        DomainError::NotFound { resource: "tenant" }
+    } else {
+        DomainError::dependency_unavailable("tenant resolver", "answer", err)
     }
 }
 
 #[async_trait]
 impl TenantHierarchy for HubTenantHierarchy {
     async fn chain(&self, tenant: Uuid) -> Result<Vec<Uuid>, DomainError> {
-        let client = self.client()?;
         // Barriers ignored: runtime resolution walks the whole chain, because
         // a standalone tenant still needs the platform's defaults.
-        let response = client
+        let response = self
+            .tenants
             .get_ancestors(
-                &SecurityContext::anonymous(),
+                PlatformSecurityContext::outbound_marker(),
                 TenantId(tenant),
-                &GetAncestorsOptions {
-                    barrier_mode: BarrierMode::Ignore,
-                },
+                GetAncestorsOptions::new().with_barrier_mode(BarrierMode::Ignore),
             )
             .await
             .map_err(map)?;
@@ -78,48 +75,53 @@ impl TenantHierarchy for HubTenantHierarchy {
         if caller == target {
             return Ok(true);
         }
-        let client = self.client()?;
-        client
+        self.tenants
             .is_ancestor(
-                &SecurityContext::anonymous(),
+                PlatformSecurityContext::outbound_marker(),
                 TenantId(caller),
                 TenantId(target),
-                &IsAncestorOptions {
-                    barrier_mode: BarrierMode::Respect,
-                },
+                IsAncestorOptions::new().with_barrier_mode(BarrierMode::Respect),
             )
             .await
+            .map(|response| response.is_ancestor)
             .map_err(map)
     }
 
     async fn is_standalone(&self, tenant: Uuid) -> Result<bool, DomainError> {
-        let client = self.client()?;
-        client
-            .get_tenant(&SecurityContext::anonymous(), TenantId(tenant))
+        self.tenants
+            .get_tenant(
+                PlatformSecurityContext::outbound_marker(),
+                TenantId(tenant),
+                GetTenantOptions::new(),
+            )
             .await
-            .map(|info| info.self_managed)
+            .map(|response| response.tenant.self_managed)
             .map_err(map)
     }
 
     async fn subtree(&self, tenant: Uuid, budget: usize) -> Result<Subtree, DomainError> {
-        let client = self.client()?;
-        // Bounded on the request as far as the SDK allows — by depth and by
-        // status. There is no count and no cursor on `get_descendants`, so a
-        // wide tree still comes back whole, and the budget is applied to what
-        // arrived. The statuses are the tenants still administered: a
-        // suspended one keeps its values and comes back, a soft-deleted one is
-        // a tombstone kept for its retention window, neither administered nor
-        // read, and counting it against the budget refused every search at
-        // platform scope on a stand whose suites delete the tenants they create.
-        let response = client
-            .get_descendants(
-                &SecurityContext::anonymous(),
+        // Bounded on the request by depth and by status. Every page is read
+        // (`get_all_descendants`): the walk below is breadth-first and the
+        // pages are pre-order, so no page prefix is a breadth-first prefix; the
+        // budget is applied to what arrived, and a drain that fails fails the
+        // walk rather than cutting it short. The statuses are the tenants still
+        // administered: a suspended one keeps its values and comes back, a
+        // soft-deleted one is a tombstone kept for its retention window,
+        // neither administered nor read, and counting it against the budget
+        // refused every search at platform scope on a stand whose suites
+        // delete the tenants they create. The filter selects what is answered,
+        // not what is walked: a live tenant under a tombstone is answered with
+        // the tombstone as its parent, and the walk below, which starts from
+        // `tenant` and follows only answered tenants, does not reach it.
+        let response = self
+            .tenants
+            .get_all_descendants(
+                PlatformSecurityContext::outbound_marker(),
                 TenantId(tenant),
-                &GetDescendantsOptions {
-                    status: vec![TenantStatus::Active, TenantStatus::Suspended],
-                    barrier_mode: BarrierMode::Respect,
-                    max_depth: Some(SUBTREE_DEPTH_CEILING),
-                },
+                GetAllDescendantsOptions::new()
+                    .with_status([TenantStatus::Active, TenantStatus::Suspended])
+                    .with_barrier_mode(BarrierMode::Respect)
+                    .with_max_depth(SUBTREE_DEPTH_CEILING),
             )
             .await
             .map_err(map)?;

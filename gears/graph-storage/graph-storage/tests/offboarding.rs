@@ -577,7 +577,7 @@ async fn without_a_tenant_resolver_no_tenant_is_offboarded() {
         Arc::clone(&store),
         pdp,
         Arc::new(graph_storage::infra::tenants::HubTenantDirectory::new(
-            Arc::new(toolkit::client_hub::ClientHub::new()),
+            &Arc::new(toolkit::client_hub::ClientHub::new()),
         )),
     );
     let client = GraphStorageLocalClient::new(Arc::clone(&harness.services));
@@ -983,68 +983,78 @@ mod platform {
     use super::*;
     use authz_resolver_sdk::models::EvaluationRequest;
     use graph_storage::infra::tenants::HubTenantDirectory;
+    use tenant_resolver_sdk::testing::{MockTenantResolver, Operation};
     use tenant_resolver_sdk::{
-        GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsResponse,
-        GetTenantsOptions, IsAncestorOptions, TenantId, TenantInfo, TenantResolverClient,
-        TenantResolverError, TenantResolverPluginClient,
+        GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsPage,
+        GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions, GetTenantResponse,
+        GetTenantsRequest, GetTenantsResponse, IsAncestorOptions, IsAncestorResponse, TenantId,
+        TenantResolverApi, TenantResolverPluginBackend,
     };
 
+    /// The static resolver plugin seen through the consumer trait; the two
+    /// traits are the same six reads.
     struct Tree(static_tr_plugin::domain::Service);
 
     #[async_trait]
-    impl TenantResolverClient for Tree {
+    impl TenantResolverApi for Tree {
         async fn get_tenant(
             &self,
-            ctx: &SecurityContext,
+            ctx: PlatformSecurityContext,
             id: TenantId,
-        ) -> Result<TenantInfo, TenantResolverError> {
-            self.0.get_tenant(ctx, id).await
+            options: GetTenantOptions,
+        ) -> Result<GetTenantResponse, CanonicalError> {
+            TenantResolverPluginBackend::get_tenant(&self.0, ctx, id, options).await
         }
 
         async fn get_root_tenant(
             &self,
-            ctx: &SecurityContext,
-        ) -> Result<TenantInfo, TenantResolverError> {
-            self.0.get_root_tenant(ctx).await
+            ctx: PlatformSecurityContext,
+            options: GetRootTenantOptions,
+        ) -> Result<GetRootTenantResponse, CanonicalError> {
+            TenantResolverPluginBackend::get_root_tenant(&self.0, ctx, options).await
         }
 
         async fn get_tenants(
             &self,
-            ctx: &SecurityContext,
-            ids: &[TenantId],
-            options: &GetTenantsOptions,
-        ) -> Result<Vec<TenantInfo>, TenantResolverError> {
-            self.0.get_tenants(ctx, ids, options).await
+            ctx: PlatformSecurityContext,
+            req: GetTenantsRequest,
+        ) -> Result<GetTenantsResponse, CanonicalError> {
+            TenantResolverPluginBackend::get_tenants(&self.0, ctx, req).await
         }
 
         async fn get_ancestors(
             &self,
-            ctx: &SecurityContext,
+            ctx: PlatformSecurityContext,
             id: TenantId,
-            options: &GetAncestorsOptions,
-        ) -> Result<GetAncestorsResponse, TenantResolverError> {
-            self.0.get_ancestors(ctx, id, options).await
+            options: GetAncestorsOptions,
+        ) -> Result<GetAncestorsResponse, CanonicalError> {
+            TenantResolverPluginBackend::get_ancestors(&self.0, ctx, id, options).await
         }
 
         async fn get_descendants(
             &self,
-            ctx: &SecurityContext,
+            ctx: PlatformSecurityContext,
             id: TenantId,
-            options: &GetDescendantsOptions,
-        ) -> Result<GetDescendantsResponse, TenantResolverError> {
-            self.0.get_descendants(ctx, id, options).await
+            options: GetDescendantsOptions,
+        ) -> Result<GetDescendantsPage, CanonicalError> {
+            TenantResolverPluginBackend::get_descendants(&self.0, ctx, id, options).await
         }
 
         async fn is_ancestor(
             &self,
-            ctx: &SecurityContext,
+            ctx: PlatformSecurityContext,
             ancestor_id: TenantId,
             descendant_id: TenantId,
-            options: &IsAncestorOptions,
-        ) -> Result<bool, TenantResolverError> {
-            self.0
-                .is_ancestor(ctx, ancestor_id, descendant_id, options)
-                .await
+            options: IsAncestorOptions,
+        ) -> Result<IsAncestorResponse, CanonicalError> {
+            TenantResolverPluginBackend::is_ancestor(
+                &self.0,
+                ctx,
+                ancestor_id,
+                descendant_id,
+                options,
+            )
+            .await
         }
     }
 
@@ -1090,8 +1100,8 @@ mod platform {
             ))
         };
         let hub = Arc::new(toolkit::client_hub::ClientHub::new());
-        hub.register::<dyn TenantResolverClient>(resolver());
-        let directory = Arc::new(HubTenantDirectory::new(hub));
+        hub.register::<dyn TenantResolverApi>(resolver());
+        let directory = Arc::new(HubTenantDirectory::new(&hub));
         let pdp = TrPdp(tr_authz_plugin::domain::Service::new(resolver()));
         let store = Arc::new(FakeGraphStore::new());
         let harness = Harness::offboarding(
@@ -1138,80 +1148,78 @@ mod platform {
         assert_eq!(conformance::record_of(store.as_ref(), unknown).await, None);
     }
 
-    /// A resolver that answers every question the same way, or never.
-    enum Scripted {
-        Hang,
-        Fail(fn() -> TenantResolverError),
-    }
-
-    impl Scripted {
-        async fn answer<T>(&self) -> Result<T, TenantResolverError> {
-            match self {
-                Self::Hang => std::future::pending().await,
-                Self::Fail(error) => Err(error()),
-            }
-        }
-    }
+    /// A resolver that never answers.
+    ///
+    /// Kept as a double of its own rather than `MockTenantResolver`: the
+    /// deadline test needs a resolver that hangs, which the mock (it answers
+    /// at once) cannot express.
+    struct Hanging;
 
     #[async_trait]
-    impl TenantResolverClient for Scripted {
+    impl TenantResolverApi for Hanging {
         async fn get_tenant(
             &self,
-            _: &SecurityContext,
+            _: PlatformSecurityContext,
             _: TenantId,
-        ) -> Result<TenantInfo, TenantResolverError> {
-            self.answer().await
+            _: GetTenantOptions,
+        ) -> Result<GetTenantResponse, CanonicalError> {
+            std::future::pending().await
         }
 
         async fn get_root_tenant(
             &self,
-            _: &SecurityContext,
-        ) -> Result<TenantInfo, TenantResolverError> {
-            self.answer().await
+            _: PlatformSecurityContext,
+            _: GetRootTenantOptions,
+        ) -> Result<GetRootTenantResponse, CanonicalError> {
+            std::future::pending().await
         }
 
         async fn get_tenants(
             &self,
-            _: &SecurityContext,
-            _: &[TenantId],
-            _: &GetTenantsOptions,
-        ) -> Result<Vec<TenantInfo>, TenantResolverError> {
-            self.answer().await
+            _: PlatformSecurityContext,
+            _: GetTenantsRequest,
+        ) -> Result<GetTenantsResponse, CanonicalError> {
+            std::future::pending().await
         }
 
         async fn get_ancestors(
             &self,
-            _: &SecurityContext,
+            _: PlatformSecurityContext,
             _: TenantId,
-            _: &GetAncestorsOptions,
-        ) -> Result<GetAncestorsResponse, TenantResolverError> {
-            self.answer().await
+            _: GetAncestorsOptions,
+        ) -> Result<GetAncestorsResponse, CanonicalError> {
+            std::future::pending().await
         }
 
         async fn get_descendants(
             &self,
-            _: &SecurityContext,
+            _: PlatformSecurityContext,
             _: TenantId,
-            _: &GetDescendantsOptions,
-        ) -> Result<GetDescendantsResponse, TenantResolverError> {
-            self.answer().await
+            _: GetDescendantsOptions,
+        ) -> Result<GetDescendantsPage, CanonicalError> {
+            std::future::pending().await
         }
 
         async fn is_ancestor(
             &self,
-            _: &SecurityContext,
+            _: PlatformSecurityContext,
             _: TenantId,
             _: TenantId,
-            _: &IsAncestorOptions,
-        ) -> Result<bool, TenantResolverError> {
-            self.answer().await
+            _: IsAncestorOptions,
+        ) -> Result<IsAncestorResponse, CanonicalError> {
+            std::future::pending().await
         }
     }
 
-    fn directory_over(resolver: Scripted) -> HubTenantDirectory {
+    /// The gear's directory over a hub holding `resolver`; the hub is
+    /// returned too, as the directory does not keep it alive.
+    fn directory_over(
+        resolver: Arc<dyn TenantResolverApi>,
+    ) -> (Arc<toolkit::client_hub::ClientHub>, HubTenantDirectory) {
         let hub = Arc::new(toolkit::client_hub::ClientHub::new());
-        hub.register::<dyn TenantResolverClient>(Arc::new(resolver));
-        HubTenantDirectory::new(hub)
+        hub.register::<dyn TenantResolverApi>(resolver);
+        let directory = HubTenantDirectory::new(&hub);
+        (hub, directory)
     }
 
     fn anyone() -> SecurityContext {
@@ -1226,31 +1234,48 @@ mod platform {
     /// request has left, not a request held open with it.
     #[tokio::test(start_paused = true)]
     async fn a_resolver_that_does_not_answer_is_a_deadline() {
-        let answer = directory_over(Scripted::Hang)
+        let (_hub, directory) = directory_over(Arc::new(Hanging));
+        let answer = directory
             .state(&anyone(), Uuid::now_v7(), Duration::from_secs(2))
             .await;
         assert_eq!(answer, Err(DomainError::Deadline));
     }
 
+    /// A resource other than a tenant: its `NotFound` is not absence.
+    #[toolkit_canonical_errors::resource_error(gts_id!("cf.core.test.other.v1~"))]
+    struct Other;
+
     /// Each resolver failure keeps its meaning: a refusal is not an outage,
-    /// an outage is not a refusal, and a fault is neither.
+    /// an outage is not a refusal, and a fault is neither -- a `NotFound` of
+    /// anything but the tenant included.
     #[tokio::test]
     async fn each_resolver_failure_maps_to_its_own_kind() {
-        type Failure = fn() -> TenantResolverError;
-        let cases: [(Failure, &str); 4] = [
-            (|| TenantResolverError::Unauthorized, "AccessDenied"),
-            (|| TenantResolverError::NoPluginAvailable, "Unavailable"),
+        let cases = [
             (
-                || TenantResolverError::ServiceUnavailable("down".to_owned()),
+                Other::permission_denied().with_reason("DENIED").create(),
+                "AccessDenied",
+            ),
+            (
+                CanonicalError::service_unavailable().create(),
                 "Unavailable",
             ),
             (
-                || TenantResolverError::Internal("a bug".to_owned()),
+                tenant_resolver_sdk::error::deadline_exceeded("slow"),
+                "Deadline",
+            ),
+            (CanonicalError::internal("a bug").create(), "Internal"),
+            (
+                Other::not_found("no route")
+                    .with_resource(Uuid::now_v7().to_string())
+                    .create(),
                 "Internal",
             ),
         ];
         for (error, expected) in cases {
-            let answer = directory_over(Scripted::Fail(error))
+            let resolver = Arc::new(MockTenantResolver::with_tenants([]));
+            resolver.fail(Operation::GetTenant, error);
+            let (_hub, directory) = directory_over(Arc::clone(&resolver) as _);
+            let answer = directory
                 .state(&anyone(), Uuid::now_v7(), Duration::from_secs(5))
                 .await
                 .expect_err("a failure");
@@ -1258,7 +1283,19 @@ mod platform {
                 format!("{answer:?}").starts_with(expected),
                 "{expected}: {answer:?}"
             );
+            assert_eq!(resolver.calls(Operation::GetTenant), 1);
         }
+    }
+
+    /// A tenant the resolver does not find is unknown, not live.
+    #[tokio::test]
+    async fn a_tenant_the_resolver_does_not_find_is_unknown() {
+        let resolver = Arc::new(MockTenantResolver::with_tenants([]));
+        let (_hub, directory) = directory_over(resolver);
+        let answer = directory
+            .state(&anyone(), Uuid::now_v7(), Duration::from_secs(5))
+            .await;
+        assert_eq!(answer, Ok(TenantState::Unknown));
     }
 }
 

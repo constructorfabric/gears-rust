@@ -24,6 +24,7 @@ test-utils = [
     "toolkit-http-proxy/test-utils",
     "axum/ws",
     "credstore-sdk/test-util",
+    "tenant-resolver-sdk/test-util",
     "toolkit/bootstrap",
     "dep:async-stream",
     "dep:tower",
@@ -79,8 +80,7 @@ schemars = { workspace = true }
 utoipa = { workspace = true }
 types-registry-sdk = { workspace = true, features = ["rest-client"] }
 authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
-tenant-resolver-sdk = { workspace = true }
-tenant-resolver = { workspace = true }
+tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
 credstore-sdk = { workspace = true }
 credstore = { workspace = true }
 # The proxy cache's change log (ADR-0020), with the `cluster` feature. The SDK
@@ -126,6 +126,7 @@ rcgen = { workspace = true, optional = true }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 cf-gears-oagw = { path = ".", features = ["test-utils"] }
 credstore-sdk = { workspace = true, features = ["test-util"] }
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }
 toolkit = { workspace = true, features = ["bootstrap", "test-support"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 types-registry-sdk = { workspace = true, features = ["test-util"] }

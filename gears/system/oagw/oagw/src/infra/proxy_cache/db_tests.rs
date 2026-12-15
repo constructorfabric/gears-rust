@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use tenant_resolver_sdk::{TenantId, TenantResolverClient};
+use tenant_resolver_sdk::{TenantId, TenantResolverApi};
 #[cfg(feature = "cluster")]
 use tokio_util::sync::CancellationToken;
 #[cfg(feature = "cluster")]
@@ -43,7 +43,7 @@ use crate::domain::services::registry_reconcile::{Unattended, reconcile_registry
 use crate::domain::services::{ControlPlaneService, RegistryProvisioner};
 #[cfg(feature = "cluster")]
 use crate::domain::test_support::ProvisioningMetrics;
-use crate::domain::test_support::{MockTenantResolverClient, UnavailableStorage};
+use crate::domain::test_support::{SingleTenantResolver, TestTenants, UnavailableStorage};
 #[cfg(feature = "cluster")]
 use crate::domain::type_provisioning::ProvisionedUpstream;
 use crate::infra::storage::testing::recorded_sqlite;
@@ -98,7 +98,7 @@ async fn a_second_lookup_runs_no_select(db: Db, recorder: QueryRecorder) {
     let f = CachedPlanes::over(
         Stores::new(Backend::Db(db)),
         recorder,
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(SingleTenantResolver::new()),
     );
     let ctx = provisioning_ctx(tenant).unwrap();
     let upstream = upstream_at(tenant, "api.example.com");
@@ -149,7 +149,7 @@ async fn a_second_lookup_runs_no_select_on_mysql() {
 #[tokio::test]
 async fn not_found_and_disabled_lookups_run_no_select_when_repeated() {
     let tenant = Uuid::new_v4();
-    let f = CachedPlanes::new(Arc::new(MockTenantResolverClient::single_tenant())).await;
+    let f = CachedPlanes::new(Arc::new(SingleTenantResolver::new())).await;
     let ctx = provisioning_ctx(tenant).unwrap();
     let mut off = upstream_at(tenant, "off.example.com");
     off.request.enabled = false;
@@ -220,7 +220,7 @@ async fn leaves_cached<T>(
 #[tokio::test]
 async fn a_write_in_one_tenant_leaves_other_tenants_entries_cached() {
     let [root, a, b] = std::array::from_fn(|_| Uuid::new_v4());
-    let f = CachedPlanes::new(Arc::new(MockTenantResolverClient::with_siblings(
+    let f = CachedPlanes::new(Arc::new(TestTenants::siblings(
         TenantId(root),
         vec![TenantId(a), TenantId(b)],
     )))
@@ -328,7 +328,7 @@ async fn a_write_in_one_tenant_leaves_other_tenants_entries_cached() {
 #[tokio::test]
 async fn deleting_an_upstream_makes_its_alias_not_found_and_its_routes_unmatched() {
     let [root, child] = std::array::from_fn(|_| Uuid::new_v4());
-    let f = CachedPlanes::new(Arc::new(MockTenantResolverClient::with_hierarchy(vec![
+    let f = CachedPlanes::new(Arc::new(TestTenants::hierarchy(vec![
         TenantId(root),
         TenantId(child),
     ])))
@@ -427,7 +427,7 @@ async fn with_the_database_down_cached_lookups_outlive_the_ttl() {
             ..stores
         },
         recorder,
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(SingleTenantResolver::new()),
         TTL,
         Duration::from_hours(1),
     );
@@ -648,7 +648,7 @@ async fn with_the_database_down_hits_are_served_and_misses_fail_until_it_is_back
             ..stores
         },
         recorder,
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(SingleTenantResolver::new()),
     );
     let ctx = provisioning_ctx(tenant).unwrap();
     for host in ["api.example.com", "other.example.com", "third.example.com"] {
@@ -724,8 +724,7 @@ async fn a_write_on_one_replica_is_seen_on_another(hub: &ClientHub) {
     let root = Uuid::new_v4();
     let (db, recorder) = recorded_sqlite().await;
     let stores = Stores::new(Backend::Db(db));
-    let tenants: Arc<dyn TenantResolverClient> =
-        Arc::new(MockTenantResolverClient::single_tenant());
+    let tenants: Arc<dyn TenantResolverApi> = Arc::new(SingleTenantResolver::new());
     let a = CachedPlanes::over(stores.clone(), recorder.clone(), tenants.clone());
     let b = CachedPlanes::over(stores, recorder, tenants);
     let (third, stop_third) = super::testing::publisher(hub, Uuid::new_v4()).await;
@@ -833,7 +832,7 @@ async fn a_reconcile_run_waits_for_the_change_log_once() {
     let hub = Arc::new(ClientHub::new());
     let (cluster, cache) = ClusterFixture::scripted(&hub, |cache| cache);
     let root = Uuid::new_v4();
-    let planes = CachedPlanes::new(Arc::new(MockTenantResolverClient::single_tenant())).await;
+    let planes = CachedPlanes::new(Arc::new(SingleTenantResolver::new())).await;
     let feed = connect(&planes, &hub, &WatchStatus::default()).await;
     let (mut upstreams, routes) = registry_instances(root);
     for alias in ["b.example.com", "c.example.com", "d.example.com"] {
@@ -911,7 +910,7 @@ async fn cluster_gear(
 ) -> Arc<dyn toolkit::contracts::RunnableCapability> {
     use toolkit::registry::RunnableCap;
     // Linked, so the inventory resolves the OAGW gear's dependencies.
-    use {credstore as _, tenant_resolver as _, types_registry as _};
+    use {credstore as _, types_registry as _};
 
     struct ClusterSection(serde_json::Value);
 
@@ -996,8 +995,7 @@ async fn a_lost_change_shows_on_another_replica_after_the_ttl() {
     let tenant = Uuid::new_v4();
     let (db, recorder) = recorded_sqlite().await;
     let stores = Stores::new(Backend::Db(db));
-    let tenants: Arc<dyn TenantResolverClient> =
-        Arc::new(MockTenantResolverClient::single_tenant());
+    let tenants: Arc<dyn TenantResolverApi> = Arc::new(SingleTenantResolver::new());
     let a = CachedPlanes::with_ttl(stores.clone(), recorder.clone(), tenants.clone(), TTL);
     let b = CachedPlanes::with_ttl(stores, recorder, tenants, TTL);
     let hub = Arc::new(ClientHub::new());
@@ -1603,9 +1601,9 @@ impl Model {
 }
 
 /// Three tenants, root first, each the parent of the next.
-fn model_tenants() -> ([Uuid; 3], Arc<dyn TenantResolverClient>) {
+fn model_tenants() -> ([Uuid; 3], Arc<dyn TenantResolverApi>) {
     let tenants: [Uuid; 3] = std::array::from_fn(|_| Uuid::new_v4());
-    let resolver = MockTenantResolverClient::with_hierarchy(tenants.map(TenantId).to_vec());
+    let resolver = TestTenants::hierarchy(tenants.map(TenantId).to_vec());
     (tenants, Arc::new(resolver))
 }
 

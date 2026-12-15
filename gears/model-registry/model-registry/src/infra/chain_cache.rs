@@ -3,7 +3,10 @@
 //! Maps a tenant id to its chain `[T0, a1, …, ak]` (T0 first, root last). A
 //! miss or an expired entry calls Tenant Resolver once per tenant at a time
 //! (single flight), bounded by the configured deadline, with the default
-//! `BarrierMode::Respect`. Expiry counts from the start of that call.
+//! `BarrierMode::Respect`, on the platform plane
+//! (`PlatformSecurityContext::outbound_marker`): the chain is a function of
+//! the tenant alone, so one entry serves every caller in that tenant.
+//! Expiry counts from the start of that call.
 //! Failures are not cached: a failed call is reported to the callers that
 //! waited on it, and the next caller calls again. TTL 0 disables caching.
 
@@ -15,8 +18,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use lru::LruCache;
-use tenant_resolver_sdk::{GetAncestorsOptions, TenantId, TenantResolverClient};
-use toolkit_security::SecurityContext;
+use tenant_resolver_sdk::{GetAncestorsOptions, TenantId, TenantResolverApi};
+use toolkit_security::PlatformSecurityContext;
 use uuid::Uuid;
 
 use crate::domain::clock::Clock;
@@ -115,14 +118,14 @@ pub struct ChainCache {
     ttl: Duration,
     deadline: Duration,
     clock: Arc<dyn Clock>,
-    resolver: Arc<dyn TenantResolverClient>,
+    resolver: Arc<dyn TenantResolverApi>,
 }
 
 impl ChainCache {
     /// `max_entries` must be greater than 0; the config check guarantees it.
     #[must_use]
     pub fn new(
-        resolver: Arc<dyn TenantResolverClient>,
+        resolver: Arc<dyn TenantResolverApi>,
         clock: Arc<dyn Clock>,
         ttl: Duration,
         max_entries: usize,
@@ -144,17 +147,13 @@ impl ChainCache {
 
     /// The caller's chain, T0 first. On a miss the caller waits for the
     /// Tenant Resolver call; concurrent misses for the same tenant share it.
-    pub async fn chain(
-        &self,
-        ctx: &SecurityContext,
-        tenant_id: Uuid,
-    ) -> Result<Arc<[Uuid]>, DomainError> {
+    pub async fn chain(&self, tenant_id: Uuid) -> Result<Arc<[Uuid]>, DomainError> {
         if let Some(chain) = self.lookup(tenant_id) {
             tracing::debug!(%tenant_id, "chain cache hit");
             return Ok(chain);
         }
         if self.entries.is_none() {
-            return self.fetch(ctx, tenant_id).await;
+            return self.fetch(tenant_id).await;
         }
         let gate = GateGuard {
             cache: self,
@@ -170,7 +169,7 @@ impl ChainCache {
             tracing::debug!(%tenant_id, "chain cache shared a failed flight");
             return Err(failure.clone().into_error());
         }
-        let result = self.fill(ctx, tenant_id).await;
+        let result = self.fill(tenant_id).await;
         let number = gate.gate.finished.fetch_add(1, Ordering::AcqRel) + 1;
         *flight = result
             .as_ref()
@@ -181,18 +180,14 @@ impl ChainCache {
     }
 
     /// Under the per-tenant flight lock: a re-check, then one fetch and store.
-    async fn fill(
-        &self,
-        ctx: &SecurityContext,
-        tenant_id: Uuid,
-    ) -> Result<Arc<[Uuid]>, DomainError> {
+    async fn fill(&self, tenant_id: Uuid) -> Result<Arc<[Uuid]>, DomainError> {
         if let Some(chain) = self.lookup(tenant_id) {
             tracing::debug!(%tenant_id, "chain cache hit after shared flight");
             return Ok(chain);
         }
         tracing::debug!(%tenant_id, "chain cache miss");
         let started_at = self.clock.now();
-        let chain = self.fetch(ctx, tenant_id).await?;
+        let chain = self.fetch(tenant_id).await?;
         self.store(tenant_id, Arc::clone(&chain), started_at);
         Ok(chain)
     }
@@ -277,15 +272,12 @@ impl ChainCache {
         self.ttl.saturating_sub(jitter)
     }
 
-    async fn fetch(
-        &self,
-        ctx: &SecurityContext,
-        tenant_id: Uuid,
-    ) -> Result<Arc<[Uuid]>, DomainError> {
-        let options = GetAncestorsOptions::default();
-        let call = self
-            .resolver
-            .get_ancestors(ctx, TenantId(tenant_id), &options);
+    async fn fetch(&self, tenant_id: Uuid) -> Result<Arc<[Uuid]>, DomainError> {
+        let call = self.resolver.get_ancestors(
+            PlatformSecurityContext::outbound_marker(),
+            TenantId(tenant_id),
+            GetAncestorsOptions::new(),
+        );
         let response = match tokio::time::timeout(self.deadline, call).await {
             Ok(Ok(response)) => response,
             Ok(Err(err)) => return Err(DomainError::from_tenant_resolver(err, "get_ancestors")),
@@ -307,8 +299,10 @@ impl ChainCache {
 mod tests {
     use super::*;
     use crate::domain::clock::ManualClock;
-    use crate::testing::{StaticTenantResolver, security_context};
-    use tenant_resolver_sdk::BarrierMode;
+    use crate::testing::StaticTenantResolver;
+    use tenant_resolver_sdk::{BarrierMode, HubTenantResolver};
+    use toolkit::ClientHub;
+    use toolkit_canonical_errors::CanonicalError;
 
     fn cache(
         resolver: Arc<StaticTenantResolver>,
@@ -332,11 +326,10 @@ mod tests {
         let resolver = Arc::new(StaticTenantResolver::new().with_chain(t0, vec![parent, root]));
         let clock = Arc::new(ManualClock::fixed());
         let cache = cache(Arc::clone(&resolver), clock, 30);
-        let ctx = security_context(t0);
 
-        let chain = cache.chain(&ctx, t0).await.unwrap();
+        let chain = cache.chain(t0).await.unwrap();
         assert_eq!(&*chain, &[t0, parent, root]);
-        let again = cache.chain(&ctx, t0).await.unwrap();
+        let again = cache.chain(t0).await.unwrap();
         assert_eq!(&*again, &[t0, parent, root]);
         assert_eq!(resolver.calls(), 1);
         assert_eq!(resolver.last_barrier_mode(), Some(BarrierMode::Respect));
@@ -347,9 +340,8 @@ mod tests {
         let root = Uuid::new_v4();
         let resolver = Arc::new(StaticTenantResolver::new().with_chain(root, vec![]));
         let cache = cache(Arc::clone(&resolver), Arc::new(ManualClock::fixed()), 30);
-        let ctx = security_context(root);
-        assert_eq!(&*cache.chain(&ctx, root).await.unwrap(), &[root]);
-        assert_eq!(&*cache.chain(&ctx, root).await.unwrap(), &[root]);
+        assert_eq!(&*cache.chain(root).await.unwrap(), &[root]);
+        assert_eq!(&*cache.chain(root).await.unwrap(), &[root]);
         assert_eq!(resolver.calls(), 1);
     }
 
@@ -359,14 +351,13 @@ mod tests {
         let resolver = Arc::new(StaticTenantResolver::new().with_chain(t0, vec![]));
         let clock = Arc::new(ManualClock::fixed());
         let cache = cache(Arc::clone(&resolver), Arc::clone(&clock), 30);
-        let ctx = security_context(t0);
-        cache.chain(&ctx, t0).await.unwrap();
+        cache.chain(t0).await.unwrap();
         // Jitter takes at most 10% off, so 26 s is inside every possible TTL.
         clock.advance(chrono::Duration::seconds(26));
-        cache.chain(&ctx, t0).await.unwrap();
+        cache.chain(t0).await.unwrap();
         assert_eq!(resolver.calls(), 1);
         clock.advance(chrono::Duration::seconds(5));
-        cache.chain(&ctx, t0).await.unwrap();
+        cache.chain(t0).await.unwrap();
         assert_eq!(resolver.calls(), 2);
     }
 
@@ -382,15 +373,14 @@ mod tests {
                 .on_call(move || slow.advance(chrono::Duration::seconds(20))),
         );
         let cache = cache(Arc::clone(&resolver), Arc::clone(&clock), 30);
-        let ctx = security_context(t0);
-        cache.chain(&ctx, t0).await.unwrap();
+        cache.chain(t0).await.unwrap();
         // 20 s into every possible TTL (27 to 30 s): 6 s more is still a hit,
         // 5 s after that is past 30 s from the call start.
         clock.advance(chrono::Duration::seconds(6));
-        cache.chain(&ctx, t0).await.unwrap();
+        cache.chain(t0).await.unwrap();
         assert_eq!(resolver.calls(), 1);
         clock.advance(chrono::Duration::seconds(5));
-        cache.chain(&ctx, t0).await.unwrap();
+        cache.chain(t0).await.unwrap();
         assert_eq!(resolver.calls(), 2);
     }
 
@@ -405,9 +395,8 @@ mod tests {
                 .on_call(move || slow.advance(chrono::Duration::seconds(31))),
         );
         let cache = cache(Arc::clone(&resolver), Arc::clone(&clock), 30);
-        let ctx = security_context(t0);
-        assert_eq!(&*cache.chain(&ctx, t0).await.unwrap(), &[t0]);
-        assert_eq!(&*cache.chain(&ctx, t0).await.unwrap(), &[t0]);
+        assert_eq!(&*cache.chain(t0).await.unwrap(), &[t0]);
+        assert_eq!(&*cache.chain(t0).await.unwrap(), &[t0]);
         assert_eq!(resolver.calls(), 2);
     }
 
@@ -416,9 +405,8 @@ mod tests {
         let t0 = Uuid::new_v4();
         let resolver = Arc::new(StaticTenantResolver::new().with_chain(t0, vec![]));
         let cache = cache(Arc::clone(&resolver), Arc::new(ManualClock::fixed()), 0);
-        let ctx = security_context(t0);
-        cache.chain(&ctx, t0).await.unwrap();
-        cache.chain(&ctx, t0).await.unwrap();
+        cache.chain(t0).await.unwrap();
+        cache.chain(t0).await.unwrap();
         assert_eq!(resolver.calls(), 2);
     }
 
@@ -426,11 +414,12 @@ mod tests {
     async fn failures_are_not_cached_and_map_per_design() {
         let t0 = Uuid::new_v4();
         let resolver = Arc::new(StaticTenantResolver::new().failing_with(|| {
-            tenant_resolver_sdk::TenantResolverError::ServiceUnavailable("down".into())
+            CanonicalError::service_unavailable()
+                .with_detail("down")
+                .create()
         }));
         let cache = cache(Arc::clone(&resolver), Arc::new(ManualClock::fixed()), 30);
-        let ctx = security_context(t0);
-        let err = cache.chain(&ctx, t0).await.unwrap_err();
+        let err = cache.chain(t0).await.unwrap_err();
         assert!(matches!(
             err,
             DomainError::DependencyUnavailable {
@@ -438,7 +427,7 @@ mod tests {
                 ..
             }
         ));
-        let err = cache.chain(&ctx, t0).await.unwrap_err();
+        let err = cache.chain(t0).await.unwrap_err();
         assert!(matches!(err, DomainError::DependencyUnavailable { .. }));
         assert_eq!(resolver.calls(), 2);
     }
@@ -452,8 +441,7 @@ mod tests {
                 .with_delay(Duration::from_secs(10)),
         );
         let cache = cache(Arc::clone(&resolver), Arc::new(ManualClock::fixed()), 30);
-        let ctx = security_context(t0);
-        let err = cache.chain(&ctx, t0).await.unwrap_err();
+        let err = cache.chain(t0).await.unwrap_err();
         assert!(matches!(
             err,
             DomainError::DependencyUnavailable {
@@ -475,15 +463,14 @@ mod tests {
                 .with_chain(c, vec![]),
         );
         let cache = cache(Arc::clone(&resolver), Arc::new(ManualClock::fixed()), 30);
-        let ctx = security_context(a);
-        cache.chain(&ctx, a).await.unwrap();
-        cache.chain(&ctx, b).await.unwrap();
-        cache.chain(&ctx, a).await.unwrap(); // a is now most recent
-        cache.chain(&ctx, c).await.unwrap(); // evicts b
+        cache.chain(a).await.unwrap();
+        cache.chain(b).await.unwrap();
+        cache.chain(a).await.unwrap(); // a is now most recent
+        cache.chain(c).await.unwrap(); // evicts b
         assert_eq!(resolver.calls(), 3);
-        cache.chain(&ctx, a).await.unwrap();
+        cache.chain(a).await.unwrap();
         assert_eq!(resolver.calls(), 3);
-        cache.chain(&ctx, b).await.unwrap();
+        cache.chain(b).await.unwrap();
         assert_eq!(resolver.calls(), 4);
     }
 
@@ -500,12 +487,10 @@ mod tests {
             Arc::new(ManualClock::fixed()),
             30,
         ));
-        let ctx = security_context(t0);
         let tasks: Vec<_> = (0..8)
             .map(|_| {
                 let cache = Arc::clone(&cache);
-                let ctx = ctx.clone();
-                tokio::spawn(async move { cache.chain(&ctx, t0).await.map(|c| c.len()) })
+                tokio::spawn(async move { cache.chain(t0).await.map(|c| c.len()) })
             })
             .collect();
         for task in tasks {
@@ -528,12 +513,10 @@ mod tests {
             Arc::new(ManualClock::fixed()),
             30,
         ));
-        let ctx = security_context(t0);
         let tasks: Vec<_> = (0..8)
             .map(|_| {
                 let cache = Arc::clone(&cache);
-                let ctx = ctx.clone();
-                tokio::spawn(async move { cache.chain(&ctx, t0).await })
+                tokio::spawn(async move { cache.chain(t0).await })
             })
             .collect();
         for task in tasks {
@@ -548,7 +531,7 @@ mod tests {
         assert_eq!(resolver.calls(), 1, "one deadline for the whole burst");
         assert_eq!(cache.inflight_len(), 0);
 
-        cache.chain(&ctx, t0).await.unwrap_err();
+        cache.chain(t0).await.unwrap_err();
         assert_eq!(resolver.calls(), 2, "the failure is not cached");
     }
 
@@ -559,8 +542,8 @@ mod tests {
         // `b` is unknown to the resolver, so its call fails.
         let resolver = Arc::new(StaticTenantResolver::new().with_chain(a, vec![]));
         let cache = cache(Arc::clone(&resolver), Arc::new(ManualClock::fixed()), 30);
-        cache.chain(&security_context(a), a).await.unwrap();
-        cache.chain(&security_context(b), b).await.unwrap_err();
+        cache.chain(a).await.unwrap();
+        cache.chain(b).await.unwrap_err();
         assert_eq!(cache.inflight_len(), 0);
     }
 
@@ -579,13 +562,36 @@ mod tests {
             2,
             Duration::from_secs(60),
         );
-        let ctx = security_context(t0);
-        let call = cache.chain(&ctx, t0);
+        let call = cache.chain(t0);
         assert!(
             tokio::time::timeout(Duration::from_secs(1), call)
                 .await
                 .is_err()
         );
+        assert_eq!(cache.inflight_len(), 0);
+    }
+
+    /// No tenant resolver registered (yet): the chain read fails as the
+    /// dependency being unavailable, and nothing is cached.
+    #[tokio::test]
+    async fn a_missing_resolver_is_dependency_unavailable() {
+        let hub = Arc::new(ClientHub::new());
+        let cache = ChainCache::new(
+            Arc::new(HubTenantResolver::new(&hub)),
+            Arc::new(ManualClock::fixed()),
+            Duration::from_secs(30),
+            2,
+            Duration::from_millis(50),
+        );
+        for _ in 0..2 {
+            assert!(matches!(
+                cache.chain(Uuid::new_v4()).await,
+                Err(DomainError::DependencyUnavailable {
+                    dependency: Dependency::TenantResolver,
+                    ..
+                })
+            ));
+        }
         assert_eq!(cache.inflight_len(), 0);
     }
 }

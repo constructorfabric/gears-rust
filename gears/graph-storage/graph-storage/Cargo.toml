@@ -63,7 +63,7 @@ authz-resolver = { workspace = true }
 authz-resolver-sdk = { workspace = true }
 # Offboarding asks the platform whether a tenant is marked deleted before it
 # fences it; the resolver is looked up when that is asked, not at boot.
-tenant-resolver-sdk = { workspace = true }
+tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
 # Lets a test check the offboarding order names every kind of state.
 strum = { workspace = true }
 # Spreads the offboarding worker's passes so replicas started together drift
@@ -84,6 +84,7 @@ toolkit-db = { workspace = true, features = ["pg"] }
 toolkit-db-macros = { workspace = true }
 
 [dev-dependencies]
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 # Re-imports this crate with `test-support` on, so the in-memory double is
 # available to `tests/`. Cargo unifies the lib-under-test edge with this one

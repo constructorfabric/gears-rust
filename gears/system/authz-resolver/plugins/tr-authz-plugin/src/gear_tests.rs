@@ -1,8 +1,15 @@
 use std::sync::Arc;
 
-use authz_resolver_sdk::{AuthZResolverPluginClient, AuthZResolverPluginSpecV1};
+use authz_resolver_sdk::models::{
+    Action, EvaluationRequest, EvaluationRequestContext, Resource, Subject, TenantContext,
+};
+use authz_resolver_sdk::{
+    AuthZResolverError, AuthZResolverPluginClient, AuthZResolverPluginSpecV1,
+    EvaluationBatchRequest, EvaluationsSemantic, TenantMode,
+};
 use serde_json::json;
-use tenant_resolver_sdk::TenantResolverClient;
+use tenant_resolver_sdk::TenantResolverApi;
+use tenant_resolver_sdk::testing::MockTenantResolver;
 use tokio_util::sync::CancellationToken;
 use toolkit::Gear;
 use toolkit::client_hub::{ClientHub, ClientScope};
@@ -13,7 +20,7 @@ use toolkit::gts_publication::{GtsManifest, GtsPublicationCapability as _};
 use uuid::Uuid;
 
 use super::TrAuthZPlugin;
-use crate::domain::test_support::MockTr;
+use crate::domain::test_support::tenant;
 
 const SEGMENT: &str = "cf.builtin.tr_authz_resolver.plugin.v1";
 
@@ -49,7 +56,7 @@ fn instance(priority: i16) -> (String, serde_json::Value) {
 
 fn host() -> Arc<ClientHub> {
     let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn TenantResolverClient>(Arc::new(MockTr::empty()));
+    hub.register::<dyn TenantResolverApi>(Arc::new(MockTenantResolver::with_tenants(Vec::new())));
     hub
 }
 
@@ -98,18 +105,117 @@ async fn init_binds_the_admitted_instance() {
     assert!(backend_published(&hub, &instance(7).0));
 }
 
-/// Without the tenant resolver the plugin could not evaluate anything: its
-/// `init` fails before binding.
+/// A request of `subject`: a list (`resource` `None`) or a read of a resource
+/// owned by `resource`'s tenant, in `mode` without an explicit root.
+fn request(subject: Uuid, resource: Option<Uuid>, mode: TenantMode) -> EvaluationRequest {
+    EvaluationRequest {
+        subject: Subject {
+            id: Uuid::now_v7(),
+            subject_type: None,
+            properties: [("tenant_id".to_owned(), json!(subject.to_string()))]
+                .into_iter()
+                .collect(),
+        },
+        action: Action {
+            name: if resource.is_some() { "get" } else { "list" }.to_owned(),
+        },
+        resource: Resource {
+            resource_type: "test".to_owned(),
+            id: resource.map(|_| Uuid::now_v7()),
+            properties: resource
+                .map(|owner| ("owner_tenant_id".to_owned(), json!(owner.to_string())))
+                .into_iter()
+                .collect(),
+        },
+        context: EvaluationRequestContext {
+            tenant_context: Some(TenantContext {
+                mode,
+                ..TenantContext::default()
+            }),
+            token_scopes: vec![],
+            require_constraints: true,
+            capabilities: vec![],
+            supported_properties: vec![],
+            bearer_token: None,
+        },
+    }
+}
+
+/// Requests of `subject` covering a rule that drains descendants (R8) and
+/// rules that allow without asking the resolver anything: R7 (root only, no
+/// explicit root) and R4 and R3 over the subject's own tenant.
+fn requests(subject: Uuid) -> Vec<(&'static str, EvaluationRequest)> {
+    vec![
+        ("R8", request(subject, None, TenantMode::Subtree)),
+        ("R7", request(subject, None, TenantMode::RootOnly)),
+        (
+            "R4 same tenant",
+            request(subject, Some(subject), TenantMode::Subtree),
+        ),
+        (
+            "R3 same tenant",
+            request(subject, Some(subject), TenantMode::RootOnly),
+        ),
+    ]
+}
+
+/// The plugin starts without the tenant resolver: it binds, evaluations fail
+/// closed with `ServiceUnavailable` (never a decision, not even for a rule
+/// that needs no resolver call) until a resolver is registered, and then
+/// answer through it.
 #[tokio::test]
-async fn a_host_without_the_tenant_resolver_fails_init_before_binding() {
+async fn starts_without_a_tenant_resolver_and_uses_one_registered_later() {
     let hub = Arc::new(ClientHub::new());
     let (id, _) = instance(7);
 
     admitted_init(&hub, 7)
         .await
-        .expect_err("no tenant resolver");
+        .expect("init needs no tenant resolver");
+    let client = hub
+        .try_get_scoped::<dyn AuthZResolverPluginClient>(&ClientScope::gts_id(&id))
+        .expect("the admitted instance is bound");
 
-    assert!(!backend_published(&hub, &id));
+    let subject = Uuid::now_v7();
+    let batch = || {
+        EvaluationBatchRequest::from_requests(
+            requests(subject).into_iter().map(|(_, r)| r).collect(),
+            EvaluationsSemantic::ExecuteAll,
+        )
+    };
+    for (rule, request) in requests(subject) {
+        let err = client
+            .evaluate(request)
+            .await
+            .expect_err("no resolver: the evaluation fails, it is not denied or allowed");
+        assert!(
+            matches!(err, AuthZResolverError::ServiceUnavailable(_)),
+            "{rule}: {err:?}"
+        );
+    }
+    let err = client
+        .evaluate_batch(&batch())
+        .await
+        .expect_err("no resolver: the batch fails");
+    assert!(
+        matches!(err, AuthZResolverError::ServiceUnavailable(_)),
+        "{err:?}"
+    );
+
+    hub.register::<dyn TenantResolverApi>(Arc::new(MockTenantResolver::with_tenants(vec![
+        tenant(subject, None),
+    ])));
+    for (rule, request) in requests(subject) {
+        let response = client
+            .evaluate(request)
+            .await
+            .expect("the resolver registered later answers");
+        assert!(response.decision, "{rule}: allowed");
+    }
+    let responses = client
+        .evaluate_batch(&batch())
+        .await
+        .expect("the batch is answered");
+    assert!(responses.iter().all(|r| r.decision), "{responses:?}");
 }
 
 /// Outside the runtime there is no admitted manifest: nothing is bound.

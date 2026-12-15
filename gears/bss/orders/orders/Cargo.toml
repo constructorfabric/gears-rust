@@ -56,9 +56,9 @@ sea-orm = { workspace = true }
 sea-orm-migration = { workspace = true }
 toolkit-db-macros = { workspace = true }
 event-broker-sdk = { workspace = true, features = ["db", "outbox"] }
-tenant-resolver-sdk = { workspace = true }
-# Required gear dependencies (D-200): the platform root-tenant source and the real broker.
-tenant-resolver = { workspace = true }
+tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
+# Required gear dependency (D-200): the real broker. The platform root-tenant source is
+# looked up in the hub through `tenant-resolver-sdk`, with no gear dependency.
 event-broker = { workspace = true }
 time = { workspace = true }
 toolkit-security = { workspace = true }
@@ -86,6 +86,7 @@ toolkit = { workspace = true, features = ["db"] }
 toolkit-db = { workspace = true, features = ["pg"] }
 
 [dev-dependencies]
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 # Gate deadline, retry and breaker tests use Tokio's paused test clock directly.
 tokio = { workspace = true, features = ["test-util"] }

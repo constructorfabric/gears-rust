@@ -42,10 +42,13 @@ struct OrdersRuntime {
     /// authority is validated at init; the catalog clients are bound from `serve`. No route, SDK
     /// method or engine path reads them yet.
     gate: Arc<crate::infra::gate::GatePorts>,
-    /// Event Broker and the tenant resolver publish their clients after Orders' init (the broker
-    /// in its REST phase), so the producer is bound from `serve` through this hub; the gate's
-    /// Pricing and Products clients (no dependency edge) are bound from `serve` the same way.
+    /// Event Broker publishes its client after Orders' init (in its REST phase), so the producer
+    /// is bound from `serve` through this hub; the gate's Pricing and Products clients (no
+    /// dependency edge) are bound from `serve` the same way.
     hub: Arc<toolkit::ClientHub>,
+    /// The platform tenant resolver (no dependency edge), looked up in the hub when the producer
+    /// binds: while none is registered the binding fails as `tenant-resolver-unavailable`.
+    tenants: tenant_resolver_sdk::HubTenantResolver,
     producer: crate::infra::broker::ProducerSettings,
     dependency_timeout: Duration,
     _config: OrdersConfig,
@@ -65,9 +68,10 @@ const BIND_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// Its GTS declarations — the permission catalog, the resource, error, reason and category types,
 /// the category instances (`entities`) and the event contract (the crate's collector) — are
 /// published by the runtime and admitted before any application `init`.
+#[toolkit::consumes(contract = tenant_resolver_sdk::TenantResolverApi, from = "tenant-resolver")]
 #[toolkit::gear(
     name = "bss-orders",
-    deps = [authz_resolver, authn_resolver, tenant_resolver, event_broker],
+    deps = [authz_resolver, authn_resolver, event_broker],
     capabilities = [db, rest, stateful],
     lifecycle(entry = "serve", stop_timeout = "30s"),
     gts_publication(crates = [crate], entities = Self::gts_entities)
@@ -289,10 +293,7 @@ impl BssOrdersGear {
                     .hub
                     .get::<dyn event_broker_sdk::EventBrokerApi>()
                     .ok(),
-                runtime
-                    .hub
-                    .get::<dyn tenant_resolver_sdk::TenantResolverClient>()
-                    .ok(),
+                runtime.tenants.resolver().ok(),
                 runtime.db.clone(),
                 &runtime.producer,
                 runtime.dependency_timeout,
@@ -589,6 +590,7 @@ impl Gear for BssOrdersGear {
             registries,
             gate: Arc::clone(&gate),
             hub: ctx.client_hub(),
+            tenants: tenant_resolver_sdk::HubTenantResolver::new(&ctx.client_hub()),
             producer,
             dependency_timeout,
             _config: config,

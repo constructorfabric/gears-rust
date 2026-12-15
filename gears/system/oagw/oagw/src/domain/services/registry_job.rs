@@ -10,9 +10,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::FutureExt;
 use parking_lot::RwLock;
-use tenant_resolver_sdk::TenantResolverClient;
+use tenant_resolver_sdk::{GetRootTenantOptions, TenantResolverApi};
 use tokio_util::sync::CancellationToken;
 use toolkit_macros::domain_model;
+use toolkit_security::PlatformSecurityContext;
 use tracing::{error, info, warn};
 
 use super::RegistryProvisioner;
@@ -24,7 +25,6 @@ use super::registry_state::jitter;
 use super::registry_state::{
     Gate, InputSource, RegistryInputs, RunOutcome, gated_reconcile, log_outcome,
 };
-use super::system_identity::bootstrap_ctx;
 use crate::domain::ports::OagwMetricsPort;
 use crate::domain::ports::metric_labels::provisioning_outcome;
 use crate::domain::type_provisioning::TypeProvisioningService;
@@ -38,7 +38,7 @@ pub(crate) struct RegistryJob {
     /// The registry instances.
     pub(crate) provisioning: Arc<dyn TypeProvisioningService>,
     /// The root tenant, for instances that name none.
-    pub(crate) tenant_resolver: Arc<dyn TenantResolverClient>,
+    pub(crate) tenant_resolver: Arc<dyn TenantResolverApi>,
     /// Failures and run outcomes.
     pub(crate) metrics: Arc<dyn OagwMetricsPort>,
     /// The gate on a database backend; `None` in memory, where each process
@@ -120,14 +120,16 @@ impl InputSource for RegistryJob {
         )
         .await??;
         let root_tenant_id = if needs_root_tenant(&upstreams, &routes) {
-            let ctx = bootstrap_ctx()?;
             let root = bounded(
                 "resolving the root tenant",
-                self.tenant_resolver.get_root_tenant(&ctx),
+                self.tenant_resolver.get_root_tenant(
+                    PlatformSecurityContext::outbound_marker(),
+                    GetRootTenantOptions::new(),
+                ),
             )
             .await?
             .map_err(|e| anyhow::anyhow!("Failed to resolve root tenant: {e}"))?;
-            Some(root.id.0)
+            Some(root.tenant.id.0)
         } else {
             None
         };

@@ -46,6 +46,7 @@ use crate::infra::tenant_defaults::SettingsServiceDefaults;
 /// read, with tenant-scoped storage and an in-process client.
 ///
 /// @cpt-dod:cpt-cf-construct-dod-gear-foundation-anatomy:p1
+#[toolkit::consumes(contract = tenant_resolver_sdk::TenantResolverApi, from = "tenant-resolver")]
 #[toolkit::gear(
     name = "construct",
     deps = [authz_resolver, types_registry, graph_storage],

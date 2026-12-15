@@ -1,6 +1,6 @@
 //! TR `AuthZ` Resolver Plugin
 //!
-//! `AuthZ` plugin that resolves tenant hierarchy via `TenantResolverClient`.
+//! `AuthZ` plugin that resolves tenant hierarchy via `TenantResolverApi`.
 //! Produces `In(owner_tenant_id)` predicates for tenant scoping,
 //! plus `InGroup`/`InGroupSubtree` predicates from the `group_ids` /
 //! `ancestor_group_ids` resource properties when the PEP advertises the

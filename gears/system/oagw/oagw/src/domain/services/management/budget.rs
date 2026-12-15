@@ -10,7 +10,8 @@ use super::merge::{
     window_to_secs,
 };
 
-use toolkit_security::SecurityContext;
+use tenant_resolver_sdk::{GetAllDescendantsOptions, TenantId, TenantResolverApiExt};
+use toolkit_security::{PlatformSecurityContext, SecurityContext};
 use uuid::Uuid;
 
 /// Validate budget configuration field constraints per ADR 0004 schema.
@@ -143,7 +144,6 @@ impl ControlPlaneServiceImpl {
     /// allocations count (see [`direct_allocations`]).
     pub(super) async fn validate_budget_allocation(
         &self,
-        ctx: &SecurityContext,
         requesting_tenant: Uuid,
         ancestor: Option<&crate::domain::model::Upstream>,
         alias: &str,
@@ -176,16 +176,18 @@ impl ControlPlaneServiceImpl {
         };
         let ratio = ancestor_budget.overcommit_ratio.unwrap_or(1.0);
 
-        // Get the ancestor's descendant tree first, then query only upstreams
-        // belonging to those tenants — avoids loading upstreams from unrelated trees.
+        // Get the ancestor's descendant tree first (every page), then query
+        // only upstreams belonging to those tenants — avoids loading upstreams
+        // from unrelated trees.
         let descendant_resp = self
             .tenant_resolver
-            .get_descendants(
-                ctx,
-                tenant_resolver_sdk::TenantId(ancestor.tenant_id),
-                &tenant_resolver_sdk::GetDescendantsOptions::default(),
+            .get_all_descendants(
+                PlatformSecurityContext::outbound_marker(),
+                TenantId(ancestor.tenant_id),
+                GetAllDescendantsOptions::new(),
             )
-            .await?;
+            .await
+            .map_err(DomainError::from_tenant_resolver)?;
         let tree_ids: HashSet<Uuid> = descendant_resp.descendants.iter().map(|t| t.id.0).collect();
 
         let siblings = self
@@ -254,14 +256,16 @@ impl ControlPlaneServiceImpl {
         let ratio = budget.overcommit_ratio.unwrap_or(1.0);
 
         let tenant_id = ctx.subject_tenant_id();
+        // The whole subtree, every page.
         let descendant_resp = self
             .tenant_resolver
-            .get_descendants(
-                ctx,
-                tenant_resolver_sdk::TenantId(tenant_id),
-                &tenant_resolver_sdk::GetDescendantsOptions::default(),
+            .get_all_descendants(
+                PlatformSecurityContext::outbound_marker(),
+                TenantId(tenant_id),
+                GetAllDescendantsOptions::new(),
             )
-            .await?;
+            .await
+            .map_err(DomainError::from_tenant_resolver)?;
         let tree_ids: HashSet<Uuid> = descendant_resp.descendants.iter().map(|t| t.id.0).collect();
 
         if tree_ids.is_empty() {

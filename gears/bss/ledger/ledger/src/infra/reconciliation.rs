@@ -26,6 +26,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use sea_orm::{ColumnTrait, Condition, EntityTrait, FromQueryResult, QuerySelect};
 use serde_json::json;
@@ -58,7 +59,9 @@ use crate::infra::storage::entity::journal_entry;
 use crate::infra::storage::repo::{
     ExceptionQueueRepo, JournalRepo, RecognitionRepo, ReconciliationRunRepo,
 };
-use crate::infra::tenant_lifecycle::{LifecyclePlan, TenantLifecycleReader, plan_lifecycle};
+use crate::infra::tenant_lifecycle::{
+    LifecyclePlan, LifecycleUnavailable, TenantLifecycleReader, plan_lifecycle,
+};
 use time::OffsetDateTime;
 
 // The stored check types are defined once in the domain, below both this
@@ -184,6 +187,9 @@ pub struct ReconciliationFramework {
     /// The budgeted, rotating reclaim of deleted tenants' uneventful runs.
     purger: RetiredRunPurger,
     config: ReconConfig,
+    /// Whether "no tenant registry is registered" was logged since the
+    /// registry was last seen: said once per absence, not every tick.
+    registry_missing_said: AtomicBool,
 }
 
 impl ReconciliationFramework {
@@ -226,6 +232,7 @@ impl ReconciliationFramework {
             lifecycle,
             purger,
             config,
+            registry_missing_said: AtomicBool::new(false),
         }
     }
 
@@ -295,6 +302,13 @@ impl ReconciliationFramework {
     /// nothing, and counts the fallback in
     /// `ledger_reconciliation_lifecycle_unavailable_total{reason}`.
     ///
+    /// **No registry registered at all** is different: the tick reconciles and
+    /// purges nothing (counted with reason `not_registered`, and logged once per
+    /// absence). The fallback above covers a registry that is briefly down;
+    /// applied to a process that has none, it would reconcile the whole history
+    /// every tick — the growth this gate exists to stop. Once a registry is
+    /// registered, the next tick runs normally.
+    ///
     /// # Errors
     /// Returns `Err` only if the up-front tenant enumeration fails (DB unreachable).
     pub async fn run(&self) -> anyhow::Result<()> {
@@ -348,11 +362,35 @@ impl ReconciliationFramework {
 
     /// Classify the ledger-derived candidate set against the tenant registry.
     /// Returns the plan and whether it came from a trusted registry answer; an
-    /// untrusted answer yields [`LifecyclePlan::reconcile_all`], and the purge
-    /// must not run on it.
+    /// untrusted answer yields [`LifecyclePlan::reconcile_all`] (or the empty
+    /// plan when no registry is registered), and the purge must not run on it.
     async fn plan_tick(&self, candidates: &[Uuid]) -> (LifecyclePlan, bool) {
         let answer = self.lifecycle.lifecycles(candidates).await;
-        match plan_lifecycle(candidates, answer, self.config.unregistered_tenants) {
+        let planned = plan_lifecycle(candidates, answer, self.config.unregistered_tenants);
+        let skipped = matches!(
+            planned,
+            Err(LifecycleUnavailable::NotRegistered | LifecycleUnavailable::Unreachable)
+        );
+        if !skipped {
+            self.registry_missing_said.store(false, Ordering::Relaxed);
+        }
+        match planned {
+            Err(
+                missing @ (LifecycleUnavailable::NotRegistered | LifecycleUnavailable::Unreachable),
+            ) => {
+                self.metrics
+                    .reconciliation_lifecycle_unavailable(missing.reason());
+                if !self.registry_missing_said.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        target: "bss-ledger",
+                        candidates = candidates.len(),
+                        reason = missing.reason(),
+                        "recon tick: no tenant registry can answer; reconciling and purging \
+                         nothing until one does"
+                    );
+                }
+                (LifecyclePlan::default(), false)
+            }
             Ok(plan) => {
                 self.metrics
                     .reconciliation_retired_tenants("deleted", saturating_i64(plan.deleted.len()));
@@ -1112,3 +1150,7 @@ mod tests;
 #[cfg(test)]
 #[path = "reconciliation_scale_tests.rs"]
 mod scale_tests;
+
+#[cfg(test)]
+#[path = "reconciliation_lifecycle_tests.rs"]
+mod lifecycle_tests;

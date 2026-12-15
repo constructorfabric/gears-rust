@@ -35,7 +35,7 @@ authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
 # `rest-client`: the default publisher of `gts_publication(...)` builds its
 # registry client from it.
 types-registry-sdk = { workspace = true, features = ["rest-client"] }
-tenant-resolver-sdk = { workspace = true }
+tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
 types-registry = { workspace = true }
 # The Credential Store behind the Secret Manager: plaintext lives there, the
 # settings row holds the reference (DESIGN.md §4.2 *Secret Manager*).
@@ -92,6 +92,7 @@ futures-util = { workspace = true }
 
 [dev-dependencies]
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }
 serde_json = { workspace = true }
 # The manifest admission test boots the real types registry under the host
 # runtime, whose database manager is configured through a `Figment`.

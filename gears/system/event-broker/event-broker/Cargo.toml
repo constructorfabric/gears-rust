@@ -200,9 +200,9 @@ tempfile = { workspace = true }
 types-registry-sdk = { workspace = true, features = ["test-util"] }
 # The publish and consume PDP tests use the real tr-authz service.
 tr-authz-plugin = { package = "cf-gears-tr-authz-plugin", path = "../../authz-resolver/plugins/tr-authz-plugin" }
-# `domain/pdp_fixtures.rs` implements `TenantResolverClient` over an
-# in-memory tenant tree for tr-authz.
-tenant-resolver-sdk = { workspace = true }
+# `domain/pdp_fixtures.rs` serves tr-authz the example tenant tree through the
+# SDK's `MockTenantResolver`.
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }
 # The lib's PDP tests (`domain/*pdp_tests.rs`) run against the real static-authz service.
 static-authz-plugin = { package = "cf-gears-static-authz-plugin", path = "../../authz-resolver/plugins/static-authz-plugin" }
 # The full-process integration tests that spawn the server binary live in the

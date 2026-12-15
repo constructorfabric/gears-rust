@@ -9,9 +9,12 @@ gdl_version = "1.0"
 
 TR_SDK = cargo(crate_name = "cf-gears-types-registry-sdk", lib = "types_registry_sdk", path = "../../types-registry/types-registry-sdk", features = ["rest-client"])
 
+TENANT_SDK = cargo(crate_name = "cf-gears-tenant-resolver-sdk", lib = "tenant_resolver_sdk", path = "../../tenant-resolver/tenant-resolver-sdk", features = ["rest-client"])
+
 gear(
-    deps = ["authz-resolver", "tenant-resolver"],
+    deps = ["authz-resolver"],
     consumes = [
+        consume(contract = "TenantResolverApi", rust = "tenant_resolver_sdk::TenantResolverApi", sdk = TENANT_SDK),
         consume(contract = "PlatformTypesRegistryApi", rust = "types_registry_sdk::PlatformTypesRegistryApi", sdk = TR_SDK),
         consume(contract = "TypesRegistryApi", rust = "types_registry_sdk::TypesRegistryApi", sdk = TR_SDK),
     ],

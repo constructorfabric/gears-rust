@@ -22,11 +22,8 @@ use license_resolver_sdk::{
 };
 use sea_orm_migration::MigratorTrait;
 use serde_json::json;
-use tenant_resolver_sdk::{
-    BarrierMode, GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions,
-    GetDescendantsResponse, GetTenantsOptions, IsAncestorOptions, TenantId, TenantInfo,
-    TenantResolverClient, TenantResolverError,
-};
+use tenant_resolver_sdk::testing::MockTenantResolver;
+use tenant_resolver_sdk::{TenantId, TenantInfo, TenantResolverApi, TenantStatus};
 use time::{Duration, OffsetDateTime};
 use toolkit::client_hub::ClientHub;
 use toolkit_canonical_errors::CanonicalError;
@@ -244,35 +241,69 @@ impl AuthZResolverApi for RuleAuthZ {
     }
 }
 
-/// A tenant tree for `is_ancestor` and the test PDP: child to parent, and
-/// the self-managed tenants (behind a barrier). Other methods are not called
-/// by the gear.
+/// A tenant tree for the gear's resolver and the test PDP: child to parent,
+/// and the self-managed tenants (behind a barrier). Every change is mirrored
+/// into a [`MockTenantResolver`], which answers the gear.
 #[derive(Default)]
-pub struct Tenants(
-    pub std::sync::Mutex<std::collections::HashMap<Uuid, Uuid>>,
-    pub std::sync::Mutex<std::collections::HashSet<Uuid>>,
-);
+pub struct Tenants {
+    tree: std::sync::Mutex<Tree>,
+    resolver: Arc<MockTenantResolver>,
+}
+
+#[derive(Default)]
+struct Tree {
+    parents: std::collections::HashMap<Uuid, Uuid>,
+    barriers: std::collections::HashSet<Uuid>,
+}
 
 impl Tenants {
     /// `child` is a child of `parent`.
     pub fn link(&self, parent: Uuid, child: Uuid) {
-        self.0.lock().unwrap().insert(child, parent);
+        let mut tree = self.tree.lock().unwrap();
+        tree.parents.insert(child, parent);
+        self.publish(&tree);
     }
 
     /// `tenant` is self-managed: a subtree scope of its ancestors stops there.
     pub fn self_managed(&self, tenant: Uuid) {
-        self.1.lock().unwrap().insert(tenant);
+        let mut tree = self.tree.lock().unwrap();
+        tree.barriers.insert(tenant);
+        self.publish(&tree);
+    }
+
+    /// The resolver over this tree, as the gear finds it in `ClientHub`.
+    #[must_use]
+    pub fn resolver(&self) -> Arc<MockTenantResolver> {
+        Arc::clone(&self.resolver)
+    }
+
+    /// Every tenant the tree names becomes a tenant of the resolver; one
+    /// without a parent is a root of its own.
+    fn publish(&self, tree: &Tree) {
+        let ids: std::collections::HashSet<Uuid> = tree
+            .parents
+            .iter()
+            .flat_map(|(child, parent)| [*child, *parent])
+            .chain(tree.barriers.iter().copied())
+            .collect();
+        self.resolver.set_tenants(ids.into_iter().map(|id| {
+            let tenant = TenantInfo::new(TenantId(id), id.to_string(), TenantStatus::Active)
+                .with_self_managed(tree.barriers.contains(&id));
+            match tree.parents.get(&id) {
+                Some(parent) => tenant.with_parent_id(TenantId(*parent)),
+                None => tenant,
+            }
+        }));
     }
 
     /// `root` and its descendants up to the barriers.
     fn subtree(&self, root: Uuid) -> Vec<Uuid> {
-        let tree = self.0.lock().unwrap();
-        let barriers = self.1.lock().unwrap();
+        let tree = self.tree.lock().unwrap();
         let mut out = vec![root];
-        for &t in tree.keys() {
+        for &t in tree.parents.keys() {
             let mut at = t;
-            while !barriers.contains(&at) {
-                match tree.get(&at) {
+            while !tree.barriers.contains(&at) {
+                match tree.parents.get(&at) {
                     Some(&p) if p == root => {
                         out.push(t);
                         break;
@@ -288,76 +319,12 @@ impl Tenants {
 
 /// One tenant tree for every test: tests use fresh tenant ids, so they do
 /// not meet.
-static TENANTS: std::sync::LazyLock<Arc<Tenants>> =
-    std::sync::LazyLock::new(|| Arc::new(Tenants::default()));
-
-#[async_trait]
-impl TenantResolverClient for Tenants {
-    async fn get_tenant(
-        &self,
-        _ctx: &SecurityContext,
-        _id: TenantId,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        unreachable!("not called by the gear")
-    }
-
-    async fn get_root_tenant(
-        &self,
-        _ctx: &SecurityContext,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        unreachable!("not called by the gear")
-    }
-
-    async fn get_tenants(
-        &self,
-        _ctx: &SecurityContext,
-        _ids: &[TenantId],
-        _options: &GetTenantsOptions,
-    ) -> Result<Vec<TenantInfo>, TenantResolverError> {
-        unreachable!("not called by the gear")
-    }
-
-    async fn get_ancestors(
-        &self,
-        _ctx: &SecurityContext,
-        _id: TenantId,
-        _options: &GetAncestorsOptions,
-    ) -> Result<GetAncestorsResponse, TenantResolverError> {
-        unreachable!("not called by the gear")
-    }
-
-    async fn get_descendants(
-        &self,
-        _ctx: &SecurityContext,
-        _id: TenantId,
-        _options: &GetDescendantsOptions,
-    ) -> Result<GetDescendantsResponse, TenantResolverError> {
-        unreachable!("not called by the gear")
-    }
-
-    async fn is_ancestor(
-        &self,
-        _ctx: &SecurityContext,
-        ancestor_id: TenantId,
-        descendant_id: TenantId,
-        options: &IsAncestorOptions,
-    ) -> Result<bool, TenantResolverError> {
-        let tree = self.0.lock().unwrap();
-        let barriers = self.1.lock().unwrap();
-        let mut at = descendant_id.0;
-        while let Some(parent) = tree.get(&at) {
-            // A self-managed tenant on the way hides the descendant.
-            if options.barrier_mode == BarrierMode::Respect && barriers.contains(&at) {
-                return Ok(false);
-            }
-            if *parent == ancestor_id.0 {
-                return Ok(true);
-            }
-            at = *parent;
-        }
-        Ok(false)
-    }
-}
+static TENANTS: std::sync::LazyLock<Arc<Tenants>> = std::sync::LazyLock::new(|| {
+    let tenants = Tenants::default();
+    // Answers (a tenant `NotFound`) before the first link, not `Internal`.
+    tenants.resolver.set_tenants([]);
+    Arc::new(tenants)
+});
 
 pub struct Env {
     pub grants: Arc<GrantService<Store>>,
@@ -452,7 +419,7 @@ async fn env_full(
     let hub = Arc::new(ClientHub::new());
     registry().install(&hub);
     let tenants = Arc::clone(&TENANTS);
-    hub.register::<dyn TenantResolverClient>(Arc::clone(&tenants) as Arc<dyn TenantResolverClient>);
+    hub.register::<dyn TenantResolverApi>(tenants.resolver() as Arc<dyn TenantResolverApi>);
     let evaluator = linked_evaluator().unwrap();
     let store = Store::new(
         LimitCfg {

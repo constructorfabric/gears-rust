@@ -22,7 +22,7 @@
 //! ## Why this is a no-op seam in the MVP
 //!
 //! Resolving `resource_tenant_id` → nearest `self_managed` ancestor requires
-//! the `TenantResolverClient` (the AuthZ/Tenant subtree resolver). That client
+//! the `TenantResolverApi` (the AuthZ/Tenant subtree resolver). That client
 //! is **not wired into this gear** — the same hermetic-test constraint that
 //! kept the Slice 2C subtree work resolver-free: the gear's tests must run
 //! without standing up the AuthZ/Tenant service. Without the resolver there is
@@ -84,7 +84,7 @@ impl AttributionSweepJob {
     /// Run one attribution-drift sweep.
     ///
     /// **MVP: documented no-op.** Resolving each entry's `resource_tenant_id`
-    /// to its nearest `self_managed` ancestor needs the `TenantResolverClient`,
+    /// to its nearest `self_managed` ancestor needs the `TenantResolverApi`,
     /// which is not wired into this gear (hermetic-test constraint). With no
     /// resolver there is nothing to compare, so this logs that detection is
     /// inactive and returns `Ok(())`. The resolver wiring, the per-entry

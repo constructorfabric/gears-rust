@@ -8,138 +8,28 @@
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
-    clippy::unimplemented,
-    reason = "test doubles: unused trait methods are unreachable, assertions unwrap"
+    reason = "test assertions unwrap"
 )]
 
-use std::collections::HashSet;
-use std::sync::Mutex;
-
-use tenant_resolver_sdk::{
-    GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsResponse,
-    IsAncestorOptions, TenantInfo, TenantResolverError,
-};
+use tenant_resolver_sdk::testing::{MockTenantResolver, Operation};
+use tenant_resolver_sdk::{HubTenantResolver, MAX_GET_TENANTS_IDS, TenantInfo};
 
 use super::*;
 
-/// A registry double: knows a fixed `id -> status` map and records the size and
-/// status filter of every batch it was asked about (so chunking and the
-/// all-statuses query are observable).
-struct FakeResolver {
-    known: Vec<(Uuid, TenantStatus)>,
-    batches: Mutex<Vec<usize>>,
-    filters: Mutex<Vec<Vec<TenantStatus>>>,
-    fail: bool,
-}
-
-impl FakeResolver {
-    fn new(known: Vec<(Uuid, TenantStatus)>) -> Self {
-        Self {
-            known,
-            batches: Mutex::new(Vec::new()),
-            filters: Mutex::new(Vec::new()),
-            fail: false,
-        }
-    }
-
-    fn failing() -> Self {
-        Self {
-            known: Vec::new(),
-            batches: Mutex::new(Vec::new()),
-            filters: Mutex::new(Vec::new()),
-            fail: true,
-        }
-    }
-
-    fn batches(&self) -> Vec<usize> {
-        self.batches.lock().expect("batches lock").clone()
-    }
-}
-
-#[async_trait]
-impl TenantResolverClient for FakeResolver {
-    async fn get_tenant(
-        &self,
-        _ctx: &SecurityContext,
-        _id: TenantId,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        unimplemented!("not exercised by the lifecycle reader")
-    }
-
-    async fn get_root_tenant(
-        &self,
-        _ctx: &SecurityContext,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        unimplemented!("not exercised by the lifecycle reader")
-    }
-
-    async fn get_tenants(
-        &self,
-        _ctx: &SecurityContext,
-        ids: &[TenantId],
-        options: &GetTenantsOptions,
-    ) -> Result<Vec<TenantInfo>, TenantResolverError> {
-        if self.fail {
-            return Err(TenantResolverError::NoPluginAvailable);
-        }
-        self.batches.lock().expect("batches lock").push(ids.len());
-        self.filters
-            .lock()
-            .expect("filters lock")
-            .push(options.status.clone());
-        let asked: HashSet<Uuid> = ids.iter().map(|id| id.0).collect();
-        Ok(self
-            .known
-            .iter()
-            .filter(|(id, status)| {
-                asked.contains(id) && (options.status.is_empty() || options.status.contains(status))
-            })
-            .map(|(id, status)| TenantInfo {
-                id: TenantId(*id),
-                name: format!("tenant-{id}"),
-                status: *status,
-                tenant_type: None,
-                parent_id: None,
-                self_managed: false,
-            })
-            .collect())
-    }
-
-    async fn get_ancestors(
-        &self,
-        _ctx: &SecurityContext,
-        _id: TenantId,
-        _options: &GetAncestorsOptions,
-    ) -> Result<GetAncestorsResponse, TenantResolverError> {
-        unimplemented!("not exercised by the lifecycle reader")
-    }
-
-    async fn get_descendants(
-        &self,
-        _ctx: &SecurityContext,
-        _id: TenantId,
-        _options: &GetDescendantsOptions,
-    ) -> Result<GetDescendantsResponse, TenantResolverError> {
-        unimplemented!("not exercised by the lifecycle reader")
-    }
-
-    async fn is_ancestor(
-        &self,
-        _ctx: &SecurityContext,
-        _ancestor_id: TenantId,
-        _descendant_id: TenantId,
-        _options: &IsAncestorOptions,
-    ) -> Result<bool, TenantResolverError> {
-        unimplemented!("not exercised by the lifecycle reader")
-    }
+/// The registry: the SDK's in-memory resolver, knowing `known` (flat, every
+/// tenant a root of its own: `get_tenants` reads no hierarchy).
+fn registry(known: Vec<(Uuid, TenantStatus)>) -> Arc<MockTenantResolver> {
+    Arc::new(MockTenantResolver::with_tenants(known.into_iter().map(
+        |(id, status)| TenantInfo::new(TenantId(id), format!("tenant-{id}"), status),
+    )))
 }
 
 fn tenant(n: u128) -> Uuid {
     Uuid::from_u128(n)
 }
 
-fn reader(fake: &Arc<FakeResolver>) -> ResolverTenantLifecycleReader {
-    ResolverTenantLifecycleReader::new(Arc::clone(fake) as Arc<dyn TenantResolverClient>)
+fn reader(resolver: &Arc<MockTenantResolver>) -> ResolverTenantLifecycleReader {
+    ResolverTenantLifecycleReader::new(Arc::clone(resolver) as Arc<dyn TenantResolverApi>)
 }
 
 #[tokio::test]
@@ -151,11 +41,11 @@ async fn classifies_live_and_deleted_and_omits_unknown() {
     // stage1 rows), which the registry answers by simply omitting the id.
     let absent = tenant(4);
 
-    let fake = Arc::new(FakeResolver::new(vec![
+    let fake = registry(vec![
         (active, TenantStatus::Active),
         (suspended, TenantStatus::Suspended),
         (deleted, TenantStatus::Deleted),
-    ]));
+    ]);
 
     let known = reader(&fake)
         .lifecycles(&[active, suspended, deleted, absent])
@@ -178,27 +68,29 @@ async fn classifies_live_and_deleted_and_omits_unknown() {
 async fn queries_every_status_so_deletion_is_positive_evidence() {
     // Filtering on Active/Suspended would make a Deleted tenant
     // indistinguishable from one the plugin just does not know — and the
-    // purge must only ever act on the former.
-    let fake = Arc::new(FakeResolver::new(vec![(tenant(1), TenantStatus::Deleted)]));
+    // purge must only ever act on the former. The registry applies the
+    // status filter it is given, so a Deleted answer proves none was given.
+    let fake = registry(vec![(tenant(1), TenantStatus::Deleted)]);
 
-    reader(&fake)
+    let known = reader(&fake)
         .lifecycles(&[tenant(1)])
         .await
         .expect("registry read");
 
     assert_eq!(
-        fake.filters.lock().expect("filters lock").clone(),
-        vec![Vec::<TenantStatus>::new()],
+        known,
+        HashMap::from([(tenant(1), RegistryLifecycle::Deleted)]),
         "the registry is asked for every status"
     );
 }
 
 #[tokio::test]
 async fn splits_large_candidate_sets_into_bounded_batches() {
-    // One and a half chunks: the registry must be asked twice, and the union
-    // of both answers returned. Unchunked, the id list would grow one bind
-    // parameter per tenant straight into Postgres' 65,535-parameter ceiling.
-    let candidates: Vec<Uuid> = (0..LOOKUP_CHUNK + LOOKUP_CHUNK / 2)
+    // More candidates than the registry takes in one request: it must be
+    // asked in chunks, and the union of the answers returned. Unchunked, the
+    // request is refused (`InvalidArgument`), and against the AM-backed plugin
+    // the id list would grow one bind parameter per tenant.
+    let candidates: Vec<Uuid> = (0..=MAX_GET_TENANTS_IDS)
         .map(|n| tenant(n as u128 + 1))
         .collect();
     let known = candidates
@@ -206,7 +98,7 @@ async fn splits_large_candidate_sets_into_bounded_batches() {
         .map(|id| (*id, TenantStatus::Active))
         .collect();
 
-    let fake = Arc::new(FakeResolver::new(known));
+    let fake = registry(known);
 
     let live = reader(&fake)
         .lifecycles(&candidates)
@@ -214,12 +106,15 @@ async fn splits_large_candidate_sets_into_bounded_batches() {
         .expect("registry read");
 
     assert_eq!(live.len(), candidates.len());
-    assert_eq!(fake.batches(), vec![LOOKUP_CHUNK, LOOKUP_CHUNK / 2]);
+    assert_eq!(
+        fake.calls(Operation::GetTenants),
+        candidates.len().div_ceil(LOOKUP_CHUNK)
+    );
 }
 
 #[tokio::test]
 async fn empty_candidate_set_never_touches_the_registry() {
-    let fake = Arc::new(FakeResolver::new(Vec::new()));
+    let fake = registry(Vec::new());
 
     assert!(
         reader(&fake)
@@ -228,16 +123,135 @@ async fn empty_candidate_set_never_touches_the_registry() {
             .expect("no-op")
             .is_empty()
     );
-    assert!(fake.batches().is_empty(), "no round trip for an empty set");
+    fake.assert_not_called(Operation::GetTenants);
 }
 
 #[tokio::test]
 async fn registry_failure_surfaces_as_an_error_not_an_empty_set() {
     // Critical: an empty `Ok` map means "the registry knows none of them". A
     // transient registry fault must NOT be able to mint that answer.
-    let fake = Arc::new(FakeResolver::failing());
+    let fake = registry(Vec::new());
+    fake.fail(
+        Operation::GetTenants,
+        toolkit_canonical_errors::CanonicalError::service_unavailable().create(),
+    );
 
     assert!(reader(&fake).lifecycles(&[tenant(1)]).await.is_err());
+}
+
+#[tokio::test]
+async fn no_registry_in_the_hub_is_not_registered_and_a_later_one_is_found() {
+    // The gear looks the resolver up in its hub on each read. None registered
+    // is its own answer — not a failed read, which the tick would cover by
+    // reconciling everything.
+    let hub = Arc::new(toolkit::ClientHub::new());
+    let reader = ResolverTenantLifecycleReader::over_hub(HubTenantResolver::new(&hub));
+
+    let answer = reader.lifecycles(&[tenant(1)]).await;
+
+    assert!(
+        answer.as_ref().is_err_and(anyhow::Error::is::<NoRegistry>),
+        "{answer:?}"
+    );
+    assert!(matches!(
+        plan_lifecycle(&[tenant(1)], answer, UnregisteredTenants::Skip),
+        Err(LifecycleUnavailable::NotRegistered)
+    ));
+
+    hub.register::<dyn TenantResolverApi>(
+        registry(vec![(tenant(1), TenantStatus::Active)]) as Arc<dyn TenantResolverApi>
+    );
+    assert_eq!(
+        reader
+            .lifecycles(&[tenant(1)])
+            .await
+            .expect("registry read"),
+        HashMap::from([(tenant(1), RegistryLifecycle::Live)])
+    );
+}
+
+fn unavailable() -> toolkit_canonical_errors::CanonicalError {
+    toolkit_canonical_errors::CanonicalError::service_unavailable().create()
+}
+
+fn planned(
+    candidates: &[Uuid],
+    answer: anyhow::Result<HashMap<Uuid, RegistryLifecycle>>,
+) -> Result<LifecyclePlan, LifecycleUnavailable> {
+    plan_lifecycle(candidates, answer, UnregisteredTenants::Skip)
+}
+
+/// A registry that has never answered and cannot (what a consumer's directory
+/// client returns while no resolver is reachable) is skipped, like a missing one.
+#[tokio::test]
+async fn a_registry_that_never_answered_is_unreachable() {
+    let hub = Arc::new(toolkit::ClientHub::new());
+    let fake = registry(Vec::new());
+    fake.fail(Operation::GetTenants, unavailable());
+    hub.register::<dyn TenantResolverApi>(fake as Arc<dyn TenantResolverApi>);
+    let reader = ResolverTenantLifecycleReader::over_hub(HubTenantResolver::new(&hub));
+
+    for _ in 0..2 {
+        let answer = reader.lifecycles(&[tenant(1)]).await;
+        assert!(matches!(
+            planned(&[tenant(1)], answer),
+            Err(LifecycleUnavailable::Unreachable)
+        ));
+    }
+}
+
+/// Once the registry has answered, its unavailability is a transient failed
+/// read: the fail-safe (reconcile all, purge nothing), not a skipped tick.
+#[tokio::test]
+async fn an_answering_registry_that_becomes_unavailable_is_a_failed_read() {
+    let fake = registry(vec![(tenant(1), TenantStatus::Active)]);
+    fake.fail_call(Operation::GetTenants, 2, unavailable());
+    let reader = reader(&fake);
+
+    reader.lifecycles(&[tenant(1)]).await.expect("first read");
+    let answer = reader.lifecycles(&[tenant(1)]).await;
+
+    assert!(matches!(
+        planned(&[tenant(1)], answer),
+        Err(LifecycleUnavailable::ReadFailed(_))
+    ));
+}
+
+/// A later chunk failing after an earlier one answered in the same read is a
+/// failed read too: the registry is there.
+#[tokio::test]
+async fn a_later_chunk_unavailable_is_a_failed_read() {
+    let fake = registry(Vec::new());
+    fake.fail_call(Operation::GetTenants, 2, unavailable());
+    let candidates: Vec<Uuid> = (1..=(LOOKUP_CHUNK as u128 + 1))
+        .map(Uuid::from_u128)
+        .collect();
+
+    let answer = reader(&fake).lifecycles(&candidates).await;
+
+    assert!(matches!(
+        planned(&candidates, answer),
+        Err(LifecycleUnavailable::ReadFailed(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_registered_registry_that_fails_is_a_failed_read() {
+    let hub = Arc::new(toolkit::ClientHub::new());
+    let fake = registry(Vec::new());
+    fake.fail(
+        Operation::GetTenants,
+        toolkit_canonical_errors::CanonicalError::internal("boom").create(),
+    );
+    hub.register::<dyn TenantResolverApi>(fake as Arc<dyn TenantResolverApi>);
+    let reader = ResolverTenantLifecycleReader::over_hub(HubTenantResolver::new(&hub));
+
+    let answer = reader.lifecycles(&[tenant(1)]).await;
+
+    assert!(matches!(
+        plan_lifecycle(&[tenant(1)], answer, UnregisteredTenants::Skip),
+        Err(LifecycleUnavailable::ReadFailed(_))
+    ));
 }
 
 #[test]
@@ -352,4 +366,80 @@ fn reconcile_all_is_the_fail_safe_plan() {
     assert_eq!(plan.reconcile, candidates.to_vec());
     assert!(plan.deleted.is_empty(), "the fail-safe plan purges nothing");
     assert!(plan.unregistered.is_empty());
+}
+
+/// A registry that answers every `get_tenants` with one tenant nobody asked about.
+struct AnswersForeign(Uuid);
+
+#[async_trait]
+impl TenantResolverApi for AnswersForeign {
+    async fn get_tenant(
+        &self,
+        _: PlatformSecurityContext,
+        _: TenantId,
+        _: tenant_resolver_sdk::GetTenantOptions,
+    ) -> Result<tenant_resolver_sdk::GetTenantResponse, toolkit_canonical_errors::CanonicalError>
+    {
+        unreachable!("the reader asks get_tenants only")
+    }
+    async fn get_root_tenant(
+        &self,
+        _: PlatformSecurityContext,
+        _: tenant_resolver_sdk::GetRootTenantOptions,
+    ) -> Result<tenant_resolver_sdk::GetRootTenantResponse, toolkit_canonical_errors::CanonicalError>
+    {
+        unreachable!("the reader asks get_tenants only")
+    }
+    async fn get_tenants(
+        &self,
+        _: PlatformSecurityContext,
+        _: GetTenantsRequest,
+    ) -> Result<tenant_resolver_sdk::GetTenantsResponse, toolkit_canonical_errors::CanonicalError>
+    {
+        Ok(tenant_resolver_sdk::GetTenantsResponse::new(vec![
+            TenantInfo::new(TenantId(self.0), "foreign", TenantStatus::Active),
+        ]))
+    }
+    async fn get_ancestors(
+        &self,
+        _: PlatformSecurityContext,
+        _: TenantId,
+        _: tenant_resolver_sdk::GetAncestorsOptions,
+    ) -> Result<tenant_resolver_sdk::GetAncestorsResponse, toolkit_canonical_errors::CanonicalError>
+    {
+        unreachable!("the reader asks get_tenants only")
+    }
+    async fn get_descendants(
+        &self,
+        _: PlatformSecurityContext,
+        _: TenantId,
+        _: tenant_resolver_sdk::GetDescendantsOptions,
+    ) -> Result<tenant_resolver_sdk::GetDescendantsPage, toolkit_canonical_errors::CanonicalError>
+    {
+        unreachable!("the reader asks get_tenants only")
+    }
+    async fn is_ancestor(
+        &self,
+        _: PlatformSecurityContext,
+        _: TenantId,
+        _: TenantId,
+        _: tenant_resolver_sdk::IsAncestorOptions,
+    ) -> Result<tenant_resolver_sdk::IsAncestorResponse, toolkit_canonical_errors::CanonicalError>
+    {
+        unreachable!("the reader asks get_tenants only")
+    }
+}
+
+/// An answer about a tenant not asked for fails the read, directly and
+/// through the hub: it never makes `known` non-empty.
+#[tokio::test]
+async fn an_answer_about_a_tenant_not_asked_for_is_a_failed_read() {
+    let foreign = tenant(99);
+    let direct = ResolverTenantLifecycleReader::new(Arc::new(AnswersForeign(foreign)));
+    assert!(direct.lifecycles(&[tenant(1)]).await.is_err());
+
+    let hub = Arc::new(toolkit::client_hub::ClientHub::new());
+    hub.register::<dyn TenantResolverApi>(Arc::new(AnswersForeign(foreign)));
+    let over_hub = ResolverTenantLifecycleReader::over_hub(HubTenantResolver::new(&hub));
+    assert!(over_hub.lifecycles(&[tenant(1)]).await.is_err());
 }

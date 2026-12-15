@@ -17,17 +17,27 @@ name = "tr_authz_plugin"
 [lints]
 workspace = true
 
+[features]
+default = []
+# E2E worker without a resolver (tr-authz-worker): authz-resolver with this
+# plugin, reaching the dedicated tenant resolver through the directory.
+e2e_worker = ["dep:authz-resolver", "dep:clap", "dep:tokio", "toolkit/bootstrap"]
+
+[[bin]]
+name = "tr-authz-worker"
+path = "src/bin/tr_authz_worker.rs"
+required-features = ["e2e_worker"]
+
 [dependencies]
 # Local dependencies
 authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.8.1", path = "../../authz-resolver-sdk" }
-tenant-resolver-sdk = { package = "cf-gears-tenant-resolver-sdk", version = "0.4.16", path = "../../../tenant-resolver/tenant-resolver-sdk" }
+tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
 # Publishes through the consumed platform API (local or resolving REST client).
 types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.7.1", path = "../../../types-registry/types-registry-sdk", features = ["rest-client"] }
-# `deps = [tenant_resolver]`: its `init` takes the `TenantResolverClient` that gear registers.
-tenant-resolver = { workspace = true }
 
 # ToolKit dependencies
 toolkit = { workspace = true }
+toolkit-canonical-errors = { workspace = true }
 toolkit-gts = { workspace = true }
 toolkit-macros = { workspace = true }
 toolkit-security = { workspace = true }
@@ -51,7 +61,13 @@ tracing = { workspace = true }
 # Required by toolkit::gear macro
 inventory = { workspace = true }
 
+# E2E worker only, gated behind `e2e_worker`.
+authz-resolver = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt-multi-thread", "macros"] }
+
 [dev-dependencies]
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }
 toolkit = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["rt", "macros"] }
 tokio-util = { workspace = true }

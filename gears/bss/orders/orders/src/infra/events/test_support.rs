@@ -11,12 +11,12 @@ use std::sync::Arc;
 use bss_orders_sdk::catalog::OrderState;
 use sea_orm_migration::MigratorTrait;
 use serde_json::Value;
-use tenant_resolver_sdk::{TenantInfo, TenantResolverClient, TenantResolverError, TenantStatus};
+use tenant_resolver_sdk::testing::{MockTenantResolver, Operation};
+use tenant_resolver_sdk::{TenantInfo, TenantResolverApi, TenantStatus};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use toolkit::ConfigProvider;
 use toolkit::gts_publication::{GtsManifest, GtsPublicationCapability};
-use toolkit_security::SecurityContext;
 use types_registry::config::TypesRegistryConfig;
 use types_registry::domain::admission::OperationDispatch;
 use types_registry::domain::local_client::LocalClient;
@@ -409,66 +409,24 @@ pub fn encoded_max_events(order: Uuid) -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
-/// The platform tenant resolver's root answer (input double; `None` is an outage).
-pub struct Root(pub Option<TenantInfo>);
-pub fn root(id: u128, parent: Option<u128>) -> Arc<dyn TenantResolverClient> {
-    Arc::new(Root(Some(TenantInfo {
-        id: tenant_resolver_sdk::TenantId(u(id)),
-        name: "root".into(),
-        status: TenantStatus::Active,
-        tenant_type: None,
-        parent_id: parent.map(|p| tenant_resolver_sdk::TenantId(u(p))),
-        self_managed: false,
-    })))
+/// The platform tenant resolver with one tenant, the root `id` (input double).
+pub fn root(id: u128) -> Arc<dyn TenantResolverApi> {
+    root_with(TenantInfo::new(
+        tenant_resolver_sdk::TenantId(u(id)),
+        "root",
+        TenantStatus::Active,
+    ))
 }
-#[async_trait::async_trait]
-impl TenantResolverClient for Root {
-    async fn get_tenant(
-        &self,
-        _: &SecurityContext,
-        _: tenant_resolver_sdk::TenantId,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        Err(TenantResolverError::Internal("unused".into()))
-    }
-    async fn get_root_tenant(
-        &self,
-        _: &SecurityContext,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        self.0
-            .clone()
-            .ok_or_else(|| TenantResolverError::ServiceUnavailable("down".into()))
-    }
-    async fn get_tenants(
-        &self,
-        _: &SecurityContext,
-        _: &[tenant_resolver_sdk::TenantId],
-        _: &tenant_resolver_sdk::GetTenantsOptions,
-    ) -> Result<Vec<TenantInfo>, TenantResolverError> {
-        Err(TenantResolverError::Internal("unused".into()))
-    }
-    async fn get_ancestors(
-        &self,
-        _: &SecurityContext,
-        _: tenant_resolver_sdk::TenantId,
-        _: &tenant_resolver_sdk::GetAncestorsOptions,
-    ) -> Result<tenant_resolver_sdk::GetAncestorsResponse, TenantResolverError> {
-        Err(TenantResolverError::Internal("unused".into()))
-    }
-    async fn get_descendants(
-        &self,
-        _: &SecurityContext,
-        _: tenant_resolver_sdk::TenantId,
-        _: &tenant_resolver_sdk::GetDescendantsOptions,
-    ) -> Result<tenant_resolver_sdk::GetDescendantsResponse, TenantResolverError> {
-        Err(TenantResolverError::Internal("unused".into()))
-    }
-    async fn is_ancestor(
-        &self,
-        _: &SecurityContext,
-        _: tenant_resolver_sdk::TenantId,
-        _: tenant_resolver_sdk::TenantId,
-        _: &tenant_resolver_sdk::IsAncestorOptions,
-    ) -> Result<bool, TenantResolverError> {
-        Err(TenantResolverError::Internal("unused".into()))
-    }
+/// The platform tenant resolver whose only tenant, so its root, is `tenant`.
+pub fn root_with(tenant: TenantInfo) -> Arc<dyn TenantResolverApi> {
+    Arc::new(MockTenantResolver::with_tenants([tenant]))
+}
+/// A platform tenant resolver that is registered but down.
+pub fn root_outage() -> Arc<dyn TenantResolverApi> {
+    let resolver = MockTenantResolver::with_tenants([]);
+    resolver.fail(
+        Operation::GetRootTenant,
+        toolkit_canonical_errors::CanonicalError::service_unavailable().create(),
+    );
+    Arc::new(resolver)
 }

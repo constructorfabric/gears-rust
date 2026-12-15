@@ -1,99 +1,82 @@
-use std::sync::Mutex;
-
+use tenant_resolver_sdk::testing::{MockTenantResolver, Operation};
 use tenant_resolver_sdk::{
-    GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsResponse,
-    GetTenantsOptions, IsAncestorOptions, TenantId, TenantInfo,
+    GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsPage,
+    GetRootTenantOptions, GetRootTenantResponse, GetTenantsRequest, GetTenantsResponse,
+    IsAncestorOptions, IsAncestorResponse, TenantInfo, TenantResolverApi, tenant_not_found,
 };
+use toolkit_canonical_errors::resource_error;
 
 use super::*;
 
-/// A resolver that answers `get_tenant` with what it was given, after
-/// `takes`, and keeps the tenant of each context that asked.
-struct Resolver {
-    answer: Mutex<Option<Result<TenantInfo, TenantResolverError>>>,
+/// A resolver whose `get_tenant` answers only after `takes`.
+///
+/// Kept as a double of its own rather than `MockTenantResolver`: the timeout
+/// test needs a resolver that does not answer in time, which the mock (it
+/// answers at once) cannot express.
+struct Slow {
     takes: Duration,
-    asked_as: Mutex<Vec<Uuid>>,
-}
-
-impl Resolver {
-    fn answering(answer: Result<TenantInfo, TenantResolverError>) -> Arc<Self> {
-        Arc::new(Self {
-            answer: Mutex::new(Some(answer)),
-            takes: Duration::ZERO,
-            asked_as: Mutex::default(),
-        })
-    }
+    tenant: TenantInfo,
 }
 
 #[async_trait]
-impl TenantResolverClient for Resolver {
+impl TenantResolverApi for Slow {
     async fn get_tenant(
         &self,
-        ctx: &SecurityContext,
+        _ctx: PlatformSecurityContext,
         _id: TenantId,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        self.asked_as.lock().unwrap().push(ctx.subject_tenant_id());
+        _options: GetTenantOptions,
+    ) -> Result<GetTenantResponse, CanonicalError> {
         tokio::time::sleep(self.takes).await;
-        self.answer.lock().unwrap().take().expect("asked once")
+        Ok(GetTenantResponse::new(self.tenant.clone()))
     }
 
     async fn get_root_tenant(
         &self,
-        _ctx: &SecurityContext,
-    ) -> Result<TenantInfo, TenantResolverError> {
+        _ctx: PlatformSecurityContext,
+        _options: GetRootTenantOptions,
+    ) -> Result<GetRootTenantResponse, CanonicalError> {
         unreachable!("tenant exit asks for one tenant")
     }
 
     async fn get_tenants(
         &self,
-        _ctx: &SecurityContext,
-        _ids: &[TenantId],
-        _options: &GetTenantsOptions,
-    ) -> Result<Vec<TenantInfo>, TenantResolverError> {
+        _ctx: PlatformSecurityContext,
+        _req: GetTenantsRequest,
+    ) -> Result<GetTenantsResponse, CanonicalError> {
         unreachable!("tenant exit asks for one tenant")
     }
 
     async fn get_ancestors(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: PlatformSecurityContext,
         _id: TenantId,
-        _options: &GetAncestorsOptions,
-    ) -> Result<GetAncestorsResponse, TenantResolverError> {
+        _options: GetAncestorsOptions,
+    ) -> Result<GetAncestorsResponse, CanonicalError> {
         unreachable!("tenant exit asks for one tenant")
     }
 
     async fn get_descendants(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: PlatformSecurityContext,
         _id: TenantId,
-        _options: &GetDescendantsOptions,
-    ) -> Result<GetDescendantsResponse, TenantResolverError> {
+        _options: GetDescendantsOptions,
+    ) -> Result<GetDescendantsPage, CanonicalError> {
         unreachable!("tenant exit asks for one tenant")
     }
 
     async fn is_ancestor(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: PlatformSecurityContext,
         _ancestor_id: TenantId,
         _descendant_id: TenantId,
-        _options: &IsAncestorOptions,
-    ) -> Result<bool, TenantResolverError> {
+        _options: IsAncestorOptions,
+    ) -> Result<IsAncestorResponse, CanonicalError> {
         unreachable!("tenant exit asks for one tenant")
     }
 }
 
-/// What the resolver answers to `get_tenant`.
-type Answer = Result<TenantInfo, TenantResolverError>;
-
 fn info(tenant_id: Uuid, status: tenant_resolver_sdk::TenantStatus) -> TenantInfo {
-    TenantInfo {
-        id: TenantId(tenant_id),
-        name: "a tenant".to_owned(),
-        status,
-        tenant_type: None,
-        parent_id: None,
-        self_managed: false,
-    }
+    TenantInfo::new(TenantId(tenant_id), "a tenant", status)
 }
 
 fn construct_in(tenant_id: Uuid) -> SecurityContext {
@@ -102,47 +85,93 @@ fn construct_in(tenant_id: Uuid) -> SecurityContext {
         .unwrap()
 }
 
+/// A hub with `resolver` registered, and the statuses over it.
+fn statuses_over(resolver: Arc<dyn TenantResolverApi>) -> (Arc<ClientHub>, HubTenantStatuses) {
+    let hub = Arc::new(ClientHub::new());
+    hub.register::<dyn TenantResolverApi>(resolver);
+    let statuses = HubTenantStatuses::new(&hub);
+    (hub, statuses)
+}
+
+/// A resource other than a tenant: its `NotFound` is not the tenant's absence.
+#[resource_error(gts_id!("cf.core.test.other.v1~"))]
+struct Other;
+
 #[tokio::test]
-async fn each_answer_of_the_resolver_is_a_status_or_an_error() {
+async fn each_status_of_the_tenant_is_a_status_of_construct() {
     use tenant_resolver_sdk::TenantStatus as Platform;
     let tenant = Uuid::new_v4();
-    let cases: Vec<(Answer, Result<TenantStatus, &str>)> = vec![
+    let cases = [
+        (Platform::Deleted, TenantStatus::Deleted),
+        (Platform::Active, TenantStatus::Present),
+        (Platform::Suspended, TenantStatus::Present),
+    ];
+    for (platform, expected) in cases {
+        let resolver = Arc::new(MockTenantResolver::with_tenants([info(tenant, platform)]));
+        let (_hub, statuses) = statuses_over(Arc::clone(&resolver) as _);
+
+        let status = statuses.status(&construct_in(tenant), tenant).await;
+
+        assert_eq!(status.unwrap(), expected, "{platform:?}");
+        assert_eq!(resolver.calls(Operation::GetTenant), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_tenant_the_resolver_does_not_know_is_unknown() {
+    let tenant = Uuid::new_v4();
+    let resolver = Arc::new(MockTenantResolver::with_tenants([info(
+        Uuid::new_v4(),
+        tenant_resolver_sdk::TenantStatus::Active,
+    )]));
+    let (_hub, statuses) = statuses_over(Arc::clone(&resolver) as _);
+
+    assert_eq!(
+        statuses
+            .status(&construct_in(tenant), tenant)
+            .await
+            .unwrap(),
+        TenantStatus::Unknown
+    );
+}
+
+#[tokio::test]
+async fn each_error_of_the_resolver_is_a_status_or_an_error() {
+    let tenant = Uuid::new_v4();
+    let cases: Vec<(CanonicalError, Result<TenantStatus, &str>)> = vec![
         (
-            Ok(info(tenant, Platform::Deleted)),
-            Ok(TenantStatus::Deleted),
-        ),
-        (
-            Ok(info(tenant, Platform::Active)),
-            Ok(TenantStatus::Present),
-        ),
-        (
-            Ok(info(tenant, Platform::Suspended)),
-            Ok(TenantStatus::Present),
-        ),
-        (
-            Err(TenantResolverError::TenantNotFound {
-                tenant_id: TenantId(tenant),
-            }),
+            tenant_not_found(TenantId(tenant)),
             Ok(TenantStatus::Unknown),
         ),
         (
-            Err(TenantResolverError::NoPluginAvailable),
+            CanonicalError::service_unavailable().create(),
             Err("unavailable"),
         ),
         (
-            Err(TenantResolverError::ServiceUnavailable("down".to_owned())),
+            tenant_resolver_sdk::error::deadline_exceeded("slow"),
             Err("unavailable"),
         ),
-        (Err(TenantResolverError::Unauthorized), Err("internal")),
+        // A `NotFound` of anything but the tenant is no answer about it.
         (
-            Err(TenantResolverError::Internal("broken".to_owned())),
+            Other::not_found("no route")
+                .with_resource(tenant.to_string())
+                .create(),
             Err("internal"),
         ),
+        (
+            Other::permission_denied().with_reason("DENIED").create(),
+            Err("internal"),
+        ),
+        (CanonicalError::internal("broken").create(), Err("internal")),
     ];
-    for (answer, expected) in cases {
-        let shown = format!("{answer:?}");
-        let resolver = Resolver::answering(answer);
-        let statuses = HubTenantStatuses::over(Arc::clone(&resolver) as _, RESOLVER_TIMEOUT);
+    for (error, expected) in cases {
+        let shown = format!("{error:?}");
+        let resolver = Arc::new(MockTenantResolver::with_tenants([info(
+            tenant,
+            tenant_resolver_sdk::TenantStatus::Deleted,
+        )]));
+        resolver.fail(Operation::GetTenant, error);
+        let (_hub, statuses) = statuses_over(Arc::clone(&resolver) as _);
 
         let status = statuses.status(&construct_in(tenant), tenant).await;
 
@@ -152,15 +181,15 @@ async fn each_answer_of_the_resolver_is_a_status_or_an_error() {
             | (Err(DomainError::Internal(_)), Err("internal")) => {}
             (status, expected) => panic!("{shown}: got {status:?}, expected {expected:?}"),
         }
-        let asked_as = resolver.asked_as.lock().unwrap().clone();
-        assert_eq!(asked_as, [tenant], "asked as Construct in the tenant");
+        assert_eq!(resolver.calls(Operation::GetTenant), 1, "{shown}");
     }
 }
 
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn without_a_resolver_in_the_hub_no_tenant_is_checked_and_that_is_said_once() {
-    let statuses = HubTenantStatuses::new(Arc::new(ClientHub::new()));
+    let hub = Arc::new(ClientHub::new());
+    let statuses = HubTenantStatuses::new(&hub);
 
     for _ in 0..3 {
         let tenant = Uuid::new_v4();
@@ -182,18 +211,31 @@ async fn without_a_resolver_in_the_hub_no_tenant_is_checked_and_that_is_said_onc
     });
 }
 
+#[tokio::test]
+async fn a_resolver_that_is_registered_but_unavailable_is_not_a_missing_one() {
+    let tenant = Uuid::new_v4();
+    let resolver = Arc::new(MockTenantResolver::with_tenants([]));
+    resolver.fail(
+        Operation::GetTenant,
+        CanonicalError::service_unavailable().create(),
+    );
+    let (_hub, statuses) = statuses_over(resolver as _);
+
+    assert!(matches!(
+        statuses.status(&construct_in(tenant), tenant).await,
+        Err(DomainError::Unavailable(_))
+    ));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_resolver_that_does_not_answer_in_time_is_unavailable() {
     let tenant = Uuid::new_v4();
-    let resolver = Arc::new(Resolver {
-        answer: Mutex::new(Some(Ok(info(
-            tenant,
-            tenant_resolver_sdk::TenantStatus::Deleted,
-        )))),
+    let resolver = Arc::new(Slow {
         takes: Duration::from_secs(60),
-        asked_as: Mutex::default(),
+        tenant: info(tenant, tenant_resolver_sdk::TenantStatus::Deleted),
     });
-    let statuses = HubTenantStatuses::over(resolver, Duration::from_secs(1));
+    let (_hub, statuses) = statuses_over(resolver as _);
+    let statuses = statuses.with_timeout(Duration::from_secs(1));
 
     assert!(matches!(
         statuses.status(&construct_in(tenant), tenant).await,
@@ -204,17 +246,17 @@ async fn a_resolver_that_does_not_answer_in_time_is_unavailable() {
 #[tokio::test]
 async fn a_resolver_registered_after_the_first_question_is_found() {
     let hub = Arc::new(ClientHub::new());
-    let statuses = HubTenantStatuses::new(Arc::clone(&hub));
+    let statuses = HubTenantStatuses::new(&hub);
     let tenant = Uuid::new_v4();
     assert!(matches!(
         statuses.status(&construct_in(tenant), tenant).await,
         Err(DomainError::NotConfigured(_))
     ));
 
-    hub.register::<dyn TenantResolverClient>(Resolver::answering(Ok(info(
+    hub.register::<dyn TenantResolverApi>(Arc::new(MockTenantResolver::with_tenants([info(
         tenant,
         tenant_resolver_sdk::TenantStatus::Deleted,
-    ))));
+    )])));
 
     assert_eq!(
         statuses
@@ -222,5 +264,24 @@ async fn a_resolver_registered_after_the_first_question_is_found() {
             .await
             .unwrap(),
         TenantStatus::Deleted
+    );
+}
+
+/// A resolver that answers `Deleted` for B when asked about A: B's exit is
+/// never A's.
+#[tokio::test]
+async fn an_answer_about_another_tenant_never_starts_an_exit() {
+    let a = Uuid::from_u128(0xa);
+    let b = Uuid::from_u128(0xb);
+    let (_hub, statuses) = statuses_over(Arc::new(Slow {
+        takes: Duration::ZERO,
+        tenant: info(b, tenant_resolver_sdk::TenantStatus::Deleted),
+    }));
+
+    let status = statuses.status(&construct_in(a), a).await;
+
+    assert!(
+        matches!(status, Err(DomainError::Internal(_))),
+        "{status:?}"
     );
 }

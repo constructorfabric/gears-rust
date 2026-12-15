@@ -14,8 +14,9 @@ use authz_resolver_sdk::{
 use model_registry_sdk::{UpdateModelRequestV1, UpdateProviderRequestV1};
 use tenant_resolver_sdk::{
     BarrierMode, GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions,
-    GetDescendantsResponse, GetTenantsOptions, IsAncestorOptions, TenantId, TenantInfo, TenantRef,
-    TenantResolverClient, TenantResolverError, TenantStatus,
+    GetDescendantsPage, GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions,
+    GetTenantResponse, GetTenantsRequest, GetTenantsResponse, IsAncestorOptions,
+    IsAncestorResponse, TenantId, TenantRef, TenantResolverApi, TenantStatus, tenant_not_found,
 };
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::{PlatformSecurityContext, SecurityContext};
@@ -47,19 +48,24 @@ pub fn security_context_for(tenant: Uuid, subject: Uuid) -> SecurityContext {
 }
 
 fn tenant_ref(id: Uuid, parent: Option<Uuid>) -> TenantRef {
-    TenantRef {
-        id: TenantId(id),
-        status: TenantStatus::Active,
-        tenant_type: None,
-        parent_id: parent.map(TenantId),
-        self_managed: false,
+    let tenant = TenantRef::new(TenantId(id), TenantStatus::Active);
+    match parent {
+        Some(parent) => tenant.with_parent_id(TenantId(parent)),
+        None => tenant,
     }
 }
 
-type ErrorFactory = Box<dyn Fn() -> TenantResolverError + Send + Sync>;
+type ErrorFactory = Box<dyn Fn() -> CanonicalError + Send + Sync>;
 
-/// Tenant Resolver double: configured ancestor chains, an optional failure,
-/// an optional delay, and call accounting.
+/// Tenant Resolver double for the chain cache: configured ancestor chains,
+/// an optional failure, an optional delay, a hook run during each call, and
+/// call accounting with the barrier mode asked for.
+///
+/// Kept on [`TenantResolverApi`] instead of the SDK's `MockTenantResolver`
+/// (`tenant_resolver_sdk::testing`), which the other tests use: the cache's
+/// tests advance a manual clock while a call is in flight, hold calls past a
+/// deadline, and check the barrier mode the cache asks for, none of which
+/// the mock can express.
 #[derive(Default)]
 pub struct StaticTenantResolver {
     chains: HashMap<Uuid, Vec<Uuid>>,
@@ -102,7 +108,7 @@ impl StaticTenantResolver {
     #[must_use]
     pub fn failing_with(
         mut self,
-        factory: impl Fn() -> TenantResolverError + Send + Sync + 'static,
+        factory: impl Fn() -> CanonicalError + Send + Sync + 'static,
     ) -> Self {
         self.failure = Some(Box::new(factory));
         self
@@ -128,43 +134,48 @@ impl StaticTenantResolver {
     }
 }
 
+fn not_used() -> CanonicalError {
+    CanonicalError::internal("StaticTenantResolver: not used").create()
+}
+
 #[async_trait]
-impl TenantResolverClient for StaticTenantResolver {
+impl TenantResolverApi for StaticTenantResolver {
     async fn get_tenant(
         &self,
-        _: &SecurityContext,
+        _: PlatformSecurityContext,
         _: TenantId,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        Err(TenantResolverError::Internal("not used".into()))
+        _: GetTenantOptions,
+    ) -> Result<GetTenantResponse, CanonicalError> {
+        Err(not_used())
     }
 
     async fn get_root_tenant(
         &self,
-        _: &SecurityContext,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        Err(TenantResolverError::Internal("not used".into()))
+        _: PlatformSecurityContext,
+        _: GetRootTenantOptions,
+    ) -> Result<GetRootTenantResponse, CanonicalError> {
+        Err(not_used())
     }
 
     async fn get_tenants(
         &self,
-        _: &SecurityContext,
-        _: &[TenantId],
-        _: &GetTenantsOptions,
-    ) -> Result<Vec<TenantInfo>, TenantResolverError> {
-        Err(TenantResolverError::Internal("not used".into()))
+        _: PlatformSecurityContext,
+        _: GetTenantsRequest,
+    ) -> Result<GetTenantsResponse, CanonicalError> {
+        Err(not_used())
     }
 
     async fn get_ancestors(
         &self,
-        _: &SecurityContext,
+        _: PlatformSecurityContext,
         tenant: TenantId,
-        options: &GetAncestorsOptions,
-    ) -> Result<GetAncestorsResponse, TenantResolverError> {
+        options: GetAncestorsOptions,
+    ) -> Result<GetAncestorsResponse, CanonicalError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         *self
             .last_barrier_mode
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(options.barrier_mode);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(options.barrier_mode());
         if let Some(hook) = &self.on_call {
             hook();
         }
@@ -177,8 +188,8 @@ impl TenantResolverClient for StaticTenantResolver {
         let configured = self
             .chains
             .get(&tenant.0)
-            .ok_or(TenantResolverError::TenantNotFound { tenant_id: tenant })?;
-        let ancestors: Vec<Uuid> = match options.barrier_mode {
+            .ok_or_else(|| tenant_not_found(tenant))?;
+        let ancestors: Vec<Uuid> = match options.barrier_mode() {
             BarrierMode::Ignore => configured.clone(),
             BarrierMode::Respect if self.self_managed.contains(&tenant.0) => Vec::new(),
             BarrierMode::Respect => {
@@ -187,34 +198,36 @@ impl TenantResolverClient for StaticTenantResolver {
                     .position(|id| self.self_managed.contains(id));
                 configured[..barrier.map_or(configured.len(), |i| i + 1)].to_vec()
             }
+            // An unknown mode: fail closed.
+            _ => return Err(not_used()),
         };
         let mut refs = Vec::with_capacity(ancestors.len());
         for (i, id) in ancestors.iter().enumerate() {
             refs.push(tenant_ref(*id, ancestors.get(i + 1).copied()));
         }
-        Ok(GetAncestorsResponse {
-            tenant: tenant_ref(tenant.0, ancestors.first().copied()),
-            ancestors: refs,
-        })
+        Ok(GetAncestorsResponse::new(
+            tenant_ref(tenant.0, ancestors.first().copied()),
+            refs,
+        ))
     }
 
     async fn get_descendants(
         &self,
-        _: &SecurityContext,
+        _: PlatformSecurityContext,
         _: TenantId,
-        _: &GetDescendantsOptions,
-    ) -> Result<GetDescendantsResponse, TenantResolverError> {
-        Err(TenantResolverError::Internal("not used".into()))
+        _: GetDescendantsOptions,
+    ) -> Result<GetDescendantsPage, CanonicalError> {
+        Err(not_used())
     }
 
     async fn is_ancestor(
         &self,
-        _: &SecurityContext,
+        _: PlatformSecurityContext,
         _: TenantId,
         _: TenantId,
-        _: &IsAncestorOptions,
-    ) -> Result<bool, TenantResolverError> {
-        Err(TenantResolverError::Internal("not used".into()))
+        _: IsAncestorOptions,
+    ) -> Result<IsAncestorResponse, CanonicalError> {
+        Err(not_used())
     }
 }
 

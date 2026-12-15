@@ -26,8 +26,7 @@ toolkit-security = { workspace = true }
 toolkit-db = { workspace = true }
 toolkit-canonical-errors = { workspace = true }
 authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
-tenant-resolver-sdk = { workspace = true }
-tenant-resolver = { workspace = true }
+tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
 types-registry-sdk = { workspace = true }
 types-registry = { workspace = true }
 
@@ -64,6 +63,7 @@ tower = { workspace = true }
 toolkit-db = { workspace = true, features = ["sqlite"] }
 tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
 types-registry-sdk = { workspace = true, features = ["test-util"] }
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }
 
 [features]
 test-support = ["dep:opentelemetry_sdk"]

@@ -1,21 +1,18 @@
 //! Unit tests for [`TenantResolverDir`].
 
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
 
-use async_trait::async_trait;
 use credstore_sdk::TenantId as DomainTenantId;
-use tenant_resolver_sdk::TenantResolverClient;
-use tenant_resolver_sdk::error::TenantResolverError;
-use tenant_resolver_sdk::models::{
-    BarrierMode, GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions,
-    GetDescendantsResponse, GetTenantsOptions, IsAncestorOptions, TenantId, TenantRef,
-    TenantStatus,
+use tenant_resolver_sdk::testing::{MockTenantResolver, Operation};
+use tenant_resolver_sdk::{
+    HubTenantResolver, TenantId, TenantInfo, TenantResolverApi, TenantStatus,
 };
+use toolkit::ClientHub;
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
+use crate::domain::error::DomainError;
 use crate::domain::ports::metrics::NoopMetrics;
 use crate::domain::resolver::TenantDirectory;
 use crate::infra::tenant_resolver::TenantResolverDir;
@@ -28,125 +25,31 @@ fn make_ctx() -> SecurityContext {
         .expect("test ctx")
 }
 
-fn tenant_ref(id: Uuid) -> TenantRef {
-    TenantRef {
-        id: TenantId(id),
-        status: TenantStatus::Active,
-        tenant_type: None,
-        parent_id: None,
-        self_managed: false,
-    }
+/// `root` ← `parent` ← `child`; the tenants in `self_managed` are isolation
+/// barriers.
+fn mock(child: Uuid, parent: Uuid, root: Uuid, self_managed: &[Uuid]) -> Arc<MockTenantResolver> {
+    let tenant = |id: Uuid, name: &str| {
+        TenantInfo::new(TenantId(id), name, TenantStatus::Active)
+            .with_self_managed(self_managed.contains(&id))
+    };
+    Arc::new(MockTenantResolver::with_tenants(vec![
+        tenant(root, "root"),
+        tenant(parent, "parent").with_parent_id(TenantId(root)),
+        tenant(child, "child").with_parent_id(TenantId(parent)),
+    ]))
 }
 
-// ── Fake client ───────────────────────────────────────────────────────────────
-
-struct FakeTenantResolverClient {
-    child: Uuid,
-    parent: Uuid,
-    root: Uuid,
-    calls: AtomicU32,
-    last_barrier: Mutex<Option<BarrierMode>>,
+fn dir(resolver: Arc<dyn TenantResolverApi>) -> TenantResolverDir {
+    TenantResolverDir::new(resolver, Arc::new(NoopMetrics), 60)
 }
-
-impl FakeTenantResolverClient {
-    fn new(child: Uuid, parent: Uuid, root: Uuid) -> Self {
-        Self {
-            child,
-            parent,
-            root,
-            calls: AtomicU32::new(0),
-            last_barrier: Mutex::new(None),
-        }
-    }
-
-    fn call_count(&self) -> u32 {
-        self.calls.load(Ordering::SeqCst)
-    }
-
-    fn last_barrier_mode(&self) -> Option<BarrierMode> {
-        *self.last_barrier.lock().expect("lock")
-    }
-}
-
-#[async_trait]
-impl TenantResolverClient for FakeTenantResolverClient {
-    async fn get_tenant(
-        &self,
-        _ctx: &SecurityContext,
-        _id: TenantId,
-    ) -> Result<tenant_resolver_sdk::models::TenantInfo, TenantResolverError> {
-        unimplemented!()
-    }
-
-    async fn get_root_tenant(
-        &self,
-        _ctx: &SecurityContext,
-    ) -> Result<tenant_resolver_sdk::models::TenantInfo, TenantResolverError> {
-        unimplemented!()
-    }
-
-    async fn get_tenants(
-        &self,
-        _ctx: &SecurityContext,
-        _ids: &[TenantId],
-        _options: &GetTenantsOptions,
-    ) -> Result<Vec<tenant_resolver_sdk::models::TenantInfo>, TenantResolverError> {
-        unimplemented!()
-    }
-
-    async fn get_ancestors(
-        &self,
-        _ctx: &SecurityContext,
-        id: TenantId,
-        options: &GetAncestorsOptions,
-    ) -> Result<GetAncestorsResponse, TenantResolverError> {
-        *self.last_barrier.lock().expect("lock") = Some(options.barrier_mode);
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        if id.0 == self.child {
-            Ok(GetAncestorsResponse {
-                tenant: tenant_ref(self.child),
-                ancestors: vec![tenant_ref(self.parent), tenant_ref(self.root)],
-            })
-        } else {
-            Err(TenantResolverError::TenantNotFound { tenant_id: id })
-        }
-    }
-
-    async fn get_descendants(
-        &self,
-        _ctx: &SecurityContext,
-        _id: TenantId,
-        _options: &GetDescendantsOptions,
-    ) -> Result<GetDescendantsResponse, TenantResolverError> {
-        unimplemented!()
-    }
-
-    async fn is_ancestor(
-        &self,
-        _ctx: &SecurityContext,
-        _ancestor_id: TenantId,
-        _descendant_id: TenantId,
-        _options: &IsAncestorOptions,
-    ) -> Result<bool, TenantResolverError> {
-        unimplemented!()
-    }
-}
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn chain_includes_self_then_ancestors() {
-    let child = Uuid::new_v4();
-    let parent = Uuid::new_v4();
-    let root = Uuid::new_v4();
-
-    let client: Arc<dyn TenantResolverClient> =
-        Arc::new(FakeTenantResolverClient::new(child, parent, root));
-    let dir = TenantResolverDir::new(client, Arc::new(NoopMetrics), 60);
-    let ctx = make_ctx();
+    let (child, parent, root) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let dir = dir(mock(child, parent, root, &[]));
 
     let chain = dir
-        .ancestor_chain(&ctx, DomainTenantId(child))
+        .ancestor_chain(&make_ctx(), DomainTenantId(child))
         .await
         .expect("ancestor_chain");
 
@@ -155,13 +58,9 @@ async fn chain_includes_self_then_ancestors() {
 
 #[tokio::test]
 async fn cache_hit_avoids_second_call() {
-    let child = Uuid::new_v4();
-    let parent = Uuid::new_v4();
-    let root = Uuid::new_v4();
-
-    let fake = Arc::new(FakeTenantResolverClient::new(child, parent, root));
-    let client: Arc<dyn TenantResolverClient> = Arc::clone(&fake) as _;
-    let dir = TenantResolverDir::new(client, Arc::new(NoopMetrics), 60);
+    let (child, parent, root) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let mock = mock(child, parent, root, &[]);
+    let dir = dir(Arc::clone(&mock) as _);
     let ctx = make_ctx();
 
     dir.ancestor_chain(&ctx, DomainTenantId(child))
@@ -172,7 +71,7 @@ async fn cache_hit_avoids_second_call() {
         .expect("second call");
 
     assert_eq!(
-        fake.call_count(),
+        mock.calls(Operation::GetAncestors),
         1,
         "client should be called only once within TTL"
     );
@@ -180,24 +79,66 @@ async fn cache_hit_avoids_second_call() {
 
 // `shared` secrets inherit through self-managed (isolation-barrier)
 // boundaries by design, so the ancestor chain must be requested with barriers
-// ignored — read access is the PDP's decision, not the chain's.
+// ignored — read access is the PDP's decision, not the chain's. With barriers
+// respected, a self-managed child and parent would cut the chain at `child`.
 #[tokio::test]
 async fn ancestor_chain_requests_barrier_ignoring_mode() {
-    let child = Uuid::new_v4();
-    let parent = Uuid::new_v4();
-    let root = Uuid::new_v4();
+    let (child, parent, root) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let dir = dir(mock(child, parent, root, &[child, parent]));
 
-    let fake = Arc::new(FakeTenantResolverClient::new(child, parent, root));
-    let client: Arc<dyn TenantResolverClient> = Arc::clone(&fake) as _;
-    let dir = TenantResolverDir::new(client, Arc::new(NoopMetrics), 60);
-
-    dir.ancestor_chain(&make_ctx(), DomainTenantId(child))
+    let chain = dir
+        .ancestor_chain(&make_ctx(), DomainTenantId(child))
         .await
         .expect("ancestor_chain");
 
     assert_eq!(
-        fake.last_barrier_mode(),
-        Some(BarrierMode::Ignore),
+        chain,
+        vec![child, parent, root],
         "walk-up must request the full, barrier-ignoring ancestor chain"
+    );
+}
+
+#[tokio::test]
+async fn resolver_failure_is_service_unavailable_and_not_cached() {
+    let (child, parent, root) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let mock = mock(child, parent, root, &[]);
+    mock.fail_call(
+        Operation::GetAncestors,
+        1,
+        CanonicalError::internal("boom").create(),
+    );
+    let dir = dir(Arc::clone(&mock) as _);
+
+    let err = dir
+        .ancestor_chain(&make_ctx(), DomainTenantId(child))
+        .await
+        .expect_err("resolver failure");
+    assert!(
+        matches!(err, DomainError::ServiceUnavailable { .. }),
+        "{err:?}"
+    );
+
+    let chain = dir
+        .ancestor_chain(&make_ctx(), DomainTenantId(child))
+        .await
+        .expect("the failure was not cached");
+    assert_eq!(chain, vec![child, parent, root]);
+    assert_eq!(mock.calls(Operation::GetAncestors), 2);
+}
+
+/// No tenant resolver in the hub: the read fails as `ServiceUnavailable`.
+#[tokio::test]
+async fn missing_resolver_is_service_unavailable() {
+    let hub = Arc::new(ClientHub::new());
+    let dir = dir(Arc::new(HubTenantResolver::new(&hub)));
+
+    let err = dir
+        .ancestor_chain(&make_ctx(), DomainTenantId(Uuid::new_v4()))
+        .await
+        .expect_err("no resolver registered");
+
+    assert!(
+        matches!(err, DomainError::ServiceUnavailable { .. }),
+        "{err:?}"
     );
 }
