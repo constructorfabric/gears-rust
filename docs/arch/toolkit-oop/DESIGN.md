@@ -1412,6 +1412,25 @@ service discovery state. Persistent state (if needed for multi-host P2) will be 
 - api-gateway reverse-proxies public OoP routes via `ToolKitGatewayProvider`.
 - DirectoryService tracks all gear endpoints.
 
+**Child restart.** The local process backend (`libs/toolkit/src/backends/local.rs`) supervises each child it
+spawns, as Kubernetes does for pods in Profile 3:
+
+- It assigns the instance id and passes it in `TOOLKIT_INSTANCE_ID`; the child registers under it.
+- Any exit it did not request (exit code 0 included) is a crash. The host then deregisters every directory record
+  of that id at once, instead of leaving them until the lease expires, and the backend restarts the child under the
+  same id after an exponential backoff.
+- A stop requested by the backend, or host shutdown, is neither restarted nor reported as a failure, and does not
+  wait for the directory call. A failed `wait` on the child is not a crash: the child is killed before any report or
+  restart, so two processes never share one id.
+- Once `max_restarts` restarts fall within `window_secs` (failed respawns count), the child is given up: it stays
+  down and an error is logged. Flight Control stays in rotation but reports itself degraded (ADR-0005): `/readyz`
+  stays `200`, the `readiness` check on `/health` is `degraded` with code `oop_child_failed` and names the gear, and
+  its directory presence stays `Serving`. This lasts until Flight Control restarts.
+- The schedule is set per gear in `runtime.execution.restart`. Defaults: 5 restarts per 60 s (at most 1000),
+  backoff from 500 ms doubling to 30 s. The window must exceed the summed backoff of `max_restarts` restarts, or a
+  crash loop would never be given up; configuration that breaks this is refused. `max_restarts: 0` means no
+  restarts: the first unrequested exit gives the child up as above.
+
 #### Profile 3: K8s Native
 
 ```

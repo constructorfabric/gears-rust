@@ -86,6 +86,11 @@ pub struct ExecutionConfig {
     /// Environment variables to set for the process.
     #[serde(default)]
     pub environment: HashMap<String, String>,
+    /// How a crashed process is restarted (Profile 2); see
+    /// [`RestartPolicy`](crate::backends::RestartPolicy) for the fields and
+    /// their defaults.
+    #[serde(default)]
+    pub restart: crate::backends::RestartPolicy,
 }
 
 /// Gear runtime kind.
