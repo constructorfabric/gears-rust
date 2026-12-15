@@ -1270,6 +1270,7 @@ impl DataPlaneServiceImpl {
                 auth,
                 &mut outbound_headers,
                 ctx,
+                auth_owner_tenant_id,
                 &instance_uri,
             )
             .await;
@@ -1640,6 +1641,7 @@ impl DataPlaneServiceImpl {
                 body,
                 config: auth.config.clone().unwrap_or_default(),
                 security_context: ctx.clone(),
+                auth_owner_tenant_id,
             };
             // cancel-safe: sign_request changes the headers only after the
             // plugin's sign returns, with no await after it, and the URL is
@@ -2131,6 +2133,7 @@ async fn execute_auth_plugin(
     auth: &crate::domain::model::AuthConfig,
     outbound_headers: &mut HeaderMap,
     ctx: &SecurityContext,
+    auth_owner_tenant_id: uuid::Uuid,
     instance_uri: &str,
 ) -> Result<Arc<dyn AuthPlugin>, DomainError> {
     tracing::debug!(plugin = %auth.plugin_type, "executing auth plugin");
@@ -2141,7 +2144,11 @@ async fn execute_auth_plugin(
             instance: instance_uri.to_string(),
         }
     })?;
-    let mut auth_ctx = AuthContext::new(auth.config.clone().unwrap_or_default(), ctx.clone());
+    let mut auth_ctx = AuthContext::new(
+        auth.config.clone().unwrap_or_default(),
+        ctx.clone(),
+        auth_owner_tenant_id,
+    );
     plugin
         .authenticate(&mut auth_ctx)
         .await
@@ -3476,7 +3483,9 @@ pub(crate) mod tests {
                     .clone()
                     .ok_or_else(|| DomainError::not_found("upstream", Uuid::nil()))?;
                 Ok(ProxyTarget {
-                    auth_owner_tenant_id: upstream.tenant_id,
+                    // The caller's tenant owns the auth config, as when the
+                    // caller owns the upstream.
+                    auth_owner_tenant_id: grant.ctx().subject_tenant_id(),
                     tenant_chain: vec![grant.ctx().subject_tenant_id()],
                     upstream,
                     route,
@@ -4744,12 +4753,14 @@ pub(crate) mod tests {
         headers.append("authorization", HeaderValue::from_static("Bearer client-1"));
         headers.append("authorization", HeaderValue::from_static("Bearer client-2"));
 
+        let ctx = test_ctx();
         execute_auth_plugin(
             &svc.auth_registry,
             &upstream,
             &auth,
             &mut headers,
-            &test_ctx(),
+            &ctx,
+            ctx.subject_tenant_id(),
             "/i",
         )
         .await
@@ -4906,12 +4917,14 @@ pub(crate) mod tests {
         headers.append("x-multi", HeaderValue::from_static("a"));
         headers.append("x-multi", HeaderValue::from_static("b"));
         headers.insert("x-raw", raw.clone());
+        let ctx = test_ctx();
         execute_auth_plugin(
             &svc.auth_registry,
             &upstream,
             &auth,
             &mut headers,
-            &test_ctx(),
+            &ctx,
+            ctx.subject_tenant_id(),
             "/i",
         )
         .await
@@ -5049,6 +5062,7 @@ pub(crate) mod tests {
             &auth,
             &mut HeaderMap::new(),
             &ctx,
+            ctx.subject_tenant_id(),
             "/i",
         )
         .await

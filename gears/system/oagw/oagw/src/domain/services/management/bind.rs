@@ -5,7 +5,7 @@ use crate::domain::plugin::credentials::{CredentialRef, credstore_error_kind};
 use super::authz::BIND_UPSTREAM_RESOURCE;
 use authz_resolver_sdk::PolicyEnforcer;
 use authz_resolver_sdk::pep::AccessRequest;
-use credstore_sdk::CredStoreClientV2;
+use credstore_sdk::{CredStoreClientV2, OwnerBound, TenantId};
 use toolkit_security::SecurityContext;
 
 /// Permission action names for ancestor bind checks.
@@ -237,25 +237,36 @@ const CREDSTORE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// Detail of a credential reference that does not resolve. The ref itself is
 /// never put in logs or errors (F0008): the caller already knows which one it
 /// sent, and the violation's field names the key.
-const SECRET_REF_NOT_ACCESSIBLE: &str =
-    "credential reference is not accessible to this tenant (not provisioned yet, or not shared)";
+const SECRET_REF_NOT_ACCESSIBLE: &str = "credential reference is not accessible to this tenant \
+     (not provisioned yet, not shared, or not a record of this tenant itself)";
 
 /// Validate that a credential reference is accessible to the requesting
 /// tenant via `cred_store`. Per `cpt-cf-oagw-principle-cred-isolation`, if
 /// the secret is not accessible, the request is rejected (fail-closed).
+///
+/// The read is the one the proxy makes for the auth config at request time:
+/// exact on the writing tenant, which owns the config it writes. The
+/// reference must resolve to a value held by a record of this tenant itself:
+/// a value that is only inherited from an ancestor's shared record, or a
+/// tenant that has no record of its own, is not accessible.
 pub(in crate::domain::services) async fn validate_secret_ref_accessible(
     ctx: &SecurityContext,
     credstore: &dyn CredStoreClientV2,
     credential: CredentialRef<'_>,
 ) -> Result<(), DomainError> {
     let secret_key = parse_secret_ref(credential)?;
-    // cancel-safe: `get_secret` only reads; dropping it at the deadline leaves
+    // cancel-safe: `get_secret_within` only reads; dropping it at the deadline leaves
     // no state behind in OAGW or the store.
     // An SDK write has no request deadline of its own: a stalled store
     // must not hold it (or a gear's startup provisioning) forever.
     let Ok(found) = tokio::time::timeout(
         CREDSTORE_CHECK_TIMEOUT,
-        credstore.get_secret(ctx, &secret_key),
+        credstore.get_secret_within(
+            ctx,
+            &secret_key,
+            OwnerBound::Exactly(TenantId(ctx.subject_tenant_id())),
+            None,
+        ),
     )
     .await
     else {
@@ -289,11 +300,18 @@ pub(in crate::domain::services) async fn validate_secret_ref_accessible(
         // implementations (e.g. a metadata row whose value is still being
         // provisioned): not accessible *yet*, so provisioning callers must be
         // able to defer-and-retry rather than fail fast.
-        Err(e) if e.is_not_found() => Err(DomainError::SecretRefNotAccessible {
-            field: credential.field,
-            detail: SECRET_REF_NOT_ACCESSIBLE.to_owned(),
-            instance: String::new(),
-        }),
+        // The tenant holds no value of its own under the reference: its
+        // record inherits the value from above, or it has none and an
+        // ancestor's shared record would serve (`OwnerAboveBound`); or the
+        // tenant is not on the caller's chain (`BoundNotOnChain`). Either
+        // way, what the proxy would read for this config is not there.
+        Err(e) if e.is_not_found() || is_owner_not_held(&e) => {
+            Err(DomainError::SecretRefNotAccessible {
+                field: credential.field,
+                detail: SECRET_REF_NOT_ACCESSIBLE.to_owned(),
+                instance: String::new(),
+            })
+        }
         // The credential store is down or absent: nothing about this request
         // is wrong, and every other secret_ref would fail the same way.
         Err(e) if e.is_unavailable() => Err(credstore_outage(ctx, &e)),
@@ -307,6 +325,20 @@ pub(in crate::domain::services) async fn validate_secret_ref_accessible(
             ),
         )),
     }
+}
+
+/// Whether an exact read failed because the bound tenant holds no value of
+/// its own (`OwnerAboveBound`) or is not on the caller's chain.
+fn is_owner_not_held(e: &credstore_sdk::CredStoreError) -> bool {
+    use credstore_sdk::CredStoreError as E;
+    matches!(
+        e,
+        E::OwnerAboveBound
+            | E::Invalid {
+                reason: credstore_sdk::field::Reason::BoundNotOnChain,
+                ..
+            }
+    )
 }
 
 /// A credential store failure while validating a `secret_ref`: logged and

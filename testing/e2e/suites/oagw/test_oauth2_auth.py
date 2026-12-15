@@ -124,7 +124,7 @@ async def test_oauth2_client_cred_missing_secret_rejected_at_write(
                     "subject": "auth.config.client_id_ref",
                     "description": (
                         "credential reference is not accessible to this tenant "
-                        "(not provisioned yet, or not shared)"
+                        "(not provisioned yet, not shared, or not a record of this tenant itself)"
                     ),
                 }],
                 "resource_type": UPSTREAM_SCHEMA,

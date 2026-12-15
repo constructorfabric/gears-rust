@@ -312,7 +312,7 @@ async def test_private_key_jwt_missing_key_rejected_at_write(
                     "subject": "auth.config.private_key_ref",
                     "description": (
                         "credential reference is not accessible to this tenant "
-                        "(not provisioned yet, or not shared)"
+                        "(not provisioned yet, not shared, or not a record of this tenant itself)"
                     ),
                 }],
                 "resource_type": UPSTREAM_SCHEMA,

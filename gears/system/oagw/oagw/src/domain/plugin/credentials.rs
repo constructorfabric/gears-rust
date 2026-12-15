@@ -154,6 +154,11 @@ pub const AUTH_PLUGIN_CREDENTIAL_KEYS: &[(&str, PluginCredentialKeys)] = &[
 pub(crate) fn credstore_error_kind(e: &credstore_sdk::CredStoreError) -> &'static str {
     use credstore_sdk::CredStoreError as E;
     match e {
+        E::Invalid {
+            field,
+            reason: credstore_sdk::field::Reason::BoundNotOnChain,
+            ..
+        } if field == "bound" => "owner tenant not on the caller's chain",
         E::Invalid { .. } => "invalid secret reference",
         E::PermissionDenied => "access denied",
         E::NotFound => "secret not found",
@@ -173,15 +178,18 @@ pub(crate) fn credstore_error_kind(e: &credstore_sdk::CredStoreError) -> &'stati
 /// referenced by `auth.config.<key>`, the same classification `request_ref`
 /// mode uses: a missing or refused secret is not found, an outage is
 /// unavailable (with the store's retry hint), an expired secret is not found
-/// (the read fails closed, never falls back to another credential), an error
-/// only a write can cause is internal. The error names the key and the kind, never the
+/// (the read fails closed, never falls back to another credential), a secret
+/// the auth owner does not hold itself (its record inherits the value from
+/// above, it has none, or it is not on the caller's chain: an exact read of
+/// the owner) is not found, an error only a write can cause is internal. The error names the key and the kind, never the
 /// reference or the store's text (F0008).
 pub(crate) fn credstore_read_error(key: &'static str, e: &CredStoreError) -> PluginError {
     match e {
         CredStoreError::NotFound
         | CredStoreError::PermissionDenied
         | CredStoreError::SecretExpired
-        | CredStoreError::Invalid { .. } => PluginError::SecretNotFound {
+        | CredStoreError::Invalid { .. }
+        | CredStoreError::OwnerAboveBound => PluginError::SecretNotFound {
             key,
             kind: credstore_error_kind(e),
         },

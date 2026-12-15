@@ -44,6 +44,7 @@ impl AwsCredentialSource for FixedCredentials {
         &self,
         _: &AwsSigV4AuthConfig,
         _: &SecurityContext,
+        _: Uuid,
     ) -> Result<AwsCredentials, PluginError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         Ok(AwsCredentials {
@@ -75,9 +76,12 @@ fn plugin() -> AwsSigV4AuthPlugin {
     plugin_with(source(None))
 }
 
+/// The calling tenant, which also owns the auth config in these tests.
+const TENANT: Uuid = Uuid::from_u128(0x7e);
+
 fn security_context() -> SecurityContext {
     SecurityContext::builder()
-        .subject_tenant_id(Uuid::new_v4())
+        .subject_tenant_id(TENANT)
         .subject_id(Uuid::new_v4())
         .build()
         .unwrap()
@@ -129,6 +133,7 @@ fn request(
         body,
         config,
         security_context: security_context(),
+        auth_owner_tenant_id: TENANT,
     }
 }
 
@@ -930,7 +935,7 @@ async fn assert_hashes(cases: &[(usize, usize)]) {
 /// service or key reference is `InvalidConfig` naming the key.
 #[tokio::test]
 async fn authenticate_checks_the_config_and_sets_nothing() {
-    let mut ctx = AuthContext::new(config(&[]), security_context());
+    let mut ctx = AuthContext::new(config(&[]), security_context(), TENANT);
     plugin().authenticate(&mut ctx).await.unwrap();
     assert!(ctx.set_headers.is_empty());
 
@@ -942,7 +947,7 @@ async fn authenticate_checks_the_config_and_sets_nothing() {
     ] {
         let mut cfg = config(&[]);
         cfg.remove(key);
-        let mut ctx = AuthContext::new(cfg.clone(), security_context());
+        let mut ctx = AuthContext::new(cfg.clone(), security_context(), TENANT);
         let err = plugin().authenticate(&mut ctx).await.unwrap_err();
         assert!(
             matches!(&err, PluginError::InvalidConfig(msg) if msg.contains(&format!("auth.config.{key}"))),
@@ -986,7 +991,7 @@ async fn credstore_source_reads_the_three_references() {
         ("aws-token".into(), TOKEN.into()),
     ])));
     let creds = store
-        .credentials(&parsed(&store_config()), &security_context())
+        .credentials(&parsed(&store_config()), &security_context(), TENANT)
         .await
         .unwrap();
     assert_eq!(creds.access_key_id, AKID);
@@ -997,6 +1002,46 @@ async fn credstore_source_reads_the_three_references() {
     );
 }
 
+/// The keys are read from the records of the auth owner, exactly: a record
+/// of the caller's own tenant, below the owner, takes no part, and each read
+/// is bound to the owner.
+#[tokio::test]
+async fn credstore_source_reads_the_owners_records() {
+    use crate::infra::proxy::credstore_spy::{CredStoreSpy, SpySecret};
+    let child = Uuid::from_u128(0xc1);
+    let spy = Arc::new(
+        CredStoreSpy::with_entries(vec![
+            // The caller's records come first: a read that took part of the
+            // tenants below the owner would find them.
+            SpySecret::new("aws-akid", "CHILDAKID").owned_by(child),
+            SpySecret::new("aws-secret", "child-secret").owned_by(child),
+            SpySecret::new("aws-token", "child-token").owned_by(child),
+            SpySecret::new("aws-akid", AKID).owned_by(TENANT),
+            SpySecret::new("aws-secret", SECRET).owned_by(TENANT),
+            SpySecret::new("aws-token", TOKEN).owned_by(TENANT),
+        ])
+        .with_chains(HashMap::from([(child, vec![child, TENANT])])),
+    );
+    let caller = SecurityContext::builder()
+        .subject_tenant_id(child)
+        .subject_id(Uuid::new_v4())
+        .build()
+        .unwrap();
+    let creds = CredStoreCredentialSource::new(spy.clone())
+        .credentials(&parsed(&store_config()), &caller, TENANT)
+        .await
+        .unwrap();
+    assert_eq!(creds.access_key_id, AKID);
+    assert_eq!(creds.secret_access_key.as_slice(), SECRET.as_bytes());
+    assert_eq!(
+        creds.session_token.as_deref().map(String::as_str),
+        Some(TOKEN)
+    );
+    let gets = spy.gets();
+    assert_eq!(gets.len(), 3);
+    assert!(gets.iter().all(|g| g.bound == Some(TENANT)), "{gets:?}");
+}
+
 /// The three references are read concurrently: with every read taking a
 /// second, the credentials come in one second, not three.
 #[tokio::test(start_paused = true)]
@@ -1004,15 +1049,15 @@ async fn credstore_source_reads_concurrently() {
     use crate::infra::proxy::credstore_spy::{CredStoreSpy, SpySecret};
     const READ: std::time::Duration = std::time::Duration::from_secs(1);
     let spy = CredStoreSpy::with_entries(vec![
-        SpySecret::new("aws-akid", AKID),
-        SpySecret::new("aws-secret", SECRET),
-        SpySecret::new("aws-token", TOKEN),
+        SpySecret::new("aws-akid", AKID).owned_by(TENANT),
+        SpySecret::new("aws-secret", SECRET).owned_by(TENANT),
+        SpySecret::new("aws-token", TOKEN).owned_by(TENANT),
     ])
     .answering_after(READ);
     let store = CredStoreCredentialSource::new(Arc::new(spy));
     let start = tokio::time::Instant::now();
     let creds = store
-        .credentials(&parsed(&store_config()), &security_context())
+        .credentials(&parsed(&store_config()), &security_context(), TENANT)
         .await
         .unwrap();
     assert_eq!(start.elapsed(), READ);
@@ -1043,7 +1088,7 @@ async fn credstore_source_errors_name_the_key_only() {
         let store =
             CredStoreCredentialSource::new(Arc::new(MockCredStoreClient::with_secrets(secrets)));
         let err = store
-            .credentials(&parsed(&store_config()), &security_context())
+            .credentials(&parsed(&store_config()), &security_context(), TENANT)
             .await
             .unwrap_err();
         let PluginError::Internal(msg) = &err else {
@@ -1069,7 +1114,7 @@ async fn credstore_source_errors_name_the_key_only() {
                 ("aws-token".into(), TOKEN.into()),
             ])));
         let result = store
-            .credentials(&parsed(&store_config()), &security_context())
+            .credentials(&parsed(&store_config()), &security_context(), TENANT)
             .await;
         if accepted {
             assert_eq!(result.unwrap().access_key_id, akid);
@@ -1085,7 +1130,7 @@ async fn credstore_source_errors_name_the_key_only() {
     let missing = CredStoreCredentialSource::new(Arc::new(MockCredStoreClient::empty()));
     assert!(matches!(
         missing
-            .credentials(&parsed(&store_config()), &security_context())
+            .credentials(&parsed(&store_config()), &security_context(), TENANT)
             .await,
         Err(PluginError::SecretNotFound {
             key: "access_key_id_ref",
@@ -1132,7 +1177,7 @@ async fn credstore_source_errors_follow_the_credential_mapping() {
     for (error, expected) in cases {
         let source = CredStoreCredentialSource::new(Arc::new(ErroringCredStore(error)));
         let err = source
-            .credentials(&parsed(&store_config()), &security_context())
+            .credentials(&parsed(&store_config()), &security_context(), TENANT)
             .await
             .unwrap_err();
         // The access key id's read fails first (`biased`).
@@ -1184,7 +1229,7 @@ async fn keys_are_absent_from_debug_errors_and_logs() {
     let output = plugin_with(credentials.clone()).sign(&ctx).await.unwrap();
     assert_clean(&format!("{output:?}"));
     let creds = credentials
-        .credentials(&parsed(&ctx.config), &security_context())
+        .credentials(&parsed(&ctx.config), &security_context(), TENANT)
         .await
         .unwrap();
     assert_clean(&format!("{creds:?}"));

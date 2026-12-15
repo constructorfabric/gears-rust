@@ -4,9 +4,7 @@ use crate::domain::test_support::{
     cs_already_exists, cs_not_found, cs_precondition_failed, cs_unavailable,
 };
 use async_trait::async_trait;
-use credstore_sdk::{
-    Credential, CredentialPatch, PutOutcome, Secret, SecretListItem, TenantId, Validator,
-};
+use credstore_sdk::{Credential, CredentialPatch, PutOutcome, Secret, SecretListItem, Validator};
 use parking_lot::Mutex;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_odata::{ODataQuery, Page};
@@ -36,7 +34,8 @@ impl CredStoreClientV2 for StubMutator {
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-        _bound: TenantId,
+        _bound: credstore_sdk::OwnerBound,
+        _expect_record: Option<&credstore_sdk::RecordMarker>,
     ) -> Result<Option<Secret>, CanonicalError> {
         self.get_secret(ctx, key).await
     }

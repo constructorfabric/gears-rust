@@ -12,8 +12,8 @@ use account_management_sdk::idp_user::IdpTenantContext;
 use async_trait::async_trait;
 use credstore_sdk::{
     CredStoreClientV2, Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition,
-    Secret, SecretListItem, SecretRef, SecretValidator, SecretValue, SharingMode, TenantId,
-    Validator, WritePrecondition,
+    Secret, SecretListItem, SecretRef, SecretValidator, SecretValue, SharingMode, Validator,
+    WritePrecondition,
 };
 use gts::GtsTypeId;
 use parking_lot::Mutex;
@@ -136,6 +136,7 @@ impl ConfigurableStubOpenBao {
                     id: uuid::Uuid::nil(),
                     version: 1,
                 }),
+                record: credstore_sdk::RecordMarker::new("test-record"),
             },
         );
     }
@@ -147,7 +148,8 @@ impl CredStoreClientV2 for ConfigurableStubOpenBao {
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-        _bound: TenantId,
+        _bound: credstore_sdk::OwnerBound,
+        _expect_record: Option<&credstore_sdk::RecordMarker>,
     ) -> Result<Option<Secret>, CanonicalError> {
         self.get_secret(ctx, key).await
     }

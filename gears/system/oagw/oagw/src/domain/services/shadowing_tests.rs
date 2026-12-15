@@ -29,6 +29,7 @@ use crate::domain::test_support::{
     APIKEY_AUTH_PLUGIN_ID, MockTenantResolverClient, TestCpBuilder, TestDpBuilder,
     build_test_gateway,
 };
+use crate::infra::proxy::credstore_spy::{CredStoreSpy, SpySecret};
 
 /// What one server received: the `x-api-key` and `x-root-token` of each request.
 type Seen = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
@@ -121,10 +122,15 @@ async fn tenants(root_port: u16, sharing: SharingMode) -> Tenants {
                 TenantId(root),
                 TenantId(child),
             ]))
-            .with_credentials(vec![
-                ("cred://root-key".into(), "root-secret".into()),
-                ("cred://child-key".into(), "child-secret".into()),
-            ]),
+            // Each key belongs to the tenant that configures it; the child's
+            // chain runs up to the root, as in the tenant hierarchy above.
+            .with_credstore(Arc::new(
+                CredStoreSpy::with_entries(vec![
+                    SpySecret::new("cred://root-key", "root-secret").owned_by(root),
+                    SpySecret::new("cred://child-key", "child-secret").owned_by(child),
+                ])
+                .with_chains(HashMap::from([(child, vec![child, root])])),
+            )),
         TestDpBuilder::new(),
     );
     let tenants = Tenants {

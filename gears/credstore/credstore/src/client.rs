@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use credstore_sdk::{
-    CredStoreClientV2, Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition,
-    Secret, SecretListItem, SecretRef, TenantId, Validator,
+    CredStoreClientV2, Credential, CredentialPatch, CredentialWrite, OwnerBound, PutOutcome,
+    PutPrecondition, RecordMarker, Secret, SecretListItem, SecretRef, Validator,
 };
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_odata::{ODataQuery, Page};
@@ -95,9 +95,14 @@ impl CredStoreClientV2 for CredStoreLocalClient {
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-        bound: TenantId,
+        bound: OwnerBound,
+        expect_record: Option<&RecordMarker>,
     ) -> Result<Option<Secret>, CanonicalError> {
-        fold_not_found(self.svc.get_secret_within(ctx, key, bound).await)
+        fold_not_found(
+            self.svc
+                .get_secret_within(ctx, key, bound, expect_record)
+                .await,
+        )
     }
 
     async fn put(

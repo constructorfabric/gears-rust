@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use credstore_sdk::{
     CredStoreClientV2, Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition,
     Secret, SecretListItem, SecretRef, SecretValidator, SecretValue, SecretWrite, SharingMode,
-    TenantId, Validator, WritePrecondition,
+    Validator, WritePrecondition,
 };
 use secrecy::ExposeSecret;
 use serde_json::json;
@@ -158,6 +158,7 @@ impl CredStoreClientV2 for MemoryCredStore {
                     id: Uuid::new_v4(),
                     version: 1,
                 }),
+                record: credstore_sdk::RecordMarker::new("test-record"),
             }))
     }
 
@@ -165,7 +166,8 @@ impl CredStoreClientV2 for MemoryCredStore {
         &self,
         _ctx: &SecurityContext,
         _key: &SecretRef,
-        _bound: TenantId,
+        _bound: credstore_sdk::OwnerBound,
+        _expect_record: Option<&credstore_sdk::RecordMarker>,
     ) -> Result<Option<Secret>, CanonicalError> {
         // The gear reads as the owner, with no owner bound.
         Err(CanonicalError::internal("bounded read not modelled").create())

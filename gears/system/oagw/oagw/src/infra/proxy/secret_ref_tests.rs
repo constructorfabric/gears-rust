@@ -1656,6 +1656,16 @@ async fn guard_005_no_fallback_to_default() {
 #[tokio::test]
 async fn guard_006_guards_apply_to_default() {
     let fx = Fx::new().await;
+    // The write check reads the default as the tenant that writes the
+    // upstream, exactly: Partner needs a record of its own under the name.
+    // This one is visible to Partner alone, so the callers below it resolve
+    // the Root's record, above the auth owner.
+    fx.store.add_secret(
+        SpySecret::new("root-default", "sk-partner")
+            .owned_by(fx.t.partner)
+            .visible_to([fx.t.partner])
+            .secret_type(type_a()),
+    );
     fx.store.add_secret(
         SpySecret::new("root-default", "sk-root")
             .owned_by(fx.t.root)
@@ -3593,4 +3603,144 @@ async fn reg_002_rest_end_to_end() {
         ["Bearer sk-tenant-a"]
     );
     assert!(header_values(&rec[0], SECRET_REF_HEADER).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Config mode reads the auth owner's own record
+// ---------------------------------------------------------------------------
+
+/// Config mode: a descendant's record under the same name does not take the
+/// place of the owner's key. The parent's upstream with its key `Shared`
+/// serves a caller below it with the parent's own value, though the caller's
+/// tenant holds a record under that name.
+#[tokio::test]
+async fn cfg_owner_001_descendant_record_is_not_used() {
+    let fx = Fx::new().await;
+    let t = fx.t;
+    // The descendant's record comes first: a read that took part of the
+    // records below the owner would find it.
+    fx.secret("shared-key", "sk-tenant", t.tenant, &[t.tenant]);
+    fx.secret(
+        "shared-key",
+        "sk-root",
+        t.root,
+        &[t.root, t.partner, t.tenant],
+    );
+    fx.upstream(
+        t.root,
+        Some(config_mode(SharingMode::Inherit, "cred://shared-key")),
+    )
+    .await;
+
+    fx.store.clear_gets();
+    fx.sdk(t.tenant, fx.post(&[])).await.unwrap();
+    let rec = fx.recorded().await;
+    assert_eq!(header_values(&rec[0], "authorization"), ["Bearer sk-root"]);
+    let reads = fx.store.gets();
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].bound, Some(t.root), "the bound is the auth owner");
+    assert_eq!(reads[0].ctx.subject_tenant_id(), t.tenant);
+}
+
+/// Enforce: the ancestor's key goes out for every tenant below, whatever an
+/// intermediate tenant holds under the same name.
+#[tokio::test]
+async fn cfg_owner_002_enforced_key_is_not_replaced_by_an_intermediate_record() {
+    let fx = Fx::new().await;
+    let t = fx.t;
+    fx.secret(
+        "platform-key",
+        "sk-partner",
+        t.partner,
+        &[t.partner, t.tenant],
+    );
+    fx.secret(
+        "platform-key",
+        "sk-root",
+        t.root,
+        &[t.root, t.partner, t.tenant, t.other],
+    );
+    fx.upstream(
+        t.root,
+        Some(config_mode(SharingMode::Enforce, "cred://platform-key")),
+    )
+    .await;
+
+    for caller in [t.partner, t.tenant, t.other] {
+        fx.sdk(caller, fx.post(&[])).await.unwrap();
+    }
+    let rec = fx.recorded().await;
+    assert_eq!(rec.len(), 3);
+    for r in &rec {
+        assert_eq!(header_values(r, "authorization"), ["Bearer sk-root"]);
+    }
+}
+
+/// A tenant's own upstream with its own auth: the key must be a record of
+/// that tenant itself. A reference that only reaches the parent's shared
+/// record is refused when the upstream is written, and a key whose own record
+/// is out of the caller's reach is 401 `AUTH_CREDENTIAL_NOT_FOUND` at request
+/// time.
+#[tokio::test]
+async fn cfg_owner_003_parent_shared_record_is_not_the_childs_key() {
+    let fx = Fx::new().await;
+    let t = fx.t;
+    fx.secret(
+        "parent-only",
+        "sk-root",
+        t.root,
+        &[t.root, t.partner, t.tenant],
+    );
+
+    // Write: Partner has no record of its own under the name.
+    let err =
+        fx.h.facade()
+            .create_upstream(
+                ctx(t.partner),
+                fx.builder(Some(config_mode(
+                    SharingMode::Private,
+                    "cred://parent-only",
+                )))
+                .build(),
+            )
+            .await
+            .expect_err("the parent's record is not the child's key");
+    match err {
+        CanonicalError::FailedPrecondition { ctx, detail, .. } => {
+            let subjects: Vec<&str> = ctx.violations.iter().map(|v| v.subject.as_str()).collect();
+            assert_eq!(subjects, [oagw_sdk::precondition::SECRET_REF]);
+            assert!(!detail.contains("parent-only"), "{detail}");
+        }
+        other => panic!("expected FailedPrecondition, got {other:?}"),
+    }
+    assert!(fx.recorded().await.is_empty());
+
+    // Request: Partner's record is visible to Partner alone, which lets the
+    // write pass. A caller below Partner resolves the Root's record, above
+    // the owner: no key.
+    fx.secret("child-key", "sk-partner", t.partner, &[t.partner]);
+    fx.secret(
+        "child-key",
+        "sk-root",
+        t.root,
+        &[t.root, t.partner, t.tenant],
+    );
+    fx.upstream(
+        t.partner,
+        Some(config_mode(SharingMode::Inherit, "cred://child-key")),
+    )
+    .await;
+    fx.sdk(t.partner, fx.post(&[])).await.unwrap();
+    let rec = fx.recorded().await;
+    assert_eq!(
+        header_values(&rec[0], "authorization"),
+        ["Bearer sk-partner"]
+    );
+    match fx.sdk(t.tenant, fx.post(&[])).await {
+        Err(CanonicalError::Unauthenticated { ctx, .. }) => {
+            assert_eq!(ctx.reason.as_deref(), Some("AUTH_CREDENTIAL_NOT_FOUND"));
+        }
+        other => panic!("expected 401 AUTH_CREDENTIAL_NOT_FOUND, got {other:?}"),
+    }
+    assert_eq!(fx.recorded().await.len(), 1, "nothing sent without a key");
 }

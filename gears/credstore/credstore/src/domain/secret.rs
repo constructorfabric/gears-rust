@@ -7,6 +7,7 @@
 pub mod cleanup;
 pub mod etag;
 pub mod list_filter;
+pub mod marker;
 pub mod model;
 pub mod reduce;
 pub mod repo;

@@ -12,6 +12,7 @@ Tenants (static-tr-plugin, ``config/e2e-local.yaml``)::
         hierarchy-l1a <- hierarchy_l1a_headers
 """
 import re
+import uuid
 
 import httpx
 import pytest
@@ -56,6 +57,27 @@ def _rl(rate: int, sharing: str, scope: str = "tenant") -> dict:
         "scope": scope,
         "strategy": "reject",
     }
+
+
+# Credential type for a plain opaque secret (ADR-0004).
+_GENERIC_TYPE = "gts.cf.core.credstore.credential.v1~cf.core.credstore.generic.v1~"
+
+
+async def _put_secret(client, base, headers, reference: str, value: str, sharing: str) -> None:
+    resp = await client.put(
+        f"{base}/credstore/v1/credentials/{reference}",
+        headers={**headers, "content-type": "application/json", "If-None-Match": "*"},
+        json={"type": _GENERIC_TYPE, "sharing": sharing, "secret": value},
+    )
+    # Report only the reference and status, never the body.
+    assert resp.status_code == 201, f"could not provision {reference!r}: HTTP {resp.status_code}"
+
+
+async def _delete_secret(client, base, headers, reference: str) -> None:
+    await client.delete(
+        f"{base}/credstore/v1/credentials/{reference}",
+        headers={**headers, "If-Match": "*"},
+    )
 
 
 def _noop_auth(sharing: str) -> dict:
@@ -193,6 +215,54 @@ async def test_private_auth_is_not_sent_for_a_child(
             await _post_echo(client, oagw_base_url, hierarchy_root_headers, alias),
         )
         assert "authorization" not in echoed["headers"], echoed["headers"]
+
+
+@pytest.mark.scenario(_AUTH_MODES, part="C")
+@pytest.mark.asyncio
+async def test_a_childs_record_does_not_replace_the_parents_auth_key(
+    oagw_base_url, hierarchy_root_headers, hierarchy_l1a_headers, mock_upstream_url,
+    mock_upstream, cleanup,
+):
+    """The parent's upstream reads its key from the parent's own record: a
+    child that holds a record under the same name still gets the parent's key
+    sent to the upstream, not its own."""
+    _ = mock_upstream
+    alias = unique_alias("iso-key")
+    reference = f"e2e-owner-{uuid.uuid4().hex[:12]}"
+    parent_value = f"sk-parent-{uuid.uuid4().hex[:12]}"
+    child_value = f"sk-child-{uuid.uuid4().hex[:12]}"
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        await _put_secret(
+            client, oagw_base_url, hierarchy_root_headers, reference, parent_value, "shared",
+        )
+        await _put_secret(
+            client, oagw_base_url, hierarchy_l1a_headers, reference, child_value, "tenant",
+        )
+        try:
+            parent = cleanup.upstream(hierarchy_root_headers, await create_upstream(
+                client, oagw_base_url, hierarchy_root_headers, mock_upstream_url, alias=alias,
+                auth={
+                    "type": APIKEY_AUTH_PLUGIN_ID,
+                    "sharing": "inherit",
+                    "config": {
+                        "header": "authorization",
+                        "prefix": "Bearer ",
+                        "secret_ref": f"cred://{reference}",
+                    },
+                },
+                # Shared, so the child resolves to this upstream.
+                rate_limit=_rl(1000, "inherit"),
+            ))
+            await create_route(
+                client, oagw_base_url, hierarchy_root_headers, parent["id"], ["POST"], "/echo",
+            )
+
+            for headers in (hierarchy_root_headers, hierarchy_l1a_headers):
+                echoed = _assert_passed(await _post_echo(client, oagw_base_url, headers, alias))
+                assert echoed["headers"].get("authorization") == f"Bearer {parent_value}"
+        finally:
+            await _delete_secret(client, oagw_base_url, hierarchy_l1a_headers, reference)
+            await _delete_secret(client, oagw_base_url, hierarchy_root_headers, reference)
 
 
 @pytest.mark.scenario(_PRIVATE, part="B")

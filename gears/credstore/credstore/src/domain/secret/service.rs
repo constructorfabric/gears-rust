@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 
 use authz_resolver_sdk::PolicyEnforcer;
 use credstore_sdk::{
-    CredStorePluginClientV2, Credential, CredentialPatch, CredentialWrite, OwnerId, PatchField,
-    PutOutcome, Secret, SecretRef, SecretValidator, SecretValue, SecretWrite, SharingMode,
-    StoreKey, TenantId, Validator, ValueVersion, WeakValidator,
+    CredStorePluginClientV2, Credential, CredentialPatch, CredentialWrite, OwnerBound, OwnerId,
+    PatchField, PutOutcome, RecordMarker, Secret, SecretRef, SecretValidator, SecretValue,
+    SecretWrite, SharingMode, StoreKey, TenantId, Validator, ValueVersion, WeakValidator,
 };
 use toolkit_macros::domain_model;
 use toolkit_security::{AccessScope, SecurityContext};
@@ -41,6 +41,7 @@ use time::OffsetDateTime;
 
 use crate::domain::secret::etag::weak_etag;
 use crate::domain::secret::list_filter;
+use crate::domain::secret::marker::record_marker;
 use crate::domain::secret::model::{
     CleanupDebt, CleanupTask, DeleteVerification, Fallback, IntentCommit, MetadataWrite,
     NewDeclaredSecret, NewSecret, PutPrecondition, SecretRow, SecretStatus, WriteAttempt,
@@ -148,6 +149,18 @@ pub struct CredentialItem {
     pub credential: Credential,
     pub value: Option<SecretValue>,
     pub weak_validator_source: Option<(Uuid, i64)>,
+    /// Marker of the row the value is read from; `Some` whenever a value row
+    /// resolved, whether or not the value was served.
+    pub record: Option<RecordMarker>,
+}
+
+/// The bound of a bounded read (`get_secret_within`): which rows may serve
+/// the value, and the optional precondition on the record it comes from.
+#[domain_model]
+#[derive(Debug, Clone, Copy)]
+pub struct BoundedRead<'a> {
+    pub bound: OwnerBound,
+    pub expect_record: Option<&'a RecordMarker>,
 }
 
 impl Service {
@@ -401,16 +414,20 @@ impl Service {
         self.get_item_within(ctx, key, fields, None).await
     }
 
-    /// [`Self::get_item`] with an optional upper bound for the value read
-    /// (`get_secret_within`). With `Some(bound)`, after the PDP decision and
-    /// the chain lookup: a `bound` outside the part of the caller's chain
+    /// [`Self::get_item`] with an optional bound for the value read
+    /// (`get_secret_within`). With `Some(bounded)`, after the PDP decision and
+    /// the chain lookup: a bound tenant outside the part of the caller's chain
     /// visible across isolation barriers is
-    /// [`DomainError::BoundNotOnChain`]; after the reduction and the PDP
-    /// constraints, a value whose row belongs to a tenant above `bound` is
-    /// [`DomainError::OwnerAboveBound`] (nothing is read from the store, the
-    /// read is audited as a failure), and only then does the expiry test
-    /// run. A read with no value to serve is the usual `Ok(None)`: the bound
-    /// is not looked at. `None` changes nothing.
+    /// [`DomainError::BoundNotOnChain`]. In [`OwnerBound::Exactly`] mode the
+    /// rows of tenants below the bound tenant are then dropped from the
+    /// candidates, so they take no part in the resolution. After the
+    /// reduction and the PDP constraints, a value whose row belongs to a
+    /// tenant above the bound tenant is [`DomainError::OwnerAboveBound`]
+    /// (nothing is read from the store, the read is audited as a failure);
+    /// then, when `expect_record` is set and the marker of the value's row
+    /// differs, [`DomainError::RecordReplaced`] (same handling); only then
+    /// does the expiry test run. A read with no value to serve is the usual
+    /// `Ok(None)`: the bound is not looked at. `None` changes nothing.
     ///
     /// # Errors
     ///
@@ -420,9 +437,9 @@ impl Service {
         ctx: &SecurityContext,
         key: &SecretRef,
         fields: Option<&[String]>,
-        bound: Option<TenantId>,
+        bounded: Option<BoundedRead<'_>>,
     ) -> Result<Option<CredentialItem>, DomainError> {
-        self.read_item(ctx, key, fields, bound).await
+        self.read_item(ctx, key, fields, bounded).await
     }
 
     /// The body of [`Self::get_item`]. Heal on access: a read that finds no
@@ -434,8 +451,9 @@ impl Service {
         ctx: &SecurityContext,
         key: &SecretRef,
         fields: Option<&[String]>,
-        bound: Option<TenantId>,
+        bounded: Option<BoundedRead<'_>>,
     ) -> Result<Option<CredentialItem>, DomainError> {
+        let bound = bounded.map(|b| b.bound.tenant());
         if let Some(f) = fields {
             list_filter::validate_select(f)?;
         }
@@ -483,10 +501,21 @@ impl Service {
         // Inheritance walks the whole chain, barriers ignored.
         let chain = resolved_chain.ids;
 
-        let candidates = self
+        let mut candidates = self
             .repo
             .resolve_candidates(req, subject, key, &chain)
             .await?;
+        // `Exactly`: the rows of tenants below the bound tenant take no part
+        // in the resolution, the caller's own rows there included (a caller
+        // below the bound then holds no own row and gets a weak validator).
+        if let Some(BoundedRead {
+            bound: OwnerBound::Exactly(t),
+            ..
+        }) = bounded
+        {
+            let bound_pos = Self::chain_pos(&chain, t.0);
+            candidates.retain(|c| Self::chain_pos(&chain, c.tenant_id.0) >= bound_pos);
+        }
 
         // Choose the decisive row unclamped, then the record the caller sees
         // (own row, else the decisive one) - shared with the collection read.
@@ -548,6 +577,7 @@ impl Service {
         // the retry-once protocol (ADR-0006 §6.2), whose re-read must find
         // the same row (same id), else the read is a miss, so a concurrent
         // switch can never serve a row they were not evaluated on.
+        let mut record = None;
         let secret = if need_read_secret {
             // Heal on access: the caller's own row (a `declared` one has no
             // value, so no value read heals it) may carry pending debts too.
@@ -576,6 +606,19 @@ impl Service {
                     .await;
                     return Err(DomainError::OwnerAboveBound);
                 }
+                // The marker is taken from the bound tenant's point of view
+                // for a bounded read, from the caller's for a plain one.
+                let marker = record_marker(bound.unwrap_or(req).0, row.id);
+                if let Some(expected) = bounded.and_then(|b| b.expect_record)
+                    && !above_bound
+                    && row.value_version.is_some()
+                    && expected.as_str() != marker
+                {
+                    return Err(self
+                        .refuse_replaced_record(ctx, key, &credential.secret_type)
+                        .await);
+                }
+                record = Some(RecordMarker::new(marker));
                 if above_bound {
                     // A value-less row above the bound is a miss right away:
                     // it holds no value to read.
@@ -616,7 +659,28 @@ impl Service {
             credential,
             value: secret,
             weak_validator_source,
+            record,
         }))
+    }
+
+    /// The refusal of a read whose `expect_record` precondition does not
+    /// hold: counted and audited once as a failed read, nothing is read.
+    async fn refuse_replaced_record(
+        &self,
+        ctx: &SecurityContext,
+        key: &SecretRef,
+        secret_type: &str,
+    ) -> DomainError {
+        self.metrics.read_outcome(ReadOutcome::RecordReplaced);
+        self.audit_event(
+            ctx,
+            key,
+            secret_type,
+            AuditOperation::Read,
+            AuditOutcome::Failure,
+        )
+        .await;
+        DomainError::RecordReplaced
     }
 
     /// Position of `tenant` in `chain` (`usize::MAX` when absent).
@@ -722,29 +786,40 @@ impl Service {
         self.get_secret_bounded(ctx, key, None).await
     }
 
-    /// [`Self::get_secret`] with an upper bound: the value is served only
-    /// when its row belongs to `bound` or to a tenant below it in the
-    /// caller's chain (see [`Self::get_item_within`] for the order of the
-    /// checks).
+    /// [`Self::get_secret`] with a bound: the value is served only when its
+    /// row satisfies `bound` ([`OwnerBound::AtOrBelow`]: the bound tenant or
+    /// a tenant below it in the caller's chain; [`OwnerBound::Exactly`]: the
+    /// bound tenant itself, rows below it take no part). With
+    /// `expect_record`, a value whose record marker differs is refused (see
+    /// [`Self::get_item_within`] for the order of the checks).
     ///
     /// # Errors
     ///
-    /// As [`Self::get_secret`], plus [`DomainError::BoundNotOnChain`] and
-    /// [`DomainError::OwnerAboveBound`].
+    /// As [`Self::get_secret`], plus [`DomainError::BoundNotOnChain`],
+    /// [`DomainError::OwnerAboveBound`] and [`DomainError::RecordReplaced`].
     pub async fn get_secret_within(
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-        bound: TenantId,
+        bound: OwnerBound,
+        expect_record: Option<&RecordMarker>,
     ) -> Result<Option<Secret>, DomainError> {
-        self.get_secret_bounded(ctx, key, Some(bound)).await
+        self.get_secret_bounded(
+            ctx,
+            key,
+            Some(BoundedRead {
+                bound,
+                expect_record,
+            }),
+        )
+        .await
     }
 
     async fn get_secret_bounded(
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-        bound: Option<TenantId>,
+        bounded: Option<BoundedRead<'_>>,
     ) -> Result<Option<Secret>, DomainError> {
         let fields = [
             "reference".to_owned(),
@@ -752,13 +827,16 @@ impl Service {
             "expires_at".to_owned(),
             "secret".to_owned(),
         ];
-        let Some(item) = self.get_item_within(ctx, key, Some(&fields), bound).await? else {
+        let Some(item) = self
+            .get_item_within(ctx, key, Some(&fields), bounded)
+            .await?
+        else {
             return Ok(None);
         };
         // `get_item` already applied the value-only miss rule above, so
         // reaching here without a value is structurally unreachable; guard
         // rather than unwrap.
-        let Some(value) = item.value else {
+        let (Some(value), Some(record)) = (item.value, item.record) else {
             return Ok(None);
         };
         // The validator the REST `ETag` carries for the same read (ADR-0009):
@@ -789,6 +867,7 @@ impl Service {
             expires_at: item.credential.expires_at,
             secret: value,
             validator,
+            record,
         }))
     }
 

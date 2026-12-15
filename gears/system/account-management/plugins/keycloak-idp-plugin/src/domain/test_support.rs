@@ -17,8 +17,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use credstore_sdk::{
     CredStoreClientV2, Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition,
-    Secret, SecretListItem, SecretRef, SecretValidator, SecretValue, TenantId, Validator,
-    WritePrecondition,
+    Secret, SecretListItem, SecretRef, SecretValidator, SecretValue, Validator, WritePrecondition,
 };
 use toolkit_canonical_errors::{CanonicalError, resource_error};
 use toolkit_macros::domain_model;
@@ -135,7 +134,8 @@ impl CredStoreClientV2 for StubCredStore {
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-        _bound: TenantId,
+        _bound: credstore_sdk::OwnerBound,
+        _expect_record: Option<&credstore_sdk::RecordMarker>,
     ) -> Result<Option<Secret>, CanonicalError> {
         self.get_secret(ctx, key).await
     }
@@ -238,6 +238,7 @@ impl ConfigurableStubCS {
                     id: Uuid::nil(),
                     version: 1,
                 }),
+                record: credstore_sdk::RecordMarker::new("test-record"),
             },
         );
         Self {
@@ -252,7 +253,8 @@ impl CredStoreClientV2 for ConfigurableStubCS {
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-        _bound: TenantId,
+        _bound: credstore_sdk::OwnerBound,
+        _expect_record: Option<&credstore_sdk::RecordMarker>,
     ) -> Result<Option<Secret>, CanonicalError> {
         self.get_secret(ctx, key).await
     }

@@ -91,6 +91,10 @@ fn domain_error_maps_to_canonical_and_projects() {
         CredStoreError::OwnerAboveBound
     ));
     assert!(matches!(
+        projected(DomainError::RecordReplaced),
+        CredStoreError::RecordReplaced
+    ));
+    assert!(matches!(
         projected(DomainError::BoundNotOnChain),
         CredStoreError::Invalid {
             reason: credstore_sdk::field::Reason::BoundNotOnChain,
@@ -384,7 +388,12 @@ async fn get_secret_within_goes_through_the_service_and_the_shared_projection() 
         .expect("create");
 
     let secret = client
-        .get_secret_within(&ctx, &k, credstore_sdk::TenantId(tenant))
+        .get_secret_within(
+            &ctx,
+            &k,
+            credstore_sdk::OwnerBound::AtOrBelow(credstore_sdk::TenantId(tenant)),
+            None,
+        )
         .await
         .expect("within the caller's own bound")
         .expect("a value");
@@ -394,8 +403,40 @@ async fn get_secret_within_goes_through_the_service_and_the_shared_projection() 
         credstore_sdk::SecretValidator::Strong(_)
     ));
 
+    let exact = client
+        .get_secret_within(
+            &ctx,
+            &k,
+            credstore_sdk::OwnerBound::Exactly(credstore_sdk::TenantId(tenant)),
+            Some(&secret.record),
+        )
+        .await
+        .expect("the marker of the same record matches")
+        .expect("a value");
+    assert_eq!(exact.record, secret.record);
+
     let err = client
-        .get_secret_within(&ctx, &k, credstore_sdk::TenantId(Uuid::new_v4()))
+        .get_secret_within(
+            &ctx,
+            &k,
+            credstore_sdk::OwnerBound::Exactly(credstore_sdk::TenantId(tenant)),
+            Some(&credstore_sdk::RecordMarker::new("other")),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("a different record");
+    assert!(matches!(
+        CredStoreError::from(err),
+        CredStoreError::RecordReplaced
+    ));
+
+    let err = client
+        .get_secret_within(
+            &ctx,
+            &k,
+            credstore_sdk::OwnerBound::AtOrBelow(credstore_sdk::TenantId(Uuid::new_v4())),
+            None,
+        )
         .await
         .map(|_| ())
         .expect_err("not on the chain");

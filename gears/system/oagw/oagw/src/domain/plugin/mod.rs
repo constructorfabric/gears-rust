@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use toolkit_macros::domain_model;
 use toolkit_security::SecurityContext;
+use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
 // Plugin errors
@@ -99,16 +100,25 @@ pub struct AuthContext {
     pub config: HashMap<String, String>,
     /// Security context of the calling subject.
     pub security_context: SecurityContext,
+    /// The tenant whose auth config is in effect. Credential references in
+    /// [`Self::config`] are read from the records of this tenant itself,
+    /// never from a tenant below it.
+    pub auth_owner_tenant_id: Uuid,
 }
 
 impl AuthContext {
     /// A context with no headers set yet.
     #[must_use]
-    pub fn new(config: HashMap<String, String>, security_context: SecurityContext) -> Self {
+    pub fn new(
+        config: HashMap<String, String>,
+        security_context: SecurityContext,
+        auth_owner_tenant_id: Uuid,
+    ) -> Self {
         Self {
             set_headers: Vec::new(),
             config,
             security_context,
+            auth_owner_tenant_id,
         }
     }
 
@@ -174,6 +184,9 @@ pub struct SigningContext {
     pub config: HashMap<String, String>,
     /// Security context of the calling subject.
     pub security_context: SecurityContext,
+    /// The tenant whose auth config is in effect, as in
+    /// [`AuthContext::auth_owner_tenant_id`].
+    pub auth_owner_tenant_id: Uuid,
 }
 
 /// What [`AuthPlugin::sign`] changes on the outbound request. The default

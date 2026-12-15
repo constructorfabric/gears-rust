@@ -83,9 +83,18 @@ pub struct AppHarnessBuilder {
     auth_plugins: Vec<(String, Arc<dyn crate::domain::plugin::AuthPlugin>)>,
     streaming_idle_timeout: Option<Duration>,
     upstream_ssrf_policy: bool,
+    tenant: Option<Uuid>,
 }
 
 impl AppHarnessBuilder {
+    /// Run the harness's own subject in `tenant` instead of a random one,
+    /// for tests that seed secrets owned by that tenant before the harness
+    /// exists.
+    pub fn with_tenant(mut self, tenant: Uuid) -> Self {
+        self.tenant = Some(tenant);
+        self
+    }
+
     /// Resolve secrets through `credstore` (e.g. a `MockCredStoreClient`
     /// the test keeps) instead of a store built from [`Self::with_credentials`].
     pub fn with_credstore(mut self, credstore: Arc<dyn CredStoreClientV2>) -> Self {
@@ -238,7 +247,7 @@ impl AppHarnessBuilder {
         let app_state = build_test_app_state(&hub, cp_builder, dp_builder);
 
         let ctx = SecurityContext::builder()
-            .subject_tenant_id(Uuid::new_v4())
+            .subject_tenant_id(self.tenant.unwrap_or_else(Uuid::new_v4))
             .subject_id(Uuid::new_v4())
             .build()
             .expect("test security context");

@@ -13,8 +13,9 @@ use uuid::Uuid;
 
 use super::MockCredStoreClient;
 use crate::{
-    CredStoreClientV2, CredStoreError, CredentialPatch, CredentialWrite, Fallback, PutPrecondition,
-    SecretRef, SecretValue, SecretWrite, SharingMode, TenantId, Validator, WritePrecondition,
+    CredStoreClientV2, CredStoreError, CredentialPatch, CredentialWrite, Fallback, OwnerBound,
+    PutPrecondition, RecordMarker, SecretRef, SecretValue, SecretWrite, SharingMode, TenantId,
+    Validator, WritePrecondition,
 };
 
 /// The validator every successful write of the mock reports.
@@ -413,30 +414,77 @@ async fn mock_always_failing_list_returns_internal() {
 }
 
 /// The mock models no hierarchy: a bound equal to the caller's tenant reads
-/// like `get_secret`, any other bound is `BOUND_NOT_ON_CHAIN`.
+/// like `get_secret` in both modes, any other bound is `BOUND_NOT_ON_CHAIN`.
 #[tokio::test]
 async fn mock_get_secret_within_accepts_only_the_callers_own_tenant() {
     let client = seeded(&[("existing-ref", "v")]);
     let key = reference("existing-ref");
     let context = ctx();
+    let own = TenantId(context.subject_tenant_id());
 
-    let served = client
-        .get_secret_within(&context, &key, TenantId(context.subject_tenant_id()))
+    for bound in [OwnerBound::AtOrBelow(own), OwnerBound::Exactly(own)] {
+        let served = client
+            .get_secret_within(&context, &key, bound, None)
+            .await
+            .expect("own tenant is on the chain")
+            .expect("value is present");
+        assert_eq!(served.reference, key);
+    }
+
+    for bound in [
+        OwnerBound::AtOrBelow(TenantId(Uuid::from_u128(7))),
+        OwnerBound::Exactly(TenantId(Uuid::from_u128(7))),
+    ] {
+        let projected = projection(client.get_secret_within(&context, &key, bound, None).await);
+        match projected {
+            Some(CredStoreError::Invalid { field, reason, .. }) => {
+                assert_eq!(field, "bound");
+                assert_eq!(reason, crate::field::Reason::BoundNotOnChain);
+            }
+            other => panic!("expected BOUND_NOT_ON_CHAIN, got {other:?}"),
+        }
+    }
+}
+
+/// The marker is served by both reads, is stable, and `expect_record` turns a
+/// different marker into `RECORD_REPLACED` while a missing record stays a miss.
+#[tokio::test]
+async fn mock_record_marker_and_expect_record_precondition() {
+    let client = seeded(&[("existing-ref", "v")]);
+    let key = reference("existing-ref");
+    let context = ctx();
+    let bound = OwnerBound::Exactly(TenantId(context.subject_tenant_id()));
+
+    let plain = client
+        .get_secret(&context, &key)
         .await
-        .expect("own tenant is on the chain")
-        .expect("value is present");
-    assert_eq!(served.reference, key);
+        .expect("read")
+        .expect("value");
+    let bounded = client
+        .get_secret_within(&context, &key, bound, Some(&plain.record))
+        .await
+        .expect("matching marker")
+        .expect("value");
+    assert_eq!(bounded.record, plain.record);
 
     let projected = projection(
         client
-            .get_secret_within(&context, &key, TenantId(Uuid::from_u128(7)))
+            .get_secret_within(&context, &key, bound, Some(&RecordMarker::new("other")))
             .await,
     );
-    match projected {
-        Some(CredStoreError::Invalid { field, reason, .. }) => {
-            assert_eq!(field, "bound");
-            assert_eq!(reason, crate::field::Reason::BoundNotOnChain);
-        }
-        other => panic!("expected BOUND_NOT_ON_CHAIN, got {other:?}"),
-    }
+    assert!(
+        matches!(projected, Some(CredStoreError::RecordReplaced)),
+        "got {projected:?}"
+    );
+
+    let missing = client
+        .get_secret_within(
+            &context,
+            &reference("absent-ref"),
+            bound,
+            Some(&RecordMarker::new("other")),
+        )
+        .await
+        .expect("a missing record is a miss");
+    assert!(missing.is_none());
 }

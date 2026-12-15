@@ -379,7 +379,7 @@ mod implemented_ids_tests {
     ) -> Result<(), crate::domain::plugin::PluginError> {
         use crate::domain::plugin::{AuthContext, SigningBody, SigningContext};
 
-        let mut auth_ctx = AuthContext::new(config.clone(), ctx.clone());
+        let mut auth_ctx = AuthContext::new(config.clone(), ctx.clone(), ctx.subject_tenant_id());
         plugin.authenticate(&mut auth_ctx).await?;
         if plugin.signs() {
             plugin
@@ -395,6 +395,7 @@ mod implemented_ids_tests {
                     body: SigningBody::Buffered(bytes::Bytes::new()),
                     config: config.clone(),
                     security_context: ctx.clone(),
+                    auth_owner_tenant_id: ctx.subject_tenant_id(),
                 })
                 .await?;
         }

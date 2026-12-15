@@ -54,6 +54,7 @@ impl AuthPlugin for ApiKeyAuthPlugin {
         let secret = read_credential(
             self.credstore.as_ref(),
             &ctx.security_context,
+            ctx.auth_owner_tenant_id,
             SECRET_REF_KEY,
             &key,
         )
@@ -110,7 +111,10 @@ mod tests {
     }
 
     fn make_auth_ctx(config: HashMap<String, String>) -> AuthContext {
-        AuthContext::new(config, test_security_context())
+        let sc = test_security_context();
+        // The caller's tenant owns the config.
+        let owner = sc.subject_tenant_id();
+        AuthContext::new(config, sc, owner)
     }
 
     /// ADR-0022: `request_ref` mode belongs to the proxy, which reads the

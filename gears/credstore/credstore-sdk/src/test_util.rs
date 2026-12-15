@@ -31,12 +31,12 @@ use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 use crate::field::{BOUND_NOT_ON_CHAIN, INVALID_SELECT, SECRET_SELECT_FIELDS};
-use crate::reason::failed_precondition::SECRET_EXPIRED;
+use crate::reason::failed_precondition::{RECORD_REPLACED, SECRET_EXPIRED};
 use crate::{
     CredStoreClientV2, Credential, CredentialPatch, CredentialStatus, CredentialWrite, Fallback,
-    InheritanceStatus, OwnRow, OwnerId, PutOutcome, PutPrecondition, Secret, SecretListItem,
-    SecretRef, SecretType, SecretValidator, SecretValue, SharingMode, TenantId, Validator,
-    WritePrecondition,
+    InheritanceStatus, OwnRow, OwnerBound, OwnerId, PutOutcome, PutPrecondition, RecordMarker,
+    Secret, SecretListItem, SecretRef, SecretType, SecretValidator, SecretValue, SharingMode,
+    Validator, WritePrecondition,
 };
 
 #[resource_error(gts_id!("cf.core.credstore.credential.v1~"))]
@@ -92,6 +92,17 @@ fn secret_expired() -> CanonicalError {
             "secret",
             "the credential's secret has expired; renew the credential",
             SECRET_EXPIRED,
+        )
+        .with_override(Http::status_code(409))
+        .create()
+}
+
+fn record_replaced() -> CanonicalError {
+    CredentialScope::failed_precondition()
+        .with_precondition_violation(
+            "secret",
+            "the record the value comes from is not the expected one",
+            RECORD_REPLACED,
         )
         .with_override(Http::status_code(409))
         .create()
@@ -212,7 +223,15 @@ impl MockCredStoreClient {
             expires_at: None,
             secret: SecretValue::new(value),
             validator: SecretValidator::Strong(Self::validator()),
+            record: Self::record_marker(reference),
         }
+    }
+
+    /// The mock's record marker: derived from the internal record id, which
+    /// is the reference here because the mock store is seeded once and never
+    /// recreates a record. A write does not change it.
+    fn record_marker(reference: &SecretRef) -> RecordMarker {
+        RecordMarker::new(format!("mock-record:{}", reference.as_ref()))
     }
 
     fn validator() -> Validator {
@@ -268,18 +287,24 @@ impl CredStoreClientV2 for MockCredStoreClient {
     }
 
     /// The mock models no hierarchy: the caller's chain is its own tenant, so
-    /// `bound` equal to the caller's tenant reads like `get_secret` and any
-    /// other `bound` is `BOUND_NOT_ON_CHAIN`.
+    /// a bound on the caller's tenant (in either mode) reads like
+    /// `get_secret` and any other bound is `BOUND_NOT_ON_CHAIN`. A value whose
+    /// record marker differs from `expect_record` is `RECORD_REPLACED`.
     async fn get_secret_within(
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-        bound: TenantId,
+        bound: OwnerBound,
+        expect_record: Option<&RecordMarker>,
     ) -> Result<Option<Secret>, CanonicalError> {
-        if bound.0 != ctx.subject_tenant_id() {
+        if bound.tenant().0 != ctx.subject_tenant_id() {
             return Err(bound_not_on_chain());
         }
-        self.get_secret(ctx, key).await
+        let secret = self.get_secret(ctx, key).await?;
+        match (secret, expect_record) {
+            (Some(found), Some(expected)) if &found.record != expected => Err(record_replaced()),
+            (found, _) => Ok(found),
+        }
     }
 
     async fn put(

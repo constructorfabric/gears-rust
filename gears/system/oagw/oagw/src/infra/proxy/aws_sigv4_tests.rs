@@ -188,11 +188,14 @@ impl AwsCredentialSource for SlowCredentials {
         &self,
         config: &AwsSigV4AuthConfig,
         security_context: &SecurityContext,
+        owner: uuid::Uuid,
     ) -> Result<AwsCredentials, PluginError> {
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
         }
-        self.inner.credentials(config, security_context).await
+        self.inner
+            .credentials(config, security_context, owner)
+            .await
     }
 }
 

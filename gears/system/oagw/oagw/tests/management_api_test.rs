@@ -785,7 +785,7 @@ async fn rejected_writes_and_lists_return_the_documented_bodies() {
                     "type": "STATE",
                     "subject": "auth.config.client_secret_ref",
                     "description": "credential reference is not accessible to this tenant \
-                                    (not provisioned yet, or not shared)"
+                                    (not provisioned yet, not shared, or not a record of this tenant itself)"
                 }],
                 "resource_type": gts_id!("cf.core.oagw.upstream.v1~")
             }

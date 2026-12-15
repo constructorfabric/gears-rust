@@ -21,6 +21,9 @@ pub enum ReadOutcome {
     /// A bounded read found a value above the caller-named bound
     /// (`OwnerAboveBound`).
     OwnerAboveBound,
+    /// A bounded read found a value, but its record is not the one the
+    /// caller expected (`RecordReplaced`).
+    RecordReplaced,
 }
 impl ReadOutcome {
     #[must_use]
@@ -31,6 +34,7 @@ impl ReadOutcome {
             Self::Miss => "miss",
             Self::Expired => "expired",
             Self::OwnerAboveBound => "owner_above_bound",
+            Self::RecordReplaced => "record_replaced",
         }
     }
 }
@@ -245,6 +249,7 @@ mod tests {
     fn read_outcome_labels_for_refused_reads() {
         assert_eq!(ReadOutcome::Expired.as_str(), "expired");
         assert_eq!(ReadOutcome::OwnerAboveBound.as_str(), "owner_above_bound");
+        assert_eq!(ReadOutcome::RecordReplaced.as_str(), "record_replaced");
     }
 
     #[test]

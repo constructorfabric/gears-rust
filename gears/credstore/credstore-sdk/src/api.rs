@@ -8,8 +8,8 @@
 //! preconditions on every write.
 
 use crate::models::{
-    Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition, Secret,
-    SecretListItem, SecretRef, TenantId, Validator, WritePrecondition,
+    Credential, CredentialPatch, CredentialWrite, OwnerBound, PutOutcome, PutPrecondition,
+    RecordMarker, Secret, SecretListItem, SecretRef, Validator, WritePrecondition,
 };
 use async_trait::async_trait;
 use toolkit_canonical_errors::CanonicalError;
@@ -58,18 +58,31 @@ pub trait CredStoreClientV2: Send + Sync {
     ) -> Result<Option<Secret>, CanonicalError>;
 
     /// Like [`Self::get_secret`], but the value is served only when the row
-    /// it comes from belongs to `bound` or to a tenant below `bound` in the
-    /// caller's chain. The answer never names a tenant. In-process only: it
-    /// has no REST counterpart. Requires `read_secret`.
+    /// it comes from satisfies `bound`. The answer never names a tenant.
+    /// In-process only: it has no REST counterpart. Requires `read_secret`.
+    ///
+    /// * [`OwnerBound::AtOrBelow`]: the row belongs to the bound tenant or to
+    ///   a tenant below it in the caller's chain.
+    /// * [`OwnerBound::Exactly`]: the row belongs to the bound tenant itself.
+    ///   Records of tenants below it do not take part in the resolution. The
+    ///   caller's own private record at the bound tenant's level still wins,
+    ///   as it does in a plain read, because only the caller can see it.
+    ///
+    /// `expect_record` is a precondition on the record the value would come
+    /// from: when a value exists but the marker of its record differs from the
+    /// expected one, the answer is `RECORD_REPLACED` and the value is not
+    /// read. A record that was deleted is an ordinary miss, `Ok(None)`.
     ///
     /// # Errors
     ///
     /// Projected by [`crate::CredStoreError`]:
     /// * `PermissionDenied`: `read_secret` is denied, whatever `bound` is.
-    /// * `InvalidArgument` (`BOUND_NOT_ON_CHAIN`): `bound` is not on the caller's
-    ///   chain as the caller sees it (isolation barriers respected).
+    /// * `InvalidArgument` (`BOUND_NOT_ON_CHAIN`): the bound tenant is not on the
+    ///   caller's chain as the caller sees it (isolation barriers respected).
     /// * `FailedPrecondition` (`OWNER_ABOVE_BOUND`): a value exists, but its row
-    ///   belongs to a tenant above `bound`; the value is not read.
+    ///   belongs to a tenant above the bound tenant; the value is not read.
+    /// * `FailedPrecondition` (`RECORD_REPLACED`): a value exists, but the marker
+    ///   of its record is not `expect_record`; the value is not read.
     /// * `FailedPrecondition` (`SECRET_EXPIRED`): the winning record is within
     ///   the bound and past `expires_at`.
     /// * `ServiceUnavailable`, `Internal`: a dependency is unreachable or failed.
@@ -77,7 +90,8 @@ pub trait CredStoreClientV2: Send + Sync {
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-        bound: TenantId,
+        bound: OwnerBound,
+        expect_record: Option<&RecordMarker>,
     ) -> Result<Option<Secret>, CanonicalError>;
 
     /// Creates or replaces the whole credential, record and value together.

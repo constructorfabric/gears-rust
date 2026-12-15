@@ -482,6 +482,10 @@ pub struct Secret {
     /// caller holds one, otherwise an opaque weak tag. It never carries the
     /// id or version of another tenant's row.
     pub validator: SecretValidator,
+    /// Marker of the record the value was read from. Stable while the record
+    /// lives (a change of the value does not alter it) and different after
+    /// the record is deleted and created again; see [`RecordMarker`].
+    pub record: RecordMarker,
 }
 
 /// The validator served with a value (ADR-0009), the same one the REST
@@ -519,6 +523,59 @@ impl WeakValidator {
 impl fmt::Display for WeakValidator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// Opaque marker of one stored record.
+///
+/// It is stable while the record lives: replacing the value does not change
+/// it. It changes when the record is deleted and created again. It says
+/// nothing about tenants. Compare markers only for equality; the text has no
+/// other meaning. A consumer that stored a marker restores it with
+/// [`RecordMarker::new`] and passes it back as the `expect_record`
+/// precondition of
+/// [`CredStoreClientV2::get_secret_within`](crate::CredStoreClientV2::get_secret_within).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RecordMarker(String);
+
+impl RecordMarker {
+    /// Wraps the marker text, for example a stored one being restored.
+    #[must_use]
+    pub fn new(v: impl Into<String>) -> Self {
+        Self(v.into())
+    }
+
+    /// The marker text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RecordMarker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Which rows may serve the value of a bounded read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OwnerBound {
+    /// The value row belongs to the tenant or to a tenant below it on the caller's chain.
+    AtOrBelow(TenantId),
+    /// The value row belongs to the tenant itself. Records of tenants below it
+    /// (overrides, private records of descendants) take no part in the resolution.
+    Exactly(TenantId),
+}
+
+impl OwnerBound {
+    /// The tenant the bound is anchored at.
+    #[must_use]
+    pub fn tenant(&self) -> TenantId {
+        match self {
+            Self::AtOrBelow(t) | Self::Exactly(t) => *t,
+        }
     }
 }
 

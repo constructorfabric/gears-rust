@@ -4,6 +4,7 @@ use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderName, HeaderValue, Uri};
 use toolkit_http_proxy::sanitize::is_dropped_request_header;
 use toolkit_security::SecurityContext;
+use uuid::Uuid;
 
 use crate::domain::gateway_headers::is_gateway_owned_header;
 use crate::domain::plugin::{
@@ -27,6 +28,8 @@ pub(crate) struct SigningInput<'a> {
     pub(crate) config: HashMap<String, String>,
     /// The caller's security context.
     pub(crate) security_context: SecurityContext,
+    /// The tenant whose auth config is in effect.
+    pub(crate) auth_owner_tenant_id: Uuid,
 }
 
 /// Run the auth plugin's signing phase (ADR-0023) on the outbound request
@@ -54,6 +57,7 @@ fn signing_context(input: SigningInput<'_>, headers: &HeaderMap) -> SigningConte
         body,
         config,
         security_context,
+        auth_owner_tenant_id,
     } = input;
     SigningContext {
         method: method.as_str().to_owned(),
@@ -72,6 +76,7 @@ fn signing_context(input: SigningInput<'_>, headers: &HeaderMap) -> SigningConte
         body,
         config,
         security_context,
+        auth_owner_tenant_id,
     }
 }
 
@@ -202,6 +207,7 @@ mod tests {
         config: HashMap<String, String>,
         security_context: SecurityContext,
     ) -> SigningInput<'a> {
+        let auth_owner_tenant_id = security_context.subject_tenant_id();
         SigningInput {
             method,
             uri: url.parse().unwrap(),
@@ -210,6 +216,7 @@ mod tests {
             body,
             config,
             security_context,
+            auth_owner_tenant_id,
         }
     }
 

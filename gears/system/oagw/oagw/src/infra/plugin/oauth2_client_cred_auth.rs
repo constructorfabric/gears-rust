@@ -230,8 +230,11 @@ fn signing_key(config: &PrivateKeyJwtConfig, pem: &str) -> Result<PrivateKeyJwt,
 }
 
 fn build_cache_key(ctx: &AuthContext, auth_method: ClientAuthMethod) -> String {
+    // The owner of the auth config is part of the key: the same config under
+    // two owners reads its credentials from two tenants' records.
     format!(
-        "{}:{}:{}:{}",
+        "{}:{}:{}:{}:{}",
+        ctx.auth_owner_tenant_id,
         ctx.security_context.subject_tenant_id(),
         ctx.security_context.subject_id(),
         auth_method.tag(),
@@ -293,6 +296,7 @@ impl OAuth2ClientCredAuthPlugin {
     async fn resolve_secret(
         &self,
         security_context: &toolkit_security::SecurityContext,
+        owner: uuid::Uuid,
         key: &'static str,
         cred_ref: &str,
     ) -> Result<String, PluginError> {
@@ -301,8 +305,14 @@ impl OAuth2ClientCredAuthPlugin {
         let secret_ref = parse_credential_ref(cred_ref).map_err(|e| {
             PluginError::InvalidConfig(format!("auth.config.{key}: {}", credstore_error_kind(&e)))
         })?;
-        let secret =
-            read_credential(self.credstore.as_ref(), security_context, key, &secret_ref).await?;
+        let secret = read_credential(
+            self.credstore.as_ref(),
+            security_context,
+            owner,
+            key,
+            &secret_ref,
+        )
+        .await?;
         std::str::from_utf8(secret.as_bytes())
             .map(str::to_owned)
             .map_err(|_| {
@@ -331,6 +341,7 @@ impl AuthPlugin for OAuth2ClientCredAuthPlugin {
         let client_id_str = self
             .resolve_secret(
                 &ctx.security_context,
+                ctx.auth_owner_tenant_id,
                 CLIENT_ID_REF_KEY,
                 &config.client_id_ref,
             )
@@ -338,8 +349,13 @@ impl AuthPlugin for OAuth2ClientCredAuthPlugin {
         let credentials = match &config.credential {
             CredentialSource::Secret { secret_ref, basic } => {
                 let secret = SecretString::new(
-                    self.resolve_secret(&ctx.security_context, CLIENT_SECRET_REF_KEY, secret_ref)
-                        .await?,
+                    self.resolve_secret(
+                        &ctx.security_context,
+                        ctx.auth_owner_tenant_id,
+                        CLIENT_SECRET_REF_KEY,
+                        secret_ref,
+                    )
+                    .await?,
                 );
                 if *basic {
                     ClientCredentials::SecretBasic(secret)
@@ -352,6 +368,7 @@ impl AuthPlugin for OAuth2ClientCredAuthPlugin {
                 let pem = SecretString::new(
                     self.resolve_secret(
                         &ctx.security_context,
+                        ctx.auth_owner_tenant_id,
                         PRIVATE_KEY_REF_KEY,
                         &pk.private_key_ref,
                     )
@@ -534,7 +551,10 @@ mod tests {
     }
 
     fn make_auth_ctx(config: HashMap<String, String>) -> AuthContext {
-        AuthContext::new(config, test_security_context())
+        let sc = test_security_context();
+        // The caller's tenant owns the config.
+        let owner = sc.subject_tenant_id();
+        AuthContext::new(config, sc, owner)
     }
 
     fn make_plugin(credstore: Arc<dyn CredStoreClientV2>) -> OAuth2ClientCredAuthPlugin {
@@ -1234,7 +1254,26 @@ mod tests {
 
     /// Helper that creates an `AuthContext` with an explicit `SecurityContext`.
     fn make_auth_ctx_with_sc(config: HashMap<String, String>, sc: SecurityContext) -> AuthContext {
-        AuthContext::new(config, sc)
+        let owner = sc.subject_tenant_id();
+        AuthContext::new(config, sc, owner)
+    }
+
+    /// The token cache key names the owner of the auth config: the same
+    /// config and caller under two owners read their credentials from two
+    /// tenants' records, so they must not share a token.
+    #[test]
+    fn cache_key_includes_the_auth_owner() {
+        let sc = test_security_context();
+        let config = HashMap::from([("token_endpoint".to_owned(), "http://idp/token".to_owned())]);
+        let under = |owner: Uuid| {
+            build_cache_key(
+                &AuthContext::new(config.clone(), sc.clone(), owner),
+                ClientAuthMethod::Form,
+            )
+        };
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        assert_ne!(under(a), under(b));
+        assert_eq!(under(a), under(a));
     }
 
     #[tokio::test]

@@ -11,8 +11,7 @@ use crate::infra::kc_http::ReqwestKcTransport;
 use async_trait::async_trait;
 use credstore_sdk::{
     CredStoreClientV2, Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition,
-    Secret, SecretListItem, SecretRef, SecretValidator, SecretValue, TenantId, Validator,
-    WritePrecondition,
+    Secret, SecretListItem, SecretRef, SecretValidator, SecretValue, Validator, WritePrecondition,
 };
 use parking_lot::Mutex as StdMutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -37,7 +36,8 @@ impl CredStoreClientV2 for StubOnce {
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-        _bound: TenantId,
+        _bound: credstore_sdk::OwnerBound,
+        _expect_record: Option<&credstore_sdk::RecordMarker>,
     ) -> Result<Option<Secret>, CanonicalError> {
         self.get_secret(ctx, key).await
     }
@@ -184,6 +184,7 @@ async fn factory_with_tls_ca_bundle_ref_loads_bundle() {
                 id: Uuid::nil(),
                 version: 1,
             }),
+            record: credstore_sdk::RecordMarker::new("test-record"),
         })),
     });
     let reader = CredStoreReader::new(stub, build_system_ctx(Uuid::nil()));
@@ -237,6 +238,7 @@ async fn factory_with_invalid_tls_ca_bundle_fails_init() {
                 id: Uuid::nil(),
                 version: 1,
             }),
+            record: credstore_sdk::RecordMarker::new("test-record"),
         })),
     });
     let reader = CredStoreReader::new(stub, build_system_ctx(Uuid::nil()));

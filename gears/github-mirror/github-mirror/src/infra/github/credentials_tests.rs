@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use credstore_sdk::test_util::MockCredStoreClient;
 use credstore_sdk::{
     CredStoreClientV2, Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition,
-    Secret, SecretListItem, SecretRef, TenantId, Validator, WritePrecondition,
+    Secret, SecretListItem, SecretRef, Validator, WritePrecondition,
 };
 use github_mirror_sdk::CredentialRef;
 use tokio::sync::Semaphore;
@@ -95,7 +95,8 @@ impl CredStoreClientV2 for RefusingStore {
         &self,
         _ctx: &SecurityContext,
         _key: &SecretRef,
-        _bound: TenantId,
+        _bound: credstore_sdk::OwnerBound,
+        _expect_record: Option<&credstore_sdk::RecordMarker>,
     ) -> Result<Option<Secret>, CanonicalError> {
         Err(denied())
     }

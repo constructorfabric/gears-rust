@@ -3,7 +3,7 @@ use crate::domain::system_actor::build_system_ctx;
 use async_trait::async_trait;
 use credstore_sdk::{
     Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition, Secret,
-    SecretListItem, SecretValidator, SecretValue, TenantId, Validator, WritePrecondition,
+    SecretListItem, SecretValidator, SecretValue, Validator, WritePrecondition,
 };
 use parking_lot::Mutex;
 use secrecy::ExposeSecret;
@@ -25,7 +25,8 @@ impl CredStoreClientV2 for StubClient {
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-        _bound: TenantId,
+        _bound: credstore_sdk::OwnerBound,
+        _expect_record: Option<&credstore_sdk::RecordMarker>,
     ) -> Result<Option<Secret>, CanonicalError> {
         self.get_secret(ctx, key).await
     }
@@ -111,6 +112,7 @@ fn make_response(value: &str) -> Secret {
             id: Uuid::nil(),
             version: 1,
         }),
+        record: credstore_sdk::RecordMarker::new("test-record"),
     }
 }
 
@@ -153,6 +155,7 @@ async fn non_utf8_value_surfaces_as_internal_error() {
                 id: Uuid::nil(),
                 version: 1,
             }),
+            record: credstore_sdk::RecordMarker::new("test-record"),
         })),
     });
     let ctx = build_system_ctx(Uuid::nil());

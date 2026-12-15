@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use credstore_sdk::{
-    CredStoreClientV2, Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition,
-    Secret, SecretListItem, SecretRef, SecretType, SecretValidator, SecretValue, TenantId,
-    Validator, WritePrecondition,
+    CredStoreClientV2, Credential, CredentialPatch, CredentialWrite, OwnerBound, PutOutcome,
+    PutPrecondition, RecordMarker, Secret, SecretListItem, SecretRef, SecretType, SecretValidator,
+    SecretValue, TenantId, Validator, WritePrecondition,
 };
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_odata::{ODataQuery, Page};
@@ -36,6 +36,9 @@ pub struct SpySecret {
     secret_type: String,
     visible_to_tenants: Option<Vec<Uuid>>,
     visible_to_subject: Option<Uuid>,
+    /// Identity of the record: new for every entry, kept when the value is
+    /// replaced, so it plays the part of the row id behind the record marker.
+    record_id: Uuid,
 }
 
 impl SpySecret {
@@ -51,6 +54,7 @@ impl SpySecret {
             secret_type: SecretType::generic().gts_id().to_owned(),
             visible_to_tenants: None,
             visible_to_subject: None,
+            record_id: Uuid::new_v4(),
         }
     }
 
@@ -102,7 +106,14 @@ impl SpySecret {
                 id: Uuid::nil(),
                 version: 1,
             }),
+            record: self.marker(),
         }
+    }
+
+    /// The record marker of the entry: it does not change when the value is
+    /// replaced and is different for another entry.
+    fn marker(&self) -> RecordMarker {
+        RecordMarker::new(format!("spy-record:{}", self.record_id))
     }
 }
 
@@ -115,7 +126,7 @@ pub struct RecordedGet {
     pub reference: String,
     /// The security context passed to the read.
     pub ctx: SecurityContext,
-    /// The bound of a `get_secret_within`; `None` for a plain `get_secret`.
+    /// The bound tenant of a `get_secret_within`; `None` for a plain `get_secret`.
     pub bound: Option<Uuid>,
 }
 
@@ -277,12 +288,13 @@ impl CredStoreSpy {
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-        bound: Option<TenantId>,
+        bound: Option<OwnerBound>,
+        expect_record: Option<&RecordMarker>,
     ) -> Result<Option<Secret>, CanonicalError> {
         self.recorded().push(RecordedGet {
             reference: key.as_ref().to_owned(),
             ctx: ctx.clone(),
-            bound: bound.map(|b| b.0),
+            bound: bound.map(|b| b.tenant().0),
         });
         if let Some(delay) = self.get_delay {
             tokio::time::sleep(delay).await;
@@ -298,7 +310,7 @@ impl CredStoreSpy {
                 let position = |t: Uuid| chain.iter().position(|c| *c == t);
                 let bound_position = match bound {
                     Some(bound) => {
-                        Some(position(bound.0).ok_or_else(cs_error::bound_not_on_chain)?)
+                        Some(position(bound.tenant().0).ok_or_else(cs_error::bound_not_on_chain)?)
                     }
                     None => None,
                 };
@@ -306,7 +318,17 @@ impl CredStoreSpy {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .iter()
-                    .find(|e| e.reference == key.as_ref() && e.admits(ctx))
+                    .find(|e| {
+                        e.reference == key.as_ref()
+                            && e.admits(ctx)
+                            // `Exactly`: entries of tenants below the bound
+                            // take no part in the resolution.
+                            && !matches!(
+                                (bound, position(e.owner_tenant_id.0)),
+                                (Some(OwnerBound::Exactly(_)), Some(owner))
+                                    if Some(owner) < bound_position
+                            )
+                    })
                     .cloned();
                 let Some(entry) = found else {
                     return Ok(None);
@@ -316,6 +338,11 @@ impl CredStoreSpy {
                         Some(owner) if owner <= bound_position => {}
                         _ => return Err(cs_error::owner_above_bound()),
                     }
+                }
+                if let Some(expected) = expect_record
+                    && &entry.marker() != expected
+                {
+                    return Err(cs_error::record_replaced());
                 }
                 Ok(Some(entry.response()))
             }
@@ -341,16 +368,17 @@ impl CredStoreClientV2 for CredStoreSpy {
         ctx: &SecurityContext,
         key: &SecretRef,
     ) -> Result<Option<Secret>, CanonicalError> {
-        self.read(ctx, key, None).await
+        self.read(ctx, key, None, None).await
     }
 
     async fn get_secret_within(
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-        bound: TenantId,
+        bound: OwnerBound,
+        expect_record: Option<&RecordMarker>,
     ) -> Result<Option<Secret>, CanonicalError> {
-        self.read(ctx, key, Some(bound)).await
+        self.read(ctx, key, Some(bound), expect_record).await
     }
 
     async fn put(

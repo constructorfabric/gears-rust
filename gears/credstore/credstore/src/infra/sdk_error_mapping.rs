@@ -58,6 +58,17 @@ impl From<DomainError> for CanonicalError {
                 )
                 .with_override(Http::status_code(409))
                 .create(),
+            // The `expect_record` precondition of a bounded read does not
+            // hold: the record the value comes from is not the expected one.
+            // Same canonical shape and 409 pin as `OWNER_ABOVE_BOUND`.
+            DomainError::RecordReplaced => CredentialResource::failed_precondition()
+                .with_precondition_violation(
+                    "secret",
+                    "the record the value comes from is not the expected one",
+                    failed_precondition::RECORD_REPLACED,
+                )
+                .with_override(Http::status_code(409))
+                .create(),
             DomainError::BoundNotOnChain => CredentialResource::invalid_argument()
                 .with_field_violation(
                     "bound",
@@ -164,6 +175,7 @@ mod tests {
         assert_eq!(status_of(DomainError::Conflict), 409);
         assert_eq!(status_of(DomainError::SecretExpired), 409);
         assert_eq!(status_of(DomainError::OwnerAboveBound), 409);
+        assert_eq!(status_of(DomainError::RecordReplaced), 409);
         assert_eq!(status_of(DomainError::BoundNotOnChain), 400);
         assert_eq!(
             status_of(DomainError::InvalidSecretRef {

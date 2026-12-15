@@ -30,6 +30,7 @@ mod tests {
                 .subject_id(Uuid::nil())
                 .build()
                 .unwrap(),
+            Uuid::nil(),
         );
 
         plugin.authenticate(&mut ctx).await.unwrap();

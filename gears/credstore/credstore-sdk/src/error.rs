@@ -78,6 +78,8 @@
 //!   [`reason::failed_precondition::SECRET_EXPIRED`]
 //! * [`CredStoreError::OwnerAboveBound`] comes from `FailedPrecondition` with
 //!   [`reason::failed_precondition::OWNER_ABOVE_BOUND`]
+//! * [`CredStoreError::RecordReplaced`] comes from `FailedPrecondition` with
+//!   [`reason::failed_precondition::RECORD_REPLACED`]
 //! * [`CredStoreError::UnsupportedTransition`] comes from `FailedPrecondition` with
 //!   [`reason::failed_precondition::UNSUPPORTED_TRANSITION`]
 //! * [`CredStoreError::Invalid`] comes from `InvalidArgument`; the first field violation
@@ -149,6 +151,12 @@ pub enum CredStoreError {
     #[error("secret owner above the bound")]
     OwnerAboveBound,
 
+    /// A bounded read carried an `expect_record` precondition, a value
+    /// exists, but the marker of its record differs: the record was deleted
+    /// and created again. The value is not read.
+    #[error("secret record replaced")]
+    RecordReplaced,
+
     /// A `sharing` change would move the record across the private /
     /// tenant-shared boundary.
     #[error("unsupported sharing transition: {detail}")]
@@ -218,6 +226,7 @@ fn project(err: &CanonicalError) -> Option<CredStoreError> {
             match violation.type_.as_str() {
                 failed_precondition::SECRET_EXPIRED => CredStoreError::SecretExpired,
                 failed_precondition::OWNER_ABOVE_BOUND => CredStoreError::OwnerAboveBound,
+                failed_precondition::RECORD_REPLACED => CredStoreError::RecordReplaced,
                 failed_precondition::UNSUPPORTED_TRANSITION => {
                     CredStoreError::UnsupportedTransition {
                         detail: violation.description.clone(),
@@ -425,6 +434,20 @@ mod tests {
         ));
 
         let (json, back) = wire(precondition(
+            "secret",
+            "the record was replaced",
+            reason::failed_precondition::RECORD_REPLACED,
+        ));
+        assert_eq!(
+            json["context"]["violations"][0]["type"],
+            reason::failed_precondition::RECORD_REPLACED
+        );
+        assert!(matches!(
+            CredStoreError::from(back),
+            CredStoreError::RecordReplaced
+        ));
+
+        let (json, back) = wire(precondition(
             "sharing",
             "private to shared",
             reason::failed_precondition::UNSUPPORTED_TRANSITION,
@@ -615,6 +638,10 @@ mod tests {
         assert_eq!(
             CredStoreError::OwnerAboveBound.to_string(),
             "secret owner above the bound"
+        );
+        assert_eq!(
+            CredStoreError::RecordReplaced.to_string(),
+            "secret record replaced"
         );
         assert_eq!(
             CredStoreError::PermissionDenied.to_string(),

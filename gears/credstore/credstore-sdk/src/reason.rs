@@ -125,6 +125,12 @@ pub mod failed_precondition {
     /// higher bound.
     pub const OWNER_ABOVE_BOUND: &str = "OWNER_ABOVE_BOUND";
 
+    /// A bounded read (`get_secret_within`) carried an `expect_record`
+    /// precondition, a value exists, but the marker of the record it comes
+    /// from differs: the record was deleted and created again. The value is
+    /// not read.
+    pub const RECORD_REPLACED: &str = "RECORD_REPLACED";
+
     /// A `sharing` change would move the record across the private /
     /// tenant-shared boundary.
     pub const UNSUPPORTED_TRANSITION: &str = "UNSUPPORTED_TRANSITION";
@@ -139,6 +145,8 @@ pub mod failed_precondition {
         SecretExpired,
         /// See [`OWNER_ABOVE_BOUND`].
         OwnerAboveBound,
+        /// See [`RECORD_REPLACED`].
+        RecordReplaced,
         /// See [`UNSUPPORTED_TRANSITION`].
         UnsupportedTransition,
         /// Unmodeled reason; preserves the raw wire string.
@@ -153,6 +161,7 @@ pub mod failed_precondition {
             match s {
                 SECRET_EXPIRED => Self::SecretExpired,
                 OWNER_ABOVE_BOUND => Self::OwnerAboveBound,
+                RECORD_REPLACED => Self::RecordReplaced,
                 UNSUPPORTED_TRANSITION => Self::UnsupportedTransition,
                 other => Self::Unknown(other.to_owned()),
             }
@@ -164,6 +173,7 @@ pub mod failed_precondition {
             match self {
                 Self::SecretExpired => SECRET_EXPIRED,
                 Self::OwnerAboveBound => OWNER_ABOVE_BOUND,
+                Self::RecordReplaced => RECORD_REPLACED,
                 Self::UnsupportedTransition => UNSUPPORTED_TRANSITION,
                 Self::Unknown(s) => s.as_str(),
             }
@@ -255,6 +265,7 @@ mod tests {
         for wire in [
             failed_precondition::SECRET_EXPIRED,
             failed_precondition::OWNER_ABOVE_BOUND,
+            failed_precondition::RECORD_REPLACED,
             failed_precondition::UNSUPPORTED_TRANSITION,
         ] {
             let typed = failed_precondition::Reason::from_wire(wire);

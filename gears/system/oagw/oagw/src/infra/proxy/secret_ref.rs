@@ -17,7 +17,7 @@
 use std::time::Duration;
 
 use credstore_sdk::{
-    CredStoreClientV2, CredStoreError, Secret, SecretRef, TenantId, field as cs_field,
+    CredStoreClientV2, CredStoreError, OwnerBound, Secret, SecretRef, TenantId, field as cs_field,
 };
 use http::{HeaderMap, HeaderName, HeaderValue};
 use oagw_sdk::{SECRET_REF_HEADER, field, reason};
@@ -241,7 +241,8 @@ pub(crate) async fn resolve(
         credstore.get_secret_within(
             ctx,
             plan.source.reference(),
-            TenantId(scope.auth_owner_tenant_id),
+            OwnerBound::AtOrBelow(TenantId(scope.auth_owner_tenant_id)),
+            None,
         ),
     )
     .await

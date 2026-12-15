@@ -31,6 +31,11 @@ pub enum DomainError {
     /// is not read. Never produced by the REST layer.
     #[error("secret owner above the bound")]
     OwnerAboveBound,
+    /// A bounded read (`get_secret_within`) carried an `expect_record`
+    /// precondition, a value exists, but the marker of the record it comes
+    /// from differs. The value is not read. Never produced by the REST layer.
+    #[error("secret record replaced")]
+    RecordReplaced,
     /// The `bound` of a bounded read is not on the caller's chain as the
     /// caller sees it (isolation barriers respected): an unrelated id and an
     /// ancestor above a barrier are the same answer.

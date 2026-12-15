@@ -29,6 +29,7 @@ fn global_meter_records_all_instruments() {
         ReadOutcome::Miss,
         ReadOutcome::Expired,
         ReadOutcome::OwnerAboveBound,
+        ReadOutcome::RecordReplaced,
     ] {
         m.read_outcome(outcome);
     }

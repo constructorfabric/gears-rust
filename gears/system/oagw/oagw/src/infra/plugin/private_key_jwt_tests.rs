@@ -300,15 +300,20 @@ fn authorization(r: &RecordedRequest) -> Option<&str> {
         .map(|(_, v)| v.as_str())
 }
 
+/// The harness's tenant: it owns the auth config, so the keys are its own
+/// records.
+const TENANT: Uuid = Uuid::from_u128(0x7e);
+
 fn store(key_pem: &str) -> Arc<CredStoreSpy> {
     Arc::new(CredStoreSpy::with_entries(vec![
-        SpySecret::new("pkjwt-client-id", "pkjwt-client"),
-        SpySecret::new("pkjwt-signing-key", key_pem),
+        SpySecret::new("pkjwt-client-id", "pkjwt-client").owned_by(TENANT),
+        SpySecret::new("pkjwt-signing-key", key_pem).owned_by(TENANT),
     ]))
 }
 
 async fn harness(store: &Arc<CredStoreSpy>) -> AppHarness {
     AppHarness::builder()
+        .with_tenant(TENANT)
         .with_credstore(store.clone())
         .build()
         .await
@@ -405,7 +410,7 @@ async fn second_request_hits_the_token_cache() {
 #[tokio::test]
 async fn upstreams_with_different_keys_do_not_share_a_token() {
     let store = store(P256_PEM);
-    store.add_secret(SpySecret::new("pkjwt-signing-key-2", P256_PEM_2));
+    store.add_secret(SpySecret::new("pkjwt-signing-key-2", P256_PEM_2).owned_by(TENANT));
     let h = harness(&store).await;
     let mut guard = MockGuard::new();
     mock_token(&mut guard, "tok");
@@ -711,11 +716,21 @@ async fn private_keys_stay_with_their_subject() {
         Uuid::new_v4(),
     );
     for secret in [
-        SpySecret::new("pkjwt-client-id", "client-a").private_to(a),
-        SpySecret::new("pkjwt-signing-key", P256_PEM).private_to(a),
-        SpySecret::new("pkjwt-client-id", "client-b").private_to(b),
-        SpySecret::new("pkjwt-signing-key", P256_PEM_2).private_to(b),
-        SpySecret::new("pkjwt-client-id", "client-c").private_to(c),
+        SpySecret::new("pkjwt-client-id", "client-a")
+            .owned_by(TENANT)
+            .private_to(a),
+        SpySecret::new("pkjwt-signing-key", P256_PEM)
+            .owned_by(TENANT)
+            .private_to(a),
+        SpySecret::new("pkjwt-client-id", "client-b")
+            .owned_by(TENANT)
+            .private_to(b),
+        SpySecret::new("pkjwt-signing-key", P256_PEM_2)
+            .owned_by(TENANT)
+            .private_to(b),
+        SpySecret::new("pkjwt-client-id", "client-c")
+            .owned_by(TENANT)
+            .private_to(c),
     ] {
         assert!(store.add_secret(secret));
     }

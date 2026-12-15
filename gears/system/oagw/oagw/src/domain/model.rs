@@ -639,7 +639,9 @@ pub struct ProxyTarget {
     /// per-request secret owner-chain guard (ADR-0022).
     pub tenant_chain: Vec<Uuid>,
     /// The tenant of the upstream whose auth config is in effect after the
-    /// hierarchical merge (`inst-merge-3a0`).
+    /// hierarchical merge (`inst-merge-3a0`). The credentials of a
+    /// `config` mode auth are read from this tenant's own records, and the
+    /// owner-chain guard of a `request_ref` read is bound to it.
     pub auth_owner_tenant_id: Uuid,
 }
 

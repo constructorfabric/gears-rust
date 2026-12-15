@@ -349,7 +349,8 @@ impl CredStoreClientV2 for ErroringCredStore {
         &self,
         _ctx: &SecurityContext,
         _key: &credstore_sdk::SecretRef,
-        _bound: credstore_sdk::TenantId,
+        _bound: credstore_sdk::OwnerBound,
+        _expect_record: Option<&credstore_sdk::RecordMarker>,
     ) -> Result<Option<credstore_sdk::Secret>, CanonicalError> {
         Err((self.0)())
     }
@@ -420,7 +421,8 @@ impl CredStoreClientV2 for StalledCredStore {
         &self,
         _ctx: &SecurityContext,
         _key: &credstore_sdk::SecretRef,
-        _bound: credstore_sdk::TenantId,
+        _bound: credstore_sdk::OwnerBound,
+        _expect_record: Option<&credstore_sdk::RecordMarker>,
     ) -> Result<Option<credstore_sdk::Secret>, CanonicalError> {
         std::future::pending().await
     }
@@ -522,6 +524,16 @@ pub(crate) mod cs_error {
                 "secret",
                 "the value belongs to a tenant above the bound",
                 reason::failed_precondition::OWNER_ABOVE_BOUND,
+            )
+            .create()
+    }
+
+    pub(crate) fn record_replaced() -> CanonicalError {
+        CredentialScope::failed_precondition()
+            .with_precondition_violation(
+                "secret",
+                "the record the value comes from is not the expected one",
+                reason::failed_precondition::RECORD_REPLACED,
             )
             .create()
     }

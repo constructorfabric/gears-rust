@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use credstore_sdk::test_util::MockCredStoreClient;
 use credstore_sdk::{
-    CredStoreClientV2, Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition,
-    Secret, SecretListItem, SecretRef, TenantId, Validator, WritePrecondition,
+    CredStoreClientV2, Credential, CredentialPatch, CredentialWrite, OwnerBound, PutOutcome,
+    PutPrecondition, RecordMarker, Secret, SecretListItem, SecretRef, Validator, WritePrecondition,
 };
 use oagw::test_support::{AppHarness, MockBody, MockGuard, MockResponse, TestResponse};
 use oagw_sdk::reason::unavailable::{
@@ -257,12 +257,15 @@ impl CredStoreClientV2 for RemovableSecrets {
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-        bound: TenantId,
+        bound: OwnerBound,
+        expect_record: Option<&RecordMarker>,
     ) -> Result<Option<Secret>, CanonicalError> {
         if self.gone.load(Ordering::SeqCst) {
             return Ok(None);
         }
-        self.inner.get_secret_within(ctx, key, bound).await
+        self.inner
+            .get_secret_within(ctx, key, bound, expect_record)
+            .await
     }
 
     async fn put(

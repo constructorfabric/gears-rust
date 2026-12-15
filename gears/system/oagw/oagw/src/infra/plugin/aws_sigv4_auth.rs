@@ -27,6 +27,7 @@ use crate::domain::plugin::{
     AuthContext, AuthPlugin, PluginError, QueryChange, SigningBody, SigningContext, SigningOutput,
 };
 use crate::infra::plugin::read_credential;
+use uuid::Uuid;
 
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
@@ -93,12 +94,14 @@ impl std::fmt::Debug for AwsCredentials {
 /// temporary credentials from the runtime's identity (#5844) plug in here.
 #[async_trait]
 pub(crate) trait AwsCredentialSource: Send + Sync {
-    /// The credentials for `config`, read as the caller. Errors name the
+    /// The credentials for `config`, read as the caller from the records of
+    /// `owner`, the tenant whose auth config is in effect. Errors name the
     /// config key, never the reference or a value.
     async fn credentials(
         &self,
         config: &AwsSigV4AuthConfig,
         security_context: &SecurityContext,
+        owner: Uuid,
     ) -> Result<AwsCredentials, PluginError>;
 }
 
@@ -113,15 +116,23 @@ impl CredStoreCredentialSource {
         Self { credstore }
     }
 
-    /// The secret behind `secret_ref`, read from the auth config `key`.
+    /// The secret behind `secret_ref`, read from the auth config `key`, from
+    /// the records of `owner`.
     async fn read(
         &self,
         security_context: &SecurityContext,
+        owner: Uuid,
         key: &'static str,
         secret_ref: &SecretRef,
     ) -> Result<Zeroizing<Vec<u8>>, PluginError> {
-        let value =
-            read_credential(self.credstore.as_ref(), security_context, key, secret_ref).await?;
+        let value = read_credential(
+            self.credstore.as_ref(),
+            security_context,
+            owner,
+            key,
+            secret_ref,
+        )
+        .await?;
         Ok(Zeroizing::new(value.as_bytes().to_vec()))
     }
 }
@@ -135,23 +146,26 @@ impl AwsCredentialSource for CredStoreCredentialSource {
         &self,
         config: &AwsSigV4AuthConfig,
         security_context: &SecurityContext,
+        owner: Uuid,
     ) -> Result<AwsCredentials, PluginError> {
         let (access_key_id, secret_access_key, session_token) = tokio::try_join!(
             biased;
             self.read(
                 security_context,
+                owner,
                 ACCESS_KEY_ID_REF_KEY,
                 &config.access_key_id_ref,
             ),
             self.read(
                 security_context,
+                owner,
                 SECRET_ACCESS_KEY_REF_KEY,
                 &config.secret_access_key_ref,
             ),
             async {
                 match &config.session_token_ref {
                     Some(token_ref) => self
-                        .read(security_context, SESSION_TOKEN_REF_KEY, token_ref)
+                        .read(security_context, owner, SESSION_TOKEN_REF_KEY, token_ref)
                         .await
                         .map(Some),
                     None => Ok(None),
@@ -303,7 +317,8 @@ impl AuthPlugin for AwsSigV4AuthPlugin {
         // The read goes first, so it is in flight while the body is hashed.
         let (credentials, payload_hash) = tokio::try_join!(
             biased;
-            self.credentials.credentials(&config, &ctx.security_context),
+            self.credentials
+                .credentials(&config, &ctx.security_context, ctx.auth_owner_tenant_id),
             async {
                 match body {
                     Some(body) => payload_hash(body),
