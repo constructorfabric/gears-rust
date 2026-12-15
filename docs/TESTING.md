@@ -16,11 +16,11 @@ build whenever feasible.
 
 | Layer | Scope | Tooling | Feature gate | Runs in CI |
 |-------|-------|---------|--------------|------------|
-| **Unit** | Single function / struct / gear in isolation | `cargo test --workspace` | none (always compiled) | Every PR on Ubuntu (`ci.yml` — `test` job); macOS and Windows nightly (`macos-windows-tests.yml`) |
-| **Integration** | Cross-crate or DB-backed logic (SQLite, Postgres, MySQL) | `cargo test -p <pkg> --features integration` | `#[cfg(feature = "integration")]` | Every PR (`ci.yml` — `integration` job, Ubuntu) |
+| **Unit** | Single function / struct / gear in isolation | `cargo test --workspace` | none (always compiled) | Every PR with code changes on Ubuntu (`ci.yml` — `test` job; the workflow-level `paths-ignore` skips docs-only PRs — §7.3); macOS and Windows nightly (`macos-windows-tests.yml`) |
+| **Integration** | Cross-crate or DB-backed logic (SQLite, Postgres, MySQL) | `cargo test -p <pkg> --features integration` | `#[cfg(feature = "integration")]` | Every PR with code changes (`ci.yml` — `integration` job, Ubuntu; docs-only PRs are skipped — §7.3) |
 | **E2E** | Full HTTP request → response through a running server | pytest + httpx against `cf-gears-example-server` | n/a (Python tests) | PRs to `main`, nightly schedule (`e2e.yml`) |
 | **Fuzz** | Parser / validator robustness against arbitrary input | `cargo-fuzz` (libFuzzer) | nightly toolchain | PRs + nightly (`clusterfuzzlite.yml`) |
-| **Static analysis** | Architectural rules, dependency licenses | clippy, `cargo gears lint`, cargo-deny | varies | Every PR (`ci.yml` — `clippy`, `security`, `lint` jobs; see §9 for the exact job per tool) |
+| **Static analysis** | Architectural rules, dependency licenses | clippy, `cargo gears lint`, cargo-deny | varies | Every PR with code changes (`ci.yml` — `clippy`, `security`, `lint` jobs; docs-only PRs are skipped — §7.3; see §9 for the exact job per tool) |
 | **Static analysis (local-only)** | Unsafe code / formal invariants, dependency `unsafe` audit | cargo-kani, cargo-geiger | varies | Not invoked by any workflow today — local/manual only (see §9) |
 
 Additional testing categories such as performance (#4054), upgrade / migration (#4117), and long-haul (#4118) or soak testing are expected to be added over time, but they are not yet implemented or enforced as part of the current project test matrix.
