@@ -1334,6 +1334,43 @@ mod publication_config_tests {
     }
 }
 
+/// The instance id a Profile 2 child registers under.
+mod instance_id_tests {
+    use crate::bootstrap::oop::resolve_instance_id;
+    use uuid::Uuid;
+
+    #[test]
+    fn the_spawning_backends_id_is_used_when_none_is_set_explicitly() {
+        let from_backend = Uuid::now_v7();
+        let id = resolve_instance_id(None, Some(&from_backend.to_string())).unwrap();
+        assert_eq!(id, from_backend);
+    }
+
+    #[test]
+    fn an_explicit_id_wins_over_the_environment() {
+        let explicit = Uuid::new_v4();
+        let id = resolve_instance_id(Some(explicit), Some(&Uuid::now_v7().to_string())).unwrap();
+        assert_eq!(id, explicit);
+    }
+
+    #[test]
+    fn without_either_a_fresh_id_is_generated() {
+        let first = resolve_instance_id(None, None).unwrap();
+        let second = resolve_instance_id(None, Some("  ")).unwrap();
+        assert!(!first.is_nil());
+        assert_ne!(first, second, "an empty variable counts as absent");
+    }
+
+    #[test]
+    fn a_malformed_id_fails_rather_than_being_replaced() {
+        let err = resolve_instance_id(None, Some("not-a-uuid")).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("TOOLKIT_INSTANCE_ID is set but is not a UUID"),
+            "{err:#}"
+        );
+    }
+}
+
 mod composition_finalization {
     use super::*;
     use futures_util::FutureExt;

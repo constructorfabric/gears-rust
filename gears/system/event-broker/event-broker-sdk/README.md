@@ -128,11 +128,11 @@ build untyped events. A payload declared with `#[gts_type_schema]` carries every
 unset `Option` field travels as `null` (see `EventPayload` for the schema attribute that says
 so).
 
-For a new gear, name the payload struct `<Name>Payload` and the alias for the full event
-`<Name>`: `pub struct OrderCreatedPayload { .. }` with
-`pub type OrderCreated = EventV1<OrderCreatedPayload>;`. This is a recommendation for new
-gears only: the examples here keep their `V1` names, and existing gears keep the names they
-have.
+For a new gear, name the payload struct after the event and the major version of its type
+id, `<Name>V<major>`, and the alias for the full event `<Name>`: `pub struct OrderCreatedV1 { .. }`
+with `pub type OrderCreated = EventV1<OrderCreatedV1>;`. `#[gts_type_schema]` refuses a struct
+whose version suffix does not match its type id. This is a recommendation for new gears
+only: existing gears keep the names they have.
 
 `OrderCreated::EVENT_TYPE_ID` is the event's type id. With `gts::GtsSchema` in scope,
 `OrderCreated::TYPE_ID` also compiles, but it is the base type's id
@@ -274,15 +274,17 @@ handler writes it through `event_broker_sdk::dlq` helpers or application code, t
 error so the source offset does not advance.
 
 A consumer joins and reads as the `SecurityContext` passed to `.security_context(..)`
-(over REST, with the context's bearer token when it carries one).
+(over REST, with the context's bearer token when it carries one, or with the token of its
+`RestBroker`'s token provider: see [Service identity over REST](#service-identity-over-rest)).
 `start()` refuses a context whose subject or tenant id is nil unless it carries a bearer
 token, with `InvalidConsumerOptions`, so the default `SecurityContext::anonymous()` is
 refused. `ConsumerBuilder::require_identity()` runs the same check without starting.
 
-An interest reads `OwnershipFilter::OnlyMine` by default: the events of the caller's tenant
+A consumer reads `OwnershipFilter::OnlyMine` by default: the events of the caller's tenant
 whose `subject_owner` is the caller. An event with no `subject_owner` is never delivered to
-it; reading unowned events needs `OwnershipFilter::EntireTenant`, which the examples below
-set. `.subject_tenant(..)` names another tenant to read, which `OnlyMine` refuses.
+it; reading unowned events needs `ConsumerBuilder::ownership_filter(OwnershipFilter::EntireTenant)`,
+which the examples below set. `ConsumerBuilder::subject_tenant(..)` names another tenant to
+read, which `OnlyMine` refuses.
 `start()` also refuses, with `InvalidConsumerOptions`, settings that resolve to invalid
 values, `parallelism(0)`, a group named by `ConsumerGroupRef::gts(..)` and invalid routes;
 it returns the broker's error when the broker cannot list the event types or create the
@@ -314,13 +316,13 @@ let orders_topic = GtsInstanceId::try_new("gts.cf.core.events.topic.v1~acme.shop
 let orders_interest = SubscriptionInterest::builder()
     .topic(orders_topic.clone())
     .types([GtsIdPattern::try_new("gts.cf.core.events.event.v1~acme.shop.orders.*")?])
-    .ownership_filter(OwnershipFilter::EntireTenant)
     .build()?;
 
 let handle = ConsumerBuilder::new(broker.clone())
     .group(ConsumerGroupRef::auto_anonymous("billing-projector"))
     .security_context(ctx.clone())
     .subscription_interests([orders_interest.clone()])
+    .ownership_filter(OwnershipFilter::EntireTenant)
     .profile(ConsumerProfile::low_latency())
     .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
     .handler(BillingProjector)
@@ -364,6 +366,7 @@ let handle = ConsumerBuilder::new(broker.clone())
     .group(ConsumerGroupRef::auto_anonymous("billing-batch"))
     .security_context(ctx.clone())
     .subscription_interests([orders_interest.clone()])
+    .ownership_filter(OwnershipFilter::EntireTenant)
     .batching(ConsumerBatching { max_events: 128, max_wait: Duration::from_millis(250) })
     .retry(ConsumerRetry {
         base_delay: Duration::from_millis(100),
@@ -408,6 +411,7 @@ let handle = ConsumerBuilder::new(broker.clone())
     .group(ConsumerGroupRef::auto_anonymous("commerce-router"))
     .security_context(ctx.clone())
     .subscription_interests([orders_interest.clone()])
+    .ownership_filter(OwnershipFilter::EntireTenant)
     .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
     .default_handler(DefaultProjector)
     .route()
@@ -470,6 +474,7 @@ let handle = ConsumerBuilder::new(broker.clone())
     .group(ConsumerGroupRef::auto_anonymous("orders-typed"))
     .security_context(ctx.clone())
     .subscription_interests([orders_interest.clone()])
+    .ownership_filter(OwnershipFilter::EntireTenant)
     .register_listener(SkipLogger)
     .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
     .default_handler(DefaultProjector)
@@ -584,6 +589,7 @@ let handle = ConsumerBuilder::new(broker.clone())
     .group(ConsumerGroupRef::auto_anonymous("orders-typed-tx"))
     .security_context(ctx.clone())
     .subscription_interests([orders_interest.clone()])
+    .ownership_filter(OwnershipFilter::EntireTenant)
     .offset_manager(LocalDbOffsetManager::new(db.clone(), Fallback::Earliest))
     .route()
     .topic(orders_topic.clone())
@@ -596,6 +602,32 @@ let handle = ConsumerBuilder::new(broker.clone())
 A transactional handler whose transaction rolls back after `commit_offset_in_tx` must not
 return `Success`: return `Retry` or an error. `commit_offset_in_tx` records the offset when
 the offset manager's write returns, before the transaction commits.
+
+## Service identity over REST
+
+A service that calls the broker as itself (a worker, a scheduler) runs longer than one
+access token lives, while a consumer or a producer keeps the `SecurityContext` it was
+built with. Give its `RestBroker` the platform token provider: the client then sends the
+provider's current token on every request, stream connect and reconnect, and never the
+context's.
+
+```rust
+use toolkit_auth::{ClientCredentials, OAuthClientConfig, TokenEndpoint, TokenProvider};
+
+let tokens = TokenProvider::new(OAuthClientConfig::new(
+    TokenEndpoint::Issuer(issuer_url),
+    "billing-worker",
+    ClientCredentials::SecretBasic(client_secret),
+))?;
+let broker = RestBroker::new(broker_url)?.with_token_provider(tokens.clone())?;
+```
+
+Such a client speaks for that one client: build one per service identity, and give the
+consumers and producers that use it a context naming the same subject and tenant, such as
+the `security_context` of the `AuthenticationResult` that `AuthNResolverClient::authenticate`
+returns for the provider's first token.
+A client that forwards each user's own token is built without a provider. In process
+(`LocalBroker`) no bearer is sent, and nothing changes.
 
 ---
 

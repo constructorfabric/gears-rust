@@ -1161,21 +1161,35 @@ where
         Ok(ConsumerHandle::from_consumer(consumer))
     }
 
-    /// Starts the consumer, waits for `cancel`, then stops it.
+    /// Starts the consumer and runs it until `cancel` fires or a slot's run ends with an error.
     ///
     /// # Errors
     ///
     /// - Every error of `start()` above, returned before the consumer runs.
-    /// - None once it runs: it returns `Ok(())` at `cancel`, since
-    ///   `ConsumerHandle::stop` returns no error and a slot whose run ends with an
-    ///   error does not end the wait.
+    /// - The error of the first slot run that ends with one. Every other slot is then
+    ///   stopped (`ConsumerHandle::stop`) before it returns.
+    /// - `Internal` when every slot task has ended without an error and without a cancel: a
+    ///   slot panicked. A panicked slot among several is not reported while another runs.
+    ///
+    /// Returns `Ok(())` only after `cancel`.
     pub async fn run_blocking(
         self,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<(), EventBrokerError> {
-        let handle = self.start().await?;
-        cancel.cancelled().await;
-        handle.stop().await
+        let mut handle = self.start().await?;
+        let failure = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            failure = handle.next_failure() => Some(failure),
+        };
+        handle.stop().await?;
+        match failure {
+            None => Ok(()),
+            Some(Some(failure)) => Err(failure.error),
+            Some(None) => Err(EventBrokerError::Internal(
+                "a consumer slot task ended without an error or a cancel".into(),
+            )),
+        }
     }
 }
 
@@ -1203,21 +1217,35 @@ where
         Ok(ConsumerHandle::from_consumer(consumer))
     }
 
-    /// Starts the consumer, waits for `cancel`, then stops it.
+    /// Starts the consumer and runs it until `cancel` fires or a slot's run ends with an error.
     ///
     /// # Errors
     ///
     /// - Every error of `start()` above, returned before the consumer runs.
-    /// - None once it runs: it returns `Ok(())` at `cancel`, since
-    ///   `ConsumerHandle::stop` returns no error and a slot whose run ends with an
-    ///   error does not end the wait.
+    /// - The error of the first slot run that ends with one. Every other slot is then
+    ///   stopped (`ConsumerHandle::stop`) before it returns.
+    /// - `Internal` when every slot task has ended without an error and without a cancel: a
+    ///   slot panicked. A panicked slot among several is not reported while another runs.
+    ///
+    /// Returns `Ok(())` only after `cancel`.
     pub async fn run_blocking(
         self,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<(), EventBrokerError> {
-        let handle = self.start().await?;
-        cancel.cancelled().await;
-        handle.stop().await
+        let mut handle = self.start().await?;
+        let failure = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            failure = handle.next_failure() => Some(failure),
+        };
+        handle.stop().await?;
+        match failure {
+            None => Ok(()),
+            Some(Some(failure)) => Err(failure.error),
+            Some(None) => Err(EventBrokerError::Internal(
+                "a consumer slot task ended without an error or a cancel".into(),
+            )),
+        }
     }
 }
 
@@ -1388,20 +1416,34 @@ where
         Ok(ConsumerHandle::from_consumer(consumer))
     }
 
-    /// Starts the consumer, waits for `cancel`, then stops it.
+    /// Starts the consumer and runs it until `cancel` fires or a slot's run ends with an error.
     ///
     /// # Errors
     ///
     /// - Every error of `start()` above, returned before the consumer runs.
-    /// - None once it runs: it returns `Ok(())` at `cancel`, since
-    ///   `ConsumerHandle::stop` returns no error and a slot whose run ends with an
-    ///   error does not end the wait.
+    /// - The error of the first slot run that ends with one. Every other slot is then
+    ///   stopped (`ConsumerHandle::stop`) before it returns.
+    /// - `Internal` when every slot task has ended without an error and without a cancel: a
+    ///   slot panicked. A panicked slot among several is not reported while another runs.
+    ///
+    /// Returns `Ok(())` only after `cancel`.
     pub async fn run_blocking(
         self,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<(), EventBrokerError> {
-        let handle = self.start().await?;
-        cancel.cancelled().await;
-        handle.stop().await
+        let mut handle = self.start().await?;
+        let failure = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            failure = handle.next_failure() => Some(failure),
+        };
+        handle.stop().await?;
+        match failure {
+            None => Ok(()),
+            Some(Some(failure)) => Err(failure.error),
+            Some(None) => Err(EventBrokerError::Internal(
+                "a consumer slot task ended without an error or a cancel".into(),
+            )),
+        }
     }
 }

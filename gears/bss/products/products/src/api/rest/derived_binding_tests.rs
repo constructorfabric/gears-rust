@@ -179,6 +179,8 @@ struct F {
     dsn: TestDsn,
     /// The doors' event sink, so a direct `validate_change` can build a subject.
     sink: crate::infra::broker::EventSink,
+    /// The setup router's state, so a test can read through the in-process registry.
+    state: Arc<ApiState>,
     tenant: Uuid,
     author: SecurityContext,
     reviewer: SecurityContext,
@@ -225,6 +227,7 @@ impl F {
             setup,
             dsn,
             sink: state.sink.clone(),
+            state,
             tenant,
             author: authed_ctx(tenant),
             reviewer: authed_ctx(tenant),
@@ -1056,3 +1059,6 @@ async fn a_published_usage_sku_keeps_its_metering() {
         f.assert_never_asked();
     }
 }
+
+#[path = "sku_unit_tests.rs"]
+mod sku_unit_tests;

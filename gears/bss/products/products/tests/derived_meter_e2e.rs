@@ -30,7 +30,8 @@ use bss_pricing::config::SellerHoldPolicy;
 use bss_pricing::infra::clock::WallClock;
 use bss_pricing::infra::commercial_terms::CommercialTermsService;
 use bss_pricing_sdk::acceptance::{
-    CommandMeta, Market, NewSaleQuery, SellabilityV1, TenantAxes, Term,
+    AcceptanceRef, CommandMeta, FulfilmentQuery, Market, NewSaleQuery, SellabilityV1, TenantAxes,
+    Term,
 };
 use bss_pricing_sdk::digest::{billing_terms_digest, selected_bindings_digest};
 use bss_pricing_sdk::meter_semantics::UsageMeterSemanticsV1;
@@ -740,6 +741,126 @@ async fn a_cloudlet_sells_through_pricing_on_products_meter_semantics() {
 
     // Every meter answer above was Products': the hub's one provider is its dispatcher.
     assert!(s.hub.get::<dyn UsageMeterSemanticsV1>().is_ok());
+}
+
+/// P-D-286 with pricing D-565: a price per seat, from the SKU to the receipt. Without a unit the author
+/// is refused at the entry; the change door gives the published SKU its unit; pricing then judges
+/// and sells on the unit Products serves, and Products keeps it.
+#[tokio::test]
+async fn a_seat_sells_per_unit_through_pricing_on_the_unit_products_serves() {
+    let s = Deployment::new().await;
+    let today = time::OffsetDateTime::now_utc().date();
+    s.products_quorum_zero().await;
+    let (status, sku) = s
+        .products(
+            Method::POST,
+            "/skus",
+            Some(json!({
+                "code": "SEAT", "name": "Seat", "type": "recurring",
+                "gl_code": "seats", "tax_category": "standard",
+                "invoice_line_template": "{sku}", "billing_timing": "advance"
+            })),
+        )
+        .await;
+    assert_eq!(status, 201, "{sku}");
+    let sku = sku["id"].as_str().unwrap().to_owned();
+    let (status, published) = s
+        .products(
+            Method::POST,
+            &format!("/skus/{sku}/submit"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, 200, "{published}");
+
+    // 1. The author, not the buyer, reads the refusal.
+    let book = s.book("seats").await;
+    let per_seat = json!({"sku_id": sku, "period": "month", "model": "per_unit"});
+    let entries = format!("/price-books/{book}/entries");
+    let (status, refused) = s.pricing(Method::POST, &entries, per_seat.clone()).await;
+    assert_eq!(status, 400, "{refused}");
+    assert!(
+        refused.to_string().contains("MODEL_NEEDS_SKU_UNIT"),
+        "{refused}"
+    );
+
+    // 2. The published SKU takes its unit, and the same request is created.
+    let changes = format!("/skus/{sku}/changes");
+    let (status, answer) = s
+        .products(Method::POST, &changes, Some(json!({"unit": "seat"})))
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["sku"]["unit"], "seat", "{answer}");
+    let (status, entry) = s.pricing(Method::POST, &entries, per_seat).await;
+    assert_eq!(status, 201, "{entry}");
+    assert_eq!(entry["reference_state"], "confirmed", "{entry}");
+    let entry = entry["id"].as_str().unwrap().to_owned();
+    s.price(&entry, today).await;
+    let (_, revision) = s.publish_plan(&book, &sku, &entry).await;
+    let (status, renamed) = s
+        .products(Method::POST, &changes, Some(json!({"unit": "pack"})))
+        .await;
+    assert_eq!(status, 400, "{renamed}");
+    assert!(
+        renamed.to_string().contains("SKU_UNIT_IMMUTABLE"),
+        "{renamed}"
+    );
+
+    // 3. Three seats are sold, and the receipt says what was counted.
+    let read = PricingReadProvider::new(s.state.clone(), s.enforcer.clone());
+    let resolved = read
+        .resolve(
+            &s.author,
+            ResolveQuery {
+                catalog: CatalogRef {
+                    tenant_id: s.tenant,
+                },
+                revision_id: revision,
+                date: today,
+                item_id: None,
+                pins: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let mut query = sale_query(s.tenant, &resolved, today);
+    query.quantity = 3.into();
+    let sellability = SellabilityProvider::new(Arc::new(CommercialTermsService::new(
+        s.state.clone(),
+        s.enforcer.clone(),
+        Arc::new(WallClock),
+        SellerHoldPolicy::default(),
+    )));
+    let receipt = sellability
+        .check(
+            &s.author,
+            query.clone(),
+            CommandMeta {
+                idempotency_key: "accept-seats".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.query.quantity, 3.into());
+    let binding = &receipt.bindings[0];
+    assert_eq!(binding.unit.as_deref(), Some("seat"));
+    assert_eq!(binding.sku_version, 2, "the version that holds the unit");
+    assert!(binding.meter.is_none() && binding.usage_rating_policy.is_none());
+    sellability
+        .check_fulfilment(
+            &s.author,
+            FulfilmentQuery {
+                tenant_axes: query.tenant_axes.clone(),
+                acceptance: AcceptanceRef {
+                    acceptance_id: receipt.acceptance_id,
+                    terms_digest: receipt.terms_digest,
+                },
+                current_market: query.market.clone(),
+                activation_at: query.start_at,
+            },
+        )
+        .await
+        .unwrap();
 }
 
 /// A caller whose `sku:read` and `sku:author` are `owner_tenant_id = T AND resource_id IN {S}` still pins, reads and

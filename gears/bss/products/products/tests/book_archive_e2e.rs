@@ -306,7 +306,7 @@ async fn an_archived_book_releases_its_sku_which_then_retires_and_archives() {
         .products(
             Method::POST,
             "/skus",
-            Some(json!({"code": "SEAT", "name": "Seat", "type": "recurring"})),
+            Some(json!({"code": "SEAT", "name": "Seat", "type": "recurring", "unit": "seat"})),
             None,
         )
         .await;

@@ -1,0 +1,39 @@
+{
+  "$id": "gts://gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "A user's expense report is ready to read.",
+  "type": "object",
+  "allOf": [
+    {
+      "$ref": "gts://gts.cf.core.events.event.v1~"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "report_id": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "required": [
+            "report_id"
+          ]
+        }
+      },
+      "required": [
+        "data"
+      ]
+    }
+  ],
+  "x-gts-traits": {
+    "topic": "gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1",
+    "allowed_subject_types": [
+      "gts.fabrikam.finance.reports.report.v1~"
+    ],
+    "partition_key": "/subject_tenant"
+  }
+}

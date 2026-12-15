@@ -42,6 +42,10 @@ jobs:
       # to JUNIT_DIR. Keep it relative: make's sh breaks on Windows backslashes.
       NEXTEST_PROFILE: ci
       JUNIT_DIR: test-results
+      # macos-latest is macOS 26, which has no corecrypto FIPS certificate yet;
+      # the corecrypto provider tests assert fips() == true. Remove when the
+      # certificate is issued and 26 is in SUPPORTED_OE_MACOS_MAJOR (#5676).
+      CF_GEARS_FIPS_OE_OVERRIDE: ${{ startsWith(inputs.os, 'macos') && '1' || '' }}
     steps:
       - name: Free disk space
         if: runner.os == 'Linux' && runner.environment == 'github-hosted'
@@ -89,7 +93,7 @@ jobs:
 
       - name: Install protoc
         if: runner.environment == 'github-hosted'
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: protoc@3.34.1
 
@@ -106,7 +110,7 @@ jobs:
 
       - name: Install nextest
         if: runner.environment == 'github-hosted'
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: nextest
 

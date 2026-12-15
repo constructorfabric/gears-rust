@@ -4,7 +4,7 @@ mod entry_support;
 use entry_support::policy_support;
 use entry_support::{Fixture, KINDS, Kind, Script, Target};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 use uuid::Uuid;
 async fn setup(mode: usize) -> (Fixture, Arc<Script>, String, Value) {
     let script = Arc::new(Script::default());
@@ -19,7 +19,7 @@ async fn setup(mode: usize) -> (Fixture, Arc<Script>, String, Value) {
         // D-427: an entry is created in a model; `per_unit` is one every charge kind allows.
         if mode == 11 {
             json!({"sku_id":Uuid::new_v4(),"period":"month","model":"per_unit"})
-        } else if mode == 21 {
+        } else if matches!(mode, 21 | 23) {
             json!({"sku_id":Uuid::new_v4(),"model":"per_unit"})
         } else {
             json!({"usage_rating_policy":policy_support::input(),"sku_id":Uuid::new_v4(),"model":"per_unit"})
@@ -798,6 +798,74 @@ async fn tx_b_judges_the_model_again_against_the_type_the_reservation_froze() {
         refused,
         "the key replays the refusal"
     );
+}
+
+/// D-565: a `per_unit` entry of a recurring or one-time SKU counts the SKU's unit. Without one the
+/// create is 400 `MODEL_NEEDS_SKU_UNIT` on `model`, before anything is claimed or reserved. `flat`
+/// on the same SKU is created, and so is `per_unit` once the SKU has a unit.
+#[tokio::test]
+async fn a_per_unit_entry_needs_the_unit_of_a_recurring_or_one_time_sku() {
+    for mode in [11, 23] {
+        let (f, script, path, input) = setup(mode).await;
+        script.unitless.store(true, Ordering::SeqCst);
+        let refused = f
+            .call("POST", &path, input.clone(), None, Some("one"))
+            .await;
+        assert_eq!(refused.0, 400, "{mode}: {refused:?}");
+        let violation = &refused.1["context"]["field_violations"][0];
+        assert_eq!(violation["reason"], "MODEL_NEEDS_SKU_UNIT", "{refused:?}");
+        assert_eq!(violation["field"], "model", "{refused:?}");
+        assert!(
+            violation["description"]
+                .as_str()
+                .unwrap()
+                .contains("give the SKU a unit first"),
+            "the author reads what to do: {refused:?}"
+        );
+        assert_eq!(Script::count(&script.reserve_calls), 0, "{mode}");
+        let (_, listed, _) = f.call("GET", &path, json!({}), None, None).await;
+        assert_eq!(listed["items"], json!([]), "{mode}: no entry was written");
+
+        // Flat counts nothing, so the SKU needs no unit. Nothing was claimed: the key is free.
+        let mut flat = input.clone();
+        flat["model"] = json!("flat");
+        let created = f.call("POST", &path, flat, None, Some("one")).await;
+        assert_eq!(created.0, 201, "{mode}: {created:?}");
+
+        // The SKU has its unit now: the refused request is created.
+        script.unitless.store(false, Ordering::SeqCst);
+        let created = f.call("POST", &path, input, None, Some("two")).await;
+        assert_eq!(created.0, 201, "{mode}: {created:?}");
+        assert_eq!(created.1["model"], "per_unit", "{mode}: {created:?}");
+        assert_eq!(created.1["reference_state"], "confirmed", "{created:?}");
+    }
+}
+
+/// D-565 with D-401: Tx B judges the unit again. The SKU had one at the door and has none at the
+/// re-read after the reserve: the create is refused 400 `MODEL_NEEDS_SKU_UNIT` as a receipt, its
+/// reservation is released, no entry is written, and the key replays the refusal.
+#[tokio::test]
+async fn tx_b_refuses_a_per_unit_entry_whose_sku_lost_its_unit() {
+    for mode in [11, 23] {
+        let (f, script, path, input) = setup(mode).await;
+        script.unit_lost_on_reserve.store(true, Ordering::SeqCst);
+        let refused = f
+            .call("POST", &path, input.clone(), None, Some("one"))
+            .await;
+        assert_eq!(refused.0, 400, "{mode}: {refused:?}");
+        let violation = &refused.1["context"]["field_violations"][0];
+        assert_eq!(violation["reason"], "MODEL_NEEDS_SKU_UNIT", "{refused:?}");
+        assert_eq!(violation["field"], "model", "{refused:?}");
+        assert_eq!(Script::count(&script.reserve_calls), 1, "the reserve ran");
+        assert_eq!(Script::count(&script.releases), 1, "and was released");
+        let (_, listed, _) = f.call("GET", &path, json!({}), None, None).await;
+        assert_eq!(listed["items"], json!([]), "no entry was written");
+        assert_eq!(
+            f.call("POST", &path, input, None, Some("one")).await,
+            refused,
+            "the key replays the refusal"
+        );
+    }
 }
 
 /// D-427: the model is part of the key. The same SKU, charge kind and period with two models are

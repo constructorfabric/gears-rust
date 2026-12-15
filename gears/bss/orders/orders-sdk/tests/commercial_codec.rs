@@ -15,7 +15,7 @@ use bss_orders_sdk::{
     models::OrderVersion,
 };
 use bss_pricing_sdk::{
-    acceptance::{AcceptanceReceipt, Term},
+    acceptance::{AcceptanceReceipt, AcceptedPlanLabel, Term},
     digest,
     read::{BindingSelection, PriceState, ResolvedBindings, ResolvedCell},
     terms::BillingCycle,
@@ -742,4 +742,55 @@ fn the_frozen_query_and_the_recorded_receipt_round_trip_in_the_pin_spelling() {
     let mut missing = recorded;
     missing.as_object_mut().unwrap().remove("hold_until");
     assert_eq!(decode_acceptance_receipt(&missing), Err(DATA));
+}
+
+/// D-564: the plan label is frozen with the receipt and is outside every digest. It travels in the
+/// recorded receipt and in the pin, and it changes nothing else. A receipt issued without one is
+/// the golden document, which has no such member.
+#[test]
+fn a_plan_label_travels_with_the_receipt_and_an_old_receipt_stays_without_one() {
+    let receipt = golden().receipt().clone();
+    assert_eq!(receipt.plan_label, None);
+    let unlabelled = encode_acceptance_receipt(&receipt).unwrap();
+    assert!(unlabelled.get("plan_label").is_none(), "{unlabelled}");
+
+    let mut labelled = receipt;
+    labelled.plan_label = Some(AcceptedPlanLabel {
+        code: "protected-vm".into(),
+        name: "Protected VM".into(),
+        revision_no: 3,
+    });
+    let recorded = encode_acceptance_receipt(&labelled).unwrap();
+    let label = json!({"code": "protected-vm", "name": "Protected VM", "revision_no": "3"});
+    let mut expected = unlabelled;
+    expected["plan_label"] = label;
+    assert_eq!(recorded, expected);
+    assert_eq!(decode_acceptance_receipt(&recorded).unwrap(), labelled);
+
+    let pin = new_pin(labelled.clone()).unwrap();
+    let document = serde_json::to_value(&pin).unwrap();
+    assert_eq!(document["receipt"], recorded);
+    assert_eq!(decode_value(&document).unwrap().receipt(), &labelled);
+}
+
+/// A label that is present is read strictly: a null, a missing or an unknown member and a
+/// revision number in another spelling are each a malformed receipt, never a missing label.
+#[test]
+fn a_malformed_plan_label_is_refused_and_never_dropped() {
+    let recorded = encode_acceptance_receipt(golden().receipt()).unwrap();
+    for label in [
+        json!(null),
+        json!("Protected VM"),
+        json!({"code": "c", "name": "n"}),
+        json!({"code": "c", "name": "n", "revision_no": "3", "locale": "en"}),
+        json!({"code": "c", "name": "n", "revision_no": 3}),
+        json!({"code": "c", "name": "n", "revision_no": "03"}),
+        json!({"code": "c", "name": "n", "revision_no": "+3"}),
+        json!({"code": "c", "name": "n", "revision_no": "three"}),
+        json!({"code": "c", "name": "n", "revision_no": "2147483648"}),
+    ] {
+        let mut changed = recorded.clone();
+        changed["plan_label"] = label.clone();
+        assert_eq!(decode_acceptance_receipt(&changed), Err(DATA), "{label}");
+    }
 }

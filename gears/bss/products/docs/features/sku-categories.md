@@ -124,7 +124,7 @@ approve or settings permission and tenant scope; holding multiple grants never b
 2. [ ] - `p1` - Resolve using the retained UsageTypeCatalog port: registered catalog, usage-collector adapter, then configured local-development catalog or unconfigured mode, preserving provenance - `inst-sku-meter-port`
 3. [ ] - `p1` - On draft save, check a changed ref when a catalog is configured; definitive unresolved is 400 USAGE_TYPE_UNRESOLVED, while a catalog non-answer does not block the save - `inst-sku-meter-draft`
 4. [ ] - `p1` - At submit and apply, revalidate the proposed usage content and fail closed on unresolved refs; an unreachable configured catalog is 503, not acceptance; a catalog that refuses the caller is 403 USAGE_TYPE_FORBIDDEN (P-D-207) - `inst-sku-meter-publish`
-5. [ ] - `p1` - Refuse usage metering on non-usage types; a bundle with metering yields BUNDLE_HAS_NO_METER - `inst-sku-meter-type`
+5. [ ] - `p1` - Refuse usage metering on a bundle: BUNDLE_HAS_NO_METER. A recurring or one-time SKU may have a unit of its own, which every read serves; once published, a change that renames or removes it is SKU_UNIT_IMMUTABLE on `unit`, 400 at submit and 409 at apply, and a published SKU without one takes it through a change (P-D-286) - `inst-sku-meter-type`
 
 ### bundle-unpriced
 
@@ -189,6 +189,8 @@ A draft is never priced and cannot have a reservation, so its type changes freel
 Verified at `4c5577f1cb08d072e79880599a3ae1db8ed8d1e0`; implementation marker in `products/src/api/rest/governance.rs`.
 
 Usage publication requires usage_type_ref and unit and resolves through the retained UsageTypeCatalog port at submit and apply. Draft save checks a changed ref when configured: definitive unresolved is 400 USAGE_TYPE_UNRESOLVED, while a catalog non-answer does not block saving; submit/apply fail closed, with an unreachable configured catalog returning 503 and a catalog that refuses the caller (it is read as the caller) returning 403 USAGE_TYPE_FORBIDDEN (P-D-207). Resolution order/provenance and resolvability-only semantics remain as P-D-184 and DESIGN §3.5 specify (spec §4, §6, §15). A draft may still change its ref. A published usage SKU keeps its ref and its unit (P-D-258): a change of either, a clear of either, or a type change away from usage is 400 METERING_IMMUTABLE at the change door, before any catalog is asked, and 409 at apply, except a raw meter moving onto the identity wrapper of that meter in the same unit (P-D-251). A usage SKU names a derived usage type (P-D-259). A raw ref is 400 DERIVED_USAGE_TYPE_REQUIRED before any catalog is asked. The unit is the derived type's output unit: a write does not store it, and a read serves it.
+
+A recurring or one-time SKU may name the unit it counts, and every read serves it, the head and its versions alike (P-D-286). A blank unit is stored as none. A published SKU without a unit takes one through the change door; a change that renames or removes a published unit is 400 SKU_UNIT_IMMUTABLE on `unit` at the change door and 409 at apply. A type change between recurring and one-time keeps the unit, and one to a bundle or to a usage SKU drops it. A SKU that still names a derived usage type is 400 DERIVED_UNIT_MISMATCH when it names a unit.
 
 ### Bundle identity is unpriced
 

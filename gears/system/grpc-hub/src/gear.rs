@@ -154,6 +154,7 @@ pub(crate) enum ListenConfig {
     /// Listen on a Unix domain socket at this path.
     #[cfg(unix)]
     Uds(PathBuf),
+    /// Listen on a Windows named pipe with this name.
     #[cfg(windows)]
     NamedPipe(String),
 }

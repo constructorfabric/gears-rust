@@ -21,8 +21,8 @@ use event_broker_sdk::api::{
 use event_broker_sdk::gts::EventV1;
 use event_broker_sdk::ids::{ConsumerGroupId, ProducerId, SubscriptionId};
 use event_broker_sdk::models::{
-    ConsumerGroup, ConsumerGroupQuery, CreateConsumerGroupRequest, EventType, Page, PartitionRange,
-    ResetScope, Subscription, Topic, TopicSegment,
+    ConsumerGroup, ConsumerGroupQuery, CreateConsumerGroupRequest, EventType, EventTypeQuery, Page,
+    PartitionRange, ResetScope, Subscription, Topic, TopicQuery, TopicSegment,
 };
 use gts::GtsSchema as _;
 use toolkit_security::SecurityContext;
@@ -183,7 +183,11 @@ impl EventBrokerApi for FakeBroker {
     ) -> Result<Vec<SeekResult>, EventBrokerError> {
         unimplemented!("{NOT_USED}")
     }
-    async fn list_topics(&self, _ctx: &SecurityContext) -> Result<Vec<Topic>, EventBrokerError> {
+    async fn list_topics(
+        &self,
+        _ctx: &SecurityContext,
+        _: TopicQuery,
+    ) -> Result<Page<Topic>, EventBrokerError> {
         unimplemented!("{NOT_USED}")
     }
     async fn list_topic_segments(
@@ -198,14 +202,8 @@ impl EventBrokerApi for FakeBroker {
     async fn list_event_types(
         &self,
         _ctx: &SecurityContext,
-    ) -> Result<Vec<EventType>, EventBrokerError> {
-        unimplemented!("{NOT_USED}")
-    }
-    async fn get_event_type(
-        &self,
-        _ctx: &SecurityContext,
-        _id: &str,
-    ) -> Result<EventType, EventBrokerError> {
+        _: EventTypeQuery,
+    ) -> Result<Page<EventType>, EventBrokerError> {
         unimplemented!("{NOT_USED}")
     }
 }

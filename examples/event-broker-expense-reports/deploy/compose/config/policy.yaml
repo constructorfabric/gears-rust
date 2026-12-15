@@ -1,0 +1,60 @@
+# The policy process's whole configuration: the example's AuthZ plane,
+# authz-resolver with the example's policy plugin (expense-pdp), run out of
+# process by `expense-pdp-oop`.
+#
+# It serves `/authz-resolver/v1/evaluate` on the platform plane only: a caller
+# needs the platform credential, and no user token is accepted there.
+# The broker and the reports service call it with that credential.
+#
+# The platform secret is not in this file: it arrives as
+# APP__OOP_HTTP__INTERNAL_AUTH__SECRET, the `APP__` environment layer's name for
+# `oop_http.internal_auth.secret`.
+
+# The process's HTTP listener and how it registers in the Directory
+# (libs/toolkit/src/bootstrap/config/mod.rs, `OopHttpConfig`).
+oop_http:
+  listen_addr: "0.0.0.0:8082"                       # config/mod.rs:156
+  advertise_uri: "http://policy:8082"               # config/mod.rs:175
+  # The platform credential: it validates the credential a caller presents and
+  # is sent on the process's own calls (config/mod.rs:197). `peer_name` is the
+  # label given to an accepted caller
+  # (libs/toolkit-security/src/internal_auth_config.rs:90-102).
+  internal_auth:
+    provider: shared_secret
+    peer_name: platform
+
+gears:
+  authz-resolver:
+    # A static endpoint for the registry it lists plugin instances from: it
+    # consumes `types-registry` (gears/system/authz-resolver/authz-resolver/src/gear.rs:33),
+    # and this key names the endpoint (libs/toolkit/src/clients_config.rs:36-38, :48-51).
+    # A static endpoint bypasses the Directory
+    # (libs/toolkit/src/runtime/host_runtime.rs:890-904): every holder of the
+    # platform secret may register any gear name
+    # (gears/system/service-discovery/src/domain/authz.rs:74-76, :94-98), so this
+    # process never asks the Directory where `types-registry` is. A refused
+    # platform credential then stops start-up at once
+    # (gears/system/types-registry/types-registry-sdk/src/reconciliation/mod.rs:496-505,
+    # libs/toolkit/src/runtime/host_runtime.rs:121-131), where a Directory lookup
+    # would keep retrying.
+    clients:
+      consumes:
+        types-registry:
+          endpoint: "http://flight-control:8087"
+    # Picks the plugin instance of this vendor; the default is
+    # `constructorfabric` (gears/system/authz-resolver/authz-resolver/src/config.rs:14-20).
+    config:
+      vendor: expense-reports
+
+  # The example's policy (examples/event-broker-expense-reports/platform/expense-pdp/src/config.rs:9-15).
+  expense-pdp:
+    # The same static endpoint for this gear's own registry calls, the
+    # publication of its plugin instance before the gear starts
+    # (libs/toolkit/src/clients_config.rs:48-51), for the same reason.
+    clients:
+      consumes:
+        types-registry:
+          endpoint: "http://flight-control:8087"
+    config:
+      vendor: expense-reports
+      priority: 100

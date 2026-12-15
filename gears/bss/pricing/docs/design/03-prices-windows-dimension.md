@@ -154,7 +154,7 @@ The sole definitions live in [features/prices-windows-dimension.md](../features/
 
 ## 9. Acceptance Criteria
 
-1. PRD AC #4 / `cpt-cf-bss-pricing-dod-price-models`: Given usage and recurring entries, when prices in their entries' models are drafted then they persist; a usage entry created flat (MODEL_KIND_CHARGEKIND_MISMATCH), a price whose shape does not match its entry's model (PRICE_MISSING), negative prices and approved-money PATCH fail (D-427).
+1. PRD AC #4 / `cpt-cf-bss-pricing-dod-price-models`: Given usage and recurring entries, when prices in their entries' models are drafted then they persist; a usage entry created flat (MODEL_KIND_CHARGEKIND_MISMATCH), a recurring entry created per_unit on a SKU without a unit (MODEL_NEEDS_SKU_UNIT, D-565), a price whose shape does not match its entry's model (PRICE_MISSING), negative prices and approved-money PATCH fail (D-427).
 2. PRD AC #4 / `cpt-cf-bss-pricing-dod-tier-bands-half-open`: Given a boundary of 1000, when quantity equals 1000 then volume selects the next band; 999 remains in the prior band.
 3. PRD AC #5 / `cpt-cf-bss-pricing-dod-chain-windows`: Given default and EU prices, when EU gains a successor then default stays unchanged; duplicate approved start, overlap and past start fail.
 4. PRD AC #5 / `cpt-cf-bss-pricing-dod-dimension-fallback`: Given a closed EU tail and an open default, when its end date arrives then default applies; if both are absent selection reports uncovered.

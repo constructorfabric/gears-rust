@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-cluster-sdk"
-version = "0.3.9"
+version = "0.3.10"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -52,6 +52,8 @@ grpc-client = [
     "dep:async-stream",
     "dep:futures-util",
     "dep:tonic-prost-build",
+    "dep:http-body",
+    "dep:bytes",
 ]
 
 [dependencies]
@@ -118,6 +120,10 @@ prost = { workspace = true, optional = true }
 # Named directly by the generated streaming client bodies.
 async-stream = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
+# The resolving channel wraps each response body so a transport failure while it
+# streams drops the cached cluster address (`InvalidatingBody`).
+http-body = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
 
 [build-dependencies]
 # Optional so a default-feature build runs no protoc and needs none installed.
