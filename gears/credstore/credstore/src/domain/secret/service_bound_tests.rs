@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::domain::error::DomainError;
 use crate::domain::ports::audit::{AuditOperation, AuditOutcome};
-use crate::domain::ports::metrics::ReadOutcome;
+use crate::domain::ports::metrics::{ReadOutcome, ReadRetryOutcome};
 use crate::domain::ports::plugin::PluginSelector;
 use crate::domain::secret::etag::weak_etag;
 use crate::domain::secret::marker::record_marker;
@@ -534,6 +534,29 @@ async fn exactly_ignores_a_suppressing_row_of_a_descendant() {
         bytes(&served(w.exactly(w.partner).await.expect("read"))),
         b"partner-value"
     );
+}
+
+#[tokio::test]
+async fn exactly_re_reads_the_row_of_the_bound_tenant_when_its_version_is_gone() {
+    let w = world();
+    w.row(w.tenant, SharingMode::Tenant, Some("override"));
+    let partner = w.row(w.partner, SharingMode::Shared, Some("old"));
+
+    // A concurrent replacement of the partner's value lands right after the
+    // first resolution: the pointer moves to a new version and the old one
+    // is destroyed, so the first store read misses and the row is re-read.
+    let new_version = w.plugin.seed(&partner.store_key(), b"new");
+    w.repo.switch_after_next_resolve(partner.id, new_version);
+    w.plugin.drop_version(
+        &partner.store_key(),
+        partner.value_version.as_ref().expect("a value row"),
+    );
+
+    // The re-read leaves out the caller's override below the bound, as the
+    // first resolution did, and finds the partner's row again.
+    let secret = served(w.exactly(w.partner).await.expect("read"));
+    assert_eq!(bytes(&secret), b"new");
+    assert_eq!(w.metrics.read_retries(), vec![ReadRetryOutcome::Recovered]);
 }
 
 #[tokio::test]

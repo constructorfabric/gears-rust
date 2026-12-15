@@ -591,7 +591,7 @@ impl Service {
         let job_count = jobs.len();
         let mut reads = stream::iter(jobs.into_iter().enumerate().map(|(index, job)| async move {
             let outcome = match self
-                .read_value_for_row(plugin, ctx, req, subject, &job.key, chain, &job.winner)
+                .read_value_for_row(plugin, ctx, req, subject, &job.key, chain, 0, &job.winner)
                 .await
             {
                 // The record was deleted or replaced by another one between

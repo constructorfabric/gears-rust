@@ -508,14 +508,17 @@ impl Service {
         // `Exactly`: the rows of tenants below the bound tenant take no part
         // in the resolution, the caller's own rows there included (a caller
         // below the bound then holds no own row and gets a weak validator).
-        if let Some(BoundedRead {
-            bound: OwnerBound::Exactly(t),
-            ..
-        }) = bounded
-        {
-            let bound_pos = Self::chain_pos(&chain, t.0);
-            candidates.retain(|c| Self::chain_pos(&chain, c.tenant_id.0) >= bound_pos);
-        }
+        // `serve_from` is where the part of the chain that takes part
+        // starts; the re-read of the retry protocol resolves over the same
+        // part.
+        let serve_from = match bounded {
+            Some(BoundedRead {
+                bound: OwnerBound::Exactly(t),
+                ..
+            }) => Self::chain_pos(&chain, t.0),
+            _ => 0,
+        };
+        candidates.retain(|c| Self::chain_pos(&chain, c.tenant_id.0) >= serve_from);
 
         // Choose the decisive row unclamped, then the record the caller sees
         // (own row, else the decisive one) - shared with the collection read.
@@ -631,6 +634,7 @@ impl Service {
                         subject,
                         key,
                         &chain,
+                        serve_from,
                         &credential.secret_type,
                         row,
                     )
@@ -698,6 +702,7 @@ impl Service {
     /// failure. A miss (a re-read, after the store reported the version
     /// gone, that finds the row gone or a row other than the decisive one the
     /// caller authorized - 404) discloses nothing and is not audited.
+    /// `serve_from` is passed on to [`Self::read_value_for_row`].
     #[allow(
         clippy::too_many_arguments,
         reason = "the identity and chain of the re-read, the audit type and the decisive row"
@@ -709,6 +714,7 @@ impl Service {
         subject: OwnerId,
         key: &SecretRef,
         chain: &[Uuid],
+        serve_from: usize,
         secret_type: &str,
         row: &SecretRow,
     ) -> Result<Option<SecretValue>, DomainError> {
@@ -723,7 +729,7 @@ impl Service {
             }
             if row.value_version.is_some() {
                 let plugin = self.plugins.resolve().await?;
-                self.read_value_for_row(&plugin, ctx, req, subject, key, chain, row)
+                self.read_value_for_row(&plugin, ctx, req, subject, key, chain, serve_from, row)
                     .await
             } else {
                 // A value-less (declared/suppressed) row: nothing to read,
@@ -890,6 +896,10 @@ impl Service {
     /// Returns `Ok(None)` (with the corresponding metric already recorded) on
     /// a legitimate miss: the retry finds the reference gone or switched to a
     /// value-less generation.
+    ///
+    /// `serve_from` is the position on `chain` where the part of the chain
+    /// whose rows took part in the resolution starts: `0`, except for an
+    /// [`OwnerBound::Exactly`] read, where it is the bound tenant's.
     #[allow(
         clippy::too_many_arguments,
         reason = "carries every field the retry protocol needs: identity, the chain and the row \
@@ -903,6 +913,7 @@ impl Service {
         subject: OwnerId,
         key: &SecretRef,
         chain: &[Uuid],
+        serve_from: usize,
         row: &SecretRow,
     ) -> Result<Option<SecretValue>, DomainError> {
         if row.value_version.is_none() {
@@ -918,7 +929,7 @@ impl Service {
         self.metrics.walkup_depth(depth as u64);
 
         let Some((value, served_row)) = self
-            .fetch_with_retry(plugin, ctx, req, subject, key, chain, row)
+            .fetch_with_retry(plugin, ctx, req, subject, key, chain, serve_from, row)
             .await?
         else {
             self.metrics.read_outcome(ReadOutcome::Miss);
@@ -952,14 +963,23 @@ impl Service {
     /// (suppressed/removed concurrently) is a legitimate miss instead -
     /// `Ok(None)`.
     ///
-    /// The re-read re-runs the *same* `resolve_for_get` call (same requesting
-    /// tenant/subject/key/chain) rather than looking up the row by id. If it
-    /// comes back with a **different** row (a different generation entirely -
-    /// the original was deleted and a different secret now resolves), this
-    /// fails closed as `NotFound` instead of serving a value the type/PDP
-    /// check above never authorized. Since a row's type is immutable for its
+    /// The re-read re-runs the *same* resolution (same requesting
+    /// tenant/subject/key, over the same part of the chain) through
+    /// `resolve_for_get` rather than looking up the row by id. If it comes
+    /// back with a **different** row (a different generation entirely - the
+    /// original was deleted and a different secret now resolves), this fails
+    /// closed as `NotFound` instead of serving a value the type/PDP check
+    /// above never authorized. Since a row's type is immutable for its
     /// lifetime, a matching id means the caller's earlier type resolution and
     /// PDP scope still apply to the re-read.
+    ///
+    /// The part of the chain is `chain[serve_from..]`. For an
+    /// [`OwnerBound::Exactly`] read it starts at the bound tenant, so the
+    /// rows of the tenants below it (a descendant's override) take no part
+    /// in the re-read either and cannot turn a rotation into a miss. The
+    /// requesting tenant's `private` and `tenant` rows are visible only at
+    /// its own position on the chain: a bound above it leaves them out of
+    /// the part, the same rows the first resolution dropped.
     #[allow(
         clippy::too_many_arguments,
         reason = "carries the full resolve_for_get key plus the row being retried"
@@ -972,6 +992,7 @@ impl Service {
         subject: OwnerId,
         key: &SecretRef,
         chain: &[Uuid],
+        serve_from: usize,
         row: &SecretRow,
     ) -> Result<Option<(SecretValue, SecretRow)>, DomainError> {
         let Some(version) = row.value_version.as_ref() else {
@@ -984,7 +1005,11 @@ impl Service {
             Ok(Some(v)) => Ok(Some((v, row.clone()))),
             Err(e) => Err(e),
             Ok(None) => {
-                let fresh = self.repo.resolve_for_get(req, subject, key, chain).await?;
+                let serving = chain.get(serve_from..).unwrap_or_default();
+                let fresh = self
+                    .repo
+                    .resolve_for_get(req, subject, key, serving)
+                    .await?;
                 let Some(fresh) = fresh else {
                     // The reference itself is gone (deleted, not merely
                     // rotated) - a genuine miss.
