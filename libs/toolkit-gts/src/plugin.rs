@@ -76,7 +76,10 @@ impl<P: gts::GtsSchema + gts::GtsSerialize + Default> PluginV1<P> {
     ///         _inputs: &GtsPublicationInputs<'_>,
     ///     ) -> anyhow::Result<Vec<(GtsId, serde_json::Value)>> {
     ///         let (id, document) = PluginV1::<MyPluginSpecV1>::build_registration(
-    ///             "<vendor>.<package>.<plugin_name>.v1",   // instance segment
+    ///             // Instance segment: four name tokens (vendor, package,
+    ///             // namespace, type) plus the version — `gts-id` rejects a
+    ///             // segment with fewer ("Too few tokens, min 5").
+    ///             "<vendor>.<package>.<plugin_name>.plugin.v1",
     ///             "<vendor>",                               // vendor
     ///             0,                                        // priority
     ///         )?;
