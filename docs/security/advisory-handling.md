@@ -81,11 +81,17 @@ permission on the advisory can merge ([GitHub docs][gh-fork-merge]).
    is such a push — without a further check it publishes an affected crate's
    unfixed version, and creates its GitHub Release, while the advisory is
    still private. Checklist 9 closes this: before merging, every affected
-   crate's manifest version must already be on crates.io. When one is not,
+   crate that release-plz can publish must have its manifest version already
+   on crates.io — crates with `publish = false` are skipped by release-plz
+   completely, so the merge push cannot publish them
+   ([RELEASING.md](../RELEASING.md#what-gets-published)). When one is not,
    publish it first — re-running the release workflow publishes whatever the
    target branch carries
    ([RELEASING.md](../RELEASING.md#emergency--manual-release)) — and merge
-   only after checklist 9 passes.
+   only after checklist 9 passes. The check reads the state of `main` the
+   merge will publish: when an affected crate's manifest version on `main`
+   changed after the report was posted — a Release PR merging is one way —
+   checklist 9 runs again before the merge.
 
 7. **Publish the advisory.** The merge makes the fix public, so publication
    follows promptly and does not wait for public CI (step 8). The fixed
@@ -129,7 +135,7 @@ is a touched crate and `<test>` is the regression test.
 | 6 | Architecture lints | `make dylint` | the "Run architecture lints" step in [ci.yml](../../.github/workflows/ci.yml#L1621); part of the standard CI target set in [gears.mk](../../.gears-dna/gears.mk#L76) |
 | 7 | Change to a shared crate — anything under `libs/` or any crate other workspace crates depend on | `make GEAR= GEAR_TEST_ARGS= test` — the workspace run (`cargo nextest run --workspace`) | the `test` target in [gears.mk](../../.gears-dna/gears.mk#L846). Rows 1-2 scope to `-p <crate>`, which builds the crate and its dependencies but no reverse dependent, and the fork runs no CI. `GEAR` and `GEAR_TEST_ARGS` are `?=` defaults ([gears.mk](../../.gears-dna/gears.mk#L91-L92)), so the empty command-line assignments are what keep the run workspace-wide |
 | 8 | Fix branch changes no crate version | `git diff origin/main...HEAD -- '*Cargo.toml'` shows no `version` change | the release flow in [RELEASING.md](../RELEASING.md#releasing-automated): `release-plz release` publishes every manifest version not yet on crates.io on every push to `main` |
-| 9 | Affected crates' manifest versions are already on crates.io | `cargo info <crate>@<version>` for each affected crate — a version absent from crates.io fails with `could not find` | the release flow in [RELEASING.md](../RELEASING.md#how-the-flow-works): a failed publish leaves a manifest version on `main` for a later push to publish — the merge is that push (step 6) |
+| 9 | Affected publishable crates' manifest versions are already on crates.io | `cargo info <crate>@<version> --registry crates-io` for each affected crate without `publish = false` — a version absent from crates.io fails with `could not find`; a bare `cargo info` inside the fork workspace prints the local manifest for a matching member instead of querying, so the flag is load-bearing | the release flow in [RELEASING.md](../RELEASING.md#how-the-flow-works): a failed publish leaves a manifest version on `main` for a later push to publish — the merge is that push (step 6). Crates with `publish = false` are never published ([RELEASING.md](../RELEASING.md#what-gets-published)) |
 
 For a change confined to one gear, `make GEAR=<gear> gear-ci` runs the fmt,
 clippy and test lanes scoped to that gear and its reverse dependencies — the
@@ -151,7 +157,10 @@ The merge decision is: **the maintainer reviewer's approval + the posted
 verification report, with every applicable check in it passing**. The advisory
 admin performs the merge once both are in place. A report that records a
 failed check is not a pass: the check is corrected and a fresh report posted
-before the merge.
+before the merge. The report speaks for the `main` it ran against: when an
+affected crate's manifest version on `main` changed after it was posted — a
+Release PR merging, for one — checklist 9 runs again before the merge
+(step 6).
 
 This is deliberately a human gate. GitHub does not run status checks for the
 fork's pull requests and does not enforce branch protection rules on the
