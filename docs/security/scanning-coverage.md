@@ -32,7 +32,7 @@ this revision; a change to any of these files is itself a `ci`-filter change and
 
 | Scanner | What it examines | Trigger | Path filter |
 |---|---|---|---|
-| [CodeQL](https://codeql.github.com/) ([codeql.yml](../../.github/workflows/codeql.yml#L9-L15)) | Rust (non-test sources), Python, GitHub Actions workflows | PRs to `main` (opened / synchronize / reopened / ready for review), daily schedule, manual | Draft PRs are not scanned ([codeql.yml:60](../../.github/workflows/codeql.yml#L60)); a full Rust analysis runs when a non-test `.rs` file changes, when this workflow file itself changes, or when the changed-file list is unavailable — the selection fails closed to a full scan ([codeql.yml:75-92](../../.github/workflows/codeql.yml#L75-L92)); otherwise a stub Rust analysis keeps the configuration uploaded. Rust analysis excludes tests, benches, examples and fuzz targets ([codeql.yml:143-152](../../.github/workflows/codeql.yml#L143-L152)) |
+| [CodeQL](https://codeql.github.com/) ([codeql.yml](../../.github/workflows/codeql.yml#L9-L15)) | Rust (non-test sources), Python, GitHub Actions workflows | PRs to `main` (opened / synchronize / reopened / ready for review), daily schedule, manual | Draft PRs are not scanned ([codeql.yml:60](../../.github/workflows/codeql.yml#L60)); scheduled and manual runs always select the full analysis ([codeql.yml:59](../../.github/workflows/codeql.yml#L59)); on a pull request, a full Rust analysis runs when a non-test `.rs` file changes, when this workflow file itself changes, or when the changed-file list is unavailable — the selection fails closed to a full scan ([codeql.yml:75-92](../../.github/workflows/codeql.yml#L75-L92)); a PR changing only Python or `.github` files runs those legs with a stub Rust analysis (a one-line crate) that keeps the Rust configuration uploaded ([codeql.yml:88-89](../../.github/workflows/codeql.yml#L88-L89), [codeql.yml:114-133](../../.github/workflows/codeql.yml#L114-L133)); a PR with none of these changes is not scanned at all ([codeql.yml:90-91](../../.github/workflows/codeql.yml#L90-L91), [codeql.yml:96](../../.github/workflows/codeql.yml#L96)). Rust analysis excludes tests, benches, examples and fuzz targets ([codeql.yml:143-152](../../.github/workflows/codeql.yml#L143-L152)) |
 | [cargo-deny](https://embarkstudios.github.io/cargo-deny/) ([ci.yml:1327-1355](../../.github/workflows/ci.yml#L1327-L1355), `make deny` at [.gears-dna/gears.mk:750](../../.gears-dna/gears.mk#L750), [deny.toml](../../deny.toml)) | RustSec advisories, license allow-list, banned crates, source restrictions over the whole Cargo workspace | Every CI run (PR and push) | Runs when `**/Cargo.toml`, `Cargo.lock`, `deny.toml` or CI files change ([ci.yml:135-140](../../.github/workflows/ci.yml#L135-L140)); the whole CI workflow is skipped for markdown/docs-only changes ([ci.yml:4-16](../../.github/workflows/ci.yml#L4-L16)) |
 | FIPS dependency policy ([deny-fips.toml](../../deny-fips.toml), `make fips-policy` at [.gears-dna/gears.mk:760](../../.gears-dna/gears.mk#L760)) | Bans non-FIPS-validated crypto crates from the `--features fips` graph | `make fips-policy` / `make security` | A make target; no workflow file references it at this revision |
 | Clippy ([ci.yml:148-282](../../.github/workflows/ci.yml#L148-L282), `make clippy`; [Cargo.toml:240-255](../../Cargo.toml#L240-L255), [clippy.toml](../../clippy.toml)) | All Rust code: `unsafe_code = "forbid"`, 90+ deny-level rules including the `pedantic` group ([SECURITY.md §6](./SECURITY.md#6-compile-time-linting--clippy)), disallowed methods/types for the secure-query path | Every CI run | Rust or CI files ([ci.yml:151-156](../../.github/workflows/ci.yml#L151-L156)); workflow-level docs skip as above |
@@ -94,10 +94,11 @@ merged PR counted here and in Appendix A.
   workspace Code Coverage job); one red run (48408615109 — the push that carried the period's
   releases, below) also failed the FIPS verification (windows-latest) leg, which is the one red
   FIPS leg counted in the next bullet.
-- On the 21 CI runs: cargo-deny executed 11, skipped 10 (path filter); Clippy and the architecture
-  lints executed 21 of 21; FIPS verification executed 12 (11 fully green, 1 with one red leg),
-  skipped 9. [Appendix B](#appendix-b-per-push-results) lists every push, including the two
-  without a CI run.
+- Over the full population of 23 pushes (§6): cargo-deny executed 11, skipped 12 (10 job-level
+  path filters on the 21 CI runs, plus the two workflow-level skips); Clippy and the architecture
+  lints executed 21, skipped 2 (the two workflow-level skips); FIPS verification executed 12 (11
+  fully green, 1 with one red leg), skipped 11 (9 job-level, plus the two workflow-level skips).
+  [Appendix B](#appendix-b-per-push-results) lists every push, including the two without a CI run.
 - 23 release-workflow runs ([release-plz.yml](../../.github/workflows/release-plz.yml#L33-L43)) —
   one per push, green when there is nothing to publish (21 green; 2 cancelled). One run performed
   all of the period's
@@ -149,11 +150,23 @@ of them belonged to a merged head in this sample.
    `Security (cargo-deny on Ubuntu)`, `Clippy`, `Architecture Lints`, `FIPS verification`,
    ClusterFuzzLite) and as inline annotations — CodeQL's diff-aware alerts, and clippy/lint/compiler
    diagnostics annotated by [`tools/scripts/with_rust_annotations.sh`](../../tools/scripts/with_rust_annotations.sh).
-   A red security check is resolved in review before merge; the active
+   The merge gate is review, not the checks: the active
    [`Protect main` ruleset](https://github.com/constructorfabric/gears-rust/rules/23993432) requires
    a pull request and one approving review from the maintainer team for every file
    (observed 2026-12-15 via the public [rulesets API](https://api.github.com/repos/constructorfabric/gears-rust/rulesets);
-   it does not currently name required status checks).
+   it does not currently name required status checks), so a red security check is not mechanically
+   blocking — accepting or fixing it is the approving review's decision, and the ruleset does not
+   require that decision to be recorded. The period's sample: 21 of the 24 merged PRs had no red
+   security leg; three merged with a red security leg and an approving review, and the PR thread
+   records no resolution of it —
+   [#6391](https://github.com/constructorfabric/gears-rust/pull/6391) and
+   [#6423](https://github.com/constructorfabric/gears-rust/pull/6423) (the CodeQL `Analyze (rust)`
+   leg failed) and [#6446](https://github.com/constructorfabric/gears-rust/pull/6446) (the FIPS
+   verification `windows-latest` leg failed). In each case the same scanner's next run on the
+   integrated `main` was green: the daily CodeQL schedule's next runs after each merge
+   ([§3.3](#33-scheduled-and-nightly-scanners); 2026-12-09 on `7ff69df`, 2026-12-12 on `c24a612`),
+   and the third PR's merge-push CI run ([Appendix B](#appendix-b-per-push-results), `8260be7`,
+   FIPS 3/3). This document is the standing record of the three exceptions.
 2. **After merge.** The CI-hosted scanners — cargo-deny, Clippy, the architecture lints and the
    FIPS verification — run again on every push to `main`, with the same path filters as on pull
    requests ([ci.yml:4-16](../../.github/workflows/ci.yml#L4-L16)); a docs-only push skips the
@@ -246,7 +259,7 @@ gh api repos/constructorfabric/gears-rust/rulesets
 
 - Repository files (cited at line level throughout): [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml), [`codeql.yml`](../../.github/workflows/codeql.yml), [`clusterfuzzlite.yml`](../../.github/workflows/clusterfuzzlite.yml), [`clippy-nightly.yml`](../../.github/workflows/clippy-nightly.yml), [`shear-nightly.yml`](../../.github/workflows/shear-nightly.yml), [`nightly-status.yml`](../../.github/workflows/nightly-status.yml), [`scorecard.yml`](../../.github/workflows/scorecard.yml), [`release-plz.yml`](../../.github/workflows/release-plz.yml), [`publish-artifacts.yml`](../../.github/workflows/publish-artifacts.yml), [`.github/dependabot.yml`](../../.github/dependabot.yml), [`deny.toml`](../../deny.toml), [`deny-fips.toml`](../../deny-fips.toml), [`clippy.toml`](../../clippy.toml), [`dylint.toml`](../../dylint.toml), [`Cargo.toml`](../../Cargo.toml) (`[workspace.lints]`), the `deny`/`fips-policy` targets in [`.gears-dna/gears.mk`](../../.gears-dna/gears.mk) and the `dylint`/`lychee` targets in [`gears-rust.mk`](../../gears-rust.mk)
 - Repository documents: [`SECURITY.md`](../../SECURITY.md) (reporting route and response timeline) and [`docs/security/SECURITY.md`](./SECURITY.md) §6, §7, §9, §11
-- GitHub records: the [`Protect main` ruleset](https://github.com/constructorfabric/gears-rust/rules/23993432) and the [rulesets API](https://api.github.com/repos/constructorfabric/gears-rust/rulesets); the kept [Nightly status issue #5753](https://github.com/constructorfabric/gears-rust/issues/5753) and the unused-deps tracking issue [#5854](https://github.com/constructorfabric/gears-rust/issues/5854); the [Actions runs API](https://docs.github.com/en/rest/actions/workflow-runs) behind every §3 count and the [releases API](https://docs.github.com/en/rest/releases/releases) behind the §3.2 release counts; [code-scanning alerts on pull requests](https://docs.github.com/en/code-security/code-scanning/managing-code-scanning-alerts/about-code-scanning-alerts#about-alerts-in-pull-requests); [workflow-run approval for public forks](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/approving-workflow-runs-from-public-forks)
+- GitHub records: the [`Protect main` ruleset](https://github.com/constructorfabric/gears-rust/rules/23993432) and the [rulesets API](https://api.github.com/repos/constructorfabric/gears-rust/rulesets); the kept [Nightly status issue #5753](https://github.com/constructorfabric/gears-rust/issues/5753) and the unused-deps tracking issue [#5854](https://github.com/constructorfabric/gears-rust/issues/5854); the [Actions runs API](https://docs.github.com/en/rest/actions/workflow-runs) behind every §3 count and the §4.1 exception record, and the [releases API](https://docs.github.com/en/rest/releases/releases) behind the §3.2 release counts; [code-scanning alerts on pull requests](https://docs.github.com/en/code-security/code-scanning/managing-code-scanning-alerts/about-code-scanning-alerts#about-alerts-in-pull-requests); [workflow-run approval for public forks](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/approving-workflow-runs-from-public-forks)
 - Tool documentation: [CodeQL](https://codeql.github.com/), [cargo-deny](https://embarkstudios.github.io/cargo-deny/) over the [RustSec advisory DB](https://github.com/RustSec/advisory-db), [cargo-gears](https://github.com/constructorfabric/cargo-gears) architecture lints, [ClusterFuzzLite](https://google.github.io/clusterfuzzlite/), [OpenSSF Scorecard](https://scorecard.dev/), [Dependabot](https://docs.github.com/en/code-security/dependabot) ([malware alerts](https://docs.github.com/en/code-security/concepts/supply-chain-security/malware-alerts)), [SLSA](https://slsa.dev/), [SPDX](https://spdx.dev/), [Sigstore cosign](https://docs.sigstore.dev/)
 - Framework anchors: [OWASP SAMM V-ST-A](https://owaspsamm.org/model/verification/security-testing/stream-a/), NIST SSDF [PO.3.1](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-218.pdf#page=16) / [PW.7.2](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-218.pdf#page=23), NIST SP 800-53 [RA-05](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r5.pdf#page=269) / [SA-11(01)](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r5.pdf#page=304)
 
