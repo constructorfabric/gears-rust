@@ -35,6 +35,11 @@ tool cfs "pre-push: CFS artifacts"
 tool "perl JSON::PP" "pre-commit, pre-push: forbidden words"
 tool jq "pre-push: clippy only on changed packages; without it the whole workspace" optional
 
+# cargo-gears is there but dylint would fail on its driver build (old version, rust-clippy URL rewrite)
+if have cargo-gears && problem=$(gears_dylint_problem) && [ -n "$problem" ]; then
+    [ -n "$brief" ] || printf '%s\n' "$problem" | sed 's/^/  PROBLEM  /'
+    missing="$missing${missing:+, }cargo-gears setup"
+fi
 if [ -n "$path_added" ]; then
     say "  note     not on this shell's PATH, the hooks add: $path_added"
 fi

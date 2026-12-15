@@ -15,6 +15,9 @@ for d in "${CARGO_HOME:-$HOME/.cargo}/bin" /opt/homebrew/opt/rustup/bin /usr/loc
     path_added="$path_added${path_added:+ }$d"
 done
 failed=0
+# The cargo-gears version CI installs (.gears-dna/gears.mk); empty outside a gears-rust work tree.
+gears_min=$(sed -n 's/^CARGO_GEARS_VERSION[[:space:]]*?=[[:space:]]*\([0-9][0-9.]*\).*/\1/p' \
+    "$(git rev-parse --show-toplevel 2>/dev/null)/.gears-dna/gears.mk" 2>/dev/null | head -n 1)
 
 # have <tool>: succeeds if the tool works. clippy/rustfmt are probed by running them:
 # the rustup proxies exist on PATH even when the component is not installed.
@@ -63,7 +66,7 @@ install_hint() (
         cargo) echo "install rustup (https://rustup.rs), then open a new shell" ;;
         rustfmt | clippy) echo "rustup component add $tool" ;;
         cfs) echo "pipx install git+https://github.com/constructorfabric/studio.git" ;;
-        cargo-gears) echo "cargo install --locked cargo-gears" ;;
+        cargo-gears) echo "cargo install --locked cargo-gears${gears_min:+@$gears_min}" ;;
         lychee) case $os in macos) echo "brew install lychee" ;; *) echo "cargo install --locked lychee" ;; esac ;;
         jq) pkg jq jqlang.jq ;;
         "perl JSON::PP")
@@ -74,6 +77,39 @@ install_hint() (
             esac ;;
         *) echo "install $tool" ;;
     esac
+)
+
+# version_ge <a> <b>: succeeds if dotted version a >= b (numeric parts; a suffix like -rc1 is ignored).
+version_ge() (
+    a=$1; b=$2
+    while [ -n "$a$b" ]; do
+        x=${a%%.*}; y=${b%%.*}
+        if [ "$a" = "$x" ]; then a=""; else a=${a#*.}; fi
+        if [ "$b" = "$y" ]; then b=""; else b=${b#*.}; fi
+        x=${x%%[!0-9]*}; y=${y%%[!0-9]*}
+        [ "${x:-0}" -gt "${y:-0}" ] && exit 0
+        [ "${x:-0}" -lt "${y:-0}" ] && exit 1
+    done
+    exit 0
+)
+
+# gears_dylint_problem: prints, one per line with its fix, what makes dylint fail here though CI passes:
+# cargo-gears older than CARGO_GEARS_VERSION in .gears-dna/gears.mk (CI installs exactly that; cargo-gears
+# <= 0.0.9 bundles dylint <= 6.2, whose driver build checks out rust-clippy `master`, now renamed), or a git
+# URL rewrite of rust-clippy (the old workaround for that; dylint >= 6.3 checks out `main` and fails through
+# it). Prints nothing when all is well. The driver is built once per toolchain, so either may hide until
+# the lints bump their nightly.
+gears_dylint_problem() (
+    v=$(cargo gears --version 2>/dev/null | awk '{print $NF}')
+    if [ -n "$gears_min" ] && [ -n "$v" ] && ! version_ge "$v" "$gears_min"; then
+        echo "cargo-gears $v is older than $gears_min, the version CI runs; its dylint cannot build its driver -> cargo install --locked cargo-gears@$gears_min"
+    fi
+    # git < 2.26 has no --show-scope: then name no scope in the hint
+    { git config --show-scope --get-regexp '^url\..*\.insteadof$' 2>/dev/null ||
+        git config --get-regexp '^url\..*\.insteadof$' 2>/dev/null | sed 's/^/? /'; } |
+        awk '$3 ~ /^https:\/\/github\.com\/rust-lang\/rust-clippy/ {
+            s = ($1 == "?") ? "" : "--" $1 " "
+            printf "git config rewrites the rust-clippy URL (%s), an old dylint workaround that now breaks the driver build -> git config %s--unset '\''%s'\''\n", $2, s, $2 }'
 )
 
 # skipped <check>: succeeds if the user opted out of the check via GEARS_HOOKS_SKIP or git config

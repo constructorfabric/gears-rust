@@ -11,7 +11,7 @@ trap 'chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"' EXIT INT TERM
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 mkdir "$T/home"; HOME="$T/home"; export HOME
 export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1 STUB_LOG="$T/stub.log"
-unset CI GEARS_NO_HOOKS GEARS_HOOKS_SKIP FAIL_LYCHEE STUB_LYCHEE_DUMP FAIL_CLIPPY STUB_METADATA_FAIL STUB_DRAIN GEARS_HOOKS_BASE STUB_REAL_CARGO
+unset CI GEARS_NO_HOOKS GEARS_HOOKS_SKIP STUB_GEARS_VERSION FAIL_LYCHEE STUB_LYCHEE_DUMP FAIL_CLIPPY STUB_METADATA_FAIL STUB_DRAIN GEARS_HOOKS_BASE STUB_REAL_CARGO
 export STUB_METADATA="$T/metadata.json"
 git config --global user.name hooktests
 git config --global user.email hooktests@example.com
@@ -41,6 +41,7 @@ STUB
 cat > "$T/stubs/cargo" <<'STUB'
 #!/bin/sh
 if [ "$1 $2" = "clippy --version" ]; then [ -z "${FAIL_CLIPPY:-}" ]; exit; fi
+if [ "$1 $2" = "gears --version" ]; then echo "cargo-gears-gears ${STUB_GEARS_VERSION:-0.0.10}"; exit 0; fi
 [ -z "${STUB_DRAIN:-}" ] || cat > /dev/null
 if [ "$1" = metadata ]; then
     [ -z "${STUB_METADATA_FAIL:-}" ] || exit 101
@@ -70,10 +71,12 @@ have_rustfmt=""; rustfmt --version >/dev/null 2>&1 && have_rustfmt=1
 have_jq=""; PATH=$real_path command -v jq >/dev/null 2>&1 && have_jq=1
 real_cargo=$(PATH=$real_path command -v cargo 2>/dev/null) && (cd "$T" && "$real_cargo" --version) >/dev/null 2>&1 || real_cargo=""
 
-# mkrepo <name>: fresh repo $r with a copy of .githooks (no tests dir) and the real forbidden-words check.
+# mkrepo <name>: fresh repo $r with a copy of .githooks (no tests dir), the real forbidden-words check
+# and a gears.mk pinning cargo-gears 0.0.10.
 mkrepo() {
     r="$T/$1"
-    rm -rf "$r"; mkdir -p "$r/.githooks" "$r/.github/scripts"
+    rm -rf "$r"; mkdir -p "$r/.githooks" "$r/.github/scripts" "$r/.gears-dna"
+    echo 'CARGO_GEARS_VERSION ?= 0.0.10' > "$r/.gears-dna/gears.mk"
     git -C "$r" init -q
     for f in "$src"/.githooks/*; do [ -f "$f" ] && cp "$f" "$r/.githooks/"; done
     cp "$src/.github/forbidden-words.json" "$r/.github/"
@@ -297,6 +300,23 @@ echo '# x' >> "$r/Cargo.toml"; git -C "$r" commit -qam c1
 push "$(head_sha)"
 assert "pre-push: root Cargo.toml -> clippy --workspace" grep -q 'cargo clippy --workspace' "$STUB_LOG"
 assert "pre-push: exits 0" test "$rc" = 0
+
+# dylint setup problems fail dylint with the fix instead of running it into a driver build error
+STUB_GEARS_VERSION=0.0.8; export STUB_GEARS_VERSION
+push "$(head_sha)"
+unset STUB_GEARS_VERSION
+assert "pre-push: old cargo-gears fails dylint" grep -q 'FAILED dylint -- fix the setup above' "$T/out"
+assert "pre-push: old cargo-gears -> install hint" grep -q 'hook: dylint: cargo-gears 0.0.8 is older than 0.0.10.*cargo install --locked cargo-gears@0.0.10$' "$T/out"
+assert "pre-push: old cargo-gears -> dylint not run" test -z "$(grep 'cargo gears lint' "$STUB_LOG")"
+git config --global url.file:///nowhere/clippy.git.insteadOf https://github.com/rust-lang/rust-clippy
+push "$(head_sha)"
+git config --global --unset url.file:///nowhere/clippy.git.insteadOf
+assert "pre-push: rust-clippy URL rewrite fails dylint" grep -q 'FAILED dylint -- fix the setup above' "$T/out"
+assert "pre-push: rust-clippy URL rewrite -> unset hint" grep -q "hook: dylint: git config rewrites the rust-clippy URL.*git config --global --unset 'url.file:///nowhere/clippy.git.insteadof'$" "$T/out"
+STUB_GEARS_VERSION=0.0.11; export STUB_GEARS_VERSION
+push "$(head_sha)"
+unset STUB_GEARS_VERSION
+assert "pre-push: newer cargo-gears runs dylint" grep -q 'cargo gears lint --dylint$' "$STUB_LOG"
 
 git -C "$r" checkout -q main; git -C "$r" checkout -qb feat
 old=$(head_sha)
@@ -538,6 +558,20 @@ git -C "$r" config --unset gears.hooksSkip
 assert "need: gears.hooksSkip=all skips" grep -q 'rc=1 failed=0' "$T/out"
 lib_run t_present
 assert "need: present tool runs the check" grep -q 'rc=0 failed=0' "$T/out"
+# shellcheck disable=SC2031 # version_ge comes from the lib.sh sourced in lib_run's subshell
+t_ver() {
+    for ge in "0.0.10 0.0.8" "0.0.8 0.0.8" "1.0 0.9.9" "0.1.0-rc1 0.1" "0.0.10 0.0.10.0"; do
+        # shellcheck disable=SC2086 # two words: the versions
+        version_ge $ge || echo "not >=: $ge"
+    done
+    for lt in "0.0.8 0.0.10" "0.9 0.10" "0.0.9 0.0.9.1"; do
+        # shellcheck disable=SC2086
+        ! version_ge $lt || echo "not <: $lt"
+    done
+    echo checked
+}
+lib_run t_ver
+assert "lib: version_ge compares dotted versions numerically" test "$(cat "$T/out")" = checked
 # IDE push: cargo is not on PATH, but rustup's bin dir exists
 mkdir -p "$T/ch/bin"; printf '#!/bin/sh\nexit 0\n' > "$T/ch/bin/cargo"; chmod +x "$T/ch/bin/cargo"
 rc=0
@@ -549,6 +583,16 @@ mkrepo dr
 rc=0; (cd "$r" && sh .githooks/doctor.sh) > "$T/out" 2>&1 || rc=$?
 assert "doctor: lists prerequisites" grep -q '^git hooks prerequisites' "$T/out"
 assert "doctor: reports the forbidden-words tool" grep -q 'perl JSON::PP' "$T/out"
+STUB_GEARS_VERSION=0.0.8; export STUB_GEARS_VERSION
+rc=0; (cd "$r" && sh .githooks/doctor.sh) > "$T/out" 2>&1 || rc=$?
+unset STUB_GEARS_VERSION
+assert "doctor: old cargo-gears -> exit 1" test "$rc" = 1
+assert "doctor: old cargo-gears -> problem with install hint" grep -q 'PROBLEM  cargo-gears 0.0.8 is older than 0.0.10.*cargo install --locked cargo-gears@0.0.10$' "$T/out"
+git config --global url.file:///nowhere/clippy.git.insteadOf https://github.com/rust-lang/rust-clippy
+rc=0; (cd "$r" && sh .githooks/doctor.sh --brief) > "$T/out" 2>&1 || rc=$?
+git config --global --unset url.file:///nowhere/clippy.git.insteadOf
+assert "doctor --brief: rust-clippy URL rewrite -> exit 1" test "$rc" = 1
+assert "doctor --brief: names the cargo-gears setup" grep -q 'missing .*cargo-gears setup' "$T/out"
 # an uninitialized submodule (index entry, nothing checked out)
 printf '[submodule "sub"]\n\tpath = sub\n\turl = ./nowhere\n' > "$r/.gitmodules"
 git -C "$r" update-index --add --cacheinfo "160000,1111111111111111111111111111111111111111,sub"

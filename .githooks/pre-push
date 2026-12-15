@@ -154,20 +154,26 @@ ${l#* }"; nsel=$((nsel + 1)) ;;
         && printf '%s\n' "$changed" | grep -Eq '(\.rs|(^|/)Cargo\.toml)$|^(Cargo\.lock|clippy\.toml|rust-toolchain\.toml|\.cargo/config(\.toml)?)$' \
         && need dylint cargo-gears; then
         step dylint
-        cargo gears lint --dylint || fail dylint "run: cargo gears lint --dylint (everything: make dylint)"
-        oagw=""
-        if [ -n "$ws" ] || printf '%s\n' "$sel" | grep -qx 'cf-gears-oagw'; then
-            oagw=1
-        elif [ -n "$unknown" ]; then
-            oagw_dir=$(dirname "$(git grep -l 'name = "cf-gears-oagw"' -- '*Cargo.toml' | head -n 1)")
-            for f in $changed; do
-                case $f in "$oagw_dir"/*) oagw=1 ;; esac
-            done
-        fi
-        if [ -n "$oagw" ]; then
-            step dylint-oagw-cluster
-            cargo gears lint --dylint -P cf-gears-oagw -F cluster ||
-                fail dylint "run: cargo gears lint --dylint -P cf-gears-oagw -F cluster (everything: make dylint)"
+        if problem=$(gears_dylint_problem) && [ -n "$problem" ]; then
+            # dylint would fail on its driver build, not on the code: say why instead
+            printf '%s\n' "$problem" | sed 's/^/hook: dylint: /'
+            fail dylint "fix the setup above (check: make doctor)"
+        else
+            cargo gears lint --dylint || fail dylint "run: cargo gears lint --dylint (everything: make dylint)"
+            oagw=""
+            if [ -n "$ws" ] || printf '%s\n' "$sel" | grep -qx 'cf-gears-oagw'; then
+                oagw=1
+            elif [ -n "$unknown" ]; then
+                oagw_dir=$(dirname "$(git grep -l 'name = "cf-gears-oagw"' -- '*Cargo.toml' | head -n 1)")
+                for f in $changed; do
+                    case $f in "$oagw_dir"/*) oagw=1 ;; esac
+                done
+            fi
+            if [ -n "$oagw" ]; then
+                step dylint-oagw-cluster
+                cargo gears lint --dylint -P cf-gears-oagw -F cluster ||
+                    fail dylint "run: cargo gears lint --dylint -P cf-gears-oagw -F cluster (everything: make dylint)"
+            fi
         fi
     fi
 
