@@ -151,11 +151,16 @@ async def publish_rg_type(
 
 @pytest.fixture(scope="session", autouse=True)
 def _seed_root_tenants():
-    """Seed root tenant groups directly in SQLite.
+    """Seed the tenant groups directly in SQLite.
 
-    Root tenants cannot be created via API because tr-authz-plugin requires
+    Tenants cannot be created via API because tr-authz-plugin requires
     an existing hierarchy to authorize requests. This seeds the minimum data
-    needed: two root tenant groups + closure self-rows. Their type is published
+    needed: root tenant A and tenant B, a self-managed child of A, with their
+    closure rows. One root is the platform's topology rule (ADR-0004): with
+    rg-tr-plugin active (the `tr-authz` profile), `get_root_tenant` answers the
+    only parentless tenant group and fails on two, and gears in the same
+    process (oagw, settings-service) ask for it. B being self-managed (a
+    barrier) keeps A and B isolated from each other. Their type is published
     to the types registry (resource-group keeps no type catalogue); the rows
     store its GTS identifier.
 
@@ -195,14 +200,15 @@ def _seed_root_tenants():
             (tid_a, tid_a),
         )
 
-        # 3. Root tenant B
+        # 3. Tenant B: a self-managed child of A (a barrier), not a second root
         conn.execute(
-            "INSERT OR IGNORE INTO resource_group (id, gts_type_id, name, tenant_id) VALUES (?, ?, ?, ?)",
-            (tid_b, type_id, "e2e-root-tenant-b", tid_b),
+            "INSERT OR IGNORE INTO resource_group (id, parent_id, gts_type_id, name, metadata, tenant_id)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (tid_b, tid_a, type_id, "e2e-tenant-b", '{"self_managed": true}', tid_b),
         )
-        conn.execute(
-            "INSERT OR IGNORE INTO resource_group_closure (ancestor_id, descendant_id, depth) VALUES (?, ?, 0)",
-            (tid_b, tid_b),
+        conn.executemany(
+            "INSERT OR IGNORE INTO resource_group_closure (ancestor_id, descendant_id, depth) VALUES (?, ?, ?)",
+            [(tid_b, tid_b, 0), (tid_a, tid_b, 1)],
         )
 
         conn.commit()
