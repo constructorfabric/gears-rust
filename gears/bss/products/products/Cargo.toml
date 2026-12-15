@@ -108,7 +108,7 @@ arc-swap = { workspace = true }
 
 # The PEP the authoring surfaces will gate through starting Phase 4: the
 # contract `init()` resolves from `ClientHub`.
-authz-resolver-sdk = { workspace = true }
+authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
 # `gts_publication(...)` publishes through the registry SDK's publisher, over
 # the platform client (local when co-located, REST otherwise).
 types-registry-sdk = { workspace = true, features = ["rest-client"] }

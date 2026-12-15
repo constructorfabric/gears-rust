@@ -165,16 +165,22 @@ pub(crate) struct LedgerRuntime {
     pub recon_tick: Duration,
 }
 
-// NOTE: `event-broker` is intentionally NOT a declared dep — the event layer is
-// parked (no `event-broker-sdk` in this repo; `build_event_publisher` builds a
-// broker-free no-op/metrics-only publisher). Declaring it would make the gear
-// unschedulable (the orchestrator can't satisfy a dep no gear provides). Re-add
-// it here once the broker gear exists and `events_enabled` is wired to it.
+// NOTE: `event-broker` has no edge (`after` or `consumes`): `init` fetches no
+// event-broker client. The event layer is parked (`event-broker-sdk` is not used
+// here; `build_event_publisher` builds a broker-free no-op/metrics-only
+// publisher), so there is nothing to order against. Add `after = ["event-broker"]`
+// (or a `consumes`) once `events_enabled` is wired to a real broker client that
+// `init` fetches.
 //
 // NOTE: the FX rate-provider adapter is NOT a `deps` edge — the `RateSyncJob`
 // discovers it lazily from the types-registry each tick (see `resolve_rate_provider`),
 // so a late-registered adapter self-heals and the ledger stays decoupled from
 // (and schedulable without) the external `bss-rate-provider` gear.
+//
+// Ordering: the AuthZ resolver is consumed (`#[toolkit::consumes]`: local or
+// REST, wired before `init`, which fetches it from the hub). Account management
+// and the tenant resolver have no declarable contract, so they are soft
+// `after` edges; `init` fetches the account-management client.
 //
 // GTS: the runtime publishes the ledger's own declarations before any
 // application `init` — the permission catalog (this crate's collector), the
@@ -182,11 +188,12 @@ pub(crate) struct LedgerRuntime {
 // stub Type Schemas (`entities`). The platform registry API is consumed, not
 // linked: local when co-located, REST otherwise; the rate-sync tick lists
 // plugin instances through it.
+#[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "bss-ledger",
     capabilities = [db, rest, stateful],
-    deps = [authz_resolver, account_management, tenant_resolver],
+    after = ["account-management", "tenant-resolver"],
     lifecycle(entry = "serve", stop_timeout = "30s"),
     gts_publication(crates = [crate, bss_ledger_sdk], entities = Self::authz_label_entities),
 )]

@@ -58,16 +58,19 @@ const BIND_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// client, binds the managed event producer and starts the configured maintenance workers. No
 /// operation is admitted before the producer is bound (readiness), and none after stop.
 ///
-/// `authn_resolver` is a dependency (D-194): a configured commercial identity must be able to
+/// `authn-resolver` is an `after` edge (D-194): a configured commercial identity must be able to
 /// authenticate at init, and the resolver publishes `AuthNResolverClient` in its own `init`, so
-/// without the edge the init order of the two gears would be arbitrary.
+/// without the edge the init order of the two gears would be arbitrary. `tenant-resolver` and
+/// `event-broker` are `after` edges too (their SDK clients have no declarable contract); the
+/// `AuthZ` resolver is consumed through `#[toolkit::consumes]`.
 ///
 /// Its GTS declarations — the permission catalog, the resource, error, reason and category types,
 /// the category instances (`entities`) and the event contract (the crate's collector) — are
 /// published by the runtime and admitted before any application `init`.
+#[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::gear(
     name = "bss-orders",
-    deps = [authz_resolver, authn_resolver, tenant_resolver, event_broker],
+    after = ["authn-resolver", "tenant-resolver", "event-broker"],
     capabilities = [db, rest, stateful],
     lifecycle(entry = "serve", stop_timeout = "30s"),
     gts_publication(crates = [crate], entities = Self::gts_entities)

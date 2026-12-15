@@ -87,7 +87,7 @@ toolkit-macros = { workspace = true }
 # `SecurityContext` in the in-process `LedgerClientV1` impl.
 toolkit-security = { workspace = true }
 # PEP (`PolicyEnforcer`, `ResourceType`, `AccessRequest`) for the authz gate.
-authz-resolver-sdk = { workspace = true }
+authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
 # AM client (`get_tenant` -> tenant_type) for the provisioning seller-type guard
 # (only a tenant whose type owns a billing ledger may be provisioned, §4.12).
 account-management-sdk = { workspace = true }
