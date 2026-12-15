@@ -47,14 +47,14 @@ description: "Product requirements for the AuthN Resolver gear: token authentica
 
 ### 1.1 Purpose
 
-AuthN Resolver gives gear authors one authentication contract across identity providers (IdPs).
-A gear can validate an incoming bearer token or exchange its own client credentials to act as a service.
-Both operations establish a `SecurityContext` with the subject, tenant and scopes that the
-[platform authorization model](../../../../docs/arch/authorization/DESIGN.md) uses to evaluate access.
+AuthN Resolver provides a single contract across identity providers (IdPs) for validating incoming bearer
+tokens and exchanging client credentials for a service identity. Both operations establish a `SecurityContext`
+with the subject, tenant and scopes used by the
+[platform authorization model](../../../../docs/arch/authorization/DESIGN.md).
 
-Plugin authors integrate an IdP once for all consuming gears. Operators can run the resolver in each host
-or deploy a [dedicated resolver](./DESIGN.md#38-deployment-topology) to share IdP work across consumers
-and update a compatible plugin without rebuilding them.
+Plugin authors integrate each IdP once for all gears. Operators can run the resolver in each host or deploy
+a [dedicated resolver](./DESIGN.md#38-deployment-topology) to share IdP work and update compatible plugins
+without rebuilding consumers.
 
 ### 1.2 Background / Problem Statement
 
@@ -380,14 +380,27 @@ debug output, traces, error responses or test diagnostics.
 When reuse is enabled, the system **MUST** bound memory and concurrent work per remote consumer. Concurrent
 identical requests eligible for reuse **MUST** share a call.
 
-- **Threshold**: Default limits per consuming gear are 10 000 stored authentications, 10 000 stored inbound
-  rejections (up to 30 s each), 256 concurrent validations,
-  1024 stored S2S tokens and 256 concurrent S2S exchanges. Active S2S retry delays and reservations for possible
-  failures share a separate limit of 1024. Continue serving eligible hits at capacity. When a result cache
-  is full, inserting a new reusable result evicts the least recently used entry. Never evict an active retry
-  delay. If a new call would exceed a concurrency or retry limit, defer background renewal or return
-  `ServiceUnavailable` for a caller that needs a new validation or exchange.
-- **Rationale**: A flood of distinct or invalid tokens must not exhaust a consumer or stampede the resolver.
+**Default limits per consuming gear**
+
+| Resource | Limit |
+|---|---:|
+| Stored authentications | 10 000 |
+| Stored inbound rejections | 10 000 (up to 30 s each) |
+| Concurrent validations | 256 |
+| Stored S2S tokens | 1024 |
+| Concurrent S2S exchanges | 256 |
+| Active S2S retry delays and failure reservations combined | 1024 |
+
+**Behaviour at capacity**
+
+- Continue serving eligible cache hits.
+- Evict the least recently used result on insertion into a full result cache.
+- Never evict an active retry delay.
+- At concurrency or retry limits, defer background renewal and return `ServiceUnavailable` to callers
+  requiring a new validation or exchange.
+
+**Rationale**: A flood of distinct or invalid tokens must not exhaust a consumer or stampede the resolver.
+
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation for how this is realized
 
 #### Issuance economy
@@ -491,9 +504,12 @@ and blocks direct access to the resolver's port.
 - The request has a validated `SecurityContext`, or it is refused.
 
 **Alternative Flows**:
-- **Rejected token**: the gear answers `401` to its caller.
-- **Resolver unavailable or too slow**: if validation requires a resolver call, the gear answers `503`.
-- **Workload refused**: the resolver returns `401` to the gear. Its HTTP bearer middleware reports `500` to the original caller.
+
+| Scenario | Resolver response (REST) | HTTP response to original caller |
+|---|---|---|
+| Bearer rejected | `200 rejected` | `401` |
+| Required resolver call unavailable or timed out | No response or `503` | `503` |
+| Workload authentication failed | `401` | `500` |
 
 ### Call another service as the gear itself
 
@@ -540,18 +556,34 @@ and blocks direct access to the resolver's port.
 
 ## 9. Acceptance Criteria
 
+**Authentication contract**
+
 - [ ] Both bindings produce equivalent identities for the same input and provider state.
-- [ ] Successful production exchanges supply a nonempty bearer. Unsupported operations return "not implemented".
-- [ ] The resolver returns `200 rejected` for refused credentials. A workload `401` during inbound validation maps to `500` at the receiving HTTP gear.
-- [ ] A caching client with a reusable stored result repeats an ordinary authentication without a network call.
-- [ ] A fresh `authenticate` re-runs validation in both topologies even when a reusable result exists.
-- [ ] Only the dedicated role advertises and serves the internal REST routes. Workload failure stops a call before delegation.
-- [ ] A downstream bearer rejection allows at most one caller-initiated replay with a different token within the original deadline.
-- [ ] With shared S2S issuance, two pods on one replica renewing the same token for the same credentials and scopes
+- [ ] Refused credentials return `200 rejected` over REST.
+- [ ] Unsupported operations return `Unimplemented`.
+
+**Caching and availability**
+
+- [ ] An ordinary `authenticate` with a reusable cached result avoids a network call.
+- [ ] A fresh `authenticate` re-runs validation in both topologies regardless of cached results.
+- [ ] With the resolver stopped, eligible inbound hits retain their verdict while misses and fresh checks
+  report "unavailable".
+
+**S2S issuance and recovery**
+
+- [ ] Successful production exchanges supply a nonempty bearer.
+- [ ] With shared issuance, two pods renewing the same token for identical credentials and scopes on one replica
   receive the same replacement from one IdP issuance in a successful refresh cycle.
-- [ ] With the resolver stopped, an inbound miss or fresh check reports "unavailable". An eligible cache hit still returns its original verdict.
+- [ ] Downstream bearer rejection permits at most one caller-initiated replay with a different token within
+  the original deadline.
+
+**Remote access and security**
+
+- [ ] Only the dedicated role advertises and serves internal REST routes.
+- [ ] Workload authentication failure prevents delegation. During inbound validation, the receiving HTTP gear
+  maps the resolver's workload `401` to `500`.
+- [ ] Both REST clients with `require_tls` refuse plaintext endpoints before sending a request body.
 - [ ] A synthetic secret is absent from every tested diagnostic channel.
-- [ ] With `require_tls` set, both REST clients refuse a plaintext resolver endpoint before sending a request body.
 
 **Planned acceptance for `cpt-cf-authn-resolver-fr-s2s-near-expiry-delivery` (outside v1)**
 

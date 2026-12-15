@@ -312,11 +312,19 @@ configured. Only a `Rejected` outcome becomes "invalid token"; a workload reject
 
 - [ ] `p1` - **ID**: `cpt-cf-authn-resolver-component-resolver-service`
 
-The service validates input before delegation and checks successful identities on both bindings. On first use
-it lists all plugin instances from the Types Registry, skipping IDs without a local scoped backend in ClientHub.
-It selects the configured `vendor` (default `constructorfabric`) with the lowest numeric priority. The first
-instance in catalogue order wins a tie. The service remembers the selected ID, retries selection on the next
-call after a failure, and looks up the scoped backend on each call. It stores no authentication results.
+The service validates input before delegation and checks successful identities on both bindings. It stores
+no authentication results.
+
+Plugin selection follows three steps:
+
+1. List all plugin instances from the Types Registry.
+2. Keep instances matching the configured `vendor` (default `constructorfabric`) with a locally registered
+   scoped backend in ClientHub.
+3. Select the lowest numeric priority, breaking ties by catalogue order.
+
+The service remembers the selected ID and looks up the scoped backend on each call. Embedded resolvers
+select on first use and retry failed selection on the next call. Dedicated resolvers select during startup
+(section 3.8).
 
 #### REST surface
 
@@ -569,12 +577,16 @@ and coordinates requests to the IdP for each set of credentials and scopes (sect
 - Set `gears.authn-resolver.config.rest.enabled: true` only on the dedicated instance. This one flag controls
   route mounting and directory advertisement as `authn-resolver`. Embedded hosts must leave it off (default).
   The flag itself does not detect whether the host is at the edge.
-- With the flag on, the resolver selects its plugin in `post_init`, after every plugin bound its client and
-  before the routes go live and the directory advertises the instance. No bound plugin of the configured vendor
-  (plugins bind in their `init`, before this check), or an invalid plugin instance, fails start-up (logged by
-  reason code and vendor). A registry outage is retried with a capped backoff while the instance stays
-  unadvertised; so is a selected plugin whose client is not available. Shutdown during the wait ends start-up
-  with an error. Embedded resolvers select lazily on the first call.
+- Embedded resolvers select their plugin lazily on the first call. Dedicated resolvers select it in `post_init`,
+  after plugins register their clients in `init` and before serving requests or advertising in the directory.
+
+  | Condition | Startup behaviour |
+  |---|---|
+  | Valid plugin selected | Start serving and advertise in the directory |
+  | No bound plugin for the configured vendor or invalid plugin instance | Fail startup and log the reason code and vendor |
+  | Registry unavailable or selected plugin client unavailable | Retry with capped backoff, remaining unadvertised |
+  | Shutdown during retry | Abort startup with an error |
+
 - Set `TOOLKIT_DIRECTORY_ENDPOINT` on both processes to the deployment's Flight Control directory endpoint.
   With `oop_http.internal_auth.provider: shared_secret`, set matching `oop_http.internal_auth.secret` values.
   ToolKit sends the secret in `X-ToolKit-Internal-Token`. See the local [resolver](../../../../config/oop-authn-resolver.yaml)
@@ -700,16 +712,22 @@ its capacity limits and any background renewal or backoff. A conditional exchang
 `fresh = true`. The digest takes precedence. Even with caching disabled, the directory-resolving client bounds
 an S2S exchange by `acquisition_timeout` (`ServiceUnavailable`). A shorter transport deadline yields `DeadlineExceeded`.
 
-**Failures (S2S).** The failed load returns its actual rejection or error to the waiting caller. The SDK
-then applies the following rules to its entry.
+**Failures (S2S).** The failed load returns its actual rejection or error to the waiting caller.
+Unless a newer load has superseded it, the failure starts a retry delay for the key and the SDK handles
+the entry as follows.
 
-- `ServiceUnavailable` or `DeadlineExceeded` retains a reusable entry, restoring it if set aside and still held.
-- Any error of a background refresh retains the reusable entry too. The token in hand is still within its own
-  reuse window, and a failed replacement (a proxy's bare 429 or 500 included) is no evidence against it. The
-  SDK logs one event per failed refresh with the error category and whether the entry was retained.
-- A rejection, or any other error of a forced, conditional or ordinary load, retires the entry.
+| Failure | Background refresh | Ordinary, forced or conditional load |
+|---|---|---|
+| `Rejected` | Retire | Retire |
+| `ServiceUnavailable` or `DeadlineExceeded` | Retain | Retain |
+| Any other error | Retain | Retire |
 
-Both cases start a retry delay for the key. Start at `min_backoff`, double on successive failures up to
+Retain only reusable entries, restoring them if set aside and still held.
+
+A background refresh error (including a proxy's bare 429 or 500) provides no evidence against the current
+token. The SDK logs one event per failed refresh with the error category and whether the entry was retained.
+
+Start the retry delay at `min_backoff`, double on successive failures up to
 `max_backoff` and reset on success. Set `upper = min(2 × delay, max_backoff)` and draw the interval from
 `[max(min_backoff, upper / 2), upper]` (30–60 s at the default cap). During this monotonic interval the
 SDK sends no exchange for the key.
@@ -761,13 +779,17 @@ with 20 s remaining and stores nothing. Section 4.5 describes the planned near-e
 | Firebase | `NoStore`, `expires_at` from the verified token | `Unimplemented` |
 | Static (development only) | `NoStore`, expiry unknown | `NoStore`, optional configured bearer |
 
-**Caching window and revocation window.** `MaxAge` bounds how long a decision is reused; it does not make a plugin see
-revocation it cannot see. `fresh` re-runs the check and bypasses result reuse in the SDK and the plugin; it is not an
-online revocation check. For a stateless check (a locally validated JWT) a token revoked at the IdP keeps passing
-until its `exp`, and the removal of a signing key becomes visible only after the plugin's key refresh plus the reuse
-window. For a stateful check the staleness is the freshness of the plugin's source plus the remaining `MaxAge`. The
-reuse window adds, for inbound results, at most the result's `MaxAge`; for S2S tokens, at most the plugin's token-cache
-lifetime and the SDK ceiling, never past the token's expiry. The numbers per plugin are in the plugin designs.
+**Caching and revocation.** `MaxAge` limits result reuse. Revocation visibility depends on the plugin's
+validation method. `fresh` bypasses result caches in both the SDK and the plugin but does not guarantee
+online revocation detection.
+
+- **Stateless validation (local JWT).** A revoked token can remain valid until `exp`. Signing key removal
+  becomes visible after the plugin refreshes its keys and cached results expire.
+- **Stateful validation.** Staleness is bounded by the plugin's source freshness plus the remaining `MaxAge`.
+
+Additional delay from reuse is bounded by `MaxAge` for inbound results and by both the plugin's token-cache
+lifetime and the SDK ceiling for S2S tokens. Neither permits use past expiry. See individual plugin designs
+for configured limits.
 
 ### 4.3 Guarantees and their limits
 
@@ -826,9 +848,9 @@ immediately. A miss behind a conditional recovery waits (section 4.1).
 | Topic | Note |
 |-------|------|
 | Client options through `consumes` and gear ordering derived from `consumes` instead of `deps = [authn_resolver]` | Per-dependency client options are tracked in #6106. |
-| In-process S2S renewal | The local ClientHub binding could reuse the SDK's S2S refresh logic independently of inbound authentication and the REST routes. This would require a rule for a first call that receives a token already inside the safety margin. |
-| Reusable S2S cache implementation | If multiple plugins need the same token storage and coordination logic, a shared library or an optional module in `authn-resolver-sdk` could provide it. Each plugin would own its cache instance and decide which requests can share an issuance. |
-| Resolver-managed caching | The resolver stores no inbound or S2S results. A future cache could reuse completed results under `CachePolicy` for equivalent inputs. Coordinating new issuances also requires rules for plugin participation and which concurrent requests can share work (section 4.2). |
+| In-process S2S renewal | Reuse SDK refresh logic in the local binding independently of REST and inbound caching. Define first-delivery behaviour inside the safety margin. |
+| Reusable S2S cache implementation | Share storage and coordination code across plugins while preserving per-plugin cache ownership and issuance rules ([ADR-0001](./ADR/0001-cpt-cf-authn-resolver-adr-cache-levels.md)). |
+| Resolver-managed caching | Reuse completed results under `CachePolicy` for equivalent inputs. Coordinating new issuances requires explicit plugin participation and concurrency rules (§4.2). |
 | Issuance rate limit at the resolver | The fleet-wide bound |
 | Near-expiry S2S delivery | Planned for ordinary misses with S2S caching enabled (section 4.5). |
 | Plugin extensions | Composition (#6005), scoped registration (#6197), trusted client address (#6006) and `VerifiedPrincipal` (ADR-0005) require separate design. |
