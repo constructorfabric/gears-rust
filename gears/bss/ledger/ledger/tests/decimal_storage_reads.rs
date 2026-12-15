@@ -242,11 +242,12 @@ async fn psp_sum_and_count_use_the_report_currency_population() {
     assert_eq!(total.settled.amount().to_string(), "3");
     assert_eq!(total.settlement_count, 1);
     let wrong_scale = CurrencySpec::try_new("EUR".to_owned(), 3).unwrap();
-    assert!(matches!(
+    assert_eq!(
         repo.sum_period_settled_net(&conn, &scope, tenant, "202610", &wrong_scale)
-            .await,
-        Err(RepoError::Money(bss_ledger_sdk::MoneyError::ScaleMismatch))
-    ));
+            .await
+            .unwrap_err(),
+        RepoError::Money(bss_ledger_sdk::MoneyError::ScaleMismatch)
+    );
     let empty = repo
         .sum_period_settled_net(
             &conn,

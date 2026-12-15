@@ -421,6 +421,10 @@ fn try_build_oop_gear_config(
     })?;
 
     let binary = normalize_path(&exec_cfg.executable_path)?;
+    exec_cfg
+        .restart
+        .validate()
+        .map_err(|reason| anyhow::anyhow!("gear '{gear_name}': runtime.execution.{reason}"))?;
     let spawn_args = exec_cfg.args.clone();
     let env = exec_cfg.environment.clone();
 
@@ -441,6 +445,7 @@ fn try_build_oop_gear_config(
         env,
         working_directory: exec_cfg.working_directory.clone(),
         rendered_config_json: rendered_json,
+        restart: exec_cfg.restart,
     }))
 }
 
@@ -719,6 +724,64 @@ mod credential_tests {
             host_credential(&config)
                 .expect("a shared secret is symmetric")
                 .is_some()
+        );
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod oop_spawn_config_tests {
+    use super::*;
+    use crate::backends::RestartPolicy;
+
+    fn config_with(execution: &serde_json::Value) -> AppConfig {
+        let mut config = AppConfig::default();
+        config.gears.insert(
+            "calculator".to_owned(),
+            serde_json::json!({ "runtime": { "type": "oop", "execution": execution } }),
+        );
+        config
+    }
+
+    fn spawn_config(config: &AppConfig) -> Result<Option<OopGearSpawnConfig>> {
+        try_build_oop_gear_config(config, "calculator", &std::env::temp_dir())
+    }
+
+    #[test]
+    fn the_restart_policy_comes_from_the_execution_block() {
+        let config = config_with(&serde_json::json!({
+            "executable_path": "/bin/true",
+            "restart": { "max_restarts": 2, "window_secs": 30 }
+        }));
+        let spawn = spawn_config(&config).unwrap().expect("an OoP gear");
+        assert_eq!(
+            spawn.restart,
+            RestartPolicy {
+                max_restarts: 2,
+                window_secs: 30,
+                ..RestartPolicy::default()
+            }
+        );
+
+        let defaulted = config_with(&serde_json::json!({ "executable_path": "/bin/true" }));
+        let spawn = spawn_config(&defaulted).unwrap().expect("an OoP gear");
+        assert_eq!(spawn.restart, RestartPolicy::default());
+    }
+
+    #[test]
+    fn an_unusable_restart_policy_names_the_gear_and_the_field() {
+        let config = config_with(&serde_json::json!({
+            "executable_path": "/bin/true",
+            "restart": { "initial_backoff_ms": 2000, "max_backoff_ms": 1000 }
+        }));
+        let Err(err) = spawn_config(&config) else {
+            panic!("an unusable restart policy is refused");
+        };
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("gear 'calculator'")
+                && message.contains("runtime.execution.restart.max_backoff_ms"),
+            "{message}"
         );
     }
 }

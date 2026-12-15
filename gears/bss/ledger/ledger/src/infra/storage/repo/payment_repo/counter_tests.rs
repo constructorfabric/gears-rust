@@ -275,11 +275,11 @@ async fn scale_extremes_range_overflow_and_mismatch_preserve_rows() {
                     m
                 );
             }
-            assert!(matches!(
+            assert_eq!(
                 repo.add_settled(txn, &s, tenant, "max", &money("0.01"))
                     .await,
                 Err(RepoError::Money(MoneyError::AmountOutOfRange))
-            ));
+            );
             repo.bump_allocation_refund(
                 txn,
                 &s,
@@ -289,27 +289,27 @@ async fn scale_extremes_range_overflow_and_mismatch_preserve_rows() {
                 &money("9999999999999999999999999999"),
             )
             .await?;
-            assert!(matches!(
+            assert_eq!(
                 repo.bump_allocation_refund(txn, &s, tenant, "max", "i", &money("0.01"))
                     .await,
                 Err(RepoError::Money(MoneyError::AmountOutOfRange))
-            ));
-            assert!(matches!(
+            );
+            assert_eq!(
                 repo.add_settled(txn, &s, tenant, "max", &currency_money("0", "EUR", 3))
                     .await,
                 Err(RepoError::Money(MoneyError::ScaleMismatch))
-            ));
-            assert!(matches!(
+            );
+            assert_eq!(
                 repo.add_settled(txn, &s, tenant, "max", &currency_money("0", "USD", 2))
                     .await,
                 Err(RepoError::Money(MoneyError::CurrencyMismatch))
-            ));
+            );
             assert!(matches!(
                 repo.seed_settlement(txn, &s, tenant, "bad", &money("1"), &money("1.01"))
                     .await,
                 Err(RepoError::MoneyOutCapExceeded(_))
             ));
-            assert!(matches!(
+            assert_eq!(
                 repo.seed_settlement(
                     txn,
                     &s,
@@ -320,7 +320,7 @@ async fn scale_extremes_range_overflow_and_mismatch_preserve_rows() {
                 )
                 .await,
                 Err(RepoError::Money(MoneyError::ScaleMismatch))
-            ));
+            );
             Ok::<_, AttemptError>(())
         })
     })

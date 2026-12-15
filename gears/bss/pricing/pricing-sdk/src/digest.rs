@@ -523,6 +523,7 @@ pub fn request_digest(query: &crate::acceptance::NewSaleQuery) -> Digest {
     hash_document("pricing.request.v1", sale_query(query))
 }
 /// Exact accepted query and binding content, excluding receipt identity and server timestamps.
+/// The plan label is outside this digest.
 #[must_use]
 pub fn terms_digest(
     query: &crate::acceptance::NewSaleQuery,

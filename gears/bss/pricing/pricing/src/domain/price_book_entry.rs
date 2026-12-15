@@ -50,6 +50,16 @@ pub fn model_allowed(kind: ChargeKind, model: Model) -> bool {
         }
     }
 }
+/// Whether a price in this model has nothing to count (D-565): a `per_unit` price of a recurring or
+/// one-time SKU multiplies by the number of the SKU's units, and the SKU has none. A blank unit is
+/// none, as the sale reads it (D-504). A usage price counts what its meter measures, and Products
+/// serves that unit from the usage type, so it is not judged here.
+#[must_use]
+pub fn needs_sku_unit(kind: ChargeKind, model: Model, sku_unit: Option<&str>) -> bool {
+    matches!(kind, ChargeKind::Recurring | ChargeKind::OneTime)
+        && model == Model::PerUnit
+        && sku_unit.is_none_or(|unit| unit.trim().is_empty())
+}
 /// The model an entry without prices takes (D-427): flat for recurring and one-time, per unit for
 /// usage. `m20260926_000013` backfills a priceless entry with it, and an entry create op stored
 /// before that migration (no `model` in its input) resolves to it.

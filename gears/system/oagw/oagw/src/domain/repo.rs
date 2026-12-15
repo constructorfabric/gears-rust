@@ -14,7 +14,7 @@ use uuid::Uuid;
 /// Errors returned by repository operations. `Clone`, so the requests
 /// waiting on one proxy-cache load all receive its error (ADR-0020).
 #[domain_model]
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RepositoryError {
     /// The requested entity does not exist (for the tenant).
     #[error("{entity} not found: {id}")]

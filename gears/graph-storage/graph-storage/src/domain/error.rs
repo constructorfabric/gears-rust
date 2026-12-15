@@ -46,7 +46,7 @@ pub mod reasons {
 }
 
 #[domain_model]
-#[derive(Debug, Error)]
+#[derive(Debug, PartialEq, Eq, Error)]
 pub enum DomainError {
     /// Malformed request or per-item schema violations. A batch with any item
     /// error committed nothing.

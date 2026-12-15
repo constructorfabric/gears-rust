@@ -289,54 +289,56 @@ fn a_non_uuid_subject_id_is_refused_at_parse() {
 fn duplicate_id_across_rules_and_grants() {
     let mut cfg = suite();
     cfg.unconditional_grants[0].id = "e2e-buyer-1".to_owned();
-    assert!(matches!(
+    assert_eq!(
         cfg.validate(),
-        Err(ConfigError::DuplicateId(id)) if id == "e2e-buyer-1"
-    ));
+        Err(ConfigError::DuplicateId("e2e-buyer-1".to_owned()))
+    );
 
     let mut cfg = suite();
     cfg.rules[1].id = "e2e-buyer-1".to_owned();
-    assert!(matches!(
+    assert_eq!(
         cfg.validate(),
-        Err(ConfigError::DuplicateId(id)) if id == "e2e-buyer-1"
-    ));
+        Err(ConfigError::DuplicateId("e2e-buyer-1".to_owned()))
+    );
 }
 
 #[test]
 fn empty_actions() {
     let mut cfg = suite();
     cfg.rules[0].actions.clear();
-    assert!(matches!(
+    assert_eq!(
         cfg.validate(),
-        Err(ConfigError::EmptyActions(id)) if id == "e2e-buyer-1"
-    ));
+        Err(ConfigError::EmptyActions("e2e-buyer-1".to_owned()))
+    );
 
     let mut cfg = suite();
     cfg.unconditional_grants[0].action.clear();
-    assert!(matches!(
+    assert_eq!(
         cfg.validate(),
-        Err(ConfigError::EmptyActions(id)) if id == "orders-producer-event-type-produce"
-    ));
+        Err(ConfigError::EmptyActions(
+            "orders-producer-event-type-produce".to_owned()
+        ))
+    );
 }
 
 #[test]
 fn empty_paths() {
     let mut cfg = suite();
     cfg.rules[0].paths.clear();
-    assert!(matches!(
+    assert_eq!(
         cfg.validate(),
-        Err(ConfigError::EmptyPaths(id)) if id == "e2e-buyer-1"
-    ));
+        Err(ConfigError::EmptyPaths("e2e-buyer-1".to_owned()))
+    );
 }
 
 #[test]
 fn empty_predicates() {
     let mut cfg = suite();
     cfg.rules[0].paths[0].predicates.clear();
-    assert!(matches!(
+    assert_eq!(
         cfg.validate(),
-        Err(ConfigError::EmptyPredicates(id)) if id == "e2e-buyer-1"
-    ));
+        Err(ConfigError::EmptyPredicates("e2e-buyer-1".to_owned()))
+    );
 }
 
 #[test]
@@ -344,20 +346,24 @@ fn a_blank_predicate_value_is_refused() {
     for blank in ["", "  "] {
         let mut cfg = suite();
         cfg.rules[0].paths[0].predicates[0].values = vec![blank.to_owned()];
-        assert!(matches!(
+        assert_eq!(
             cfg.validate(),
-            Err(ConfigError::PredicateValues(id, property))
-                if id == "e2e-buyer-1" && property == "resource_tenant_id"
-        ));
+            Err(ConfigError::PredicateValues(
+                "e2e-buyer-1".to_owned(),
+                "resource_tenant_id".to_owned()
+            ))
+        );
 
         let mut cfg = suite();
         cfg.rules[0].paths[0].predicates[0].values.clear();
         cfg.rules[0].paths[0].predicates[0].value = Some(blank.to_owned());
-        assert!(matches!(
+        assert_eq!(
             cfg.validate(),
-            Err(ConfigError::PredicateValues(id, property))
-                if id == "e2e-buyer-1" && property == "resource_tenant_id"
-        ));
+            Err(ConfigError::PredicateValues(
+                "e2e-buyer-1".to_owned(),
+                "resource_tenant_id".to_owned()
+            ))
+        );
     }
 }
 
@@ -366,21 +372,25 @@ fn predicate_values_needs_exactly_one_non_empty_form() {
     // Neither form.
     let mut cfg = suite();
     cfg.rules[0].paths[0].predicates[0].values.clear();
-    assert!(matches!(
+    assert_eq!(
         cfg.validate(),
-        Err(ConfigError::PredicateValues(id, property))
-            if id == "e2e-buyer-1" && property == "resource_tenant_id"
-    ));
+        Err(ConfigError::PredicateValues(
+            "e2e-buyer-1".to_owned(),
+            "resource_tenant_id".to_owned()
+        ))
+    );
 
     // Both forms.
     let mut cfg = suite();
     cfg.rules[0].paths[0].predicates[0].value =
         Some("a0000000-0000-4000-8000-00000000000a".to_owned());
-    assert!(matches!(
+    assert_eq!(
         cfg.validate(),
-        Err(ConfigError::PredicateValues(id, property))
-            if id == "e2e-buyer-1" && property == "resource_tenant_id"
-    ));
+        Err(ConfigError::PredicateValues(
+            "e2e-buyer-1".to_owned(),
+            "resource_tenant_id".to_owned()
+        ))
+    );
 
     // The single `value` form alone is valid.
     let yaml = SUITE_YAML.replace(
@@ -407,11 +417,12 @@ fn uuid_typed_properties_must_hold_uuids() {
             "a0000000-0000-4000-8000-00000000000a".to_owned(),
             "not-a-uuid".to_owned(),
         ];
-        assert!(
-            matches!(
-                cfg.validate(),
-                Err(ConfigError::InvalidUuid(ref id, ref p)) if id == "e2e-buyer-1" && p == property
-            ),
+        assert_eq!(
+            cfg.validate(),
+            Err(ConfigError::InvalidUuid(
+                "e2e-buyer-1".to_owned(),
+                property.to_owned()
+            )),
             "{property} must refuse a non-UUID value"
         );
 
@@ -421,8 +432,12 @@ fn uuid_typed_properties_must_hold_uuids() {
         property.clone_into(&mut predicate.property);
         predicate.values.clear();
         predicate.value = Some("e2e-proof-ok".to_owned());
-        assert!(
-            matches!(cfg.validate(), Err(ConfigError::InvalidUuid(_, ref p)) if p == property),
+        assert_eq!(
+            cfg.validate(),
+            Err(ConfigError::InvalidUuid(
+                "e2e-buyer-1".to_owned(),
+                property.to_owned()
+            )),
             "{property} must refuse a non-UUID single value"
         );
     }
@@ -450,10 +465,10 @@ fn wildcard_resource_type_only_as_trailing_suffix() {
 
     let mut cfg = suite();
     "gts.cf.*.order.v1~".clone_into(&mut cfg.rules[0].resource_type);
-    assert!(matches!(
+    assert_eq!(
         cfg.validate(),
-        Err(ConfigError::Wildcard(id)) if id == "e2e-buyer-1"
-    ));
+        Err(ConfigError::Wildcard("e2e-buyer-1".to_owned()))
+    );
 
     let mut cfg = suite();
     "gts.cf.core.events.*".clone_into(&mut cfg.unconditional_grants[0].resource_type);
@@ -461,10 +476,12 @@ fn wildcard_resource_type_only_as_trailing_suffix() {
 
     let mut cfg = suite();
     "gts.*.events.event_type.v1~".clone_into(&mut cfg.unconditional_grants[0].resource_type);
-    assert!(matches!(
+    assert_eq!(
         cfg.validate(),
-        Err(ConfigError::Wildcard(id)) if id == "orders-producer-event-type-produce"
-    ));
+        Err(ConfigError::Wildcard(
+            "orders-producer-event-type-produce".to_owned()
+        ))
+    );
 }
 
 #[test]
@@ -475,17 +492,17 @@ fn wildcard_action_only_alone() {
 
     let mut cfg = suite();
     cfg.rules[0].actions = vec!["read".to_owned(), "*".to_owned()];
-    assert!(matches!(
+    assert_eq!(
         cfg.validate(),
-        Err(ConfigError::Wildcard(id)) if id == "e2e-buyer-1"
-    ));
+        Err(ConfigError::Wildcard("e2e-buyer-1".to_owned()))
+    );
 
     let mut cfg = suite();
     cfg.rules[0].actions = vec!["re*".to_owned()];
-    assert!(matches!(
+    assert_eq!(
         cfg.validate(),
-        Err(ConfigError::Wildcard(id)) if id == "e2e-buyer-1"
-    ));
+        Err(ConfigError::Wildcard("e2e-buyer-1".to_owned()))
+    );
 
     let mut cfg = suite();
     "*".clone_into(&mut cfg.unconditional_grants[0].action);
@@ -493,27 +510,33 @@ fn wildcard_action_only_alone() {
 
     let mut cfg = suite();
     "pro*".clone_into(&mut cfg.unconditional_grants[0].action);
-    assert!(matches!(
+    assert_eq!(
         cfg.validate(),
-        Err(ConfigError::Wildcard(id)) if id == "orders-producer-event-type-produce"
-    ));
+        Err(ConfigError::Wildcard(
+            "orders-producer-event-type-produce".to_owned()
+        ))
+    );
 }
 
 #[test]
 fn empty_delegation_is_refused() {
     let mut cfg = suite();
     "  ".clone_into(&mut cfg.rules[1].delegation.as_mut().unwrap().proof_property);
-    assert!(matches!(
+    assert_eq!(
         cfg.validate(),
-        Err(ConfigError::EmptyDelegation(id)) if id == "e2e-partner-delegated"
-    ));
+        Err(ConfigError::EmptyDelegation(
+            "e2e-partner-delegated".to_owned()
+        ))
+    );
 
     let mut cfg = suite();
     cfg.rules[1].delegation.as_mut().unwrap().accepted.clear();
-    assert!(matches!(
+    assert_eq!(
         cfg.validate(),
-        Err(ConfigError::EmptyDelegation(id)) if id == "e2e-partner-delegated"
-    ));
+        Err(ConfigError::EmptyDelegation(
+            "e2e-partner-delegated".to_owned()
+        ))
+    );
 
     for blank in ["", " "] {
         let mut cfg = suite();
@@ -523,11 +546,11 @@ fn empty_delegation_is_refused() {
             .unwrap()
             .accepted
             .push(blank.to_owned());
-        assert!(
-            matches!(
-                cfg.validate(),
-                Err(ConfigError::EmptyDelegation(ref id)) if id == "e2e-partner-delegated"
-            ),
+        assert_eq!(
+            cfg.validate(),
+            Err(ConfigError::EmptyDelegation(
+                "e2e-partner-delegated".to_owned()
+            )),
             "accepted value {blank:?} must be refused"
         );
     }
@@ -539,24 +562,26 @@ fn empty_delegation_is_refused() {
 fn empty_or_bare_wildcard_resource_type_is_refused() {
     let mut cfg = suite();
     cfg.rules[0].resource_type.clear();
-    assert!(matches!(
+    assert_eq!(
         cfg.validate(),
-        Err(ConfigError::EmptyResourceType(id)) if id == "e2e-buyer-1"
-    ));
+        Err(ConfigError::EmptyResourceType("e2e-buyer-1".to_owned()))
+    );
 
     let mut cfg = suite();
     "*".clone_into(&mut cfg.rules[0].resource_type);
-    assert!(matches!(
+    assert_eq!(
         cfg.validate(),
-        Err(ConfigError::Wildcard(id)) if id == "e2e-buyer-1"
-    ));
+        Err(ConfigError::Wildcard("e2e-buyer-1".to_owned()))
+    );
 
     let mut cfg = suite();
     "*".clone_into(&mut cfg.unconditional_grants[0].resource_type);
-    assert!(matches!(
+    assert_eq!(
         cfg.validate(),
-        Err(ConfigError::Wildcard(id)) if id == "orders-producer-event-type-produce"
-    ));
+        Err(ConfigError::Wildcard(
+            "orders-producer-event-type-produce".to_owned()
+        ))
+    );
 
     let mut cfg = suite();
     "gts.cf.bss.pricing.*".clone_into(&mut cfg.rules[0].resource_type);
@@ -592,11 +617,9 @@ fn blank_predicate_property_is_refused() {
     for blank in ["", "  "] {
         let mut cfg = suite();
         blank.clone_into(&mut cfg.rules[0].paths[0].predicates[0].property);
-        assert!(
-            matches!(
-                cfg.validate(),
-                Err(ConfigError::EmptyProperty(ref id)) if id == "e2e-buyer-1"
-            ),
+        assert_eq!(
+            cfg.validate(),
+            Err(ConfigError::EmptyProperty("e2e-buyer-1".to_owned())),
             "property {blank:?} must be refused"
         );
     }

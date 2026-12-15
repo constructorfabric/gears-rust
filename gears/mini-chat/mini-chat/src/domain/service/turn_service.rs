@@ -30,7 +30,7 @@ use super::{DbProvider, actions, resources};
 /// Error type for turn mutation operations (retry, edit, delete).
 /// Each variant maps to a specific HTTP status and error code.
 #[domain_model]
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum MutationError {
     ChatNotFound {
         chat_id: Uuid,

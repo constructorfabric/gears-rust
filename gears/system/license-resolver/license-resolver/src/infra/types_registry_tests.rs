@@ -76,10 +76,7 @@ async fn an_absent_or_deleted_contract_is_unregistered() {
             .contract_schema(id)
             .await
             .expect_err("nothing usable is registered");
-        assert!(
-            matches!(err, ContractRegistryError::Unregistered),
-            "{id}: expected Unregistered, got: {err:?}"
-        );
+        assert_eq!(err, ContractRegistryError::Unregistered, "{id}");
     }
 }
 

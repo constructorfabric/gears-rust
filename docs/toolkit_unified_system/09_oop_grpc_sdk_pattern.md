@@ -39,6 +39,11 @@ gears:
         working_directory: null
         environment:
           RUST_LOG: "info"
+        restart:                  # optional; these are the defaults
+          max_restarts: 5         # restarts allowed within window_secs (max 1000); 0 = no restarts
+          window_secs: 60         # must exceed the summed backoff of max_restarts restarts
+          initial_backoff_ms: 500 # doubles per restart in the window
+          max_backoff_ms: 30000
     config:
       some_setting: "value"
 ```
@@ -50,6 +55,12 @@ gears:
 - `args` — command-line arguments passed to the executable
 - `working_directory` — optional working directory for the process
 - `environment` — environment variables to set for the process
+- `restart` — how the host restarts the process after it exits without being asked to (any exit code). Restart `n`
+  in the window waits `min(initial_backoff_ms * 2^n, max_backoff_ms)`. After `max_restarts` restarts within
+  `window_secs`, or at the first exit when `max_restarts` is `0`, the host gives the gear up. The host then stays in
+  rotation but degraded: `/readyz` stays `200`, and `/health` reports code `oop_child_failed` naming the gear.
+  Restarts keep the instance id, which the host passes in `TOOLKIT_INSTANCE_ID`, and the host deregisters the
+  crashed instance first. See `docs/arch/toolkit-oop/DESIGN.md`, Profile 2
 
 ## OoP Bootstrap Library
 

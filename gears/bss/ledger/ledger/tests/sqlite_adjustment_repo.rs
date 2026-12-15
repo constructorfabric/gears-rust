@@ -357,19 +357,19 @@ async fn posted_ar_read_nets_invoice_post_ar_lines() {
     // caller's money mismatch, never corrupt stored data (which maps to a 500).
     let repo = AdjustmentRepo::new(provider.clone());
     let eur = CurrencySpec::try_new("EUR".into(), 2).unwrap();
-    assert!(matches!(
+    assert_eq!(
         repo.read_posted_ar_incl_tax_out_of_txn(&scope, tenant, invoice, &eur)
             .await,
         Err(RepoError::Money(
             bss_ledger_sdk::MoneyError::CurrencyMismatch
         ))
-    ));
+    );
     let usd3 = CurrencySpec::try_new("USD".into(), 3).unwrap();
-    assert!(matches!(
+    assert_eq!(
         repo.read_posted_ar_incl_tax_out_of_txn(&scope, tenant, invoice, &usd3)
             .await,
         Err(RepoError::Money(bss_ledger_sdk::MoneyError::ScaleMismatch))
-    ));
+    );
 }
 
 #[tokio::test]

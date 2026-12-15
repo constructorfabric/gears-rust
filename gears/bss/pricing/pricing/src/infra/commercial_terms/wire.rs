@@ -1,4 +1,6 @@
-//! Versioned receipt storage. Decoding never recalculates an issued digest or defaults a field.
+//! Versioned receipt storage. Decoding never recalculates an issued digest and never defaults a field,
+//! except the acceptance receipt's plan label (D-564): absent on a receipt written before it, so a missing
+//! label decodes as absent and an explicit `null` is corrupt.
 mod scalars;
 mod v1;
 use crate::infra::storage::RepoError;

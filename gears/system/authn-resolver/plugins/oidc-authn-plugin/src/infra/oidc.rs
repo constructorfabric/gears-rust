@@ -337,9 +337,10 @@ mod tests {
         let issuer = test_issuer_url();
 
         let result = discovery.get_config(&issuer).await;
-        assert!(
-            matches!(result, Err(AuthNError::IdpUnreachable)),
-            "cold cache miss with unreachable IdP should return IdpUnreachable: {result:?}"
+        assert_eq!(
+            result.unwrap_err(),
+            AuthNError::IdpUnreachable,
+            "cold cache miss with unreachable IdP should return IdpUnreachable"
         );
     }
 
@@ -355,9 +356,10 @@ mod tests {
 
         let result = discovery.get_config(&issuer).await;
 
-        assert!(
-            matches!(result, Err(AuthNError::IdpUnreachable)),
-            "HTTP discovery URL should be rejected by strict policy: {result:?}"
+        assert_eq!(
+            result.unwrap_err(),
+            AuthNError::IdpUnreachable,
+            "HTTP discovery URL should be rejected by strict policy"
         );
     }
 
@@ -379,9 +381,10 @@ mod tests {
 
         let result = discovery.validate_config(metadata, &discovery_url);
 
-        assert!(
-            matches!(result, Err(AuthNError::IdpUnreachable)),
-            "HTTP JWKS URI should be rejected while accepting discovery metadata: {result:?}"
+        assert_eq!(
+            result.unwrap_err(),
+            AuthNError::IdpUnreachable,
+            "HTTP JWKS URI should be rejected while accepting discovery metadata"
         );
     }
 
@@ -402,7 +405,7 @@ mod tests {
 
         let result = discovery.get_config(&issuer).await;
 
-        assert!(matches!(result, Err(AuthNError::IdpUnreachable)));
+        assert_eq!(result.unwrap_err(), AuthNError::IdpUnreachable);
         assert_eq!(
             breakers.state_for_host(&host_key(&issuer)),
             Some(State::Open)
@@ -426,9 +429,10 @@ mod tests {
         let issuer = test_issuer_url();
 
         let result = discovery.get_config(&issuer).await;
-        assert!(
-            matches!(result, Err(AuthNError::IdpUnreachable)),
-            "expired entry with unreachable IdP should fail closed: {result:?}"
+        assert_eq!(
+            result.unwrap_err(),
+            AuthNError::IdpUnreachable,
+            "expired entry with unreachable IdP should fail closed"
         );
     }
 
@@ -443,9 +447,10 @@ mod tests {
         let issuer = test_issuer_url();
 
         let result = discovery.get_config(&issuer).await;
-        assert!(
-            matches!(result, Err(AuthNError::IdpUnreachable)),
-            "cold cache with unreachable IdP and no stale entry should return IdpUnreachable: {result:?}"
+        assert_eq!(
+            result.unwrap_err(),
+            AuthNError::IdpUnreachable,
+            "cold cache with unreachable IdP and no stale entry should return IdpUnreachable"
         );
     }
 }

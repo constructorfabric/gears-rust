@@ -726,11 +726,11 @@ async fn segments_are_kept_ahead_of_appends(engine: Engine) {
         let batch: Vec<_> = (0..1000).map(|n| keyed("k", 1000 + n)).collect();
         let appended = append(backend.as_ref(), &spec.topic, &batch).await;
         assert_eq!(
-            format!("{appended:?}"),
-            format!(
-                "Heads([Head {{ at: {at:?}, sequence: Sequence({}) }}])",
-                1000 * (round + 1)
-            )
+            appended,
+            Appended::Heads(vec![Head {
+                at: at.clone(),
+                sequence: Sequence::assigned(1000 * (round + 1)),
+            }])
         );
     }
 

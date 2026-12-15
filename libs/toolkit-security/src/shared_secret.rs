@@ -59,7 +59,7 @@ impl std::fmt::Debug for SharedSecretInternalAuthenticator {
 pub const REDACTED_PLACEHOLDER: &str = "<redacted>";
 
 /// Why a shared secret was refused.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidSharedSecret {
     /// The secret was empty, which would authenticate an empty token.
     #[error("shared secret must not be empty")]

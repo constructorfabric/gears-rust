@@ -14,7 +14,7 @@ use tracing::debug;
 /// boundary: validation errors become `Unauthorized`; connectivity errors become
 /// `ServiceUnavailable`.
 #[domain_model]
-#[derive(Debug, Error)]
+#[derive(Debug, PartialEq, Eq, Error)]
 pub enum AuthNError {
     /// JWT signature verification failed.
     #[error("signature invalid")]

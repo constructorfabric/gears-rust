@@ -78,14 +78,15 @@
 | P-D-254 | M | `GET /approval-units` refuses a query key it does not declare | DECIDED 2026-10-02 · Owner, 2026-10-02 (ask 62) |
 | P-D-255 | M | A unit says whether its reader may reject or withdraw it, and approve includes the grant | DECIDED 2026-10-02 · Owner, 2026-10-02 (ask 63); amends P-D-228 |
 | P-D-257 | M | The derived type list carries each type's latest version | DECIDED 2026-10-02 · Owner, 2026-10-02; run 9.12; amends P-D-231 |
-| P-D-258 | H | A published usage SKU keeps its metering | DECIDED 2026-10-02 · Owner, 2026-10-02; run 9.13; amends P-D-232, P-D-251 |
-| P-D-259 | H | A usage SKU sells a derived usage type, and its unit is that type's | DECIDED 2026-10-02 · Owner, 2026-10-02; run 9.13; amends P-D-207, P-D-229, P-D-232, P-D-251 |
+| P-D-258 | H | A published usage SKU keeps its metering | DECIDED 2026-10-02 · Owner, 2026-10-02; run 9.13; amends P-D-232, P-D-251; extended by P-D-286 |
+| P-D-259 | H | A usage SKU sells a derived usage type, and its unit is that type's | DECIDED 2026-10-02 · Owner, 2026-10-02; run 9.13; amends P-D-207, P-D-229, P-D-232, P-D-251; amended by P-D-286 |
 | P-D-261 | M | The SKU, derived-type and category lists answer 304 | DECIDED 2026-10-03 · Owner, 2026-10-03 (asks 56, 57); extends P-D-247; amended 2026-10-04 (the derived-type list revalidates; `no-cache`, not `no-store`) |
 | P-D-262 | M | Every actor id a read shows carries its current name (twin of pricing D-519) | DECIDED 2026-10-03 · Owner, 2026-10-02 (ask 32: names on the server, through AM); extends P-D-213, P-D-224, P-D-231; amended 2026-10-03 (one lookup per inbox card); amended 2026-10-04 (a resolved name is reused for five minutes per caller) |
 | P-D-263 | M | A retired SKU or category can be archived, and its list hides it by default (twin of pricing D-522) | DECIDED 2026-10-03 · Owner, 2026-10-03 ("archived"; ask 58b); extends P-D-208, P-D-210, P-D-211, P-D-215; amended 2026-10-03 (branch review) |
 | P-D-264 | M | A text function on `lifecycle` filters by the lifecycles it matches | DECIDED 2026-10-03 · Owner, 2026-10-03 ("yes, add it"); amends P-D-249 |
 | P-D-265 | M | The PEP gate asks the PDP for the caller's tenant only (twin of pricing D-523) | DECIDED 2026-10-04 · Owner, 2026-10-04 (the approval lists under a root tenant); amended by P-D-283 |
 | P-D-283 | M | A service principal reads SKU heads in another tenant through the in-process registry (`service_read`) | DECIDED 2026-12-03 · Owner, 2026-12-03 (service credentials: pricing's fulfilment check reads the SKUs as its caller); amends P-D-222, P-D-265 |
+| P-D-286 | H | A recurring or one-time SKU may have a unit, and every read serves it | DECIDED 2026-12-13 · Owner, 2026-12-13; twin of pricing D-565; amends P-D-259; extends P-D-258 |
 
 ## Entries
 
@@ -2040,6 +2041,8 @@ A legacy raw draft may be patched onto a derived ref, and that patch drops its u
 
 **Source:** Owner, 2026-10-02 ("я склоняюсь к тому что бы не копировать", "нам нужно создание sku с сырыми типами?" … "да"). Run 9.13. Amends P-D-207, P-D-229, P-D-232 and P-D-251.
 
+**Amended by P-D-286 (2026-12-13).** A recurring or one-time SKU serves its own stored unit. Null for a non-usage SKU now holds for a bundle only.
+
 #### P-D-261 [M] The SKU, derived-type and category lists answer 304
 
 **Status:** DECIDED 2026-10-03.
@@ -2214,3 +2217,24 @@ P-D-215. Amended by the branch review, 2026-10-03.
 - **The tests.** `infra/reference_registry_tests.rs`: `a_service_principal_of_another_tenant_reads_the_skus_on_one_service_read_decision` (both reads and both subject types, one decision `(sku, service_read, context = seller, RootOnly, target seller)` per call), `a_service_path_scope_without_the_named_tenant_is_refused` (a root assignment's `In([root])` is 403), `a_caller_of_another_tenant_that_is_not_a_service_subject_is_an_owner_mismatch` (a user and another gear's system subject, and no PDP call), `a_service_principal_of_another_tenant_keeps_the_owner_check_on_every_other_method`, `a_nil_subject_or_tenant_on_the_service_path_is_refused_before_the_pdp` and `the_system_actor_and_an_own_tenant_service_subject_keep_their_paths`. `authz_tests`: `a_read_in_a_named_tenant_asks_that_tenant_and_must_hold_it` and `eighteen_permissions_cover_exactly_the_declared_pairs_and_inventory`.
 
 **Source:** Owner, 2026-12-03 (the platform moves to service credentials; pricing's fulfilment check reads the SKUs as its caller). Answers the SKU read of pricing D-555. Amends P-D-222, P-D-265.
+
+#### P-D-286 [H] A recurring or one-time SKU may have a unit, and every read serves it
+
+**Status:** DECIDED 2026-12-13.
+
+A price per unit counts something: a seat, a piece, a licence. The SKU says what. P-D-259 served `unit` as null for every SKU that is not a usage SKU, so a recurring SKU created with `unit: "seat"` read back as a SKU without one, and its first publish lost the unit. Pricing accepts a `per_unit` price on such a SKU and refuses the sale, because the line has no unit (pricing D-504).
+
+- **What has a unit.** A recurring or one-time SKU may name the unit it counts. It is optional: a flat price needs none. A usage SKU sells its usage type's unit, stored on the type, and a bundle has none (`BUNDLE_HAS_NO_METER`). Neither changes.
+- **Every read serves it.** The card, the list, `GET /skus/{id}/versions`, the version as of a date, the receipt of a write, the unit under review, and the in-process registry that pricing reads (`sku_for_write`, `skus_for_write`, `sku_version_as_of`) serve the stored unit of a recurring or one-time SKU. The history and the events name a changed SKU and carry no content, so neither changes.
+- **The one read that does not.** Pricing's browse contract (`CatalogSku.metering_unit`) says that a SKU with that field is metered, and it has no other flag. The catalog provider serves it for a usage SKU only, as before: a seat there would make the SKU look metered.
+- **The head and its newest version agree.** Pricing judges the head when a price is authored, and the sale reads the version in force on its date. Both are written in one transaction from one content, at a publish and at every applied change, and a version's date is never before the latest one. So the newest version holds the head's unit. A change dated in the future is the one difference a reader can see: the head has the unit at once, and the version in force has it from that date.
+- **No migration.** An earlier build dropped the unit from the content it read before it wrote that content back, so a publish stored null on the head and in the version alike, and a change that named the unit stored it on both. No published head holds a unit that its newest version lacks, so a migration would match no row. The proof is a test that reads the two rows themselves after a publish and after each kind of change, on both backends: a write that gives the head a unit and not the version, or the reverse, fails it. A draft kept the unit it was given, and now it serves it and publishes it. A published SKU that lost its unit takes it again through the change door.
+- **A published SKU without a unit takes one** through `POST /skus/{id}/changes`. The new version holds it.
+- **A published unit stays.** A change that renames or removes the unit of a published or deprecated recurring or one-time SKU is refused: a seat that becomes a pack would change what every price of the SKU means. The code is `SKU_UNIT_IMMUTABLE` on `unit`: 400 at the change door, before any catalog is asked, 400 at submit, and 409 at apply, judged on the head as it is then. One predicate, `unit_moves`, is that judgement in all three places. It is the twin of `metering_moves` (P-D-258). Sell another unit through a new SKU.
+- **A type change keeps its own rules.** It needs a SKU with no live reference (`SKU_TYPE_FROZEN`), so no price counts in the old unit. Between recurring and one-time the unit stays, and a change that also renames it is `SKU_UNIT_IMMUTABLE`. A change to a bundle or to a usage SKU drops the unit, and the request need not clear it. A draft that leaves usage drops the meter's unit in the same way.
+- **A blank unit is no unit**, on a SKU of any type, as P-D-232 says for a usage SKU. It is stored as null, and on a published SKU that has a unit it is a removal.
+- **A leftover meter.** A recurring or one-time SKU may still name a derived usage type, for example after a draft changed its type. Its row cannot store a unit beside that ref (P-D-259). Naming a unit on it is 400 `DERIVED_UNIT_MISMATCH` on `unit`, the usage type's own unit included: at a draft's create and PATCH, whichever of the type, the ref and the unit the PATCH moves, and now at the change door as well, where the unit was dropped without a word. Clear `usage_type_ref`, in the same request or before it.
+- **A pending unit.** A change or a publish submitted before this build, on a SKU whose draft held a unit, shows its reviewer a new generation once: the content now includes the unit, so the first approve is 400 `UNIT_STALE`. A pending change that an earlier build let name a second unit, or a unit beside a derived ref, is refused at apply with its code, 409, and stays pending.
+- **The tests.** `api/rest/sku_unit_tests.rs`: the reads, the rows behind them after a publish, a change and a type change, the change door, the refusals at the three places, the approvals that were pending before, the type changes, the drafts and the blank unit. On Postgres: `tests/postgres_sku_unit.rs`. With pricing: `tests/derived_meter_e2e.rs`, `a_seat_sells_per_unit_through_pricing_on_the_unit_products_serves`.
+
+**Source:** Owner, 2026-12-13. Twin of pricing D-565. Amends P-D-259. Extends P-D-258.

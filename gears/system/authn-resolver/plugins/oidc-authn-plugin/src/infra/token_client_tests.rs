@@ -238,9 +238,10 @@ async fn post_to_unreachable_endpoint_returns_idp_unreachable() {
     let result = tc
         .post_client_credentials(&endpoint, &request, &scopes)
         .await;
-    assert!(
-        matches!(result, Err(AuthNError::IdpUnreachable)),
-        "should return IdpUnreachable: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::IdpUnreachable,
+        "should return IdpUnreachable"
     );
 }
 
@@ -287,7 +288,7 @@ async fn post_to_endpoint_with_invalid_json_returns_parse_failure() -> anyhow::R
         .post_client_credentials(&endpoint, &request, &scopes)
         .await;
 
-    assert!(matches!(result, Err(AuthNError::TokenResponseParseFailed)));
+    assert_eq!(result.unwrap_err(), AuthNError::TokenResponseParseFailed);
     Ok(())
 }
 
@@ -320,7 +321,7 @@ async fn token_endpoint_breaker_opens_after_retryable_failure_and_blocks_host() 
     let first = tc
         .post_client_credentials(&endpoint_url, &request, &scopes)
         .await;
-    assert!(matches!(first, Err(AuthNError::IdpUnreachable)));
+    assert_eq!(first.unwrap_err(), AuthNError::IdpUnreachable);
     assert_eq!(
         breakers.state_for_host(&host_key(&endpoint_url)),
         Some(State::Open)
@@ -330,7 +331,7 @@ async fn token_endpoint_breaker_opens_after_retryable_failure_and_blocks_host() 
     let second = tc
         .post_client_credentials(&endpoint_url, &request, &scopes)
         .await;
-    assert!(matches!(second, Err(AuthNError::IdpUnreachable)));
+    assert_eq!(second.unwrap_err(), AuthNError::IdpUnreachable);
     assert_eq!(
         calls.load(Ordering::SeqCst),
         1,
@@ -427,9 +428,10 @@ async fn exchange_rejects_untrusted_discovery_issuer_before_posting_credentials(
         .exchange(&make_request("svc", "secret"), &issuer_trust)
         .await;
 
-    assert!(
-        matches!(result, Err(AuthNError::UntrustedIssuer)),
-        "untrusted discovery issuer should fail before token endpoint POST: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::UntrustedIssuer,
+        "untrusted discovery issuer should fail before token endpoint POST"
     );
     assert_eq!(
         token_calls.load(Ordering::SeqCst),
@@ -559,10 +561,7 @@ async fn token_post_lost_after_sending_is_not_sent_again() -> anyhow::Result<()>
         .post_client_credentials(&endpoint_url, &request, &scopes)
         .await;
 
-    assert!(
-        matches!(result, Err(AuthNError::IdpUnreachable)),
-        "{result:?}"
-    );
+    assert_eq!(result.unwrap_err(), AuthNError::IdpUnreachable, "");
     assert_eq!(endpoint.connections(), 1, "the token POST was sent again");
     Ok(())
 }
@@ -587,9 +586,6 @@ async fn token_body_stall_is_an_idp_failure() -> anyhow::Result<()> {
         .post_client_credentials(&endpoint_url, &request, &scopes)
         .await;
 
-    assert!(
-        matches!(result, Err(AuthNError::IdpUnreachable)),
-        "{result:?}"
-    );
+    assert_eq!(result.unwrap_err(), AuthNError::IdpUnreachable, "");
     Ok(())
 }

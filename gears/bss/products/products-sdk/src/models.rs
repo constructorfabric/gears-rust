@@ -155,6 +155,9 @@ pub struct Sku {
     pub invoice_line_template: Option<String>,
     pub billing_timing: Option<BillingTiming>,
     pub usage_type_ref: Option<String>,
+    /// What the SKU counts (P-D-286): a recurring or one-time SKU's own unit (a seat, a licence),
+    /// or a usage SKU's unit, which is its usage type's (P-D-259). `None` on a bundle, and on a SKU
+    /// that has no unit. Pricing needs it to sell a price per unit.
     pub unit: Option<String>,
     pub type_change_pending: bool,
     pub pending_unit_id: Option<Uuid>,
@@ -197,6 +200,9 @@ pub struct SkuContent {
     pub invoice_line_template: Option<String>,
     pub billing_timing: Option<BillingTiming>,
     pub usage_type_ref: Option<String>,
+    /// What the SKU counts (P-D-286): a recurring or one-time SKU's own unit (a seat, a licence),
+    /// or a usage SKU's unit, which is its usage type's (P-D-259). `None` on a bundle, and on a SKU
+    /// that has no unit. Pricing needs it to sell a price per unit.
     pub unit: Option<String>,
 }
 impl From<&Sku> for SkuContent {

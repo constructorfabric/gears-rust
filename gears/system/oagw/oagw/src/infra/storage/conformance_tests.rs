@@ -1955,9 +1955,13 @@ async fn case_route_overlap_reports_the_lowest_id_then_first_method(f: &Fixture)
             .create(with_methods(http_route(tenant, up.id, "/v1", 0), methods))
             .await
             .unwrap_err();
-        assert!(
-            matches!(err, RepositoryError::RouteOverlap(o) if o == RouteOverlap { id: id(expected.0), method: expected.1 }),
-            "{methods:?}: {err:?}"
+        assert_eq!(
+            err,
+            RepositoryError::RouteOverlap(RouteOverlap {
+                id: id(expected.0),
+                method: expected.1
+            }),
+            "{methods:?}"
         );
     }
 }
@@ -1990,9 +1994,12 @@ async fn case_route_update_follows_the_overlap_rule(f: &Fixture) {
         &[Get, Post],
     );
     let err = f.routes.update(onto_taken).await.unwrap_err();
-    assert!(
-        matches!(err, RepositoryError::RouteOverlap(RouteOverlap { id, method: Get }) if id == taken.id),
-        "{err:?}"
+    assert_eq!(
+        err,
+        RepositoryError::RouteOverlap(RouteOverlap {
+            id: taken.id,
+            method: Get
+        })
     );
     let stored = f.routes.get_by_id(tenant, route.id).await.unwrap();
     assert_eq!(stored.match_rules, route.match_rules);

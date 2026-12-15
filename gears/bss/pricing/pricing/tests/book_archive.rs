@@ -535,6 +535,43 @@ async fn an_unarchive_after_the_ticker_finished_the_release_rereserves_the_entry
     draft(&f, entry).await;
 }
 
+/// D-565 judges creates only. A `per_unit` entry written before the rule, whose SKU has no unit, is
+/// re-reserved by an unarchive as any other entry: the rule never takes an entry away.
+#[tokio::test]
+async fn an_unarchive_rereserves_a_per_unit_entry_whose_sku_has_no_unit() {
+    for kind in [SkuType::Recurring, SkuType::OneTime] {
+        let (f, catalog) = plan_support::setup().await;
+        let book = new_book(&f, "old").await;
+        let sku = catalog.sku(kind);
+        let entry = if kind == SkuType::Recurring {
+            door_entry(&f, book, sku).await
+        } else {
+            let (s, b, _) = f
+                .call(
+                    "POST",
+                    &format!("/price-books/{book}/entries"),
+                    json!({"sku_id": sku, "model": "per_unit"}),
+                    None,
+                    Some("one-time"),
+                )
+                .await;
+            assert_eq!(s, 201, "{b}");
+            id_of(&b["id"])
+        };
+        catalog.unit(sku, None);
+        archive(&f, book).await;
+        assert_eq!(held(&catalog, entry), ReferenceState::Released);
+        let tag = book_tag(&f, book).await;
+        let (s, b, _) = mark(&f, book, "unarchive", Some(&tag)).await;
+        assert_eq!(s, 200, "{b}");
+        assert_eq!(b["released_entries"], json!([]), "{kind:?}: {b}");
+        assert_eq!(reference_state(&f, entry).await, "confirmed", "{kind:?}");
+        let ops = ops_for(&f, entry).await;
+        let rereserve = ops.iter().find(|op| op.kind == "rereserve").unwrap();
+        assert_eq!(rereserve.state, "done", "{rereserve:?}");
+    }
+}
+
 /// D-522 (review RF-P item 9): the `archived` term joins the rest of the book list's `$filter`,
 /// which still applies; two terms that disagree keep no book; and an `archived` term under `or`
 /// is 400 before any read.

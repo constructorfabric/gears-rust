@@ -659,8 +659,9 @@ async fn a_type_preview_needs_read_and_the_change_it_previews_still_needs_admin(
         .register_types(&producer_ctx, candidate)
         .await
         .expect_err("making the change is still administration");
-    assert!(
-        matches!(refused, DomainError::AccessDenied),
+    assert_eq!(
+        refused,
+        DomainError::AccessDenied,
         "the refusal is a permission refusal, got {refused}"
     );
 }
@@ -1030,8 +1031,9 @@ async fn no_new_work_starts_after_the_budget_is_spent() {
         )
         .await
         .expect_err("an ingest does not start under a spent budget");
-    assert!(
-        matches!(refused, DomainError::Deadline),
+    assert_eq!(
+        refused,
+        DomainError::Deadline,
         "expected a deadline refusal, got {refused}"
     );
 
@@ -1052,8 +1054,9 @@ async fn no_new_work_starts_after_the_budget_is_spent() {
         )
         .await
         .expect_err("a compound read does not start under a spent budget");
-    assert!(
-        matches!(refused, DomainError::Deadline),
+    assert_eq!(
+        refused,
+        DomainError::Deadline,
         "expected a deadline refusal, got {refused}"
     );
 
@@ -1121,8 +1124,9 @@ async fn no_new_work_starts_after_the_budget_is_spent() {
         ),
     ];
     for (what, error) in reads {
-        assert!(
-            matches!(error, DomainError::Deadline),
+        assert_eq!(
+            error,
+            DomainError::Deadline,
             "{what} must refuse a spent deadline, got {error}"
         );
     }

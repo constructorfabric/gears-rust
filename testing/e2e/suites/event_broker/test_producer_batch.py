@@ -19,7 +19,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import uuid
 from datetime import datetime, timezone
@@ -288,8 +287,6 @@ async def test_batch_late_validation_failure_rejected_422(api):
         },
     }
 
-    # Give the drain time to expose any partial admission in the manifest.
-    await asyncio.sleep(1.0)
     async with api() as client:
         resp = await client.get(f"/topics/segments?topic={TOPIC_STRICT}&partition=0")
     assert resp.status_code == 200

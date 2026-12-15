@@ -473,7 +473,10 @@ rules:
     actions: ["read"]
     paths: []
 "#;
-    assert!(matches!(compile(yaml), Err(ConfigError::EmptyPaths(id)) if id == "no-paths"));
+    assert_eq!(
+        compile(yaml).unwrap_err(),
+        ConfigError::EmptyPaths("no-paths".to_owned())
+    );
 }
 
 #[test]

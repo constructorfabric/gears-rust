@@ -5,6 +5,7 @@ use bytes::Bytes;
 use secrecy::ExposeSecret;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use toolkit_auth::{HttpClientBuilderExt, TokenProvider};
 use toolkit_canonical_errors::{CanonicalError, Problem};
 use toolkit_http::{HttpClient, HttpClientBuilder, HttpResponse, RequestBuilder};
 use toolkit_security::SecurityContext;
@@ -17,8 +18,8 @@ use crate::error::EventBrokerError;
 use crate::gts::EventV1;
 use crate::ids::{ConsumerGroupId, ProducerId, SubscriptionId};
 use crate::models::{
-    ConsumerGroup, ConsumerGroupQuery, CreateConsumerGroupRequest, EventType, Page,
-    PartitionAssignment, PartitionRange, ResetScope, Subscription, Topic, TopicSegment,
+    ConsumerGroup, ConsumerGroupQuery, CreateConsumerGroupRequest, EventType, EventTypeQuery, Page,
+    PartitionAssignment, PartitionRange, ResetScope, Subscription, Topic, TopicQuery, TopicSegment,
 };
 use crate::rest::stream;
 use crate::rest::wire;
@@ -55,12 +56,31 @@ fn request_timeout(sync_wait: std::time::Duration) -> std::time::Duration {
 }
 
 /// Builds an [`HttpClient`] whose per-request timeout bounds the time to the
-/// response head.
-fn build_http(timeout: std::time::Duration) -> Result<HttpClient, EventBrokerError> {
-    HttpClientBuilder::new()
-        .timeout(timeout)
+/// response head. Under [`Bearer::FromProvider`] the client's auth layer sets the
+/// provider's current token on every request it sends, each retry included. The
+/// layer waits for that token before the timeout starts, so a slow or failing
+/// identity provider can hold a call longer than the timeout; a token failure is a
+/// transport error, which the client retries on idempotent requests.
+fn build_http(
+    timeout: std::time::Duration,
+    bearer: &Bearer,
+) -> Result<HttpClient, EventBrokerError> {
+    let builder = HttpClientBuilder::new().timeout(timeout);
+    let builder = match bearer {
+        Bearer::FromContext => builder,
+        Bearer::FromProvider(provider) => builder.with_bearer_auth(provider.clone()),
+    };
+    builder
         .build()
         .map_err(|err| EventBrokerError::Transport(err.to_string()))
+}
+
+/// Where every request's bearer comes from.
+enum Bearer {
+    /// The bearer of the call's `SecurityContext`, when it carries one.
+    FromContext,
+    /// The provider's current token, on every request; the context's bearer is never sent.
+    FromProvider(TokenProvider),
 }
 
 /// Wire framing for the delivery stream.
@@ -95,6 +115,8 @@ pub struct RestBroker {
     /// ceiling, so a client asking for more than the broker allows simply gets the
     /// broker's maximum.
     sync_wait: std::time::Duration,
+    /// Where each request's bearer comes from; [`http`](Self::http) is built for it.
+    bearer: Bearer,
 }
 
 impl RestBroker {
@@ -109,11 +131,12 @@ impl RestBroker {
         // `publish.max_wait_secs`, so this is an upper bound, not a demand.
         let sync_wait = std::time::Duration::from_secs(30);
         Ok(Self {
-            http: build_http(request_timeout(sync_wait))?,
+            http: build_http(request_timeout(sync_wait), &Bearer::FromContext)?,
             base_url: base_url.into(),
             framing: StreamTransport::default(),
             debug: false,
             sync_wait,
+            bearer: Bearer::FromContext,
         })
     }
 
@@ -126,8 +149,31 @@ impl RestBroker {
     /// [`EventBrokerError::Transport`] if the rebuilt HTTP client cannot be
     /// constructed.
     pub fn with_sync_wait(mut self, wait: std::time::Duration) -> Result<Self, EventBrokerError> {
-        self.http = build_http(request_timeout(wait))?;
+        self.http = build_http(request_timeout(wait), &self.bearer)?;
         self.sync_wait = wait;
+        Ok(self)
+    }
+
+    /// Sends a bearer from `provider` on every request instead of the call's context's:
+    /// each unary call, each retry attempt, each stream connect and reconnect. The
+    /// provider keeps its token fresh, so a long-running service never sends an expired
+    /// one, although the SDK keeps one context per consumer and per producer.
+    ///
+    /// Such a client speaks for the provider's one identity. Build one per service
+    /// client, and pass contexts that name that client's subject and tenant: the SDK
+    /// reads them locally. A client that forwards each user's own token is built
+    /// without a provider.
+    ///
+    /// # Errors
+    ///
+    /// [`EventBrokerError::Transport`] if the rebuilt HTTP client cannot be constructed.
+    pub fn with_token_provider(
+        mut self,
+        provider: TokenProvider,
+    ) -> Result<Self, EventBrokerError> {
+        let bearer = Bearer::FromProvider(provider);
+        self.http = build_http(request_timeout(self.sync_wait), &bearer)?;
+        self.bearer = bearer;
         Ok(self)
     }
 
@@ -168,11 +214,33 @@ impl RestBroker {
         format!("{}{path}", self.base_url.trim_end_matches('/'))
     }
 
-    /// Attaches the caller's tenant bearer credential, if present, so the broker
-    /// authorizes the request as that tenant. The secret is exposed only here,
-    /// at the transport boundary.
+    /// The context's bearer this client attaches by hand: the context's own, or none
+    /// for a client built with a token provider, whose HTTP client sets the provider's
+    /// token itself.
+    pub(crate) fn context_bearer<'a>(
+        &self,
+        ctx: &'a SecurityContext,
+    ) -> Option<&'a secrecy::SecretString> {
+        match self.bearer {
+            Bearer::FromContext => ctx.bearer_token(),
+            Bearer::FromProvider(_) => None,
+        }
+    }
+
+    /// How the wire log names a request's bearer: whether one is sent, never the token.
+    pub(crate) fn authorization_label(&self, ctx: &SecurityContext) -> &'static str {
+        match (&self.bearer, ctx.bearer_token()) {
+            (Bearer::FromProvider(_), _) | (Bearer::FromContext, Some(_)) => "Bearer <redacted>",
+            (Bearer::FromContext, None) => "<none>",
+        }
+    }
+
+    /// Attaches the context's bearer, when this client sends it, so the broker
+    /// authorizes the request as the caller. A client built with a token provider
+    /// attaches nothing here: its HTTP client sets the provider's current token on
+    /// every request. The secret is exposed only at this transport boundary.
     pub(crate) fn authed(&self, rb: RequestBuilder, ctx: &SecurityContext) -> RequestBuilder {
-        match ctx.bearer_token() {
+        match self.context_bearer(ctx) {
             Some(token) => rb.bearer_auth(token.expose_secret()),
             None => rb,
         }
@@ -291,7 +359,7 @@ impl RestBroker {
     }
 
     /// Logs the outgoing request. The bearer token is never printed - only
-    /// whether one is attached - so a debug trace is safe to share.
+    /// whether one is sent - so a debug trace is safe to share.
     fn log_request(
         &self,
         method: Method,
@@ -299,11 +367,7 @@ impl RestBroker {
         ctx: &SecurityContext,
         body: Option<&serde_json::Value>,
     ) {
-        let authorization = if ctx.bearer_token().is_some() {
-            "Bearer <redacted>"
-        } else {
-            "<none>"
-        };
+        let authorization = self.authorization_label(ctx);
         let content_type = if body.is_some() {
             "application/json"
         } else {
@@ -446,6 +510,37 @@ fn interest_to_wire(interest: &crate::api::SubscriptionInterest) -> wire::Intere
             expression: f.expression().to_owned(),
         }),
     }
+}
+
+/// Renders one `$filter` clause over a GTS id list: `field eq '<id>'` for a
+/// single id, `field in ('a','b')` for several, `None` for an empty list.
+fn id_filter(field: &str, ids: &[impl std::fmt::Display]) -> Option<String> {
+    match ids {
+        [] => None,
+        [id] => Some(format!("{field} eq '{id}'")),
+        ids => {
+            let quoted: Vec<String> = ids.iter().map(|id| format!("'{id}'")).collect();
+            Some(format!("{field} in ({})", quoted.join(",")))
+        }
+    }
+}
+
+/// Decodes a paged list response into the SDK's [`Page`], mapping each wire row
+/// through `item_from_wire`.
+fn page_from_wire<T, W>(
+    page: wire::PageWire<W>,
+    item_from_wire: impl FnMut(W) -> Result<T, EventBrokerError>,
+) -> Result<Page<T>, EventBrokerError> {
+    Ok(Page {
+        items: page
+            .items
+            .into_iter()
+            .map(item_from_wire)
+            .collect::<Result<Vec<_>, _>>()?,
+        next_cursor: page.page_info.next_cursor,
+        prev_cursor: page.page_info.prev_cursor,
+        limit: u32::try_from(page.page_info.limit).unwrap_or(u32::MAX),
+    })
 }
 
 /// Parses a group's GTS instance id from a broker response into the SDK's
@@ -769,14 +864,9 @@ impl EventBrokerApi for RestBroker {
         }
         // The documented filterable fields: `id` (eq/in) and `kind` (eq).
         let mut filters = Vec::new();
-        match query.ids.as_slice() {
-            [] => {}
-            [id] => filters.push(format!("id eq '{}'", id.to_gts())),
-            ids => {
-                let quoted: Vec<String> =
-                    ids.iter().map(|id| format!("'{}'", id.to_gts())).collect();
-                filters.push(format!("id in ({})", quoted.join(",")));
-            }
+        let ids: Vec<String> = query.ids.iter().map(|id| id.to_gts()).collect();
+        if let Some(filter) = id_filter("id", &ids) {
+            filters.push(filter);
         }
         if let Some(kind) = query.kind {
             let token = wire::ConsumerGroupKindWire::from(kind).as_str();
@@ -793,16 +883,7 @@ impl EventBrokerApi for RestBroker {
         };
         let page: wire::PageWire<wire::ConsumerGroupWire> =
             self.call_json(ctx, Method::Get, &url, None).await?;
-        Ok(Page {
-            items: page
-                .items
-                .into_iter()
-                .map(consumer_group_from_wire)
-                .collect::<Result<Vec<_>, _>>()?,
-            next_cursor: page.page_info.next_cursor,
-            prev_cursor: page.page_info.prev_cursor,
-            limit: u32::try_from(page.page_info.limit).unwrap_or(u32::MAX),
-        })
+        page_from_wire(page, consumer_group_from_wire)
     }
 
     async fn delete_consumer_group(
@@ -887,9 +968,34 @@ impl EventBrokerApi for RestBroker {
         resolved.into_results()
     }
 
-    async fn list_topics(&self, ctx: &SecurityContext) -> Result<Vec<Topic>, EventBrokerError> {
-        let wires: Vec<wire::TopicWire> = self.list_all(ctx, &format!("{V1}/topics")).await?;
-        wires.into_iter().map(topic_from_wire).collect()
+    /// Sends `ids` as `$filter`. The broker rejects a `$filter` longer than 8 KiB with
+    /// `400` (`FILTER_TOO_LONG`), so one call carries about 100 ids.
+    async fn list_topics(
+        &self,
+        ctx: &SecurityContext,
+        query: TopicQuery,
+    ) -> Result<Page<Topic>, EventBrokerError> {
+        let mut params: Vec<(String, String)> = Vec::new();
+        if let Some(limit) = query.limit {
+            params.push(("limit".to_owned(), limit.to_string()));
+        }
+        if let Some(cursor) = query.cursor {
+            params.push(("cursor".to_owned(), cursor));
+        }
+        // The documented filterable field: `id` (eq/in).
+        let filter = id_filter("id", &query.ids);
+        if let Some(filter) = filter {
+            params.push(("$filter".to_owned(), filter));
+        }
+        let qs = serde_html_form::to_string(&params).unwrap_or_default();
+        let url = if qs.is_empty() {
+            self.url(&format!("{V1}/topics"))
+        } else {
+            self.url(&format!("{V1}/topics?{qs}"))
+        };
+        let page: wire::PageWire<wire::TopicWire> =
+            self.call_json(ctx, Method::Get, &url, None).await?;
+        page_from_wire(page, topic_from_wire)
     }
 
     async fn list_topic_segments(
@@ -927,31 +1033,41 @@ impl EventBrokerApi for RestBroker {
         })
     }
 
+    /// Sends `ids` and `topics` as one `$filter`. The broker rejects a `$filter`
+    /// longer than 8 KiB with `400` (`FILTER_TOO_LONG`), so one call carries
+    /// about 100 ids or topics.
     async fn list_event_types(
         &self,
         ctx: &SecurityContext,
-    ) -> Result<Vec<EventType>, EventBrokerError> {
-        let wires: Vec<wire::EventTypeWire> =
-            self.list_all(ctx, &format!("{V1}/event-types")).await?;
-        wires.into_iter().map(event_type_from_wire).collect()
-    }
-
-    async fn get_event_type(
-        &self,
-        ctx: &SecurityContext,
-        id: &str,
-    ) -> Result<EventType, EventBrokerError> {
-        // No dedicated route: fetch the list and select by id (design - Branch
-        // gaps).
-        let wires: Vec<wire::EventTypeWire> =
-            self.list_all(ctx, &format!("{V1}/event-types")).await?;
-        let found = wires.into_iter().find(|w| w.id == id).ok_or_else(|| {
-            EventBrokerError::EventTypeUnknown {
-                event_type: id.to_owned(),
-                detail: "no such event type".to_owned(),
-            }
-        })?;
-        event_type_from_wire(found)
+        query: EventTypeQuery,
+    ) -> Result<Page<EventType>, EventBrokerError> {
+        let mut params: Vec<(String, String)> = Vec::new();
+        if let Some(limit) = query.limit {
+            params.push(("limit".to_owned(), limit.to_string()));
+        }
+        if let Some(cursor) = query.cursor {
+            params.push(("cursor".to_owned(), cursor));
+        }
+        // The documented filterable fields: `id` and `topic` (both eq/in).
+        let mut filters = Vec::new();
+        if let Some(filter) = id_filter("id", &query.ids) {
+            filters.push(filter);
+        }
+        if let Some(filter) = id_filter("topic", &query.topics) {
+            filters.push(filter);
+        }
+        if !filters.is_empty() {
+            params.push(("$filter".to_owned(), filters.join(" and ")));
+        }
+        let qs = serde_html_form::to_string(&params).unwrap_or_default();
+        let url = if qs.is_empty() {
+            self.url(&format!("{V1}/event-types"))
+        } else {
+            self.url(&format!("{V1}/event-types?{qs}"))
+        };
+        let page: wire::PageWire<wire::EventTypeWire> =
+            self.call_json(ctx, Method::Get, &url, None).await?;
+        page_from_wire(page, event_type_from_wire)
     }
 }
 

@@ -143,8 +143,7 @@ fn problem_of(
 
 /// The in-process listing pages by id like `GET /v1/consumer-groups`: the
 /// first page stops at `limit` with a cursor to the rest, and that cursor
-/// reaches the last group. The SDK type has no `PartialEq`, so the full
-/// structs compare through `Debug`.
+/// reaches the last group.
 #[tokio::test]
 async fn a_local_consumer_group_listing_pages_past_its_limit() {
     let harness = harness().await;
@@ -159,7 +158,7 @@ async fn a_local_consumer_group_listing_pages_past_its_limit() {
         .list_consumer_groups(&ctx, ConsumerGroupQuery::new().limit(2))
         .await
         .expect("the first page lists");
-    assert_eq!(format!("{:?}", first.items), format!("{:?}", [a, b]));
+    assert_eq!(first.items, [a.clone(), b.clone()]);
     assert_eq!(first.next_cursor, Some(format!("fwd:{}", b.id.to_gts())));
     assert_eq!(first.prev_cursor, None);
     assert_eq!(first.limit, 2);
@@ -169,7 +168,7 @@ async fn a_local_consumer_group_listing_pages_past_its_limit() {
         .list_consumer_groups(&ctx, ConsumerGroupQuery::new().limit(2).cursor(next_cursor))
         .await
         .expect("the second page lists");
-    assert_eq!(format!("{:?}", second.items), format!("{:?}", [c]));
+    assert_eq!(second.items, std::slice::from_ref(c));
     assert_eq!(second.next_cursor, None);
     assert_eq!(second.prev_cursor, Some(format!("bwd:{}", c.id.to_gts())));
     assert_eq!(second.limit, 2);
@@ -191,7 +190,7 @@ async fn a_local_consumer_group_listing_applies_its_filter() {
         .await
         .expect("the filtered listing succeeds");
 
-    assert_eq!(format!("{:?}", page.items), format!("{:?}", [b]));
+    assert_eq!(page.items, std::slice::from_ref(b));
     assert_eq!(page.next_cursor, None);
     assert_eq!(page.prev_cursor, None);
     assert_eq!(page.limit, 25);
@@ -224,11 +223,11 @@ async fn a_local_consumer_group_listing_filters_by_kind() {
         .await
         .expect("the named listing succeeds");
 
-    assert_eq!(format!("{:?}", anonymous.items), format!("{:?}", [a, b, c]));
+    assert_eq!(anonymous.items, [a.clone(), b.clone(), c.clone()]);
     assert_eq!(anonymous.next_cursor, None);
     assert_eq!(anonymous.prev_cursor, None);
     assert_eq!(anonymous.limit, 25);
-    assert_eq!(format!("{:?}", named.items), "[]");
+    assert_eq!(named.items, []);
     assert_eq!(named.next_cursor, None);
     assert_eq!(named.prev_cursor, None);
     assert_eq!(named.limit, 25);

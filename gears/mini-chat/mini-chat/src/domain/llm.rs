@@ -25,7 +25,7 @@ pub enum Role {
 
 /// A content part within a message.
 #[domain_model]
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type")]
 pub enum ContentPart {
     #[serde(rename = "text")]
@@ -225,7 +225,7 @@ pub use mini_chat_sdk::models::WebSearchContextSize;
 
 /// Whether a citation came from a file or web search.
 #[domain_model]
-#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CitationSource {
     File,

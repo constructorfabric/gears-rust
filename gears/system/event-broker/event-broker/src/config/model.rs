@@ -429,7 +429,7 @@ impl Default for SubscriptionConfig {
 /// interval). Wired into `DeliveryServiceImpl::with_heartbeat_interval` when
 /// `module.rs` constructs the service (lands with this change's Group 10 -
 /// production routing wiring).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct StreamingConfig {
     /// Idle cadence. Any frame resets it, so a delivering stream never pays for

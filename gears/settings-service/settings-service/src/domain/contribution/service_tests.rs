@@ -18,6 +18,7 @@ use toolkit_db::{DBProvider, DbError};
 use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;
 
+use super::{CredentialChecks, ItemError, Origin, Outcome, admit};
 use crate::audit::AuditOperation;
 use crate::domain::category::{CategoryKey, CategoryRepository};
 use crate::domain::contribution::{ContributionService, reason};
@@ -82,6 +83,7 @@ struct Harness {
     audit: Arc<RecordingAudit>,
     registrar: Arc<RecordingRegistrar>,
     published: Arc<RecordingPublisher>,
+    secrets: Arc<crate::test_support::RecordingSecrets>,
 }
 
 impl Harness {
@@ -107,14 +109,23 @@ impl Harness {
     ) -> Self {
         let audit = Arc::new(RecordingAudit::default());
         let registrar = Arc::new(registrar);
-        let service = Arc::new(ContributionService::new(
-            DeclarationRepo,
-            CategoryRepo,
-            ValueRepo,
-            Arc::new(GtsTypeValidator::new(source)),
-            Arc::clone(&registrar) as Arc<dyn crate::domain::contribution::SettingTypeRegistrar>,
-            Arc::clone(&audit),
-        ));
+        // The store answers through a database connection of its own, as the
+        // Credential Store of this process does: a read made from inside a
+        // transaction is refused, as it is there.
+        let secrets = Arc::new(crate::test_support::RecordingSecrets::default());
+        secrets.answer_through(Arc::clone(&db));
+        let service = Arc::new(
+            ContributionService::new(
+                DeclarationRepo,
+                CategoryRepo,
+                ValueRepo,
+                Arc::new(GtsTypeValidator::new(source)),
+                Arc::clone(&registrar)
+                    as Arc<dyn crate::domain::contribution::SettingTypeRegistrar>,
+                Arc::clone(&audit),
+            )
+            .with_secrets(Arc::clone(&secrets) as Arc<dyn crate::domain::ports::SecretManager>),
+        );
         let published = Arc::new(RecordingPublisher::default());
         let client = ContributionClient::new(
             Arc::clone(&db),
@@ -130,7 +141,33 @@ impl Harness {
             audit,
             registrar,
             published,
+            secrets,
         }
+    }
+
+    /// A credential a tenant set: the row holds the reference, the store the
+    /// text.
+    async fn set_secret(&self, declaration_id: Uuid, tenant_id: Uuid, reference: &str, text: &str) {
+        self.secrets.seed(reference, text);
+        let conn = self.db.conn().expect("connection");
+        ValueRepo
+            .insert(
+                &conn,
+                &AccessScope::allow_all(),
+                crate::domain::value::ValueDraft {
+                    declaration_id,
+                    tenant_id,
+                    value: None,
+                    secret_ref: Some(reference.to_owned()),
+                    data_classification: "secret".to_owned(),
+                    needs_review: false,
+                    needs_review_detail: None,
+                    set_by: "an-admin".to_owned(),
+                    set_by_tenant: None,
+                },
+            )
+            .await
+            .expect("value row");
     }
 
     /// The keys announced as newly registered.
@@ -333,8 +370,7 @@ async fn a_fresh_set_registers_every_declaration_and_its_categories() {
             .iter()
             .any(|(k, t)| k == key("network", "listen_port", 1).as_str() && t == PORT)
     );
-    // One event per registered row. A contribution writes no audit record —
-    // it has no scope to write it against (see `ContributionService`).
+    // One event per registered row.
     assert_eq!(h.registered_events().len(), 3);
     let stored = h
         .stored(&key("network", "proxy_enabled", 1))
@@ -1058,8 +1094,7 @@ async fn a_higher_major_carries_every_value_across_and_retires_the_predecessor()
     // The predecessor keeps its own rows; nothing was moved out from under it.
     assert_eq!(h.values_of(predecessor.id).await.len(), 2);
 
-    // Both keys evicted and both events published; the contribution path
-    // writes no audit record, having no scope to write one against.
+    // Both keys evicted and both events published.
     let events = h.published.events.lock().expect("lock");
     let registered = events.iter().any(|e| {
         matches!(e, crate::domain::ports::ValueEvent::DeclarationRegistered { key, .. }
@@ -1501,8 +1536,13 @@ impl crate::domain::contribution::SettingTypeRegistrar for JournalingRegistrar {
     }
 }
 
-/// The real repository, logging each insert.
-struct JournalingDeclarations(Journal);
+/// The real repository, logging each insert. Armed, it retires a row just
+/// before that row is locked, once: what another transaction leaves when it
+/// commits between a read of the path and the lock.
+struct JournalingDeclarations {
+    journal: Journal,
+    retire_before_lock: Arc<std::sync::atomic::AtomicBool>,
+}
 
 #[async_trait::async_trait]
 impl DeclarationRepository for JournalingDeclarations {
@@ -1561,7 +1601,7 @@ impl DeclarationRepository for JournalingDeclarations {
         scope: &AccessScope,
         draft: crate::domain::declaration::DeclarationDraft,
     ) -> Result<Declaration, crate::domain::error::DomainError> {
-        self.0
+        self.journal
             .lock()
             .expect("lock")
             .push(format!("insert {}", draft.key));
@@ -1606,6 +1646,14 @@ impl DeclarationRepository for JournalingDeclarations {
         scope: &AccessScope,
         id: Uuid,
     ) -> Result<(), crate::domain::error::DomainError> {
+        if self
+            .retire_before_lock
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            DeclarationRepo
+                .set_status(conn, scope, id, DeclarationStatus::Retired, None)
+                .await?;
+        }
         DeclarationRepo.lock_for_update(conn, scope, id).await
     }
     async fn delete<C: toolkit_db::secure::DBRunner>(
@@ -1701,7 +1749,10 @@ async fn each_setting_type_is_registered_before_its_row_is_written() {
     let journal: Journal = Arc::default();
     let db = sqlite_provider().await;
     let service = Arc::new(ContributionService::new(
-        JournalingDeclarations(Arc::clone(&journal)),
+        JournalingDeclarations {
+            journal: Arc::clone(&journal),
+            retire_before_lock: Arc::default(),
+        },
         CategoryRepo,
         ValueRepo,
         Arc::new(GtsTypeValidator::new(catalogue())),
@@ -2157,4 +2208,329 @@ async fn the_in_place_update_record_carries_the_old_and_new_display_name() {
         json!("Egress proxy"),
         "the new label"
     );
+}
+
+#[tokio::test]
+async fn a_credential_of_one_text_is_checked_as_that_text_when_its_setting_moves_to_a_new_major() {
+    // The store keeps a string as itself, so a credential that reads as a
+    // number, or as JSON, is still the text its tenant stored: under a type
+    // of one string it fits, and is not held for review for looking like
+    // something else.
+    let h = Harness::new().await;
+    let token = |major| {
+        ContributedDeclaration::new(
+            key("security", "api_token", major),
+            SECRET.to_owned(),
+            json!(""),
+            ScopeClass::Cascading,
+        )
+    };
+    assert!(h.register(vec![token(1)]).await.errors.is_empty());
+    let predecessor = h
+        .stored(&key("security", "api_token", 1))
+        .await
+        .expect("v1");
+    let (digits, braces) = (Uuid::new_v4(), Uuid::new_v4());
+    h.set_secret(predecessor.id, digits, "ref-digits", "123456")
+        .await;
+    h.set_secret(
+        predecessor.id,
+        braces,
+        "ref-braces",
+        r#"{"looks":"like json"}"#,
+    )
+    .await;
+
+    let result = h.register(vec![token(2)]).await;
+
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let successor = h
+        .stored(&key("security", "api_token", 2))
+        .await
+        .expect("v2");
+    let carried = h.values_of(successor.id).await;
+    assert_eq!(carried.len(), 2);
+    for row in &carried {
+        assert!(!row.needs_review, "{:?}", row.needs_review_detail);
+        assert!(row.secret_ref.is_some());
+    }
+}
+
+/// Runs the upgrade of `contributed` over `predecessor` as it was read
+/// before its lock was taken: the row the path selection handed over, whatever
+/// has been committed to it since.
+async fn upgrade_from(
+    h: &Harness,
+    contributed: &ContributedDeclaration,
+    predecessor: Declaration,
+) -> Result<Outcome, ItemError> {
+    let service = ContributionService::new(
+        DeclarationRepo,
+        CategoryRepo,
+        ValueRepo,
+        Arc::new(GtsTypeValidator::new(catalogue())),
+        Arc::new(RecordingRegistrar::default())
+            as Arc<dyn crate::domain::contribution::SettingTypeRegistrar>,
+        Arc::new(RecordingAudit::default()),
+    );
+    let admitted = admit(&contributed.key).expect("a contributed key");
+    let derived = service
+        .derive(contributed, Origin::Call)
+        .await
+        .expect("a value type");
+    let conn = h.db.conn().expect("connection");
+    service
+        .upgrade(
+            &conn,
+            &AccessScope::allow_all(),
+            MODULE,
+            "request",
+            contributed,
+            &admitted,
+            &derived,
+            predecessor,
+            Origin::Call,
+            &CredentialChecks::default(),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn an_upgrade_whose_predecessor_was_retired_before_its_lock_writes_nothing() {
+    // The predecessor is chosen before its lock is taken, so it may be
+    // retired in between. The upgrade is handed the row as it was read before
+    // that retirement committed, which is what the race leaves it with. It
+    // decides nothing from there: what stands on the path now is for a fresh
+    // read to say.
+    let h = Harness::new().await;
+    h.register(vec![port("listen_port", json!(8080))]).await;
+    let v1 = key("network", "listen_port", 1);
+    let read_before = h.stored(&v1).await.expect("v1");
+    assert_eq!(read_before.status, DeclarationStatus::Active);
+    h.set_value(read_before.id, Uuid::new_v4(), json!(9090))
+        .await;
+    assert!(
+        h.retire_as(MODULE, vec![v1.clone()])
+            .await
+            .errors
+            .is_empty()
+    );
+    let retired = h.stored(&v1).await.expect("v1");
+
+    let v2 = key("network", "listen_port", 2);
+    let contributed = ContributedDeclaration::new(
+        v2.clone(),
+        NARROW_PORT.to_owned(),
+        json!(8080),
+        ScopeClass::Global,
+    );
+    let refused = upgrade_from(&h, &contributed, read_before)
+        .await
+        .expect_err("the path is to be read again");
+
+    assert!(
+        matches!(&refused, ItemError::Refused { code, .. } if *code == reason::PATH_CHANGED),
+        "{refused:?}"
+    );
+    let after = h.stored(&v1).await.expect("v1");
+    assert_eq!(after.status, DeclarationStatus::Retired);
+    assert_eq!(after.updated_at, retired.updated_at, "v1 is not written");
+    assert!(h.stored(&v2).await.is_none());
+    assert_eq!(h.values_of(after.id).await.len(), 1);
+}
+
+/// A client over the repository that retires a row just before its lock,
+/// on the harness's database.
+fn client_retiring_before_lock(
+    h: &Harness,
+    armed: &Arc<std::sync::atomic::AtomicBool>,
+) -> ContributionClient<JournalingDeclarations, CategoryRepo, ValueRepo, Arc<RecordingAudit>> {
+    let service = Arc::new(ContributionService::new(
+        JournalingDeclarations {
+            journal: Arc::default(),
+            retire_before_lock: Arc::clone(armed),
+        },
+        CategoryRepo,
+        ValueRepo,
+        Arc::new(GtsTypeValidator::new(catalogue())),
+        Arc::new(RecordingRegistrar::default())
+            as Arc<dyn crate::domain::contribution::SettingTypeRegistrar>,
+        Arc::new(RecordingAudit::default()),
+    ));
+    ContributionClient::new(
+        Arc::clone(&h.db),
+        service,
+        Arc::new(crate::domain::resolution::EffectiveCache::new(
+            std::time::Duration::from_secs(30),
+        )),
+        Arc::new(RecordingPublisher::default()) as Arc<dyn crate::domain::ports::ChangePublisher>,
+    )
+}
+
+#[tokio::test]
+async fn an_item_whose_predecessor_is_retired_before_its_lock_is_read_again_from_the_path() {
+    // The retirement lands between the read of the path and the lock, the
+    // one moment it can. The first run writes nothing; the item is then run
+    // again as any other, against the path as it now is — every major
+    // retired — and gives what it would have given had the retirement come
+    // first: a first registration, nothing carried.
+    let h = Harness::new().await;
+    h.register(vec![port("listen_port", json!(8080))]).await;
+    let v1 = key("network", "listen_port", 1);
+    let predecessor = h.stored(&v1).await.expect("v1");
+    h.set_value(predecessor.id, Uuid::new_v4(), json!(9090))
+        .await;
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let client = client_retiring_before_lock(&h, &armed);
+
+    let v2 = key("network", "listen_port", 2);
+    let result = client
+        .register_declarations(
+            &SecurityContext::anonymous(),
+            MODULE.to_owned(),
+            vec![ContributedDeclaration::new(
+                v2.clone(),
+                NARROW_PORT.to_owned(),
+                json!(8080),
+                ScopeClass::Global,
+            )],
+        )
+        .await
+        .expect("register succeeds");
+
+    assert!(
+        !armed.load(std::sync::atomic::Ordering::SeqCst),
+        "the retirement landed before the lock"
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.registered, 1);
+    assert_eq!(
+        h.stored(&v1).await.expect("v1").status,
+        DeclarationStatus::Retired
+    );
+    let successor = h.stored(&v2).await.expect("v2");
+    assert_eq!(successor.status, DeclarationStatus::Active);
+    assert!(h.values_of(successor.id).await.is_empty());
+    assert_eq!(h.values_of(predecessor.id).await.len(), 1);
+}
+
+#[tokio::test]
+async fn the_secret_boundary_is_judged_against_the_predecessor_as_it_is_under_its_lock() {
+    // The boundary is there for the values an upgrade carries. A predecessor
+    // retired before its lock carries none, so it is not what refuses a
+    // successor on the other side of the boundary: the path is read again.
+    // One still active refuses it, whichever row was read before.
+    let secret_successor = || {
+        ContributedDeclaration::new(
+            key("network", "listen_port", 2),
+            SECRET.to_owned(),
+            json!(""),
+            ScopeClass::Global,
+        )
+    };
+    let v1 = key("network", "listen_port", 1);
+    let v2 = key("network", "listen_port", 2);
+
+    let h = Harness::new().await;
+    h.register(vec![port("listen_port", json!(8080))]).await;
+    let read_before = h.stored(&v1).await.expect("v1");
+    assert!(!read_before.has_secret_trait);
+    assert!(
+        h.retire_as(MODULE, vec![v1.clone()])
+            .await
+            .errors
+            .is_empty()
+    );
+    let reread = upgrade_from(&h, &secret_successor(), read_before)
+        .await
+        .expect_err("the path is to be read again");
+    assert!(
+        matches!(&reread, ItemError::Refused { code, .. } if *code == reason::PATH_CHANGED),
+        "{reread:?}"
+    );
+    assert!(h.stored(&v2).await.is_none());
+    // Read again, the path has every major retired, and the successor is a
+    // first registration whichever side of the boundary it is on.
+    assert!(h.register(vec![secret_successor()]).await.errors.is_empty());
+    assert!(h.stored(&v2).await.expect("v2").has_secret_trait);
+
+    let h = Harness::new().await;
+    h.register(vec![port("listen_port", json!(8080))]).await;
+    let active = h.stored(&v1).await.expect("v1");
+    let refused = upgrade_from(&h, &secret_successor(), active)
+        .await
+        .expect_err("values would cross the boundary");
+    assert!(
+        matches!(&refused, ItemError::Refused { code, .. } if *code == reason::SECRETNESS_CHANGED),
+        "{refused:?}"
+    );
+    assert!(h.stored(&v2).await.is_none());
+    assert_eq!(
+        h.stored(&v1).await.expect("v1").status,
+        DeclarationStatus::Active
+    );
+}
+
+#[tokio::test]
+async fn an_upgrade_does_not_carry_a_credential_nobody_checked() {
+    // The credentials are read before the upgrade's transaction. One set
+    // after that read has no verdict when the upgrade meets its row, and the
+    // upgrade stops there, before anything is written.
+    let h = Harness::new().await;
+    let token = |major| {
+        ContributedDeclaration::new(
+            key("security", "api_token", major),
+            SECRET.to_owned(),
+            json!(""),
+            ScopeClass::Cascading,
+        )
+    };
+    assert!(h.register(vec![token(1)]).await.errors.is_empty());
+    let v1 = key("security", "api_token", 1);
+    let predecessor = h.stored(&v1).await.expect("v1");
+    h.set_secret(predecessor.id, Uuid::new_v4(), "ref-late", "t0ken")
+        .await;
+
+    let service = ContributionService::new(
+        DeclarationRepo,
+        CategoryRepo,
+        ValueRepo,
+        Arc::new(GtsTypeValidator::new(catalogue())),
+        Arc::new(RecordingRegistrar::default())
+            as Arc<dyn crate::domain::contribution::SettingTypeRegistrar>,
+        Arc::new(RecordingAudit::default()),
+    );
+    let contributed = token(2);
+    let admitted = admit(&contributed.key).expect("a contributed key");
+    let derived = service
+        .derive(&contributed, Origin::Call)
+        .await
+        .expect("a value type");
+    let refused = {
+        let conn = h.db.conn().expect("connection");
+        service
+            .upgrade(
+                &conn,
+                &AccessScope::allow_all(),
+                MODULE,
+                "request",
+                &contributed,
+                &admitted,
+                &derived,
+                predecessor.clone(),
+                Origin::Call,
+                &CredentialChecks::default(),
+            )
+            .await
+            .expect_err("a credential with no verdict")
+    };
+
+    assert!(
+        matches!(&refused, ItemError::Refused { code, .. } if *code == reason::CREDENTIALS_CHANGED),
+        "{refused:?}"
+    );
+    let kept = h.stored(&v1).await.expect("v1");
+    assert_eq!(kept.status, DeclarationStatus::Active);
+    assert_eq!(kept.updated_at, predecessor.updated_at, "untouched");
+    assert!(h.stored(&contributed.key).await.is_none());
 }

@@ -1,0 +1,4 @@
+# The secrets of a local run, never committed: the passwords and client
+# secrets in .env, and the TLS key and certificates certs.sh makes.
+.env
+.certs/

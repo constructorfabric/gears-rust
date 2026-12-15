@@ -85,8 +85,9 @@ pub use gts::{
 pub use ::gts::{GtsIdPattern, GtsInstanceId, GtsTypeId};
 pub use ids::{ConsumerGroupId, EventTypeId, ProducerId, SubscriptionId};
 pub use models::{
-    ConsumerGroup, ConsumerGroupKind, ConsumerGroupQuery, CreateConsumerGroupRequest, Page,
-    PartitionAssignment, PartitionRange, ResetScope, Subscription, Topic, TopicSegment,
+    ConsumerGroup, ConsumerGroupKind, ConsumerGroupQuery, CreateConsumerGroupRequest,
+    EventTypeQuery, Page, PartitionAssignment, PartitionRange, ResetScope, Subscription, Topic,
+    TopicQuery, TopicSegment,
 };
 #[cfg(feature = "db")]
 pub use producer::producer_registration_migrations;

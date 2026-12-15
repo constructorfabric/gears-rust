@@ -289,8 +289,14 @@ async fn if_the_dlq_transaction_rolls_back_neither_handoff_nor_offset_is_durable
     if let Some(wake) = captured.lock().unwrap().take() {
         wake.fire();
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(fixture.envelopes.lock().unwrap().is_empty());
+    // Re-check across one outbox drain pass (20 x 10 ms) before asserting.
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            fixture.envelopes.lock().unwrap().is_empty(),
+            "a post-rollback wake must not sequence anything"
+        );
+    }
     assert_eq!(
         load_position(&manager, &group, &topic, delivery().partition()).await,
         Position::Earliest

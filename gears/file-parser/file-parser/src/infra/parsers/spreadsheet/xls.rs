@@ -16,7 +16,6 @@ use crate::infra::parsers::le_bytes::{f64_at, u16_at, u32_at};
 use crate::infra::parsers::limits::{ParseLimits, limit_exceeded};
 
 use super::cells::bool_text;
-use super::compound;
 use super::shared::{CellFormats, SharedStrings, error_text, number_text, rk_value};
 use super::{SheetCells, Sink, Visibility};
 
@@ -73,7 +72,6 @@ pub(super) fn read(bytes: &[u8], limits: &ParseLimits, sink: &mut Sink) -> Resul
 
 /// The BIFF stream: `Workbook` (BIFF8) or `Book` (BIFF5), at the root.
 fn workbook_stream(bytes: &[u8], limits: &ParseLimits) -> Result<Vec<u8>, DomainError> {
-    compound::check_fat_sectors(bytes)?;
     let mut file = cfb::CompoundFile::open(Cursor::new(bytes)).map_err(parse_error)?;
     // A password-protected XLSX or XLSB is a compound file holding these
     // streams instead of a ZIP.

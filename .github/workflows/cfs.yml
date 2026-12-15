@@ -57,6 +57,12 @@ jobs:
 
       - name: Setup pipx
         run: |
+          # GitHub-hosted images preset PIPX_HOME=/opt/pipx, a group-writable
+          # shared dir that pipx refuses to install into ("Cannot write the
+          # shared pip path"). Keep pipx state per-user; ~/.local/bin is the
+          # bin dir gears.mk already puts on PATH.
+          echo "PIPX_HOME=$HOME/.local/pipx" >> "$GITHUB_ENV"
+          echo "PIPX_BIN_DIR=$HOME/.local/bin" >> "$GITHUB_ENV"
           python -m pip install --user pipx
           python -m pipx ensurepath
 

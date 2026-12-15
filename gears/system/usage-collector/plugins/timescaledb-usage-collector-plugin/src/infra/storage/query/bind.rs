@@ -27,7 +27,7 @@ use toolkit_odata::filter::ODataValue;
 /// Each variant maps 1:1 to a `sqlx` `.bind` target whose Rust type matches a
 /// `usage_records` / `usage_type_catalog` column (`uuid`, `text`, `numeric`,
 /// `timestamptz`, `boolean`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SqlBind {
     /// `uuid` column bind.
     Uuid(Uuid),

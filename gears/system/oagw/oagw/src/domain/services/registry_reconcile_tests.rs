@@ -28,7 +28,7 @@ use crate::domain::repo::{
     Tags, UpstreamRepository,
 };
 use crate::domain::services::registry_state::{
-    Gate, LEASE_POLL, LEASE_TTL, RunOutcome, content_hash, gated_reconcile,
+    Gate, LEASE_POLL, LEASE_TTL, RegistryInputs, RunOutcome, content_hash, gated_reconcile,
 };
 use crate::domain::services::{
     ControlPlaneService, ControlPlaneServiceImpl, RegistryProvisionerImpl,
@@ -251,16 +251,8 @@ pub(crate) type Lookup<'a> = (Uuid, &'a str, Option<(&'a str, &'a str)>);
 pub(crate) type Resolved = Result<(Upstream, Option<Route>), Failed>;
 
 /// A lookup's error, kept typed so a test can match its variant.
-/// `DomainError` has no `PartialEq`; two are equal when their debug forms,
-/// which spell out every field, are.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Failed(pub(crate) crate::domain::error::DomainError);
-
-impl PartialEq for Failed {
-    fn eq(&self, other: &Self) -> bool {
-        format!("{:?}", self.0) == format!("{:?}", other.0)
-    }
-}
 
 /// Whether `answer` is "not found": no upstream with the alias, or no route.
 pub(crate) fn is_not_found(answer: &Resolved) -> bool {
@@ -668,6 +660,7 @@ reconcile_cases!(
     api_writes_to_registry_rows_are_rejected,
     a_lease_lost_inside_the_upstream_pass_leaves_the_rest_to_the_next_run,
     a_lease_lost_after_the_upstream_pass_leaves_the_routes_to_the_next_run,
+    a_lease_lost_during_the_read_under_the_lease_writes_nothing,
     a_shutdown_inside_the_route_pass_leaves_the_rest_to_the_next_run,
 );
 
@@ -2380,9 +2373,7 @@ async fn stopped_gated_run(b: Backend, stop: Stop, at: usize, written: (usize, u
                 &*f.provisioner,
                 &f.metrics,
                 &cancel,
-                upstreams,
-                routes,
-                Some(root),
+                &RegistryInputs::fixed(upstreams, routes, Some(root)),
             )
             .await
             .unwrap()
@@ -2434,20 +2425,25 @@ async fn stopped_gated_run(b: Backend, stop: Stop, at: usize, written: (usize, u
     );
 }
 
-// Renewals of `two_and_two` on an empty store: 1 after the (no) route
-// removals, 2 and 3 before the upstream writes, 4 after the upstream pass,
-// 5 and 6 before the route writes, 7 after the route pass.
+// Renewals of `two_and_two` on an empty store: 1 after the read under the
+// lease, 2 after the (no) route removals, 3 and 4 before the upstream
+// writes, 5 after the upstream pass, 6 and 7 before the route writes, 8
+// after the route pass.
+
+async fn a_lease_lost_during_the_read_under_the_lease_writes_nothing(b: Backend) {
+    stopped_gated_run(b, Stop::LeaseLost, 1, (0, 0)).await;
+}
 
 async fn a_lease_lost_inside_the_upstream_pass_leaves_the_rest_to_the_next_run(b: Backend) {
-    stopped_gated_run(b, Stop::LeaseLost, 3, (1, 0)).await;
+    stopped_gated_run(b, Stop::LeaseLost, 4, (1, 0)).await;
 }
 
 async fn a_lease_lost_after_the_upstream_pass_leaves_the_routes_to_the_next_run(b: Backend) {
-    stopped_gated_run(b, Stop::LeaseLost, 4, (2, 0)).await;
+    stopped_gated_run(b, Stop::LeaseLost, 5, (2, 0)).await;
 }
 
 async fn a_shutdown_inside_the_route_pass_leaves_the_rest_to_the_next_run(b: Backend) {
-    stopped_gated_run(b, Stop::Shutdown, 5, (2, 1)).await;
+    stopped_gated_run(b, Stop::Shutdown, 6, (2, 1)).await;
 }
 
 /// Two upstreams with one route each.

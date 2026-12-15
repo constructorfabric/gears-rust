@@ -23,7 +23,7 @@ pub mod ast {
     use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
     use uuid::Uuid;
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum Expr {
         And(Box<Expr>, Box<Expr>),
         Or(Box<Expr>, Box<Expr>),
@@ -90,7 +90,7 @@ pub mod ast {
         Le,
     }
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum Value {
         Null,
         Bool(bool),
@@ -138,13 +138,13 @@ impl SortDir {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrderKey {
     pub field: String,
     pub dir: SortDir,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[must_use]
 pub struct ODataOrderBy(pub Vec<OrderKey>);
 
@@ -371,7 +371,7 @@ pub fn validate_cursor_against(
 }
 
 // Cursor v1
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CursorV1 {
     pub k: Vec<String>,
     pub o: SortDir,
@@ -482,7 +482,7 @@ mod base64_url {
 }
 
 // The unified ODataQuery struct as single source of truth
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[must_use]
 pub struct ODataQuery {
     pub filter: Option<Box<ast::Expr>>,

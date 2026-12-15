@@ -38,6 +38,74 @@ async fn concurrent_exact_retry_commits_one_receipt_command_and_audit() {
     assert_eq!(a.unwrap(), b.unwrap());
     assert_eq!(f.counts().await, (1, 1, 1));
 }
+/// D-565 with D-504: a monthly price per seat. The SKU has a unit, so three seats are accepted, the
+/// receipt's binding carries `seat`, and the receipt fulfils. A date on which the SKU's version in
+/// force still had no unit is refused at the sale: the plan check reads the SKU's head.
+#[tokio::test]
+async fn a_recurring_per_unit_price_is_accepted_on_the_unit_of_its_sku() {
+    use crate::{plan_support as p, seam_support as s};
+    let mut f = AcceptanceFixture::new().await;
+    let book = p::book(&f.fixture, "seats").await;
+    let sku = f.catalog.sku(bss_products_sdk::models::SkuType::Recurring);
+    let month = (Some("month"), None, None);
+    let entry = s::entry_in_model(&f.fixture, book, sku, "recurring", "per_unit", month).await;
+    let row = s::Row {
+        price: serde_json::json!({"rate":"3.5"}),
+        ..s::Row::default()
+    };
+    s::put(&f.fixture, entry, row).await;
+    let (plan, revision_id) = p::plan(&f.fixture, "seats", book).await;
+    p::item(&f.fixture, revision_id, sku, Some(entry), "paid").await;
+    p::publish(&f.fixture, p::id_of(&plan["id"]), revision_id).await;
+    let mut content = f.catalog.content(sku);
+    assert_eq!(content.unit.as_deref(), Some("seat"));
+    content.gl_code = Some("seats".into());
+    content.tax_category = Some("standard".into());
+    content.invoice_line_template = Some("{sku}".into());
+    content.billing_timing = Some(bss_products_sdk::models::BillingTiming::Advance);
+    let mut without = content.clone();
+    without.unit = None;
+    f.catalog.version(sku, 2, "2026-08-01", without);
+
+    f.query.plan_revision_id = revision_id;
+    f.query.quantity = 3.into();
+    let select = |query: &mut bss_pricing_sdk::acceptance::NewSaleQuery,
+                  resolved: &bss_pricing_sdk::read::ResolvedBindings| {
+        query.plan_id = resolved.plan_id;
+        query.selections = resolved.cells.iter().map(|c| c.selection.clone()).collect();
+        query.resolved_bindings_digest =
+            selected_bindings_digest(resolved, &query.selections).unwrap();
+    };
+    // The version in force has no unit: D-504 refuses the sale and writes nothing.
+    let resolved = f.resolved().await;
+    select(&mut f.query, &resolved);
+    reason(
+        &f.sellability
+            .check(&f.ctx, f.query.clone(), f.meta.clone())
+            .await
+            .unwrap_err(),
+        "IncompleteCommercialInputs",
+    );
+    assert_eq!(f.counts().await, (0, 0, 0));
+
+    // The version that holds the unit is in force on the sale's date.
+    f.catalog.version(sku, 3, "2026-09-01", content);
+    let resolved = f.resolved().await;
+    select(&mut f.query, &resolved);
+    let receipt = accept(&f).await;
+    assert_eq!(receipt.query.quantity, 3.into());
+    assert_eq!(receipt.bindings.len(), 1);
+    assert_eq!(receipt.bindings[0].unit.as_deref(), Some("seat"));
+    assert!(matches!(
+        receipt.bindings[0].price.model,
+        bss_pricing_sdk::read::PriceModel::PerUnit { .. }
+    ));
+    let fulfilment = AcceptanceFixture::fulfilment_query(&receipt);
+    f.sellability
+        .check_fulfilment(&f.ctx, fulfilment)
+        .await
+        .unwrap();
+}
 #[tokio::test]
 async fn changed_payload_and_new_key_obey_distinct_uniqueness_contracts() {
     let f = AcceptanceFixture::new().await;

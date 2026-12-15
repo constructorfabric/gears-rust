@@ -36,7 +36,7 @@ jobs:
           node-version: '22.13.0'
 
       - name: Install lychee
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: lychee
 

@@ -38,6 +38,9 @@ use crate::domain::ingest::{
 use crate::test_support::{
     DenyingAuthZ, EventBrokerHarness, Grant, Json, PolicyAuthZ, StaticTypesRegistry, Tenant,
 };
+use event_broker_sdk::models::{EventTypeQuery, TopicQuery};
+use gts::GtsTypeId;
+use toolkit_gts::GtsInstanceId;
 
 const REQUEST_RESOURCE: &str = "gts.cf.core.events.request.v1~";
 const TOPIC_A: &str = "gts.cf.core.events.topic.v1~x.eb.metaauthz.a.v1";
@@ -726,11 +729,11 @@ async fn the_in_process_topic_list_keeps_only_what_the_caller_may_read() {
 
     let topics = harness
         .broker()
-        .list_topics(&caller())
+        .list_topics(&caller(), TopicQuery::new())
         .await
         .expect("the list answers");
 
-    let ids: Vec<&str> = topics.iter().map(|topic| topic.id.as_ref()).collect();
+    let ids: Vec<&str> = topics.items.iter().map(|topic| topic.id.as_ref()).collect();
     assert_eq!(ids, vec![TOPIC_A]);
     assert_eq!(
         sorted(&requests),
@@ -741,6 +744,31 @@ async fn the_in_process_topic_list_keeps_only_what_the_caller_may_read() {
             view(SUBJECT, CALLER_TENANT, TOPIC_A),
             view(SUBJECT, CALLER_TENANT, TOPIC_B),
         ]
+    );
+}
+
+#[tokio::test]
+async fn an_id_filtered_topic_list_applies_its_filter_before_the_policy_calls() {
+    let (enforcer, requests) =
+        recording(policy().with_grant(Grant::new(SUBJECT, TOPIC_A, "consume")));
+    let harness = harness(two_topics(), enforcer, caller()).await;
+
+    let page = harness
+        .broker()
+        .list_topics(
+            &caller(),
+            TopicQuery::new().id(GtsInstanceId::try_new(TOPIC_A).unwrap()),
+        )
+        .await
+        .expect("the list answers");
+
+    let ids: Vec<&str> = page.items.iter().map(|topic| topic.id.as_ref()).collect();
+    assert_eq!(ids, vec![TOPIC_A]);
+    assert_eq!(page.next_cursor, None);
+    assert_eq!(page.prev_cursor, None);
+    assert_eq!(
+        recorded(&requests),
+        vec![view(SUBJECT, CALLER_TENANT, TOPIC_A)]
     );
 }
 
@@ -815,16 +843,21 @@ async fn an_in_process_read_of_a_type_the_caller_may_not_read_answers_as_unknown
         recording(policy().with_grant(Grant::new(SUBJECT, TOPIC_A, "consume")));
     let harness = harness(two_topics(), enforcer, caller()).await;
 
-    let result = harness.broker().get_event_type(&caller(), TYPE_B1).await;
+    let page = harness
+        .broker()
+        .list_event_types(
+            &caller(),
+            EventTypeQuery::new().id(GtsTypeId::try_new(TYPE_B1).unwrap()),
+        )
+        .await
+        .expect("the list answers");
 
-    let Err(event_broker_sdk::EventBrokerError::EventTypeUnknown { event_type, detail }) = result
-    else {
-        panic!("expected EventTypeUnknown, got {result:?}");
-    };
-    assert_eq!(
-        (event_type.as_str(), detail.as_str()),
-        (TYPE_B1, "no such event type")
+    assert!(
+        page.items.is_empty(),
+        "expected an empty page, got {:?}",
+        page.items
     );
+    assert_eq!(page.next_cursor, None);
     assert_eq!(
         recorded(&requests),
         vec![
@@ -840,11 +873,17 @@ async fn an_in_process_read_of_a_type_on_a_consumable_topic_asks_one_policy_call
         recording(policy().with_grant(Grant::new(SUBJECT, TOPIC_A, "consume")));
     let harness = harness(two_topics(), enforcer, caller()).await;
 
-    let event_type = harness
+    let page = harness
         .broker()
-        .get_event_type(&caller(), TYPE_A2)
+        .list_event_types(
+            &caller(),
+            EventTypeQuery::new().id(GtsTypeId::try_new(TYPE_A2).unwrap()),
+        )
         .await
         .expect("the type is readable");
+    let [event_type] = page.items.as_slice() else {
+        panic!("expected exactly one event type, got {:?}", page.items);
+    };
 
     let subject_types: Vec<&str> = event_type
         .allowed_subject_types
@@ -874,6 +913,72 @@ async fn an_in_process_read_of_a_type_on_a_consumable_topic_asks_one_policy_call
             }),
         )
     );
+    assert_eq!(
+        recorded(&requests),
+        vec![view(SUBJECT, CALLER_TENANT, TOPIC_A)]
+    );
+}
+
+#[tokio::test]
+async fn an_id_filtered_type_list_applies_its_filter_before_the_policy_calls() {
+    let (enforcer, requests) =
+        recording(policy().with_grant(Grant::new(SUBJECT, TOPIC_A, "consume")));
+    let harness = harness(two_topics(), enforcer, caller()).await;
+
+    let page = harness
+        .broker()
+        .list_event_types(
+            &caller(),
+            EventTypeQuery::new()
+                .id(GtsTypeId::try_new(TYPE_A2).unwrap())
+                .id(GtsTypeId::try_new(TYPE_A3).unwrap())
+                .limit(1),
+        )
+        .await
+        .expect("the list answers");
+
+    let ids: Vec<&str> = page
+        .items
+        .iter()
+        .map(|event_type| event_type.id.as_ref())
+        .collect();
+    assert_eq!(ids, vec![TYPE_A2]);
+    assert_eq!(page.limit, 1);
+    assert_eq!(
+        page.next_cursor,
+        Some(format!("fwd:{TYPE_A2}")),
+        "a second page follows the cut"
+    );
+    assert_eq!(page.prev_cursor, None);
+    assert_eq!(
+        recorded(&requests),
+        vec![view(SUBJECT, CALLER_TENANT, TOPIC_A)]
+    );
+}
+
+#[tokio::test]
+async fn a_topic_filtered_type_list_keeps_only_that_topics_types() {
+    let (enforcer, requests) =
+        recording(policy().with_grant(Grant::new(SUBJECT, TOPIC_A, "consume")));
+    let harness = harness(two_topics(), enforcer, caller()).await;
+
+    let page = harness
+        .broker()
+        .list_event_types(
+            &caller(),
+            EventTypeQuery::new().topic(GtsInstanceId::try_new(TOPIC_A).unwrap()),
+        )
+        .await
+        .expect("the list answers");
+
+    let ids: Vec<&str> = page
+        .items
+        .iter()
+        .map(|event_type| event_type.id.as_ref())
+        .collect();
+    assert_eq!(ids, vec![TYPE_A1, TYPE_A2, TYPE_A3]);
+    assert_eq!(page.next_cursor, None);
+    assert_eq!(page.prev_cursor, None);
     assert_eq!(
         recorded(&requests),
         vec![view(SUBJECT, CALLER_TENANT, TOPIC_A)]

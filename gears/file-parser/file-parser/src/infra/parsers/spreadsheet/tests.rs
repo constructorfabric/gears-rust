@@ -526,12 +526,51 @@ fn legacy_xls_hidden_stream_and_encryption_are_rejected() {
     assert!(err.contains("encrypted"), "{err}");
 }
 
+/// A version 3 compound file of 72 sectors whose DIFAT lists FAT sector 70
+/// 8237 times: 109 times in the header and 127 times in each of the 64 DIFAT
+/// sectors 1..=64 (rust-cfb#98).
+fn repeating_difat() -> Vec<u8> {
+    const END_OF_CHAIN: u32 = 0xFFFF_FFFE;
+    const DIFAT_SECTORS: u32 = 64;
+    let mut out = vec![0u8; 512 * 73];
+    out[..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+    out[24..26].copy_from_slice(&0x3E_u16.to_le_bytes());
+    out[26..28].copy_from_slice(&3_u16.to_le_bytes());
+    out[28..30].copy_from_slice(&0xFFFE_u16.to_le_bytes());
+    out[30..32].copy_from_slice(&9_u16.to_le_bytes());
+    out[32..34].copy_from_slice(&6_u16.to_le_bytes());
+    out[44..48].copy_from_slice(&(109 + DIFAT_SECTORS * 127).to_le_bytes());
+    out[48..52].copy_from_slice(&END_OF_CHAIN.to_le_bytes());
+    out[56..60].copy_from_slice(&4096_u32.to_le_bytes());
+    out[60..64].copy_from_slice(&END_OF_CHAIN.to_le_bytes());
+    out[68..72].copy_from_slice(&1_u32.to_le_bytes());
+    out[72..76].copy_from_slice(&DIFAT_SECTORS.to_le_bytes());
+    for i in 0..109 {
+        out[76 + 4 * i..80 + 4 * i].copy_from_slice(&70_u32.to_le_bytes());
+    }
+    for k in 1..=DIFAT_SECTORS {
+        let start = (k as usize + 1) * 512;
+        for i in 0..127 {
+            out[start + 4 * i..start + 4 * i + 4].copy_from_slice(&70_u32.to_le_bytes());
+        }
+        let next = if k == DIFAT_SECTORS {
+            END_OF_CHAIN
+        } else {
+            k + 1
+        };
+        out[start + 508..start + 512].copy_from_slice(&next.to_le_bytes());
+    }
+    out
+}
+
 #[test]
-fn legacy_xls_with_a_repeating_difat_is_rejected_before_cfb_reads_it() {
-    // cfb would read each listed FAT sector, about 113 times the file size.
-    let bytes = super::compound::tests::crafted(72, &[70; 109], 64, 70);
-    let err = read_err(Bytes::from(bytes), &ParseLimits::default());
-    assert!(err.contains("FAT sector 70 is listed twice"), "{err}");
+fn legacy_xls_with_a_repeating_difat_is_rejected() {
+    // cfb before 0.17 read each listed FAT sector, about 113 times the file size.
+    let err = read_err(Bytes::from(repeating_difat()), &ParseLimits::default());
+    assert!(
+        err.contains("DIFAT lists FAT sector 70 more than once"),
+        "{err}"
+    );
 }
 
 #[test]
