@@ -36,3 +36,5 @@ Report vulnerabilities via:
 2. Patch release created
 3. Notification via GitHub releases
 4. Public disclosure after update window
+
+The operational procedure — roles, the private-fork flow, verification before merge, and publication — is in [Handling a private security advisory](docs/security/advisory-handling.md).
