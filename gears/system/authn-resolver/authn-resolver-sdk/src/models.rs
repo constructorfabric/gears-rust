@@ -339,6 +339,7 @@ pub enum CachePolicy {
 }
 
 impl CachePolicy {
+    /// Whether the result must not be reused.
     pub(crate) fn is_no_store(&self) -> bool {
         matches!(self, Self::NoStore)
     }

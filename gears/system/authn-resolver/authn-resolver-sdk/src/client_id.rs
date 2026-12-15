@@ -50,7 +50,10 @@ impl fmt::Debug for LoggedClientId<'_> {
 
 /// A `client_id` in `Debug` output: its length only. A secret mounted as the
 /// id by mistake must not reach a debug print, not even truncated.
-pub(crate) struct DebugClientId<'a>(pub(crate) &'a str);
+pub(crate) struct DebugClientId<'a>(
+    /// The `client_id` whose length is printed.
+    pub(crate) &'a str,
+);
 
 impl fmt::Debug for DebugClientId<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
