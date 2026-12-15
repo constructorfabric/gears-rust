@@ -208,6 +208,16 @@ pub(super) async fn within<F: std::future::Future>(call: F) -> F::Output {
         .expect("the call finished")
 }
 
+/// Start `call` up to its first wait, without running it further: a waiter
+/// that wakes only after its delivery was published.
+pub(super) fn parked<F: std::future::Future>(call: F) -> std::pin::Pin<Box<F>> {
+    use std::task::{Context, Waker};
+    let mut call = Box::pin(call);
+    let poll = call.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    assert!(poll.is_pending(), "the call waits for its load");
+    call
+}
+
 /// Let spawned loads and waiters run.
 pub(super) async fn settle() {
     for _ in 0..8 {

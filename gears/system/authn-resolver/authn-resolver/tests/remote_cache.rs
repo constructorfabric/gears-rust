@@ -16,7 +16,8 @@ use authn_resolver_sdk::cache::CacheTime;
 use authn_resolver_sdk::testing::MockAuthNResolver;
 use authn_resolver_sdk::{
     AuthNClientOptions, AuthNResolverPluginBackend, AuthenticationOutcome, AuthenticationRequest,
-    AuthenticationResult, CachePolicy, ClientCredentialsRequest, WireSecurityContext,
+    AuthenticationResult, CachePolicy, ClientCredentialsRequest, Rejection, RejectionReason,
+    WireSecurityContext,
 };
 use remote_fixture::{Backend, Delayed, Directory, Resolver};
 use serde_json::json;
@@ -61,6 +62,36 @@ async fn two_authentications_of_one_token_are_one_network_call() {
     assert!(authenticate(&consumer.api, "reused").await);
 
     assert_eq!(mock.authenticate_call_count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugin_can_allow_rejection_reuse_over_rest() {
+    let mock = Arc::new(MockAuthNResolver::new());
+    mock.authenticate_returns(Ok(AuthenticationOutcome::Rejected(
+        Rejection::new(RejectionReason::Expired)
+            .with_cache(CachePolicy::MaxAge(Duration::from_secs(60))),
+    )));
+    let (_resolver, directory) = served(&mock).await;
+    let time = CacheTime::new();
+    let options =
+        serde_json::from_value(json!({"cache":{"inbound":{"negative":{"max_ttl":"5s"}}}})).unwrap();
+    let api = remote_fixture::resolving_at(&directory, &options, &time);
+    for left in [5, 4] {
+        let outcome = api
+            .authenticate(
+                remote_fixture::marker(),
+                AuthenticationRequest::new("expired"),
+            )
+            .await;
+        assert!(matches!(outcome, Ok(AuthenticationOutcome::Rejected(r))
+            if r.reason == RejectionReason::Expired && r.cache == CachePolicy::MaxAge(Duration::from_secs(left))));
+        time.advance(Duration::from_secs(1));
+    }
+    assert_eq!(mock.authenticate_call_count(), 1);
+    time.advance(Duration::from_secs(3));
+    mock.authenticate_returns(Ok(authenticated(CachePolicy::NoStore)));
+    assert!(authenticate(&api, "expired").await);
+    assert_eq!(mock.authenticate_call_count(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

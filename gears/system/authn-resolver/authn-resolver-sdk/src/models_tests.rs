@@ -441,6 +441,40 @@ fn client_credentials_outcome_golden_json() {
 }
 
 #[test]
+fn a_rejection_only_allows_reuse_with_an_explicit_policy() {
+    let policy = CachePolicy::MaxAge(Duration::from_secs(3));
+    let outcome = AuthenticationOutcome::Rejected(
+        Rejection::new(RejectionReason::Invalid).with_cache(policy),
+    );
+    let wire = to_json(&outcome);
+    assert_eq!(
+        wire,
+        json!({"outcome":"rejected", "reason":"invalid",
+        "cache":{"mode":"max-age","max_age_ms":3000}})
+    );
+    for (wire, expected) in [
+        (wire, policy),
+        (
+            json!({"outcome":"rejected","reason":"invalid"}),
+            CachePolicy::NoStore,
+        ),
+        (
+            json!({"outcome":"rejected","reason":"invalid","cache":{"mode":"future"}}),
+            CachePolicy::NoStore,
+        ),
+    ] {
+        let decoded: AuthenticationOutcome = serde_json::from_value(wire).unwrap();
+        assert!(matches!(decoded, AuthenticationOutcome::Rejected(r) if r.cache == expected));
+    }
+    let schema = schema_of::<Rejection>();
+    assert_eq!(
+        schema["properties"]["cache"]["$ref"],
+        "#/components/schemas/WireCachePolicy"
+    );
+    assert_eq!(schema["required"], json!(["reason"]));
+}
+
+#[test]
 fn an_unknown_reason_is_still_a_rejection() {
     let outcome: AuthenticationOutcome =
         serde_json::from_value(json!({"outcome": "rejected", "reason": "revoked_by_policy"}))
@@ -448,7 +482,8 @@ fn an_unknown_reason_is_still_a_rejection() {
     assert!(matches!(
         outcome,
         AuthenticationOutcome::Rejected(Rejection {
-            reason: RejectionReason::Unknown
+            reason: RejectionReason::Unknown,
+            cache: CachePolicy::NoStore,
         })
     ));
 }

@@ -412,10 +412,9 @@ async fn es256_token_authenticates_with_ec_jwk() {
     let mut signature = URL_SAFE_NO_PAD.decode(signature).unwrap();
     signature[0] ^= 1;
     let tampered = format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature));
-    assert_eq!(
-        rejection(backend_authenticate(&plugin, &tampered).await),
-        RejectionReason::Invalid
-    );
+    assert!(matches!(backend_authenticate(&plugin, &tampered).await,
+        Ok(AuthenticationOutcome::Rejected(r)) if r.reason == RejectionReason::Invalid
+            && r.cache == CachePolicy::NoStore));
 }
 
 // --- Inbound policy -------------------------------------------------------
@@ -524,9 +523,27 @@ async fn a_jwt_expired_inside_the_skew_leeway_is_rejected_as_expired() {
 }
 
 #[tokio::test]
-async fn an_opaque_token_is_rejected_as_invalid() {
-    let reason = rejection(backend_authenticate(&make_plugin(), "opaque-no-dots").await);
-    assert_eq!(reason, RejectionReason::Invalid);
+async fn stable_rejections_honor_the_configured_result_ttl() {
+    let expired = jwt_expiring_at(now_secs() - 3600);
+    for ttl in [Duration::ZERO, Duration::from_secs(15)] {
+        let plugin = plugin_with_result_ttl(ttl);
+        for (token, reason) in [
+            ("opaque-no-dots", RejectionReason::Invalid),
+            (expired.as_str(), RejectionReason::Expired),
+        ] {
+            let Ok(AuthenticationOutcome::Rejected(r)) = backend_authenticate(&plugin, token).await
+            else {
+                panic!("expected a rejection");
+            };
+            assert_eq!(r.reason, reason);
+            if ttl.is_zero() {
+                assert_eq!(r.cache, CachePolicy::NoStore);
+            } else {
+                let age = max_age(&r.cache);
+                assert!(!age.is_zero() && age <= ttl);
+            }
+        }
+    }
 }
 
 #[tokio::test]

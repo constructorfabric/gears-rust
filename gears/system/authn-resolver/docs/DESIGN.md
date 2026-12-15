@@ -41,7 +41,7 @@ description: "Technical design of the AuthN Resolver gear: the consumer and plug
 
 Gears call `AuthNResolverApi` to validate a bearer or exchange client credentials for a service identity.
 AuthN Resolver selects a vendor plugin through the Types Registry. The plugin validates credentials and
-sets the reuse policy for each success. The [platform authorization design](../../../../docs/arch/authorization/DESIGN.md)
+sets the reuse policy for successes and inbound rejections. The [platform authorization design](../../../../docs/arch/authorization/DESIGN.md)
 defines how each hop uses the resulting `SecurityContext`.
 
 The local binding delegates valid requests directly. The directory-resolving REST client can satisfy a request
@@ -212,7 +212,7 @@ per-dependency options (issue #6106).
 | `ClientCredentialsRequest` | Required strings `client_id` (nonblank printable ASCII) and `client_secret` (nonempty). Optional `scopes`, `fresh` (default `false`) and `replace_if_token_sha256`. |
 | `ScopeSet` | Optional `scopes` is a nonempty array of case-sensitive RFC 6749 scope tokens. Both SDK and server reject whitespace, sort by ascending ASCII byte order and deduplicate. Omission requests the IdP defaults. |
 | `TokenSha256` | SHA-256 of exact bearer bytes without the prefix. Encode as 43 canonical unpadded base64url characters in `replace_if_token_sha256`. |
-| `AuthenticationOutcome` / `ClientCredentialsOutcome` | JSON object tagged by `outcome`. Success is `authenticated` or `issued` respectively. Both allow `rejected` with a `reason`. Unknown outcomes fail decoding. |
+| `AuthenticationOutcome` / `ClientCredentialsOutcome` | JSON object tagged by `outcome`. Success is `authenticated` or `issued` respectively. Both allow `rejected` with a `reason`. For inbound rejections, optional `cache` defaults to `NoStore`. Unknown outcomes fail decoding. |
 | `RejectionReason` | `invalid`, `expired` for authentication. `invalid_client`, `invalid_scope`, `unauthorized_client` for exchange. Unknown reasons remain rejections. |
 | `AuthenticationResult` / `ClientCredentialsResult` | Success requires `security_context` and `cache` alongside `outcome`. The string `access_token` is optional on the wire. See production rules below. |
 | `WireSecurityContext` | UUIDs `subject_id` and `subject_tenant_id`, string array `token_scopes` (empty grants nothing, `["*"]` grants all), optional `subject_type` (string) and `expires_at` (RFC 3339, normalize offsets to UTC). |
@@ -391,7 +391,7 @@ Rules common to both routes:
 | Route | Request body | HTTP 200 body |
 |-------|--------------|---------------|
 | `/authenticate` | `{"bearer_token":"example"}` | `{"outcome":"authenticated","security_context":{"subject_id":"00000000-0000-4000-8000-000000000001","subject_tenant_id":"00000000-0000-4000-8000-000000000002","token_scopes":[]},"cache":{"mode":"max-age","max_age_ms":30000}}` |
-| `/authenticate` | `{"bearer_token":"expired-example"}` | `{"outcome":"rejected","reason":"expired"}` |
+| `/authenticate` | `{"bearer_token":"expired-example"}` | `{"outcome":"rejected","reason":"expired","cache":{"mode":"max-age","max_age_ms":30000}}` |
 | `/exchange-client-credentials` | `{"client_id":"demo","client_secret":"example"}` | `{"outcome":"issued","security_context":{"subject_id":"00000000-0000-4000-8000-000000000001","subject_tenant_id":"00000000-0000-4000-8000-000000000002","token_scopes":["read"]},"cache":{"mode":"no-store"},"access_token":"example-token"}` |
 
 **Error surface.** RFC 9457 `application/problem+json` carries `type`, `title`, `status`, `detail` and `context`.
@@ -466,7 +466,7 @@ sequenceDiagram
     participant I as IdP
     G->>C: authenticate(token)
     alt ordinary request with a reusable entry
-        C-->>G: Authenticated, MaxAge(remaining)
+        C-->>G: Cached verdict, MaxAge(remaining)
     else miss
         C->>R: POST /authenticate (workload credential)
         R->>P: authenticate
@@ -474,14 +474,14 @@ sequenceDiagram
             P->>I: signing keys, introspection or exchange of the credential
             I-->>P: keys or verdict
         end
-        P-->>R: authenticated with cache policy, or rejected with reason
+        P-->>R: authenticated or rejected, with reuse policy
         R-->>C: 200 outcome
-        C-->>G: outcome (stored only if Authenticated and reusable)
+        C-->>G: outcome (stored only with live MaxAge)
     end
 ```
 
 **Description**: with inbound caching enabled, concurrent ordinary misses for the same token share one call.
-The SDK stores only reusable successes. OIDC can validate JWTs with cached signing keys. An introspecting plugin
+The SDK keeps successes and rejections in independent LRUs. OIDC can validate JWTs with cached signing keys. An introspecting plugin
 may need an IdP call on each miss.
 
 #### S2S background refresh
@@ -617,7 +617,8 @@ positive, with `min_backoff` at most `max_backoff` (see [SDK options](../authn-r
 | Setting | Default | Meaning |
 |---------|---------|---------|
 | `cache.inbound.max_ttl` | 300 s | Ceiling of the reuse window; `0` turns the inbound cache off |
-| `cache.inbound.max_entries` / `max_in_flight` | 10 000 / 256 | Stored results / concurrent loads |
+| `cache.inbound.max_entries` / `max_in_flight` | 10 000 / 256 | Stored authentications / concurrent loads |
+| `cache.inbound.negative.max_ttl` / `max_entries` | 30 s / 10 000 | Additional time limit and separate LRU capacity for inbound rejections. Zero TTL disables only rejection reuse. |
 | `cache.s2s.max_ttl` | 1 h | Ceiling of the reuse window; `0` turns the S2S cache off |
 | `cache.s2s.max_entries` / `max_in_flight` | 1024 / 256 | Stored tokens (LRU) / exchanges not yet settled |
 | `cache.s2s.max_backoffs` | 1024 | Open retry delays (never evicted); also remembered failure counts (LRU) |
@@ -631,7 +632,9 @@ lifetime, by a failure or by a replacement request.
 
 **Reuse lifetime** (the PRD's reuse window).
 
-- Inbound: the earliest of three bounds: the plugin's `MaxAge`; `max_ttl`; `expires_at`.
+- An inbound success uses the shortest of the plugin's `MaxAge`, `inbound.max_ttl` and time to `expires_at`.
+- An inbound rejection uses the shortest of explicit plugin `MaxAge`, `inbound.max_ttl` and
+  `inbound.negative.max_ttl`. A missing policy or a locally generated rejection means `NoStore`.
 - S2S: the earliest of three bounds: the plugin's `MaxAge`; `max_ttl`; `expires_at − safety_margin`. The margin applies
   to the expiry only.
 - `MaxAge` and `max_ttl` count from the start of the call, so the time a response spent in transit is never added.
@@ -645,6 +648,8 @@ whose reuse lifetime ran out in transit is still delivered to the callers of tha
 **Shared loads.** Compatible requests for one key share a load. Waiters that joined before the policy was
 known receive the result even with `NoStore`. A subsequent call loads again. Cancelling one caller leaves the
 load running for others. A late response cannot overwrite a newer result.
+An inbound load superseded by a fresh check or cache reset still answers its waiters with `NoStore`.
+The resolver and SDK clear reuse permission on S2S rejections. Only exchange backoff can repeat them.
 
 **Kinds of load.**
 
@@ -670,9 +675,9 @@ load running for others. A late response cannot overwrite a newer result.
   current one. The returned cache policy is applied first (`NoStore` retires the entry); then the next background
   attempt is made no earlier than `min_backoff` from now. This is not failure backoff: other calls are not held back.
 
-**Limits.** At the inbound storage limit a new result evicts the least recently used entry, so the work done
-under the cache lock stays bounded. Rejections and errors are never stored, so a flood of invalid tokens
-evicts nothing. At the load limit a new load returns `ServiceUnavailable`.
+**Limits.** Each inbound LRU evicts its own least recently used entry. Rejections cannot displace successes.
+A `fresh` check invalidates the token in both stores. Errors are never cached. Distinct invalid tokens still
+consume load slots. At the load limit a new load returns `ServiceUnavailable`.
 
 The SDK checks three S2S limits without scanning all keys.
 
@@ -752,7 +757,7 @@ with 20 s remaining and stores nothing. Section 4.5 describes the planned near-e
 
 | Plugin | Inbound policy | Exchange |
 |--------|----------------|----------|
-| OIDC | `MaxAge` = the smaller of `jwt.authenticate_result_cache_ttl` (default 30 s, at most 300 s) and the time to `exp`. No result cache of its own: the JWT is checked locally on every call | Bounded token cache with compare-and-refresh; `MaxAge(remaining)` up to the earliest of `expires_in`, the JWT `exp` and `s2s_oauth.token_cache.ttl` (default 300 s; `0` stores nothing and answers `NoStore`) |
+| OIDC | `jwt.authenticate_result_cache_ttl` (default 30 s, at most 300 s) bounds successful checks and rejections for expired JWTs or unsupported token formats. Successes also end at `exp`. Other rejections use `NoStore`. The plugin checks each call locally. | Bounded token cache with compare-and-refresh; `MaxAge(remaining)` up to the earliest of `expires_in`, the JWT `exp` and `s2s_oauth.token_cache.ttl` (default 300 s; `0` stores nothing and answers `NoStore`) |
 | Firebase | `NoStore`, `expires_at` from the verified token | `Unimplemented` |
 | Static (development only) | `NoStore`, expiry unknown | `NoStore`, optional configured bearer |
 

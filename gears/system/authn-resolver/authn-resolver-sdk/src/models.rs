@@ -326,15 +326,22 @@ impl fmt::Debug for ClientCredentialsRequest {
 /// or token issuance. On a hit, return the remaining lifetime. Bypass reuse for
 /// `fresh` and honor [`ClientCredentialsRequest::replace_if_token_sha256`] for
 /// conditional refresh. The SDK handles early renewal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "ReadCachePolicy", into = "WireCachePolicy")]
 #[non_exhaustive]
 pub enum CachePolicy {
     /// Do not reuse the result.
+    #[default]
     NoStore,
     /// Reuse for at most the given remaining lifetime, counted from when the
     /// response was produced.
     MaxAge(Duration),
+}
+
+impl CachePolicy {
+    pub(crate) fn is_no_store(&self) -> bool {
+        matches!(self, Self::NoStore)
+    }
 }
 
 /// [`CachePolicy`] encodes as `{"mode": "no-store"}` or

@@ -9,10 +9,9 @@
 //! still reach waiters after reuse ends. Expiry at delivery yields
 //! `Rejected(expired)`. A nil subject or tenant yields `Internal`.
 //!
-//! Waiters share rejections and errors without caching them. `NoStore`
-//! prevents storage. Zero `max_ttl` also disables load sharing.
-//! At `max_entries` a new entry evicts the least recently used one, so the
-//! work under the lock stays bounded. Ended entries are dropped on lookup.
+//! Only explicit `MaxAge` results enter the two independent LRUs. A flood
+//! of rejected tokens cannot evict authenticated identities. Errors and
+//! `NoStore` answers reach waiters only. Zero `max_ttl` disables sharing too.
 //! At `max_in_flight` we refuse new loads locally with `ServiceUnavailable`
 //! until a load task exits.
 
@@ -51,7 +50,7 @@ enum Kind {
 #[derive(Clone)]
 struct Delivery {
     outcome: Outcome,
-    /// End of reuse for a success with `MaxAge` (possibly already past).
+    /// End of reuse for a verdict with `MaxAge` (possibly already past).
     reuse: Option<Deadline>,
     /// The credential's `expires_at` on both clocks, captured at publication.
     expiry: Option<Deadline>,
@@ -91,6 +90,7 @@ impl Loads {
 struct State {
     /// At most `max_entries`, allocated as it fills.
     entries: LruCache<Key, Entry>,
+    rejections: LruCache<Key, Entry>,
     loads: HashMap<Key, Loads>,
     /// The last load id handed out; never reset, so ids stay unique.
     next_id: u64,
@@ -102,13 +102,47 @@ struct State {
 }
 
 impl State {
-    fn new(max_entries: NonZeroUsize) -> Self {
+    fn new(max_entries: NonZeroUsize, max_negative_entries: NonZeroUsize) -> Self {
         Self {
             entries: LruCache::sparse(max_entries),
+            rejections: LruCache::sparse(max_negative_entries),
             loads: HashMap::new(),
             next_id: 0,
             running: 0,
             recovered_through: 0,
+        }
+    }
+
+    fn invalidate(&mut self, key: &Key) {
+        self.entries.pop(key);
+        self.rejections.pop(key);
+    }
+
+    fn lookup(&mut self, key: &Key) -> Option<&Entry> {
+        self.entries.get(key).or_else(|| self.rejections.get(key))
+    }
+
+    fn superseded(&self, key: &Key, id: u64) -> bool {
+        self.loads.get(key).is_some_and(|loads| id < loads.fence)
+            || self
+                .entries
+                .peek(key)
+                .or_else(|| self.rejections.peek(key))
+                .is_some_and(|entry| entry.id > id)
+    }
+
+    /// Keep a key in at most one LRU, including when a forced check
+    /// reverses an earlier verdict.
+    fn store(&mut self, key: Key, entry: Entry) {
+        match entry.outcome {
+            AuthenticationOutcome::Authenticated(_) => {
+                self.rejections.pop(&key);
+                self.entries.put(key, entry);
+            }
+            AuthenticationOutcome::Rejected(_) => {
+                self.entries.pop(&key);
+                self.rejections.put(key, entry);
+            }
         }
     }
 
@@ -117,7 +151,7 @@ impl State {
         Self {
             next_id: self.next_id,
             recovered_through: self.next_id,
-            ..Self::new(self.entries.cap())
+            ..Self::new(self.entries.cap(), self.rejections.cap())
         }
     }
 }
@@ -198,12 +232,14 @@ impl InboundCache {
     ) -> Self {
         // `validate` keeps it within `1..=100_000`.
         let max_entries = NonZeroUsize::new(settings.max_entries).unwrap_or(NonZeroUsize::MIN);
+        let max_negative_entries =
+            NonZeroUsize::new(settings.negative.max_entries).unwrap_or(NonZeroUsize::MIN);
         Self {
             shared: Arc::new(Shared {
                 api,
                 settings,
                 clock,
-                state: Mutex::new(State::new(max_entries)),
+                state: Mutex::new(State::new(max_entries, max_negative_entries)),
             }),
         }
     }
@@ -262,7 +298,7 @@ impl InboundCache {
         let now = shared.clock.now();
         match kind {
             Kind::Ordinary => {
-                if let Some(entry) = state.entries.get(&key) {
+                if let Some(entry) = state.lookup(&key) {
                     if entry.reuse.is_live(now) {
                         return Step::Done(hand_out(
                             Ok(entry.outcome.clone()),
@@ -271,7 +307,7 @@ impl InboundCache {
                             now,
                         ));
                     }
-                    state.entries.pop(&key);
+                    state.invalidate(&key);
                 }
                 let joined = state.loads.get(&key).and_then(|loads| {
                     loads
@@ -283,7 +319,7 @@ impl InboundCache {
                 }
             }
             Kind::Forced => {
-                state.entries.pop(&key);
+                state.invalidate(&key);
                 let joined = state
                     .loads
                     .get(&key)
@@ -333,54 +369,58 @@ async fn load(guard: FlightGuard, token: WireSecret) {
     guard.complete(started, outcome);
 }
 
-/// Record a finished load: store a reusable success if no newer load
+/// Record a finished load: store a reusable verdict if no newer load
 /// superseded it (evicting the least recently used entry at capacity),
 /// release the flight and the load budget.
 fn settle(shared: &Shared, key: Key, id: u64, started: Option<Now>, outcome: Outcome) -> Delivery {
-    let reuse = match (&outcome, started) {
-        (Ok(AuthenticationOutcome::Authenticated(result)), Some(started)) => match result.cache {
-            CachePolicy::MaxAge(max_age) => {
-                let budget = Deadline::after(started, max_age.min(shared.settings.max_ttl));
-                Some(match result.security_context.expires_at {
-                    Some(expires_at) => budget.min(Deadline::at_wall(expires_at, started)),
-                    None => budget,
-                })
-            }
-            _ => None,
-        },
-        _ => None,
+    let (policy, expires_at, ceiling) = match &outcome {
+        Ok(AuthenticationOutcome::Authenticated(result)) => (
+            result.cache,
+            result.security_context.expires_at,
+            shared.settings.max_ttl,
+        ),
+        Ok(AuthenticationOutcome::Rejected(rejection)) => (
+            rejection.cache,
+            None,
+            shared
+                .settings
+                .max_ttl
+                .min(shared.settings.negative.max_ttl),
+        ),
+        Err(_) => (CachePolicy::NoStore, None, shared.settings.max_ttl),
     };
-
     let mut state = shared.lock();
     let now = shared.clock.now();
-    let expiry = match &outcome {
-        Ok(AuthenticationOutcome::Authenticated(result)) => {
-            expiry_since(result.security_context.expires_at, started, now)
-        }
-        _ => None,
-    };
+    let expiry = expiry_since(expires_at, started, now);
+    // A superseded load can answer its original callers, but cannot
+    // authorize them to reuse the stale verdict in another layer.
     if id <= state.recovered_through {
         return Delivery {
             outcome,
-            reuse,
+            reuse: None,
             expiry,
         };
     }
-    let fenced = state.loads.get(&key).is_some_and(|loads| id < loads.fence);
-    if let (Ok(outcome @ AuthenticationOutcome::Authenticated(_)), Some(reuse)) = (&outcome, reuse)
-    {
-        let newer = state.entries.peek(&key).is_some_and(|entry| entry.id > id);
-        if reuse.is_live(now) && !expired(expiry, now) && !fenced && !newer {
-            state.entries.put(
-                key,
-                Entry {
-                    id,
-                    outcome: outcome.clone(),
-                    reuse,
-                    expiry,
-                },
-            );
+    let reuse = match (policy, started) {
+        (CachePolicy::MaxAge(age), Some(started)) if !state.superseded(&key, id) => {
+            let budget = Deadline::after(started, age.min(ceiling));
+            Some(expiry.map_or(budget, |end| budget.min(end)))
         }
+        _ => None,
+    };
+    if let (Ok(outcome), Some(reuse)) = (&outcome, reuse)
+        && reuse.is_live(now)
+        && !expired(expiry, now)
+    {
+        state.store(
+            key,
+            Entry {
+                id,
+                outcome: outcome.clone(),
+                reuse,
+                expiry,
+            },
+        );
     }
     if let Some(loads) = state.loads.get_mut(&key) {
         loads.flights.retain(|flight| flight.id != id);
@@ -404,23 +444,25 @@ fn hand_out(
     expiry: Option<Deadline>,
     now: Now,
 ) -> Outcome {
-    match outcome {
-        Ok(AuthenticationOutcome::Authenticated(mut result)) => {
+    let mut verdict = outcome?;
+    let policy = match &mut verdict {
+        AuthenticationOutcome::Authenticated(result) => {
             let expiry = expiry.or_else(|| expiry_at(result.security_context.expires_at, now));
             if expired(expiry, now) {
                 return Ok(AuthenticationOutcome::Rejected(Rejection::new(
                     RejectionReason::Expired,
                 )));
             }
-            // No live reuse budget (bypass, or ran out in transit): `NoStore`.
-            result.cache = match reuse {
-                Some(reuse) if reuse.is_live(now) => CachePolicy::MaxAge(reuse.remaining(now)),
-                _ => CachePolicy::NoStore,
-            };
-            Ok(AuthenticationOutcome::Authenticated(result))
+            &mut result.cache
         }
-        other => other,
-    }
+        AuthenticationOutcome::Rejected(rejection) => &mut rejection.cache,
+    };
+    // A bypass or time spent in transit can consume the whole budget.
+    *policy = match reuse {
+        Some(reuse) if reuse.is_live(now) => CachePolicy::MaxAge(reuse.remaining(now)),
+        _ => CachePolicy::NoStore,
+    };
+    Ok(verdict)
 }
 
 #[cfg(test)]

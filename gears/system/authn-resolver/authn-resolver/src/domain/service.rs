@@ -322,7 +322,10 @@ impl Service {
             }
             Ok(ClientCredentialsOutcome::Rejected(rejection)) => {
                 log_rejection(OP, &rejection);
-                Ok(ClientCredentialsOutcome::Rejected(rejection))
+                // Only inbound rejections may grant reuse. S2S has its own backoff.
+                Ok(ClientCredentialsOutcome::Rejected(Rejection::new(
+                    rejection.reason,
+                )))
             }
             Ok(_) => Err(unusable(OP)),
             Err(err) => Err(backend_failure(OP, &err)),

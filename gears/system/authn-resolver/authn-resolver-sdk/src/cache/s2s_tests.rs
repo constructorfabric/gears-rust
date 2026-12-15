@@ -9,7 +9,7 @@ use toolkit_canonical_errors::{CanonicalError, resource_error};
 
 use super::super::CachedAuthNResolver;
 use super::super::fake::{
-    Fake, TestTime, cached, cached_with_jitter, ctx, identity, poison, settle, within,
+    Fake, TestTime, cached, cached_with_jitter, ctx, identity, parked, poison, settle, within,
 };
 use crate::contract::AuthNResolverApi;
 use crate::error::{Rejection, RejectionReason};
@@ -474,9 +474,10 @@ async fn a_rejection_is_repeated_for_the_window_and_drops_the_entry() {
     drop(cache.exchange_client_credentials(ctx(), request()).await);
 
     fake.mock
-        .exchange_returns(Ok(ClientCredentialsOutcome::Rejected(Rejection::new(
-            RejectionReason::InvalidClient,
-        ))));
+        .exchange_returns(Ok(ClientCredentialsOutcome::Rejected(
+            Rejection::new(RejectionReason::InvalidClient)
+                .with_cache(CachePolicy::MaxAge(SECONDS(60))),
+        )));
     let forced = cache
         .exchange_client_credentials(ctx(), request().with_fresh(true))
         .await;
@@ -484,8 +485,8 @@ async fn a_rejection_is_repeated_for_the_window_and_drops_the_entry() {
 
     for outcome in [forced, plain] {
         assert!(
-            matches!(outcome, Ok(ClientCredentialsOutcome::Rejected(r)) if r.reason == RejectionReason::InvalidClient),
-            "expected rejected/invalid_client"
+            matches!(outcome, Ok(ClientCredentialsOutcome::Rejected(r)) if r.reason == RejectionReason::InvalidClient && r.cache == CachePolicy::NoStore),
+            "neither the exchange nor its backoff grants reuse"
         );
     }
     assert_eq!(fake.mock.exchange_call_count(), 2);
@@ -1490,16 +1491,6 @@ async fn a_wall_rewind_never_extends_an_entry() {
     let after = cache.exchange_client_credentials(ctx(), request()).await;
 
     assert!(token(after) == 2, "reloaded at the monotonic deadline");
-}
-
-/// Start `call` up to its first wait, without running it further: a waiter
-/// that wakes only after its delivery was published.
-fn parked<F: std::future::Future>(call: F) -> std::pin::Pin<Box<F>> {
-    use std::task::{Context, Waker};
-    let mut call = Box::pin(call);
-    let poll = call.as_mut().poll(&mut Context::from_waker(Waker::noop()));
-    assert!(poll.is_pending(), "the call waits for its load");
-    call
 }
 
 /// R-1: after waiting for a conditional load, an ordinary miss must see

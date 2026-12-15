@@ -149,6 +149,11 @@ pub fn usable_issuance(
         {
             Err(CanonicalError::internal("the AuthN resolver issued an empty token").create())
         }
+        // An older or third-party resolver may send an inbound policy on
+        // an exchange refusal. Never propagate it through S2S backoff.
+        ClientCredentialsOutcome::Rejected(rejection) => Ok(ClientCredentialsOutcome::Rejected(
+            Rejection::new(rejection.reason),
+        )),
         _ => Ok(outcome),
     }
 }

@@ -128,7 +128,7 @@ locks out legitimate users. Treating it as a success admits unauthenticated call
 
 **ID**: `cpt-cf-authn-resolver-actor-plugin`
 
-- **Role**: Validates bearers, exchanges client credentials when supported and sets a reuse policy for every success.
+- **Role**: Validates bearers, exchanges client credentials when supported and sets reuse policies for successes and eligible bearer rejections.
 
 #### Identity provider
 
@@ -266,10 +266,14 @@ The system **MUST** let a caching client serve an eligible stored success locall
 limit set by the plugin, consumer or credential expiry. Each layer **MUST NOT** extend that window or deliver
 an expired credential.
 
-The system **MUST NOT** store rejections or errors as reusable results. Callers waiting on an exchange
-**MUST** receive its original rejection or error category. Only during the S2S retry delay can a caching
-client repeat a failure for the same credentials and scopes. A suppressed call without an eligible result
-**MUST** receive the last rejection or, for any error, "unavailable".
+An inbound rejection **MUST** default to no reuse. A caching client **MAY** reuse a rejection for the
+same bearer only when the plugin explicitly permits it. Reuse **MUST** end at the earliest of the plugin
+limit, the consumer's inbound limit and the consumer's rejection limit. Rejections **MUST NOT** evict
+successful validations. Call errors **MUST NOT** be stored as reusable results.
+
+Callers waiting on an S2S exchange **MUST** receive its original rejection or error category. Only during
+the S2S retry delay can a caching client repeat a failure for the same credentials and scopes. A suppressed
+call without an eligible result **MUST** receive the last rejection or, for any error, "unavailable".
 
 - **Rationale**: Removes the resolver from the hot path without lengthening a credential's life.
 - **Actors**: `cpt-cf-authn-resolver-actor-consumer-gear`, `cpt-cf-authn-resolver-actor-plugin`
@@ -376,9 +380,10 @@ debug output, traces, error responses or test diagnostics.
 When reuse is enabled, the system **MUST** bound memory and concurrent work per remote consumer. Concurrent
 identical requests eligible for reuse **MUST** share a call.
 
-- **Threshold**: Default limits per consuming gear are 10 000 stored authentications, 256 concurrent validations,
+- **Threshold**: Default limits per consuming gear are 10 000 stored authentications, 10 000 stored inbound
+  rejections (up to 30 s each), 256 concurrent validations,
   1024 stored S2S tokens and 256 concurrent S2S exchanges. Active S2S retry delays and reservations for possible
-  failures share a separate limit of 1024. Continue serving eligible hits at capacity. When either result cache
+  failures share a separate limit of 1024. Continue serving eligible hits at capacity. When a result cache
   is full, inserting a new reusable result evicts the least recently used entry. Never evict an active retry
   delay. If a new call would exceed a concurrency or retry limit, defer background renewal or return
   `ServiceUnavailable` for a caller that needs a new validation or exchange.
@@ -544,7 +549,7 @@ and blocks direct access to the resolver's port.
 - [ ] A downstream bearer rejection allows at most one caller-initiated replay with a different token within the original deadline.
 - [ ] With shared S2S issuance, two pods on one replica renewing the same token for the same credentials and scopes
   receive the same replacement from one IdP issuance in a successful refresh cycle.
-- [ ] With the resolver stopped, an inbound miss or fresh check reports "unavailable". An eligible cache hit still succeeds.
+- [ ] With the resolver stopped, an inbound miss or fresh check reports "unavailable". An eligible cache hit still returns its original verdict.
 - [ ] A synthetic secret is absent from every tested diagnostic channel.
 - [ ] With `require_tls` set, both REST clients refuse a plaintext resolver endpoint before sending a request body.
 

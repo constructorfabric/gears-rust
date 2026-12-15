@@ -15,6 +15,8 @@ fn the_defaults_are_the_documented_ones() {
     let options = AuthNClientOptions::default();
     let (inbound, s2s) = (&options.cache.inbound, &options.cache.s2s);
 
+    assert_eq!(inbound.negative.max_entries, 10_000);
+    assert_eq!(inbound.negative.max_ttl, Duration::from_secs(30));
     assert_eq!(inbound.max_ttl, Duration::from_secs(300));
     assert_eq!((inbound.max_entries, inbound.max_in_flight), (10_000, 256));
     assert_eq!(s2s.max_ttl, Duration::from_secs(3600));
@@ -35,12 +37,17 @@ fn the_defaults_are_the_documented_ones() {
 #[test]
 fn durations_are_humantime() {
     let options = parse(json!({ "cache": {
-        "inbound": { "max_ttl": "45s" },
+        "inbound": { "max_ttl": "45s", "negative": {"max_ttl": "5s", "max_entries": 42} },
         "s2s": { "max_ttl": "2h", "safety_margin": "1m", "min_backoff": "500ms",
                  "max_backoff": "2m", "acquisition_timeout": "10s" },
     } }));
 
     assert_eq!(options.cache.inbound.max_ttl, Duration::from_secs(45));
+    assert_eq!(
+        options.cache.inbound.negative.max_ttl,
+        Duration::from_secs(5)
+    );
+    assert_eq!(options.cache.inbound.negative.max_entries, 42);
     assert_eq!(options.cache.s2s.max_ttl, Duration::from_secs(7200));
     assert_eq!(options.cache.s2s.safety_margin, Duration::from_secs(60));
     assert_eq!(options.cache.s2s.min_backoff, Duration::from_millis(500));
@@ -83,6 +90,14 @@ fn validation_names_the_invalid_option() {
         (
             json!({ "cache": { "inbound": { "max_entries": 0 } } }),
             "cache.inbound.max_entries",
+        ),
+        (
+            json!({ "cache": { "inbound": { "negative": {"max_entries": 0} } } }),
+            "cache.inbound.negative.max_entries",
+        ),
+        (
+            json!({ "cache": { "inbound": { "negative": {"max_ttl": "25h"} } } }),
+            "cache.inbound.negative.max_ttl",
         ),
         (
             json!({ "cache": { "inbound": { "max_in_flight": 5000 } } }),

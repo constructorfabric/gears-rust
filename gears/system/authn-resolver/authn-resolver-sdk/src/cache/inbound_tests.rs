@@ -9,7 +9,7 @@ use toolkit_canonical_errors::CanonicalError;
 use tracing::Instrument as _;
 use tracing_test::traced_test;
 
-use super::super::fake::{Fake, TestTime, cached, ctx, identity, poison, settle, within};
+use super::super::fake::{Fake, TestTime, cached, ctx, identity, parked, poison, settle, within};
 use crate::contract::AuthNResolverApi;
 use crate::error::{Rejection, RejectionReason};
 use crate::models::{
@@ -133,6 +133,209 @@ async fn no_store_rejections_and_errors_are_not_cached() {
 
         assert_eq!(fake.mock.authenticate_call_count(), 2);
     }
+}
+
+fn denied(age: Duration) -> AuthenticationOutcome {
+    AuthenticationOutcome::Rejected(
+        Rejection::new(RejectionReason::Invalid).with_cache(CachePolicy::MaxAge(age)),
+    )
+}
+
+fn denial_policy(outcome: Result<AuthenticationOutcome, CanonicalError>) -> CachePolicy {
+    match outcome {
+        Ok(AuthenticationOutcome::Rejected(r)) if r.reason == RejectionReason::Invalid => r.cache,
+        _ => panic!("expected invalid bearer"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejection_reuse_ends_at_the_earliest_ceiling_from_rpc_start() {
+    for (settings, age, bound) in [
+        (json!({}), 60, 30),
+        (json!({}), 10, 10),
+        (json!({"negative": {"max_ttl": "12s"}}), 60, 12),
+        (
+            json!({"max_ttl": "8s", "negative": {"max_ttl": "20s"}}),
+            60,
+            8,
+        ),
+    ] {
+        let fake = Fake::new();
+        fake.mock.authenticate_returns(Ok(denied(SECONDS(age))));
+        let cache = Arc::new(cached(&fake, &options(&settings), TestTime::start()));
+        fake.hold();
+        let first = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            async move { cache.authenticate(ctx(), request("bad")).await }
+        });
+        settle().await;
+        tokio::time::advance(SECONDS(2)).await;
+        fake.release(2);
+        assert_eq!(
+            denial_policy(first.await.unwrap()),
+            CachePolicy::MaxAge(SECONDS(bound - 2))
+        );
+        tokio::time::advance(SECONDS(1)).await;
+        assert_eq!(
+            denial_policy(cache.authenticate(ctx(), request("bad")).await),
+            CachePolicy::MaxAge(SECONDS(bound - 3))
+        );
+        assert_eq!(fake.mock.authenticate_call_count(), 1);
+        tokio::time::advance(SECONDS(bound - 3)).await;
+        fake.mock
+            .authenticate_returns(Ok(authenticated(2, CachePolicy::NoStore)));
+        assert_eq!(
+            success(cache.authenticate(ctx(), request("bad")).await).0,
+            2
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn zero_negative_ttl_only_disables_rejections() {
+    for (settings, successes) in [
+        (json!({"negative":{"max_ttl":"0s"}}), 1),
+        (json!({"max_ttl":"0s"}), 2),
+    ] {
+        let fake = Fake::new();
+        let cache = cached(&fake, &options(&settings), TestTime::start());
+        fake.mock.authenticate_returns(Ok(denied(SECONDS(10))));
+        for _ in 0..2 {
+            assert_eq!(
+                denial_policy(cache.authenticate(ctx(), request("bad")).await),
+                CachePolicy::NoStore
+            );
+        }
+        assert_eq!(fake.mock.authenticate_call_count(), 2);
+        fake.mock
+            .authenticate_returns(Ok(authenticated(1, CachePolicy::MaxAge(SECONDS(60)))));
+        for _ in 0..2 {
+            assert_eq!(success(cache.authenticate(ctx(), request("ok")).await).0, 1);
+        }
+        assert_eq!(fake.mock.authenticate_call_count(), 2 + successes);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejected_tokens_evict_only_the_least_recently_used_rejection() {
+    let fake = Fake::new();
+    let cache = cached(
+        &fake,
+        &options(&json!({"max_entries":1,"negative":{"max_entries":2}})),
+        TestTime::start(),
+    );
+    fake.mock
+        .authenticate_returns(Ok(authenticated(1, CachePolicy::MaxAge(SECONDS(60)))));
+    assert_eq!(success(cache.authenticate(ctx(), request("ok")).await).0, 1);
+    fake.mock.authenticate_returns(Ok(denied(SECONDS(30))));
+    for token in ["a", "b", "a", "c", "a"] {
+        denial_policy(cache.authenticate(ctx(), request(token)).await);
+    }
+    assert_eq!(success(cache.authenticate(ctx(), request("ok")).await).0, 1);
+    assert_eq!(fake.mock.authenticate_call_count(), 4);
+    denial_policy(cache.authenticate(ctx(), request("b")).await);
+    assert_eq!(fake.mock.authenticate_call_count(), 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fresh_can_reverse_either_cached_verdict() {
+    let fake = Fake::new();
+    let cache = cached(&fake, &AuthNClientOptions::default(), TestTime::start());
+    fake.mock.authenticate_returns(Ok(denied(SECONDS(30))));
+    denial_policy(cache.authenticate(ctx(), request("t")).await);
+    fake.mock
+        .authenticate_returns(Ok(authenticated(1, CachePolicy::MaxAge(SECONDS(60)))));
+    for fresh in [true, false] {
+        assert_eq!(
+            success(
+                cache
+                    .authenticate(ctx(), request("t").with_fresh(fresh))
+                    .await
+            )
+            .0,
+            1
+        );
+    }
+    fake.mock.authenticate_returns(Ok(denied(SECONDS(30))));
+    for fresh in [true, false] {
+        denial_policy(
+            cache
+                .authenticate(ctx(), request("t").with_fresh(fresh))
+                .await,
+        );
+    }
+    assert_eq!(fake.mock.authenticate_call_count(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_superseded_verdict_cannot_displace_or_outlive_a_fresh_reversal() {
+    for old_rejected in [true, false] {
+        let fake = Fake::new();
+        fake.mock.on_authenticate(move |req| {
+            Ok(if req.fresh == old_rejected {
+                authenticated(1, CachePolicy::MaxAge(SECONDS(60)))
+            } else {
+                denied(SECONDS(30))
+            })
+        });
+        fake.hold_plain();
+        let cache = cached(&fake, &AuthNClientOptions::default(), TestTime::start());
+        let old = parked(cache.authenticate(ctx(), request("t")));
+        settle().await;
+        let fresh = cache
+            .authenticate(ctx(), request("t").with_fresh(true))
+            .await;
+        fake.release(1);
+        let late = within(old).await;
+        let hit = within(cache.authenticate(ctx(), request("t"))).await;
+        if old_rejected {
+            assert_eq!(denial_policy(late), CachePolicy::NoStore);
+            assert_eq!(success(hit), success(fresh));
+        } else {
+            assert_eq!(success(late).1, CachePolicy::NoStore);
+            assert_eq!(denial_policy(hit), denial_policy(fresh));
+        }
+        assert_eq!(fake.mock.authenticate_call_count(), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn joined_callers_receive_only_the_remaining_rejection_lifetime() {
+    let fake = Fake::new();
+    fake.mock.authenticate_returns(Ok(denied(SECONDS(10))));
+    let cache = cached(&fake, &AuthNClientOptions::default(), TestTime::start());
+    let first = parked(cache.authenticate(ctx(), request("t")));
+    let second = parked(cache.authenticate(ctx(), request("t")));
+    let last = parked(cache.authenticate(ctx(), request("t")));
+    assert_eq!(denial_policy(first.await), CachePolicy::MaxAge(SECONDS(10)));
+    tokio::time::advance(SECONDS(3)).await;
+    assert_eq!(denial_policy(second.await), CachePolicy::MaxAge(SECONDS(7)));
+    tokio::time::advance(SECONDS(7)).await;
+    assert_eq!(denial_policy(last.await), CachePolicy::NoStore);
+    assert_eq!(fake.mock.authenticate_call_count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_drops_stored_rejections_and_fences_pending_ones() {
+    let fake = Fake::new();
+    fake.mock.authenticate_returns(Ok(denied(SECONDS(30))));
+    let cache = cached(&fake, &AuthNClientOptions::default(), TestTime::start());
+    denial_policy(cache.authenticate(ctx(), request("stored")).await);
+    fake.hold_plain();
+    let pending = parked(cache.authenticate(ctx(), request("pending")));
+    settle().await;
+    poison(&cache.inbound.shared.state);
+    fake.release(3);
+    assert_eq!(denial_policy(within(pending).await), CachePolicy::NoStore);
+    fake.mock
+        .authenticate_returns(Ok(authenticated(2, CachePolicy::NoStore)));
+    for token in ["stored", "pending"] {
+        assert_eq!(
+            success(within(cache.authenticate(ctx(), request(token))).await).0,
+            2
+        );
+    }
+    assert_eq!(fake.mock.authenticate_call_count(), 4);
 }
 
 #[tokio::test(start_paused = true)]

@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use toolkit_canonical_errors::CanonicalError;
 
+use crate::models::{CachePolicy, WireCachePolicy};
+
 /// Why a token or client credentials were rejected. No diagnostic text: the
 /// reason does not disclose more than the category, so it does not help probing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
@@ -10,13 +12,28 @@ use toolkit_canonical_errors::CanonicalError;
 pub struct Rejection {
     /// The reason.
     pub reason: RejectionReason,
+    /// Optional reuse permission for an inbound bearer rejection. Omission
+    /// means `NoStore`. S2S rejections follow the exchange backoff only.
+    #[serde(default, skip_serializing_if = "CachePolicy::is_no_store")]
+    #[schema(value_type = WireCachePolicy)]
+    pub cache: CachePolicy,
 }
 
 impl Rejection {
     /// A rejection for `reason`.
     #[must_use]
     pub fn new(reason: RejectionReason) -> Self {
-        Self { reason }
+        Self {
+            reason,
+            cache: CachePolicy::NoStore,
+        }
+    }
+
+    /// Set how long the SDK may reuse this bearer rejection.
+    #[must_use]
+    pub fn with_cache(mut self, cache: CachePolicy) -> Self {
+        self.cache = cache;
+        self
     }
 
     /// This rejection as `Unauthenticated`, the error `into_result` returns.

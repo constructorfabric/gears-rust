@@ -365,7 +365,7 @@ Provides local JWT validation without per-request IdP network calls. This is the
 
 ##### Responsibility boundaries
 
-Does not perform opaque token introspection. Does not evaluate authorization policies. Does not cache validated tokens itself (stateless per request): each result states how long it may be reused (`CachePolicy::MaxAge` = `min(jwt.authenticate_result_cache_ttl, exp − now)` from the start of validation, `no-store` for `0s`), which the SDK cache honours for out-of-process consumers. Does not manage token lifecycle (issuance, refresh, revocation).
+Does not perform opaque token introspection. Does not evaluate authorization policies. Does not cache validated tokens itself (stateless per request): each success states how long it may be reused (`CachePolicy::MaxAge` = `min(jwt.authenticate_result_cache_ttl, exp − now)` from the start of validation, `no-store` for `0s`), which the SDK cache honours for out-of-process consumers. Does not manage token lifecycle (issuance, refresh, revocation).
 
 ##### Related components (by ID)
 
@@ -377,7 +377,7 @@ Does not perform opaque token introspection. Does not evaluate authorization pol
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `jwt.supported_algorithms` | string[] | `["RS256", "ES256"]` | Supported JWT signing algorithms. `none` is never accepted — configuration validation rejects it even if explicitly listed. |
-| `jwt.authenticate_result_cache_ttl` | duration | `30s` | How long a successful `authenticate` result may be reused (reported as `CachePolicy::MaxAge`, never past the token's `exp`). At most `300s`; `0s` reports `no-store`. Reuse does not extend a token's validity: revocation before `exp` is up to the IdP. |
+| `jwt.authenticate_result_cache_ttl` | duration | `30s` | Maximum reuse from validation start for successful checks (bounded by `exp`) and rejections of expired JWTs or unsupported token formats. All other rejections use `NoStore` because keys or validity can change. At most `300s`; `0s` reports `no-store`. Reuse does not extend a token's validity: revocation before `exp` is up to the IdP. |
 | `jwt.clock_skew_leeway` | duration | `60s` | Tolerated clock drift between the IdP and the platform. A token whose `nbf` or `iat` lies up to this far in the future is accepted. A token past its `exp` is `Rejected(expired)` even inside the leeway: the leeway only keeps the signature check from failing first. At most `300s`; a trusted issuer entry may override it. |
 | `jwt.require_audience` | boolean | `false` | Whether `aud` claim is required. When `false`, missing `aud` passes; when `true`, missing `aud` → `Rejected(invalid)`. A trusted issuer entry with its own `expected_audience` requires `aud` for that issuer regardless. The plugin logs a warning at startup when neither `require_audience` nor `expected_audience` is set. Production deployments should require an audience (epic #6433). |
 | `jwt.expected_audience` | string[] | — | Accepted audience values. Supports `*` as a substring wildcard (e.g., `https://*.example.com`). No other wildcards (`?`, `**`) are supported. If present and JWT has `aud`, at least one `aud` value must match at least one pattern; non-string entries of an `aud` array are ignored. A trusted issuer entry may override the list. |

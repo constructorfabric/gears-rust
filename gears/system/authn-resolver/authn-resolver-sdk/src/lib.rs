@@ -74,7 +74,7 @@ pub use models::{
 };
 pub use options::{
     AuthNClientOptions, AuthNClientOptionsError, CacheSettings, InboundCacheSettings,
-    S2sCacheSettings,
+    NegativeCacheSettings, S2sCacheSettings,
 };
 pub use rest::{AuthNResolverApiRest, auth_n_resolver_api_rest_http_binding};
 #[cfg(feature = "rest-client")]

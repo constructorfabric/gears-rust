@@ -796,7 +796,8 @@ pub struct JwtConfigInput {
     /// Must be less than or equal to `300s`.
     #[serde(default = "default_clock_skew_leeway")]
     pub clock_skew_leeway: String,
-    /// Bearer validation reuse from validation start, capped at JWT `exp`.
+    /// Reuse from validation start for successes (capped at JWT `exp`),
+    /// expired tokens and unsupported token formats.
     /// Defaults to `30s` (`humantime`). `0s` disables reuse. The `300s` maximum
     /// limits exposure after token revocation or signing key removal.
     #[serde(default = "default_authenticate_result_cache_ttl")]

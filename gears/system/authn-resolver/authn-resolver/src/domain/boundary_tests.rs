@@ -6,8 +6,8 @@ use std::sync::Arc;
 use authn_resolver_sdk::testing::MockAuthNResolver;
 use authn_resolver_sdk::{
     AuthNResolverPluginBackend, AuthNResolverPluginSpecV1, AuthenticationOutcome,
-    AuthenticationRequest, ClientCredentialsOutcome, ClientCredentialsRequest, RejectionReason,
-    TokenSha256, WireSecurityContext,
+    AuthenticationRequest, CachePolicy, ClientCredentialsOutcome, ClientCredentialsRequest,
+    Rejection, RejectionReason, TokenSha256, WireSecurityContext,
 };
 use secrecy::SecretString;
 use toolkit::ClientHub;
@@ -292,8 +292,9 @@ async fn an_empty_issued_token_is_internal_and_an_absent_one_passes() {
 async fn a_rejection_is_an_answer_logged_without_the_credential() {
     let plugin = Arc::new(MockAuthNResolver::new());
     plugin.authenticate_returns(Ok(MockAuthNResolver::rejected(RejectionReason::Expired)));
-    plugin.exchange_returns(Ok(MockAuthNResolver::credentials_rejected(
-        RejectionReason::InvalidClient,
+    plugin.exchange_returns(Ok(ClientCredentialsOutcome::Rejected(
+        Rejection::new(RejectionReason::InvalidClient)
+            .with_cache(CachePolicy::MaxAge(std::time::Duration::from_secs(60))),
     )));
     let service = service_over(&plugin);
 
@@ -310,7 +311,7 @@ async fn a_rejection_is_an_answer_logged_without_the_credential() {
             )
             .await
             .unwrap(),
-        ClientCredentialsOutcome::Rejected(_)
+        ClientCredentialsOutcome::Rejected(r) if r.cache == CachePolicy::NoStore
     ));
     assert!(logs_contain("authn_resolver rejected the credential"));
     assert!(logs_contain("reason=\"expired\""));

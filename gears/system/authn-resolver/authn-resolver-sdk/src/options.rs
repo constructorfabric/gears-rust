@@ -47,11 +47,13 @@ pub struct CacheSettings {
 pub struct InboundCacheSettings {
     /// Freshness ceiling; `0` = do not cache, which also turns off the
     /// sharing of concurrent calls and [`max_in_flight`](Self::max_in_flight).
-    /// Default 300s (the plugin ceiling: in practice the plugin decides).
+    /// Applies to successes and rejections. Default 300s.
     #[serde(with = "humantime_serde")]
     pub max_ttl: Duration,
-    /// Stored entries, `1..=100_000`. Default 10 000.
+    /// Stored authentications, `1..=100_000`. Default 10 000.
     pub max_entries: usize,
+    /// Independent limits for inbound rejections that the plugin allows us to reuse.
+    pub negative: NegativeCacheSettings,
     /// Concurrent validations, `1..=4096`, while the cache is on. Default 256.
     pub max_in_flight: usize,
 }
@@ -61,7 +63,29 @@ impl Default for InboundCacheSettings {
         Self {
             max_ttl: Duration::from_secs(300),
             max_entries: 10_000,
+            negative: NegativeCacheSettings::default(),
             max_in_flight: 256,
+        }
+    }
+}
+
+/// Limits for the inbound rejection LRU. A plugin must still opt in with `MaxAge`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct NegativeCacheSettings {
+    /// Additional ceiling on rejection reuse. Zero disables only this LRU.
+    #[serde(with = "humantime_serde")]
+    pub max_ttl: Duration,
+    /// Stored rejections, `1..=100_000`. Default 10 000.
+    pub max_entries: usize,
+}
+
+impl Default for NegativeCacheSettings {
+    fn default() -> Self {
+        Self {
+            max_ttl: Duration::from_secs(30),
+            max_entries: 10_000,
         }
     }
 }
@@ -145,6 +169,15 @@ impl AuthNClientOptions {
         }
         if !(1..=MAX_ENTRIES).contains(&inbound.max_entries) {
             return Err(invalid("cache.inbound.max_entries", "between 1 and 100000"));
+        }
+        if inbound.negative.max_ttl > MAX_DURATION {
+            return Err(invalid("cache.inbound.negative.max_ttl", "at most 24h"));
+        }
+        if !(1..=MAX_ENTRIES).contains(&inbound.negative.max_entries) {
+            return Err(invalid(
+                "cache.inbound.negative.max_entries",
+                "between 1 and 100000",
+            ));
         }
         if !(1..=MAX_IN_FLIGHT).contains(&inbound.max_in_flight) {
             return Err(invalid("cache.inbound.max_in_flight", "between 1 and 4096"));

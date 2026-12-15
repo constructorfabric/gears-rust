@@ -80,10 +80,12 @@ This mapping applies only to the AuthN REST clients.
 `CachedAuthNResolver` (feature `rest-client`) sits in front of the remote client. The full rules
 are in [DESIGN §4.1](../docs/DESIGN.md#41-sdk-cache-behaviour); in short:
 
-- **`authenticate`** — keyed by SHA-256 of the token. A result is reused for
-  `min(plugin MaxAge, expires_at, max_ttl)`, counted from the start of the call. `NoStore`,
-  `Rejected` and errors are not stored. Concurrent callers of one token share one call; `fresh`
-  forces a new one.
+- **`authenticate`** — keyed by SHA-256 of the token. The plugin grants reuse with `MaxAge`.
+  The SDK caps it at `inbound.max_ttl` from RPC start and at credential expiry for a success.
+  An inbound `Rejection` defaults to `NoStore`. With explicit `MaxAge` it goes into a separate
+  LRU, also capped by `inbound.negative.max_ttl`. Hits report only the remaining time.
+  Errors are never stored. Concurrent callers share one load. A `fresh` check invalidates
+  either verdict and bypasses both stores.
 - **`exchange_client_credentials`** — keyed by client id, an HMAC of the secret under a random
   per-cache key, and the scopes. A token is reused until the earliest of the plugin's `MaxAge`,
   `max_ttl` (both from the start of the call) and `expires_at − safety_margin`.
@@ -118,7 +120,9 @@ shared call for the others.
 | Field | Default | Bound |
 |---|---|---|
 | `cache.inbound.max_ttl` | `5m` (`0` disables the cache, including call sharing and `max_in_flight`) | ≤ 24h |
-| `cache.inbound.max_entries` | `10000` stored results | 1–100 000 |
+| `cache.inbound.max_entries` | `10000` stored authentications | 1–100 000 |
+| `cache.inbound.negative.max_ttl` | `30s` (`0` disables rejection reuse only) | ≤ 24h |
+| `cache.inbound.negative.max_entries` | `10000` stored rejections | 1–100 000 |
 | `cache.inbound.max_in_flight` | `256` concurrent calls; beyond, `ServiceUnavailable` | 1–4096 |
 | `cache.s2s.max_ttl` | `1h` (`0` disables the cache) | ≤ 24h |
 | `cache.s2s.max_entries` | `1024` stored tokens; a new one evicts the least recently used | 1–100 000 |
@@ -128,8 +132,23 @@ shared call for the others.
 | `cache.s2s.min_backoff` / `max_backoff` | `1s` / `60s` | min non-zero; min ≤ max ≤ 24h |
 | `cache.s2s.acquisition_timeout` | `30s` | non-zero, ≤ 24h |
 
-`validate()` names the offending field. Both caches evict the least recently used result when
-inserting a new one at capacity. Rejections never enter the result caches.
+`validate()` names the offending field. Each LRU evicts its own least recently used entry.
+Rejected tokens cannot evict authenticated identities. S2S rejections only participate in backoff.
+
+This `AuthNClientOptions` example uses the default rejection limits for `with_options`.
+
+```yaml
+cache:
+  inbound:
+    negative:
+      max_ttl: 30s
+      max_entries: 10000
+```
+
+A plugin can opt in with `Rejection::new(reason).with_cache(CachePolicy::MaxAge(age))`.
+For example, the OIDC plugin permits reuse for expired JWTs and unsupported token formats.
+A missing signing key can become available on the next check, so that rejection uses `NoStore`.
+Reusing a refusal only saves calls for repeated presentations of the same bearer.
 
 Each new S2S exchange reserves a place under `max_backoffs` so that a failure cannot displace
 another key's active retry delay. If the token can expire, the reservation lasts until the last

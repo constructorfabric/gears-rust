@@ -17,7 +17,7 @@
 jwt:
   supported_algorithms: ["RS256", "ES256"]      # `none` is always rejected
   clock_skew_leeway: 60s              # tolerated drift for `nbf`/`iat` in the future; a token past `exp` is still expired; hard cap 300s
-  authenticate_result_cache_ttl: 30s  # how long a successful result may be reused (never past `exp`); max 300s, 0s = no reuse
+  authenticate_result_cache_ttl: 30s  # successes (until exp), expired JWTs and unsupported formats. Max 300s, 0s disables reuse
   require_audience: false             # when true, tokens missing `aud` are rejected; set it in production (epic #6433)
   expected_audience:                  # `*` is a substring wildcard (only wildcard supported)
     - "https://api.example.com"

@@ -42,7 +42,7 @@ use crate::domain::s2s_cache::{CacheKey, CallKind, Issued, Loaded, S2sTokenCache
 use crate::domain::token_type::{TokenType, detect_token_type};
 use crate::domain::validator::{JwtClaims, JwtValidator};
 
-/// Default reuse of a successful bearer validation (`jwt.authenticate_result_cache_ttl`).
+/// Default reuse of an eligible bearer verdict (`jwt.authenticate_result_cache_ttl`).
 pub const DEFAULT_AUTHENTICATE_RESULT_CACHE_TTL: Duration = Duration::from_secs(30);
 
 /// Default S2S token cache: `s2s_oauth.token_cache.ttl` and `max_entries`.
@@ -324,9 +324,16 @@ impl OidcAuthNPlugin {
                 let label = error.metric_label();
                 self.metrics.increment_error(label);
                 self.metrics.increment_request_failure(label);
-                error
-                    .inbound()
-                    .map(|reason| AuthenticationOutcome::Rejected(Rejection::new(reason)))
+                // Other failures can change as keys rotate or a token becomes
+                // valid. Decide before mapping them to the same wire reason.
+                let cache = match error {
+                    AuthNError::TokenExpired | AuthNError::UnsupportedTokenFormat => {
+                        remaining_policy(self.authenticate_result_cache_ttl, start.elapsed(), None)
+                    }
+                    _ => CachePolicy::NoStore,
+                };
+                let rejection = Rejection::new(error.inbound()?).with_cache(cache);
+                Ok(AuthenticationOutcome::Rejected(rejection))
             }
         }
     }
@@ -528,12 +535,16 @@ fn authenticate_cache_policy(
     now: UtcDateTime,
 ) -> Result<CachePolicy, AuthNError> {
     let to_exp = remaining(expires_at, now).ok_or(AuthNError::TokenExpired)?;
+    Ok(remaining_policy(ttl, elapsed, Some(to_exp)))
+}
+
+fn remaining_policy(ttl: Duration, elapsed: Duration, limit: Option<Duration>) -> CachePolicy {
     let left = ttl.saturating_sub(elapsed);
-    Ok(if left.is_zero() {
+    if left.is_zero() {
         CachePolicy::NoStore
     } else {
-        CachePolicy::MaxAge(left.min(to_exp))
-    })
+        CachePolicy::MaxAge(limit.map_or(left, |cap| cap.min(left)))
+    }
 }
 
 /// Use the earlier of JWT `exp` and OAuth `expires_in` from request start.
