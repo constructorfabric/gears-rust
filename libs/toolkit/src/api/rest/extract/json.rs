@@ -26,7 +26,7 @@ use super::error::json_rejection_to_canonical;
 /// Apply `.layer(axum::Extension(RedactJsonErrors))` to routes that accept
 /// secrets. [`Json`] then uses fixed rejection descriptions, preserving the
 /// HTTP status and reason code without quoting input values or field names.
-/// This only affects extraction errors from the ToolKit JSON extractor.
+/// This only affects extraction errors from the `ToolKit` JSON extractor.
 #[derive(Debug, Clone, Copy)]
 pub struct RedactJsonErrors;
 
