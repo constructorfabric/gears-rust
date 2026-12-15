@@ -114,6 +114,14 @@ jobs:
               - 'libs/toolkit-contract/**'
               - 'libs/toolkit-contract-macros/**'
               - 'libs/rustls-*/**'
+              # Native FIPS consumers the job builds and tests ("Check FIPS
+              # sidecar configuration", "Test native FIPS consumers"): without
+              # them a change here plus Cargo.lock loses the macOS lane, and a
+              # source-only change skips FIPS entirely.
+              - 'gears/file-storage/file-storage/Cargo.toml'
+              - 'gears/file-storage/file-storage/src/bin/**'
+              - 'gears/credstore/credstore/Cargo.toml'
+              - 'gears/credstore/credstore/src/domain/secret/fence.rs'
             magika:
               - 'gears/file-parser/**'
             onnx_embedding:
