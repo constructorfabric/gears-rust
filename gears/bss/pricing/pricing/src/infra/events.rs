@@ -190,7 +190,8 @@ impl toolkit_db::outbox::LeasedMessageHandler for PendingProducer {
 // @cpt-begin:cpt-cf-bss-pricing-algo-read-contract-events-typed-events:p1:inst-read-contract-events-typed-events-1
 /// One price whose window or state a `prices` unit's apply changed, as the apply left it: a price
 /// the unit approved, a price before it whose end the chain re-closed or re-opened, a price the
-/// unit cancelled or ended (D-520, D-521).
+/// unit cancelled or ended (D-520, D-521), a return that went with the unit's prices, a return the
+/// unit made, or a price whose cut explicit end came back (D-566).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublishedPrice {
@@ -206,7 +207,8 @@ pub struct PublishedPrice {
     /// `all` or `new`.
     pub eligibility: String,
     /// The price's stored state after the apply: `approved`, or `cancelled` for a price the unit
-    /// cancelled, which is in no chain and never in force (D-520). Additive: an event written
+    /// cancelled, or a return that went with it (D-566), which is in no chain and never in force
+    /// (D-520). Additive: an event written
     /// before it has none, and none is not written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,

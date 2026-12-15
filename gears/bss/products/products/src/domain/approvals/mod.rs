@@ -135,6 +135,7 @@ fn invalid(code: &'static str, field: &str, detail: impl Into<String>) -> Approv
         code,
         field: field.into(),
         detail: detail.into(),
+        explains: false,
     }
 }
 fn apply_error(e: ApprovalError) -> ApprovalError {

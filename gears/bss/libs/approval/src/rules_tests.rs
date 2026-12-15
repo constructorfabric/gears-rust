@@ -364,6 +364,7 @@ fn every_error_has_a_stable_code() {
             code: "USAGE_NEEDS_METER",
             field: "unit".into(),
             detail: String::new(),
+            explains: false,
         },
         ApprovalError::ApplyRefused {
             code: "SKU_NAME_TAKEN",

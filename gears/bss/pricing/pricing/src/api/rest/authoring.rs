@@ -713,18 +713,22 @@ fn approval_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
         .operation_id("bss_pricing.cancel_price")
         .summary("Cancel a scheduled price")
         .description(
-            "Opens a draft cancel of an approved price that has not started (D-520): a price \
-             row with change_kind cancel and target_price_id, which carries the price's money \
+            "Opens a draft cancel of an approved price that has not started (D-520): a price row \
+             with change_kind cancel and target_price_id, which carries the price's money \
              unchanged and is never a price in force. Submit it as any draft price, with POST \
              /prices/{id}/submit on the row or the book's publish-changes; the guards run here, \
-             at submit and again at apply. On approval the price becomes cancelled and the price \
-             before it re-opens onto the next start that remains. Refusals: 400 BODY_UNEXPECTED \
-             for a body other than {}; 409 PRICE_NOT_SCHEDULED (not approved, or started), \
-             PRICE_CHANGE_PENDING (another pending change names it), PRICE_BOUND (a consumer's \
-             binding names it: an acceptance whose bindings name the price; keep_for_bound alone \
-             never refuses) or ENTRY_REFERENCE_LOST; the vote that applies the unit answers 409 \
-             PRICE_ALREADY_STARTED when the price started after the submit. The Idempotency-Key \
-             replays the answer.",
+             at submit and again at apply. On approval the price becomes cancelled, the returns \
+             that go with it go too, and each price of its chain takes its window from the \
+             operators' records (D-566). Refusals: 400 BODY_UNEXPECTED for a body other than {}; \
+             400 TEMPORARY_PRICE_FIXED for the return of a temporary price that stands (D-566); \
+             409 PRICE_NOT_SCHEDULED (not approved, or started), PRICE_CHANGE_PENDING (another \
+             pending change names it or a return that goes with it), PRICE_BOUND (a consumer's \
+             binding names it or a return that goes with it: an acceptance whose bindings name the \
+             price; keep_for_bound alone never refuses) or ENTRY_REFERENCE_LOST; the vote that \
+             applies the unit answers 409 PRICE_ALREADY_STARTED when the price started after the \
+             submit. Its unit may also be refused 400 PAIR_RETURN_STOPPED at submit, and 409 \
+             APPLY_REFUSED led by that code at apply (D-566). The Idempotency-Key replays the \
+             answer.",
         )
         .tag("Pricing")
         .authenticated()
@@ -745,8 +749,8 @@ fn approval_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
              (D-521): a price row with change_kind end, target_price_id and the new end, which \
              carries the price's money unchanged and is never a price in force. effective_to is \
              after today, after the price's start, and no later than its current end (the next \
-             start, or its own explicit end). Submit it as any draft price; the guards run here, \
-             at submit and again at apply. On approval the price is closed explicitly at that \
+             start once the cancels of its unit are made, or its own explicit end; D-566). Submit \
+             it as any draft price; the guards run here, at submit and again at apply. On approval the price is closed explicitly at that \
              end, and a successor that starts inside it still ends it at its start (D-390). \
              Refusals: 400 END_DATE_INVALID; 409 PRICE_CHANGE_PENDING (another pending change \
              names it), PRICE_ALREADY_ENDED (not approved, or ended) or ENTRY_REFERENCE_LOST. \
@@ -774,11 +778,12 @@ fn approval_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
              (D-405). It takes no body and no note: a note for the approver travels with \
              publish-changes (D-464). Refusals: 400 BODY_UNEXPECTED for a body with any key; 400 \
              PAIR_SPLIT, or a rule the price breaks at submit (for example WINDOW_START_IN_PAST, \
-             PAIR_RETURN_STALE or CHAIN_MODEL_CHANGED, or END_DATE_INVALID for an end, D-521); \
-             409 PRICE_NOT_DRAFT, PRICE_LOCKED_PENDING or UNIT_CONTENDED, or a guard of a cancel \
-             or an end (PRICE_NOT_SCHEDULED, PRICE_CHANGE_PENDING, PRICE_BOUND, \
-             PRICE_ALREADY_ENDED, D-520, D-521), or a price of a released entry (BOOK_ARCHIVED \
-             while its book is archived, else ENTRY_REFERENCE_RELEASED, D-522), or \
+             WINDOW_OVERLAP, PAIR_RETURN_STALE or CHAIN_MODEL_CHANGED, END_DATE_INVALID for an end, \
+             D-521, or TEMPORARY_PRICE_FIXED or PAIR_RETURN_STOPPED, D-566); 409 PRICE_NOT_DRAFT, \
+             PRICE_LOCKED_PENDING or UNIT_CONTENDED, or a guard of a cancel or an end \
+             (PRICE_NOT_SCHEDULED, PRICE_CHANGE_PENDING, PRICE_BOUND, PRICE_ALREADY_ENDED, D-520, \
+             D-521, D-566), or a price of a released entry (BOOK_ARCHIVED while its book is \
+             archived, else ENTRY_REFERENCE_RELEASED, D-522), or \
              CURRENCY_SCALE_CHANGED for a draft stored at another scale than the currency table \
              gives today (edit the draft and submit it again), or BOOK_CURRENCY_INVALID when the \
              table no longer lists the book's currency; 503 REGISTRY_UNAVAILABLE when Products \
@@ -867,7 +872,8 @@ fn approval_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
         .summary("Preview a book's publish changes")
         .description(
             "Lists the book's draft prices as they would be published, each with its entry, chain, \
-             approved predecessor and pair partner, and the live impact on entries and plans. \
+             approved predecessor, pair partner and the returns it removes when every listed draft \
+             is published (displaces_price_ids, D-566), and the live impact on entries and plans. \
              Refusals: 404 for a book the tenant does not hold.",
         )
         .tag("Pricing")
@@ -890,12 +896,15 @@ fn approval_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
             "Submits the book's draft prices, all of them or the listed price_ids, optionally on a \
              common effective date, as one prices approval unit; at quorum 0 it applies at once. \
              An optional note for the approver is stored on the unit as submit_note (D-464). \
-             Refusals: 400 NOTE_TOO_LONG for a note over 2000 characters, judged before anything \
-             is read; 400 NO_DRAFT_PRICES, PRICE_NOT_IN_BOOK or PAIR_SPLIT, or END_DATE_INVALID \
-             for an end (D-521); 409 PRICE_LOCKED_PENDING or UNIT_CONTENDED, or a guard of a \
-             cancel or an end (PRICE_NOT_SCHEDULED, PRICE_CHANGE_PENDING when another pending \
-             change or the same unit names its price, PRICE_BOUND, PRICE_ALREADY_ENDED, D-520, \
-             D-521), or a price of a released entry (BOOK_ARCHIVED while its book is archived, \
+             What the unit removes or builds beyond its items is approved content of the snapshot \
+             (displaces_price_ids, restores, ends_restored, D-566). Refusals: 400 NOTE_TOO_LONG \
+             for a note over 2000 characters, judged before anything is read; 400 NO_DRAFT_PRICES, \
+             PRICE_NOT_IN_BOOK, PAIR_SPLIT or WINDOW_OVERLAP, END_DATE_INVALID for an end (D-521), \
+             or TEMPORARY_PRICE_FIXED or PAIR_RETURN_STOPPED (D-566); 409 PRICE_LOCKED_PENDING or \
+             UNIT_CONTENDED, or a guard of a cancel or an end (PRICE_NOT_SCHEDULED, \
+             PRICE_CHANGE_PENDING when another pending change or the same unit names its price, \
+             PRICE_BOUND, PRICE_ALREADY_ENDED, D-520, D-521, D-566), or a price of a released \
+             entry (BOOK_ARCHIVED while its book is archived, \
              else ENTRY_REFERENCE_RELEASED, D-522), or CURRENCY_SCALE_CHANGED for a draft stored \
              at another scale than the currency table gives today (edit the draft and submit it \
              again), or BOOK_CURRENCY_INVALID when the table no longer lists the book's \
@@ -1027,7 +1036,8 @@ fn approval_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
              scheduled for that date, D-449). The vote's note is at most 2000 characters. \
              Refusals: 400 GENERATION_MISMATCH, UNIT_STALE or NOTE_TOO_LONG; 403 SOD_VIOLATION \
              for the submitter or the author; 409 DUPLICATE_VOTE, UNIT_ALREADY_DECIDED or \
-             APPLY_REFUSED, and PRICE_ALREADY_STARTED when a price the unit cancels started \
+             APPLY_REFUSED (its detail led by the cause, for example PAIR_RETURN_STOPPED, D-566), \
+             and PRICE_ALREADY_STARTED when a price the unit cancels started \
              after its submit (D-520), CURRENCY_SCALE_CHANGED when a draft of the unit is stored \
              at another scale than the currency table gives today (the submitter withdraws the \
              unit, edits the draft and submits it again; a cancel or end row keeps its price's \
@@ -1394,10 +1404,10 @@ async fn list_publish_changes(
     )
     .await
     .map_err(authz_failure)?;
-    let tenant = ctx.subject_tenant_id();
+    let (tenant, today) = (ctx.subject_tenant_id(), state.today());
     let body = transaction_read(&state.db.db(), move |tx| {
         let scope = scope.clone();
-        Box::pin(async move { approvals::publish_list(tx, &scope, tenant, id).await })
+        Box::pin(async move { approvals::publish_list(tx, &scope, tenant, id, today).await })
     })
     .await?;
     names::named(&state, &ctx, body, None).await
@@ -1960,9 +1970,13 @@ fn price_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
              or a zero package size, the message naming the field, AMOUNT_OUT_OF_RANGE for a \
              decimal over its limit (a rate takes 12 fractional places, a threshold or a package \
              size 28, and any decimal 28 digits), MIN_FEE_INVALID, WINDOW_START_IN_PAST, \
-             DIM_VALUE_UNKNOWN or PRICE_INSIDE_TEMPORARY), or NOTE_TOO_LONG; 409 \
+             DIM_VALUE_UNKNOWN, PRICE_INSIDE_TEMPORARY, or WINDOW_OVERLAP when another approved \
+             price of the chain starts on the same day), or NOTE_TOO_LONG; 409 \
              ENTRY_REFERENCE_LOST, or BOOK_CURRENCY_INVALID when the currency table no longer \
-             lists the book's currency. A new price, and a temporary price's return, store the \
+             lists the book's currency. A price that is not temporary may start on the day a \
+             temporary price ends and take the place of the return there (D-566); 400 \
+             WINDOW_OVERLAP, 409 PRICE_CHANGE_PENDING or PRICE_BOUND when that return keeps its \
+             place. A new price, and a temporary price's return, store the \
              book's currency at the scale the currency table gives it today (currency, \
              currency_scale; D-531).",
         )
@@ -2000,10 +2014,11 @@ fn price_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
              note is enough) and submitted again. Of a temporary pair whose dates stay, only the \
              edited half takes the new scale. Refusals: 400 for a rule the change breaks (for \
              example AMOUNT_INVALID or AMOUNT_OUT_OF_RANGE as on the create, MIN_FEE_INVALID, \
-             WINDOW_END_INVALID, WINDOW_START_IN_PAST or TEMPORARY_SPANS_A_CHANGE), or \
-             NOTE_TOO_LONG on a note over 2000 characters (D-457); 403 NOT_DRAFT_AUTHOR; 409 \
-             PRICE_NOT_DRAFT (the price or its partner, or a cancel or end row, which is deleted \
-             instead, D-520), STALE_REVISION, or BOOK_CURRENCY_INVALID when the currency table \
+             WINDOW_END_INVALID, WINDOW_START_IN_PAST, WINDOW_OVERLAP as on the create or \
+             TEMPORARY_SPANS_A_CHANGE), or NOTE_TOO_LONG on a note over 2000 characters (D-457); \
+             403 NOT_DRAFT_AUTHOR; 409 PRICE_NOT_DRAFT (the price or its partner, or a cancel or \
+             end row, which is deleted instead, D-520), STALE_REVISION, PRICE_CHANGE_PENDING or \
+             PRICE_BOUND as on the create (D-566), or BOOK_CURRENCY_INVALID when the currency table \
              no longer lists the book's currency.",
         )
         .tag("Pricing")

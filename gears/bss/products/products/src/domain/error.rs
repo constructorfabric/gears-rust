@@ -89,6 +89,7 @@ impl From<bss_approval::ApprovalError> for DomainError {
                 code,
                 field,
                 detail,
+                ..
             } => {
                 let mut report = ValidationReport::new();
                 report.violate(code, field, detail);

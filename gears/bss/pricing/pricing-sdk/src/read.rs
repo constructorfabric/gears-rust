@@ -347,7 +347,9 @@ pub trait PricingReadV1: Send + Sync {
         query: ResolveQuery,
     ) -> Result<ResolvedBindings, CanonicalError>;
     /// Read approved immutable money, including closed historical prices, and a cancelled price
-    /// with its money as approved and `state` `Cancelled` (D-520).
+    /// with its money as approved and `state` `Cancelled` (D-520). A pair's return that its own
+    /// unit removed was never approved: it is `Cancelled` with the money it was written with
+    /// (D-566).
     /// # Errors
     /// Authorization or a tenant-scoped missing price, or one that is neither approved nor
     /// cancelled.

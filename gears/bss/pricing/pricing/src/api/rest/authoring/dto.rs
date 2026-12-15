@@ -389,7 +389,8 @@ pub struct PricingPriceDto {
     pub change_kind: PricingChangeKind,
     /// The approved price a `cancel` or `end` row names; null on a `set` row.
     pub target_price_id: Option<Uuid>,
-    /// The unit that cancelled this price, when `state` is `cancelled` (D-520).
+    /// The unit that cancelled this price, when `state` is `cancelled` (D-520): by a `cancel` of
+    /// it, or, for a return, with a price that took its place or a price it went with (D-566).
     pub cancelled_by_unit_id: Option<Uuid>,
     /// Display state of matrix row 10: an approved price shows where its window stands today.
     /// A cancelled price shows `cancelled` (D-520). A `cancel` or `end` row shows its state, and
@@ -1645,6 +1646,65 @@ impl From<bss_approval::Decision> for PricingDecisionDto {
         }
     }
 }
+/// The snapshot of an approval unit, as far as this contract types it: the content of each price that
+/// tells what the apply does beyond the unit's items (D-566). Every other key is stored content that the
+/// review shows as it is: of a prices unit its book, common date, added partners, impact and
+/// descriptors, and of a plan revision's unit that revision.
+#[toolkit_macros::api_dto(response)]
+pub struct PricingUnitSnapshotDto {
+    /// The items of a prices unit; absent for a plan revision's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prices: Option<Vec<PricingUnitSnapshotItemDto>>,
+}
+/// One item of a prices unit's snapshot.
+#[toolkit_macros::api_dto(response)]
+pub struct PricingUnitSnapshotItemDto {
+    /// The item's row: a price of the unit, or its cancel or end of a price.
+    pub price_id: Uuid,
+    /// The price in force the day before the item's price starts, or the price that a cancel or an end
+    /// names; null when there is none.
+    pub before: Option<serde_json::Value>,
+    pub after: PricingUnitSnapshotContentDto,
+}
+/// The approved content of one item: beside the keys of its price or its change, what the apply does
+/// because of it (D-566). Each of these keys is absent when there is nothing to say.
+#[toolkit_macros::api_dto(response)]
+pub struct PricingUnitSnapshotContentDto {
+    /// The returns that the item removes, besides the price that a cancel names, by start and number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub displaces_price_ids: Option<Vec<Uuid>>,
+    /// What each temporary price whose day the item settles gets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restores: Option<Vec<PricingRestoredReturnDto>>,
+    /// The prices that sell until their recorded end again because of the item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ends_restored: Option<Vec<PricingRestoredEndDto>>,
+}
+/// What a temporary price gets on its end when a unit settles that day (D-566): the return to a price,
+/// with its money, or nothing, and then every field but the first two is null.
+#[toolkit_macros::api_dto(response)]
+pub struct PricingRestoredReturnDto {
+    pub temporary_price_id: Uuid,
+    /// The temporary price's end, where the return starts.
+    pub effective_from: String,
+    /// The price that the return brings back. The return itself has no id before the apply.
+    pub price_id: Option<Uuid>,
+    /// Its money, amounts as exact decimal text.
+    pub price: Option<serde_json::Value>,
+    /// Exact decimal text.
+    pub min_fee: Option<String>,
+    pub currency: Option<String>,
+    /// The scale that the return is stored with, a JSON integer.
+    pub currency_scale: Option<u8>,
+    /// The return's own end; null when it has none.
+    pub effective_to: Option<String>,
+}
+/// A price that sells until its recorded end again (D-566), because the start that had cut it goes.
+#[toolkit_macros::api_dto(response)]
+pub struct PricingRestoredEndDto {
+    pub price_id: Uuid,
+    pub effective_to: String,
+}
 /// An approval unit with its snapshot, decisions and, on the card, the live impact; and whether
 /// its reader may approve it (D-471).
 #[expect(
@@ -1680,7 +1740,9 @@ pub struct PricingApprovalUnitDto {
     /// The content the review reads, as stored at submit. Each price of a prices snapshot, in
     /// `before` and `after`, carries its `currency` and `currency_scale` (D-539), so a review
     /// renders its money from the unit alone; `book { id, code, name, currency }` is put beside
-    /// each book id at read (D-516).
+    /// each book id at read (D-516). What the apply does beyond the items (`displaces_price_ids`,
+    /// `restores` and `ends_restored`, D-566) is typed; the other keys are served as stored.
+    #[schema(value_type = PricingUnitSnapshotDto)]
     pub snapshot: serde_json::Value,
     pub decisions: Vec<PricingDecisionDto>,
     pub impact: Option<serde_json::Value>,
@@ -1838,6 +1900,12 @@ pub struct PricingProposedPrice {
     pub chain: String,
     pub before: Option<PricingPriceDto>,
     pub pair_partner_id: Option<Uuid>,
+    /// The returns that this draft removes when it is applied with every listed draft (D-566), by
+    /// start and number; each becomes `cancelled`. For a price: the return whose place it takes
+    /// on its start, and each return that brings that return back. For a cancel: each return that
+    /// goes with the price it names (the return of a temporary price, a return that brings the
+    /// price back). Empty for every other draft.
+    pub displaces_price_ids: Vec<Uuid>,
     pub selected: bool,
 }
 #[toolkit_macros::api_dto(response)]

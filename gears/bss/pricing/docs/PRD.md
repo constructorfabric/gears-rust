@@ -307,7 +307,7 @@ Draft prices carry price_json in their entry's model, dates, optional dim_value 
 
 **Phase:** 2. **Source:** spec §2.2, §5–§7, §12–§13; phase 2 plan for delivery details.
 
-Windows are half-open and close independently for each (price_book_entry_id, dim_value), including the null default chain. Approval recomputes each predecessor end from the next start. The default tail is open; a value tail may explicitly end and resume default fallback. A default chain is optional; coverage is evaluated per value. Refuse starts in the past and chain overlap with WINDOW_START_IN_PAST and WINDOW_OVERLAP.
+Windows are half-open and close independently for each (price_book_entry_id, dim_value), including the null default chain. Approval recomputes each predecessor end from the next start. The default tail is open; a value tail may explicitly end and resume default fallback. A default chain is optional; coverage is evaluated per value. Refuse starts in the past and chain overlap with WINDOW_START_IN_PAST and WINDOW_OVERLAP. A price that is not temporary may start on the day a temporary price ends: it takes the place of the price that would otherwise return there, unless it is for new sales only and that return is for every subscription. A temporary price never runs past its end, the money of a removed price is never sold again, and no day loses its price where the ordinary prices with their recorded ends give it one, except on two kinds of day: on a usage chain, where its return would join two package sizes or meterings (D-402), and from the day that an operator's end or cancel of a return gives, which ends what the chain sells after a temporary price and not the earlier price itself (D-566).
 
 #### `fr-pair-guard`
 

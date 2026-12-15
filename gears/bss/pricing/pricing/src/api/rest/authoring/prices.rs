@@ -29,7 +29,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use rust_decimal::Decimal;
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 use time::OffsetDateTime;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::secure::{AccessScope, DBRunner};
@@ -65,6 +65,17 @@ fn refuse_half(error: RuleError, half: &Price) -> DoorError {
         .into(),
         _ => refuse(error),
     }
+}
+/// A refusal of an ordinary price or a half against the chain. `WINDOW_OVERLAP` on the start of one of
+/// the `approved` returns that keeps its place says why and what to do (D-566), in the words the
+/// submit says ([`price::overlap_reason`]).
+fn refuse_start(error: RuleError, r: &Price, approved: &[Price], today: time::Date) -> DoorError {
+    if error.code == "WINDOW_OVERLAP"
+        && let Some(why) = price::overlap_reason(r, approved, today)
+    {
+        return support::invalid_because(price::field_of(error.code), error.code, &why).into();
+    }
+    refuse_half(error, r)
 }
 /// A price body refusal, worded by its cause: a decimal sent as a JSON number is told to send
 /// a string, invalid text to send plain decimal text, a value over a limit gets the limit, and a
@@ -155,6 +166,30 @@ fn approved_of(prices: &[Price]) -> Vec<Price> {
         .filter(|r| r.state == PriceState::Approved)
         .cloned()
         .collect()
+}
+/// D-566: an ordinary price that starts on an approved return's start takes its place, under the
+/// guards of a cancel of that return: 409 `PRICE_CHANGE_PENDING` when a pending change names it,
+/// 409 `PRICE_BOUND` when a consumer's binding does, each with a detail that names the return and
+/// the reason. `approved` are the entry's approved prices.
+async fn guard_place(
+    tx: &impl DBRunner,
+    tenant: Uuid,
+    pc: &PriceBookEntryContext,
+    approved: &[Price],
+    r: &Price,
+) -> Result<(), DoorError> {
+    let Some(gone) = price::displaced_return(r, approved) else {
+        return Ok(());
+    };
+    let bound = acceptance_repo::bound_prices(
+        tx,
+        &AccessScope::for_tenant(tenant),
+        tenant,
+        &BTreeSet::from([gone.id]),
+    )
+    .await?;
+    crate::infra::prices::guard_return(gone, &pc.prices, &BTreeSet::new(), &bound)
+        .map_err(support::approval_failure)
 }
 /// A stored row of the entry as the doors answer it on `today`, read as every read of a stored
 /// price reads it ([`PriceBookEntryContext::decode`]).
@@ -307,19 +342,58 @@ async fn open_change_in(
     )
     .await?;
     let chain = approved_of(&pc.domain_prices()?);
+    // D-566: the cancel takes the returns that go with the price.
+    let taken: Vec<Price> = match change {
+        Change::Cancel { .. } => {
+            let alone = price::EntryPrices {
+                approved: &chain,
+                proposed: &[],
+            };
+            // What goes does not depend on the links a built return would make.
+            let left = crate::infra::prices::preview(
+                alone,
+                &[change],
+                &pc.prices,
+                request.today,
+                |_: &Price, _: &Price| true,
+            );
+            let goes = left.gone.into_iter().map(|(p, _)| p);
+            goes.filter(|p| left.taken.contains(&p.id)).collect()
+        }
+        Change::End { .. } => Vec::new(),
+    };
     // D-520: only a consumer's binding refuses a cancel, never the `keep_for_bound` mark alone.
-    let bound = matches!(change, Change::Cancel { .. })
-        && acceptance_repo::binds_price(tx, &AccessScope::for_tenant(tenant), tenant, target.id)
-            .await?;
-    crate::infra::prices::guard_change(
-        &change,
+    let bound = match change {
+        Change::Cancel { .. } => {
+            let removed = taken.iter().map(|p| p.id).chain([target.id]).collect();
+            let scope = AccessScope::for_tenant(tenant);
+            acceptance_repo::bound_prices(tx, &scope, tenant, &removed).await?
+        }
+        Change::End { .. } => BTreeSet::new(),
+    };
+    // D-566: a return is cancelled with its temporary price, or once that price is ended. The unit
+    // is not known here, so a draft cancel or end of the temporary price is enough; the submit
+    // judges the unit itself.
+    let together: Vec<Change> = pc
+        .prices
+        .iter()
+        .filter(|m| m.state == PriceState::Draft.as_str())
+        .filter_map(|m| Change::of(m).transpose())
+        .collect::<Result<_, _>>()?;
+    crate::infra::prices::Guards::new(
         &chain,
         &pc.prices,
+        &[],
+        &together,
         request.today,
         Stage::Judge,
-        bound,
     )
+    .change(&change, bound.contains(&target.id))
     .map_err(support::approval_failure)?;
+    for returned in &taken {
+        crate::infra::prices::guard_return(returned, &pc.prices, &BTreeSet::new(), &bound)
+            .map_err(support::approval_failure)?;
+    }
     let now = crate::infra::storage::stored_now();
     // The row names the price and carries its money, its currency spec and its chain unchanged:
     // it is not a price of its own, and no chain, count or resolve reads it as one.
@@ -506,19 +580,21 @@ async fn create_in(
         }
         None => vec![promo],
     };
+    let approved = approved_of(&siblings);
     for r in &prices {
         if let Some(error) = pc.first_refusal(r, &siblings, now.date()) {
-            return Err(refuse_half(error, r));
+            return Err(refuse_start(error, r, &approved, now.date()));
         }
     }
     // D-406: no price starts inside an approved temporary window, and no temporary spans an
     // approved start; the draft's own pair is judged with it.
-    let mut around = approved_of(&siblings);
+    let mut around = approved.clone();
     around.extend(prices.iter().cloned());
     for r in &prices {
         if let Some(error) = price::window_crossing(r, &around) {
             return Err(refuse(error));
         }
+        guard_place(tx, tenant, &pc, &approved, r).await?;
     }
     let children = AccessScope::for_tenant(tenant);
     let mut items = Vec::with_capacity(prices.len());
@@ -716,14 +792,21 @@ async fn patch_in(
         };
         return redate(tx, ctx, correlation, dates, r, next, version).await;
     }
+    let approved = approved_of(&siblings);
     if let Some(error) = pc.first_refusal(&r, &siblings, now.date()) {
-        return Err(refuse(error));
+        // The edited half of a pair, like any price here, names only what its author sent.
+        return Err(if price::is_ordinary(&r) {
+            refuse_start(error, &r, &approved, now.date())
+        } else {
+            refuse(error)
+        });
     }
     // D-406: a moved start may not land inside an approved temporary window. A temporary
     // price keeps its window here; submit judges it against the chain.
-    if price::temporary_holding(&r, &approved_of(&siblings)).is_some() {
+    if price::temporary_holding(&r, &approved).is_some() {
         return Err(refuse(RuleError::new("PRICE_INSIDE_TEMPORARY")));
     }
+    guard_place(tx, tenant, &pc, &approved, &r).await?;
     shaped(&mut next, &r)?;
     price_repo::update_draft(tx, &children, next.clone()).await?;
     next.version += 1;
