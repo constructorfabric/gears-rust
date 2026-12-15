@@ -44,7 +44,7 @@
 //! A default unary deadline belongs with the policy stack §12.9 sketches, which
 //! is #4084's to supply and is not wired here yet.
 //!
-//! What the endpoint *does* now carry is **HTTP/2 keepalive** (`connect_lazy`
+//! What the endpoint *does* now carry is **HTTP/2 keepalive** (`lazy_channel`
 //! below): a channel-level liveness probe, not a per-call deadline. It lets the
 //! transport discover a half-open connection and fail its RPCs promptly instead
 //! of hanging them, which matters most for the renewal pump — but it is defence
@@ -52,13 +52,32 @@
 //! leadership only to the lease deadline regardless (B6). Keepalive is
 //! configured here rather than in `toolkit-transport-grpc`, which cluster-sdk
 //! does not modify.
+//!
+//! # A fixed address or a resolved one
+//!
+//! [`connect_lazy`](RemoteClusterClient::connect_lazy) pins one address: the
+//! Kubernetes DNS name, a static `grpc_endpoint`, or an address a composition
+//! chose. `RemoteClusterClient::resolving`, used by the wiring, asks an
+//! [`EndpointResolver`] (the service directory) for the address on every RPC
+//! and keeps one lazy channel per address it was given, the same rule the
+//! generated `DirectoryResolvingClient` follows. Resolution sits under the
+//! stubs, in `ClusterChannel`, so the backend handles, which each keep a stub,
+//! follow a moved cluster process without being rebuilt. An RPC made while
+//! the directory has no address fails with `Unavailable`, which the codec maps to
+//! a retryable error; a transport failure drops the resolver's cached answer so
+//! the next RPC asks again.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use tonic::body::Body;
+use tonic::codegen::{BoxFuture, Service, StdError, http};
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, Endpoint};
+use toolkit::discovery::{EndpointResolver, ResolveTarget};
 use toolkit_contract::runtime::config::InternalTokenProvider;
 use toolkit_contract::runtime::platform_credential::internal_auth_interceptor;
 use toolkit_transport_grpc::InternalAuthInterceptor;
@@ -97,6 +116,251 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Addresses a resolving channel keeps a channel for at once. Covers the
+/// instances a directory rotates between; the oldest one goes first. The same
+/// bound as the generated resolving client's.
+const MAX_ENDPOINTS: usize = 16;
+
+/// A transport failure drops the resolver's answer at most this often, so a dead
+/// address under load does not turn every RPC into a directory round trip. The
+/// same window as the generated resolving client's.
+const INVALIDATE_DEBOUNCE: Duration = Duration::from_secs(1);
+
+/// Builds a lazy channel to `endpoint`. Parses the URI and performs no I/O.
+///
+/// # Errors
+/// [`ClusterError::InvalidConfig`] if `endpoint` is not a usable URI or is an
+/// `https://` address.
+fn lazy_channel(endpoint: &str) -> Result<Channel, ClusterError> {
+    // The channel has no TLS connector: an `https://` address would parse here
+    // and then fail every RPC at connect, so refuse it where it is named.
+    if endpoint
+        .trim_start()
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
+        return Err(ClusterError::InvalidConfig {
+            reason: format!(
+                "cluster endpoint `{endpoint}` uses https, and the cluster client supports \
+                 only plaintext `http://` addresses"
+            ),
+        });
+    }
+    Ok(Endpoint::from_shared(endpoint.to_owned())
+        .map_err(|err| ClusterError::InvalidConfig {
+            reason: format!("cluster endpoint `{endpoint}` is not a valid URI: {err}"),
+        })?
+        .connect_timeout(CONNECT_TIMEOUT)
+        .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
+        .keep_alive_timeout(KEEPALIVE_TIMEOUT)
+        .keep_alive_while_idle(true)
+        .connect_lazy())
+}
+
+/// The transport under every stub: one fixed lazy channel, or a channel per
+/// address an [`EndpointResolver`] returns. See the [module docs](self).
+#[derive(Clone)]
+pub(crate) struct ClusterChannel(Route);
+
+#[derive(Clone)]
+enum Route {
+    Fixed(Channel),
+    Resolving(Arc<ResolvingChannel>),
+}
+
+impl std::fmt::Debug for ClusterChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Route::Fixed(channel) => f.debug_tuple("Fixed").field(channel).finish(),
+            Route::Resolving(resolving) => f
+                .debug_struct("Resolving")
+                .field("target", &resolving.target)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl Service<http::Request<Body>> for ClusterChannel {
+    type Response = http::Response<Body>;
+    type Error = StdError;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        match &mut self.0 {
+            Route::Fixed(channel) => channel.poll_ready(cx).map_err(Into::into),
+            // Readiness belongs to the per-address channel, which `call` drives
+            // once it knows the address.
+            Route::Resolving(_) => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        match &mut self.0 {
+            Route::Fixed(channel) => {
+                let response = channel.call(request);
+                Box::pin(async move { response.await.map_err(Into::into) })
+            }
+            Route::Resolving(resolving) => {
+                let resolving = Arc::clone(resolving);
+                Box::pin(ResolvingChannel::call(resolving, request))
+            }
+        }
+    }
+}
+
+/// Resolves the cluster address for each RPC and keeps a lazy channel per
+/// address.
+struct ResolvingChannel {
+    resolver: Arc<dyn EndpointResolver>,
+    target: ResolveTarget,
+    /// Channels by address, most recently built first.
+    channels: Mutex<Vec<(String, Channel)>>,
+    /// When the resolver's answer was last dropped.
+    last_invalidated: Mutex<Option<Instant>>,
+}
+
+impl ResolvingChannel {
+    /// Sends `request` to the address the resolver gives now.
+    ///
+    /// A transport failure drops the resolver's cached answer, so the next call
+    /// looks the address up again: before the response headers (readiness or the
+    /// call itself) and after them, while the body streams (a watch whose
+    /// connection breaks), through [`InvalidatingBody`].
+    async fn call(
+        self: Arc<Self>,
+        request: http::Request<Body>,
+    ) -> Result<http::Response<Body>, StdError> {
+        let mut channel = self.channel().await?;
+        if let Err(err) = std::future::poll_fn(|cx| channel.poll_ready(cx)).await {
+            self.invalidate();
+            return Err(err.into());
+        }
+        match channel.call(request).await {
+            Ok(response) => Ok(response.map(|body| InvalidatingBody::wrap(body, self))),
+            Err(err) => {
+                self.invalidate();
+                Err(err.into())
+            }
+        }
+    }
+
+    /// The channel for the address the resolver gives now.
+    ///
+    /// # Errors
+    /// `Unavailable` when the resolver has no address or cannot answer, and
+    /// `Internal` when the address it returned is not a usable URI. The client
+    /// takes a [`tonic::Status`] returned by the transport as the RPC's status.
+    async fn channel(&self) -> Result<Channel, tonic::Status> {
+        let uri = match self.resolver.resolve_target(&self.target).await {
+            Ok(Some(uri)) => uri,
+            Ok(None) => {
+                self.clear();
+                return Err(tonic::Status::unavailable(format!(
+                    "no address for the cluster gear: gRPC service `{}` is not registered \
+                     in the service directory",
+                    self.service()
+                )));
+            }
+            Err(err) => {
+                tracing::warn!(target = ?self.target, error = %err, "cluster: directory lookup failed");
+                self.clear();
+                return Err(tonic::Status::unavailable(format!(
+                    "no address for the cluster gear: {err}"
+                )));
+            }
+        };
+        let mut channels = self.channels.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, channel)) = channels.iter().find(|(cached, _)| *cached == uri) {
+            return Ok(channel.clone());
+        }
+        let channel = lazy_channel(&uri).map_err(|err| tonic::Status::internal(err.to_string()))?;
+        tracing::debug!(endpoint = %uri, "cluster: built a channel for a resolved address");
+        channels.insert(0, (uri, channel.clone()));
+        channels.truncate(MAX_ENDPOINTS);
+        Ok(channel)
+    }
+
+    fn service(&self) -> &str {
+        match &self.target {
+            ResolveTarget::Grpc { service, .. } => service,
+            other => other.gear(),
+        }
+    }
+
+    /// Drops every channel, so an address the directory no longer returns is
+    /// not kept alive.
+    fn clear(&self) {
+        self.channels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Drops the resolver's cached answer after a transport failure, debounced.
+    fn invalidate(&self) {
+        let now = Instant::now();
+        {
+            let mut last = self
+                .last_invalidated
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if last.is_some_and(|at| now.saturating_duration_since(at) < INVALIDATE_DEBOUNCE) {
+                return;
+            }
+            *last = Some(now);
+        }
+        self.resolver.invalidate(&self.target);
+    }
+}
+
+/// A response body that drops the resolver's cached address when the transport
+/// fails after the response headers arrived.
+///
+/// A gRPC status travels in the trailers, so an error frame from the body is a
+/// transport failure (a reset or lost connection), never an application error.
+/// The first one invalidates, debounced like every other invalidation; later
+/// ones and a clean end do nothing.
+struct InvalidatingBody {
+    inner: Body,
+    /// Taken by the first error frame.
+    channel: Option<Arc<ResolvingChannel>>,
+}
+
+impl InvalidatingBody {
+    fn wrap(inner: Body, channel: Arc<ResolvingChannel>) -> Body {
+        Body::new(Self {
+            inner,
+            channel: Some(channel),
+        })
+    }
+}
+
+impl http_body::Body for InvalidatingBody {
+    type Data = bytes::Bytes;
+    type Error = tonic::Status;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        if matches!(polled, Poll::Ready(Some(Err(_))))
+            && let Some(channel) = self.channel.take()
+        {
+            channel.invalidate();
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 /// The one process channel, wrapped so every outbound call passes through the
 /// platform-plane credential interceptor.
 ///
@@ -104,7 +368,7 @@ const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// when there is no credential — so the stub types stay uniform. A `Option<...>` in
 /// the type here would fork every stub alias, and with it every backend signature,
 /// to express something the interceptor already expresses as a value.
-pub(crate) type AuthChannel = InterceptedService<Channel, InternalAuthInterceptor>;
+pub(crate) type AuthChannel = InterceptedService<ClusterChannel, InternalAuthInterceptor>;
 
 /// The generated cache stub, over the one process channel.
 pub(crate) type CacheStub =
@@ -135,7 +399,7 @@ const UNKNOWN_PROFILE: &str = "<unknown>";
 /// local wins and no channel is ever built (§4.9.3).
 #[derive(Clone)]
 pub struct RemoteClusterClient {
-    channel: Channel,
+    channel: ClusterChannel,
     /// The process's platform-plane credential source, as an interceptor. Held
     /// here rather than wrapped around `channel` once, because each stub is built
     /// from its own channel clone.
@@ -163,8 +427,9 @@ impl RemoteClusterClient {
     /// Builds a client against `endpoint` **without connecting** (invariant I6).
     ///
     /// `endpoint` is an origin such as `http://cluster.platform.svc.cluster.local:9090`;
-    /// deriving it is `K3`'s job, not this type's (§4.5, §4.9.2 — cluster owns no
-    /// endpoint configuration key, invariant I9).
+    /// choosing it is the wiring's job, not this type's (§3.17.4). The cluster
+    /// gear owns no endpoint configuration key (invariant I9); a static address
+    /// comes from the host's `clients.consumes` configuration of the consumer.
     ///
     /// `internal_token_provider` is the process's platform-plane credential source
     /// (`cpt-cf-adr-two-plane-auth`), threaded in by the runtime through
@@ -175,28 +440,54 @@ impl RemoteClusterClient {
     /// attaches nothing.
     ///
     /// # Errors
-    /// [`ClusterError::InvalidConfig`] if `endpoint` is not a usable URI. That is
-    /// the only failure mode there is: everything after parsing is lazy.
+    /// [`ClusterError::InvalidConfig`] if `endpoint` is not a usable URI, or is an
+    /// `https://` address: the channel carries no TLS connector. That is the
+    /// only failure mode there is: everything after parsing is lazy.
     pub fn connect_lazy(
         endpoint: &str,
         internal_token_provider: Option<&InternalTokenProvider>,
     ) -> Result<Self, ClusterError> {
-        let channel = Endpoint::from_shared(endpoint.to_owned())
-            .map_err(|err| ClusterError::InvalidConfig {
-                reason: format!("cluster endpoint `{endpoint}` is not a valid URI: {err}"),
-            })?
-            .connect_timeout(CONNECT_TIMEOUT)
-            .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
-            .keep_alive_timeout(KEEPALIVE_TIMEOUT)
-            .keep_alive_while_idle(true)
-            .connect_lazy();
-        Ok(Self {
+        let channel = lazy_channel(endpoint)?;
+        Ok(Self::over(
+            ClusterChannel(Route::Fixed(channel)),
+            internal_token_provider,
+        ))
+    }
+
+    /// Builds a client that asks `resolver` for the cluster address on every RPC.
+    ///
+    /// `service` is the gRPC service name the address is looked up under; every
+    /// cluster service is served by the same process. Construction performs no
+    /// I/O and needs no Tokio reactor: channels are built on the first RPC to
+    /// each address. See the [module docs](self).
+    pub(crate) fn resolving(
+        resolver: Arc<dyn EndpointResolver>,
+        service: &str,
+        internal_token_provider: Option<&InternalTokenProvider>,
+    ) -> Self {
+        let resolving = ResolvingChannel {
+            resolver,
+            target: ResolveTarget::grpc(crate::wiring::CLUSTER_GEAR, service),
+            channels: Mutex::new(Vec::new()),
+            last_invalidated: Mutex::new(None),
+        };
+        Self::over(
+            ClusterChannel(Route::Resolving(Arc::new(resolving))),
+            internal_token_provider,
+        )
+    }
+
+    fn over(
+        channel: ClusterChannel,
+        internal_token_provider: Option<&InternalTokenProvider>,
+    ) -> Self {
+        Self {
             channel,
             // The shared adapter applies `resolve_for_attach`, so cluster attaches
             // exactly like every generated client.
             interceptor: internal_auth_interceptor(internal_token_provider, RPC_LABEL),
             descriptors: Arc::new(DescriptorCache::new()),
-        })
+        }
     }
 
     /// The intercepted channel each stub is built over. Cloning the channel is a

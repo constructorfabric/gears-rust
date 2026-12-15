@@ -394,7 +394,10 @@ a REST client of it is readiness-resolved immediately (no probe loop). gRPC look
 `grpc_endpoint` when set, else the same `endpoint`. Lookups for a transport with no override still
 go to the directory, so `grpc_endpoint` alone pins only the gRPC client. The override is logged at
 `warn!`. **Both omitted** → discovery is untouched; only tuning applies. (`StaticEndpointResolver`
-in `toolkit::discovery` has the same split through `with_grpc_endpoint`.)
+in `toolkit::discovery` has the same split through `with_grpc_endpoint`.) The resolver handed to a
+wire fn reports a gRPC override through `EndpointResolver::static_grpc_endpoint`, without a lookup;
+the default is `None`. A hand-written wire fn whose client cannot resolve per call (cluster-sdk's)
+uses it to pin a channel to the configured address.
 
 A gear that consumes one dep over **both** REST and gRPC with only `endpoint` set fails at boot
 (`RegistryError::ProxyWiring`): one address cannot serve an HTTP listener and a gRPC listener, and
