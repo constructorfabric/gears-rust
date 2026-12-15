@@ -262,7 +262,7 @@ pub trait RgTypeCatalog: Send + Sync {
 
 /// Whether groups of the type `schema` describes may stay when their tenant
 /// is deleted: only an active global type whose effective
-/// [`blocks_tenant_deletion`](resource_group_sdk::gts::ResourceGroupTypeTraitsV1::blocks_tenant_deletion)
+/// [`blocks_tenant_deletion`](resource_group_sdk::gts::ResourceGroupTypeTraitsV2::blocks_tenant_deletion)
 /// trait is `false`.
 ///
 /// Anything else blocks, a deleted type included, including a type whose traits were not read or carry
@@ -283,7 +283,7 @@ pub fn exempts_tenant_deletion(schema: &TypeSchema) -> bool {
 }
 
 /// Name of the group-type trait read by [`exempts_tenant_deletion`]; the field
-/// of `ResourceGroupTypeTraitsV1` it mirrors.
+/// of `ResourceGroupTypeTraitsV2` it mirrors.
 const BLOCKS_TENANT_DELETION_TRAIT: &str = "blocks_tenant_deletion";
 
 /// Reads, platform-wide, which RG group types keep their tenant from being

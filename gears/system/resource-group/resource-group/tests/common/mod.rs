@@ -39,7 +39,7 @@ use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry, Seed}
 // -- RG types: published to a test types registry --
 //
 // Tests publish schemas with unique codes into a process-wide registry.
-const RG_BASE: &str = gts_id!("cf.core.rg.group.v1~");
+const RG_BASE: &str = gts_id!("cf.core.rg.group.v2~");
 
 static REGISTRY: std::sync::LazyLock<Arc<MockTypesRegistry>> = std::sync::LazyLock::new(|| {
     let registry = MockTypesRegistry::new();
@@ -436,7 +436,7 @@ pub async fn create_root_type(svc: &TestTypes, suffix: &str) -> ResourceGroupTyp
     // `i` so it starts with a letter) goes in type.
     let code = format!(
         "{}x.test.{}.i{}.v1~",
-        gts_id!("cf.core.rg.group.v1~"),
+        gts_id!("cf.core.rg.group.v2~"),
         suffix.to_ascii_lowercase().replace('-', "_"),
         Uuid::now_v7().as_simple()
     );
@@ -464,7 +464,7 @@ pub async fn create_child_type(
     // `i` so it starts with a letter) goes in type.
     let code = format!(
         "{}x.test.{}.i{}.v1~",
-        gts_id!("cf.core.rg.group.v1~"),
+        gts_id!("cf.core.rg.group.v2~"),
         suffix.to_ascii_lowercase().replace('-', "_"),
         Uuid::now_v7().as_simple()
     );

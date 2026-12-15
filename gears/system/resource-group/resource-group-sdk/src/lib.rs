@@ -5,7 +5,7 @@
 //! This crate provides the public API for the `resource-group` gear:
 //! - `ResourceGroupClient` / `ResourceGroupReadHierarchy` traits (boundary
 //!   returns [`toolkit_canonical_errors::CanonicalError`] per [ADR 0005][adr]).
-//! - The RG base type `gts.cf.core.rg.group.v1~` and its placement traits
+//! - The RG base type `gts.cf.core.rg.group.v2~` and its placement traits
 //!   ([`gts`]); RG type definitions live only in the types registry.
 //! - Model types for groups and memberships
 //! - [`ResourceGroupError`] — opt-in `From<CanonicalError>` projection

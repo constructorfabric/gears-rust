@@ -182,7 +182,7 @@ metadata; it has no type field.
 - [x] `p1` - **ID**: `cpt-cf-resource-group-principle-tenant-root-uniqueness`
 
 `tenant_type_paths` classifies tenant group types by GTS identifier prefix. The
-default is `gts.cf.core.rg.group.v1~cf.core.rg.tenant.v1~`.
+default is `gts.cf.core.rg.group.v2~cf.core.rg.tenant.v1~`.
 
 - Creating a tenant-type group opens a tenant scope: `tenant_id = group.id`.
 - Other groups are created in an authorized target tenant. A non-tenant child
@@ -202,7 +202,7 @@ constraints. A caller-supplied target does not confer permission to write there.
 - [x] `p1` - **ID**: `cpt-cf-resource-group-principle-dynamic-types`
 
 An RG type is a GTS Type Schema derived from the abstract
-`gts.cf.core.rg.group.v1~`. RG reads its `content`, `resolved_schema` and `effective_traits` from
+`gts.cf.core.rg.group.v2~`. RG reads its `content`, `resolved_schema` and `effective_traits` from
 Types Registry. The group schema validates `parent_type` and `metadata`.
 A concrete type fixes the required `membership_type` trait with `const` in
 `x-gts-traits-schema` and supplies its value in `x-gts-traits`. The optional
@@ -474,7 +474,7 @@ application `init`. RG publishes its base type; gears that use
 RG publish their own derived types through their own collectors.
 
 Account Management owns the user-group container
-`gts.cf.core.rg.group.v1~cf.core.am.user_group.v1~` and the membership schema
+`gts.cf.core.rg.group.v2~cf.core.am.user_group.v1~` and the membership schema
 `gts.cf.core.rg.group_membership.v1~cf.core.am.user_group_member.v1~`. AM also publishes
 `gts.cf.core.am.user.v1~` as the user resource type for membership links.
 Application initialization depends on successful admission of the declarations.
@@ -719,7 +719,7 @@ backends.
 1. Export custom definitions from the old `GET /types-registry/v1/types` route
    by following `page_info.next_cursor` to the last page, or back up the old
    database. The migration cannot recover or publish those definitions.
-2. Replace the leading `gts.cf.core.rg.type.v1~` with `gts.cf.core.rg.group.v1~`
+2. Replace the leading `gts.cf.core.rg.type.v1~` with `gts.cf.core.rg.group.v2~`
    in group codes, schema references, allowed parent group types and client filters.
    For the standard tenant and its descendants, also change the segment immediately
    following the group base from `cf.core._.tenant.v1~` to `cf.core.rg.tenant.v1~`.
@@ -751,7 +751,7 @@ For Rust SDK consumers, update these imports when upgrading:
 | Resource Group | `TENANT_RG_TYPE_PATH` | `TENANT_GROUP_TYPE_ID` |
 | Account Management | `USER_RG_TYPE_CODE` | `USER_RESOURCE_TYPE` (AM user memberships use `gts.cf.core.am.user.v1~` and its descendants) |
 
-The group CRUD authorization target is already `gts.cf.core.rg.group.v1~`.
+The group CRUD authorization target is already `gts.cf.core.rg.group.v2~`.
 A single migration rewrites the group prefix in every matching dictionary entry,
 then the standard tenant prefix and its descendants. Both updates preserve the
 numeric keys and commit together. A destination ID collision or a path longer
@@ -760,7 +760,7 @@ than 1024 characters rolls back both updates and reports the conflicting path.
 Memberships stored under the former Account Management user type
 `gts.cf.core.rg.type.v1~cf.core.am.user.v1~` are not migrated to
 `gts.cf.core.am.user.v1~`. The prefix rename turns their dictionary entry into
-`gts.cf.core.rg.group.v1~cf.core.am.user.v1~`, which user deletion does not
+`gts.cf.core.rg.group.v2~cf.core.am.user.v1~`, which user deletion does not
 clean up. Remove such memberships before upgrading.
 
 Stop writes before upgrading and audit legacy PostgreSQL membership IDs.

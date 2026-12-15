@@ -10,7 +10,7 @@ use types_registry_sdk::{GtsId, GtsTypeId, LifecycleStatus, TypeSchema};
 use super::{RgType, compile, concrete_membership_type, exempts_tenant_deletion};
 use crate::domain::error::DomainError;
 
-const GROUP: &str = gts_id!("cf.core.rg.group.v1~cf.test.rg.team.v1~");
+const GROUP: &str = gts_id!("cf.core.rg.group.v2~cf.test.rg.team.v1~");
 const MEMBERSHIP: &str = gts_id!("cf.core.rg.group_membership.v1~cf.test.rg.member.v1~");
 
 fn snapshot(content: Value, resolved_schema: Value) -> TypeSchema {

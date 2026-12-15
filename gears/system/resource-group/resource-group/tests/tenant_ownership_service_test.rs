@@ -29,7 +29,7 @@ fn root_type(suffix: &str, traits: &serde_json::Value) -> ResourceGroupType {
         CreateTypeRequest {
             code: format!(
                 "{}x.test.{}.i{}.v1~",
-                toolkit_gts::gts_id!("cf.core.rg.group.v1~"),
+                toolkit_gts::gts_id!("cf.core.rg.group.v2~"),
                 suffix,
                 Uuid::now_v7().as_simple()
             ),

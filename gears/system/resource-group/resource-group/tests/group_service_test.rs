@@ -231,7 +231,7 @@ async fn group_create_nonexistent_type() {
         .create_group(
             &ctx,
             CreateGroupRequest::new(
-                gts_id!("cf.core.rg.group.v1~x.test.nonexistent.type.v1~").to_owned(),
+                gts_id!("cf.core.rg.group.v2~x.test.nonexistent.type.v1~").to_owned(),
                 "Ghost".to_owned(),
             ),
             tenant_id,
@@ -437,7 +437,7 @@ async fn create_self_parenting_type(
 ) -> common::ResourceGroupType {
     let code = format!(
         "{}x.test.{}.i{}.v1~",
-        gts_id!("cf.core.rg.group.v1~"),
+        gts_id!("cf.core.rg.group.v2~"),
         suffix.to_ascii_lowercase(),
         Uuid::now_v7().as_simple()
     );
@@ -759,7 +759,7 @@ async fn group_move_child_to_root() {
     // Create a type that can be both root and child
     let root_type = common::create_root_type(&type_svc, "org").await;
     let child_code = format!(
-        "{GTS_ID_PREFIX}cf.core.rg.group.v1~x.test.flexible.i{}.v1~",
+        "{GTS_ID_PREFIX}cf.core.rg.group.v2~x.test.flexible.i{}.v1~",
         Uuid::now_v7().as_simple()
     );
     let _flexible_type = type_svc
@@ -884,7 +884,7 @@ async fn group_move_max_width_exceeded() {
 
     let root_type = common::create_root_type(&type_svc, "org").await;
     let child_code = format!(
-        "{GTS_ID_PREFIX}cf.core.rg.group.v1~x.test.flex.i{}.v1~",
+        "{GTS_ID_PREFIX}cf.core.rg.group.v2~x.test.flex.i{}.v1~",
         Uuid::now_v7().as_simple()
     );
     type_svc
@@ -1445,7 +1445,7 @@ async fn group_move_max_depth_exceeded() {
     let child_type = common::create_child_type(&type_svc, "dept", &[&root_type.code], &[]).await;
     // sub_type allows child_type as parent, can also be root
     let sub_code = format!(
-        "{GTS_ID_PREFIX}cf.core.rg.group.v1~x.test.sub.i{}.v1~",
+        "{GTS_ID_PREFIX}cf.core.rg.group.v2~x.test.sub.i{}.v1~",
         Uuid::now_v7().as_simple()
     );
     type_svc
@@ -1477,7 +1477,7 @@ async fn group_move_max_depth_exceeded() {
         common::create_root_group(&group_svc, &ctx, &sub_code, "Standalone", tenant_id).await;
     // sub needs a type that allows sub_code as parent -- create another type for that
     let subsub_code = format!(
-        "{GTS_ID_PREFIX}cf.core.rg.group.v1~x.test.subsub.i{}.v1~",
+        "{GTS_ID_PREFIX}cf.core.rg.group.v2~x.test.subsub.i{}.v1~",
         Uuid::now_v7().as_simple()
     );
     type_svc
@@ -2025,7 +2025,7 @@ async fn create_adr_types(
     let course_type = common::create_root_type(type_svc, "adrcourse").await;
 
     let suffix_t = format!("adrtenant{}", uuid::Uuid::now_v7().as_simple());
-    let tenant_code = format!("{}x.test._.{suffix_t}.v1~", gts_id!("cf.core.rg.group.v1~"));
+    let tenant_code = format!("{}x.test._.{suffix_t}.v1~", gts_id!("cf.core.rg.group.v2~"));
 
     // Tenant type: create first without self-reference, then update
     type_svc
@@ -2487,7 +2487,7 @@ async fn create_tenant_sub_type(
 }
 
 /// Vendor-specific tenant-type prefix used by the configurable-tenant-type tests.
-const CUSTOM_TENANT_GROUP_TYPE_ID: &str = gts_id!("cf.core.rg.group.v1~acme.core._.tenant.v1~");
+const CUSTOM_TENANT_GROUP_TYPE_ID: &str = gts_id!("cf.core.rg.group.v2~acme.core._.tenant.v1~");
 
 /// Create a root-capable RG type whose code starts with `prefix`.
 async fn create_root_type_with_prefix(
@@ -3088,7 +3088,7 @@ async fn list_groups_filters_an_unknown_type_to_an_empty_page() {
     let page = group_svc
         .list_groups(
             &ctx,
-            &filter_query("type eq 'gts.cf.core.rg.group.v1~x.test._.absent.v1~'"),
+            &filter_query("type eq 'gts.cf.core.rg.group.v2~x.test._.absent.v1~'"),
         )
         .await
         .expect("an unknown type is not a registry question");

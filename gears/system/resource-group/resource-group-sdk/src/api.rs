@@ -335,7 +335,7 @@ pub trait ResourceGroupTenantCleanup: Send + Sync {
 /// tenant still owns a group that keeps it from being deleted.
 ///
 /// A group blocks unless its type sets the
-/// [`blocks_tenant_deletion`](crate::gts::ResourceGroupTypeTraitsV1::blocks_tenant_deletion)
+/// [`blocks_tenant_deletion`](crate::gts::ResourceGroupTypeTraitsV2::blocks_tenant_deletion)
 /// trait to `false` and the types registry resolves that type as a global type.
 /// A type the registry does not resolve (deleted, tenant-owned, unknown) blocks,
 /// so an unreadable answer never lets a tenant go.

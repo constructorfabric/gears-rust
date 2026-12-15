@@ -114,7 +114,7 @@ refusals and availability failures preserve their error categories.
 
 ### Schema-Validated Group and Membership Types
 
-The SDK publishes the abstract group base `gts.cf.core.rg.group.v1~` with required
+The SDK publishes the abstract group base `gts.cf.core.rg.group.v2~` with required
 payload field `parent_type` and required trait `membership_type`, and the abstract membership base
 `gts.cf.core.rg.group_membership.v1~`.
 The base `parent_type` accepts `null` or a string matching the fixed

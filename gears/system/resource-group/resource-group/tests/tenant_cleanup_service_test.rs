@@ -28,7 +28,7 @@ async fn root_type_with_memberships(
 ) -> ResourceGroupType {
     let code = format!(
         "{}x.test.{}.i{}.v1~",
-        toolkit_gts::gts_id!("cf.core.rg.group.v1~"),
+        toolkit_gts::gts_id!("cf.core.rg.group.v2~"),
         suffix,
         Uuid::now_v7().as_simple()
     );
@@ -277,7 +277,7 @@ async fn type_without_stored_groups_is_a_no_op() {
     let db = common::test_db().await;
     let unused = format!(
         "{}x.test.tcunused.i{}.v1~",
-        toolkit_gts::gts_id!("cf.core.rg.group.v1~"),
+        toolkit_gts::gts_id!("cf.core.rg.group.v2~"),
         Uuid::now_v7().as_simple()
     );
 
