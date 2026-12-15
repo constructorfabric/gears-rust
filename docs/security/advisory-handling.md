@@ -31,7 +31,11 @@ permission on the advisory can merge ([GitHub docs][gh-fork-merge]).
    channels in the [security policy](../../SECURITY.md#reporting-vulnerabilities).
    Acknowledge it within the published response target, give it a severity and
    a fix decision, and record the report in the project's intake register with
-   its received and first-response dates.
+   its received and first-response dates. Until the intake register is in
+   place, the draft advisory is that record: a draft advisory exists to
+   privately discuss the vulnerability ([GitHub docs][gh-advisory-create]), so
+   note both dates in its description or as its first comment, where they stay
+   checkable against the published response targets.
 
 2. **Temporary private fork.** The temporary private fork is created from the
    advisory page ([GitHub docs][gh-fork-create]); the advisory admin then adds
@@ -61,20 +65,31 @@ permission on the advisory can merge ([GitHub docs][gh-fork-merge]).
    admin merges from the advisory page with **Merge pull request(s)**. This is
    the only path from the fork to the upstream `main`; individual pull
    requests in the fork cannot be merged one by one — the button merges all
-   open fork pull requests at once ([GitHub docs][gh-fork-merge]).
+   open fork pull requests at once ([GitHub docs][gh-fork-merge]). Before
+   merging, the advisory admin closes every other open pull request in the
+   fork, so exactly one pull request — the approved one with its verification
+   report — is open to be merged. The fix carries no crate version bump
+   (checklist 8): `release-plz release` publishes every manifest version that
+   is not yet on crates.io on every push to `main`
+   ([RELEASING.md](../RELEASING.md#releasing-automated)), so a bump merged
+   with the fix would publish the fixed crate before the advisory; the fix's
+   own version reaches `main` later, through the Release PR that is the patch
+   release (step 9).
 
-7. **Public CI runs.** The merge lands on the public `main` and its CI runs
-   publicly for the first time. If it is red, fix forward with a follow-up
-   pull request against the public `main`. Do not revert: reverting would put
-   the vulnerable code back on the public `main` and publicly flag the merge
-   as a security change.
+7. **Publish the advisory.** The merge makes the fix public, so publication
+   follows promptly and does not wait for public CI (step 8). The fixed
+   version is added to the advisory *before the merge* — publishing without
+   it leaves users with no safe version to update to ([GitHub
+   docs][gh-publish]). Publishing deletes the temporary private fork
+   ([GitHub docs][gh-publish]). Publication comes before the patch release in
+   the [disclosure process](../../SECURITY.md#disclosure-process).
 
-8. **Publish the advisory.** Add the fixed version to the advisory *before*
-   publishing — publishing without it leaves users with no safe version to
-   update to ([GitHub docs][gh-publish]). Publishing deletes the temporary
-   private fork ([GitHub docs][gh-publish]). Publication comes before the
-   patch release in the [disclosure
-   process](../../SECURITY.md#disclosure-process).
+8. **Public CI runs.** The merge lands on the public `main` and its CI runs
+   publicly for the first time. A red run is not a publication gate — the fix
+   was already verified and approved (steps 4-5); it is handled with a
+   follow-up pull request against the public `main`. Do not revert:
+   reverting would put the vulnerable code back on the public `main` and
+   publicly flag the merge as a security change.
 
 9. **Patch release.** The patch release carrying the fix follows the
    publication; the release automation is described in
@@ -99,8 +114,10 @@ is a touched crate and `<test>` is the regression test.
 | 2 | Touched crates' tests | `cargo nextest run -p <crate>` | test lanes in [ci.yml](../../.github/workflows/ci.yml) |
 | 3 | Clippy with the CI flags | `cargo clippy -p <crate> --all-targets --all-features -- -D warnings -D clippy::perf` | clippy job in [ci.yml](../../.github/workflows/ci.yml); flags from [`CLIPPY_FLAGS`](../../.gears-dna/gears.mk) |
 | 4 | Formatting | `cargo fmt --all --check` | `make fmt`, run by [fmt.yml](../../.github/workflows/fmt.yml) |
-| 5 | Dependencies changed | `make deny` | the blocking `cargo deny check` gate in [ci.yml](../../.github/workflows/ci.yml#L1355); the `deny` target in [gears.mk](../../.gears-dna/gears.mk#L750). `make security` ([gears.mk](../../.gears-dna/gears.mk#L767)) additionally runs the FIPS dependency policy |
+| 5 | Dependencies changed | `make security` — `deny` plus the FIPS dependency policy | the blocking `cargo deny check` gate in [ci.yml](../../.github/workflows/ci.yml#L1355); the `deny` target in [gears.mk](../../.gears-dna/gears.mk#L750); the `fips-policy` target, which the repository says to run on every PR that touches dependencies ([gears.mk](../../.gears-dna/gears.mk#L760)) |
 | 6 | Architecture lints | `make dylint` | the "Run architecture lints" step in [ci.yml](../../.github/workflows/ci.yml#L1621); part of the standard CI target set in [gears.mk](../../.gears-dna/gears.mk#L76) |
+| 7 | Change to a shared crate — anything under `libs/` or any crate other workspace crates depend on | `make test` — the workspace run (`cargo nextest run --workspace`) | the `test` target in [gears.mk](../../.gears-dna/gears.mk#L846). Rows 1-2 scope to `-p <crate>`, which builds the crate and its dependencies but no reverse dependent, and the fork runs no CI |
+| 8 | Fix branch changes no crate version | `git diff origin/main...HEAD -- '*Cargo.toml'` shows no `version` change | the release flow in [RELEASING.md](../RELEASING.md#releasing-automated): `release-plz release` publishes every manifest version not yet on crates.io on every push to `main` |
 
 For a change confined to one gear, `make GEAR=<gear> gear-ci` runs the fmt,
 clippy and test lanes scoped to that gear and its reverse dependencies — the
@@ -119,8 +136,10 @@ merge decision rests on, since no CI status can exist for this pull request
 ## Who decides a fix is mergeable
 
 The merge decision is: **the maintainer reviewer's approval + the posted
-verification report**. The advisory admin performs the merge once both are in
-place.
+verification report, with every applicable check in it passing**. The advisory
+admin performs the merge once both are in place. A report that records a
+failed check is not a pass: the check is corrected and a fresh report posted
+before the merge.
 
 This is deliberately a human gate. GitHub does not run status checks for the
 fork's pull requests and does not enforce branch protection rules on the
@@ -150,6 +169,7 @@ docs][gh-fork-merge]).
 ## Sources
 
 - [Collaborating in a temporary private fork to resolve a repository security vulnerability][gh-fork-create] — GitHub Docs (section anchors cited inline above)
+- [Creating a repository security advisory][gh-advisory-create] — GitHub Docs (the draft advisory is private until published; the interim intake record)
 - [Publishing a repository security advisory][gh-publish] — GitHub Docs
 - [Security policy](../../SECURITY.md) — intake channels, response targets, disclosure order
 - [docs/RELEASING.md](../RELEASING.md) — release automation
@@ -157,6 +177,7 @@ docs][gh-fork-merge]).
 - [gears-rust.mk](../../gears-rust.mk) and [.gears-dna/gears.mk](../../.gears-dna/gears.mk) — make targets and clippy flags
 
 [gh-fork-create]: https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/collaborating-in-a-temporary-private-fork-to-resolve-a-repository-security-vulnerability#creating-a-temporary-private-fork
+[gh-advisory-create]: https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/creating-a-repository-security-advisory#creating-a-security-advisory
 [gh-fork-collab]: https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/collaborating-in-a-temporary-private-fork-to-resolve-a-repository-security-vulnerability#adding-collaborators-to-a-temporary-private-fork
 [gh-fork-pr]: https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/collaborating-in-a-temporary-private-fork-to-resolve-a-repository-security-vulnerability#creating-a-pull-request-from-a-temporary-private-fork
 [gh-fork-merge]: https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/collaborating-in-a-temporary-private-fork-to-resolve-a-repository-security-vulnerability#merging-changes-in-a-security-advisory
